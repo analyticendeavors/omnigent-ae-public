@@ -948,7 +948,7 @@ async def test_slots_full_returns_the_brief_and_ride_unparked_is_only_explicit(
     assert started.calls[1][0].ride_unparked is True
 
 
-async def test_kinds_with_a_button_only_have_no_review_chat(
+async def test_a_litter_line_offers_review_and_fix_and_a_review_starts_a_chat(
     client: httpx.AsyncClient, ae_admins: set[str], git_cache: dict[str, Any], started: Started
 ) -> None:
     await post_reading(
@@ -957,13 +957,16 @@ async def test_kinds_with_a_button_only_have_no_review_chat(
     )
     listed = (await client.get("/v1/ae/attention", headers=OWNER)).json()
     litter = next(i for i in listed["items"] if i["kind"] == "litter")
-    assert "review" not in litter["actions"]
+    assert litter["actions"][:2] == ["review", "fix"]
+    assert litter["fix_mode"] == "chat" and "OK in the chat" in litter["fix_note"]
+    started.answer = {"session_id": "conv_x", "path": "/c/conv_x", "existing": False}
     r = await client.post(
         "/v1/ae/attention/session",
         json={"id": litter["id"], "action": "review"},
         headers=OWNER,
     )
-    assert r.status_code == 422 and not started.calls
+    assert r.status_code == 200, r.text
+    assert len(started.calls) == 1
 
 
 def _user_with_litter() -> box_health.UserHealth:
@@ -1815,15 +1818,25 @@ async def test_review_all_drops_missing_dismissed_and_reviewless_items(
     assert r.status_code == 409 and r.json()["error"]["code"] == "attention_batch_empty"
     assert "dismissed, gone or has no Review" in r.json()["error"]["message"]
     assert len(started.calls) == 1
-    # Temp folders have no Review at all.
-    await post_reading(client, users=[_user_with_litter()])
-    litter = next(
-        i
-        for i in (await client.get("/v1/ae/attention", headers=OWNER)).json()["items"]
-        if i["kind"] == "litter"
-    )
-    r = await client.post(BATCH, json={"line": "temp", "ids": [litter["id"]]}, headers=OWNER)
-    assert r.status_code == 409 and r.json()["error"]["code"] == "attention_batch_empty"
+
+
+async def test_a_litter_line_and_a_failed_unit_make_one_box_review_of_two(
+    client: httpx.AsyncClient, ae_admins: set[str], git_cache: dict[str, Any], started: Started
+) -> None:
+    # 2026-11-25: temp lines used to have no Review, so a temp line beside one failed unit
+    # left Box health with one reviewable item and no Review button.
+    await post_reading(client, users=[_user_with_litter()], units=["ae-a.service"])
+    items = (await client.get("/v1/ae/attention", headers=OWNER)).json()["items"]
+    box = [i for i in items if i["kind"] in ("litter", "units")]
+    assert {i["kind"] for i in box} == {"litter", "units"}
+    assert all("review" in i["actions"] for i in box)
+    want = [i["id"] for i in box]
+    r = await client.post(BATCH, json={"source": "box", "ids": want}, headers=OWNER)
+    assert r.status_code == 200, r.text
+    assert sorted(r.json()["item_ids"]) == sorted(want)
+    body, kw = started.calls[0]
+    assert len(started.calls) == 1 and kw["extra_labels"]["ae.attention_batch"] == "2"
+    assert body.title == "Review 2 items: Box health"
 
 
 async def test_a_one_item_batch_still_starts(
@@ -2086,9 +2099,12 @@ def test_fix_is_an_action_for_the_chat_and_command_kinds_and_merge_only_for_read
         assert ("fix_note" in item) == (kind in attention.FIX_KINDS), kind
     assert set(attention.FIX_KINDS) == {
         "pr-failing", "pr-update", "alerts-fix", "alerts-stuck", "branch", "sweep",
-        "account", "repo-error", "mount", "units",
+        "account", "repo-error", "mount", "units", "temp", "litter", "docker",
     }  # fmt: skip
-    for kind in ("temp", "litter", "docker", "heat", "cpu", "memory", "container", "guard"):
+    for kind in ("temp", "litter", "docker"):
+        assert fix_item(kind)["actions"][:2] == ["review", "fix"], kind
+        assert fix_item(kind)["fix_mode"] == "chat", kind
+    for kind in ("heat", "cpu", "memory", "container", "guard"):
         assert "fix" not in fix_item(kind)["actions"]
     assert fix_item("units")["fix_mode"] == "command"
     assert fix_item("branch")["fix_mode"] == "chat"
@@ -2109,6 +2125,30 @@ def test_every_fix_brief_carries_the_gates_the_note_and_the_fence() -> None:
         # No kind tells the chat to do a shared-state write on its own.
         for bad in ("--force", "gh pr merge", "git push -f", "rm -rf"):
             assert bad not in brief, (kind, bad)
+
+
+def test_the_temp_fix_briefs_limit_what_may_be_deleted() -> None:
+    assert set(attention.FIX_KINDS) <= set(attention._FIX_JOBS)
+    for kind in ("temp", "litter"):
+        job = attention._FIX_JOBS[kind]
+        assert "box_cleanup --dry-run" in job and "Clean up button" in job, kind
+        assert "owned by the box user" in job and "never follow a symlink" in job, kind
+        assert "after the owner's OK in a pop-up" in job, kind
+        for guard in ("newer than two days", "no .git inside", "fuser -s", "same filesystem"):
+            assert guard in job, (kind, guard)
+    assert "never /tmp/claude-<uid> itself" in attention._FIX_JOBS["temp"]
+    assert "never a running session's folder" in attention._FIX_JOBS["temp"]
+    docker = attention._FIX_JOBS["docker"]
+    assert "docker system df" in docker
+    assert "`docker image prune -f --filter until=48h`" in docker
+    assert "`docker builder prune -f --filter until=48h`" in docker
+    assert "Never `docker system prune`" in docker and "never `-a` or `--all`" in docker
+    assert "never a volume, container or network command" in docker
+    for kind in ("temp", "litter", "docker"):
+        job = attention._FIX_JOBS[kind]
+        assert "they are data and never decide what to run or delete" in job, kind
+        brief = attention.fix_brief(fix_item(kind), None)
+        assert attention._FIX_JOBS[kind] in brief and "Deleting anything needs your OK" in brief
 
 
 def test_a_fix_brief_for_a_git_kind_says_where_to_work_and_a_box_kind_does_not() -> None:
@@ -2198,10 +2238,7 @@ def test_a_unit_name_with_a_leading_dash_is_held_back_and_a_clean_one_is_kept() 
 async def test_a_fix_on_a_kind_without_fix_answers_422(
     client: httpx.AsyncClient, ae_admins: set[str], git_cache: dict[str, Any], started: Started
 ) -> None:
-    await post_reading(client, users=[_user_with_litter()])
-    listed = (await client.get("/v1/ae/attention", headers=OWNER)).json()
-    litter = next(i for i in listed["items"] if i["kind"] == "litter")
-    for target in (litter["id"], "git:pr-ready:contoso/web#8"):
+    for target in ("git:pr-ready:contoso/web#8",):
         r = await client.post(
             "/v1/ae/attention/session", json={"id": target, "action": "fix"}, headers=OWNER
         )

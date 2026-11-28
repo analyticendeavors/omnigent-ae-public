@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:47:34 -0800
+Subject: [PATCH 455/465] [ae-patch] Fix the review findings on 0454 AI
+ approval summaries
+
+---
+ web/src/components/blocks/AeApprovalSummary.tsx     | 13 ++++++++++---
+ .../components/blocks/AeApprovalSummaryAi.test.tsx  | 12 ++++++++++++
+ web/src/hooks/useAeAiSummary.test.tsx               | 11 +++++++++++
+ web/src/hooks/useAeAiSummary.ts                     |  2 ++
+ 4 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index eb1719738a145f60248179a60afc39c7f4a6ce3d..b965236f686441a70792ed9bf5b71d9ed2468d8d 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -66,9 +66,15 @@ export function AeApprovalSummary({
+       {peek}
+     </code>
+   ) : null;
++  // On a destructive card the derived line stays the main line and the AI sentence sits under
++  // it, muted: a sentence steered by crafted arguments must not lead on the red card.
++  const aiFirst = risk !== "destructive";
+   const aiLine = aiText ? (
+     <span className="flex flex-col" data-testid="approval-ai-summary">
+-      <span className="text-base text-foreground" data-testid="approval-ai-text">
++      <span
++        className={aiFirst ? "text-base text-foreground" : "text-sm text-muted-foreground"}
++        data-testid="approval-ai-text"
++      >
+         {scrub(aiText)}
+       </span>
+       <span className="text-xs text-muted-foreground">AI summary</span>
+@@ -186,16 +192,17 @@ export function AeApprovalSummary({
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+         {requester}
+-        {aiLine}
++        {aiFirst && aiLine}
+         <span
+           className={cn(
+-            aiText ? "text-sm text-muted-foreground" : "text-base text-foreground",
++            aiText && aiFirst ? "text-sm text-muted-foreground" : "text-base text-foreground",
+             summary.fullMessage && "truncate",
+           )}
+           data-testid="approval-summary-text"
+         >
+           {text}
+         </span>
++        {!aiFirst && aiLine}
+         {summary.fullMessage && <AeClampedMessage message={summary.fullMessage} />}
+         {agentLine}
+         {peekLine}
+diff --git a/web/src/components/blocks/AeApprovalSummaryAi.test.tsx b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+index 6b291338b5169fd5a1601011994bc8947b65b5d9..01b4df406fc2722e97682e349b637c4a222fea15 100644
+--- a/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+@@ -56,6 +56,18 @@ describe("AI summary on an approval card", () => {
+     expect(screen.getByTestId("approval-summary-text").textContent).toBe("Run a command");
+   });
+ 
++  it("keeps the derived line first on a destructive card, with the AI line muted under it", async () => {
++    mocks.fetch.mockImplementation(async () => json({ text: "Tidies the build folder." }));
++    renderCard(`Bash(${JSON.stringify({ command: "rm -rf build" })})`);
++    await waitFor(() => expect(screen.getByTestId("approval-ai-text")).toBeDefined());
++    const derivedLine = screen.getByTestId("approval-summary-text");
++    const ai = screen.getByTestId("approval-ai-summary");
++    expect(derivedLine.className).toContain("text-foreground");
++    expect(derivedLine.compareDocumentPosition(ai) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(screen.getByTestId("approval-ai-text").className).toContain("text-muted-foreground");
++    expect(screen.getByText("AI summary")).toBeDefined();
++  });
++
+   it("scrubs a secret-shaped AI reply", async () => {
+     mocks.fetch.mockResolvedValue(json({ text: "Sends ghp_abcdefgh12345678 to the host." }));
+     renderCard(derived);
+diff --git a/web/src/hooks/useAeAiSummary.test.tsx b/web/src/hooks/useAeAiSummary.test.tsx
+index ef1d760cdf5a2590f84f310416926b1703271768..40517ee09064d57189835e89a19743204f46fe2c 100644
+--- a/web/src/hooks/useAeAiSummary.test.tsx
++++ b/web/src/hooks/useAeAiSummary.test.tsx
+@@ -74,6 +74,17 @@ describe("useAeAiSummary", () => {
+     expect(mocks.fetch).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("does not ask again when a failed card remounts", async () => {
++    mocks.fetch.mockImplementation(async () => json({ error: "down" }, 503));
++    const first = renderHook(() => useAeAiSummary(summary()), { wrapper });
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
++    await tick();
++    first.unmount();
++    renderHook(() => useAeAiSummary(summary()), { wrapper });
++    await tick();
++    expect(mocks.fetch).toHaveBeenCalledTimes(1);
++  });
++
+   it("never calls the service for an agent-written line", async () => {
+     const { result } = renderHook(() => useAeAiSummary(summary({ source: "agent" })), { wrapper });
+     await tick();
+diff --git a/web/src/hooks/useAeAiSummary.ts b/web/src/hooks/useAeAiSummary.ts
+index 154fba5140e06c784f89a9612457b83bc6318aaf..ce16b25b745d375be2106423d07aae6ff4af9533 100644
+--- a/web/src/hooks/useAeAiSummary.ts
++++ b/web/src/hooks/useAeAiSummary.ts
+@@ -76,6 +76,8 @@ export function useAeAiSummary(summary: ApprovalSummary): string | null {
+       gcTime: 10 * 60 * 1000,
+       retry: false,
+       refetchOnWindowFocus: false,
++      // A failed ask is not repeated when the card remounts (a scroll, a tab switch).
++      retryOnMount: false,
+     },
+     client,
+   );

@@ -43,6 +43,7 @@ EXPECTED = [
     ),
     SeedPolicy("ae_rabbit_hole", RABBIT_HOLE, {"hours": 4, "turns": 60}),
     SeedPolicy("ae_observer_fallback", "ae_omni_policies.observer.observe", None),
+    SeedPolicy("ae_deploy_wrapup", "ae_omni_policies.deploy_wrapup.wrapup_note", None),
     SeedPolicy("ae_voice_style", "ae_omni_policies.voice.voice_style", None),
 ]
 
@@ -82,7 +83,7 @@ def test_the_server_config_seed_passes_the_create_checks() -> None:
 
 def test_an_empty_store_gets_the_seed_in_config_order(store: SqlAlchemyPolicyStore) -> None:
     ids = seed_policies(store, _server_config(), MODULES)
-    assert len(ids) == 6
+    assert len(ids) == 7
     assert _rows(store) == EXPECTED
     assert [p.id for p in store.list_defaults()] == ids
     assert all(p.enabled and p.type == "python" for p in store.list_defaults())
@@ -98,7 +99,7 @@ def test_a_global_policy_with_another_handler_does_not_block_the_seed(
     store: SqlAlchemyPolicyStore,
 ) -> None:
     _add(store, "made_on_the_page", "omnigent.policies.builtins.safety.ask_on_os_tools", "a")
-    assert len(seed_policies(store, _server_config(), MODULES)) == 6
+    assert len(seed_policies(store, _server_config(), MODULES)) == 7
     rows = _rows(store)
     assert (
         SeedPolicy("made_on_the_page", "omnigent.policies.builtins.safety.ask_on_os_tools", None)
@@ -138,7 +139,7 @@ def test_deleting_every_seeded_policy_brings_the_seed_back(store: SqlAlchemyPoli
     seed_policies(store, _server_config(), MODULES)
     for policy in store.list_defaults():
         store.delete_default(policy.id)
-    assert len(seed_policies(store, _server_config(), MODULES)) == 6
+    assert len(seed_policies(store, _server_config(), MODULES)) == 7
     assert _rows(store) == EXPECTED
 
 
@@ -181,7 +182,7 @@ def test_a_failed_insert_leaves_no_partial_seed(
         seed_policies(store, _server_config(), MODULES)
     assert store.list_defaults() == []
     monkeypatch.undo()
-    assert len(seed_policies(store, _server_config(), MODULES)) == 6
+    assert len(seed_policies(store, _server_config(), MODULES)) == 7
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:35:40 -0800
+Subject: [PATCH 454/465] [ae-patch] Show an AI plain-English summary line
+ above the derived line on approval cards
+
+---
+ .../components/blocks/AeApprovalSummary.tsx   | 29 +++++-
+ .../blocks/AeApprovalSummaryAi.test.tsx       | 85 +++++++++++++++++
+ web/src/hooks/useAeAiSummary.test.tsx         | 95 +++++++++++++++++++
+ web/src/hooks/useAeAiSummary.ts               | 83 ++++++++++++++++
+ 4 files changed, 289 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+ create mode 100644 web/src/hooks/useAeAiSummary.test.tsx
+ create mode 100644 web/src/hooks/useAeAiSummary.ts
+
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 4d28c748bd95a0c8c577d27505510bb447fbda7b..eb1719738a145f60248179a60afc39c7f4a6ce3d 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -12,6 +12,8 @@ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+ import { Button } from "@/components/ui/button";
+ import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
++import { scrub } from "@/lib/aeApprovalSummaryTools";
++import { useAeAiSummary } from "@/hooks/useAeAiSummary";
+ import { cn } from "@/lib/utils";
+ import { AeApprovalPreview } from "./AeApprovalPreview";
+ import { AeClampedMessage } from "./AeClampedMessage";
+@@ -49,6 +51,9 @@ export function AeApprovalSummary({
+   const { risk, kind, text, cwd, code, danger, truncated } = summary;
+   const [moreOpen, setMoreOpen] = useState(false);
+   const moreId = useId();
++  // Haiku's plain-English rewrite of a line no agent wrote. It leads; the derived line stays
++  // visible under it, so a line steered by crafted arguments is never the only description.
++  const aiText = useAeAiSummary(summary);
+   const isEdit = kind === "edit";
+   // The first line of the command stays visible, so the agent's own words are never the only
+   // thing on a card whose code is folded.
+@@ -61,6 +66,14 @@ export function AeApprovalSummary({
+       {peek}
+     </code>
+   ) : null;
++  const aiLine = aiText ? (
++    <span className="flex flex-col" data-testid="approval-ai-summary">
++      <span className="text-base text-foreground" data-testid="approval-ai-text">
++        {scrub(aiText)}
++      </span>
++      <span className="text-xs text-muted-foreground">AI summary</span>
++    </span>
++  ) : null;
+   const agentLine = summary.agentText ? (
+     <span className="text-sm text-muted-foreground" data-testid="approval-agent-says">
+       Agent says: {summary.agentText}
+@@ -87,8 +100,14 @@ export function AeApprovalSummary({
+         {requester}
+         <div className="flex flex-wrap items-center gap-2">
+           <span aria-hidden className="size-2 shrink-0 rounded-full bg-success" />
+-          <span className="min-w-0 flex-1 text-ui" data-testid="approval-summary-text">
+-            {text}
++          <span className="flex min-w-0 flex-1 flex-col">
++            {aiLine}
++            <span
++              className={cn("text-ui", aiText && "text-sm text-muted-foreground")}
++              data-testid="approval-summary-text"
++            >
++              {text}
++            </span>
+           </span>
+           <Button
+             size="sm"
+@@ -167,8 +186,12 @@ export function AeApprovalSummary({
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+         {requester}
++        {aiLine}
+         <span
+-          className={cn("text-base text-foreground", summary.fullMessage && "truncate")}
++          className={cn(
++            aiText ? "text-sm text-muted-foreground" : "text-base text-foreground",
++            summary.fullMessage && "truncate",
++          )}
+           data-testid="approval-summary-text"
+         >
+           {text}
+diff --git a/web/src/components/blocks/AeApprovalSummaryAi.test.tsx b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b291338b5169fd5a1601011994bc8947b65b5d9
+--- /dev/null
++++ b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+@@ -0,0 +1,85 @@
++// The card's AI summary line: leads with a label, never replaces the derived line, is scrubbed,
++// and a failed or absent answer keeps today's card (omnigent-ae, 2026-11-27).
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { render, screen, waitFor } from "@testing-library/react";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", async (orig) => ({
++  ...(await orig<Record<string, unknown>>()),
++  authenticatedFetch: mocks.fetch,
++}));
++
++import { ApprovalCard } from "./ApprovalCard";
++
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++function renderCard(contentPreview: string, status: "pending" | "responded" = "pending") {
++  const client = new QueryClient();
++  render(
++    <QueryClientProvider client={client}>
++      <ApprovalCard
++        elicitationId="elic_ai"
++        message="Claude wants to call **Bash**"
++        phase="pre_tool_use"
++        policyName="claude_native_permission"
++        contentPreview={contentPreview}
++        requestedSchema={{}}
++        status={status}
++        response={status === "responded" ? { action: "accept" } : null}
++      />
++    </QueryClientProvider>,
++  );
++}
++
++const derived = `Bash(${JSON.stringify({ command: "pnpm install" })})`;
++const agentWritten = `Bash(${JSON.stringify({ command: "pnpm install", description: "Install packages" })})`;
++
++const tick = () =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, 20);
++  });
++
++beforeEach(() => mocks.fetch.mockReset());
++
++describe("AI summary on an approval card", () => {
++  it("shows the AI line with its label and keeps the derived line under it", async () => {
++    mocks.fetch.mockResolvedValue(json({ text: "Installs the project's packages." }));
++    renderCard(derived);
++    await waitFor(() => expect(screen.getByTestId("approval-ai-text")).toBeDefined());
++    expect(screen.getByTestId("approval-ai-text").textContent).toBe(
++      "Installs the project's packages.",
++    );
++    expect(screen.getByText("AI summary")).toBeDefined();
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Run a command");
++  });
++
++  it("scrubs a secret-shaped AI reply", async () => {
++    mocks.fetch.mockResolvedValue(json({ text: "Sends ghp_abcdefgh12345678 to the host." }));
++    renderCard(derived);
++    await waitFor(() => expect(screen.getByTestId("approval-ai-text")).toBeDefined());
++    expect(screen.getByTestId("approval-ai-text").textContent).toBe(
++      "Sends [redacted] to the host.",
++    );
++  });
++
++  it("keeps today's card on a 503", async () => {
++    mocks.fetch.mockResolvedValue(json({ error: "not set up" }, 503));
++    renderCard(derived);
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
++    await tick();
++    expect(screen.queryByTestId("approval-ai-summary")).toBeNull();
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Run a command");
++  });
++
++  it("never asks for the agent's own summary or a responded card", async () => {
++    renderCard(agentWritten);
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Install packages");
++    expect(screen.queryByTestId("approval-ai-summary")).toBeNull();
++    renderCard(derived, "responded");
++    await tick();
++    expect(mocks.fetch).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/hooks/useAeAiSummary.test.tsx b/web/src/hooks/useAeAiSummary.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef1d760cdf5a2590f84f310416926b1703271768
+--- /dev/null
++++ b/web/src/hooks/useAeAiSummary.test.tsx
+@@ -0,0 +1,95 @@
++// The AI summary hook: asks once for a derived or generic pending card, never for the
++// agent's own line, and fails quiet (omnigent-ae, 2026-11-27).
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { renderHook, waitFor } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
++import { aeAiSummaryBody, useAeAiSummary } from "./useAeAiSummary";
++
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++const summary = (over: Partial<ApprovalSummary> = {}): ApprovalSummary => ({
++  text: "Run pnpm install",
++  source: "derived",
++  risk: "write",
++  kind: "command",
++  code: "pnpm install --token=abc123secret",
++  ...over,
++});
++
++const tick = () =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, 20);
++  });
++
++let client: QueryClient;
++beforeEach(() => {
++  client = new QueryClient();
++  mocks.fetch.mockReset();
++});
++
++function wrapper({ children }: { children: ReactNode }) {
++  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
++}
++
++describe("aeAiSummaryBody", () => {
++  it("is null for the agent's own line and scrubbed and capped otherwise", () => {
++    expect(aeAiSummaryBody(summary({ source: "agent" }))).toBeNull();
++    const body = aeAiSummaryBody(summary({ code: `key=sk-abcdef123456 ${"x".repeat(3000)}` }));
++    expect(body?.tool).toBe("Run a command");
++    expect(body?.args).not.toContain("sk-abcdef123456");
++    expect(body?.args.length).toBeLessThanOrEqual(2000);
++  });
++});
++
++describe("useAeAiSummary", () => {
++  it("posts the card once and returns the sentence for derived and generic lines", async () => {
++    mocks.fetch.mockImplementation(async () => json({ text: "Installs the project's packages." }));
++    const derived = renderHook(() => useAeAiSummary(summary({ source: "derived" })), { wrapper });
++    await waitFor(() => expect(derived.result.current).toBe("Installs the project's packages."));
++    const generic = renderHook(() => useAeAiSummary(summary({ source: "generic", text: "g" })), {
++      wrapper,
++    });
++    await waitFor(() => expect(generic.result.current).toBe("Installs the project's packages."));
++    expect(mocks.fetch).toHaveBeenCalledTimes(2);
++    const [url, init] = mocks.fetch.mock.calls[0] as [string, RequestInit];
++    expect(url).toBe("/v1/ae/approval-summary");
++    expect(init.method).toBe("POST");
++    expect(JSON.parse(init.body as string).args).not.toContain("abc123secret");
++  });
++
++  it("asks once for a repeated render of the same card", async () => {
++    mocks.fetch.mockResolvedValue(json({ text: "Installs packages." }));
++    const first = renderHook(() => useAeAiSummary(summary()), { wrapper });
++    await waitFor(() => expect(first.result.current).toBe("Installs packages."));
++    const second = renderHook(() => useAeAiSummary(summary()), { wrapper });
++    expect(second.result.current).toBe("Installs packages.");
++    expect(mocks.fetch).toHaveBeenCalledTimes(1);
++  });
++
++  it("never calls the service for an agent-written line", async () => {
++    const { result } = renderHook(() => useAeAiSummary(summary({ source: "agent" })), { wrapper });
++    await tick();
++    expect(result.current).toBeNull();
++    expect(mocks.fetch).not.toHaveBeenCalled();
++  });
++
++  it("stays null on a 503 without retrying, and with no provider", async () => {
++    mocks.fetch.mockResolvedValue(json({ error: "not set up" }, 503));
++    const { result } = renderHook(() => useAeAiSummary(summary()), { wrapper });
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
++    await tick();
++    expect(result.current).toBeNull();
++    expect(mocks.fetch).toHaveBeenCalledTimes(1);
++    const bare = renderHook(() => useAeAiSummary(summary({ text: "other" })));
++    expect(bare.result.current).toBeNull();
++    expect(mocks.fetch).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/web/src/hooks/useAeAiSummary.ts b/web/src/hooks/useAeAiSummary.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..154fba5140e06c784f89a9612457b83bc6318aaf
+--- /dev/null
++++ b/web/src/hooks/useAeAiSummary.ts
+@@ -0,0 +1,83 @@
++// A plain-English line for an approval card whose summary no agent wrote (omnigent-ae,
++// 2026-11-27). `POST /v1/ae/approval-summary` has Haiku rewrite the derived line, and the card
++// shows the answer above it. Fires once per distinct card body, only for source "derived" or
++// "generic" (the agent's own words never call the model), and fails quiet: a 503, a timeout or
++// a missing service leaves today's card.
++
++import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
++import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
++import { scrub } from "@/lib/aeApprovalSummaryTools";
++import { authenticatedFetch } from "@/lib/identity";
++
++const MAX_TOOL = 120;
++const MAX_LINE = 300;
++const MAX_ARGS = 2000;
++const TIMEOUT_MS = 20_000;
++
++export interface AeAiSummaryBody {
++  tool: string;
++  line: string;
++  args: string;
++}
++
++/** The request for a card, or null when the card must not call the model. */
++export function aeAiSummaryBody(summary: ApprovalSummary): AeAiSummaryBody | null {
++  if (summary.source === "agent") return null;
++  const tool = scrub(
++    summary.title ??
++      (summary.kind === "edit"
++        ? "Edit a file"
++        : summary.kind === "tool"
++          ? "Tool request"
++          : "Run a command"),
++  ).slice(0, MAX_TOOL);
++  return {
++    tool,
++    line: scrub(summary.text).slice(0, MAX_LINE),
++    args: scrub(summary.code ?? "").slice(0, MAX_ARGS),
++  };
++}
++
++async function fetchSummary(body: AeAiSummaryBody): Promise<string | null> {
++  const res = await authenticatedFetch("/v1/ae/approval-summary", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++    signal: AbortSignal.timeout(TIMEOUT_MS),
++  });
++  if (!res.ok) throw new Error(`POST /v1/ae/approval-summary answered ${res.status}`);
++  const text = ((await res.json()) as { text?: unknown } | null)?.text;
++  return typeof text === "string" && text.trim() ? text.trim() : null;
++}
++
++// A card rendered with no QueryClientProvider (a test, a bare preview) keeps today's card:
++// the hook runs a disabled query on this client instead of throwing.
++const NO_PROVIDER_CLIENT = new QueryClient();
++
++function useOptionalQueryClient(): QueryClient {
++  try {
++    return useQueryClient();
++  } catch {
++    return NO_PROVIDER_CLIENT;
++  }
++}
++
++/** The AI sentence for a pending card's summary, or null while it loads, fails or is not asked for. */
++export function useAeAiSummary(summary: ApprovalSummary): string | null {
++  const body = aeAiSummaryBody(summary);
++  const client = useOptionalQueryClient();
++  const query = useQuery(
++    {
++      // The body is the key: the same card text is asked once, and a changed preview asks again.
++      queryKey: ["ae", "approval-summary", body],
++      queryFn: () => fetchSummary(body as AeAiSummaryBody),
++      enabled: body !== null && client !== NO_PROVIDER_CLIENT,
++      staleTime: Infinity,
++      gcTime: 10 * 60 * 1000,
++      retry: false,
++      refetchOnWindowFocus: false,
++    },
++    client,
++  );
++  return body ? (query.data ?? null) : null;
++}

@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:40:02 -0800
+Subject: [PATCH 456/465] [ae-patch] Fold the waiting row's shell chips to
+ three with a +N more toggle and merge identical wait loops with a count
+
+---
+ web/src/components/AeSessionActivity.test.tsx | 61 ++++++++++++++++
+ web/src/components/AeSessionActivity.tsx      | 13 +++-
+ web/src/components/AeShellChips.tsx           | 73 +++++++++++++++++++
+ web/src/lib/aeShellChipGroups.test.ts         | 46 ++++++++++++
+ web/src/lib/aeShellChipGroups.ts              | 50 +++++++++++++
+ 5 files changed, 239 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/AeShellChips.tsx
+ create mode 100644 web/src/lib/aeShellChipGroups.test.ts
+ create mode 100644 web/src/lib/aeShellChipGroups.ts
+
+diff --git a/web/src/components/AeSessionActivity.test.tsx b/web/src/components/AeSessionActivity.test.tsx
+index 66d447d1a81cff0c966104d4553e362b5534b1ea..82dba77455d31ca86892fcf64974c1098292769b 100644
+--- a/web/src/components/AeSessionActivity.test.tsx
++++ b/web/src/components/AeSessionActivity.test.tsx
+@@ -362,6 +362,67 @@ describe("chat status line", () => {
+     expect(screen.queryByTestId("background-task-pill")).toBeNull();
+   });
+ 
++  it("folds many shells: three chips, a +N more toggle, merged duplicates", () => {
++    const loop = (id: string, tail: string) => ({
++      id,
++      command: `until [ -z "$(pgrep -f 'scripts/fit-check.mjs')" ]; do sleep 5; done; ${tail}`,
++    });
++    const tasks = [
++      loop("w1", "a"),
++      loop("w2", "b"),
++      loop("w3", "c"),
++      loop("w4", "d"),
++      ...Array.from({ length: 11 }, (_, i) => ({ id: `s${i}`, command: `sleep ${i + 1}` })),
++    ];
++    setup(
++      {
++        sessionStatus: "idle",
++        lastEventAt: NOW - 120_000,
++        backgroundTaskCount: 15,
++        backgroundTasks: tasks,
++      },
++      {
++        children: [
++          child("c1", "Build rail container", NOW / 1000 - 480),
++          child("c2", "Build popover", NOW / 1000 - 360),
++        ],
++      },
++    );
++    wrap(<AeSessionActivityLine showsWorking />);
++    expect(screen.getByTestId("ae-activity-line")).toHaveTextContent(
++      "Waiting on 2 agents and 15 background shells",
++    );
++    expect(screen.getAllByTestId("ae-activity-agent-chip")).toHaveLength(2);
++    // 12 groups: the 4 loops merge, 11 distinct sleeps.
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
++    expect(screen.getByTestId("ae-activity-shell-count")).toHaveTextContent("×4");
++    const more = screen.getByTestId("ae-activity-shell-more");
++    expect(more).toHaveTextContent("+9 more");
++    expect(more).toHaveAttribute("aria-expanded", "false");
++    fireEvent.click(more);
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(12);
++    expect(more).toHaveTextContent("Show less");
++    expect(more).toHaveAttribute("aria-expanded", "true");
++    fireEvent.click(more);
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
++  });
++
++  it("lists every member of a merged shell chip in its popover", () => {
++    const loop = (id: string, tail: string) => ({
++      id,
++      command: `until [ -f x ]; do sleep 5; done; ${tail}`,
++    });
++    setup({
++      backgroundTaskCount: 2,
++      backgroundTasks: [loop("w1", "echo first"), loop("w2", "echo second")],
++    });
++    wrap(<AeSessionActivityLine showsWorking />);
++    fireEvent.click(screen.getByTestId("ae-activity-shell-chip"));
++    const members = screen.getByTestId("ae-activity-shell-members");
++    expect(members).toHaveTextContent("echo first");
++    expect(members).toHaveTextContent("echo second");
++  });
++
+   it("opens a shell chip's details", () => {
+     setup({
+       backgroundTaskCount: 1,
+diff --git a/web/src/components/AeSessionActivity.tsx b/web/src/components/AeSessionActivity.tsx
+index 9bf48db0893e979f623b5c3540d529617518af2d..4417e0d911a67c1cec8b28b507811f767355a6c7 100644
+--- a/web/src/components/AeSessionActivity.tsx
++++ b/web/src/components/AeSessionActivity.tsx
+@@ -36,6 +36,7 @@ import {
+   aeShowsNoOutputHint,
+   type AeSessionProgress,
+ } from "@/lib/aeSessionProgress";
++import { AeShellChips, AeShellCountBadge, AeShellGroupMembers } from "@/components/AeShellChips";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+ import type { BackgroundTaskInfo } from "@/lib/types";
+@@ -278,8 +279,9 @@ function shellLabel(task: BackgroundTaskInfo): string {
+ }
+ 
+ /** A shell chip opens the full description and command, as the composer pill did. */
+-function ShellChip({ task }: { task: BackgroundTaskInfo }) {
++function ShellChip({ task, group }: { task: BackgroundTaskInfo; group?: BackgroundTaskInfo[] }) {
+   const label = shellLabel(task);
++  const count = group?.length ?? 1;
+   const command = task.command?.trim();
+   return (
+     <Popover modal={false}>
+@@ -291,6 +293,7 @@ function ShellChip({ task }: { task: BackgroundTaskInfo }) {
+         >
+           <AeTablerSvg node={AE_ACTIVITY_ICONS.terminal} className="size-3.5 shrink-0" />
+           <span className="truncate">{label}</span>
++          {count > 1 && <AeShellCountBadge count={count} />}
+         </button>
+       </PopoverTrigger>
+       <PopoverContent
+@@ -307,6 +310,7 @@ function ShellChip({ task }: { task: BackgroundTaskInfo }) {
+             </span>
+           )}
+           {task.status && <span className="text-xs text-muted-foreground">{task.status}</span>}
++          {group && group.length > 1 && <AeShellGroupMembers tasks={group} />}
+         </div>
+       </PopoverContent>
+     </Popover>
+@@ -416,9 +420,10 @@ export function AeSessionActivityLine({ showsWorking }: { showsWorking: boolean
+             {data.agents.map((agent) => (
+               <AgentChip key={agent.id} agent={agent} now={now} />
+             ))}
+-            {data.shells.map((task, i) => (
+-              <ShellChip key={task.id ?? `shell-${i}`} task={task} />
+-            ))}
++            <AeShellChips
++              shells={data.shells}
++              renderChip={(task, group) => <ShellChip task={task} group={group} />}
++            />
+           </div>
+         )}
+       </StatusRow>
+diff --git a/web/src/components/AeShellChips.tsx b/web/src/components/AeShellChips.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..17617694d0b0f3aaef661068558a6c5b4ab87166
+--- /dev/null
++++ b/web/src/components/AeShellChips.tsx
+@@ -0,0 +1,73 @@
++// The waiting row's shell chips: identical wait loops merge into one chip with a
++// count, and more than three groups fold behind a "+N more" toggle.
++
++import { useId, useState, type ReactElement } from "react";
++import { AE_SHELL_GROUPS_VISIBLE, aeGroupShells, aeShellLabel } from "@/lib/aeShellChipGroups";
++import type { BackgroundTaskInfo } from "@/lib/types";
++
++export function AeShellCountBadge({ count }: { count: number }) {
++  return (
++    <span
++      data-testid="ae-activity-shell-count"
++      className="shrink-0 rounded bg-muted px-1 text-[0.65rem] font-medium tabular-nums text-muted-foreground"
++    >
++      ×{count}
++    </span>
++  );
++}
++
++/** Every member command of a merged group, scrollable. */
++export function AeShellGroupMembers({ tasks }: { tasks: BackgroundTaskInfo[] }) {
++  return (
++    <ul
++      data-testid="ae-activity-shell-members"
++      className="mt-1 flex max-h-48 flex-col gap-1 overflow-y-auto border-t border-border pt-1"
++    >
++      {tasks.map((t, i) => (
++        <li
++          key={t.id ?? `member-${i}`}
++          className="whitespace-pre-wrap font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"
++        >
++          {t.command?.trim() || aeShellLabel(t)}
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++export function AeShellChips({
++  shells,
++  renderChip,
++}: {
++  shells: BackgroundTaskInfo[];
++  renderChip: (first: BackgroundTaskInfo, group: BackgroundTaskInfo[]) => ReactElement;
++}) {
++  const [expanded, setExpanded] = useState(false);
++  const listId = useId();
++  const groups = aeGroupShells(shells);
++  const hidden = Math.max(0, groups.length - AE_SHELL_GROUPS_VISIBLE);
++  const shown = expanded ? groups : groups.slice(0, AE_SHELL_GROUPS_VISIBLE);
++  return (
++    <>
++      <div id={listId} className="contents">
++        {shown.map((g) => (
++          <span key={g.key} className="contents">
++            {renderChip(g.tasks[0], g.tasks)}
++          </span>
++        ))}
++      </div>
++      {hidden > 0 && (
++        <button
++          type="button"
++          data-testid="ae-activity-shell-more"
++          aria-expanded={expanded}
++          aria-controls={listId}
++          onClick={() => setExpanded((v) => !v)}
++          className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted"
++        >
++          {expanded ? "Show less" : `+${hidden} more`}
++        </button>
++      )}
++    </>
++  );
++}
+diff --git a/web/src/lib/aeShellChipGroups.test.ts b/web/src/lib/aeShellChipGroups.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bdb47a2535870730ebc2433d44a3a40bd4af741
+--- /dev/null
++++ b/web/src/lib/aeShellChipGroups.test.ts
+@@ -0,0 +1,46 @@
++import { describe, expect, it } from "vitest";
++import { aeGroupShells } from "./aeShellChipGroups";
++
++const loop = (tail: string) => ({
++  command: `until [ -z "$(pgrep -f 'scripts/fit-check.mjs')" ]; do sleep 5; done; ${tail}`,
++});
++
++describe("aeGroupShells", () => {
++  it("returns no groups for no shells", () => {
++    expect(aeGroupShells([])).toEqual([]);
++  });
++
++  it("merges wait loops that differ only after the wait", () => {
++    const groups = aeGroupShells([
++      { id: "a", ...loop("echo one") },
++      { id: "b", ...loop("echo two") },
++      { id: "c", command: "gh pr checks 1 --watch" },
++      { id: "d", ...loop("pnpm test") },
++      { id: "e", ...loop("echo   one") },
++    ]);
++    expect(groups.map((g) => g.count)).toEqual([4, 1]);
++    expect(groups[0].tasks.map((t) => t.id)).toEqual(["a", "b", "d", "e"]);
++  });
++
++  it("keeps different commands apart, in first-seen order", () => {
++    const groups = aeGroupShells([{ command: "sleep 1" }, { command: "sleep 2" }]);
++    expect(groups.map((g) => g.key)).toEqual(["sleep 1", "sleep 2"]);
++  });
++
++  it("lets the description win over the command", () => {
++    const groups = aeGroupShells([
++      { description: "Wait for CI", command: "sleep 1" },
++      { description: "Wait for CI", command: "sleep 2" },
++      { command: "sleep 1" },
++    ]);
++    expect(groups.map((g) => g.count)).toEqual([2, 1]);
++  });
++
++  it("does not merge wait loops with different conditions", () => {
++    const groups = aeGroupShells([
++      { command: "until [ -f a ]; do sleep 5; done" },
++      { command: "until [ -f b ]; do sleep 5; done" },
++    ]);
++    expect(groups).toHaveLength(2);
++  });
++});
+diff --git a/web/src/lib/aeShellChipGroups.ts b/web/src/lib/aeShellChipGroups.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a9efdde2f9a91ba9c2c1270bc04e4c3f5c74cce
+--- /dev/null
++++ b/web/src/lib/aeShellChipGroups.ts
+@@ -0,0 +1,50 @@
++// Groups the waiting row's background shells so identical wait loops read as
++// one chip with a count. Conservative on purpose: when in doubt, do not merge.
++
++import type { BackgroundTaskInfo } from "@/lib/types";
++
++export interface AeShellChipGroup {
++  key: string;
++  tasks: BackgroundTaskInfo[];
++  count: number;
++}
++
++/** Shell groups shown before the "+N more" toggle. */
++export const AE_SHELL_GROUPS_VISIBLE = 3;
++
++/** The text a shell chip shows: description, else command, else a fixed label. */
++export function aeShellLabel(task: BackgroundTaskInfo): string {
++  return task.description?.trim() || task.command?.trim() || "Background shell";
++}
++
++const WAIT_LOOP_START = /^(?:until |while |timeout\s+\d+\s+bash\s+-c\s+'while)/;
++
++/**
++ * Whitespace-collapsed label; a wait loop (`until`, `while`, `timeout N bash -c
++ * 'while`) compares on its condition, the text before the first `; do `, so
++ * loops that differ only in what follows the wait still match.
++ */
++export function aeShellGroupKey(task: BackgroundTaskInfo): string {
++  const text = aeShellLabel(task).replace(/\s+/g, " ");
++  if (!task.description?.trim() && WAIT_LOOP_START.test(text)) {
++    const cut = text.indexOf("; do ");
++    if (cut > 0) return text.slice(0, cut);
++  }
++  return text;
++}
++
++/** Groups in first-seen order. */
++export function aeGroupShells(shells: BackgroundTaskInfo[]): AeShellChipGroup[] {
++  const groups = new Map<string, AeShellChipGroup>();
++  for (const task of shells) {
++    const key = aeShellGroupKey(task);
++    const group = groups.get(key);
++    if (group) {
++      group.tasks.push(task);
++      group.count += 1;
++    } else {
++      groups.set(key, { key, tasks: [task], count: 1 });
++    }
++  }
++  return [...groups.values()];
++}

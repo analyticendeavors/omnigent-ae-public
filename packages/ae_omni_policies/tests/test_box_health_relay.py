@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 import pytest
 
-from ae_omni_policies import box_health, box_health_scan, omni
+from ae_omni_policies import box_cleanup, box_health, box_health_scan, omni
 from ae_omni_policies import box_health_relay as relay
 from ae_omni_policies.box_health_relay import RunResult, StreamResult
 
@@ -1204,6 +1204,40 @@ def test_old_container_folders_are_aged_with_the_one_fixed_rm_template(tmp_path:
     assert post.slow.cleanup.auto_aged[0].count == 2
     assert not [a for a in post.slow.cleanup.actions if a.owner == "UserB"]
     assert TOKENS[0] not in post.model_dump_json() and "cleanup" not in failed
+
+
+def test_the_last_sweep_record_rides_the_post_without_names(tmp_path: Path) -> None:
+    fake_tree(tmp_path)
+    settings = settings_for(tmp_path)
+    log = box_cleanup.sweep_log_path(settings.state_file)
+    none_post, _, _ = collect(tmp_path, FakeRunner(container_answers()))
+    assert none_post.slow.cleanup and none_post.slow.cleanup.last_sweep is None
+    done = box_cleanup.Outcome(removed=7, bytes_freed=4096, errors=["EACCES"])
+    done.skipped["recent"] += 2
+    assert box_cleanup.append_sweep_record(log, done, NOW)
+    post, _, _ = collect(tmp_path, FakeRunner(container_answers()))
+    sweep = post.slow.cleanup.last_sweep
+    assert sweep and (sweep.removed, sweep.bytes, sweep.skipped, sweep.failed) == (7, 4096, 2, 1)
+    assert TOKENS[0] not in post.model_dump_json()
+
+
+def test_a_damaged_sweep_log_is_no_line_and_no_failure(tmp_path: Path) -> None:
+    fake_tree(tmp_path)
+    settings = settings_for(tmp_path)
+    box_cleanup.sweep_log_path(settings.state_file).write_text("not json\n{\n")
+    post, _, failed = collect(tmp_path, FakeRunner(container_answers()))
+    assert post.slow.cleanup and post.slow.cleanup.last_sweep is None and "cleanup" not in failed
+
+
+def test_a_non_utf8_sweep_log_is_no_failure(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+    log = box_cleanup.sweep_log_path(settings.state_file)
+    log.write_bytes(b"\xff\n")
+    assert relay.read_last_sweep(settings) is None
+    done = box_cleanup.Outcome(removed=2)
+    assert box_cleanup.append_sweep_record(log, done, NOW)
+    last = relay.read_last_sweep(settings)
+    assert last is not None and last.removed == 2
 
 
 def test_with_cleanup_off_nothing_is_removed_and_no_button_is_offered(tmp_path: Path) -> None:

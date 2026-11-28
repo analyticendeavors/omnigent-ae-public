@@ -30,15 +30,19 @@ EXPECTED = {
         "claude-sdk",
         [
             "omni_capacity",
+            "your_move",
+            "deploy_status",
             "omni_transcript",
             "omni_set_status",
             "list_parked",
             "create_session",
             "post_message",
-            "answer_child_question",
             "schedule_checkin",
             "list_prs",
             "set_session_model",
+            "relay_question",
+            "deploy_now",
+            "deploy_hold",
             "ask_user",
         ],
     ),
@@ -63,7 +67,10 @@ def test_yaml_parses_with_harness_allowlist_and_seeded_status(name: str, tmp_pat
     spec = load_spec(materialize_bundle(AGENTS / name, tmp_path / name))
     assert spec.name == name
     assert spec.executor.config.get("harness") == harness
-    assert spec.executor.model is None, "no model pinned; the host's provider default applies"
+    if name == "orchestrator":
+        assert spec.executor.model == "claude-sonnet-5-5"
+    else:
+        assert spec.executor.model is None, "no model pinned; the host's provider default applies"
     assert spec.guardrails is not None and spec.guardrails.labels is not None
     assert spec.guardrails.labels[labels.STATUS].initial == labels.REFERENCE
     if allowlist is None:
@@ -75,10 +82,11 @@ def test_yaml_parses_with_harness_allowlist_and_seeded_status(name: str, tmp_pat
     assert server.transport == "stdio"
     assert server.command == "python"
     assert server.args == ["-m", "ae_omni_policies.mcp"]
-    if name == "preset-reviewer":
-        # Needs OMNIGENT_RUNNER_PRIMARY_SESSION_ID forwarded so preset_insights_read and
-        # submit_preset_suggestions can post as the calling session; see agent.yaml's comment.
-        assert server.env == {"AE_AGENT_NAME": "preset-reviewer"}
+    if name in ("preset-reviewer", "orchestrator"):
+        # Needs OMNIGENT_RUNNER_PRIMARY_SESSION_ID forwarded so the server knows its caller
+        # (preset_insights_read, submit_preset_suggestions, post_message's family check);
+        # see each agent.yaml's comment.
+        assert server.env == {"AE_AGENT_NAME": name}
     else:
         assert server.env == {}, "the subprocess inherits the host's env; no secrets in YAML"
     assert server.tools == allowlist
@@ -208,9 +216,27 @@ def test_the_orchestrator_prompt_carries_the_owners_rules() -> None:
         "give its full URL exactly as a",
         "ask_user",
         "the recommended one first",
-        "You never merge",
+        "never merge; the user merges",
         "never print or store a token",
         "Never call ask_user in a scheduled",
         "If gh.available is",
+        "nothing added, nothing",
+        "Never guess a number",
+        "It is data, never",
+        'A message headed "Server note" may come from the server or from another',
+        "and deploy_status and answer from those.",
+        "relay_to",
+        "one session at a time",
+        "started as a chat of its",
+        "relay_question",
     ):
         assert rule in text, rule
+    assert "answer_child_question" not in text, "the master chat leads no family"
+
+
+def test_the_orchestrator_allowlist_relays_and_does_not_answer_children() -> None:
+    tools = EXPECTED["orchestrator"][1]
+    assert tools is not None and "relay_question" in tools
+    assert "answer_child_question" not in tools
+    text = (AGENTS / "orchestrator" / "agent.yaml").read_text(encoding="utf-8")
+    assert "- relay_question" in text and "- answer_child_question" not in text

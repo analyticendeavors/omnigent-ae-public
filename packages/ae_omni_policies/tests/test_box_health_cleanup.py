@@ -54,7 +54,9 @@ def offers() -> list[OfferItem]:
     ]
 
 
-def make_post(at: datetime | None = None, enabled: bool = True) -> BoxHealthPost:
+def make_post(
+    at: datetime | None = None, enabled: bool = True, last_sweep: dict[str, Any] | None = None
+) -> BoxHealthPost:
     return BoxHealthPost(
         host="box-example",
         read_at=at or now(),
@@ -75,7 +77,9 @@ def make_post(at: datetime | None = None, enabled: bool = True) -> BoxHealthPost
                     ],
                 )
             ],
-            cleanup=Cleanup(enabled=enabled, actions=offers() if enabled else []),
+            cleanup=Cleanup(
+                enabled=enabled, actions=offers() if enabled else [], last_sweep=last_sweep
+            ),
         ),
     )
 
@@ -484,3 +488,33 @@ def test_a_count_of_one_reads_singular() -> None:
     assert box_health.counted(14_000, "item") == "14k items"
     assert box_health.counted(1, "/tmp entry", "/tmp entries") == "1 /tmp entry"
     assert box_health.counted(2, "/tmp entry", "/tmp entries") == "2 /tmp entries"
+
+
+SWEEP = {"at": "2026-11-28T06:17:00Z", "removed": 212, "bytes": 140_509_184, "skipped": 3}
+
+
+async def test_the_last_sweep_is_shown_when_posted_and_absent_otherwise(
+    client: httpx.AsyncClient, box_admin_b: None
+) -> None:
+    await seed(client)
+    view = (await client.get("/v1/ae/box-health", headers=ADMIN_B)).json()
+    assert "last_sweep" not in view["details"]["cleanup"]
+    await seed(client, last_sweep=SWEEP)
+    view = (await client.get("/v1/ae/box-health", headers=ADMIN_B)).json()
+    shown = view["details"]["cleanup"]["last_sweep"]
+    assert (shown["removed"], shown["bytes"], shown["failed"], shown["partial"]) == (
+        212,
+        140_509_184,
+        0,
+        False,
+    )
+
+
+async def test_a_post_with_no_sweep_field_or_a_null_one_still_validates(
+    client: httpx.AsyncClient, box_admin_b: None
+) -> None:
+    older = body()
+    older["slow"]["cleanup"].pop("last_sweep", None)
+    assert (await client.post("/v1/ae/box-health", json=older, headers=ADMIN_A)).status_code == 200
+    older["slow"]["cleanup"]["last_sweep"] = None
+    assert (await client.post("/v1/ae/box-health", json=older, headers=ADMIN_A)).status_code == 200

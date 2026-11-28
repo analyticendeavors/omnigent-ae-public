@@ -34,6 +34,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import itertools
 import json
 import logging
 import os
@@ -42,9 +43,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -78,7 +80,38 @@ REVIEW_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}-review\.[A-Za-z0-9]{6,}$")
 # six-character groups need a digit anywhere in the six, or a capital letter in positions 2 to
 # 6 (a capital in position 1 alone does not count, so media-Photos is kept), and tmp* needs a
 # digit (2026-11-05).
+#
+# 2026-11-25: 11 more shapes, from the ~11,000 old entries the card counted as "other" (tool
+# scratch folders: doodle-kit, stage-render, lightsync and the like). Their prefixes are generic
+# words a person could also pick, so their random part must also look random: it must switch
+# character class (lowercase, capital, digit; for the eight-character tempfile shape, letter and
+# non-letter) at least three times (``_mixed``). That refuses names a person types, in any case:
+# take01, Take01, Run001, Bob202, HTTPS1, 2026Q4, 202611, backup01, release1. Real random
+# suffixes pass about 72 percent of the time (six characters) and 59 percent (eight); the rest
+# are left to the Fix chat and systemd's 10-day rule, the price of never matching a typed name.
+# Not added: org.chromium.Chromium.*, whose folders look idle while a live browser still owns the
+# socket in them, and which ``prove_tree`` cannot tell apart from a dead one. The sweep timer
+# shares this table, so these shapes are also removed unattended every six hours; the first sweep
+# after deploy clears the backlog, up to MAX_ITEMS per run.
 _SUFFIX6 = r"(?=[A-Za-z0-9]{0,5}[0-9]|[A-Za-z0-9][A-Za-z0-9]{0,4}[A-Z])[A-Za-z0-9]{6}"
+_SUFFIX6_TIGHT = r"(?P<rand>[A-Za-z0-9]{6})"
+_TEMPFILE8 = r"(?P<rand>(?=[a-z0-9_]{0,7}[0-9])[a-z0-9_]{8})"
+MIXED_MIN_SWITCHES = 3
+
+
+def _char_class(char: str, *, eight: bool) -> str:
+    if eight:
+        return "letter" if char.isalpha() else "other"
+    return "lower" if char.islower() else "upper" if char.isupper() else "digit"
+
+
+def _mixed(rand: str) -> bool:
+    """Whether a random part switches character class often enough to be machine-made."""
+    eight = len(rand) == 8
+    kinds = [_char_class(c, eight=eight) for c in rand]
+    return sum(a != b for a, b in itertools.pairwise(kinds)) >= MIXED_MIN_SWITCHES
+
+
 LITTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sec-appr-*", re.compile(rf"^sec-appr-{_SUFFIX6}$")),
     ("sec-push-*", re.compile(rf"^sec-push-(?:get-)?{_SUFFIX6}$")),
@@ -89,6 +122,25 @@ LITTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("tmp*", re.compile(r"^tmp(?=[a-z0-9_]{0,7}[0-9])[a-z0-9_]{8}$")),
     ("omnigent-codex-skills-*", re.compile(rf"^omnigent-codex-skills-{_SUFFIX6}$")),
     ("omnigent-osenv-*", re.compile(rf"^omnigent-osenv-{_SUFFIX6}$")),
+    ("doodle-kit-bad-*", re.compile(rf"^doodle-kit-bad-{_SUFFIX6_TIGHT}\Z")),
+    ("doodle-kit-*", re.compile(rf"^doodle-kit-{_SUFFIX6_TIGHT}\Z")),
+    ("omnigent-navigation-test-*", re.compile(rf"^omnigent-navigation-test-{_SUFFIX6_TIGHT}\Z")),
+    ("stage-render-*", re.compile(rf"^stage-render-{_SUFFIX6_TIGHT}\Z")),
+    ("desk-reviewed-*", re.compile(rf"^desk-reviewed-{_SUFFIX6_TIGHT}\Z")),
+    ("omnigent-update-test-*", re.compile(rf"^omnigent-update-test-{_SUFFIX6_TIGHT}\Z")),
+    ("chrome-glob-*", re.compile(rf"^chrome-glob-{_SUFFIX6_TIGHT}\Z")),
+    ("lightsync-*", re.compile(rf"^lightsync-{_SUFFIX6_TIGHT}\Z")),
+    ("rotation-test-*", re.compile(rf"^rotation-test-{_SUFFIX6_TIGHT}\Z")),
+    ("wall-helper-tests-*", re.compile(rf"^wall-helper-tests-{_TEMPFILE8}\Z")),
+    ("omnigent-pytest-*", re.compile(rf"^omnigent-pytest-{_TEMPFILE8}\Z")),
+    ("wdbg-prof-*", re.compile(r"^wdbg-prof-[0-9a-f]{8,16}\Z")),
+    (
+        "wall<n>-db-test-*",
+        re.compile(r"^wall[0-9]{1,3}-db-test-[0-9a-f]{1,10}-[0-9a-f]{10,24}-[0-9]{1,3}\Z"),
+    ),
+    ("uv-setuptools-*.lock", re.compile(r"^uv-setuptools-[0-9a-f]{16}\.lock\Z")),
+    ("uv-*.lock", re.compile(r"^uv-[0-9a-f]{16}\.lock\Z")),
+    ("pi-usage-*.json", re.compile(r"^pi-usage-[0-9]{1,10}\.json\Z")),
     ("dotnet-diagnostic-*", re.compile(r"^dotnet-diagnostic-(?P<pid>[0-9]{1,10})-[0-9]+-socket$")),
     (
         "clr-debug-pipe-*",
@@ -101,6 +153,8 @@ def litter_group(name: str) -> tuple[str, re.Match[str]] | None:
     """The allowlisted group a top-level /tmp name belongs to; ``None`` when it matches none."""
     for group, pattern in LITTER_PATTERNS:
         if hit := pattern.match(name):
+            if "rand" in hit.groupdict() and not _mixed(hit.group("rand")):
+                return None
             return group, hit
     return None
 
@@ -540,6 +594,11 @@ def plan_tmp_litter(
                     plan.skipped["running"] += 1
                     continue
                 files, size = proof.files + 1, proof.bytes
+            elif in_use(entry.path, targets):
+                # An old lock or usage file a process still holds open: unlinking it would
+                # let another process create a new inode and bypass the lock.
+                plan.skipped["running"] += 1
+                continue
             plan.candidates.append(
                 Candidate(
                     path=entry.path,
@@ -731,6 +790,9 @@ class Remover:
                 now_info = os.stat(os.path.basename(path), dir_fd=parent_fd, follow_symlinks=False)
                 if (now_info.st_dev, now_info.st_ino) != (candidate.dev, candidate.ino):
                     outcome.skipped["changed"] += 1
+                    return False
+                if in_use(path, busy_targets(self._uid, self._proc)):
+                    outcome.skipped["running"] += 1
                     return False
                 os.unlink(os.path.basename(path), dir_fd=parent_fd)
             except FileNotFoundError:
@@ -1054,6 +1116,119 @@ def sweep(
     )
 
 
+SWEEP_LOG_NAME = "tmp-litter-sweep.jsonl"
+"""The sweep log sits next to the relay's state file (``AE_BOX_HEALTH_STATE_FILE``), in the
+user's state folder, so the unattended sweep and the relay of one user share it."""
+SWEEP_LOG_KEEP = 50
+"""Records kept; the oldest go first."""
+_SWEEP_KEYS = ("at", "removed", "bytes", "skipped", "failed")
+
+
+def sweep_log_path(state_file: Path) -> Path:
+    """Where the sweep log lives for the relay settings' *state_file*."""
+    return state_file.parent / SWEEP_LOG_NAME
+
+
+def sweep_record(outcome: Outcome, now: float) -> dict[str, int | bool]:
+    """One run as counts only: no file, folder or group name, and no error text."""
+    return {
+        "at": int(now),
+        "removed": int(outcome.removed),
+        "bytes": int(outcome.bytes_freed),
+        "skipped": int(sum(outcome.skipped.values())),
+        "failed": len(outcome.errors),
+        "partial": bool(outcome.partial),
+    }
+
+
+def read_sweep_log(path: Path) -> list[dict[str, int | bool]]:
+    """The records in *path*, oldest first; a missing, unreadable or damaged line is left out."""
+    try:
+        text = path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[dict[str, int | bool]] = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if not all(
+            isinstance(row.get(k), int) and not isinstance(row.get(k), bool) and row[k] >= 0
+            for k in _SWEEP_KEYS
+        ):
+            continue
+        out.append({**{k: row[k] for k in _SWEEP_KEYS}, "partial": row.get("partial") is True})
+    return out
+
+
+def last_sweep(path: Path) -> dict[str, int | bool] | None:
+    """The newest record, or ``None`` when there is none."""
+    rows = read_sweep_log(path)
+    return rows[-1] if rows else None
+
+
+SWEEP_LOCK_WAIT_S = 2.0
+"""The longest an append waits for another run's lock before it gives up."""
+
+
+@contextlib.contextmanager
+def _sweep_lock(path: Path) -> Iterator[bool]:
+    """An exclusive ``flock`` on the empty sibling ``<log>.lock``, tried without blocking for at
+    most :data:`SWEEP_LOCK_WAIT_S`. Yields ``False`` when it could not be taken."""
+    handle = None
+    held = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + SWEEP_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield held
+    finally:
+        if handle is not None:
+            if held:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(handle)
+
+
+def append_sweep_record(path: Path, outcome: Outcome, now: float) -> bool:
+    """Add one record and keep the last :data:`SWEEP_LOG_KEEP`, written whole to a temp file in
+    the same folder and renamed over the log, all under a lock so overlapping runs do not lose
+    a record. Never raises; ``False`` when it could not write (or the lock stayed taken), which
+    must not change the sweep's result."""
+    tmp = ""
+    try:
+        with _sweep_lock(path) as locked:
+            if not locked:
+                _logger.warning("sweep log not written (lock busy)")
+                return False
+            rows = [*read_sweep_log(path), sweep_record(outcome, now)][-SWEEP_LOG_KEEP:]
+            fd, tmp = tempfile.mkstemp(prefix=".sweep-log-", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            return True
+    except Exception as exc:  # noqa: BLE001 (a log failure never reaches the sweep)
+        _logger.warning("sweep log not written (%s)", exc.__class__.__name__)
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m ae_omni_policies.box_cleanup",
@@ -1088,6 +1263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"box_cleanup --sweep refused: {exc} (deploy/README.md, /tmp leftover sweep)\n"
             )
             return 2
+        append_sweep_record(sweep_log_path(settings.state_file), outcome, time.time())
         errors = Counter(outcome.errors)
         json.dump(
             {
@@ -1131,17 +1307,22 @@ __all__ = [
     "Plan",
     "Refused",
     "Remover",
+    "append_sweep_record",
     "check_root",
     "dry_run_counts",
     "host_run",
+    "last_sweep",
     "litter_group",
     "plan_claude_scratch",
     "plan_review_checkouts",
     "plan_tmp_litter",
     "preflight",
     "prune_docker",
+    "read_sweep_log",
     "run_plan",
     "sweep",
+    "sweep_log_path",
+    "sweep_record",
 ]
 
 if __name__ == "__main__":

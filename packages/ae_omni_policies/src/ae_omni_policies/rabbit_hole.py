@@ -43,7 +43,7 @@ from omnigent.policies.schema import (
     request_user_text,
 )
 
-from ae_omni_policies import labels, sessions
+from ae_omni_policies import labels, master_chat, sessions
 from ae_omni_policies.continuation import is_system_continuation
 from ae_omni_policies.slot_cap import STORE_ERRORS
 
@@ -129,6 +129,11 @@ def rabbit_hole(hours: float = 4, turns: int = 60) -> PolicyCallable:
             return None
         if is_system_continuation(request_user_text(event.get("data"))):
             return None
+        context = event.get("context") or {}
+        if master_chat.is_master(
+            context.get("conversation_id") or sessions.current_conversation_id()
+        ):
+            return None  # the master chat is never counted and never asked (daily brief)
         state = event.get("session_state") or {}
         count = state.get(TURNS_KEY)
         count = (count if isinstance(count, int) else 0) + 1
@@ -136,7 +141,6 @@ def rabbit_hole(hours: float = 4, turns: int = 60) -> PolicyCallable:
         counted: PolicyResponse = {"result": "ALLOW", "state_updates": updates}
         if state.get(ACK_KEY):
             return counted
-        context = event.get("context") or {}
         own = context.get("labels") or {}
         raw = labels.label(own, labels.STARTED)
         elapsed = int(_now()) - int(raw) if raw and raw.isdigit() else None

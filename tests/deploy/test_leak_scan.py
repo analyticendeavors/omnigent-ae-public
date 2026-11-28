@@ -2106,8 +2106,10 @@ def test_the_pr_workflow_gates_approval_on_listed_ids_and_voids_it_on_a_push() -
     )
     assert "--allowlist-approved" in scan_run
     group = wf["concurrency"]["group"]
-    assert "synchronize" in group, "a push's run cannot be cancelled by another event"
-    assert "synchronize" in str(wf["concurrency"]["cancel-in-progress"])
+    # Every run is its own group and none is cancelled (2026-11-25): no event can cancel a run
+    # that voids the approval, and a draft-then-ready PR leaves no red cancelled check.
+    assert "github.run_id" in group, "each run has a concurrency group of its own"
+    assert wf["concurrency"]["cancel-in-progress"] is False
 
 
 # --- M2. wildcard allowlist entries ------------------------------------------------------

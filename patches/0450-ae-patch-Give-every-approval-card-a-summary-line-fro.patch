@@ -1,0 +1,1004 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:39:31 -0800
+Subject: [PATCH 450/465] [ae-patch] Give every approval card a summary line,
+ from any harness and any tool
+
+---
+ .../blocks/AeApprovalPreview.test.tsx         |   8 +-
+ .../blocks/AeApprovalSummary.test.tsx         |   7 +-
+ .../components/blocks/AeApprovalSummary.tsx   |   7 +-
+ .../components/blocks/ApprovalCard.test.tsx   |  15 +-
+ web/src/components/blocks/ApprovalCard.tsx    |  12 +-
+ web/src/lib/aeApprovalSummary.test.ts         |  19 +-
+ web/src/lib/aeApprovalSummary.ts              | 157 ++++++++--
+ web/src/lib/aeApprovalSummaryTools.test.ts    | 263 +++++++++++++++++
+ web/src/lib/aeApprovalSummaryTools.ts         | 267 ++++++++++++++++++
+ web/src/pages/InboxPage.test.tsx              |   4 +-
+ 10 files changed, 709 insertions(+), 50 deletions(-)
+ create mode 100644 web/src/lib/aeApprovalSummaryTools.test.ts
+ create mode 100644 web/src/lib/aeApprovalSummaryTools.ts
+
+diff --git a/web/src/components/blocks/AeApprovalPreview.test.tsx b/web/src/components/blocks/AeApprovalPreview.test.tsx
+index b7bad02c4d99e2a57be7534efebc5bca17d6d157..4891801aad76fcc60f71bf3cb4104fc81ae766d8 100644
+--- a/web/src/components/blocks/AeApprovalPreview.test.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.test.tsx
+@@ -79,7 +79,7 @@ describe("ApprovalCard code under the message", () => {
+       policyName: "confirm_git_push",
+       preview: '{"command": "git push --force origin main"}',
+     });
+-    expect(screen.queryByTestId("ae-approval-details-toggle")).toBeNull();
++    expect(screen.getByText("Confirm before pushing.")).toBeDefined();
+     expect(previewOf(/git push --force origin main/).hidden).toBe(false);
+   });
+ 
+@@ -94,14 +94,14 @@ describe("ApprovalCard code under the message", () => {
+     expect(previewOf(/git push origin main/).hidden).toBe(true);
+   });
+ 
+-  it("keeps a native tool prompt's command in view when it cannot be summarized", () => {
++  it("folds a native tool prompt's arguments when its command is unusable", () => {
+     card({
+       message: "Claude wants to call **Bash**",
+       phase: "pre_tool_use",
+       policyName: "claude_native_permission",
+       preview: 'Bash({"command": 42})',
+     });
+-    expect(screen.queryByTestId("ae-approval-details-toggle")).toBeNull();
+-    expect(previewOf(/"command": 42/).hidden).toBe(false);
++    expect(screen.getByRole("button", { name: "Show details" })).toBeDefined();
++    expect(previewOf(/"command": 42/).hidden).toBe(true);
+   });
+ });
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index 43eff24730e8ab24d9f45a01f5204111fec41178..6fb9ac0375c02c56cd5142b0772c91837213e1c7 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -70,9 +70,10 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.getByRole("button", { name: "Hide diff" })).toBeDefined();
+   });
+ 
+-  it("falls back to today's card for a tool it does not summarize", () => {
+-    renderCard('WebFetch({"url":"https://x.test"})');
+-    expect(screen.getByText("Approval required")).toBeDefined();
++  it("summarizes a tool it has no special case for and folds its arguments", () => {
++    renderCard('WebFetch({"url":"https://x.test/a?q=1"})');
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Fetch x.test/a");
++    expect(screen.getByRole("button", { name: "Show details" })).toBeDefined();
+   });
+ 
+   it("keeps only the extra options on a read row behind a More options disclosure", () => {
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 4a1ba782090f3ca9d553c04d9cdd1d15a0abb60e..ddd483ac005d135fad088365a1b7d73026b9ad7d 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -51,7 +51,7 @@ export function AeApprovalSummary({
+   const isEdit = kind === "edit";
+   // The first line of the command stays visible, so the agent's own words are never the only
+   // thing on a card whose code is folded.
+-  const peek = !isEdit && risk !== "destructive" && code ? firstLine(code) : null;
++  const peek = kind === "command" && risk !== "destructive" && code ? firstLine(code) : null;
+   const peekLine = peek ? (
+     <code
+       className="block truncate font-mono text-xs whitespace-nowrap text-muted-foreground"
+@@ -60,7 +60,7 @@ export function AeApprovalSummary({
+       {peek}
+     </code>
+   ) : null;
+-  const codeLabel = isEdit ? "diff" : "command";
++  const codeLabel = isEdit ? "diff" : kind === "tool" ? "details" : "command";
+   const codeBlock = code ? (
+     <AeApprovalPreview
+       text={code}
+@@ -154,7 +154,8 @@ export function AeApprovalSummary({
+             destructive ? "bg-destructive" : "bg-yellow-600 dark:bg-yellow-400",
+           )}
+         />
+-        {isEdit ? "Edit a file" : "Run a command"}
++        {summary.title ??
++          (isEdit ? "Edit a file" : kind === "tool" ? "Tool request" : "Run a command")}
+         {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index ef086b89b11bf7d8824f0c12b1bd8cdf4a4aee48..133d45a1a1ba24f44451bdcefc8a45a645bd0271 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -123,7 +123,9 @@ describe("ApprovalCard — binary approve/reject", () => {
+       />,
+     );
+     expect(screen.getByText(/approve_shell_commands/)).toBeDefined();
+-    expect(screen.getByText(/tool_call/)).toBeDefined();
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe(
++      "Approve running rm -rf /tmp/cache?",
++    );
+   });
+ 
+   it("renders Codex command approvals from structured extras instead of raw JSON", () => {
+@@ -448,6 +450,7 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+         rememberScope={{ tool: "WebFetch", host: "github.com" }}
+       />,
+     );
++    fireEvent.click(screen.getByTestId("ae-approval-more-toggle"));
+     const rememberButton = screen.getByRole("button", {
+       name: /don't ask again for github\.com/i,
+     });
+@@ -456,7 +459,7 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+     expect(rememberButton.getAttribute("title")).toBe(
+       "Won't ask again for github.com for the rest of this session",
+     );
+-    expect(screen.getByRole("button", { name: /^approve$/i })).toBeDefined();
++    expect(screen.getByRole("button", { name: /^approve: fetch/i })).toBeDefined();
+     expect(screen.getByRole("button", { name: /reject/i })).toBeDefined();
+ 
+     // No hint (edit tool / ExitPlanMode / AskUserQuestion) → no button.
+@@ -1799,8 +1802,7 @@ describe("ApprovalCard — gating message emphasis", () => {
+     );
+     let card = screen.getByTestId("approval-card");
+     expect(card.textContent).not.toContain("**");
+-    expect(within(card).getByText("Bash", { selector: "strong" })).toBeDefined();
+-    expect(within(card).getByText(/Claude wants to call/)).toBeDefined();
++    expect(within(card).getByText("Search for probe")).toBeDefined();
+ 
+     rerender(
+       <ApprovalCard
+@@ -1824,6 +1826,7 @@ describe("ApprovalCard — gating message emphasis", () => {
+         {...props}
+         phase="tool_call"
+         policyName="approve_shell_commands"
++        contentPreview=""
+         message={message}
+         status="pending"
+         response={null}
+@@ -2013,7 +2016,7 @@ describe("ApprovalCard — slots full ask", () => {
+       />,
+     );
+     expect(screen.getByText("Is this still on topic?")).toBeDefined();
+-    expect(screen.getByRole("button", { name: /^approve/i })).toBeDefined();
++    expect(screen.getByRole("button", { name: /^approve$/i })).toBeDefined();
+     expect(screen.getByRole("button", { name: /reject/i })).toBeDefined();
+     expect(screen.queryByTestId("ae-slots-full")).toBeNull();
+   });
+@@ -2032,7 +2035,7 @@ describe("ApprovalCard — slots full ask", () => {
+       />,
+     );
+     expect(screen.queryByTestId("ae-slots-full")).toBeNull();
+-    expect(screen.getByRole("button", { name: /^approve/i })).toBeDefined();
++    expect(screen.getByRole("button", { name: /^approve$/i })).toBeDefined();
+     rerender(
+       <ApprovalCard
+         elicitationId="elic_form"
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 42b5a49328bc57ab76477e02a7fbae74a1f63334..d60dd79f9e3cd28232ee66fc34b8cb9b61475d20 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -703,7 +703,7 @@ export function ApprovalCard({
+     );
+   }
+ 
+-  // AE: a Bash, edit or Codex command ask leads with a plain-English line and sizes by risk.
++  // AE: every approval, from any harness, leads with a plain-English line.
+   const aeSummary =
+     isAskUserQuestion ||
+     isExitPlanMode ||
+@@ -713,7 +713,15 @@ export function ApprovalCard({
+     isExternalUrl ||
+     slotsFull
+       ? null
+-      : summarizeApproval({ phase, contentPreview, codexCommand });
++      : summarizeApproval({
++          phase,
++          contentPreview,
++          codexCommand,
++          message,
++          policyName,
++          url,
++          requestedSchema,
++        });
+   if (aeSummary) {
+     return (
+       <AeApprovalSummary
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index 7cc1083204d4ba6d8b2625d7238fc53d3f12137f..e57eda198f46e21451bc8351888478a12b90be17 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -209,11 +209,22 @@ describe("summarizeApproval", () => {
+     });
+   });
+ 
+-  it("returns null for other tools and phases", () => {
+-    expect(summarizeApproval(ask('WebFetch({"url":"https://x"})'))).toBeNull();
++  it("returns null for questions, plans, forms and links", () => {
++    expect(summarizeApproval(ask('AskUserQuestion({"questions":[]})'))).toBeNull();
++    expect(summarizeApproval(ask('ExitPlanMode({"plan":"x"})'))).toBeNull();
+     expect(
+-      summarizeApproval({ phase: "request", contentPreview: bash({ command: "ls" }) }),
++      summarizeApproval({ phase: "codex_request_user_input", contentPreview: "{}" }),
++    ).toBeNull();
++    expect(summarizeApproval({ phase: "agy_ask_question", contentPreview: "" })).toBeNull();
++    expect(
++      summarizeApproval({
++        ...ask("x"),
++        requestedSchema: { properties: { a: { type: "string" } } },
++      }),
++    ).toBeNull();
++    expect(summarizeApproval({ ...ask("x"), url: "https://login.example.com/oauth" })).toBeNull();
++    expect(
++      summarizeApproval({ phase: "request", contentPreview: "", policyName: "ae_slot_cap" }),
+     ).toBeNull();
+-    expect(summarizeApproval(ask("not a tool call"))).toBeNull();
+   });
+ });
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 1af775bd5d6391f5797b55a435e7070ffe66b47b..0c02fdee2ddd298e0debf4b8c276bbe2b3eeb1de 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -8,14 +8,23 @@
+ // The content preview is cut by the server (300 chars for the claude-sdk hook), so JSON
+ // often arrives truncated. A truncated command is never trusted as read-only.
+ 
++import {
++  askerLabel,
++  deriveCodexLine,
++  deriveToolLine,
++  plainMessage,
++} from "./aeApprovalSummaryTools";
++
+ export type ApprovalRisk = "read" | "write" | "destructive";
+ 
+ export interface ApprovalSummary {
+   text: string;
+   /** Whose words `text` is: the agent's own description, or built from the input. */
+-  source: "agent" | "derived";
++  source: "agent" | "derived" | "generic";
+   risk: ApprovalRisk;
+-  kind: "command" | "edit";
++  kind: "command" | "edit" | "tool";
++  /** Card heading override, e.g. "Change files". */
++  title?: string;
+   /** Working directory (Codex) or the edited file's folder (Claude edits). */
+   cwd?: string;
+   /** The command, or the diff or content of an edit. */
+@@ -30,6 +39,13 @@ export interface ApprovalSummaryInput {
+   phase: string;
+   contentPreview: string;
+   codexCommand?: { command: string; cwd: string | null; reason: string | null } | null;
++  /** The rest of the elicitation, so a question or form is never summarized as an approval. */
++  message?: string;
++  policyName?: string;
++  url?: string | null;
++  requestedSchema?: Record<string, unknown>;
++  askUserQuestion?: Record<string, unknown> | null;
++  exitPlanMode?: Record<string, unknown> | null;
+ }
+ 
+ // Git's global options (`-c k=v`, `-C path`, ...) sit between `git` and the subcommand; drop
+@@ -172,20 +188,12 @@ function unescapeJsonString(raw: string): string {
+   }
+ }
+ 
+-/** Parse `ToolName({...})` or a bare JSON object; pull string fields out of a cut-off body. */
+-function parseToolPreview(preview: string): { tool: string; input: ParsedInput } | null {
+-  const m = /^([A-Za-z_][\w.-]*)\((.*)$/s.exec(preview.trim());
+-  if (!m) return null;
+-  let body = m[2];
+-  if (body.endsWith(")")) body = body.slice(0, -1);
++function parseBody(body: string): ParsedInput | null {
+   if (body[0] !== "{") return null;
+   try {
+     const parsed: unknown = JSON.parse(body);
+     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+-      return {
+-        tool: m[1],
+-        input: { fields: parsed as Record<string, unknown>, truncated: false, raw: body },
+-      };
++      return { fields: parsed as Record<string, unknown>, truncated: false, raw: body };
+     }
+     return null;
+   } catch {
+@@ -194,10 +202,20 @@ function parseToolPreview(preview: string): { tool: string; input: ParsedInput }
+     for (let hit = re.exec(body); hit !== null; hit = re.exec(body)) {
+       fields[hit[1]] = unescapeJsonString(hit[2]);
+     }
+-    return { tool: m[1], input: { fields, truncated: true, raw: body } };
++    return { fields, truncated: true, raw: body };
+   }
+ }
+ 
++/** Parse `ToolName({...})` or a bare JSON object; pull string fields out of a cut-off body. */
++function parseToolPreview(preview: string): { tool: string; input: ParsedInput } | null {
++  const m = /^([A-Za-z_][\w.-]*)\((.*)$/s.exec(preview.trim());
++  if (!m) return null;
++  let body = m[2];
++  if (body.endsWith(")")) body = body.slice(0, -1);
++  const input = parseBody(body);
++  return input ? { tool: m[1], input } : null;
++}
++
+ const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
+ const lineCount = (s: string): number => (s === "" ? 0 : s.split("\n").length);
+ const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+@@ -280,7 +298,63 @@ function summarizeEdit(tool: string, input: ParsedInput): ApprovalSummary | null
+   };
+ }
+ 
+-/** The summary for a pending approval, or null when this kind of ask is not summarized. */
++const QUESTION_PHASES = new Set(["codex_request_user_input", "agy_ask_question"]);
++const QUESTION_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode"]);
++
++/** Questions, plans, forms, choices, the slot cap and external links are not approvals. */
++function isNotApproval(input: ApprovalSummaryInput, tool?: string): boolean {
++  if (QUESTION_PHASES.has(input.phase) || (tool !== undefined && QUESTION_TOOLS.has(tool))) {
++    return true;
++  }
++  if (input.askUserQuestion || input.exitPlanMode) return true;
++  if (typeof input.url === "string" && input.url !== "" && !input.url.startsWith("/approve/")) {
++    return true;
++  }
++  const props = input.requestedSchema?.properties;
++  if (props && typeof props === "object" && Object.keys(props).length > 0) return true;
++  return input.phase === "request" && /^(ae_)?slot_cap$/.test(input.policyName ?? "");
++}
++
++function prettyArgs(input: ParsedInput): string {
++  return input.truncated
++    ? `${input.raw}\n(preview cut off)`
++    : JSON.stringify(input.fields, null, 2);
++}
++
++function summarizeTool(tool: string, input: ParsedInput): ApprovalSummary {
++  const { fields } = input;
++  const command = str(fields.command);
++  if (command && !tool.startsWith("mcp__")) {
++    return summarizeCommand(command, str(fields.description), input.truncated);
++  }
++  const line = deriveToolLine(tool, fields);
++  return {
++    text: line.text,
++    source: line.source,
++    risk: line.risk,
++    kind: "tool",
++    code: prettyArgs(input),
++    ...(line.danger ? { danger: line.danger } : {}),
++  };
++}
++
++function generic(input: ApprovalSummaryInput, tool?: string, code?: string): ApprovalSummary {
++  const who = askerLabel(input.policyName ?? "", input.phase);
++  const said = plainMessage(input.message);
++  return {
++    text: said ?? (tool ? `${who} wants to use ${tool}` : `${who} wants approval`),
++    source: said ? "derived" : "generic",
++    risk: "write",
++    kind: "tool",
++    ...(code ? { code } : {}),
++  };
++}
++
++/**
++ * The summary for a pending approval; null only for a question, plan, form, choice, the slot
++ * cap or an external link. Order: the agent's own words, a line built from the tool and its
++ * arguments, then a generic line naming who asks.
++ */
+ export function summarizeApproval(input: ApprovalSummaryInput): ApprovalSummary | null {
+   const codex = input.codexCommand;
+   if (codex) {
+@@ -291,17 +365,50 @@ export function summarizeApproval(input: ApprovalSummaryInput): ApprovalSummary
+       source: reason ? "agent" : "derived",
+     };
+   }
+-  if (input.phase !== "pre_tool_use") return null;
+-  const parsed = parseToolPreview(input.contentPreview);
+-  if (!parsed) return null;
+-  const { tool, input: tin } = parsed;
+-  if (tool === "Bash") {
+-    const command = str(tin.fields.command);
+-    if (!command) return null;
+-    return summarizeCommand(command, str(tin.fields.description), tin.truncated);
++  const preview = input.contentPreview.trim();
++  const wrapped = parseToolPreview(preview);
++  if (isNotApproval(input, wrapped?.tool)) return null;
++  if (wrapped) {
++    const { tool, input: tin } = wrapped;
++    if (tool === "Edit" || tool === "MultiEdit" || tool === "Write" || tool === "NotebookEdit") {
++      const edit = summarizeEdit(tool, tin);
++      if (edit) return edit;
++    }
++    return summarizeTool(tool, tin);
+   }
+-  if (tool === "Edit" || tool === "MultiEdit" || tool === "Write" || tool === "NotebookEdit") {
+-    return summarizeEdit(tool, tin);
++  if (input.phase === "agy_permission") {
++    const m = /^Antigravity wants to run: (.+)$/s.exec(input.message ?? "");
++    if (m) {
++      return {
++        ...summarizeCommand(m[1], undefined, false),
++        text: "Antigravity wants to run a command",
++      };
++    }
+   }
+-  return null;
++  const bare = parseBody(preview);
++  if (bare) {
++    const cmd = str(bare.fields.command);
++    if (cmd) {
++      const said = plainMessage(input.message);
++      return { ...summarizeCommand(cmd, undefined, bare.truncated), text: said ?? "Run a command" };
++    }
++    const line = deriveCodexLine(input.phase, bare.fields);
++    if (line) {
++      const edits =
++        input.phase === "codex_file_change_approval" ||
++        input.phase === "codex_apply_patch_approval";
++      return {
++        text: line.text,
++        source: line.source,
++        risk: line.risk,
++        kind: "tool",
++        code: prettyArgs(bare),
++        ...(edits ? { title: "Change files" } : {}),
++        ...(line.danger ? { danger: line.danger } : {}),
++      };
++    }
++    return generic(input, undefined, prettyArgs(bare));
++  }
++  const named = /^([A-Za-z_][\w.-]*)\(/.exec(preview)?.[1];
++  return generic(input, named, preview === "" ? undefined : preview);
+ }
+diff --git a/web/src/lib/aeApprovalSummaryTools.test.ts b/web/src/lib/aeApprovalSummaryTools.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f58b0e7639fdadf20f3225cb4e7dbdbbe270ae1
+--- /dev/null
++++ b/web/src/lib/aeApprovalSummaryTools.test.ts
+@@ -0,0 +1,263 @@
++import { describe, expect, it } from "vitest";
++import { summarizeApproval, type ApprovalSummaryInput } from "./aeApprovalSummary";
++import { classifyToolName } from "./aeApprovalSummaryTools";
++
++const claude = (tool: string, input: unknown, phase = "pre_tool_use"): ApprovalSummaryInput => ({
++  phase,
++  policyName: "claude_native_permission",
++  message: `Claude wants to call **${tool}**`,
++  contentPreview: `${tool}(${JSON.stringify(input)})`,
++});
++const raw = (phase: string, params: unknown, message = ""): ApprovalSummaryInput => ({
++  phase,
++  policyName: `${phase.split("_")[0]}_native_x`,
++  message,
++  contentPreview: JSON.stringify(params),
++});
++
++// [name, input, expected text, source, risk]
++const SHAPES: [string, ApprovalSummaryInput, string, string, string][] = [
++  [
++    "claude WebFetch",
++    claude("WebFetch", { url: "https://github.com/a/b?x=1" }),
++    "Fetch github.com/a/b",
++    "derived",
++    "read",
++  ],
++  [
++    "claude WebSearch",
++    claude("WebSearch", { query: "vitest mock" }),
++    "Search the web for vitest mock",
++    "derived",
++    "read",
++  ],
++  [
++    "claude Task",
++    claude("Task", { description: "Audit the docs", prompt: "x" }),
++    "Start a helper: Audit the docs",
++    "derived",
++    "write",
++  ],
++  ["claude Read", claude("Read", { file_path: "/a/b/c.ts" }), "Read c.ts", "derived", "read"],
++  [
++    "claude Grep",
++    claude("Grep", { pattern: "TODO", path: "/a/src" }),
++    "Search for TODO in src",
++    "derived",
++    "read",
++  ],
++  [
++    "claude Glob",
++    claude("Glob", { pattern: "**/*.ts" }),
++    "Find files matching **/*.ts",
++    "derived",
++    "read",
++  ],
++  [
++    "claude TodoWrite",
++    claude("TodoWrite", { todos: [{}, {}] }),
++    "Update the to-do list (2 items)",
++    "derived",
++    "read",
++  ],
++  [
++    "claude mcp send",
++    claude("mcp__m365__m365_email_send", { to: "ana", subject: "Hi", body: "x" }),
++    "M365 email send via m365 (to: ana)",
++    "derived",
++    "write",
++  ],
++  [
++    "claude mcp delete",
++    claude("mcp__gh__delete_branch", { name: "old" }),
++    "Delete branch via gh (name: old)",
++    "derived",
++    "destructive",
++  ],
++  [
++    "claude mcp read",
++    claude("mcp__gh__list_issues", { query: "bug" }),
++    "List issues via gh (query: bug)",
++    "derived",
++    "read",
++  ],
++  [
++    "claude mcp with reason",
++    claude("mcp__x__do_thing", { reason: "Needed for the report" }),
++    "Needed for the report",
++    "agent",
++    "write",
++  ],
++  [
++    "claude other tool",
++    claude("SlashCommand", { command_name: "x", name: "deploy" }),
++    "Use slash command (name: deploy)",
++    "derived",
++    "write",
++  ],
++  [
++    "sdk shell tool",
++    claude("run_shell", { command: "ls -la", description: "List files" }, "tool_call"),
++    "List files",
++    "agent",
++    "read",
++  ],
++  [
++    "sdk tool call",
++    claude("read_file", { path: "/x/y.md" }, "tool_call"),
++    "Use read file (path: /x/y.md)",
++    "derived",
++    "read",
++  ],
++  [
++    "codex file change",
++    raw("codex_file_change_approval", { itemId: "i", grantRoot: "/repo" }),
++    "Allow writes under /repo",
++    "derived",
++    "write",
++  ],
++  [
++    "codex apply patch",
++    raw("codex_apply_patch_approval", { fileChanges: { "src/b.ts": {}, "src/a.ts": {} } }),
++    "Change 2 files: a.ts, b.ts",
++    "derived",
++    "write",
++  ],
++  [
++    "codex patch reason",
++    raw("codex_apply_patch_approval", { reason: "Fix the typo", fileChanges: { "a.ts": {} } }),
++    "Fix the typo",
++    "agent",
++    "write",
++  ],
++  [
++    "codex permissions",
++    raw("codex_permissions_approval", {
++      cwd: "/repo",
++      permissions: { network: { enabled: true }, fileSystem: {} },
++    }),
++    "Grant network and file system access for /repo",
++    "derived",
++    "write",
++  ],
++  [
++    "codex mcp",
++    raw("codex_mcp_elicitation", {
++      mode: "form",
++      message: "Allow?",
++      serverName: "docs",
++      _meta: {
++        codex_approval_kind: "mcp_tool_call",
++        tool_name: "search_docs",
++        tool_params: { query: "auth" },
++      },
++    }),
++    "Search docs via docs (query: auth)",
++    "derived",
++    "read",
++  ],
++  [
++    "codex mcp no tool",
++    raw(
++      "codex_mcp_elicitation",
++      { mode: "form", message: "Allow docs to run?", serverName: "docs" },
++      "Allow docs to run?",
++    ),
++    "Allow docs to run?",
++    "derived",
++    "write",
++  ],
++  [
++    "antigravity permission",
++    {
++      phase: "agy_permission",
++      policyName: "agy_native_permission",
++      message: "Antigravity wants to run: git status",
++      contentPreview: "",
++    },
++    "Antigravity wants to run a command",
++    "derived",
++    "read",
++  ],
++  [
++    "ae policy request",
++    {
++      phase: "request",
++      policyName: "rabbit_hole",
++      message: "This looks like a rabbit hole. Continue?",
++      contentPreview: "go deeper",
++    },
++    "This looks like a rabbit hole. Continue?",
++    "derived",
++    "write",
++  ],
++  [
++    "nothing known",
++    { phase: "weird", policyName: "x", message: "", contentPreview: "" },
++    "The agent wants approval",
++    "generic",
++    "write",
++  ],
++  [
++    "tool, unparseable",
++    {
++      phase: "pre_tool_use",
++      policyName: "claude_native_permission",
++      message: "",
++      contentPreview: "Foo(not json",
++    },
++    "Claude wants to use Foo",
++    "generic",
++    "write",
++  ],
++];
++
++describe("summarizeApproval for every approval shape", () => {
++  it.each(SHAPES)("%s", (_name, input, text, source, risk) => {
++    const s = summarizeApproval(input);
++    expect(s).not.toBeNull();
++    expect(s).toMatchObject({ text, source, risk });
++  });
++
++  it("gives every approval phase a summary line", () => {
++    const phases = [
++      "pre_tool_use", "tool_call", "request", "codex_command_approval",
++      "codex_file_change_approval", "codex_permissions_approval", "codex_apply_patch_approval",
++      "codex_mcp_elicitation", "agy_permission", "something_new", "",
++    ]; // prettier-ignore
++    for (const phase of phases) {
++      for (const contentPreview of ["", "{}", "Tool({})", "garbage"]) {
++        const s = summarizeApproval({ phase, contentPreview });
++        expect(s?.text, `${phase} / ${contentPreview}`).toBeTruthy();
++      }
++    }
++  });
++
++  it("never prints a secret-looking argument in the line", () => {
++    const s = summarizeApproval(
++      claude("mcp__x__connect", { api_key: "sk-123", token: "t0k", name: "prod", password: "pw" }),
++    );
++    expect(s?.text).toBe("Connect via x (name: prod)");
++    expect(s?.text).not.toMatch(/sk-123|t0k|pw/);
++  });
++
++  it("truncates a long argument to about 60 characters", () => {
++    const s = summarizeApproval(claude("mcp__x__send_note", { title: "y".repeat(200) }));
++    expect(s?.text.length).toBeLessThan(90);
++  });
++
++  it("shows pretty-printed arguments as details", () => {
++    const s = summarizeApproval(claude("WebFetch", { url: "https://a.test" }));
++    expect(s?.code).toBe(JSON.stringify({ url: "https://a.test" }, null, 2));
++  });
++
++  it("classifies tool names by verb", () => {
++    expect(classifyToolName("deleteAll").risk).toBe("destructive");
++    expect(classifyToolName("force_push").risk).toBe("destructive");
++    expect(classifyToolName("send_email").risk).toBe("write");
++    expect(classifyToolName("merge_pr").risk).toBe("write");
++    expect(classifyToolName("get_user").risk).toBe("read");
++    expect(classifyToolName("frobnicate").risk).toBe("write");
++    expect(classifyToolName("get_and_delete").risk).toBe("destructive");
++  });
++});
+diff --git a/web/src/lib/aeApprovalSummaryTools.ts b/web/src/lib/aeApprovalSummaryTools.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..db7885cda275f3ed4e8f8560aee28400ac5f2df9
+--- /dev/null
++++ b/web/src/lib/aeApprovalSummaryTools.ts
+@@ -0,0 +1,267 @@
++// Summary lines for approvals that are not a shell command or a file edit (2026-11-27).
++// The owner: only Bash, Edit and Codex commands led with a plain line; an MCP call, a
++// WebFetch, a Codex patch or an Antigravity ask still showed raw JSON. Everything here is
++// deterministic text built from the tool name and its arguments. No AI. A value under a
++// key that looks secret is never put in a line.
++
++export type ToolRisk = "read" | "write" | "destructive";
++
++export interface ToolLine {
++  text: string;
++  /** "agent": the agent's own reason; "derived": built from the tool and its arguments. */
++  source: "agent" | "derived";
++  risk: ToolRisk;
++  danger?: string;
++}
++
++type Fields = Record<string, unknown>;
++
++const MAX_VALUE_CHARS = 60;
++const MAX_AGENT_CHARS = 200;
++const SECRET_KEY = /token|secret|passw|key|auth|cookie|credential/i;
++// The agent's own justification for a call. `description` is not here: on an MCP tool it is
++// usually the content (a ticket's description), not a reason.
++const AGENT_KEYS = ["reason", "justification", "rationale", "explanation"] as const;
++const TELLING_KEYS = ["to", "subject", "title", "name", "path", "url", "query", "id"] as const;
++// The obvious main argument of any other tool, in order of preference.
++const PRIMARY_KEYS = [
++  "file_path", "path", "url", "query", "pattern", "name", "title", "subject", "to", "id",
++] as const; // prettier-ignore
++
++const DESTRUCTIVE_VERBS: Record<string, string> = {
++  delete: "deletes data",
++  remove: "deletes data",
++  drop: "drops data",
++  purge: "purges data",
++  force: "forces the action",
++};
++const WRITE_VERBS = new Set(["send", "post", "publish", "merge", "pay", "transfer"]);
++const READ_VERBS = new Set(["get", "list", "search", "read", "fetch", "view"]);
++
++const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
++const cut = (s: string, max: number): string => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
++const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
++
++/** `send_email` or `sendEmail` as lowercase words: ["send", "email"]. */
++function words(name: string): string[] {
++  return name
++    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
++    .split(/[^A-Za-z0-9]+/)
++    .filter(Boolean)
++    .map((w) => w.toLowerCase());
++}
++
++function inWords(name: string): string {
++  const text = words(name).join(" ");
++  return text === "" ? name : text.charAt(0).toUpperCase() + text.slice(1);
++}
++
++/** Deterministic risk of a non-command tool from the verbs in its name. Unknown is write. */
++export function classifyToolName(name: string): { risk: ToolRisk; danger?: string } {
++  const verbs = words(name);
++  const hit = verbs.find((w) => w in DESTRUCTIVE_VERBS);
++  if (hit) return { risk: "destructive", danger: DESTRUCTIVE_VERBS[hit] };
++  if (verbs.some((w) => WRITE_VERBS.has(w))) return { risk: "write" };
++  if (verbs.some((w) => READ_VERBS.has(w))) return { risk: "read" };
++  return { risk: "write" };
++}
++
++/** A printable value for a line: a short string or a number, or nothing. */
++function shown(key: string, value: unknown): string | undefined {
++  if (SECRET_KEY.test(key)) return undefined;
++  if (typeof value === "number" || typeof value === "boolean") return String(value);
++  const s = str(value);
++  return s === undefined ? undefined : cut(s.replace(/\s+/g, " ").trim(), MAX_VALUE_CHARS);
++}
++
++function telling(fields: Fields, keys: readonly string[]): string | undefined {
++  for (const key of keys) {
++    const v = shown(key, fields[key]);
++    if (v !== undefined) return `${key}: ${v}`;
++  }
++  return undefined;
++}
++
++/** The agent's own reason on the tool input or elicitation params, if it wrote one. */
++export function agentReason(fields: Fields): string | undefined {
++  for (const key of AGENT_KEYS) {
++    const v = str(fields[key]);
++    if (v) return cut(v.replace(/\s+/g, " ").trim(), MAX_AGENT_CHARS);
++  }
++  return undefined;
++}
++
++function hostAndPath(url: string): string {
++  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)([^?#]*)/i.exec(url);
++  if (!m) return cut(url, MAX_VALUE_CHARS);
++  const path = m[2] === "/" ? "" : m[2];
++  return cut(`${m[1]}${path}`, MAX_VALUE_CHARS);
++}
++
++const MCP_NAME = /^mcp__(.+?)__(.+)$/;
++
++export function mcpLine(server: string, tool: string, fields: Fields): ToolLine {
++  const { risk, danger } = classifyToolName(tool);
++  const reason = agentReason(fields);
++  const arg = telling(fields, TELLING_KEYS);
++  return {
++    text: reason ?? `${inWords(tool)} via ${server}${arg ? ` (${arg})` : ""}`,
++    source: reason ? "agent" : "derived",
++    risk,
++    ...(danger ? { danger } : {}),
++  };
++}
++
++/** Plain, read-only built-ins of Claude Code. */
++const READ_BUILTINS = new Set(["Read", "Glob", "Grep", "WebFetch", "WebSearch", "TodoWrite"]);
++
++/**
++ * The line for a tool call that is not a shell command or a file edit: a Claude built-in,
++ * an MCP tool, or any other harness tool. `fields` are its parsed arguments.
++ */
++export function deriveToolLine(tool: string, fields: Fields): ToolLine {
++  const mcp = MCP_NAME.exec(tool);
++  if (mcp) return mcpLine(mcp[1], mcp[2], fields);
++  const reason = agentReason(fields);
++  const line = (text: string, risk: ToolRisk, danger?: string): ToolLine => ({
++    text: reason ?? text,
++    source: reason ? "agent" : "derived",
++    risk,
++    ...(danger ? { danger } : {}),
++  });
++  const url = str(fields.url);
++  const query = str(fields.query);
++  const pattern = str(fields.pattern);
++  const path = str(fields.file_path) ?? str(fields.path);
++  const desc = str(fields.description);
++  switch (tool) {
++    case "WebFetch":
++      return line(url ? `Fetch ${hostAndPath(url)}` : "Fetch a web page", "read");
++    case "WebSearch":
++      return line(
++        query ? `Search the web for ${cut(query, MAX_VALUE_CHARS)}` : "Search the web",
++        "read",
++      );
++    case "Task":
++    case "Agent":
++      return line(desc ? `Start a helper: ${cut(desc, 100)}` : "Start a helper", "write");
++    case "Read":
++      return line(path ? `Read ${baseName(path)}` : "Read a file", "read");
++    case "Glob":
++      return line(
++        pattern ? `Find files matching ${cut(pattern, MAX_VALUE_CHARS)}` : "Find files",
++        "read",
++      );
++    case "Grep":
++      return line(
++        pattern
++          ? `Search for ${cut(pattern, MAX_VALUE_CHARS)}${path ? ` in ${baseName(path)}` : ""}`
++          : "Search files",
++        "read",
++      );
++    case "TodoWrite": {
++      const n = Array.isArray(fields.todos) ? fields.todos.length : 0;
++      return line(n > 0 ? `Update the to-do list (${n} items)` : "Update the to-do list", "read");
++    }
++    default: {
++      const { risk, danger } = READ_BUILTINS.has(tool)
++        ? { risk: "read" as ToolRisk, danger: undefined }
++        : classifyToolName(tool);
++      const primary = telling(fields, PRIMARY_KEYS);
++      return line(
++        `Use ${inWords(tool).toLowerCase()}${primary ? ` (${primary})` : ""}`,
++        risk,
++        danger,
++      );
++    }
++  }
++}
++
++/** The files a Codex patch touches, from a changes dict or list, sorted. */
++function patchFiles(fields: Fields): string[] {
++  for (const key of ["files", "fileChanges", "changes"]) {
++    const v = fields[key];
++    if (Array.isArray(v)) {
++      const names = v.map((e) =>
++        typeof e === "string" ? e : (str((e as Fields | null)?.path) ?? ""),
++      );
++      const out = names.filter(Boolean);
++      if (out.length > 0) return out.sort();
++    } else if (v && typeof v === "object") {
++      const out = Object.keys(v as Fields);
++      if (out.length > 0) return out.sort();
++    }
++  }
++  return [];
++}
++
++function permissionNames(fields: Fields): string[] {
++  const p = fields.permissions;
++  return p && typeof p === "object" && !Array.isArray(p)
++    ? Object.keys(p as Fields).map((k) => words(k).join(" "))
++    : [];
++}
++
++/** A Codex file-change, apply-patch or permissions approval (no tool name, raw params). */
++export function deriveCodexLine(phase: string, fields: Fields): ToolLine | null {
++  const reason = agentReason(fields);
++  const make = (text: string, risk: ToolRisk = "write"): ToolLine => ({
++    text: reason ?? text,
++    source: reason ? "agent" : "derived",
++    risk,
++  });
++  if (phase === "codex_file_change_approval" || phase === "codex_apply_patch_approval") {
++    const files = patchFiles(fields);
++    const root = str(fields.grantRoot) ?? str(fields.grant_root);
++    if (files.length > 0) {
++      const shownFiles = files.slice(0, 3).map(baseName).join(", ");
++      const more = files.length > 3 ? ` and ${files.length - 3} more` : "";
++      return make(
++        `Change ${files.length} ${files.length === 1 ? "file" : "files"}: ${shownFiles}${more}`,
++      );
++    }
++    return make(root ? `Allow writes under ${cut(root, MAX_VALUE_CHARS)}` : "Change files");
++  }
++  if (phase === "codex_permissions_approval") {
++    const names = permissionNames(fields);
++    const scope = str(fields.cwd) ?? "this turn";
++    return make(
++      `Grant ${names.length > 0 ? names.join(" and ") : "extra"} access for ${cut(scope, MAX_VALUE_CHARS)}`,
++    );
++  }
++  if (phase === "codex_mcp_elicitation") {
++    const meta = (fields["_meta"] ?? {}) as Fields;
++    const server = str(fields.serverName) ?? str(fields.server_name);
++    const tool = str(meta.tool_title) ?? str(meta.tool_name);
++    if (server && tool) {
++      const args = (meta.tool_params ?? {}) as Fields;
++      return mcpLine(server, tool, { ...args, ...(reason ? { reason } : {}) });
++    }
++  }
++  return null;
++}
++
++/** A message the policy or harness wrote, as one plain line (markdown marks removed). */
++export function plainMessage(message: string | undefined): string | undefined {
++  // Only the bridges' own "<who> wants to call **<tool>**" markers are removed; a policy's
++  // message can carry a command with literal asterisks, which stays as written.
++  const first = (message ?? "")
++    .replace(/^(.{1,40}? wants (?:to \w+|write access under)) \*\*([^*\n]+)\*\*/, "$1 $2")
++    .split("\n")[0]
++    .trim();
++  return first === "" ? undefined : cut(first, 160);
++}
++
++/** Who is asking, for the last-resort line. */
++export function askerLabel(policyName: string, phase: string): string {
++  const p = `${policyName} ${phase}`;
++  if (/\bagy_|^agy_/.test(p) || policyName.startsWith("agy_")) return "Antigravity";
++  if (policyName.startsWith("codex_") || phase.startsWith("codex_")) return "Codex";
++  if (policyName.startsWith("cursor_") || phase.startsWith("cursor_")) return "Cursor";
++  if (policyName.startsWith("claude_")) return "Claude";
++  const sdk = /^(.+)_sdk_permission$/.exec(policyName);
++  if (sdk) return sdk[1].charAt(0).toUpperCase() + sdk[1].slice(1);
++  return "The agent";
++}
++
++export { inWords as toolInWords };
+diff --git a/web/src/pages/InboxPage.test.tsx b/web/src/pages/InboxPage.test.tsx
+index 04ee7648f283a2c4e80ebf21203f1f589ed99f17..de25958d55f08de44204a6f4a5d10cde5c5d2061 100644
+--- a/web/src/pages/InboxPage.test.tsx
++++ b/web/src/pages/InboxPage.test.tsx
+@@ -284,9 +284,7 @@ describe("InboxPage approval items", () => {
+     fireEvent.click(toggle);
+     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
+     expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument();
+-    // The collapsed row previews the same gating message with its bold tool
+-    // name, not the raw `**Bash**` markers.
+-    expect(within(toggle).getByText("Bash", { selector: "strong" })).toBeInTheDocument();
++    // The collapsed row previews the plain-English line, not the raw `**Bash**` markers.
+     expect(toggle.textContent).not.toContain("**");
+   });
+ 

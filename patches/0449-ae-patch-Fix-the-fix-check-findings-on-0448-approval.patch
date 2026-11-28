@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:06:20 -0800
+Subject: [PATCH 449/465] [ae-patch] Fix the fix-check findings on 0448
+ approval card summaries
+
+---
+ .../blocks/AeApprovalSummary.test.tsx         | 15 +++++--
+ .../components/blocks/AeApprovalSummary.tsx   | 18 +++++---
+ web/src/components/blocks/ApprovalCard.tsx    | 42 +++++++++++--------
+ web/src/lib/aeApprovalSummary.test.ts         | 16 ++++++-
+ web/src/lib/aeApprovalSummary.ts              | 11 +++--
+ 5 files changed, 71 insertions(+), 31 deletions(-)
+
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index 71a8a7e43c7d123da05648e60e625c410399a2fa..43eff24730e8ab24d9f45a01f5204111fec41178 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -75,11 +75,12 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.getByText("Approval required")).toBeDefined();
+   });
+ 
+-  it("keeps the remember options on a read row behind a More disclosure", () => {
++  it("keeps only the extra options on a read row behind a More options disclosure", () => {
+     renderCard(bash({ command: "git status", description: "Show git status" }), {
+       rememberScope: { tool: "Bash" },
+     });
+     const toggle = screen.getByTestId("ae-approval-more-toggle");
++    expect(toggle.textContent).toBe("More options");
+     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+     const panel = document.getElementById(toggle.getAttribute("aria-controls") ?? "");
+     expect(panel?.hidden).toBe(true);
+@@ -87,6 +88,10 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+     expect(panel?.hidden).toBe(false);
+     expect(screen.getByTestId("approval-card-remember")).toBeDefined();
++    // Approve and Reject appear once, on the row.
++    expect(screen.getAllByRole("button", { name: /^Approve: / })).toHaveLength(1);
++    expect(screen.getAllByRole("button", { name: /^Reject/ })).toHaveLength(1);
++    expect(panel?.querySelectorAll("button")).toHaveLength(1);
+   });
+ 
+   it("shows no More disclosure on a read row with nothing extra to offer", () => {
+@@ -98,11 +103,15 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     const long = `echo ${"a".repeat(120)}`;
+     renderCard(bash({ command: `${long}\nsecond line`, description: "Say a lot" }));
+     const peek = screen.getByTestId("approval-command-peek");
+-    expect(peek.textContent).toHaveLength(80);
+-    expect(peek.textContent?.endsWith("…")).toBe(true);
++    expect(peek.textContent).toBe(`${long.slice(0, 79)}… (+1 more line)`);
+     expect(peek.textContent).not.toContain("second line");
+   });
+ 
++  it("says how many more lines a multi-line command has", () => {
++    renderCard(bash({ command: "echo ok\nmv a b\n\nmv c d", description: "Do things" }));
++    expect(screen.getByTestId("approval-command-peek").textContent).toBe("echo ok (+2 more lines)");
++  });
++
+   it("marks a cut-off command and offers approve once or reject only", () => {
+     renderCard(`Bash({"command": "ls && rm`, {
+       rememberScope: { tool: "Bash" },
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 76429c5700404685a61596cec03447ff330569ef..4a1ba782090f3ca9d553c04d9cdd1d15a0abb60e 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -25,7 +25,9 @@ interface AeApprovalSummaryProps {
+   onReject: () => void;
+   /** The standard button row: the write card's buttons, the read row's "More" panel. */
+   buttons: ReactNode;
+-  /** Whether `buttons` offers anything beyond Approve and Reject (remember, auto mode, ...). */
++  /** Only the options beyond Approve and Reject (remember, auto mode, ...): the read row's More panel. */
++  extras?: ReactNode;
++  /** Whether `extras` offers anything beyond Approve and Reject (remember, auto mode, ...). */
+   hasMore?: boolean;
+   /** The sub-agent requester line, when the prompt was mirrored up. */
+   requester?: ReactNode;
+@@ -38,6 +40,7 @@ export function AeApprovalSummary({
+   onApprove,
+   onReject,
+   buttons,
++  extras,
+   hasMore = false,
+   requester,
+   className,
+@@ -117,10 +120,10 @@ export function AeApprovalSummary({
+                 node={AE_ICON_CHEVRON_RIGHT}
+                 className={cn("size-3.5 shrink-0 transition-transform", moreOpen && "rotate-90")}
+               />
+-              More
++              More options
+             </button>
+-            <div id={moreId} hidden={!moreOpen}>
+-              {buttons}
++            <div id={moreId} hidden={!moreOpen} className="flex flex-wrap gap-2">
++              {extras}
+             </div>
+           </div>
+         )}
+@@ -202,6 +205,9 @@ export function AeApprovalSummary({
+ }
+ 
+ function firstLine(code: string): string {
+-  const line = code.split("\n")[0].trim();
+-  return line.length > PEEK_CHARS ? `${line.slice(0, PEEK_CHARS - 1)}…` : line;
++  const lines = code.split("\n").filter((l) => l.trim() !== "");
++  const first = (lines[0] ?? "").trim();
++  const cut = first.length > PEEK_CHARS ? `${first.slice(0, PEEK_CHARS - 1)}…` : first;
++  const more = lines.length - 1;
++  return more > 0 ? `${cut} (+${more} more ${more === 1 ? "line" : "lines"})` : cut;
+ }
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 224390998b7358059152059da4e4ff36dc539ead..42b5a49328bc57ab76477e02a7fbae74a1f63334 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -427,12 +427,9 @@ export function ApprovalCard({
+     !isMultiChoice
+       ? parseAeSlotsFull(message)
+       : null;
+-  const binaryButtons = (
+-    <div className="flex flex-wrap gap-2 pt-1">
+-      <Button size="sm" onClick={() => submitBinary("accept")} componentId="approval.approve">
+-        <CheckIcon className="mr-1 size-3.5" />
+-        Approve
+-      </Button>
++  // The options beyond Approve and Reject; the summary card's read row offers them behind More.
++  const binaryExtras = (
++    <>
+       {codexPersistModes.includes("session") && (
+         <Button
+           size="sm"
+@@ -491,6 +488,15 @@ export function ApprovalCard({
+           Approve &amp; don't ask again for {rememberTarget}
+         </Button>
+       )}
++    </>
++  );
++  const binaryButtons = (
++    <div className="flex flex-wrap gap-2 pt-1">
++      <Button size="sm" onClick={() => submitBinary("accept")} componentId="approval.approve">
++        <CheckIcon className="mr-1 size-3.5" />
++        Approve
++      </Button>
++      {binaryExtras}
+       <Button
+         size="sm"
+         variant="outline"
+@@ -502,6 +508,17 @@ export function ApprovalCard({
+       </Button>
+     </div>
+   );
++  const codexExtras = execPolicyAmendment ? (
++    <Button
++      size="sm"
++      variant="outline"
++      onClick={() => submitExecPolicyAmendment(execPolicyAmendment)}
++      componentId="approval.approve_command_remember"
++    >
++      <CheckIcon className="mr-1 size-3.5" />
++      Approve and remember
++    </Button>
++  ) : null;
+   const codexCommandButtons = (
+     <div className="flex flex-wrap items-center gap-2 pt-1" data-testid="codex-command-actions">
+       <Button
+@@ -512,17 +529,7 @@ export function ApprovalCard({
+         <CheckIcon className="mr-1 size-3.5" />
+         Approve
+       </Button>
+-      {execPolicyAmendment && (
+-        <Button
+-          size="sm"
+-          variant="outline"
+-          onClick={() => submitExecPolicyAmendment(execPolicyAmendment)}
+-          componentId="approval.approve_command_remember"
+-        >
+-          <CheckIcon className="mr-1 size-3.5" />
+-          Approve and remember
+-        </Button>
+-      )}
++      {codexExtras}
+       <Button size="sm" variant="outline" onClick={() => submitBinary("decline")}>
+         <XIcon className="mr-1 size-3.5" />
+         Reject
+@@ -715,6 +722,7 @@ export function ApprovalCard({
+         onApprove={() => submitBinary("accept")}
+         onReject={() => submitBinary("decline")}
+         buttons={isCodexCommandApproval ? codexCommandButtons : binaryButtons}
++        extras={isCodexCommandApproval ? codexExtras : binaryExtras}
+         hasMore={Boolean(
+           allowAutoMode ||
+           allowAllEdits ||
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index bf82e494a35e6cf27804af6029c76563429931f7..7cc1083204d4ba6d8b2625d7238fc53d3f12137f 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -22,8 +22,8 @@ const RISK_CASES: [string, ApprovalRisk][] = [
+   ["find . -fprint out.txt", "write"],
+   ["find . -newer x -foo", "write"],
+   // quoting and backslashes hide a flag from the checks (H1)
+-  ['find . "-delete"', "write"],
+-  ["find . -\\delete", "write"],
++  ['find . "-delete"', "destructive"],
++  ["find . -\\delete", "destructive"],
+   ["find . -maxdepth 0 '-exec' touch pwned {} +", "write"],
+   ["git diff '--output=../x'", "write"],
+   ["git diff --output=x", "write"],
+@@ -71,6 +71,18 @@ const RISK_CASES: [string, ApprovalRisk][] = [
+   ["kill -KILL 12", "destructive"],
+   ["kill -s KILL 12", "destructive"],
+   ["docker run --rm img", "write"],
++  // quote and backslash obfuscation does not hide a delete (N1)
++  ["\\rm -rf x", "destructive"],
++  ["r\\m -rf x", "destructive"],
++  ["'r'm -rf x", "destructive"],
++  ["r''m x", "destructive"],
++  // a force push by refspec (N2)
++  ["git push origin +main", "destructive"],
++  ["git push origin +HEAD:main", "destructive"],
++  // a revision suffix is plain, ~user is not (N4)
++  ["git diff HEAD~1 -- web", "read"],
++  ["git log main~3..main", "read"],
++  ["ls ~root", "write"],
+   ["cat a > b", "write"],
+   ["echo hi | tee out.txt", "write"],
+   ["echo $(whoami)", "write"],
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 76ffdf76dc7352c495272fbea2fe06c693ea5432..1af775bd5d6391f5797b55a435e7070ffe66b47b 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -48,7 +48,7 @@ const DESTRUCTIVE: readonly (readonly [RegExp, string])[] = [
+   [/\bgit\s+restore\b/, "discards work"],
+   [/\bgit\s+stash\s+(?:drop|clear)\b/, "discards work"],
+   [
+-    /\bgit\s+push\b[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force(?:-with-lease)?|--delete|-d|\+\S|:\S+)(?=[\s=]|$)/,
++    /\bgit\s+push\b[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force(?:-with-lease)?|--delete|-d|\+\S+|:\S+)(?=[\s=]|$)/,
+     "rewrites remote",
+   ],
+   [/\bgit\s+branch\b[^;&|\n]*\s-[a-zA-Z]*D/, "deletes a branch"],
+@@ -87,12 +87,17 @@ const FIND_FLAGS = new Set([
+ ]); // prettier-ignore
+ // A token with no quote, backslash, glob, expansion or redirect character, so the shell
+ // passes it on exactly as written and the flag checks below see what really runs.
+-const SAFE_TOKEN = /^(?:~(?:\/[A-Za-z0-9_./:=,@%+-]*)?|[A-Za-z0-9_./:=,@%+-]+)$/;
++// `~` is allowed as a leading `~/` and as a revision suffix (`HEAD~1`), never as `~user`.
++const SAFE_TOKEN = /^(?:~(?:\/[A-Za-z0-9_./:=,@%+-]*)?|(?:[A-Za-z0-9_./:=,@%+-]|~\d)+)$/;
+ const SED_PRINT = /^\$?\d*(?:,(?:\d+|\$))?p$/;
+ 
+ function dangerOf(command: string): string | null {
+   const norm = command.replace(GIT_GLOBALS, "git ");
+-  for (const [pattern, label] of DESTRUCTIVE) if (pattern.test(norm)) return label;
++  // Also try the command with quotes and backslashes removed: `\rm`, `r''m` and `'r'm` run rm.
++  const bare = norm.replace(/['"\\]/g, "");
++  for (const [pattern, label] of DESTRUCTIVE) {
++    if (pattern.test(norm) || pattern.test(bare)) return label;
++  }
+   return null;
+ }
+ 

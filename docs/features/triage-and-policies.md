@@ -56,7 +56,7 @@ A lead can hand work off by starting a new chat itself: `create_session` with `s
 
 ## Closed chats leave the list
 
-A chat that has sat idle in reference for ten minutes, with nothing running and no approval or gate open, is archived the same way the Archive button does it. A failed chat (its runner gone, nothing running) is archived like an idle one, unless its runner only just dropped and Omnigent may still resume it, and the helpers of a lead you archived by hand follow once nothing in them runs. A chat someone unarchives is left alone until its status changes, and chats shared with anyone else are never archived this way. `AE_AUTO_ARCHIVE=0` turns it off and `AE_AUTO_ARCHIVE_MINUTES` sets the wait.
+A chat that has sat idle in reference for ten minutes, with nothing running and no approval or gate open, is archived the same way the Archive button does it. A failed chat (its runner gone, nothing running) is archived like an idle one, unless its runner only just dropped and Omnigent may still resume it, and the helpers of a lead you archived by hand follow once nothing in them runs. A chat someone unarchives is left alone until its status changes, and chats shared with anyone else are never archived this way. Neither is your master chat: it sits in reference so it holds no slot, and it is meant to stay open. `AE_AUTO_ARCHIVE=0` turns it off and `AE_AUTO_ARCHIVE_MINUTES` sets the wait.
 
 **Where:** On its own, on the server; the archived chats are under Archived in the sidebar.<br>
 **Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
@@ -84,9 +84,9 @@ Patches 0318 and 0319 refused a question card that arrived with no reply text ab
 
 ## Agents that ship with it
 
-Four agent specs come with the fork, each a single `agent.yaml` with a short list of tools, and none of them merges anything. Two run on a schedule: a steward writes a brief each weekday morning (what to merge, what resurfaces from the lot today), and a shutdown agent writes a resume note for each working session at the end of the day. The orchestrator starts and briefs sessions when you talk to it, from the phone for example, and checks in on them hourly. `reviewer-codex` reviews on request and is off by default.
+Five agent specs come with the fork, each a single `agent.yaml` with a short list of tools, and none of them merges anything. Two run on a schedule: a shutdown agent writes a resume note for each working session at the end of the day, and `preset-reviewer` is fired on Mondays by the "Preset review check" task once a user switches preset insights on. `steward` stays registered, but its scheduled run and its Dashboard card are retired. The orchestrator starts and briefs sessions when you talk to it, from the phone for example, and checks in on them hourly. `reviewer-codex` reviews on request and is off by default.
 
-**Where:** The steward's brief on the Session Dashboard; the orchestrator from New session. The README's agents table lists each one's schedule and tools.<br>
+**Where:** The orchestrator from New session, which also gives the weekday morning brief in your master chat (see [Master chat](master-chat.md)). The README's agents table lists each one's schedule and tools.<br>
 **Built from:** core patches [`0029`](../../patches/0029-ae-patch-Add-keep_runs-to-scheduled-tasks-and-a-post.patch), [`0033`](../../patches/0033-ae-patch-File-each-scheduled-task-run-into-the-task-.patch); [`agents`](../../agents)
 
 ## Policies you can edit

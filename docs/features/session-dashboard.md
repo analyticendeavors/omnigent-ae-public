@@ -8,10 +8,10 @@ Stock Omnigent lists sessions in the sidebar and collects their questions in the
 
 <p align="center"><img src="../media/dashboard-overview.jpg" alt="A Session Dashboard row with the slot count"></p>
 
-The sidebar gets a Session Dashboard row that shows how many working slots are in use, such as 3/3, and turns red at the limit. The same count rides on the installed app's icon. The row opens the Dashboard, and lights up only while you are on it.
+The sidebar gets a Session Dashboard row that shows how many working slots are in use, such as 3/3, and turns red at the limit. The same count rides on the installed app's icon, on every client. Settings > Chat > "App icon badge counts" picks Top-level sessions (default, the number in the row) or All sessions (working helper sessions too); it is saved on the device. The row opens the Dashboard, and lights up only while you are on it.
 
 **Where:** The Session Dashboard row in the sidebar, below Inbox and Admin Center.<br>
-**Built from:** core patches [`0002`](../../patches/0002-ae-patch-Add-a-server.request-host-method-and-ae.-la.patch), [`0007`](../../patches/0007-ae-patch-Name-the-slots-row-Dashboard-and-show-the-s.patch), [`0008`](../../patches/0008-ae-patch-Show-the-slot-count-on-the-installed-app-s-.patch), [`0014`](../../patches/0014-ae-patch-Take-the-slot-limit-from-the-server-s-capac.patch), [`0059`](../../patches/0059-ae-patch-Light-the-Dashboard-row-only-on-the-Dashboa.patch), [`0073`](../../patches/0073-ae-patch-Rename-the-sidebar-s-Dashboard-row-to-Sessi.patch); [`packages/ae_omni_extension`](../../packages/ae_omni_extension); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
+**Built from:** core patches [`0002`](../../patches/0002-ae-patch-Add-a-server.request-host-method-and-ae.-la.patch), [`0007`](../../patches/0007-ae-patch-Name-the-slots-row-Dashboard-and-show-the-s.patch), [`0008`](../../patches/0008-ae-patch-Show-the-slot-count-on-the-installed-app-s-.patch), [`0014`](../../patches/0014-ae-patch-Take-the-slot-limit-from-the-server-s-capac.patch), [`0059`](../../patches/0059-ae-patch-Light-the-Dashboard-row-only-on-the-Dashboa.patch), [`0073`](../../patches/0073-ae-patch-Rename-the-sidebar-s-Dashboard-row-to-Sessi.patch), [`0445`](../../patches/0445-ae-patch-Let-the-app-icon-badge-count-top-level-or-a.patch); [`packages/ae_omni_extension`](../../packages/ae_omni_extension); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
 
 ## A header in Flow or Brief
 
@@ -26,7 +26,7 @@ The header sums up the morning. Flow shows each slot with how long it has run, o
 
 <p align="center"><img src="../media/dashboard-your-move.webp" alt="Your move"></p>
 
-Everything that waits on you comes first: an open fork gate, a question or approval, a blocked session, a session ready for review. A gate card shows the work the agent found and its four answers as buttons, so you can decide without opening the chat. The morning steward's brief sits under the list.
+Everything that waits on you comes first: an open fork gate, a question or approval, a blocked session, a session ready for review. A gate card shows the work the agent found and its four answers as buttons, so you can decide without opening the chat. The morning brief is no longer a card here; the master chat gives it.
 
 **Where:** Your move, the first section of the Session Dashboard.<br>
 **Built from:** core patches [`0002`](../../patches/0002-ae-patch-Add-a-server.request-host-method-and-ae.-la.patch), [`0025`](../../patches/0025-ae-patch-Let-navigation.openExternal-open-GitHub-pul.patch); [`packages/ae_omni_extension`](../../packages/ae_omni_extension); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)

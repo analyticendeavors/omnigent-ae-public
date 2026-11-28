@@ -50,7 +50,7 @@ Grouped the way you meet them in a working day. Each picture opens a page with e
 </tr>
 <tr>
 <td width="50%" valign="top"><a href="docs/features/usage-and-accounts.md"><img src="docs/media/usage-popover-thumb.webp" alt="Usage and accounts"></a><br><sub>ACCOUNTS AND ADMIN</sub><br><b><a href="docs/features/usage-and-accounts.md">Usage and accounts</a></b><br>Plan limits per account, backup and shared Claude accounts, and a context ring that warns before the window fills.</td>
-<td width="50%" valign="top"><a href="docs/features/admin-center.md"><img src="docs/media/admin-board-thumb.webp" alt="Admin Center"></a><br><sub>ACCOUNTS AND ADMIN</sub><br><b><a href="docs/features/admin-center.md">Admin Center</a></b><br>A board of cards for whoever runs the server: deploy hold, host, accounts, limits and spend, plus editable global policies.</td>
+<td width="50%" valign="top"><a href="docs/features/admin-center.md"><img src="docs/media/admin-board-thumb.webp" alt="Admin Center"></a><br><sub>ACCOUNTS AND ADMIN</sub><br><b><a href="docs/features/admin-center.md">Admin Center</a></b><br>A tabbed page for whoever runs the server: what needs you, deploys, the host, accounts and spend, plus editable global policies.</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><a href="docs/features/phone.md"><img src="docs/media/phone-dashboard-thumb.webp" alt="Phone"></a><br><sub>ON THE PHONE</sub><br><b><a href="docs/features/phone.md">Phone</a></b><br>The Dashboard, Run with a safety sheet, terminal Paste, the action dock and menus sized for a thumb.</td>
@@ -188,7 +188,7 @@ optional, and each says what is missing instead of failing:
 
 | Integration | Variables | Without them |
 |---|---|---|
-| task-store: the Parking Lot page, Your move's lot block, `park_fork` and `list_parked` in the agents' MCP server, the steward's brief | `AE_TASK_STORE_URL`, `AE_CF_ACCESS_CLIENT_ID`, `AE_CF_ACCESS_CLIENT_SECRET` | `/v1/ae/lot*` answers 503 "task-store is not configured" naming the two variables; everything else runs. task-store is Analytic Endeavors' own task app behind Cloudflare Access and is not published, so these features need an equivalent service or stay off |
+| task-store: the Parking Lot page, Your move's lot block, `park_fork` and `list_parked` in the agents' MCP server | `AE_TASK_STORE_URL`, `AE_CF_ACCESS_CLIENT_ID`, `AE_CF_ACCESS_CLIENT_SECRET` | `/v1/ae/lot*` answers 503 "task-store is not configured" naming the two variables; everything else runs. task-store is Analytic Endeavors' own task app behind Cloudflare Access and is not published, so these features need an equivalent service or stay off |
 | GitHub: Your move's pull requests, the PR cards' Merge button | `AE_GITHUB_TOKEN`, `AE_GITHUB_REPOS`, `AE_GITHUB_LOGIN` | both sections say how to add the token; without `AE_GITHUB_REPOS` Your move asks for the repos, and without `AE_GITHUB_LOGIN` it counts the token's own login |
 | Fabric capacities in the Admin Center | `AE_FABRIC_WAKE_URL_<NAME>`, `AE_FABRIC_SUSPEND_KEY_<NAME>`; for every capacity with Pause, Start and resize, `AE_FABRIC_CAPACITIES_URL` and `AE_FABRIC_CAPACITIES_KEY` (2026-10-21) | `GET /v1/ae/fabric` says how to add one; a capacity with no suspend key has Wake only; without the fleet pair only the wake URL capacities show and resize answers 409 |
 | Databricks spend in the Admin Center | `AE_DATABRICKS_HOST`, `AE_DATABRICKS_CLIENT_ID`, `AE_DATABRICKS_CLIENT_SECRET` | the section is off; `GET /v1/ae/databricks` says how to add them |
@@ -231,7 +231,7 @@ upstream.lock             the pin: tag, sha, fork branch, PATCH_COUNT
 patches/                  git format-patch form of the fork branch: NNNN-*.patch, one per commit (the count is PATCH_COUNT in `upstream.lock`); the list and the why per patch are in patches/README.md
 packages/ae_omni_policies the AE layer: labels, slot cap, hurry modes, the observer, the fork classifier, the rabbit-hole check, task-store client, GitHub client, the Fabric Logic App client, /v1/ae routes (Your move included), the stdio MCP server, the schedule seeder, the plan limits store and host relay
 packages/ae_omni_extension the Dashboard (the Parking Lot and Your move pages until 2026-09-24) and the Admin Center (2026-10-16 as Fabric Admin): manifest, the committed bundle, its vite source under web/
-agents/                   steward, shutdown, orchestrator and reviewer-codex as single-file agent.yaml specs (OMNIGENT_BUILTIN_AGENT_DIRS)
+agents/                   shutdown, orchestrator, reviewer-codex, preset-reviewer and steward as single-file agent.yaml specs (OMNIGENT_BUILTIN_AGENT_DIRS); steward stays and stays registered, only its scheduled run and its Dashboard card are retired
 config/server.yaml        the server config that loads the AE layer (policy_modules, debug_router_modules, ae_seed_policies (the Global Policies page's first-boot seed since 2026-10-18), the commented llm: examples, the agents' environment)
 config/*.env.example      every variable the server (server.env.example) and the box host (host.env.example) read; the box copies them to config/*.env, gitignored
 scripts/                  fork-push (leak scan, then push to the public fork), check-lock, apply-patches, export-patches, rebase-patches, sync-upstream, next-release-tag, regen-golden-note, port-triage-fixtures, backfill-triage-notes, claude-effort-defaults, seed-schedules, leak-scan (with leak-allowlist.txt and the hooks/pre-push hook; docs/LEAK-SCAN.md), ae-health, docs-coverage (plus _lib.sh)
@@ -277,7 +277,7 @@ just image-smoke      # omni --version, the extension listed and its bundle reso
 just golden-note P    # regenerate the note fixture from the worker's TypeScript at P (ae-claude-skills)
 just triage-fixtures P # re-port the nine triage-gate scenarios from scripts/test-triage-gate.sh at P (ae-claude-skills)
 just sync vX.Y.Z      # move the pin (docs/UPSTREAM-SYNC.md)
-just schedules-seed U # create or update the two scheduled tasks on the server at U (Phase 5)
+just schedules-seed U # create or update the scheduled task (AE shutdown note) on the server at U, and delete the retired AE steward row (Phase 5)
 just ae-health U      # GET /v1/ae/health on the server at U with the stored login (Phase 6)
 just docs-coverage T  # core patches since release tag T that no page under docs/features covers (the public release checks this)
 ```
@@ -288,7 +288,7 @@ bundle from `packages/ae_omni_extension/src/ae_omni_extension` on disk; rebuild 
 
 ## The scheduled agents (Phase 5)
 
-Four agent specs live in `agents/` (two scheduled, one interactive, one off by default), one directory each, loaded by upstream's
+Five agent specs live in `agents/` (`shutdown`, scheduled; `orchestrator`, interactive; `reviewer-codex`, off by default; `preset-reviewer`, fired by the Preset review check task; and `steward`, whose directory stays and stays registered while its scheduled run and Dashboard card are retired), one directory each, loaded by upstream's
 single-file grammar (`upstream/docs/AGENT_YAML_SPEC.md`). The server registers them
 as built-ins from an environment variable, and their schedules are rows created
 through the API, so turning them on is two lines and one command:
@@ -301,7 +301,6 @@ just schedules-seed https://<box-hostname>.<tailnet>.ts.net:8010                
 
 | Agent | Harness | Fires | Tools (MCP allowlist) | Writes |
 |---|---|---|---|---|
-| `steward` | claude-sdk | weekdays 08:00, server's `AE_TASK_STORE_TZ` | `list_parked`, `omni_capacity`; box memory's read tools | nothing: one brief, lot items resurfacing today and the working sessions with elapsed time |
 | `shutdown` | claude-sdk | weekdays 17:30, server's `AE_TASK_STORE_TZ` | `omni_capacity`, `omni_transcript`; box memory's read tools | nothing: one THREAD / STATE / NEXT / SLOT / QUADRANT note per working session; the operator flips the status from the Parking Lot page |
 | `reviewer-codex` | codex | on request, off by default | none (read-only `os_env`) | nothing: findings with file and line |
 | `orchestrator` | claude-sdk | when the operator talks to it; its own hourly check-in | `omni_capacity`, `omni_transcript`, `omni_set_status`, `list_parked`, `create_session`, `post_message`, `answer_child_question`, `schedule_checkin`, `list_prs`, `ask_user` | sessions it starts and briefs, messages to them, its one check-in schedule, review on merged work; never a merge |
@@ -445,8 +444,9 @@ it opens weekly updates for the actions, the two Python packages, the extension'
 web workspace and the host container's egress proxy image (minor and patch bumps
 grouped, each major on its own); they reach this repository in its next release,
 and the upstream submodule is left to `upstream.lock`. When a public repository
-publishes, `image.yml` also pushes a build provenance attestation beside each
-image (`gh attestation verify oci://<image>:<tag> -R <owner>/<repo>` checks it), and
+publishes, `image.yml` also records a build provenance attestation for each
+image in GitHub's attestation store, not in GHCR (`gh attestation verify
+oci://<image>:<tag> -R <owner>/<repo>` checks it), and
 `.github/workflows/scorecard.yml` runs OpenSSF Scorecard weekly and on every push to
 `main` for the badge above; a private copy skips both. `.github/CODEOWNERS` requests
 the maintainer's review on every pull request.

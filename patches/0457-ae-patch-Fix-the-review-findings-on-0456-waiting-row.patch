@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:18:23 -0800
+Subject: [PATCH 457/465] [ae-patch] Fix the review findings on 0456 waiting
+ row shell chips
+
+---
+ web/src/components/AeSessionActivity.test.tsx | 18 +++++++++++++
+ web/src/components/AeSessionActivity.tsx      | 19 ++++++++++---
+ web/src/components/AeShellChips.tsx           | 18 ++++++++++---
+ web/src/lib/aeShellChipGroups.test.ts         | 27 ++++++++++++++++++-
+ web/src/lib/aeShellChipGroups.ts              | 25 ++++++++++++-----
+ 5 files changed, 92 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/AeSessionActivity.test.tsx b/web/src/components/AeSessionActivity.test.tsx
+index 82dba77455d31ca86892fcf64974c1098292769b..fa22596a440f16d02ea2b97a40213b9af4c311ef 100644
+--- a/web/src/components/AeSessionActivity.test.tsx
++++ b/web/src/components/AeSessionActivity.test.tsx
+@@ -407,6 +407,24 @@ describe("chat status line", () => {
+     expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
+   });
+ 
++  it("resets the expanded list when the session changes", () => {
++    const shells = (n: number) =>
++      Array.from({ length: n }, (_, i) => ({ id: `s${i}`, command: `sleep ${i + 1}` }));
++    setup({ backgroundTaskCount: 4, backgroundTasks: shells(4) });
++    wrap(<AeSessionActivityLine showsWorking />);
++    fireEvent.click(screen.getByTestId("ae-activity-shell-more"));
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(4);
++    act(() => {
++      useChatStore.setState({
++        conversationId: "conv_other",
++        backgroundTaskCount: 10,
++        backgroundTasks: shells(10),
++      });
++    });
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
++    expect(screen.getByTestId("ae-activity-shell-more")).toHaveTextContent("+7 more");
++  });
++
+   it("lists every member of a merged shell chip in its popover", () => {
+     const loop = (id: string, tail: string) => ({
+       id,
+diff --git a/web/src/components/AeSessionActivity.tsx b/web/src/components/AeSessionActivity.tsx
+index 4417e0d911a67c1cec8b28b507811f767355a6c7..67b360b4b12d93e041a211428218bd1415990700 100644
+--- a/web/src/components/AeSessionActivity.tsx
++++ b/web/src/components/AeSessionActivity.tsx
+@@ -279,8 +279,16 @@ function shellLabel(task: BackgroundTaskInfo): string {
+ }
+ 
+ /** A shell chip opens the full description and command, as the composer pill did. */
+-function ShellChip({ task, group }: { task: BackgroundTaskInfo; group?: BackgroundTaskInfo[] }) {
+-  const label = shellLabel(task);
++function ShellChip({
++  task,
++  group,
++  groupLabel,
++}: {
++  task: BackgroundTaskInfo;
++  group?: BackgroundTaskInfo[];
++  groupLabel?: string;
++}) {
++  const label = groupLabel ?? shellLabel(task);
+   const count = group?.length ?? 1;
+   const command = task.command?.trim();
+   return (
+@@ -304,7 +312,7 @@ function ShellChip({ task, group }: { task: BackgroundTaskInfo; group?: Backgrou
+       >
+         <div className="flex flex-col gap-1">
+           <span className="text-sm text-foreground [overflow-wrap:anywhere]">{label}</span>
+-          {command && command !== label && (
++          {command && command !== label && count === 1 && (
+             <span className="whitespace-pre-wrap font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+               {command}
+             </span>
+@@ -421,8 +429,11 @@ export function AeSessionActivityLine({ showsWorking }: { showsWorking: boolean
+               <AgentChip key={agent.id} agent={agent} now={now} />
+             ))}
+             <AeShellChips
++              key={data.conversationId}
+               shells={data.shells}
+-              renderChip={(task, group) => <ShellChip task={task} group={group} />}
++              renderChip={(task, group, groupLabel) => (
++                <ShellChip task={task} group={group} groupLabel={groupLabel} />
++              )}
+             />
+           </div>
+         )}
+diff --git a/web/src/components/AeShellChips.tsx b/web/src/components/AeShellChips.tsx
+index 17617694d0b0f3aaef661068558a6c5b4ab87166..dbeef749e3b40b1fdf7c63f84495e55edd07a60c 100644
+--- a/web/src/components/AeShellChips.tsx
++++ b/web/src/components/AeShellChips.tsx
+@@ -1,7 +1,7 @@
+ // The waiting row's shell chips: identical wait loops merge into one chip with a
+ // count, and more than three groups fold behind a "+N more" toggle.
+ 
+-import { useId, useState, type ReactElement } from "react";
++import { useEffect, useId, useState, type ReactElement } from "react";
+ import { AE_SHELL_GROUPS_VISIBLE, aeGroupShells, aeShellLabel } from "@/lib/aeShellChipGroups";
+ import type { BackgroundTaskInfo } from "@/lib/types";
+ 
+@@ -29,6 +29,7 @@ export function AeShellGroupMembers({ tasks }: { tasks: BackgroundTaskInfo[] })
+           className="whitespace-pre-wrap font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"
+         >
+           {t.command?.trim() || aeShellLabel(t)}
++          {t.status && <span className="ml-1.5 font-sans">({t.status})</span>}
+         </li>
+       ))}
+     </ul>
+@@ -40,19 +41,28 @@ export function AeShellChips({
+   renderChip,
+ }: {
+   shells: BackgroundTaskInfo[];
+-  renderChip: (first: BackgroundTaskInfo, group: BackgroundTaskInfo[]) => ReactElement;
++  renderChip: (
++    first: BackgroundTaskInfo,
++    group: BackgroundTaskInfo[],
++    label: string | undefined,
++  ) => ReactElement;
+ }) {
+-  const [expanded, setExpanded] = useState(false);
++  const [expandedRaw, setExpanded] = useState(false);
+   const listId = useId();
+   const groups = aeGroupShells(shells);
+   const hidden = Math.max(0, groups.length - AE_SHELL_GROUPS_VISIBLE);
++  // Expansion only means something while groups are hidden; clear it when none are.
++  const expanded = expandedRaw && hidden > 0;
++  useEffect(() => {
++    if (expandedRaw && hidden === 0) setExpanded(false);
++  }, [expandedRaw, hidden]);
+   const shown = expanded ? groups : groups.slice(0, AE_SHELL_GROUPS_VISIBLE);
+   return (
+     <>
+       <div id={listId} className="contents">
+         {shown.map((g) => (
+           <span key={g.key} className="contents">
+-            {renderChip(g.tasks[0], g.tasks)}
++            {renderChip(g.tasks[0], g.tasks, g.count > 1 ? g.label : undefined)}
+           </span>
+         ))}
+       </div>
+diff --git a/web/src/lib/aeShellChipGroups.test.ts b/web/src/lib/aeShellChipGroups.test.ts
+index 9bdb47a2535870730ebc2433d44a3a40bd4af741..879084aa803a68aace1d3971c54a0a6dbf787df7 100644
+--- a/web/src/lib/aeShellChipGroups.test.ts
++++ b/web/src/lib/aeShellChipGroups.test.ts
+@@ -24,7 +24,7 @@ describe("aeGroupShells", () => {
+ 
+   it("keeps different commands apart, in first-seen order", () => {
+     const groups = aeGroupShells([{ command: "sleep 1" }, { command: "sleep 2" }]);
+-    expect(groups.map((g) => g.key)).toEqual(["sleep 1", "sleep 2"]);
++    expect(groups.map((g) => g.label)).toEqual(["sleep 1", "sleep 2"]);
+   });
+ 
+   it("lets the description win over the command", () => {
+@@ -43,4 +43,29 @@ describe("aeGroupShells", () => {
+     ]);
+     expect(groups).toHaveLength(2);
+   });
++
++  it("labels a merged loop group with its shared condition", () => {
++    const [g] = aeGroupShells([loop("a"), loop("b")]);
++    expect(g.label).toBe("until [ -z \"$(pgrep -f 'scripts/fit-check.mjs')\" ]");
++  });
++
++  it("only merges loops whose body is a bare sleep", () => {
++    const two = (a: string, b: string) => aeGroupShells([{ command: a }, { command: b }]);
++    expect(
++      two("while true; do ./poll-a.sh; sleep 5; done", "while true; do ./poll-b.sh; done"),
++    ).toHaveLength(2);
++    expect(
++      two("until false; do ./deploy.sh; done", "until false; do ./backup.sh; done"),
++    ).toHaveLength(2);
++    expect(
++      two(
++        "until grep -q '; do alpha' f; do sleep 5; done",
++        "until grep -q '; do beta' f; do sleep 5; done",
++      ),
++    ).toHaveLength(2);
++  });
++
++  it("keeps a description and a command with the same text apart", () => {
++    expect(aeGroupShells([{ description: "sleep 1" }, { command: "sleep 1" }])).toHaveLength(2);
++  });
+ });
+diff --git a/web/src/lib/aeShellChipGroups.ts b/web/src/lib/aeShellChipGroups.ts
+index 0a9efdde2f9a91ba9c2c1270bc04e4c3f5c74cce..f1cded94cec9fcd807f91c457fee92065924840f 100644
+--- a/web/src/lib/aeShellChipGroups.ts
++++ b/web/src/lib/aeShellChipGroups.ts
+@@ -5,6 +5,8 @@ import type { BackgroundTaskInfo } from "@/lib/types";
+ 
+ export interface AeShellChipGroup {
+   key: string;
++  /** What a merged chip shows: the normalised text shared by every member. */
++  label: string;
+   tasks: BackgroundTaskInfo[];
+   count: number;
+ }
+@@ -18,21 +20,32 @@ export function aeShellLabel(task: BackgroundTaskInfo): string {
+ }
+ 
+ const WAIT_LOOP_START = /^(?:until |while |timeout\s+\d+\s+bash\s+-c\s+'while)/;
++const SLEEP_BODY = /^sleep \d+(?:\.\d+)?$/;
+ 
+ /**
+- * Whitespace-collapsed label; a wait loop (`until`, `while`, `timeout N bash -c
+- * 'while`) compares on its condition, the text before the first `; do `, so
+- * loops that differ only in what follows the wait still match.
++ * The whitespace-collapsed text a chip shows. A wait loop (`until`, `while`,
++ * `timeout N bash -c 'while`) whose body is only `sleep <n>` is cut at its
++ * first `; do `, so loops that differ only in what follows the wait still
++ * match. Any other body keeps the full text: when in doubt, do not merge.
+  */
+-export function aeShellGroupKey(task: BackgroundTaskInfo): string {
++export function aeShellGroupText(task: BackgroundTaskInfo): string {
+   const text = aeShellLabel(task).replace(/\s+/g, " ");
+   if (!task.description?.trim() && WAIT_LOOP_START.test(text)) {
+     const cut = text.indexOf("; do ");
+-    if (cut > 0) return text.slice(0, cut);
++    if (cut > 0) {
++      const rest = text.slice(cut + 5);
++      const end = rest.indexOf("; done");
++      if (end >= 0 && SLEEP_BODY.test(rest.slice(0, end).trim())) return text.slice(0, cut);
++    }
+   }
+   return text;
+ }
+ 
++/** Group key: description and command text never share a namespace. */
++export function aeShellGroupKey(task: BackgroundTaskInfo): string {
++  return `${task.description?.trim() ? "d" : "c"}:${aeShellGroupText(task)}`;
++}
++
+ /** Groups in first-seen order. */
+ export function aeGroupShells(shells: BackgroundTaskInfo[]): AeShellChipGroup[] {
+   const groups = new Map<string, AeShellChipGroup>();
+@@ -43,7 +56,7 @@ export function aeGroupShells(shells: BackgroundTaskInfo[]): AeShellChipGroup[]
+       group.tasks.push(task);
+       group.count += 1;
+     } else {
+-      groups.set(key, { key, tasks: [task], count: 1 });
++      groups.set(key, { key, label: aeShellGroupText(task), tasks: [task], count: 1 });
+     }
+   }
+   return [...groups.values()];

@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from ae_omni_policies import box_health
+from ae_omni_policies import box_health, box_health_cleanup
 from ae_omni_policies.box_health import (
     BoxHealthPost,
     BoxHealthStore,
@@ -328,6 +328,53 @@ def test_litter_needs_five_thousand_stale_entries_for_one_user() -> None:
 
     assert tone_of(view_of(make_post(users=[litter(4999)])), "bloat") == "green"
     assert tone_of(view_of(make_post(users=[litter(5000)])), "bloat") == "amber"
+
+
+def _litter_offer() -> box_health.OfferItem:
+    return box_health.OfferItem(
+        action="tmp_litter", owner="Owner", where="box", count=1, files=1, bytes=1
+    )
+
+
+def test_litter_amber_counts_only_unswept_bytes_at_the_mb_line() -> None:
+    mb = 1024**2
+
+    def other(nbytes: int, group: str = "other", entries: int = 3) -> UserHealth:
+        return user(litter=[LitterGroup(group=group, entries=entries, stale=0, bytes=nbytes)])
+
+    assert tone_of(view_of(make_post(users=[other(500 * mb - 1)])), "bloat") == "green"
+    over = view_of(make_post(users=[other(500 * mb)]))
+    assert tone_of(over, "bloat") == "amber"
+    assert "the sweep leaves alone" in over.needs[0].text
+    # The size line has its own key shape so no Clean up button maps to it.
+    assert over.needs[0].key.startswith("litter-size:")
+    assert box_health_cleanup._need_action(over.needs[0].key, [_litter_offer()]) is None
+    both = user(
+        litter=[
+            LitterGroup(group="sec-appr-*", entries=9000, stale=9000),
+            LitterGroup(group="other", entries=3, stale=0, bytes=900 * mb),
+        ]
+    )
+    keys = [n.key for n in view_of(make_post(users=[both])).needs]
+    assert len([k for k in keys if k.startswith("litter")]) == 1
+    assert keys[0].startswith("litter:")
+    assert box_health_cleanup._need_action(keys[0], [_litter_offer()]) == "tmp_litter"
+    # Bytes in a group the sweep does remove never trip the size rule.
+    assert tone_of(view_of(make_post(users=[other(900 * mb, "media-*")])), "bloat") == "green"
+
+
+def test_the_litter_mb_line_is_an_env_setting_and_the_count_rule_stays() -> None:
+    mb = 1024**2
+    big = user(litter=[LitterGroup(group="other", entries=1, stale=0, bytes=60 * mb)])
+    cfg = box_health.config({"AE_BOX_HEALTH_LITTER_WARN_MB": "50"})
+    assert cfg.litter_warn_mb == 50 and box_health.config({}).litter_warn_mb == 500
+    post = make_post(users=[big])
+    assert box_health.view(stored(post, None), NOW, cfg).areas
+    amber = box_health.view(stored(post, None), NOW, cfg)
+    assert next(a.tone for a in amber.areas if a.id == "bloat") == "amber"
+    count = user(litter=[LitterGroup(group="sec-appr-*", entries=5000, stale=5000, bytes=0)])
+    both = view_of(make_post(users=[count]))
+    assert both.needs[0].text.endswith("old /tmp entries")
 
 
 def test_docker_reclaim_edge() -> None:

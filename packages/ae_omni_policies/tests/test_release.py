@@ -144,3 +144,13 @@ async def test_settings_the_example_sets_and_the_env_lacks_are_listed(
         mock.get(TAGS).mock(return_value=_tags("ae-v0.16.0.34"))
         answer = await release.status()
     assert answer["env_missing"] == ["AE_NEW_SETTING"]
+
+
+def test_is_mid_turn_is_the_rule_the_deploy_script_applies() -> None:
+    now = 1_795_000_000
+    row = lambda status, seen: SimpleNamespace(live_status=status, runner_last_seen=seen)  # noqa: E731
+    assert release.is_mid_turn(row("running", now - 10), now=now)
+    assert release.is_mid_turn(row("waiting", now - release.RUNNER_FRESH_S), now=now)
+    assert not release.is_mid_turn(row("running", now - release.RUNNER_FRESH_S - 1), now=now)
+    assert not release.is_mid_turn(row("idle", now), now=now)
+    assert not release.is_mid_turn(row("running", None), now=now)

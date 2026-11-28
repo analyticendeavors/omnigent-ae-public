@@ -21,6 +21,7 @@ import {
   INVESTIGATE_HINT,
   ROWS_SHOWN,
   UNDO_MS,
+  reviewGroups,
   waitingText,
 } from "../src/attention";
 import {
@@ -1019,15 +1020,18 @@ describe("the header and the states", () => {
   it("reads again on the page's refresh button and on focus", async () => {
     const { context, calls } = stubContext({ [LIST]: ok(sample()) });
     await mount(context);
-    const reads = () => calls.filter((c) => c.path === "/v1/ae/attention").length;
-    expect(reads()).toBe(1);
+    const paths = () =>
+      calls.map((c) => c.path).filter((path) => path.startsWith("/v1/ae/attention"));
+    expect(paths()).toEqual(["/v1/ae/attention"]);
     const { refreshAll } = await import("../src/tiles");
     refreshAll();
     await flush();
-    expect(reads()).toBe(2);
+    // The refresh button rereads the server's Git lists; a focus read uses the held ones.
+    expect(paths()).toEqual(["/v1/ae/attention", "/v1/ae/attention?fresh=true"]);
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(reads()).toBe(3);
+    expect(paths()).toHaveLength(3);
+    expect(paths()[2]).toBe("/v1/ae/attention");
   });
 
   it("does not redraw an unchanged answer, so an open menu stays open", async () => {
@@ -1131,6 +1135,33 @@ describe("a re-read never tears down what the person is doing", () => {
   });
 });
 
+describe("reviewGroups", () => {
+  const mk = (id: string, source: string, kind = "pr-failing") => item(id, { source: source as never, kind });
+  const ids = (groups: ReturnType<typeof reviewGroups>) => groups.map((g) => g.map((i) => i.id));
+
+  it("keeps home alone and the rest together", () => {
+    expect(ids(reviewGroups([mk("g1", "git"), mk("h1", "home"), mk("v1", "vault")]))).toEqual([["g1", "v1"], ["h1"]]);
+  });
+
+  it("keeps units alone beside an item with outside text, together with box items", () => {
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("g1", "git")]))).toEqual([["g1"], ["u1"]]);
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("t1", "box", "temp")]))).toEqual([["u1", "t1"]]);
+  });
+
+  it("keeps units with unfenced sources and apart from fenced kinds", () => {
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("v1", "vault", "expired")]))).toEqual([["u1", "v1"]]);
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("c1", "cost", "cost-over")]))).toEqual([["c1"], ["u1"]]);
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("x1", "newsource")]))).toEqual([["x1"], ["u1"]]);
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("f1", "family", "family-over")]))).toEqual([["f1"], ["u1"]]);
+    expect(ids(reviewGroups([mk("u1", "box", "units"), mk("s1", "social", "post")]))).toEqual([["s1"], ["u1"]]);
+  });
+
+  it("caps each group at 20", () => {
+    const many = Array.from({ length: 25 }, (_, i) => mk(`g${i}`, "git"));
+    expect(reviewGroups(many).map((g) => g.length)).toEqual([20, 5]);
+  });
+});
+
 describe("Review all", () => {
   const BATCH = "POST /v1/ae/attention/batch";
   const LINE = "attn.git.pr-failing";
@@ -1153,18 +1184,23 @@ describe("Review all", () => {
     expect(button.querySelector("svg.icon-list-check")).not.toBeNull();
   });
 
-  it("is hidden for one item, for held or Review-less items, for a box-only admin and for Temp", async () => {
+  it("shows the source form at one item", async () => {
     const one = stubContext({ [LIST]: ok(overview(many(1, "pr-failing"))) });
-    expect(reviewAll(await mount(one.context))).toBeNull();
-    deactivateAttention();
-    const heldOne = [
-      ...many(1, "pr-failing"),
-      item("pr-failing-h", { working: { session_id: "s1", title: "Chat", path: "/s/s1" } }),
-    ];
-    const held = stubContext({ [LIST]: ok(overview(heldOne)) });
-    expect(reviewAll(await mount(held.context))).toBeNull();
+    const node = await mount(one.context);
+    expect(reviewAll(node)!.textContent).toBe("Review 1");
+    // The line form ("Review all N") still needs two, so the group button is absent.
+    expect(all(node, ".attn-review-all")).toHaveLength(1);
+    expect(all(node, ".attn-review-source")).toHaveLength(1);
+  });
+
+  it("is hidden for held or Review-less items, for a box-only admin and for Temp", async () => {
+    const allHeld = stubContext({
+      [LIST]: ok(overview([item("pr-failing-h", { working: { session_id: "s1", title: "Chat", path: "/s/s1" } })])),
+    });
+    expect(reviewAll(await mount(allHeld.context))).toBeNull();
     deactivateAttention();
     document.body.querySelector(".attn")?.remove();
+    deactivateAttention();
     const noChat = stubContext({ [LIST]: ok(overview(many(3, "pr-failing"), { can_chat: false })) });
     expect(reviewAll(await mount(noChat.context))).toBeNull();
     deactivateAttention();
@@ -1228,9 +1264,9 @@ describe("Review all", () => {
       expect(all(node, ".attn-review-all")).toHaveLength(1);
     });
 
-    it("is hidden at 1 item", async () => {
+    it("shows Review 1 at 1 item", async () => {
       const { context } = stubContext({ [LIST]: ok(overview(boxItems(1, 0))) });
-      expect(sourceButton(await mount(context))).toBeNull();
+      expect(sourceButton(await mount(context))!.textContent).toBe("Review 1");
     });
 
     it("keeps the group buttons when the source has several groups", async () => {

@@ -1,19 +1,19 @@
-"""The two scheduled tasks, seeded by name through ``POST /v1/scheduled-tasks``.
+"""The scheduled task, seeded by name through ``POST /v1/scheduled-tasks``.
 
 Scheduled tasks are rows, not config: upstream creates them through its API
 and the Tasks page (``web/src/pages/TasksPage.tsx``) lists them. So the
-steward and the shutdown note are declared here as data and written by
+shutdown note is declared here as data and written by
 :func:`seed`, which ``scripts/seed-schedules.py`` runs as
 ``just schedules-seed <server-url>``. Idempotent by name: list first, create
 what is missing, patch what drifted, leave the rest alone (a task the owner paused
-stays paused; ``state`` is never sent). Written 2026-09-23 (Phase 5).
+stays paused; ``state`` is never sent), and delete a task named in :data:`RETIRED`.
+Written 2026-09-23 (Phase 5).
 
-Times decided 2026-09-23 (the owner): the steward on weekdays at 08:00 and the
-shutdown note on weekdays at 17:30, both in the server's own zone
-(``AE_TASK_STORE_TZ``, read through ``GET /v1/ae/schedule-defaults`` since 2026-10-22;
+Times decided 2026-09-23 (the owner): the shutdown note on weekdays at 17:30, in the server's own
+zone (``AE_TASK_STORE_TZ``, read through ``GET /v1/ae/schedule-defaults`` since 2026-10-22;
 ``America/Los_Angeles`` on the box), as RRULEs in
 upstream's grammar (``omnigent/server/scheduled/rrule.py``; the floor is one
-hour, so daily rules are far inside it). Both agents are propose-only, so a
+hour, so daily rules are far inside it). The agent is propose-only, so a
 run that spends more than a couple of dollars is a run that went somewhere it
 should not; ``max_cost_usd`` says so.
 
@@ -53,11 +53,6 @@ MAX_COST_USD = 2.0
 # seed() also reads from the server to file a row created before that project.
 PROJECT: str | None = None
 
-STEWARD_PROMPT = (
-    "Run the morning steward brief now. Read the lot and the slots with your tools, "
-    "write the one report your instructions describe, and stop. Nobody is present: "
-    "never ask, never park, never file."
-)
 SHUTDOWN_PROMPT = (
     "Run the end-of-day shutdown note now. For every working session, read its newest "
     "messages with your tools and draft the handoff note your instructions describe, "
@@ -98,19 +93,16 @@ class Schedule:
         }
 
 
-STEWARD = Schedule(
-    name="AE steward",
-    agent="steward",
-    rrule=f"{WEEKDAYS};BYHOUR=8;BYMINUTE=0",
-    prompt=STEWARD_PROMPT,
-)
 SHUTDOWN = Schedule(
     name="AE shutdown note",
     agent="shutdown",
     rrule=f"{WEEKDAYS};BYHOUR=17;BYMINUTE=30",
     prompt=SHUTDOWN_PROMPT,
 )
-SCHEDULES: tuple[Schedule, ...] = (STEWARD, SHUTDOWN)
+SCHEDULES: tuple[Schedule, ...] = (SHUTDOWN,)
+# Names of tasks the seeder deletes: the steward's 08:00 run was replaced by the master chat's
+# morning brief (2026-11-28). Only a task with exactly one of these names is ever deleted.
+RETIRED: tuple[str, ...] = ("AE steward",)
 
 # The orchestrator's check-in (2026-09-25): one row, by name, that the
 # orchestrator agent writes itself through the ``schedule_checkin`` tool, not
@@ -141,6 +133,19 @@ def checkin_rrule(every_hours: int, until: date | None = None, tz: str = TIMEZON
     return rule
 
 
+#: The one line a scheduled check-in posts to the orchestrator session; ``post_message`` lets
+#: exactly this text through without asking the user.
+CHECKIN_TEXT = "Check-in: run your check-in now."
+
+
+def handoff_clause(session_id: str) -> str:
+    """The hand-off instruction for *session_id*; ``post_message`` looks for exactly this."""
+    return (
+        f"Hand it to the orchestrator session the person talks to: call post_message once "
+        f'with session_id {session_id} and the text "{CHECKIN_TEXT}"'
+    )
+
+
 def checkin_prompt(session_id: str | None, note: str | None) -> str:
     """What each check-in fire sends the fresh orchestrator session."""
     lines = ["Scheduled orchestrator check-in."]
@@ -148,8 +153,7 @@ def checkin_prompt(session_id: str | None, note: str | None) -> str:
         lines.append(f"Focus: {' '.join(note.split())}")
     if session_id:
         lines.append(
-            f"Hand it to the orchestrator session the person talks to: call post_message once "
-            f'with session_id {session_id} and the text "Check-in: run your check-in now." '
+            f"{handoff_clause(session_id)} "
             "Then stop. Only if that call fails, run the check-in yourself as your "
             "instructions describe."
         )
@@ -255,14 +259,18 @@ async def projects_by_name(http: httpx.AsyncClient) -> dict[str, str]:
 
 
 async def seed(
-    http: httpx.AsyncClient, schedules: tuple[Schedule, ...] = SCHEDULES
+    http: httpx.AsyncClient,
+    schedules: tuple[Schedule, ...] = SCHEDULES,
+    retired: tuple[str, ...] = RETIRED,
 ) -> list[dict[str, Any]]:
     """Create or update *schedules* on the server *http* points at, in its zone.
 
     :param http: A client for the server, identity headers set.
-    :param schedules: What to ensure; the two shipped ones by default.
+    :param schedules: What to ensure; the shipped one by default.
+    :param retired: Names of tasks to delete; no other task is ever deleted.
     :returns: One ``{"name", "id", "action", "agent_id"}`` per schedule, ``action``
-        being ``created``, ``updated`` or ``unchanged``.
+        being ``created``, ``updated`` or ``unchanged``, then one ``{"name", "id",
+        "action": "deleted"}`` per retired task found.
     :raises SeedError: When an agent is not registered or a call fails. Earlier
         schedules in the tuple are already written by then; a rerun finishes.
     """
@@ -271,6 +279,14 @@ async def seed(
     existing = await list_scheduled(http)
     projects = await projects_by_name(http)
     results: list[dict[str, Any]] = []
+    for name in retired:
+        old = existing.get(name)
+        if old is None:
+            continue
+        response = await http.delete(f"/v1/scheduled-tasks/{old['id']}")
+        if response.status_code != 200:
+            raise _failure(f"deleting the retired {name!r}", response)
+        results.append({"name": name, "id": old["id"], "action": "deleted"})
     for schedule in (
         replace(s, timezone=zone, project=s.project or default_project) for s in schedules
     ):
@@ -335,9 +351,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="seed-schedules",
         description=(
-            "Create or update the AE steward and shutdown-note scheduled tasks on an "
-            "OmniGent server, by name. Identity: the token `omnigent login <url>` stored, "
-            f"or {TOKEN_ENV}."
+            "Create or update the AE shutdown-note scheduled task on an OmniGent server, by "
+            "name, and delete the retired AE steward task. Identity: the token "
+            f"`omnigent login <url>` stored, or {TOKEN_ENV}."
         ),
     )
     parser.add_argument(
@@ -392,9 +408,9 @@ __all__ = [
     "MAX_CHECKIN_HOURS",
     "MAX_COST_USD",
     "PROJECT",
+    "RETIRED",
     "SCHEDULES",
     "SHUTDOWN",
-    "STEWARD",
     "TIMEZONE",
     "Schedule",
     "SeedError",

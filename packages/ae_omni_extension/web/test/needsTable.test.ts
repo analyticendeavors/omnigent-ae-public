@@ -163,7 +163,8 @@ describe("the groups", () => {
     const node = await mount(SAMPLE());
     expect(q(node, '[data-line="attn.git"] .attn-review-source')!.textContent).toContain("Review 3");
     expect(q(node, '[data-line="attn.vault"] .attn-review-source')!.textContent).toContain("Review 2");
-    expect(q(node, '[data-line="attn.box"] .attn-review-source')).toBeNull();
+    // Box health has one reviewable item: the source form shows at one (Review 1).
+    expect(q(node, '[data-line="attn.box"] .attn-review-source')!.textContent).toContain("Review 1");
   });
 });
 

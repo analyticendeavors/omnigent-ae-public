@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:27:17 -0800
+Subject: [PATCH 464/465] [ae-patch] Count the master chat query's observers in
+ the sidebar test instead of live timers.
+
+The sidebar test counted every live 60 second interval in the process, so any other poll under the sidebar would fail it. It now asks the query itself: at least two observers, exactly one with a refetch interval. The retry test advances the fake clock before awaiting the reread, so a returning retry fails by its count of reads instead of by a timeout.
+---
+ web/src/lib/aeMasterChat.test.tsx           |  4 +++-
+ web/src/shell/Sidebar.aeMasterChat.test.tsx | 24 ++++++++++-----------
+ 2 files changed, 14 insertions(+), 14 deletions(-)
+
+diff --git a/web/src/lib/aeMasterChat.test.tsx b/web/src/lib/aeMasterChat.test.tsx
+index bdc1184ae2e0ccdface0049fde753812e5cecc50..7f8c3024988023f3f2a8933dcd7dbb932d4006b5 100644
+--- a/web/src/lib/aeMasterChat.test.tsx
++++ b/web/src/lib/aeMasterChat.test.tsx
+@@ -88,8 +88,10 @@ describe("shared query options", () => {
+     mocks.fetch.mockReset();
+     mocks.fetch.mockImplementation(() => Promise.resolve(new Response("{}", { status: 500 })));
+     await act(async () => {
+-      await refreshAeMasterChat(qc);
++      // Advance before awaiting: with retries back, their backoff then runs and the count shows it.
++      const done = refreshAeMasterChat(qc);
+       await vi.advanceTimersByTimeAsync(30_000);
++      await done;
+     });
+     expect(gets()).toHaveLength(1);
+   });
+diff --git a/web/src/shell/Sidebar.aeMasterChat.test.tsx b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+index a12cd9b50fa7a159376d70671a50e1894a323560..c730bf5a8f73616e07e9181b3b49991b53c44167 100644
+--- a/web/src/shell/Sidebar.aeMasterChat.test.tsx
++++ b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+@@ -55,6 +55,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
+ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+ import { resetAeFamilyClosedCache } from "@/lib/aeFamilyClosed";
+ import { resetAeFamilyFoldsCache } from "@/lib/aeFamilyTree";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+ import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
+ import { Sidebar } from "./Sidebar";
+@@ -90,7 +91,7 @@ function renderSidebar(onClose = vi.fn()) {
+     </QueryClientProvider>
+   );
+   const view = render(ui());
+-  return Object.assign(view, { rerenderSidebar: () => view.rerender(ui()) });
++  return Object.assign(view, { qc, rerenderSidebar: () => view.rerender(ui()) });
+ }
+ 
+ const MASTER = sid("Master chat");
+@@ -162,7 +163,7 @@ describe.each(["default", "family"])("master chat hidden in the %s grouping", (g
+ describe("one master chat refetch timer in the real sidebar", () => {
+   afterEach(() => vi.useRealTimers());
+ 
+-  it("reads once on mount, holds one timer for the row, and reads once more after 60 seconds", async () => {
++  it("reads once on mount, keeps one refetch timer on the query, and reads once more after 60 seconds", async () => {
+     vi.useFakeTimers();
+     // Answer in microtasks only, so a read finishes without a fake timer having to run.
+     mocks.fetch.mockImplementation((url: string) =>
+@@ -176,15 +177,8 @@ describe("one master chat refetch timer in the real sidebar", () => {
+           : { ok: false, status: 404, json: () => Promise.resolve({}) },
+       ),
+     );
+-    const intervals = vi.spyOn(globalThis, "setInterval");
+-    const cleared = vi.spyOn(globalThis, "clearInterval");
+-    const liveTimers = () =>
+-      intervals.mock.calls
+-        .map(([, ms], i) => (ms === 60_000 ? intervals.mock.results[i]?.value : undefined))
+-        .filter((id) => id !== undefined && !cleared.mock.calls.some(([gone]) => gone === id))
+-        .length;
+     setView({ grouping: "default" });
+-    renderSidebar();
++    const { qc } = renderSidebar();
+     const masterGets = () =>
+       mocks.fetch.mock.calls.filter(
+         ([url, init]) =>
+@@ -195,9 +189,13 @@ describe("one master chat refetch timer in the real sidebar", () => {
+       await vi.advanceTimersByTimeAsync(0);
+     });
+     expect(masterGets()).toHaveLength(1);
+-    // Two 60 second timers are live with the real sidebar: the master chat row's and one the
+-    // sidebar already had. A list site calling useAeMasterChat() again would make three.
+-    expect(liveTimers()).toBe(2);
++    // The row and the list site both watch the query, and only the row's observer carries a
++    // refetch timer: a list site calling useAeMasterChat() again would add a second one. The
++    // count of reads cannot show that, because react-query joins interval reads on one query.
++    const observers =
++      qc.getQueryCache().find({ queryKey: AE_MASTER_CHAT_QUERY_KEY })?.observers ?? [];
++    expect(observers.length).toBeGreaterThanOrEqual(2);
++    expect(observers.filter((o) => o.options.refetchInterval)).toHaveLength(1);
+     await act(async () => {
+       await vi.advanceTimersByTimeAsync(60_000);
+     });

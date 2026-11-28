@@ -96,6 +96,23 @@ if ! [[ "$PAUSE_GAP" =~ ^[0-9]+$ ]] || [ "$PAUSE_GAP" -lt 1200 ]; then
   PAUSE_GAP=1800
 fi
 BUSY_TIMEOUT="${AE_AUTO_UPDATE_BUSY_TIMEOUT:-30}"
+# The wrap-up call (2026-11-27): on the first pass that defers a release, the server tells each
+# working session that a restart is coming, and the wait for quiet ends this many seconds
+# later instead of after MAX_DEFER. 0 turns the call off and keeps the MAX_DEFER wait. A
+# value that is not a whole number falls back to 1200.
+WRAPUP_S="${AE_AUTO_UPDATE_WRAPUP_S:-1200}"
+if ! [[ "$WRAPUP_S" =~ ^[0-9]+$ ]]; then
+  note "AE_AUTO_UPDATE_WRAPUP_S=$WRAPUP_S is not a whole number of seconds; using 1200"
+  WRAPUP_S=1200
+fi
+WRAPUP_S="$((10#$WRAPUP_S))"
+# A value above MAX_DEFER would lengthen the wait the call exists to shorten.
+if [ "$WRAPUP_S" -gt "$MAX_DEFER" ]; then
+  note "AE_AUTO_UPDATE_WRAPUP_S=$WRAPUP_S is above AE_AUTO_UPDATE_MAX_DEFER=$MAX_DEFER; using $MAX_DEFER"
+  WRAPUP_S="$MAX_DEFER"
+fi
+# Set once this pass knows a wrap-up call is out for the release it deploys or holds back.
+WRAPUP_ACTIVE=""
 # Where Claude Code keeps its per-process status files, and the /proc to read
 # (both test overrides; background_shell_count, below).
 CLAUDE_SESSIONS="${AE_AUTO_UPDATE_CLAUDE_SESSIONS:-$HOME/.claude/sessions}"
@@ -196,6 +213,100 @@ PASS_GAP=0
 [[ "$PREV_PASS" =~ ^[0-9]+$ ]] && PASS_GAP=$((PASS_START - PREV_PASS))
 printf '%s\n' "$PASS_START" >"$STATE_DIR/last-pass.tmp" && mv "$STATE_DIR/last-pass.tmp" "$STATE_DIR/last-pass"
 
+# read_deploy_hold: the hold as the server's CLI prints it (deploy_hold.py):
+# `none`, or `held <until epoch> <set_by>`; exit 2 for a hold file it cannot
+# read.
+read_deploy_hold() {
+  if [ -n "$HOLD_CMD" ]; then
+    timeout "$BUSY_TIMEOUT" "$HOLD_CMD"
+    return
+  fi
+  # Root hardening: under the gate this is `omnigent deploy-hold` (same output, same exit 2).
+  if [ -x "$AE_GATE" ]; then
+    timeout "$BUSY_TIMEOUT" sudo -n "$AE_GATE" omnigent deploy-hold
+    return
+  fi
+  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T omnigent python -m ae_omni_policies.deploy_hold
+}
+
+# deploy_held: added 2026-10-19 with the Admin Center's Deploys section. A
+# tap there holds deploys for 1, 2 or 3 hours and the hold ends on its own;
+# before, holding one meant stopping this timer by hand, which the page could
+# not show and nobody remembered to undo. Returns 0 while a hold is on (its
+# end in HOLD_UNTIL, who set it in HOLD_BY), else 1. The hold lives in the
+# server's /data volume, under /secure/omnigent on the box, which is
+# root-only, so this user unit cannot read the file directly; it asks the
+# running server's own CLI through compose.sh exec instead (the deploy user is in the
+# docker group, like the busy count and run_dump). Only the last line of
+# stdout counts, since the import may print first. It fails open, like the
+# busy count: a read that fails, times out after BUSY_TIMEOUT seconds or
+# prints anything but `none` or `held <digits> <word>` goes ahead as if there
+# were no hold, with a note, so a broken hold (or a server that is down, or
+# an image from before the hold existed, which is the first deploy of this
+# change) never blocks a release.
+HOLD_UNTIL=""
+HOLD_BY=""
+deploy_held() {
+  local out="" rc=0 last now reason held_re='^held ([0-9]{1,12}) ([^[:space:]]+)$'
+  HOLD_UNTIL=""
+  HOLD_BY=""
+  out="$(read_deploy_hold)" || rc=$?
+  last="$(printf '%s\n' "$out" | tail -n 1)"
+  if [ "$rc" -ne 0 ]; then
+    reason="exit $rc"
+    [ "$rc" -ne 124 ] || reason="no answer in ${BUSY_TIMEOUT}s"
+    note "could not read the deploy hold ($reason); going ahead as if there were none"
+    return 1
+  fi
+  if [ "$last" = none ]; then
+    return 1
+  fi
+  if ! [[ "$last" =~ $held_re ]]; then
+    note "could not read the deploy hold (got: ${last:-nothing}); going ahead as if there were none"
+    return 1
+  fi
+  now="$(date +%s)"
+  if [ "$((10#${BASH_REMATCH[1]}))" -le "$now" ]; then
+    return 1
+  fi
+  HOLD_UNTIL="$((10#${BASH_REMATCH[1]}))"
+  HOLD_BY="${BASH_REMATCH[2]}"
+  return 0
+}
+
+# The deploy request (2026-11-27): the owner's "deploy now" from the master chat, written by
+# the server only after its own pop-up recorded the click (deploy_request.py). The script asks
+# in two places and nowhere else: `peek` below, where a failure backoff would end the pass, and
+# `take` in wait_for_quiet, where the pass is about to defer for sessions mid-turn. A hold still
+# wins (deploy_held is checked as before). Any failure, timeout or odd answer means no request.
+# REQUEST_CMD is a test override, like HOLD_CMD; empty means the gate verb or a compose exec.
+REQUEST_CMD="${AE_AUTO_UPDATE_DEPLOY_REQUEST:-}"
+# Set once this pass has taken a request for the tag it deploys.
+REQUEST_TAKEN=""
+
+# request_call ARGS...: the server's request CLI (deploy_request.py), reached the way
+# read_deploy_hold reaches the hold. The gate verb is `omnigent deploy-request peek|take TAG`.
+request_call() {
+  if [ -n "$REQUEST_CMD" ]; then
+    timeout "$BUSY_TIMEOUT" "$REQUEST_CMD" "$@"
+    return
+  fi
+  if [ -x "$AE_GATE" ]; then
+    timeout "$BUSY_TIMEOUT" sudo -n "$AE_GATE" omnigent deploy-request "$@"
+    return
+  fi
+  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T omnigent python -m ae_omni_policies.deploy_request "$@"
+}
+
+# request_last ARGS...: the CLI's last stdout line (the import may print first); nonzero when
+# the call failed or timed out.
+request_last() {
+  local out="" rc=0
+  out="$(request_call "$@" 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  printf '%s\n' "$out" | tail -n 1
+}
+
 # Failure backoff, added 2026-11-09 with the one-minute timer: after a pass
 # that failed in a way that repeats until someone acts (refused, busy,
 # git-failed, pull-failed, dump-failed, host-failed), the passes in the next
@@ -217,9 +328,17 @@ if [ "$FAIL_BACKOFF" -gt 0 ] && [ -r "$STATE_DIR/last" ]; then
       LAST_EPOCH="$(date -u -d "$LAST_TIME" +%s 2>/dev/null || echo 0)"
       # A clock stepped back past the failure (a negative age) is no reason to wait.
       if [ $((PASS_START - LAST_EPOCH)) -ge 0 ] && [ $((PASS_START - LAST_EPOCH)) -lt "$FAIL_BACKOFF" ]; then
-        printf 'AUTO-UPDATE backing off: the pass at %s ended %s; the next try is %ss after it (AE_AUTO_UPDATE_FAIL_BACKOFF=0 retries now)\n' \
-          "$LAST_TIME" "${LAST_RESULT#result=}" "$FAIL_BACKOFF" >&2
-        exit 1
+        # A deploy request from the master chat lifts the backoff once: peek counts only a
+        # request written after this failure. Inside the window the pass asks peek first (one
+        # read-only call) and reads the hold only when a request is pending: a hold wins, so a
+        # held pass never lifts the backoff, never takes a request and keeps the failure record.
+        if [ "$(request_last peek "$LAST_EPOCH" 2>/dev/null || true)" = pending ] && ! deploy_held; then
+          note "a deploy was requested from the master chat; the backoff after ${LAST_RESULT#result=} is lifted once"
+        else
+          printf 'AUTO-UPDATE backing off: the pass at %s ended %s; the next try is %ss after it (AE_AUTO_UPDATE_FAIL_BACKOFF=0 retries now)\n' \
+            "$LAST_TIME" "${LAST_RESULT#result=}" "$FAIL_BACKOFF" >&2
+          exit 1
+        fi
       fi
       ;;
   esac
@@ -431,7 +550,7 @@ host_restart_due() {
 # too (background_shell_count).
 DEFER_DETAIL=""
 wait_for_quiet() {
-  local file="$1" key="$2" count now since held_key="" held_since="" shells=0 shell_note=""
+  local file="$1" key="$2" count now since held_key="" held_since="" held_limit="" limit first="" shells=0 shell_note="" wrap_note="" request_note=""
   if ! count="$(busy_count)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
     note "could not count the sessions mid-turn (got: ${count:-nothing}); going ahead as before the wait existed"
     return 0
@@ -441,89 +560,125 @@ wait_for_quiet() {
     count=$((count + shells))
     [ "$shells" -eq 0 ] || shell_note=" ($shells of them waiting on a background shell the host restart would kill)"
   fi
+  [ ! -r "$file" ] || read -r held_key held_since held_limit <"$file" || true
+  limit="$MAX_DEFER"
+  # A stored wrap-up limit counts only while the switch is on, and never beyond MAX_DEFER.
+  if [ "$file" = "$DEFERRED" ] && [ "$held_key" = "$key" ] && [[ "$held_limit" =~ ^[0-9]+$ ]]; then
+    WRAPUP_ACTIVE=1 # a call that is out is ended whatever the switch says now
+    if [ "$WRAPUP_S" -gt 0 ]; then
+      limit="$((10#$held_limit))"
+      [ "$limit" -le "$MAX_DEFER" ] || limit="$MAX_DEFER"
+    fi
+  fi
   if [ "$count" -eq 0 ]; then
     rm -f "$file"
     return 0
   fi
+  # The owner's "deploy now" from the master chat ends the wait. Only for a release (never the
+  # host rebuild's wait), only when this pass has a target tag that differs from the running one.
+  if [ "$file" = "$DEFERRED" ] && [ -n "${TO:-}" ] && [ "${TO:-}" != "${FROM:-}" ]; then
+    if [ -n "$REQUEST_TAKEN" ]; then
+      return 0
+    fi
+    case "$(request_last take "$TO" 2>/dev/null || true)" in
+      deploy)
+        note "a deploy was requested from the master chat; $count session(s) mid-turn are cut, going ahead with $TO"
+        REQUEST_TAKEN=1
+        return 0
+        ;;
+      stale) request_note="a deploy request named another release and was dropped" ;;
+      *) request_note="" ;;
+    esac
+    [ -z "$request_note" ] || note "$request_note"
+  fi
   now="$(date +%s)"
   since="$now"
-  [ ! -r "$file" ] || read -r held_key held_since <"$file" || true
   if [ "$held_key" = "$key" ] && [[ "$held_since" =~ ^[0-9]+$ ]]; then
     since="$held_since"
     if [ "$PASS_GAP" -ge "$PAUSE_GAP" ] && [ "$held_since" -lt "$PASS_START" ]; then
       note "no pass for $((PASS_GAP / 60)) minutes (auto-update was paused or down); the wait on $key starts again"
       since="$now"
+      limit="$MAX_DEFER"
+      first=1
       printf '%s %s\n' "$key" "$now" >"$file.tmp" && mv "$file.tmp" "$file"
     fi
   else
+    first=1
     printf '%s %s\n' "$key" "$now" >"$file.tmp" && mv "$file.tmp" "$file"
   fi
-  if [ $((now - since)) -ge "$MAX_DEFER" ]; then
+  # The wrap-up call, on the first deferral of a release only. The wait ends at WRAPUP_S only
+  # when the server answered `ok`; any other outcome leaves the MAX_DEFER wait as it was.
+  if [ -n "$first" ] && [ "$file" = "$DEFERRED" ] && [ "$WRAPUP_S" -gt 0 ] \
+    && wrapup_start "$key" "$since" "$((since + WRAPUP_S))"; then
+    limit="$WRAPUP_S"
+    WRAPUP_ACTIVE=1
+    printf '%s %s %s\n' "$key" "$since" "$WRAPUP_S" >"$file.tmp" && mv "$file.tmp" "$file"
+  fi
+  [ "$limit" -eq "$MAX_DEFER" ] || wrap_note=" (wrap-up call, $((limit / 60)) minutes)"
+  if [ $((now - since)) -ge "$limit" ]; then
     note "$count session(s) still mid-turn$shell_note after $(((now - since) / 60)) minutes of waiting on $key; going ahead anyway"
     return 0
   fi
-  DEFER_DETAIL="$count session(s) mid-turn$shell_note; waiting since $(date -u -d "@$since" +%H:%MZ) on $key, and it goes ahead anyway at $(date -u -d "@$((since + MAX_DEFER))" +%H:%MZ)"
+  DEFER_DETAIL="$count session(s) mid-turn$shell_note; waiting since $(date -u -d "@$since" +%H:%MZ) on $key, and it goes ahead anyway at $(date -u -d "@$((since + limit))" +%H:%MZ)$wrap_note"
   return 1
 }
 
-# read_deploy_hold: the hold as the server's CLI prints it (deploy_hold.py):
-# `none`, or `held <until epoch> <set_by>`; exit 2 for a hold file it cannot
-# read.
-read_deploy_hold() {
-  if [ -n "$HOLD_CMD" ]; then
-    timeout "$BUSY_TIMEOUT" "$HOLD_CMD"
-    return
-  fi
-  # Root hardening: under the gate this is `omnigent deploy-hold` (same output, same exit 2).
+# wrapup_call ARGS...: the server's wrap-up CLI (deploy_wrapup.py), the way read_deploy_hold
+# reaches the hold: through the gate's `omnigent deploy-wrapup` verb once it is installed, else
+# a compose exec. The verb takes the CLI's own arguments (start KEY SINCE DEADLINE, done RESULT).
+wrapup_call() {
+  # Root hardening: the gate has to learn `deploy-wrapup start|done` before the cutover.
   if [ -x "$AE_GATE" ]; then
-    timeout "$BUSY_TIMEOUT" sudo -n "$AE_GATE" omnigent deploy-hold
+    timeout "$BUSY_TIMEOUT" sudo -n "$AE_GATE" omnigent deploy-wrapup "$@"
     return
   fi
-  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T omnigent python -m ae_omni_policies.deploy_hold
+  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T omnigent python -m ae_omni_policies.deploy_wrapup "$@"
 }
 
-# deploy_held: added 2026-10-19 with the Admin Center's Deploys section. A
-# tap there holds deploys for 1, 2 or 3 hours and the hold ends on its own;
-# before, holding one meant stopping this timer by hand, which the page could
-# not show and nobody remembered to undo. Returns 0 while a hold is on (its
-# end in HOLD_UNTIL, who set it in HOLD_BY), else 1. The hold lives in the
-# server's /data volume, under /secure/omnigent on the box, which is
-# root-only, so this user unit cannot read the file directly; it asks the
-# running server's own CLI through compose.sh exec instead (the deploy user is in the
-# docker group, like the busy count and run_dump). Only the last line of
-# stdout counts, since the import may print first. It fails open, like the
-# busy count: a read that fails, times out after BUSY_TIMEOUT seconds or
-# prints anything but `none` or `held <digits> <word>` goes ahead as if there
-# were no hold, with a note, so a broken hold (or a server that is down, or
-# an image from before the hold existed, which is the first deploy of this
-# change) never blocks a release.
-HOLD_UNTIL=""
-HOLD_BY=""
-deploy_held() {
-  local out="" rc=0 last now reason held_re='^held ([0-9]{1,12}) ([^[:space:]]+)$'
-  HOLD_UNTIL=""
-  HOLD_BY=""
-  out="$(read_deploy_hold)" || rc=$?
-  last="$(printf '%s\n' "$out" | tail -n 1)"
-  if [ "$rc" -ne 0 ]; then
-    reason="exit $rc"
-    [ "$rc" -ne 124 ] || reason="no answer in ${BUSY_TIMEOUT}s"
-    note "could not read the deploy hold ($reason); going ahead as if there were none"
-    return 1
+# wrapup_last ARGS...: the CLI's last stdout line (the import may print first); nonzero when the
+# call failed or timed out.
+wrapup_last() {
+  local out="" rc=0
+  out="$(wrapup_call "$@" 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  printf '%s\n' "$out" | tail -n 1
+}
+
+# wrapup_start KEY SINCE DEADLINE: returns 0 only when the server printed exactly `ok`. A failed
+# call, a timeout, an old image without the CLI or `ok already` all return 1 with a note, and the
+# caller keeps the MAX_DEFER wait.
+wrapup_start() {
+  local answer=""
+  answer="$(wrapup_last start "$1" "$2" "$3")" || answer="no answer"
+  if [ "$answer" = ok ]; then
+    note "wrap-up call sent for $1: sessions are told a restart comes at $(date -u -d "@$3" +%H:%MZ)"
+    return 0
   fi
-  if [ "$last" = none ]; then
-    return 1
+  note "no wrap-up call for $1 (got: ${answer:-nothing}); the wait for quiet keeps its $((MAX_DEFER / 60)) minute limit"
+  return 1
+}
+
+# wrapup_detect: sets WRAPUP_ACTIVE when $DEFERRED carries a wrap-up limit (a third numeric
+# field), so a call that is out is known even on a pass whose busy count failed or whose switch
+# is 0 now. Never fails and never ends the script: a missing or malformed file means no call.
+wrapup_detect() {
+  local l=""
+  if [ -z "$WRAPUP_ACTIVE" ] && [ -r "$DEFERRED" ]; then
+    read -r _ _ l <"$DEFERRED" 2>/dev/null || true
+    if [[ "$l" =~ ^[0-9]+$ ]]; then
+      WRAPUP_ACTIVE=1
+    fi
   fi
-  if ! [[ "$last" =~ $held_re ]]; then
-    note "could not read the deploy hold (got: ${last:-nothing}); going ahead as if there were none"
-    return 1
-  fi
-  now="$(date +%s)"
-  if [ "$((10#${BASH_REMATCH[1]}))" -le "$now" ]; then
-    return 1
-  fi
-  HOLD_UNTIL="$((10#${BASH_REMATCH[1]}))"
-  HOLD_BY="${BASH_REMATCH[2]}"
+  return 0
+}
+
+# wrapup_report RESULT: best effort, never changes the pass. Tells the server how the wrap-up
+# ended (ok, failed or held), only when this pass knows a call is out: this pass's wait saw one,
+# or $DEFERRED still carries its limit.
+wrapup_report() {
+  wrapup_detect
+  [ -n "$WRAPUP_ACTIVE" ] || return 0
+  wrapup_last "done" "$1" >/dev/null || note "could not report the wrap-up as $1; the server ends it on its own after the deadline"
   return 0
 }
 
@@ -671,6 +826,7 @@ PORT="${PORT:-8010}"
 # fast-forward, so a held box changes nothing at all. Both wait files go, so
 # the two-hour busy wait starts fresh when the hold ends.
 if deploy_held; then
+  wrapup_report held
   rm -f "$DEFERRED" "$DEFERRED_HOST"
   finish on-hold "deploys are held until $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) by $HOLD_BY (Admin Center, Deploys); nothing was fetched, deployed or rebuilt"
 fi
@@ -774,6 +930,7 @@ fi
 # earlier in this pass, and a stale one would let the next pass rebuild the
 # host over busy sessions at once.
 if deploy_held; then
+  wrapup_report held
   rm -f "$DEFERRED" "$DEFERRED_HOST"
   finish on-hold "$TO deploys after the hold set by $HOLD_BY ends at $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) (Admin Center, Deploys); the server stays on $FROM"
 fi
@@ -796,13 +953,18 @@ if [ "$deploy_rc" -eq 4 ] && [ -x "$AE_GATE" ]; then
   fail pull-failed "ae-gate omnigent deploy $TO refused before touching the stack (exit 4); still on $FROM (journalctl --user -u ae-omnigent-auto-update for the E_ code)"
 fi
 if [ "$deploy_rc" -eq 0 ] && healthy; then
+  # Decided before the rm below: the file is how a pass whose busy count failed knows a call is out.
+  wrapup_detect
   rm -f "$STATE_DIR/failed" "$DEFERRED"
   if [ -n "$HOST_REBUILD" ] && { [ -e "$HOST_PENDING" ] || host_moved; }; then
     note "the host's code moved between $FROM and $TO (or a rebuild was pending); rebuilding the host to match the server"
     printf '%s\n' "$TO" >"$HOST_PENDING"
+    # The wrap-up ends only after the host restart: the woken turns would otherwise be cut by it.
+    # A failed rebuild still ends the call, as a failure, before the pass's own failure exit.
     rebuild_host \
-      || fail host-failed "server is healthy on $TO but the host rebuild failed; the next pass retries it (by hand: deploy/install-host.sh, then systemctl --user restart ae-omnigent-host)"
+      || { wrapup_report failed; fail host-failed "server is healthy on $TO but the host rebuild failed; the next pass retries it (by hand: deploy/install-host.sh, then systemctl --user restart ae-omnigent-host)"; }
   fi
+  wrapup_report ok
   status ok
   exit 0
 fi
@@ -821,6 +983,7 @@ else
   "$COMPOSE" up -d --remove-orphans || rollback_rc=$?
 fi
 if [ "$rollback_rc" -eq 0 ] && healthy; then
+  wrapup_report failed
   fail rolled-back "$TO failed its health check; back on $FROM (deploy/compose.sh logs omnigent for why)"
 fi
 if [ "$rollback_rc" -eq 5 ] && [ -x "$AE_GATE" ]; then

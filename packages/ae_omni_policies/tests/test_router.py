@@ -20,7 +20,15 @@ from omnigent.runtime import get_conversation_store
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from tests.server.helpers import create_test_session
 
-from ae_omni_policies import __version__, auth, deploy_hold, labels, limits, slot_limit
+from ae_omni_policies import (
+    __version__,
+    auth,
+    deploy_hold,
+    deploy_wrapup,
+    labels,
+    limits,
+    slot_limit,
+)
 from ae_omni_policies import router as router_module
 from ae_omni_policies.taskstore import ORIGIN_SURFACE
 
@@ -1664,6 +1672,44 @@ async def test_deploy_hold_is_admin_only(
     assert after["held"] is True and after["until"] == held.json()["until"]
 
 
+async def test_deploy_wrapup_read_lists_who_was_told_by_cleaned_title(
+    client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(deploy_wrapup.CONTROL_FILE_ENV, str(tmp_path / "control.json"))
+    monkeypatch.setenv(deploy_wrapup.TOLD_FILE_ENV, str(tmp_path / "told.json"))
+    monkeypatch.setenv(deploy_wrapup.READY_FILE_ENV, str(tmp_path / "ready.json"))
+    (tmp_path / "ready.json").write_text(
+        json.dumps({"version": 1, "at": int(time.time()), "ready": True})
+    )
+    deploy_wrapup.reset_cache()
+    deploy_wrapup.reset_told()
+    assert (await client.get("/v1/ae/deploy/wrapup")).json() == {
+        "state": "none",
+        "recent": False,
+        "sessions": [],
+    }
+    told = await _session(client, "Planner\n  with a long   title " + "x" * 150)
+    stranger = await _session(client, "Never told")
+    now = int(time.time())
+    assert deploy_wrapup.main(["start", "ae-v0.18.0.1", str(now), str(now + 1200)]) == 0
+    control = deploy_wrapup.read_control()
+    assert control is not None
+    deploy_wrapup.record_told(control, told, now)
+    body = (await client.get("/v1/ae/deploy/wrapup")).json()
+    assert body["state"] == "waiting" and body["recent"] is True
+    assert body["release"] == "ae-v0.18.0.1"
+    (row,) = body["sessions"]
+    assert row["stopped"] is True and row["woken"] is False
+    assert row["title"].startswith("Planner with a long title ") and len(row["title"]) <= 80
+    assert stranger not in json.dumps(body)
+
+
+async def test_deploy_wrapup_read_needs_a_signed_in_caller(
+    client: httpx.AsyncClient, hold_store: None, ae_admins: set[str]
+) -> None:
+    assert (await client.get("/v1/ae/deploy/wrapup")).status_code == 401
+
+
 async def test_azure_cost_is_admin_only(client: httpx.AsyncClient, ae_admins: set[str]) -> None:
     # Tenant spend and resource names are for admins (2026-10-22).
     refused = await client.get(
@@ -2649,3 +2695,118 @@ async def test_capacity_leaves_out_side_chats_of_an_archived_or_deleted_source(
     assert gone_side.id not in listed
     assert deleted_side.id not in listed
     assert body["slots_used"] == len(body["working"])
+
+
+# ── 2026-11-27: the master chat leads no family ──
+
+
+async def _master_lead(client: httpx.AsyncClient) -> str:
+    from ae_omni_policies import master_chat
+
+    lead = await _session(client, "Master chat", {labels.STATUS: "working"})
+    master_chat.store().set(master_chat.SINGLE_USER_KEY, lead)
+    return lead
+
+
+async def test_a_create_from_the_master_chat_starts_a_chat_of_its_own(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    master = await _master_lead(client)
+    response = await client.post("/v1/ae/sessions", json=START | {"orchestrator": master})
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert "chat of its own" in answer["note"]
+    assert "leads no family" in answer["note"]
+    created = app.calls[2][2]["labels"]
+    assert created[labels.ORCH] == "1", "its own lead, not the master chat's family"
+    assert master not in created.values()
+
+
+async def test_a_create_from_the_master_chat_at_the_limit_is_slots_full_not_family_full(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    master = await _master_lead(client)
+    await _session(client, "Lead", {labels.STATUS: "working"})
+    slot_limit.remember_store(_SlotCapStore(1))
+    try:
+        full = await client.post("/v1/ae/sessions", json=START | {"orchestrator": master})
+    finally:
+        slot_limit.remember_store(None)
+    assert full.status_code == 409, full.text
+    assert full.json()["error"]["code"] == "slots_full"
+    assert app.calls == []
+
+
+async def test_a_create_from_the_master_chat_with_a_free_slot_holds_one(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    master = await _master_lead(client)
+    slot_limit.remember_store(_SlotCapStore(2))
+    try:
+        ok = await client.post("/v1/ae/sessions", json=START | {"orchestrator": master})
+    finally:
+        slot_limit.remember_store(None)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["overflow"] is False
+    # The master chat held none before; the new chat, stored with the labels it was sent
+    # with, is the one slot held now.
+    before = (await client.get("/v1/ae/capacity")).json()["slots_used"]
+    created = await _session(client, "Started", app.calls[2][2]["labels"])
+    capacity = (await client.get("/v1/ae/capacity")).json()
+    assert before == 0
+    assert capacity["slots_used"] == before + 1
+    assert [row["id"] for row in capacity["working"]] == [created]
+
+
+async def test_a_retry_from_the_master_chat_returns_the_same_session(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    monkeypatch.setattr(router_module, "_loopback", _App())
+    master = await _master_lead(client)
+    ask = {key: value for key, value in START.items() if key not in ("key", "branch")} | {
+        "orchestrator": master
+    }
+    first = await client.post("/v1/ae/sessions", json=ask)
+    key = first.json()["key"]
+    live = await _session(client, "Started", {labels.STATUS: "working", labels.ORCH_KEY: key})
+    again = await client.post("/v1/ae/sessions", json=ask)
+    assert again.json()["session_id"] == live
+    assert again.json()["key"] == key
+
+
+async def test_a_retry_that_sends_standalone_with_the_master_returns_the_same_session(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    # The key is computed after a create from the master chat becomes standalone, so the same
+    # ask sent with standalone already set is the same create. (Dropping the orchestrator too
+    # is a different ask: the key hashes it.)
+    monkeypatch.setattr(router_module, "_loopback", _App())
+    master = await _master_lead(client)
+    base = {key: value for key, value in START.items() if key not in ("key", "branch")}
+    first = await client.post("/v1/ae/sessions", json=base | {"orchestrator": master})
+    key = first.json()["key"]
+    live = await _session(client, "Started", {labels.STATUS: "working", labels.ORCH_KEY: key})
+    again = await client.post(
+        "/v1/ae/sessions", json=base | {"orchestrator": master, "standalone": True}
+    )
+    assert again.json()["session_id"] == live
+    assert again.json()["key"] == key
+
+
+async def test_a_create_from_an_ordinary_lead_still_joins_its_family(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    await _master_lead(client)
+    lead = await _session(client, "Ordinary lead", {labels.STATUS: "working"})
+    response = await client.post("/v1/ae/sessions", json=START | {"orchestrator": lead})
+    assert response.status_code == 200, response.text
+    assert "note" not in response.json()
+    assert app.calls[2][2]["labels"][labels.ORCH] == lead

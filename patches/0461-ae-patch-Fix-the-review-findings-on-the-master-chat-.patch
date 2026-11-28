@@ -1,0 +1,640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:43:06 -0800
+Subject: [PATCH 461/465] [ae-patch] Fix the review findings on the master chat
+ row: master chat by registry id, no cache subscription, hidden from the lists
+
+The master chat is now the id the server's registry holds, read from GET /v1/ae/master-chat,
+instead of an ae.master label any editor could write. isAeSlot, countAeSlots and the badge count
+take that id from the query cache. The row stops refetching on every conversation-list change,
+keeps its earlier id when a read fails with anything but a 404, and rereads after a click
+creates it. Sidebar.tsx keeps the master chat out of the Default, Families and Projects lists.
+---
+ web/src/components/AeMasterChatRow.test.tsx |  68 ++++++--
+ web/src/components/AeSlotsPill.tsx          |  13 +-
+ web/src/lib/aeBadgeScope.ts                 |  13 +-
+ web/src/lib/aeLabels.test.ts                |  18 ++-
+ web/src/lib/aeLabels.ts                     |  15 +-
+ web/src/lib/aeMasterChat.ts                 |  64 ++++----
+ web/src/shell/AeStatusMenu.tsx              |   4 +-
+ web/src/shell/Sidebar.aeMasterChat.test.tsx | 162 ++++++++++++++++++++
+ web/src/shell/Sidebar.tsx                   |  20 ++-
+ 9 files changed, 309 insertions(+), 68 deletions(-)
+ create mode 100644 web/src/shell/Sidebar.aeMasterChat.test.tsx
+
+diff --git a/web/src/components/AeMasterChatRow.test.tsx b/web/src/components/AeMasterChatRow.test.tsx
+index 851c770b0733bac77a87e208a7ee5d6760176676..26392790dea5817dd434e399d71bb19b0a4bb1d6 100644
+--- a/web/src/components/AeMasterChatRow.test.tsx
++++ b/web/src/components/AeMasterChatRow.test.tsx
+@@ -18,18 +18,24 @@ function Where() {
+ 
+ function renderRow(path = "/") {
+   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-  return render(
+-    <QueryClientProvider client={qc}>
+-      <MemoryRouter initialEntries={[path]}>
+-        <AeMasterChatRow />
+-        <Routes>
+-          <Route path="*" element={<Where />} />
+-        </Routes>
+-      </MemoryRouter>
+-    </QueryClientProvider>,
+-  );
++  return {
++    qc,
++    ...render(
++      <QueryClientProvider client={qc}>
++        <MemoryRouter initialEntries={[path]}>
++          <AeMasterChatRow />
++          <Routes>
++            <Route path="*" element={<Where />} />
++          </Routes>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    ),
++  };
+ }
+ 
++const gets = () =>
++  mocks.fetch.mock.calls.filter(([, init]) => (init as RequestInit)?.method === "GET");
++
+ function answerGet(body: unknown, status = 200) {
+   mocks.fetch.mockImplementation((_url: string, init?: RequestInit) =>
+     init?.method === "POST" ? json(500, {}) : json(status, body),
+@@ -124,4 +130,46 @@ describe("AeMasterChatRow", () => {
+     fireEvent.click(link);
+     await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(2));
+   });
++
++  it("does not read again when the cached conversation rows change", async () => {
++    answerGet({ session_id: "conv_m", waiting: 2 });
++    const { qc } = renderRow();
++    await waitFor(() => expect(gets()).toHaveLength(1));
++    qc.setQueryData(["conversations", "list"], { pages: [{ data: [] }], pageParams: [] });
++    await new Promise((resolve) => {
++      setTimeout(resolve, 60);
++    });
++    expect(gets()).toHaveLength(1);
++  });
++
++  it("reads again after a successful POST", async () => {
++    mocks.fetch.mockImplementation((_url: string, init?: RequestInit) =>
++      init?.method === "POST"
++        ? json(200, { session_id: "conv_new", created: true })
++        : json(200, { session_id: null, waiting: 0 }),
++    );
++    renderRow();
++    await waitFor(() => expect(gets()).toHaveLength(1));
++    fireEvent.click(screen.getByRole("link", { name: /Master chat/ }));
++    await waitFor(() => expect(gets()).toHaveLength(2));
++  });
++
++  it("keeps the earlier id when a later read fails with a 502", async () => {
++    answerGet({ session_id: "conv_m", waiting: 1 });
++    const { qc } = renderRow();
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).toBe("/c/conv_m"),
++    );
++    answerGet({ error: { message: "bad gateway" } }, 502);
++    await qc.invalidateQueries({ queryKey: ["ae", "master-chat"] });
++    await waitFor(() => expect(gets()).toHaveLength(2));
++    expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).toBe("/c/conv_m");
++  });
++
++  it("reads a 404 as no master chat", async () => {
++    answerGet({ detail: "Not Found" }, 404);
++    renderRow();
++    await waitFor(() => expect(gets()).toHaveLength(1));
++    expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).not.toMatch(/^\/c\//);
++  });
+ });
+diff --git a/web/src/components/AeSlotsPill.tsx b/web/src/components/AeSlotsPill.tsx
+index 794bab4cf59810a85d2c5dda285379ace93fb4fb..fc007dfd7329c428eceb649f298fd099eca3e1bf 100644
+--- a/web/src/components/AeSlotsPill.tsx
++++ b/web/src/components/AeSlotsPill.tsx
+@@ -23,6 +23,7 @@ import {
+   useAeHelpersCount,
+   useAeSlotLimit,
+ } from "@/lib/aeSlotLimit";
++import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { syncAeAppBadge } from "@/lib/aeAppBadge";
+ import { aeCachedConversationRows, useAeBadgeCount } from "@/lib/aeBadgeScope";
+@@ -33,7 +34,11 @@ import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+ 
+ /** Slots held across every cached `["conversations", ...]` list, deduped by id. */
+ export function readAeSlotCount(queryClient: QueryClient): number {
+-  return countAeSlots(aeCachedConversationRows(queryClient), readAeHelpersCount(queryClient));
++  return countAeSlots(
++    aeCachedConversationRows(queryClient),
++    readAeHelpersCount(queryClient),
++    readAeMasterChatId(queryClient),
++  );
+ }
+ 
+ /** Subscribes to the list and helpers-count queries; the snapshot is a number, so React skips unchanged counts. */
+@@ -41,7 +46,11 @@ export function useAeSlotCount(): number {
+   const queryClient = useQueryClient();
+   const subscribe = useCallback(
+     (onChange: () => void) =>
+-      subscribeToQueryKeys(queryClient, [["conversations"], AE_HELPERS_COUNT_QUERY_KEY], onChange),
++      subscribeToQueryKeys(
++        queryClient,
++        [["conversations"], AE_HELPERS_COUNT_QUERY_KEY, AE_MASTER_CHAT_QUERY_KEY],
++        onChange,
++      ),
+     [queryClient],
+   );
+   const read = useCallback(() => readAeSlotCount(queryClient), [queryClient]);
+diff --git a/web/src/lib/aeBadgeScope.ts b/web/src/lib/aeBadgeScope.ts
+index e5f0b5b4498a1fb9e695145aecdc7266ac0894b4..c908cb85a3e4628872fe4469d97a5ccc13de3da8 100644
+--- a/web/src/lib/aeBadgeScope.ts
++++ b/web/src/lib/aeBadgeScope.ts
+@@ -7,6 +7,7 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+ import { useCallback, useSyncExternalStore } from "react";
+ import { aeStatusOf, countAeSlots, isAeSlot } from "@/lib/aeLabels";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { AE_HELPERS_COUNT_QUERY_KEY, readAeHelpersCount } from "@/lib/aeSlotLimit";
+ import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import type { Conversation } from "@/hooks/useConversations";
+@@ -71,11 +72,12 @@ export function aeBadgeCount(
+   rows: Iterable<BadgeRow>,
+   helpersCount: boolean,
+   scope: AeBadgeScope,
++  masterId: string | null = null,
+ ): number {
+-  if (scope === "top-level") return countAeSlots(rows, helpersCount);
++  if (scope === "top-level") return countAeSlots(rows, helpersCount, masterId);
+   const held = new Set<string>();
+   for (const row of rows) {
+-    if (aeStatusOf(row.labels) === "working" && isAeSlot({ ...row, parent_session_id: null })) {
++    if (aeStatusOf(row.labels) === "working" && isAeSlot({ ...row, parent_session_id: null }, masterId)) {
+       held.add(row.id);
+     }
+   }
+@@ -95,6 +97,7 @@ export function readAeBadgeCount(queryClient: QueryClient, scope: AeBadgeScope):
+     aeCachedConversationRows(queryClient),
+     readAeHelpersCount(queryClient),
+     scope,
++    readAeMasterChatId(queryClient),
+   );
+ }
+ 
+@@ -108,7 +111,11 @@ export function useAeBadgeCount(): number {
+   const scope = useAeBadgeScope();
+   const subscribeToCounts = useCallback(
+     (onChange: () => void) =>
+-      subscribeToQueryKeys(queryClient, [["conversations"], AE_HELPERS_COUNT_QUERY_KEY], onChange),
++      subscribeToQueryKeys(
++        queryClient,
++        [["conversations"], AE_HELPERS_COUNT_QUERY_KEY, AE_MASTER_CHAT_QUERY_KEY],
++        onChange,
++      ),
+     [queryClient],
+   );
+   const read = useCallback(() => readAeBadgeCount(queryClient, scope), [queryClient, scope]);
+diff --git a/web/src/lib/aeLabels.test.ts b/web/src/lib/aeLabels.test.ts
+index 205cfd8d2cf19b638929733c965e08ffdd1b694e..417e25ae6e6ff2d170671421a5c663c3fc1522b6 100644
+--- a/web/src/lib/aeLabels.test.ts
++++ b/web/src/lib/aeLabels.test.ts
+@@ -78,12 +78,18 @@ describe("slots", () => {
+     expect(isAeSlot(working("a"))).toBe(true);
+     expect(isAeSlot({ ...working("a"), archived: true })).toBe(false);
+     expect(isAeSlot({ ...working("a"), parent_session_id: "parent" })).toBe(false);
+-    expect(isAeSlot({ labels: { "ae.status": "parked" } })).toBe(false);
+-  });
+-
+-  it("holds no slot for the master chat, like the server", () => {
+-    expect(isAeSlot({ labels: { "ae.status": "working", "ae.master": "1" } })).toBe(false);
+-    expect(isAeSlot({ labels: { "ae.status": "working", "ae.master": "" } })).toBe(true);
++    expect(isAeSlot({ id: "a", labels: { "ae.status": "parked" } })).toBe(false);
++  });
++
++  it("holds no slot for the master chat, found by its id like the server", () => {
++    expect(isAeSlot(working("m"), "m")).toBe(false);
++    expect(isAeSlot(working("m"), "other")).toBe(true);
++    expect(isAeSlot(working("m"), null)).toBe(true);
++    // A stale ae.master label is an ordinary row now: only the registry's id counts.
++    expect(isAeSlot({ id: "x", labels: { "ae.status": "working", "ae.master": "1" } }, "m")).toBe(
++      true,
++    );
++    expect(countAeSlots([working("m"), working("c")], false, "m")).toBe(1);
+   });
+ 
+   it("holds no slot while blocked on an approval or failed, like the server", () => {
+diff --git a/web/src/lib/aeLabels.ts b/web/src/lib/aeLabels.ts
+index 1908f3a8800ab7a16d2bc2031b8c05b316f26b62..712432b8e3066c31cbc62a686489e0afb641a327 100644
+--- a/web/src/lib/aeLabels.ts
++++ b/web/src/lib/aeLabels.ts
+@@ -126,19 +126,19 @@ export function aeDisplayStatus(
+ /** The row fields the slot count reads. */
+ type AeSlotRow = Pick<
+   Conversation,
+-  "labels" | "archived" | "parent_session_id" | "pending_elicitations_count" | "status"
++  "id" | "labels" | "archived" | "parent_session_id" | "pending_elicitations_count" | "status"
+ >;
+ 
+ /**
+  * Whether a row holds a slot: `ae.status=working`, not archived, not a
+  * sub-agent (sub-agents run inside their parent's slot), and neither blocked
+- * on an approval nor failed, and not the master chat (`ae.master`). Mirrors
+- * `ae_omni_policies.sessions.working_sessions`.
++ * on an approval nor failed, and not the master chat (the id the server's registry
++ * holds, `masterId`). Mirrors `ae_omni_policies.sessions.working_sessions`.
+  */
+-export function isAeSlot(conversation: AeSlotRow): boolean {
++export function isAeSlot(conversation: AeSlotRow, masterId: string | null = null): boolean {
+   return (
+     aeStatusOf(conversation.labels) === "working" &&
+-    !isAeMasterChat(conversation) &&
++    !isAeMasterChat(conversation, masterId) &&
+     !conversation.archived &&
+     (conversation.parent_session_id ?? null) === null &&
+     (conversation.pending_elicitations_count ?? 0) === 0 &&
+@@ -169,14 +169,15 @@ export function pickAeLabels(labels: unknown): Record<string, string> {
+  * each working helper holds one of its own. Mirrors `ae_omni_policies.sessions.held_keys`.
+  */
+ export function countAeSlots(
+-  conversations: Iterable<AeSlotRow & Pick<Conversation, "id">>,
++  conversations: Iterable<AeSlotRow>,
+   helpersCount = false,
++  masterId: string | null = null,
+ ): number {
+   const rows = [...conversations];
+   const byId = new Map(rows.map((row) => [row.id, row] as const));
+   const held = new Set<string>();
+   for (const row of rows) {
+-    if (isAeSlot(row) && (helpersCount || !aeIsHelper(row, byId))) held.add(row.id);
++    if (isAeSlot(row, masterId) && (helpersCount || !aeIsHelper(row, byId))) held.add(row.id);
+   }
+   return held.size;
+ }
+diff --git a/web/src/lib/aeMasterChat.ts b/web/src/lib/aeMasterChat.ts
+index 30ca4ffa32e6dd67eabc2d1bd09830fce882c334..2d7201c0af0b38b45c43b87b4c9cb26f72b9f6c1 100644
+--- a/web/src/lib/aeMasterChat.ts
++++ b/web/src/lib/aeMasterChat.ts
+@@ -1,21 +1,18 @@
+-// The owner's master chat (omnigent-ae, 2026-11-27): the label that marks it, and the two
+-// `/v1/ae/master-chat` routes behind the sidebar's "Master chat" row (AeMasterChatRow).
+-// `GET` answers the session id (or null) and how many sessions wait on the owner; `POST` finds
+-// the session or creates it. The server rules live in `ae_omni_policies.router`
+-// (`master_chat_view`, `master_chat_open`); the master chat holds no working slot there
+-// (`sessions.working_sessions`) and `isAeSlot` in `aeLabels.ts` mirrors that.
++// The owner's master chat (omnigent-ae, 2026-11-27): the two `/v1/ae/master-chat` routes behind
++// the sidebar's "Master chat" row (AeMasterChatRow). `GET` answers the session id (or null) and
++// how many sessions wait on the owner; `POST` finds the session or creates it. The server keeps
++// the id in its own registry (`ae_omni_policies.master_chat`), never in a label; the id read here
++// is the one every client rule compares against (`isAeMasterChat`). The master chat holds no
++// working slot there (`sessions.working_sessions`) and `isAeSlot` in `aeLabels.ts` mirrors that.
+ 
+-import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+-import { useEffect } from "react";
+-import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { type QueryClient, useQuery } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+-export const AE_MASTER_KEY = "ae.master";
+ export const AE_MASTER_CHAT_QUERY_KEY = ["ae", "master-chat"] as const;
+ 
+ const REFETCH_MS = 60_000;
+-/** Conversation-list changes refetch the count at most this often. */
+-const LIST_REFETCH_GAP_MS = 5_000;
++/** The server caches its answer this long, so asking sooner only reads the cache. */
++const STALE_MS = 5_000;
+ 
+ export interface AeMasterChat {
+   /** The caller's open master chat, or null before the first click. */
+@@ -24,15 +21,24 @@ export interface AeMasterChat {
+   waiting: number | null;
+ }
+ 
+-/** A conversation row labelled as the master chat. */
+-export function isAeMasterChat(row: { labels?: Record<string, string> | null }): boolean {
+-  return Boolean(row.labels?.[AE_MASTER_KEY]?.trim());
++/** Whether a row is the master chat: its id is the one the server's registry holds. */
++export function isAeMasterChat(row: { id: string }, masterId: string | null | undefined): boolean {
++  return Boolean(masterId) && row.id === masterId;
+ }
+ 
+-/** `GET /v1/ae/master-chat`; an older server (404) or any failure reads as nothing known. */
++/** The master chat id the last `GET` read, from the query cache (null until one has). */
++export function readAeMasterChatId(queryClient: QueryClient): string | null {
++  return queryClient.getQueryData<AeMasterChat>(AE_MASTER_CHAT_QUERY_KEY)?.sessionId ?? null;
++}
++
++/**
++ * `GET /v1/ae/master-chat`. An older server (404) reads as no master chat; any other failure
++ * throws, so the query keeps the id it already has instead of dropping it for a moment.
++ */
+ export async function fetchAeMasterChat(): Promise<AeMasterChat> {
+   const res = await authenticatedFetch("/v1/ae/master-chat", { method: "GET" });
+-  if (!res.ok) return { sessionId: null, waiting: null };
++  if (res.status === 404) return { sessionId: null, waiting: null };
++  if (!res.ok) throw new Error(`Reading the master chat failed (${res.status}).`);
+   const body = (await res.json()) as { session_id?: unknown; waiting?: unknown };
+   return {
+     sessionId: typeof body.session_id === "string" ? body.session_id : null,
+@@ -62,33 +68,19 @@ export function refreshAeMasterChat(queryClient: QueryClient): Promise<void> {
+ }
+ 
+ /**
+- * The master chat's id and the waiting count: read every 60 s and on window focus, and again
+- * (at most once in 5 s) when the cached conversation rows change, since a session moving to
+- * review or blocked changes the count.
++ * The master chat's id and the waiting count: read every 60 s and on window focus, and after a
++ * click creates it (`refreshAeMasterChat`). It does not follow the conversation list: the list
++ * changes on every streamed event, and one read per event is a read the server would only
++ * answer from its cache.
+  */
+ export function useAeMasterChat(): AeMasterChat {
+-  const queryClient = useQueryClient();
+   const { data } = useQuery({
+     queryKey: AE_MASTER_CHAT_QUERY_KEY,
+     queryFn: fetchAeMasterChat,
+     refetchInterval: REFETCH_MS,
+     refetchOnWindowFocus: true,
+-    staleTime: LIST_REFETCH_GAP_MS,
++    staleTime: STALE_MS,
+     retry: false,
+   });
+-  useEffect(() => {
+-    let timer: ReturnType<typeof setTimeout> | null = null;
+-    const unsubscribe = subscribeToQueryKeys(queryClient, [["conversations"]], () => {
+-      if (timer !== null) return;
+-      timer = setTimeout(() => {
+-        timer = null;
+-        void refreshAeMasterChat(queryClient);
+-      }, LIST_REFETCH_GAP_MS);
+-    });
+-    return () => {
+-      unsubscribe();
+-      if (timer !== null) clearTimeout(timer);
+-    };
+-  }, [queryClient]);
+   return data ?? { sessionId: null, waiting: null };
+ }
+diff --git a/web/src/shell/AeStatusMenu.tsx b/web/src/shell/AeStatusMenu.tsx
+index 3d90ed53588c25205bca9be1b0ccbc2d3a03a62c..71f6b0ca3960c5ebbffde048299186d2d207a0de 100644
+--- a/web/src/shell/AeStatusMenu.tsx
++++ b/web/src/shell/AeStatusMenu.tsx
+@@ -21,6 +21,7 @@ import {
+   aeStatusOf,
+   isAeSlot,
+ } from "@/lib/aeLabels";
++import { readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { aeIsHelper, familySlotChain, familySlotKey } from "@/lib/aeFamily";
+ import {
+   readAeHelpersCount,
+@@ -214,11 +215,12 @@ export async function checkAeSlotRoom(
+   const seen = new Set<string>([sessionId]);
+   const working: Conversation[] = [];
+   const allRows = cachedRows(queryClient);
++  const masterId = readAeMasterChatId(queryClient);
+   const byId = new Map(allRows.map((row) => [row.id, row] as const));
+   for (const row of allRows) {
+     if (seen.has(row.id)) continue;
+     seen.add(row.id);
+-    if (isAeSlot(row)) working.push(row);
++    if (isAeSlot(row, masterId)) working.push(row);
+   }
+   const limit = readAeSlotLimit(queryClient);
+   const helpers = readAeHelpersCount(queryClient);
+diff --git a/web/src/shell/Sidebar.aeMasterChat.test.tsx b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9437d698b3bdba6ba9c134c20637a786a1a17fc6
+--- /dev/null
++++ b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+@@ -0,0 +1,162 @@
++// The master chat is hidden from the sidebar's ordinary lists (omnigent-ae, 2026-11-27): it has
++// its own row at the top, so it must not also be a row in the Default or Families grouping.
++// A pinned ordinary row stays. The id comes from GET /v1/ae/master-chat, never from a label.
++
++
++import type * as IdentityModule from "@/lib/identity";
++import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
++
++const mocks = vi.hoisted(() => ({
++  fetch: vi.fn(),
++  archived: vi.fn(),
++  archiveOne: vi.fn(),
++  archiveMany: vi.fn(),
++  pinned: [] as unknown[],
++}));
++
++vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false }));
++vi.mock("@/lib/serverOrigin", () => ({ isCurrentServerLocal: () => false }));
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<typeof IdentityModule>()),
++  authenticatedFetch: mocks.fetch,
++  getCurrentUserId: () => "viewer@example.com",
++  resolveIdentity: () => Promise.resolve("viewer@example.com"),
++}));
++vi.mock("@/hooks/useConversations", async () => {
++  const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
++  return {
++    ...conversationHooksMock(),
++    fetchConversationsPage: mocks.archived,
++    usePinnedConversations: () => ({
++      data: { conversations: mocks.pinned, filterHonored: true },
++      isSuccess: true,
++    }),
++    useProjects: () => ({ data: [] }),
++    useMoveToProject: () => ({ mutate: vi.fn() }),
++    useTogglePinnedConversation: () => ({ mutate: vi.fn(), mutateAsync: vi.fn() }),
++    useArchiveConversation: () => ({ mutate: mocks.archiveOne }),
++    useBulkArchiveConversations: () => ({
++      mutate: mocks.archiveMany,
++      mutateAsync: mocks.archiveMany,
++      isPending: false,
++      isError: false,
++    }),
++  };
++});
++vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { MemoryRouter } from "react-router-dom";
++import { TooltipProvider } from "@/components/ui/tooltip";
++import { type Conversation, useConversations } from "@/hooks/useConversations";
++import { SidebarDataProvider } from "@/hooks/useSidebarData";
++import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
++import { resetAeFamilyClosedCache } from "@/lib/aeFamilyClosed";
++import { resetAeFamilyFoldsCache } from "@/lib/aeFamilyTree";
++import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
++import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
++import { Sidebar } from "./Sidebar";
++
++const useConvMock = vi.mocked(useConversations);
++
++function sid(name: string): string {
++  return Buffer.from(name).toString("hex").padStart(32, "0");
++}
++
++function row(name: string, updated: number, labels: Record<string, string> = {}): Conversation {
++  return conversation(sid(name), { title: name, updated_at: updated, created_at: updated, labels });
++}
++
++function renderSidebar(onClose = vi.fn()) {
++  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const ui = () => (
++    <QueryClientProvider client={qc}>
++      <SidebarDataProvider>
++        <TooltipProvider>
++          <MemoryRouter initialEntries={["/"]}>
++            <CapabilitiesProvider
++              info={{
++                ...FALLBACK_SERVER_INFO,
++                features: { ...FALLBACK_SERVER_INFO.features, sidebar_grouping_ui: true },
++              }}
++            >
++              <Sidebar open={true} onClose={onClose} />
++            </CapabilitiesProvider>
++          </MemoryRouter>
++        </TooltipProvider>
++      </SidebarDataProvider>
++    </QueryClientProvider>
++  );
++  const view = render(ui());
++  return Object.assign(view, { rerenderSidebar: () => view.rerender(ui()) });
++}
++
++
++const MASTER = sid("Master chat");
++const PINNED = row("Pinned one", 30, { "omnigent.pinned": "1" });
++const ROWS = [
++  row("Master chat", 70, { "ae.status": "review" }),
++  row("Plain", 50),
++  PINNED,
++  row("Lead", 20),
++  row("Child", 10, { "ae.orch": sid("Lead") }),
++];
++
++function setView(view: Record<string, unknown>) {
++  localStorage.setItem(
++    "omnigent:sidebar-view",
++    JSON.stringify({ grouping: "default", ordering: "updated", show: [], ...view }),
++  );
++}
++
++const listed = () =>
++  [...document.querySelectorAll("li[data-sidebar-session-id]")].map((li) =>
++    li.getAttribute("data-sidebar-session-id"),
++  );
++
++beforeEach(() => {
++  localStorage.clear();
++  resetAeFamilyFoldsCache();
++  resetAeFamilyClosedCache();
++  mocks.archived.mockReset();
++  mocks.archived.mockResolvedValue({ data: [] });
++  mocks.pinned = [PINNED];
++  mocks.fetch.mockReset();
++  mocks.fetch.mockImplementation((url: string) =>
++    String(url).includes("/v1/ae/master-chat")
++      ? Promise.resolve(
++          new Response(JSON.stringify({ session_id: MASTER, waiting: 0 }), { status: 200 }),
++        )
++      : Promise.resolve(new Response("{}", { status: 404 })),
++  );
++  useConvMock.mockImplementation(() => conversationPage(ROWS));
++});
++
++afterEach(() => {
++  cleanup();
++  useConvMock.mockReset();
++});
++
++describe.each(["default", "family"])("master chat hidden in the %s grouping", (grouping) => {
++  it("drops its row from the lists, and keeps the pinned and ordinary rows", async () => {
++    setView({ grouping });
++    renderSidebar();
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).toBe(`/c/${MASTER}`),
++    );
++    await waitFor(() => expect(listed()).toContain(sid("Plain")));
++    expect(listed()).toContain(PINNED.id);
++    expect(listed()).not.toContain(MASTER);
++  });
++
++  it("lists it as an ordinary row while no master id is known", async () => {
++    mocks.fetch.mockResolvedValue(new Response("{}", { status: 404 }));
++    setView({ grouping });
++    renderSidebar();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    expect(listed()).toContain(MASTER);
++  });
++});
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 8c327f01ea0d389cb6ede694f7741b707312fced..c3d4c168d20d88b060ce74ab3d473309a1102d32 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -241,6 +241,7 @@ import { AeConversationStatusIcon } from "@/components/AeStatusIcon";
+ import { aeIsWideMarker, aeWideMarkerReserve } from "@/components/AeSessionActivity";
+ import { useAeProjectMarker, useAeSessionRowState } from "@/hooks/aeSessionActivityHooks";
+ import { AeMasterChatRow } from "@/components/AeMasterChatRow";
++import { isAeMasterChat, useAeMasterChat } from "@/lib/aeMasterChat";
+ import { AeSlotsPill } from "@/components/AeSlotsPill";
+ import { AeStatusMenu } from "@/shell/AeStatusMenu";
+ import { AeSplitMenuItem } from "@/shell/AeSplitMenuItem";
+@@ -1552,6 +1553,7 @@ function ProjectFolder({
+   }, [expanded, name, watchedRows, registerFolder]);
+   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
+   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
++  const masterId = useAeMasterChat().sessionId;
+   const aeFolderOrder = useAeFolderOrder();
+   const conversations = useMemo(() => {
+     // Union the folder's own pages with its members from the globally-loaded
+@@ -1563,12 +1565,20 @@ function ProjectFolder({
+     for (const c of windowConversations) byId.set(c.id, c);
+     // Pinned sessions live in the global Pinned section, not their folder.
+     const byUpdated = sortByUpdatedAtDesc(
+-      [...byId.values()].filter((c) => !pinnedSet.has(c.id)),
++      [...byId.values()].filter((c) => !pinnedSet.has(c.id) && !isAeMasterChat(c, masterId)),
+       activeOverride,
+       frozenSortKeys,
+     );
+     return aeFolderOrder(byUpdated);
+-  }, [query.data, windowConversations, pinnedSet, activeOverride, frozenSortKeys, aeFolderOrder]);
++  }, [
++    query.data,
++    windowConversations,
++    pinnedSet,
++    masterId,
++    activeOverride,
++    frozenSortKeys,
++    aeFolderOrder,
++  ]);
+   const errors = useSessionErrorStates(conversations);
+   const startingConversationId = useChatStore((s) =>
+     s.status === "streaming" || s.terminalPending ? s.conversationId : null,
+@@ -1995,6 +2005,7 @@ function ConversationList({
+   // sessions render in their own group at the bottom (below "Shared with
+   // me"); a pinned-then-archived session shows under Archived, not Pinned.
+   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
++  const masterId = useAeMasterChat().sessionId; // it has its own row at the top, not a list row
+   const loadedSections = useMemo(() => {
+     // Merge the server pinned set in, so a pinned session outside the loaded
+     // paginated window still renders. Dedupe by id: a pinned session is usually
+@@ -2002,7 +2013,9 @@ function ConversationList({
+     const allWithPinned = dedupeConversationsById([
+       ...allConversations,
+       ...pinnedConversations,
+-    ]).filter((c) => !familyFilter || families.byRow.get(c.id)?.family.root === familyFilter);
++    ])
++      .filter((c) => !isAeMasterChat(c, masterId))
++      .filter((c) => !familyFilter || families.byRow.get(c.id)?.family.root === familyFilter);
+     const notArchived = allWithPinned.filter((c) => c.archived !== true);
+     // The filter picks the slice; the Pinned / Projects / Sessions structure is
+     // then built from it, so every filter reuses the same layout.
+@@ -2171,6 +2184,7 @@ function ConversationList({
+     familyFolds,
+     familyClosed,
+     searchQuery,
++    masterId,
+   ]);
+ 
+   const aeTree = useAeStableTree(loadedSections.aeTree);

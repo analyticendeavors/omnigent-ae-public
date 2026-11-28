@@ -543,8 +543,8 @@ export function part(p: Panel, selector: string): HTMLElement {
   return found;
 }
 
-function refresh(p: Panel): Promise<void> {
-  return fetchAttention(p.context).then(
+function refresh(p: Panel, fresh = false): Promise<void> {
+  return fetchAttention(p.context, fresh).then(
     (data) => {
       if (panel === p) setAttention(data);
     },
@@ -561,7 +561,7 @@ function refresh(p: Panel): Promise<void> {
 export function toolButton(
   label: string,
   icon: SVGElement,
-  options: { title: string; onClick: () => void },
+  options: { title: string; onClick: (button: HTMLButtonElement) => void | Promise<void>; kind?: "primary" | "quiet" },
 ): HTMLButtonElement {
   const node = button("", options);
   node.setAttribute("aria-label", label);
@@ -950,8 +950,9 @@ function mergeControls(
   if (lostConfirm) dropConfirm(item.url);
   const deps = {
     context: p.context,
+    // Fresh: this runs after a merge, and the held Git list still has the merged pull request.
     refresh: async () => {
-      await refresh(p);
+      await refresh(p, true);
     },
   };
   const hooks: MergeHooks = {
@@ -1104,6 +1105,26 @@ function batchStarter(
   };
 }
 
+/** Post one Review N and mark the items it took as worked; returns what the server left out. */
+async function postMany(p: Panel, items: AttentionItem[], rideUnparked: boolean) {
+  const made = await startAttentionReviewMany(
+    p.context,
+    items.map((item) => item.id),
+    rideUnparked,
+  );
+  const took = made.item_ids ?? items.map((item) => item.id);
+  for (const item of items) {
+    if (!took.includes(item.id)) continue;
+    p.worked.set(item.id, {
+      session_id: made.session_id,
+      title: made.title || `Review ${plural(took.length, "item")}`,
+      path: made.path,
+      started: !made.existing,
+    });
+  }
+  return made.skipped ?? [];
+}
+
 /**
  * Review N (2026-11-16): one chat on the selected items from any sources. The server leaves out
  * what is gone, dismissed, snoozed, personal or held by another chat and names them; the note
@@ -1111,22 +1132,7 @@ function batchStarter(
  */
 function manyStarter(p: Panel, items: AttentionItem[]): Starter {
   return async (rideUnparked) => {
-    const made = await startAttentionReviewMany(
-      p.context,
-      items.map((item) => item.id),
-      rideUnparked,
-    );
-    const took = made.item_ids ?? items.map((item) => item.id);
-    for (const item of items) {
-      if (!took.includes(item.id)) continue;
-      p.worked.set(item.id, {
-        session_id: made.session_id,
-        title: made.title || `Review ${plural(took.length, "item")}`,
-        path: made.path,
-        started: !made.existing,
-      });
-    }
-    const skipped = made.skipped ?? [];
+    const skipped = await postMany(p, items, rideUnparked);
     if (!skipped.length) return undefined;
     // Say which were left out and why (a home item or a failed unit is kept apart on purpose).
     const titles = new Map(items.map((item) => [item.id, item.title]));
@@ -1141,6 +1147,101 @@ export function reviewMany(p: Panel, items: AttentionItem[], opener: HTMLElement
   return runStart(p, manyStarter(p, items.slice(0, BATCH_MAX)), opener, host);
 }
 
+/**
+ * Sources whose items never carry fenced outside text. Mirrors `_facts_lines` in
+ * ae_omni_policies/attention.py: its fenced list is filled for git items (title, detail, check
+ * names, branch), for `cost-over` facts (rule and subject names), for `family-over` (title) and
+ * for social posts (post title); box, host, databricks, secrets and vault items state only ids,
+ * numbers and counts. A source not listed here counts as fenced (the safe side).
+ */
+const UNFENCED_SOURCES: ReadonlySet<string> = new Set([
+  "box",
+  "host",
+  "databricks",
+  "secrets",
+  "vault",
+  "accounts",
+  "cost",
+]);
+const FENCED_KINDS: ReadonlySet<string> = new Set(["cost-over"]);
+
+/** True when `_facts_lines(item)[1]` would be non-empty on the server. */
+const carriesOutsideText = (item: AttentionItem): boolean =>
+  !UNFENCED_SOURCES.has(item.source) || FENCED_KINDS.has(item.kind);
+
+/**
+ * Split items into the groups the server's `review_conflicts` lets share a chat: home items alone,
+ * units alone when another item has fenced outside text, the rest together; each group at most
+ * BATCH_MAX. The server still checks.
+ */
+export function reviewGroups(items: AttentionItem[]): AttentionItem[][] {
+  const home = items.filter((item) => item.source === "home");
+  const left = items.filter((item) => item.source !== "home");
+  const units = left.filter((item) => item.kind === "units");
+  const others = left.filter((item) => item.kind !== "units");
+  const unitsAlone = units.length > 0 && others.some(carriesOutsideText);
+  const together = unitsAlone ? others : left;
+  const groups: AttentionItem[][] = [];
+  const add = (pool: AttentionItem[]) => {
+    for (let at = 0; at < pool.length; at += BATCH_MAX) groups.push(pool.slice(at, at + BATCH_MAX));
+  };
+  add(together);
+  if (unitsAlone) add(units);
+  add(home);
+  return groups.filter((group) => group.length);
+}
+
+/** A second master click is ignored until the first run settles (a redraw replaces the button). */
+let everythingBusy = false;
+
+/**
+ * One click, one review per safe group (the toolbar's Review all). Each finished group is kept: a
+ * retry after slots-full skips items already worked, and a later group's failure reports the chats
+ * that did start instead of failing the whole run.
+ */
+export async function reviewEverything(
+  p: Panel,
+  groups: AttentionItem[][],
+  opener: HTMLElement,
+  host: HTMLElement,
+): Promise<void> {
+  if (everythingBusy) return;
+  everythingBusy = true;
+  // Ids of every group that started in this run (the server may have left some out; those are not worked).
+  const startedIds = new Set<string>();
+  const start: Starter = async (rideUnparked) => {
+    let started = 0;
+    let left = 0;
+    let failed = "";
+    for (const [at, group] of groups.entries()) {
+      const todo = group.filter((item) => !p.worked.has(item.id) && !startedIds.has(item.id));
+      if (!todo.length) continue;
+      try {
+        left += (await postMany(p, todo, rideUnparked)).length;
+        for (const item of todo) startedIds.add(item.id);
+        started += 1;
+      } catch (error) {
+        if (!started) throw error;
+        // Chats exist already: show them. Slots-full still opens its dialog, and its retry resumes here.
+        if (slotsFullOf(error)) {
+          draw(p, true);
+          throw error;
+        }
+        failed = `group ${at + 1} of ${groups.length} (${plural(todo.length, "item")}) failed (${describeError(error)})`;
+        break;
+      }
+    }
+    const parts: string[] = [];
+    if (failed) parts.push(`${plural(started, "chat")} started; ${failed}.`);
+    if (left) parts.push(`${left} left out of the review.`);
+    return parts.join(" ") || undefined;
+  };
+  // Stays set through a slots-full dialog until it is answered or closed (runStart's onSettled).
+  await runStart(p, start, opener, host, "review", null, () => {
+    everythingBusy = false;
+  });
+}
+
 /** Read the list again and draw it (the table's actions call this after a change). */
 export const reloadPanel = (p: Panel): Promise<void> => refresh(p);
 
@@ -1151,7 +1252,9 @@ async function runStart(
   host: HTMLElement,
   what = "review",
   rowId: string | null = null,
+  onSettled?: () => void,
 ): Promise<void> {
+  let dialogOpen = false;
   try {
     const note = await start(false);
     draw(p, true);
@@ -1166,9 +1269,14 @@ async function runStart(
     }
   } catch (error) {
     const full = slotsFullOf(error);
-    if (full) openSlotsFull(p, full, opener, start, what);
-    else if (rowId) sayInRow(p, rowId, `Could not start the ${what} (${describeError(error)}).`, "error", host);
+    if (full) {
+      dialogOpen = true;
+      openSlotsFull(p, full, opener, start, what, onSettled);
+    } else if (rowId) sayInRow(p, rowId, `Could not start the ${what} (${describeError(error)}).`, "error", host);
     else flash(host, `Could not start the ${what} (${describeError(error)}).`, "error");
+  } finally {
+    // The slots-full dialog settles the run when it closes; every other path settles here.
+    if (!dialogOpen) onSettled?.();
   }
 }
 
@@ -1204,7 +1312,8 @@ export function reviewAllNode(
 ): HTMLButtonElement | null {
   if (!data.can_chat) return null;
   const all = reviewable(p, pool);
-  if (all.length < 2) return null;
+  // A source's Review shows at one item (Box health with one failed unit reads "Review 1"); a line's Review all needs two.
+  if (all.length < (scope === "source" ? 1 : 2)) return null;
   const take = all.slice(0, BATCH_MAX);
   const noun = scope === "source" ? "Review" : "Review all";
   const words =
@@ -1236,6 +1345,7 @@ function openSlotsFull(
   opener: HTMLElement,
   start: Starter,
   what = "review",
+  onClosed?: () => void,
 ): void {
   const status = el("div", { class: "attn-dlg-status", "aria-live": "polite" });
   let close: () => void = () => undefined;
@@ -1291,6 +1401,7 @@ function openSlotsFull(
     id: "attn-slots",
     closeLabel: "Close",
     className: "attn-dialog-card",
+    onClose: onClosed,
   });
   close = dialog.close;
 }
@@ -1946,7 +2057,7 @@ export function activateAttention(
   registerRefresh("attention", () => {
     if (generation !== mine) return undefined;
     if (waiting) void readWaiting(p);
-    return refresh(p);
+    return refresh(p, true);
   });
   onFocus = () => {
     if (document.visibilityState !== "visible") return;

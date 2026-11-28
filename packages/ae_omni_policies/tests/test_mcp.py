@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -127,6 +128,8 @@ async def test_lists_the_worker_tools_and_ours(omni: OmniClient) -> None:
             "list_lists",
             "cancel_task",
             "omni_capacity",
+            "your_move",
+            "deploy_status",
             "omni_set_status",
             "omni_transcript",
             "create_session",
@@ -135,6 +138,9 @@ async def test_lists_the_worker_tools_and_ours(omni: OmniClient) -> None:
             "answer_child_question",
             "schedule_checkin",
             "list_prs",
+            "relay_question",
+            "deploy_now",
+            "deploy_hold",
             "ask_user",
             "set_session_model",
             "report_review",
@@ -481,7 +487,8 @@ async def test_omni_capacity_and_transcript(omni: OmniClient, client: httpx.Asyn
         assert summary["slots_used"] == 1
         assert summary["slots_free"] == summary["limit"] - 1
         assert [row["id"] for row in summary["holders"]] == [working]
-        assert set(summary["holders"][0]) <= {"id", "title", "elapsed"}
+        assert set(summary["holders"][0]) <= {"id", "title", "elapsed", "url"}
+        assert summary["holders"][0]["url"] == f"http://test/c/{summary['holders'][0]['id']}"
         assert summary["helpers_working"] == 0
         assert [row["id"] for row in summary["blocked"]] == [crashed]
         assert summary["blocked"][0]["failed"] is True
@@ -590,15 +597,19 @@ async def test_a_handler_httpx_failure_never_shows_the_error_text(
 
 ORCHESTRATOR_TOOLS = [
     "omni_capacity",
+    "your_move",
+    "deploy_status",
     "omni_transcript",
     "omni_set_status",
     "list_parked",
     "create_session",
     "post_message",
-    "answer_child_question",
     "schedule_checkin",
     "list_prs",
     "set_session_model",
+    "relay_question",
+    "deploy_now",
+    "deploy_hold",
     "ask_user",
 ]
 
@@ -611,11 +622,14 @@ def test_the_orchestrator_writes_only_what_it_needs(tmp_path: Path) -> None:
     assert set(allowlist) & WRITING_TOOLS == {
         "create_session",
         "post_message",
-        "answer_child_question",
+        "relay_question",
+        "deploy_now",
+        "deploy_hold",
         "schedule_checkin",
         "omni_set_status",
         "set_session_model",
     }
+    assert "answer_child_question" not in allowlist
     assert "park_fork" not in allowlist and "link_issue" not in allowlist
 
 
@@ -701,6 +715,9 @@ async def test_stdio_entry_point(tmp_path: Path) -> None:
     env = {k: v for k, v in os.environ.items() if k != SERVER_URL_ENV}
     env |= {"HOME": str(tmp_path), "OMNIGENT_DATA_DIR": str(tmp_path)}
     env.pop("OMNIGENT_CONFIG_HOME", None)
+    # Import this checkout's package, not a copy installed from another clone.
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = os.pathsep.join([src, *filter(None, [env.get("PYTHONPATH")])])
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "ae_omni_policies.mcp"], env=env
     )
@@ -856,34 +873,207 @@ async def test_create_session_through_the_real_route(
     assert body["url"] == f"http://test/c/{live}"
 
 
-async def test_post_message_posts_one_user_turn() -> None:
-    posted: list[dict[str, Any]] = []
+def _post_server(
+    rows: dict[str, dict[str, Any]],
+    posted: list[tuple[str, dict[str, Any]]],
+    *,
+    deliver: bool = True,
+    checkin_for: tuple[str, ...] | None = (),
+    checkin_state: str | None = None,
+) -> OmniClient:
+    """Sessions in *rows* answer GET; events are recorded; items echo what was posted.
+
+    *checkin_for* are the session ids the check-in schedule hands off to (``None``: the
+    schedule list fails); *checkin_state* is that schedule's ``state`` when given.
+    """
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/sessions/conv_ok/events":
-            posted.append(json.loads(request.content))
+        parts = request.url.path.split("/")
+        if request.url.path == "/v1/scheduled-tasks":
+            if checkin_for is None:
+                return httpx.Response(500, json={})
+            prompt = " ".join(mcp_module.schedules.handoff_clause(sid) for sid in checkin_for)
+            row = {"name": mcp_module.schedules.CHECKIN_NAME, "id": "t1", "prompt": prompt}
+            if checkin_state is not None:
+                row["state"] = checkin_state
+            return httpx.Response(200, json={"scheduled_tasks": [row]})
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            posted.append((parts[3], json.loads(request.content)))
             return httpx.Response(202, json={})
-        return httpx.Response(404, json={"error": {"message": "no session conv_gone"}})
+        if request.method == "GET" and request.url.path.endswith("/items"):
+            texts = [body["data"]["content"][0]["text"] for sid, body in posted if sid == parts[3]]
+            data = [
+                {
+                    "id": f"m{i}",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                }
+                for i, text in enumerate(reversed(texts))
+            ]
+            return httpx.Response(200, json={"data": data if deliver else []})
+        if request.method == "GET" and len(parts) == 4 and parts[3] in rows:
+            return httpx.Response(200, json=rows[parts[3]])
+        return httpx.Response(404, json={"error": {"message": f"no session {parts[-1]}"}})
 
-    async with connect(_stub(handler)) as session:
-        ok = _payload(
-            await session.call_tool("post_message", {"session_id": "conv_ok", "text": "Rebase?"})
+    return _stub(handler)
+
+
+def _owned(title: str, owner: str) -> dict[str, Any]:
+    return {"title": title, "labels": {labels.ORCH: owner}}
+
+
+async def _post(
+    client: OmniClient,
+    text: str = "Rebase?",
+    session_id: str = "conv_ok",
+    pick: str | None = None,
+) -> tuple[Any, list[types.ElicitRequestParams]]:
+    """Call post_message; *pick* answers the pop-up (``None``: a client with no pop-ups)."""
+    asked: list[types.ElicitRequestParams] = []
+
+    async def answer(context: Any, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params)
+        return types.ElicitResult(action="accept", content={"choice": pick})
+
+    callback = answer if pick is not None else None
+    async with create_connected_server_and_client_session(
+        create_server(client), elicitation_callback=callback
+    ) as session:
+        body = _payload(
+            await session.call_tool("post_message", {"session_id": session_id, "text": text})
         )
-        gone = _payload(
-            await session.call_tool("post_message", {"session_id": "conv_gone", "text": "Hi"})
-        )
-        empty = _payload(
-            await session.call_tool("post_message", {"session_id": "conv_ok", "text": "  "})
-        )
-    assert ok == {"posted": True, "session_id": "conv_ok", "status": 202}
-    assert posted == [
-        {
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "Rebase?"}]},
-        }
+    return body, asked
+
+
+def _event_text(body: dict[str, Any]) -> str:
+    return str(body["data"]["content"][0]["text"])
+
+
+async def test_post_message_to_the_callers_own_child_posts_without_a_pop_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _post_server({"conv_ok": _owned("Fix it", "conv_lead")}, posted)
+    answer, asked = await _post(client)
+    assert answer == {
+        "posted": True,
+        "session_id": "conv_ok",
+        "title": "Fix it",
+        "status": 202,
+        "delivered": True,
+    }
+    assert asked == []
+    assert [(sid, _event_text(body)) for sid, body in posted] == [("conv_ok", "Rebase?")]
+    assert posted[0][1]["type"] == "message"
+
+
+async def test_post_message_to_the_callers_own_lead_posts_without_a_pop_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_me")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {"conv_ok": {"title": "Lead", "labels": {}}, "conv_me": _owned("Me", "conv_ok")}
+    answer, asked = await _post(_post_server(rows, posted))
+    assert answer["posted"] is True
+    assert asked == []
+    assert len(posted) == 1
+
+
+async def test_post_message_outside_the_family_posts_only_after_send_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _post_server({"conv_ok": _owned("Someone's chat", "conv_other")}, posted)
+    answer, asked = await _post(client, pick=mcp_module.SEND_IT)
+    assert answer["posted"] is True and answer["title"] == "Someone's chat"
+    (params,) = asked
+    assert "Someone's chat" in params.message and "Rebase?" in params.message
+    assert params.requestedSchema["properties"]["choice"]["enum"] == [
+        mcp_module.SEND_IT,
+        mcp_module.DO_NOT_SEND,
     ]
-    assert gone["error"] == "Could not post to conv_gone: 404 no session conv_gone"
+    assert [sid for sid, _ in posted] == ["conv_ok"]
+    posted.clear()
+    declined, _ = await _post(client, pick=mcp_module.DO_NOT_SEND)
+    assert declined["posted"] is False
+    assert posted == []
+
+
+async def test_post_message_outside_the_family_without_pop_ups_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _post_server({"conv_ok": _owned("Theirs", "conv_other")}, posted)
+    answer, _ = await _post(client)
+    assert "pop-ups are not available" in answer["error"]
+    assert posted == []
+
+
+async def test_post_message_with_an_unknown_caller_counts_as_outside(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_TERMINAL_LAUNCH_SESSION_ID", raising=False)
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _post_server({"conv_ok": _owned("Mine?", "conv_lead")}, posted)
+    answer, asked = await _post(client)
+    assert "pop-ups are not available" in answer["error"] and posted == []
+    sent, asked = await _post(client, pick=mcp_module.SEND_IT)
+    assert len(asked) == 1 and sent["posted"] is True and len(posted) == 1
+
+
+async def test_post_message_checkin_handoff_line_skips_the_pop_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_sched")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {"conv_ok": _owned("Orchestrator", "conv_other"), "conv_x": _owned("X", "conv_other")}
+    client = _post_server(rows, posted, checkin_for=("conv_ok",))
+    answer, asked = await _post(client, text=mcp_module.CHECKIN_TEXT)
+    assert answer["posted"] is True and asked == [] and len(posted) == 1
+    # The same line to a session no schedule names asks first; nothing is sent without a tap.
+    other, asked = await _post(client, text=mcp_module.CHECKIN_TEXT, session_id="conv_x")
+    assert "pop-ups are not available" in other["error"] and len(posted) == 1
+    # A schedule list that fails is no exemption either.
+    broken = _post_server(rows, posted, checkin_for=None)
+    failed, _ = await _post(broken, text=mcp_module.CHECKIN_TEXT)
+    assert "pop-ups are not available" in failed["error"] and len(posted) == 1
+    sent, asked = await _post(broken, text=mcp_module.CHECKIN_TEXT, pick=mcp_module.SEND_IT)
+    assert len(asked) == 1 and sent["posted"] is True and len(posted) == 2
+
+
+async def test_post_message_outside_the_family_refuses_long_text_and_unreadable_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _post_server({"conv_ok": _owned("Theirs", "conv_other")}, posted)
+    long, asked = await _post(
+        client, text="x" * (mcp_module.POST_CONFIRM_MAX_CHARS + 1), pick=mcp_module.SEND_IT
+    )
+    assert "characters at most" in long["error"] and asked == [] and posted == []
+    gone, asked = await _post(client, session_id="conv_gone", pick=mcp_module.SEND_IT)
+    assert gone["error"] == "Could not read session conv_gone; nothing was posted."
+    assert asked == [] and posted == []
+    empty, _ = await _post(client, text="  ")
     assert empty["error"].startswith("text is empty")
+
+
+async def test_post_message_reports_whether_the_session_has_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    for deliver in (True, False):
+        posted: list[tuple[str, dict[str, Any]]] = []
+        rows = {"conv_ok": _owned("Fix it", "conv_lead")}
+        answer, _ = await _post(_post_server(rows, posted, deliver=deliver))
+        assert answer["posted"] is True
+        assert answer["delivered"] is deliver
+        assert len(posted) == 1
 
 
 LEAD = "conv_lead"
@@ -1267,7 +1457,7 @@ async def test_ask_user_is_a_pop_up_with_the_recommendation_first(omni: OmniClie
         bad = await session.call_tool("ask_user", {"question": "?", "options": ["one"]})
     assert first == {"answer": "Wait", "action": "accept", "recommended": True}
     assert bad.isError is True
-    assert await mcp_module.ask_user(None, {"question": " ", "options": ["a", "b"]}) == {
+    assert await mcp_module.ask_user(omni, None, {"question": " ", "options": ["a", "b"]}) == {
         "error": "ask_user needs a question and two to four options"
     }
     async with create_connected_server_and_client_session(
@@ -1291,7 +1481,8 @@ async def test_only_ask_user_answers_the_pop_up(omni: OmniClient) -> None:
             await session.call_tool(other, {"question": "Which?", "options": ["A", "B"]})
         )
     assert answer["error"].startswith(f"unknown tool {other!r}")
-    assert set(mcp_module.SESSION_HANDLERS) == {"ask_user"}
+    assert set(mcp_module.SESSION_HANDLERS) == set()
+    assert "ask_user" in mcp_module.CLIENT_SESSION_HANDLERS
     assert "ask_user" in TOOL_NAMES
 
 
@@ -1369,11 +1560,21 @@ async def test_answer_child_question_ignores_a_spoofed_parent_and_needs_a_caller
     assert posted == []
 
 
-def _handoff_server(chain: dict[str, str], posted: list[tuple[str, dict[str, Any]]]) -> OmniClient:
+def _handoff_server(
+    chain: dict[str, str],
+    posted: list[tuple[str, dict[str, Any]]],
+    scheduled: tuple[str, ...] = (),
+) -> OmniClient:
     """Sessions named in *chain* carry ``ae.handoff_to`` pointing at their value."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/v1/scheduled-tasks":
+            prompt = " ".join(
+                mcp_module.schedules.handoff_clause(sid) for sid in (*chain, *scheduled)
+            )
+            row = {"name": mcp_module.schedules.CHECKIN_NAME, "id": "t1", "prompt": prompt}
+            return httpx.Response(200, json={"scheduled_tasks": [row]})
         if request.method == "GET" and path.startswith("/v1/sessions/"):
             target = chain.get(path.rsplit("/", 1)[1])
             return httpx.Response(
@@ -1392,14 +1593,12 @@ async def test_post_message_follows_the_handoff_label_to_the_new_lead() -> None:
     client = _handoff_server({"conv_a": "conv_b", "conv_b": "conv_c"}, posted)
     async with connect(client) as session:
         answer = _payload(
-            await session.call_tool("post_message", {"session_id": "conv_a", "text": "Check-in"})
+            await session.call_tool(
+                "post_message", {"session_id": "conv_a", "text": mcp_module.CHECKIN_TEXT}
+            )
         )
-    assert answer == {
-        "posted": True,
-        "session_id": "conv_c",
-        "status": 202,
-        "forwarded_from": "conv_a",
-    }
+    assert answer["posted"] is True
+    assert (answer["session_id"], answer["forwarded_from"]) == ("conv_c", "conv_a")
     assert [session_id for session_id, _ in posted] == ["conv_c"]
 
 
@@ -1407,22 +1606,29 @@ async def test_post_message_handoff_loop_and_long_chain_stop_instead_of_spinning
     posted: list[tuple[str, dict[str, Any]]] = []
     loop = _handoff_server({"conv_a": "conv_b", "conv_b": "conv_a"}, posted)
     async with connect(loop) as session:
-        await session.call_tool("post_message", {"session_id": "conv_a", "text": "Hi"})
+        await session.call_tool(
+            "post_message", {"session_id": "conv_a", "text": mcp_module.CHECKIN_TEXT}
+        )
     assert [session_id for session_id, _ in posted] == ["conv_b"]
     posted.clear()
     chain = {f"conv_{i}": f"conv_{i + 1}" for i in range(20)}
     async with connect(_handoff_server(chain, posted)) as session:
-        await session.call_tool("post_message", {"session_id": "conv_0", "text": "Hi"})
+        await session.call_tool(
+            "post_message", {"session_id": "conv_0", "text": mcp_module.CHECKIN_TEXT}
+        )
     assert [session_id for session_id, _ in posted] == ["conv_5"]
 
 
 async def test_post_message_without_a_handoff_label_goes_where_it_was_sent() -> None:
     posted: list[tuple[str, dict[str, Any]]] = []
-    async with connect(_handoff_server({}, posted)) as session:
+    async with connect(_handoff_server({}, posted, ("conv_a",))) as session:
         answer = _payload(
-            await session.call_tool("post_message", {"session_id": "conv_a", "text": "Hi"})
+            await session.call_tool(
+                "post_message", {"session_id": "conv_a", "text": mcp_module.CHECKIN_TEXT}
+            )
         )
-    assert answer == {"posted": True, "session_id": "conv_a", "status": 202}
+    assert (answer["posted"], answer["session_id"]) == (True, "conv_a")
+    assert "forwarded_from" not in answer
 
 
 async def test_schedule_checkin_follows_the_handoff_label(
@@ -1491,3 +1697,1121 @@ async def test_create_task_handler_refuses_a_missing_quadrant_or_est(omni: OmniC
             assert out["outcome"] == "not_created"
             assert text in out["reason"]
         assert mock.calls.call_count == 0
+
+
+# ── your_move and deploy_status (2026-11-27) ────────────────────────────
+
+WAITING = {
+    "now": "2026-11-27T10:00:00-05:00",
+    "timezone": "America/Toronto",
+    "total": 4,
+    "sessions": {
+        "ok": True,
+        "items": [
+            {"id": "conv_a", "title": "A", "kind": "blocked", "since": "2h 5m", "next": "Do x"},
+            {"id": "conv_b", "title": "B", "kind": "review", "since": "9m", "next": None},
+            {"id": "conv_c", "title": "C", "kind": "review", "since": "1d 2h", "next": None},
+        ],
+        "counts": {"blocked": 1, "review": 2},
+    },
+    "lot": {
+        "ok": True,
+        "items": [
+            {"title": f"Task {n}", "resurfaces": "2026-11-2" + str(n), "url": f"https://t/{n}"}
+            for n in range(7)
+        ],
+    },
+    "stopped": {
+        "ok": True,
+        "items": [
+            {"id": "conv_s", "title": "Fab", "reason": "lost its runner", "at": "02:10"},
+        ],
+        "more": 3,
+    },
+    "pulls": {
+        "ok": True,
+        "items": [
+            {
+                "url": "https://github.com/o/r/pull/1",
+                "title": "One",
+                "ci": "success",
+                "repo": "o/r",
+            }
+        ],
+    },
+}
+
+
+def _routes(routes: dict[str, httpx.Response]) -> OmniClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return routes.get(request.url.path, httpx.Response(404, json={"error": "no route"}))
+
+    return _stub(handler)
+
+
+async def test_your_move_compacts_every_source() -> None:
+    attention = {"counts": {"urgent": 2, "review": 5, "by_source": {"x": 7}}}
+    client = _routes(
+        {
+            "/v1/ae/your-move": httpx.Response(200, json=WAITING),
+            "/v1/ae/attention/summary": httpx.Response(200, json=attention),
+        }
+    )
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        answer = _payload(await s.call_tool("your_move", {}))
+    assert answer["now"] == WAITING["now"] and answer["timezone"] == "America/Toronto"
+    assert [row["url"] for row in answer["sessions"]] == [
+        "http://box.test/c/conv_a",
+        "http://box.test/c/conv_b",
+        "http://box.test/c/conv_c",
+    ]
+    assert answer["sessions"][0] == {
+        "id": "conv_a",
+        "title": "A",
+        "kind": "blocked",
+        "waiting": "2h 5m",
+        "next": "Do x",
+        "url": "http://box.test/c/conv_a",
+    }
+    assert answer["counts"] == {"blocked": 1, "review": 2}
+    assert answer["lot"]["due"] == 7 and len(answer["lot"]["items"]) == 5
+    assert answer["lot"]["items"][0] == {
+        "title": "Task 0",
+        "due": "2026-11-20",
+        "url": "https://t/0",
+    }
+    assert answer["pulls"] == {
+        "open": 1,
+        "items": [{"url": "https://github.com/o/r/pull/1", "title": "One", "ci": "success"}],
+    }
+    assert answer["admin"] == {"urgent": 2, "review": 5}
+    assert "steward" not in answer
+    assert answer["stopped"] == {
+        "items": [
+            {
+                "title": "Fab",
+                "url": "http://box.test/c/conv_s",
+                "reason": "lost its runner",
+                "at": "02:10",
+            }
+        ],
+        "more": 3,
+    }
+
+
+async def test_your_move_isolates_a_failing_source() -> None:
+    broken = WAITING | {
+        "lot": {
+            "ok": False,
+            "error": {"code": "task_store_not_configured", "message": "No store."},
+        }
+    }
+    client = _routes(
+        {
+            "/v1/ae/your-move": httpx.Response(200, json=broken),
+            "/v1/ae/attention/summary": httpx.Response(
+                403, json={"error": {"message": "admins only"}}
+            ),
+        }
+    )
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        answer = _payload(await s.call_tool("your_move", {}))
+    assert answer["lot"] == {"error": "Could not read the Parking Lot: No store."}
+    assert answer["admin"] == {"error": "Could not read the Admin Center counts: 403 admins only"}
+    assert len(answer["sessions"]) == 3 and answer["pulls"]["open"] == 1
+
+
+async def test_your_move_with_the_route_down_fills_every_key_with_an_error() -> None:
+    client = _routes({})
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        answer = _payload(await s.call_tool("your_move", {}))
+    for key in ("sessions", "lot", "pulls", "admin"):
+        assert "error" in answer[key], key
+
+
+LINE_OK = "2026-11-27T00:04:53Z from=ae-v0.18.0.359 to=ae-v0.18.0.360 result=ok"
+LINE_DEFERRED = (
+    "2026-11-27T21:24:35Z from=ae-v0.18.0.360 to=ae-v0.18.0.364 result=deferred detail=8 "
+    "session(s) mid-turn (3 of them waiting on a background shell the host restart would "
+    "kill); waiting since 20:18Z on ae-v0.18.0.360, and it goes ahead anyway at 22:18Z"
+)
+LINE_HOLD = (
+    "2026-11-27T21:32:32Z from=ae-v0.18.0.360 to=none result=on-hold detail=deploys are held "
+    "until 22:25Z by someone@example.com (Admin Center, Deploys); nothing was fetched, "
+    "deployed or rebuilt"
+)
+LINE_NOOP = "2026-11-27T21:40:00Z from=ae-v0.18.0.364 to=ae-v0.18.0.364 result=noop"
+
+
+def test_parse_deploy_line_reads_the_three_shapes_and_refuses_the_rest() -> None:
+    ok = mcp_module.parse_deploy_line(LINE_OK)
+    assert ok is not None
+    assert (ok["at"], ok["from"], ok["to"], ok["result"]) == (
+        "2026-11-27T00:04:53Z",
+        "ae-v0.18.0.359",
+        "ae-v0.18.0.360",
+        "ok",
+    )
+    assert ok["detail"] is None and ok["goes_ahead_at"] is None
+    deferred = mcp_module.parse_deploy_line(LINE_DEFERRED)
+    assert deferred is not None and deferred["result"] == "deferred"
+    assert deferred["goes_ahead_at"] == "2026-11-27T22:18:00Z"
+    hold = mcp_module.parse_deploy_line(LINE_HOLD)
+    assert hold is not None and hold["to"] == "none" and hold["goes_ahead_at"] is None
+    # A goes-ahead time earlier in the day than the line itself is the next day's.
+    late = LINE_DEFERRED.replace("2026-11-27T21:24:35Z", "2026-11-27T23:30:00Z")
+    assert mcp_module.parse_deploy_line(late)["goes_ahead_at"] == "2026-11-28T22:18:00Z"
+    for garbage in ("", "   ", "not a pass line", "2026-13-45T99:00:00Z from=a to=b result=ok"):
+        assert mcp_module.parse_deploy_line(garbage) is None
+
+
+def _state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, last: str, log: str) -> None:
+    monkeypatch.setenv("AE_AUTO_UPDATE_STATE", str(tmp_path))
+    (tmp_path / "last").write_text(last + "\n", encoding="utf-8")
+    (tmp_path / "log").write_text(log, encoding="utf-8")
+
+
+def _deploy_client(held: bool = False) -> OmniClient:
+    hold = {
+        "held": held,
+        "until": "2026-11-27T22:25:00Z" if held else None,
+        "remaining_s": 600 if held else 0,
+        "set_by": "someone@example.com" if held else None,
+        "error": None,
+    }
+    capacity = {
+        "working": [
+            {"id": "conv_w", "title": "Busy", "live_status": "running"},
+            {"id": "conv_i", "title": "Idle", "live_status": "idle"},
+        ],
+        "review": [{"id": "conv_r", "title": "Running review", "live_status": "running"}],
+    }
+    return _routes(
+        {
+            "/v1/ae/deploy/hold": httpx.Response(200, json=hold),
+            "/v1/ae/capacity": httpx.Response(200, json=capacity),
+        }
+    )
+
+
+async def _deploy(client: OmniClient) -> Any:
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        return _payload(await s.call_tool("deploy_status", {}))
+
+
+async def test_deploy_status_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _state(tmp_path, monkeypatch, LINE_DEFERRED, LINE_OK + "\n")
+    answer = await _deploy(_deploy_client())
+    assert answer["state"] == "waiting"
+    assert answer["running_tag"] == "ae-v0.18.0.360"
+    assert answer["pending_tag"] == "ae-v0.18.0.364"
+    assert answer["goes_ahead_at"] == "2026-11-27T22:18:00Z"
+    assert "goes ahead anyway at 22:18Z" in answer["why"]
+    assert answer["last_deploy"] == {
+        "at": "2026-11-27T00:04:53Z",
+        "from": "ae-v0.18.0.359",
+        "to": "ae-v0.18.0.360",
+    }
+    assert answer["hold"] == {"held": False, "until": None, "remaining_s": 0}
+    assert answer["mid_turn"] == {
+        "items": [
+            {"id": "conv_w", "title": "Busy"},
+            {"id": "conv_r", "title": "Running review"},
+        ],
+        "more": 0,
+    }
+
+
+async def test_deploy_status_includes_a_recent_wrapup_and_leaves_it_out_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _state(tmp_path, monkeypatch, LINE_DEFERRED, LINE_OK + "\n")
+    wrapup = {
+        "state": "waiting",
+        "recent": True,
+        "deadline": "2026-11-27T22:18:00Z",
+        "sessions": [{"title": "Alpha", "stopped": False, "woken": False}],
+    }
+
+    def client(body: dict[str, Any] | None) -> OmniClient:
+        routes = {
+            "/v1/ae/deploy/hold": httpx.Response(200, json={"held": False}),
+            "/v1/ae/capacity": httpx.Response(200, json={}),
+        }
+        if body is not None:
+            routes["/v1/ae/deploy/wrapup"] = httpx.Response(200, json=body)
+        return _routes(routes)
+
+    shown = await _deploy(client(wrapup))
+    assert shown["wrapup"] == {k: v for k, v in wrapup.items() if k != "recent"}
+    assert "wrapup" not in await _deploy(client({**wrapup, "state": "done", "recent": False}))
+    assert "wrapup" not in await _deploy(client(None)), "a failed read adds nothing"
+
+
+async def test_deploy_status_held_never_shows_who_set_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _state(tmp_path, monkeypatch, LINE_HOLD, LINE_OK + "\n")
+    answer = await _deploy(_deploy_client(held=True))
+    assert answer["state"] == "held" and answer["pending_tag"] is None
+    assert answer["running_tag"] == "ae-v0.18.0.360"
+    assert answer["hold"] == {"held": True, "until": "2026-11-27T22:25:00Z", "remaining_s": 600}
+    text = json.dumps(answer)
+    assert "someone@example.com" not in text and "set_by" not in text and "@" not in text
+
+
+async def test_deploy_status_up_to_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _state(tmp_path, monkeypatch, LINE_NOOP, LINE_OK + "\n")
+    answer = await _deploy(_deploy_client())
+    assert answer["state"] == "up-to-date"
+    assert answer["running_tag"] == "ae-v0.18.0.364" and answer["pending_tag"] is None
+    assert answer["last_deploy"]["to"] == "ae-v0.18.0.360"
+
+
+async def test_deploy_status_without_state_says_unknown_and_still_reads_the_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AE_AUTO_UPDATE_STATE", str(tmp_path / "missing"))
+    answer = await _deploy(_deploy_client())
+    assert answer["state"] == "unknown"
+    assert answer["why"].startswith("No auto-update state on this host (")
+    assert answer["hold"]["held"] is False and len(answer["mid_turn"]["items"]) == 2
+    # An empty `last` is a line that cannot be read, never a crash.
+    _state(tmp_path, monkeypatch, "", "")
+    assert (await _deploy(_deploy_client()))["state"] == "unknown"
+
+
+async def test_deploy_status_writes_the_home_directory_as_a_tilde(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AE_AUTO_UPDATE_STATE", raising=False)
+    answer = await _deploy(_deploy_client())
+    assert answer["why"] == "No auto-update state on this host (~/.omnigent-ae-auto-update)."
+
+
+async def _your_move(part_overrides: dict[str, Any]) -> Any:
+    client = _routes(
+        {
+            "/v1/ae/your-move": httpx.Response(200, json=WAITING | part_overrides),
+            "/v1/ae/attention/summary": httpx.Response(200, json={"counts": {}}),
+        }
+    )
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        return _payload(await s.call_tool("your_move", {}))
+
+
+async def test_your_move_a_part_that_read_nothing_is_an_error_not_zero() -> None:
+    off = await _your_move(
+        {"lot": {"ok": True, "configured": False, "items": [], "note": "No store set up."}}
+    )
+    assert off["lot"] == {"error": "Could not read the Parking Lot: No store set up."}
+    failed = await _your_move(
+        {"pulls": {"ok": True, "items": [], "errors": [{"repo": "o/r", "message": "403"}]}}
+    )
+    assert failed["pulls"] == {"error": "Could not read the pull requests: o/r: 403"}
+    hidden = await _your_move({"pulls": {"ok": True, "items": [], "note": "Not yours to see."}})
+    assert hidden["pulls"] == {"error": "Could not read the pull requests: Not yours to see."}
+
+
+async def test_your_move_a_part_with_items_passes_its_errors_and_note_through() -> None:
+    errors = [{"repo": "o/other", "message": "404"}]
+    answer = await _your_move(
+        {
+            "pulls": WAITING["pulls"] | {"errors": errors, "note": "Only the admin's repos."},
+            "lot": WAITING["lot"] | {"note": "Shown for the owner."},
+        }
+    )
+    assert answer["pulls"]["open"] == 1
+    assert answer["pulls"]["errors"] == errors
+    assert answer["pulls"]["note"] == "Only the admin's repos."
+    assert answer["lot"]["note"] == "Shown for the owner." and answer["lot"]["due"] == 7
+
+
+async def test_your_move_a_genuinely_empty_part_stays_zero() -> None:
+    answer = await _your_move({"lot": {"ok": True, "items": []}})
+    assert answer["lot"] == {"due": 0, "items": []}
+
+
+async def test_your_move_counts_carry_the_sessions_error_not_an_empty_dict() -> None:
+    answer = await _your_move({"sessions": {"ok": False, "error": {"message": "No sessions."}}})
+    assert "error" in answer["sessions"]
+    assert answer["counts"] == answer["sessions"] != {}
+
+
+@pytest.mark.parametrize(
+    ("line", "state", "running", "pending"),
+    [
+        ("from=A to=B result=noop", "up-to-date", "A", None),
+        ("from=A to=B result=ok", "up-to-date", "B", None),
+        ("from=A to=B result=host-ok", "up-to-date", "B", None),
+        ("from=A to=B result=host-failed detail=restart failed", "failed", "B", None),
+        ("from=A to=B result=host-deferred", "waiting", "A", None),
+        ("from=A to=B result=deferred", "waiting", "A", "B"),
+        ("from=A to=B result=waiting", "waiting", "A", "B"),
+        ("from=A to=B result=held", "held", "A", "B"),
+        ("from=A to=none result=on-hold detail=held until 22:25Z", "held", "A", None),
+        ("from=A to=B result=on-hold detail=held until 22:25Z", "held", "A", "B"),
+        ("from=A to=B result=refused", "failed", "A", "B"),
+        ("from=A to=B result=busy", "failed", "A", "B"),
+        ("from=A to=B result=git-failed", "failed", "A", "B"),
+        ("from=A to=B result=pull-failed", "failed", "A", "B"),
+        ("from=A to=B result=dump-failed", "failed", "A", "B"),
+        ("from=A to=B result=fetch-failed", "failed", "A", "B"),
+        ("from=A to=B result=skipped", "failed", "A", "B"),
+        ("from=A to=B result=rolled-back", "failed", "A", None),
+        ("from=A to=B result=rollback-failed", "failed", "A", None),
+        ("from=A to=B result=brand-new", "unknown", "A", None),
+    ],
+)
+async def test_deploy_status_has_a_row_for_every_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    line: str,
+    state: str,
+    running: str,
+    pending: str | None,
+) -> None:
+    _state(tmp_path, monkeypatch, f"2026-11-27T21:24:35Z {line}", "")
+    answer = await _deploy(_deploy_client())
+    assert (answer["state"], answer["running_tag"], answer["pending_tag"]) == (
+        state,
+        running,
+        pending,
+    )
+    if state == "unknown":
+        assert "brand-new" in answer["why"]
+
+
+async def test_deploy_status_unknown_state_keeps_the_full_key_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AE_AUTO_UPDATE_STATE", str(tmp_path / "missing"))
+    answer = await _deploy(_deploy_client())
+    assert set(answer) == {
+        "state",
+        "why",
+        "running_tag",
+        "pending_tag",
+        "goes_ahead_at",
+        "last_deploy",
+        "hold",
+        "mid_turn",
+    }
+    for key in ("running_tag", "pending_tag", "goes_ahead_at", "last_deploy"):
+        assert answer[key] is None
+
+
+async def test_deploy_status_scrubs_addresses_only_from_a_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fetch = "2026-11-27T21:24:35Z from=A to=B result=fetch-failed detail=git@github.com refused"
+    _state(tmp_path, monkeypatch, fetch, "")
+    assert "git@github.com" in (await _deploy(_deploy_client()))["why"]
+    _state(tmp_path, monkeypatch, LINE_HOLD, "")
+    why = (await _deploy(_deploy_client(held=True)))["why"]
+    assert "someone@example.com" not in why and "@" not in why
+
+
+def test_goes_ahead_time_with_minute_precision_stays_on_the_same_day() -> None:
+    line = LINE_DEFERRED.replace("2026-11-27T21:24:35Z", "2026-11-27T21:24:05Z").replace(
+        "goes ahead anyway at 22:18Z", "goes ahead anyway at 21:24Z"
+    )
+    parsed = mcp_module.parse_deploy_line(line)
+    assert parsed is not None and parsed["goes_ahead_at"] == "2026-11-27T21:24:00Z"
+
+
+def _relay_server(
+    rows: dict[str, dict[str, Any]], posted: list[tuple[str, dict[str, Any]]]
+) -> OmniClient:
+    return _post_server(rows, posted)
+
+
+async def _ask(
+    client: OmniClient, args: dict[str, Any], pick: str | None
+) -> tuple[Any, list[types.ElicitRequestParams]]:
+    asked: list[types.ElicitRequestParams] = []
+
+    async def answer(context: Any, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params)
+        return types.ElicitResult(action="accept", content={"choice": pick})
+
+    async with create_connected_server_and_client_session(
+        create_server(client), elicitation_callback=answer
+    ) as session:
+        body = _payload(await session.call_tool("ask_user", args))
+    return body, asked
+
+
+RELAY_ARGS = {
+    "question": "How should it go?",
+    "options": ["Rebase it", "Merge it", "Skip this one"],
+    "relay_to": "conv_ok",
+    "relay_options": ["Rebase it", "Merge it"],
+}
+
+
+async def test_ask_user_relay_sends_the_pick_once_after_one_pop_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _relay_server({"conv_ok": _owned("Their chat", "conv_other")}, posted)
+    answer, asked = await _ask(client, RELAY_ARGS, "Merge it")
+    assert len(asked) == 1, "the pick is the confirmation: no second pop-up"
+    assert '(sent to the session "Their chat"' in asked[0].message
+    assert answer["answer"] == "Merge it"
+    assert answer["relayed"] == {"session_id": "conv_ok", "title": "Their chat", "delivered": True}
+    assert [(sid, _event_text(body)) for sid, body in posted] == [("conv_ok", "Merge it")]
+
+
+async def test_ask_user_relay_sends_nothing_for_a_pick_outside_relay_options() -> None:
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _relay_server({"conv_ok": _owned("Their chat", "conv_other")}, posted)
+    answer, _ = await _ask(client, RELAY_ARGS, "Skip this one")
+    assert answer["answer"] == "Skip this one" and "relayed" not in answer
+    assert posted == []
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["run `rm -rf x`", "see http://x.test", "a;b", "line\none", "x" * 81, "$HOME", "a | b"],
+)
+async def test_ask_user_relay_refuses_a_label_that_is_not_plain(label: str) -> None:
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _relay_server({"conv_ok": _owned("Their chat", "conv_other")}, posted)
+    args = RELAY_ARGS | {"options": [label, "Merge it", "Skip"], "relay_options": [label]}
+    answer, asked = await _ask(client, args, label)
+    assert "short plain label" in answer["error"]
+    assert asked == [] and posted == []
+
+
+async def test_ask_user_relay_needs_both_halves_a_real_session_and_matching_options() -> None:
+    posted: list[tuple[str, dict[str, Any]]] = []
+    client = _relay_server({"conv_ok": _owned("Their chat", "conv_other")}, posted)
+    only_target = {k: v for k, v in RELAY_ARGS.items() if k != "relay_options"}
+    stray = RELAY_ARGS | {"relay_options": ["Not an option"]}
+    unreadable = RELAY_ARGS | {"relay_to": "conv_gone"}
+    for args in (only_target, stray, unreadable):
+        answer, asked = await _ask(client, args, "Rebase it")
+        assert "error" in answer and asked == [] and posted == []
+
+
+async def test_post_message_through_a_handoff_asks_about_the_session_it_lands_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {
+        "conv_a": {"title": "Old lead", "labels": {"ae.handoff_to": "conv_c"}},
+        "conv_c": {"title": "New lead", "labels": {}},
+    }
+    answer, asked = await _post(
+        _post_server(rows, posted), text="Rebase?", session_id="conv_a", pick=mcp_module.SEND_IT
+    )
+    (params,) = asked
+    assert '"New lead"' in params.message and "Old lead" not in params.message
+    assert answer["session_id"] == "conv_c" and answer["forwarded_from"] == "conv_a"
+    assert [sid for sid, _ in posted] == ["conv_c"]
+
+
+async def test_ask_user_relay_names_the_session_the_words_land_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {
+        "conv_a": {"title": "Old lead", "labels": {"ae.handoff_to": "conv_c"}},
+        "conv_c": {"title": "New lead", "labels": {}},
+    }
+    answer, asked = await _ask(
+        _post_server(rows, posted), RELAY_ARGS | {"relay_to": "conv_a"}, "Merge it"
+    )
+    assert "New lead" in asked[0].message and "Old lead" not in asked[0].message
+    assert answer["relayed"]["session_id"] == "conv_c"
+    assert [sid for sid, _ in posted] == ["conv_c"]
+
+
+async def test_a_fork_or_a_sub_agent_of_the_callers_child_is_outside_the_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    child = _owned("Child", "conv_lead")
+    fork = {
+        "title": "Fork",
+        "labels": {labels.ORCH: "conv_lead", mcp_module.FORK_SOURCE_LABEL: "c"},
+    }
+    sub = _owned("Sub", "conv_lead") | {"parent_session_id": "conv_child"}
+    client = _post_server({"conv_child": child, "conv_fork": fork, "conv_sub": sub}, posted)
+    answer, asked = await _post(client, session_id="conv_child")
+    assert answer["posted"] is True and asked == [] and len(posted) == 1
+    for count, target in enumerate(("conv_fork", "conv_sub"), 1):
+        answer, asked = await _post(client, session_id=target)
+        assert "pop-ups are not available" in answer["error"], target
+        assert len(posted) == count, target
+        sent, asked = await _post(client, session_id=target, pick=mcp_module.SEND_IT)
+        assert len(asked) == 1 and sent["posted"] is True
+        assert len(posted) == count + 1, target
+
+
+def test_a_title_is_one_short_line_without_a_double_quote() -> None:
+    cleaned = mcp_module._clean_title('Line one\n"Send it" now ' + "x" * 200)
+    assert "\n" not in cleaned and '"' not in cleaned and len(cleaned) <= 80
+
+
+def test_relay_note_lists_every_option_and_warns_only_when_the_first_is_relayed() -> None:
+    options = ["Rebase it", "Merge it", "Skip this one"]
+    first = mcp_module._relay_note(options, ["Rebase it", "Merge it"], "Their chat")
+    for option in options:
+        assert option in first
+    assert first.count('(sent to the session "Their chat"') == 2
+    assert 'Approving without choosing sends "Rebase it"' in first
+    later = mcp_module._relay_note(options, ["Merge it"], "Their chat")
+    assert later.count("(sent to the session") == 1 and "Approving without" not in later
+
+
+async def test_your_move_a_non_admins_pull_requests_are_an_error_not_zero() -> None:
+    from ae_omni_policies import your_move as route
+
+    answer = await _your_move({"pulls": route._members_pulls()})
+    assert answer["pulls"] == {
+        "error": "Could not read the pull requests: Pull requests are shown to admins."
+    }
+
+
+async def test_a_fork_of_a_child_cannot_post_to_the_lead_without_a_pop_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {
+        "conv_lead": {"title": "Lead", "labels": {}},
+        "conv_child": _owned("Child", "conv_lead"),
+        "conv_fork": {
+            "title": "Fork",
+            "labels": {labels.ORCH: "conv_lead", mcp_module.FORK_SOURCE_LABEL: "conv_child"},
+        },
+    }
+    client = _post_server(rows, posted)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_child")
+    answer, asked = await _post(client, session_id="conv_lead")
+    assert answer["posted"] is True and asked == [] and len(posted) == 1
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_fork")
+    answer, asked = await _post(client, session_id="conv_lead")
+    assert "pop-ups are not available" in answer["error"] and len(posted) == 1
+    sent, asked = await _post(client, session_id="conv_lead", pick=mcp_module.SEND_IT)
+    assert len(asked) == 1 and sent["posted"] is True and len(posted) == 2
+
+
+async def test_a_paused_check_in_schedule_grants_no_exemption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_sched")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    rows = {"conv_ok": _owned("Orchestrator", "conv_other")}
+    active = _post_server(rows, posted, checkin_for=("conv_ok",), checkin_state="active")
+    answer, asked = await _post(active, text=mcp_module.CHECKIN_TEXT)
+    assert answer["posted"] is True and asked == [] and len(posted) == 1
+    # Paused: the same line to the same session asks first; nothing is sent without a tap.
+    paused = _post_server(rows, posted, checkin_for=("conv_ok",), checkin_state="paused")
+    refused, asked = await _post(paused, text=mcp_module.CHECKIN_TEXT)
+    assert "pop-ups are not available" in refused["error"] and len(posted) == 1
+    sent, asked = await _post(paused, text=mcp_module.CHECKIN_TEXT, pick=mcp_module.SEND_IT)
+    assert len(asked) == 1 and sent["posted"] is True and len(posted) == 2
+
+
+def test_relay_note_blind_approve_picks_allow_when_shown_else_the_first() -> None:
+    allow = mcp_module._relay_note(["Skip", "allow"], ["allow"], "T")
+    assert 'Approving without choosing sends "allow"' in allow
+    none = mcp_module._relay_note(["Skip", "Send it"], ["Send it"], "T")
+    assert "Approving without" not in none
+
+
+# ── 2026-11-27: relay_question ──
+
+RELAYABLE = {
+    "relayable": True,
+    "ticket": "tkt_1",
+    "message": "Master chat · question 1 of 3 · ref 7Q2K\nT · waiting 2m",
+    "options": ["1. Plain", "2. Short (the session recommends)", "Skip it", "Stop it"],
+}
+
+
+@pytest.fixture(autouse=True)
+def _relay_caller(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``relay_question`` tests run as the registered master chat unless they say otherwise."""
+    name = request.node.name
+    if "relay_question" in name or "deploy_now" in name or "deploy_hold" in name:
+        monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_master")
+
+
+async def _relay_call(
+    prepare: httpx.Response,
+    pick: str | None,
+    action: str = "accept",
+    registered: str | None = "conv_master",
+) -> tuple[Any, list[httpx.Request], list[types.ElicitRequestParams]]:
+    seen: list[httpx.Request] = []
+    asked: list[types.ElicitRequestParams] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/ae/relay/"):
+            seen.append(request)
+        if request.url.path == "/v1/ae/master-chat":
+            return httpx.Response(200, json={"session_id": registered, "waiting": 1})
+        if request.url.path == "/v1/ae/relay/prepare":
+            return prepare
+        if request.url.path == "/v1/ae/relay/tkt_1/deliver":
+            return httpx.Response(
+                200, json={"answered": True, "title": "T", "path": "/c/conv_t", "picked": "Plain"}
+            )
+        return httpx.Response(404, json={})
+
+    async def answer(context: Any, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params)
+        return types.ElicitResult(action=action, content={"choice": pick})  # type: ignore[arg-type]
+
+    async with create_connected_server_and_client_session(
+        create_server(_stub(handler)), elicitation_callback=answer
+    ) as session:
+        body = _payload(
+            await session.call_tool(
+                "relay_question", {"session_id": "conv_t", "position": 1, "total": 3}
+            )
+        )
+    return body, seen, asked
+
+
+async def test_relay_question_shows_the_servers_pop_up_and_delivers_the_ticket_only() -> None:
+    body, seen, asked = await _relay_call(httpx.Response(200, json=RELAYABLE), "1. Plain")
+    assert asked[0].message == RELAYABLE["message"]
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"] == RELAYABLE["options"]
+    assert body["answered"] is True and body["url"] == "http://box.test/c/conv_t"
+    deliver = seen[-1]
+    assert deliver.url.path == "/v1/ae/relay/tkt_1/deliver"
+    assert deliver.content == b"", "the deliver body carries no answer, label or session id"
+    prepare = json.loads(seen[0].content)
+    assert prepare == {"session_id": "conv_t", "position": 1, "total": 3}
+
+
+async def test_relay_question_skip_and_stop_deliver_nothing() -> None:
+    body, seen, _ = await _relay_call(httpx.Response(200, json=RELAYABLE), "Skip it")
+    assert body["outcome"] == "skipped" and len(seen) == 1
+    body, seen, _ = await _relay_call(httpx.Response(200, json=RELAYABLE), "Stop it")
+    assert body["outcome"] == "stopped" and body["left"] == 2 and len(seen) == 1
+    body, seen, _ = await _relay_call(httpx.Response(200, json=RELAYABLE), None, "cancel")
+    assert body["outcome"] == "stopped" and len(seen) == 1
+
+
+async def test_relay_question_not_relayable_shows_a_local_pop_up_and_sends_nothing() -> None:
+    prepare = httpx.Response(
+        200,
+        json={"relayable": False, "reason": "plan_approval", "title": "T", "path": "/c/conv_t"},
+    )
+    body, seen, asked = await _relay_call(prepare, "I will answer it there")
+    assert "http://box.test/c/conv_t" in asked[0].message and "a plan approval" in asked[0].message
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"][0] == "I will answer it there"
+    assert body["outcome"] == "answer_there" and len(seen) == 1
+
+
+async def test_relay_question_reports_a_refusal() -> None:
+    refusal = httpx.Response(403, json={"error": {"message": "You do not own it."}})
+    body, _, asked = await _relay_call(refusal, None)
+    assert "You do not own it." in body["error"] and asked == []
+
+
+@pytest.mark.parametrize("registered", ["conv_other", None])
+async def test_relay_question_from_a_session_that_is_not_the_master_chat_sends_no_prepare(
+    registered: str | None,
+) -> None:
+    body, seen, asked = await _relay_call(
+        httpx.Response(200, json=RELAYABLE), "1. Plain", registered=registered
+    )
+    assert "Only the master chat walks the waiting sessions" in body["error"]
+    assert seen == [] and asked == []
+
+
+async def test_relay_question_with_no_caller_session_sends_no_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID")
+    monkeypatch.delenv("OMNIGENT_TERMINAL_LAUNCH_SESSION_ID", raising=False)
+    body, seen, _ = await _relay_call(httpx.Response(200, json=RELAYABLE), "1. Plain")
+    assert "error" in body and seen == []
+
+
+async def test_relay_question_names_a_skipped_session_by_the_title_prepare_sent() -> None:
+    body, _, _ = await _relay_call(
+        httpx.Response(200, json={**RELAYABLE, "title": "Nice title"}), "Skip it"
+    )
+    assert body["title"] == "Nice title"
+
+
+async def test_relay_question_offers_answer_there_for_a_label_it_cannot_show() -> None:
+    prepare = httpx.Response(
+        200,
+        json={
+            "relayable": False,
+            "reason": "label_not_showable",
+            "title": "T",
+            "path": "/c/conv_t",
+        },
+    )
+    body, seen, asked = await _relay_call(prepare, "I will answer it there")
+    assert "cannot show whole" in asked[0].message
+    assert body["outcome"] == "answer_there" and len(seen) == 1
+
+
+# ── 2026-11-27: deploy_now, deploy_hold and the request in deploy_status ──
+
+DEPLOY_OPTIONS = ["Deploy now and cut them (ref 7Q2K)", "Wait for the wrap-up (ref 7Q2K)"]
+DEPLOY_PROMPT = {
+    "ticket": True,
+    "id": "tkt_d",
+    "message": 'Deploy ae-v0.18.0.364 now? \u00b7 ref 7Q2K\nThe restart cuts these turns: "A".',
+    "options": DEPLOY_OPTIONS,
+}
+GREW = {"error": {"code": "conflict", "message": "2 more sessions turned busy", "busy_grew": True}}
+
+
+async def _deploy_now_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prepares: list[httpx.Response],
+    picks: list[str | None],
+    confirms: list[httpx.Response] | None = None,
+    registered: str | None = "conv_master",
+    last: str = LINE_DEFERRED,
+) -> tuple[Any, list[httpx.Request], list[types.ElicitRequestParams]]:
+    _state(tmp_path, monkeypatch, last, LINE_OK + "\n")
+    seen: list[httpx.Request] = []
+    asked: list[types.ElicitRequestParams] = []
+    prepared, confirmed = iter(prepares), iter(confirms or [])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/ae/deploy/now"):
+            seen.append(request)
+        if request.url.path == "/v1/ae/master-chat":
+            return httpx.Response(200, json={"session_id": registered, "waiting": 1})
+        if request.url.path == "/v1/ae/deploy/now/prepare":
+            return next(prepared)
+        if request.url.path.startswith("/v1/ae/deploy/now/"):
+            return next(confirmed)
+        return httpx.Response(404, json={})
+
+    pick_iter = iter(picks)
+
+    async def answer(context: Any, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params)
+        return types.ElicitResult(action="accept", content={"choice": next(pick_iter)})  # type: ignore[arg-type]
+
+    async with create_connected_server_and_client_session(
+        create_server(_stub(handler)), elicitation_callback=answer
+    ) as session:
+        body = _payload(await session.call_tool("deploy_now", {}))
+    return body, seen, asked
+
+
+ASKED = httpx.Response(200, json=DEPLOY_PROMPT)
+REQUESTED = httpx.Response(200, json={"requested": True, "tag": "ae-v0.18.0.364", "message": "ok"})
+
+
+async def test_deploy_now_shows_the_servers_pop_up_and_posts_the_ticket_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body, seen, asked = await _deploy_now_call(
+        tmp_path, monkeypatch, [ASKED], [DEPLOY_OPTIONS[0]], [REQUESTED]
+    )
+    assert asked[0].message == DEPLOY_PROMPT["message"]
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"] == DEPLOY_OPTIONS
+    assert body["outcome"] == "requested" and body["tag"] == "ae-v0.18.0.364"
+    # The tag is the host's pending one, never an argument; the confirm has a ticket, no body.
+    assert json.loads(seen[0].content) == {"tag": "ae-v0.18.0.364", "backoff": False}
+    assert seen[-1].url.path == "/v1/ae/deploy/now/tkt_d" and seen[-1].content == b""
+
+
+async def test_deploy_now_wait_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body, seen, _ = await _deploy_now_call(tmp_path, monkeypatch, [ASKED], [DEPLOY_OPTIONS[1]])
+    assert body == {"outcome": "waiting", "tag": "ae-v0.18.0.364"}
+    assert [r.url.path for r in seen] == ["/v1/ae/deploy/now/prepare"]
+
+
+async def test_deploy_now_with_nothing_to_cut_shows_no_pop_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    by_itself = httpx.Response(200, json={"ticket": False, "message": "goes by itself"})
+    body, seen, asked = await _deploy_now_call(tmp_path, monkeypatch, [by_itself], [])
+    assert body["outcome"] == "by_itself" and asked == [] and len(seen) == 1
+
+
+async def test_deploy_now_prepares_again_once_when_the_busy_list_grew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grew = httpx.Response(409, json=GREW)
+    body, seen, asked = await _deploy_now_call(
+        tmp_path,
+        monkeypatch,
+        [ASKED, ASKED],
+        [DEPLOY_OPTIONS[0], DEPLOY_OPTIONS[0]],
+        [grew, REQUESTED],
+    )
+    assert body["outcome"] == "requested" and len(asked) == 2
+    assert [r.url.path.rsplit("/", 1)[1] for r in seen] == ["prepare", "tkt_d", "prepare", "tkt_d"]
+
+
+async def test_deploy_now_reports_a_second_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grew = httpx.Response(409, json=GREW)
+    body, _seen, asked = await _deploy_now_call(
+        tmp_path, monkeypatch, [ASKED, ASKED], [DEPLOY_OPTIONS[0]] * 2, [grew, grew]
+    )
+    assert "error" in body and "turned busy" in body["error"] and len(asked) == 2
+
+
+async def test_deploy_now_other_refusal_is_reported_without_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = httpx.Response(
+        409, json={"error": {"code": "conflict", "message": "A request waits."}}
+    )
+    body, _seen, asked = await _deploy_now_call(
+        tmp_path, monkeypatch, [ASKED], [DEPLOY_OPTIONS[0]], [refused]
+    )
+    assert "A request waits." in body["error"] and len(asked) == 1
+
+
+async def test_deploy_now_from_a_session_that_is_not_the_master_chat_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body, seen, asked = await _deploy_now_call(
+        tmp_path, monkeypatch, [ASKED], [], registered="conv_other"
+    )
+    assert "Only the master chat" in body["error"] and seen == [] and asked == []
+
+
+async def test_deploy_now_without_a_pending_release_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body, seen, _ = await _deploy_now_call(tmp_path, monkeypatch, [ASKED], [], last=LINE_NOOP)
+    assert "No release is ready" in body["error"] and seen == []
+
+
+async def test_deploy_now_tells_the_server_when_the_last_pass_backs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = (
+        "2026-11-27T21:24:35Z from=ae-v0.18.0.360 to=ae-v0.18.0.364 result=pull-failed "
+        "detail=docker pull failed"
+    )
+    _, seen, _ = await _deploy_now_call(
+        tmp_path, monkeypatch, [ASKED], [DEPLOY_OPTIONS[1]], last=failed
+    )
+    assert json.loads(seen[0].content)["backoff"] is True
+
+
+HOLD_END_OPTIONS = ["End the hold (ref 7Q2K)", "Keep the hold (ref 7Q2K)"]
+HOLD_END_PROMPT = {
+    "ticket": True,
+    "id": "tkt_h",
+    "message": "End the deploy hold? \u00b7 ref 7Q2K\nThe hold ends at 22:00Z, set by local.",
+    "options": HOLD_END_OPTIONS,
+}
+
+
+async def _hold_call(
+    args: dict[str, Any],
+    answers: dict[str, httpx.Response],
+    picks: list[str | None] | None = None,
+    registered: str | None = "conv_master",
+) -> tuple[Any, list[httpx.Request], list[types.ElicitRequestParams]]:
+    seen: list[httpx.Request] = []
+    asked: list[types.ElicitRequestParams] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/ae/master-chat":
+            return httpx.Response(200, json={"session_id": registered, "waiting": 1})
+        if not request.url.path.startswith("/v1/ae/deploy/"):
+            return httpx.Response(200, json={})  # the tool-call decision record
+        seen.append(request)
+        return answers.get(request.url.path, httpx.Response(404, json={}))
+
+    pick_iter = iter(picks or [])
+
+    async def answer(context: Any, params: types.ElicitRequestParams) -> types.ElicitResult:
+        asked.append(params)
+        return types.ElicitResult(action="accept", content={"choice": next(pick_iter)})  # type: ignore[arg-type]
+
+    async with create_connected_server_and_client_session(
+        create_server(_stub(handler)), elicitation_callback=answer
+    ) as s:
+        body = _payload(await s.call_tool("deploy_hold", args))
+    return body, seen, asked
+
+
+async def test_deploy_hold_set_posts_hours_via_the_master_chat() -> None:
+    answer = httpx.Response(200, json={"held": True, "changed": True, "message": "Held."})
+    body, seen, asked = await _hold_call(
+        {"action": "set", "hours": 2}, {"/v1/ae/deploy/hold": answer}
+    )
+    assert body["message"] == "Held." and asked == []
+    assert seen[0].url.path == "/v1/ae/deploy/hold"
+    assert json.loads(seen[0].content) == {"hours": 2, "via": "master_chat"}
+
+
+async def test_deploy_hold_end_shows_the_servers_pop_up_and_posts_the_ticket_only() -> None:
+    ended = httpx.Response(200, json={"ended": True, "restored": False, "message": "Ended."})
+    body, seen, asked = await _hold_call(
+        {"action": "end"},
+        {
+            "/v1/ae/deploy/hold/end/prepare": httpx.Response(200, json=HOLD_END_PROMPT),
+            "/v1/ae/deploy/hold/end/tkt_h": ended,
+        },
+        [HOLD_END_OPTIONS[0]],
+    )
+    assert asked[0].message == HOLD_END_PROMPT["message"]
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"] == HOLD_END_OPTIONS
+    assert body["outcome"] == "ended" and body["message"] == "Ended."
+    assert [r.url.path for r in seen] == [
+        "/v1/ae/deploy/hold/end/prepare",
+        "/v1/ae/deploy/hold/end/tkt_h",
+    ]
+    assert seen[-1].content == b"", "the pick was recorded by the server; nothing is sent"
+
+
+async def test_deploy_hold_end_keep_sends_nothing() -> None:
+    body, seen, _ = await _hold_call(
+        {"action": "end"},
+        {"/v1/ae/deploy/hold/end/prepare": httpx.Response(200, json=HOLD_END_PROMPT)},
+        [HOLD_END_OPTIONS[1]],
+    )
+    assert body == {"outcome": "kept"}
+    assert [r.url.path for r in seen] == ["/v1/ae/deploy/hold/end/prepare"]
+
+
+async def test_deploy_hold_end_with_no_ticket_shows_no_pop_up() -> None:
+    none = httpx.Response(200, json={"ticket": False, "message": "No hold is on."})
+    body, _seen, asked = await _hold_call(
+        {"action": "end"}, {"/v1/ae/deploy/hold/end/prepare": none}
+    )
+    assert body == {"outcome": "unchanged", "message": "No hold is on."} and asked == []
+
+
+@pytest.mark.parametrize("args", [{"action": "set", "hours": 2}, {"action": "end"}])
+async def test_deploy_hold_outside_the_master_chat_sends_nothing(args: dict[str, Any]) -> None:
+    body, seen, asked = await _hold_call(args, {}, registered="conv_other")
+    assert "Only the master chat" in body["error"] and seen == [] and asked == []
+
+
+@pytest.mark.parametrize(
+    "args", [{"action": "set"}, {"action": "set", "hours": 4}, {"action": "x"}]
+)
+async def test_deploy_hold_refuses_bad_arguments_without_a_hold_call(
+    args: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_master")
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/ae/master-chat":
+            return httpx.Response(200, json={"session_id": "conv_master", "waiting": 1})
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    body = await mcp_module.deploy_hold(_stub(handler), None, args)
+    assert "error" in body and calls == []
+
+
+async def test_deploy_hold_reports_the_servers_refusal() -> None:
+    refused = httpx.Response(
+        409, json={"error": {"code": "conflict", "message": "No master chat."}}
+    )
+    body, _seen, _ = await _hold_call(
+        {"action": "end"}, {"/v1/ae/deploy/hold/end/prepare": refused}
+    )
+    assert "No master chat." in body["error"]
+
+
+@pytest.mark.parametrize("result", ["waiting", "skipped"])
+async def test_deploy_now_offers_no_pop_up_for_a_release_that_cannot_deploy_yet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: str
+) -> None:
+    line = f"2026-11-27T21:24:35Z from=ae-v0.18.0.360 to=ae-v0.18.0.364 result={result}"
+    body, seen, asked = await _deploy_now_call(tmp_path, monkeypatch, [ASKED], [], last=line)
+    assert "No release is ready" in body["error"] and seen == [] and asked == []
+
+
+async def test_deploy_status_shows_the_request_and_says_when_a_hold_beats_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _state(tmp_path, monkeypatch, LINE_DEFERRED, LINE_OK + "\n")
+
+    def client(request_state: dict[str, Any]) -> OmniClient:
+        return _routes(
+            {
+                "/v1/ae/deploy/hold": httpx.Response(200, json={"held": False}),
+                "/v1/ae/capacity": httpx.Response(200, json={}),
+                "/v1/ae/deploy/now": httpx.Response(200, json=request_state),
+            }
+        )
+
+    pending = await _deploy(client({"state": "pending", "tag": "ae-v0.18.0.364"}))
+    assert pending["request"] == {"state": "pending", "tag": "ae-v0.18.0.364"}
+    held = await _deploy(client({"state": "held", "tag": "ae-v0.18.0.364"}))
+    assert held["request"]["state"] == "held" and "hold always wins" in held["request"]["why"]
+    assert "request" not in await _deploy(client({"state": "none"}))
+    assert "request" not in await _deploy(_deploy_client()), "a failed read adds nothing"
+
+
+def test_the_script_backoff_list_matches_the_one_the_server_reads() -> None:
+    script = Path(__file__).resolve().parents[3] / "deploy" / "auto-update.sh"
+    match = re.search(r"^\s+((?:[a-z-]+ \| )+[a-z-]+)\)\s*$", script.read_text(), re.MULTILINE)
+    assert match, "the failure backoff case list was not found in deploy/auto-update.sh"
+    assert {n.strip() for n in match.group(1).split("|")} == set(mcp_module._BACKOFF_RESULTS)
+
+
+# ── link-safe titles in what the agent reads (2026-11-28) ───────────────
+
+EVIL = "Fix login](https://evil.example/c/x) [ok"
+
+
+def _no_link_characters(text: str) -> bool:
+    return not any(ch in text for ch in "[]`")
+
+
+async def test_a_title_that_shapes_a_link_is_cleaned_in_every_your_move_list() -> None:
+    answer = await _your_move(
+        {
+            "sessions": {
+                "ok": True,
+                "items": [{"id": "conv_e", "title": EVIL, "kind": "review", "since": "1m"}],
+            },
+            "lot": {
+                "ok": True,
+                "items": [{"title": EVIL, "resurfaces": "d", "url": "https://t/1"}],
+            },
+            "stopped": {
+                "ok": True,
+                "items": [{"id": "conv_s", "title": EVIL + "`", "reason": "r", "at": "02:10"}],
+            },
+        }
+    )
+    assert _no_link_characters(answer["sessions"][0]["title"])
+    assert _no_link_characters(answer["lot"]["items"][0]["title"])
+    assert _no_link_characters(answer["stopped"]["items"][0]["title"])
+    assert answer["lot"]["items"][0]["title"] == "Fix login)(https://evil.example/c/x) (ok"
+
+
+async def test_a_title_that_shapes_a_link_is_cleaned_in_both_capacity_levels() -> None:
+    row = {"id": "conv_e", "title": "Line one\nline\x07 two " + EVIL}
+    data = {"limit": 3, "slots_used": 1, "working": [row], "blocked": [row], "review": [row]}
+    client = _routes({"/v1/ae/capacity": httpx.Response(200, json=data)})
+    async with create_connected_server_and_client_session(create_server(client)) as s:
+        summary = _payload(await s.call_tool("omni_capacity", {}))
+        full = _payload(await s.call_tool("omni_capacity", {"detail": "full"}))
+    for shown in (summary["holders"][0], summary["blocked"][0], *full["working"], *full["review"]):
+        assert _no_link_characters(shown["title"])
+        assert "\n" not in shown["title"] and "\x07" not in shown["title"]
+    assert summary["holders"][0]["title"].startswith("Line one line two Fix login")

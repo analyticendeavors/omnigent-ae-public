@@ -66,6 +66,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -391,6 +392,14 @@ class Insights(_Strict):
         return "biweekly" if value is None else value
 
 
+#: The morning brief time when a user never set one, and the shape a set one must have.
+DEFAULT_BRIEF_AT = "08:00"
+_BRIEF_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):(?:00|15|30|45)")
+#: The brief's window is two hours and must end before midnight, so a tick on the same date can
+#: still record the window's end: the latest time is 21:45.
+LATEST_BRIEF_AT = "21:45"
+
+
 class _PresetList(_Strict):
     default_preset: str
     apply_start_on: StrictBool
@@ -415,6 +424,11 @@ class _PresetList(_Strict):
     # turns the flag off. ``family_flag_on`` (2026-11-23) picks which limit raises it: absent
     # reads as "either".
     family_cost_unit: Literal["tokens", "dollars"] | None = None
+    # The master chat's morning brief time (2026-11-28): "HH:MM" on a quarter hour, "off", or
+    # absent for the default 08:00. No page shows it yet; ``PUT /v1/ae/roles`` saves it.
+    master_brief_at: str | None = None
+    # Urgent notes in the master chat (2026-11-28): absent reads as on. No page shows it yet.
+    master_alerts: StrictBool | None = None
     runaway_family_tokens: StrictInt | None = Field(default=None, ge=0, le=MAX_RUNAWAY_TOKENS)
     runaway_family_usd: StrictInt | StrictFloat | None = Field(
         default=None, ge=0, le=MAX_RUNAWAY_USD
@@ -426,6 +440,21 @@ class _PresetList(_Strict):
         default=None, max_length=persona_defs.MAX_PERSONAS
     )
 
+    @field_validator("master_brief_at")
+    @classmethod
+    def _brief_time_shape(cls, value: str | None) -> str | None:
+        if value is not None and value != "off" and _BRIEF_TIME.fullmatch(value) is None:
+            raise ValueError(
+                'master_brief_at must be "off" or a time on a quarter hour as HH:MM, '
+                'such as "08:00" or "08:15"'
+            )
+        if value is not None and value != "off" and value > LATEST_BRIEF_AT:
+            raise ValueError(
+                f"master_brief_at cannot be after {LATEST_BRIEF_AT}: the brief's two hour window "
+                "must end before midnight"
+            )
+        return value
+
     @model_serializer(mode="wrap")
     def _without_absent_insights(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
@@ -434,6 +463,8 @@ class _PresetList(_Strict):
             "child_prompts",
             "child_relay",
             "lead_handoff_tokens",
+            "master_brief_at",
+            "master_alerts",
             "family_cost_unit",
             "runaway_family_tokens",
             "runaway_family_usd",
@@ -907,6 +938,31 @@ class RolePrefsStore:
             return DEFAULT_HANDOFF_TOKENS
         return state.lead_handoff_tokens
 
+    def master_brief_at(self, user: str) -> str | None:
+        """The time of *user*'s morning brief as ``"HH:MM"``, or ``None`` when it is off.
+
+        Never set reads as :data:`DEFAULT_BRIEF_AT`. Read by the master chat's brief loop
+        (:mod:`ae_omni_policies.master_notes`).
+        """
+        with self._lock:
+            self._load()
+            state = self._states.get(user)
+        value = state.master_brief_at if state is not None else None
+        if value is None:
+            return DEFAULT_BRIEF_AT
+        return None if value == "off" else value
+
+    def master_alerts(self, user: str) -> bool:
+        """Whether *user* gets urgent notes in the master chat; never set reads as on.
+
+        Read by :mod:`ae_omni_policies.master_alerts` and the master chat route's ``unseen``.
+        """
+        with self._lock:
+            self._load()
+            state = self._states.get(user)
+        value = state.master_alerts if state is not None else None
+        return True if value is None else value
+
     def family_cost_settings(self, user: str) -> FamilyCostPrefs:
         """*user*'s ``(unit, runaway tokens, runaway dollars, flag on)``; defaults when never set.
 
@@ -992,6 +1048,16 @@ class RolePrefsStore:
                         body.lead_handoff_tokens
                         if "lead_handoff_tokens" in body.model_fields_set
                         else current.lead_handoff_tokens
+                    ),
+                    master_brief_at=(
+                        body.master_brief_at
+                        if "master_brief_at" in body.model_fields_set
+                        else current.master_brief_at
+                    ),
+                    master_alerts=(
+                        body.master_alerts
+                        if "master_alerts" in body.model_fields_set
+                        else current.master_alerts
                     ),
                     family_cost_unit=(
                         body.family_cost_unit

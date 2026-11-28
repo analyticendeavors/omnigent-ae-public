@@ -1,0 +1,973 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:45:06 -0800
+Subject: [PATCH 447/465] [ae-patch] Lead approval cards with a plain-English
+ summary, fold the code and size the card by risk
+
+---
+ .../blocks/AeApprovalPreview.test.tsx         |   8 +-
+ .../components/blocks/AeApprovalPreview.tsx   |  23 +-
+ .../blocks/AeApprovalSummary.test.tsx         |  76 ++++++
+ .../components/blocks/AeApprovalSummary.tsx   | 137 ++++++++++
+ .../components/blocks/ApprovalCard.test.tsx   |   7 +-
+ web/src/components/blocks/ApprovalCard.tsx    |  18 ++
+ web/src/hooks/useIdleNotifications.ts         |  12 +-
+ web/src/lib/aeApprovalSummary.test.ts         | 133 ++++++++++
+ web/src/lib/aeApprovalSummary.ts              | 243 ++++++++++++++++++
+ web/src/lib/aeApprovalToast.test.ts           |  31 +++
+ web/src/lib/aeApprovalToast.ts                |  30 +++
+ web/src/pages/InboxPage.test.tsx              |  22 ++
+ web/src/pages/InboxPage.tsx                   |   6 +-
+ 13 files changed, 729 insertions(+), 17 deletions(-)
+ create mode 100644 web/src/components/blocks/AeApprovalSummary.test.tsx
+ create mode 100644 web/src/components/blocks/AeApprovalSummary.tsx
+ create mode 100644 web/src/lib/aeApprovalSummary.test.ts
+ create mode 100644 web/src/lib/aeApprovalSummary.ts
+ create mode 100644 web/src/lib/aeApprovalToast.test.ts
+ create mode 100644 web/src/lib/aeApprovalToast.ts
+
+diff --git a/web/src/components/blocks/AeApprovalPreview.test.tsx b/web/src/components/blocks/AeApprovalPreview.test.tsx
+index 095a48b1cad63c2251d2642b5b886f4867905d74..0bea6a9c2a4828899fa884db0d73f47d03897859 100644
+--- a/web/src/components/blocks/AeApprovalPreview.test.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.test.tsx
+@@ -35,7 +35,7 @@ describe("AeApprovalPreview", () => {
+   it("folds only an ask that gates the person's own message", () => {
+     expect(aeFoldsApprovalPreview("request")).toBe(true);
+     expect(aeFoldsApprovalPreview("tool_call")).toBe(false);
+-    expect(aeFoldsApprovalPreview("pre_tool_use")).toBe(false);
++    expect(aeFoldsApprovalPreview("pre_tool_use")).toBe(true);
+     expect(aeFoldsApprovalPreview("response")).toBe(false);
+     expect(aeFoldsApprovalPreview("")).toBe(false);
+   });
+@@ -80,14 +80,14 @@ describe("ApprovalCard code under the message", () => {
+     expect(previewOf(/git push --force origin main/).hidden).toBe(false);
+   });
+ 
+-  it("keeps a native tool prompt's command in view", () => {
++  it("folds a native tool prompt's command behind a summary line", () => {
+     card({
+       message: "Claude wants to call **Bash**",
+       phase: "pre_tool_use",
+       policyName: "claude_native_permission",
+       preview: 'Bash({"command": "git push origin main"})',
+     });
+-    expect(screen.queryByTestId("ae-approval-details-toggle")).toBeNull();
+-    expect(previewOf(/git push origin main/).hidden).toBe(false);
++    expect(screen.getByRole("button", { name: "Show command" })).toBeDefined();
++    expect(previewOf(/git push origin main/).hidden).toBe(true);
+   });
+ });
+diff --git a/web/src/components/blocks/AeApprovalPreview.tsx b/web/src/components/blocks/AeApprovalPreview.tsx
+index 6404b77d7481588c73fdccfaab27da0687684674..24585b67026faea85fb59e6df2812103e72d378f 100644
+--- a/web/src/components/blocks/AeApprovalPreview.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.tsx
+@@ -3,8 +3,9 @@
+ // check the owner reads the sentence at the top, and the JSON under it is noise most of the
+ // time; the owner wanted it folded by default and opened only when needed. A request-phase ask (the
+ // rabbit-hole check, the slot cap) repeats the message just sent, so its code folds. Every
+-// other phase shows what the agent is about to do (a tool call's command, a response), so
+-// that code stays in view whoever wrote the policy.
++// other phase shows what the agent is about to do (a response), so that code stays in
++// view whoever wrote the policy. A Claude tool call (pre_tool_use) folds too since
++// 2026-11-27: the plain-English line above it says what it does.
+ 
+ import { useId, useState } from "react";
+ import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
+@@ -16,11 +17,21 @@ const PREVIEW_CLASS =
+ 
+ /** Whether a card folds its code: the ask gates the person's own message. */
+ export function aeFoldsApprovalPreview(phase: string): boolean {
+-  return phase === "request";
++  return phase === "request" || phase === "pre_tool_use";
+ }
+ 
+-export function AeApprovalPreview({ text, fold }: { text: string; fold: boolean }) {
+-  const [open, setOpen] = useState(false);
++export function AeApprovalPreview({
++  text,
++  fold,
++  label = "details",
++  startOpen = false,
++}: {
++  text: string;
++  fold: boolean;
++  label?: string;
++  startOpen?: boolean;
++}) {
++  const [open, setOpen] = useState(startOpen);
+   const regionId = useId();
+   if (!fold) return <pre className={PREVIEW_CLASS}>{text}</pre>;
+   return (
+@@ -37,7 +48,7 @@ export function AeApprovalPreview({ text, fold }: { text: string; fold: boolean
+           node={AE_ICON_CHEVRON_RIGHT}
+           className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")}
+         />
+-        {open ? "Hide details" : "Show details"}
++        {open ? `Hide ${label}` : `Show ${label}`}
+       </button>
+       <pre id={regionId} hidden={!open} className={PREVIEW_CLASS}>
+         {text}
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7ebda3d1e7c1ddd930517b31450d132739ee3d1
+--- /dev/null
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -0,0 +1,76 @@
++import { fireEvent, render, screen } from "@testing-library/react";
++import { describe, expect, it, vi } from "vitest";
++import { ApprovalCard } from "./ApprovalCard";
++import { useChatStore } from "@/store/chatStore";
++
++const bash = (obj: Record<string, unknown>) => `Bash(${JSON.stringify(obj)})`;
++
++function renderCard(contentPreview: string, extra: Record<string, unknown> = {}) {
++  const submitSpy = vi.fn().mockResolvedValue(undefined);
++  useChatStore.setState({ submitApproval: submitSpy } as Partial<
++    ReturnType<typeof useChatStore.getState>
++  >);
++  render(
++    <ApprovalCard
++      elicitationId="elic_sum"
++      message="Claude wants to call **Bash**"
++      phase="pre_tool_use"
++      policyName="claude_native_permission"
++      contentPreview={contentPreview}
++      requestedSchema={{}}
++      status="pending"
++      response={null}
++      {...extra}
++    />,
++  );
++  return submitSpy;
++}
++
++describe("AeApprovalSummary through ApprovalCard", () => {
++  it("shows a read-only command as one row with inline Approve and Reject", () => {
++    const submit = renderCard(bash({ command: "git status", description: "Show git status" }));
++    expect(screen.getByTestId("approval-card").getAttribute("data-risk")).toBe("read");
++    expect(screen.getByText("Show git status")).toBeDefined();
++    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
++    expect(submit).toHaveBeenCalledWith("elic_sum", "accept", undefined, expect.anything());
++  });
++
++  it("folds a write command's code behind a Show command button", () => {
++    renderCard(bash({ command: "pnpm install", description: "Install packages" }), {
++      rememberScope: { tool: "Bash" },
++    });
++    expect(screen.getByText("Run a command")).toBeDefined();
++    const toggle = screen.getByRole("button", { name: "Show command" });
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(screen.getByTestId("approval-card-remember")).toBeDefined();
++  });
++
++  it("opens a destructive command, names the danger and offers no remember option", () => {
++    renderCard(bash({ command: "git reset --hard origin/main" }), {
++      rememberScope: { tool: "Bash" },
++      allowAutoMode: true,
++    });
++    expect(screen.getByTestId("approval-card").getAttribute("data-risk")).toBe("destructive");
++    expect(screen.getByTestId("approval-danger-tag").textContent).toBe("discards work");
++    expect(screen.getByText("git reset --hard origin/main").closest("pre")?.hidden).toBe(false);
++    expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++    expect(screen.queryByTestId("approval-card-remember")).toBeNull();
++    expect(screen.queryByRole("button", { name: /auto mode/i })).toBeNull();
++  });
++
++  it("starts an edit's diff open", () => {
++    renderCard(
++      `Edit(${JSON.stringify({ file_path: "a/B.tsx", old_string: "x", new_string: "y" })})`,
++    );
++    expect(screen.getByText("Edit a file")).toBeDefined();
++    expect(screen.getByText("Edit B.tsx: replace 1 lines with 1")).toBeDefined();
++    expect(screen.getByRole("button", { name: "Hide diff" })).toBeDefined();
++  });
++
++  it("falls back to today's card for a tool it does not summarize", () => {
++    renderCard('WebFetch({"url":"https://x.test"})');
++    expect(screen.getByText("Approval required")).toBeDefined();
++  });
++});
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9be032e41ccd2807cd95d4ae01aaf884a742bc39
+--- /dev/null
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -0,0 +1,137 @@
++// A pending approval that leads with a plain-English line and sizes by risk (2026-11-27).
++// The owner: the raw tool JSON hid what the agent wanted, and a read-only `git status` took
++// as much room as a file deletion. Read-only is one row, a normal write is the standard
++// card with the code folded, and a destructive command gets a red border, a tag naming the
++// danger, the code open, and no remember option. The approve and reject handlers and the
++// write card's button row come from ApprovalCard; nothing here decides a verdict.
++
++import type { ReactNode } from "react";
++import { CheckIcon, XIcon } from "lucide-react";
++import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
++import { Button } from "@/components/ui/button";
++import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
++import { cn } from "@/lib/utils";
++import { AeApprovalPreview } from "./AeApprovalPreview";
++
++interface AeApprovalSummaryProps {
++  summary: ApprovalSummary;
++  /** Who asked, shown after the title (the product or policy name). */
++  policyLabel?: string;
++  onApprove: () => void;
++  onReject: () => void;
++  /** The write card's usual button row; read and destructive cards ignore it. */
++  buttons: ReactNode;
++  /** The sub-agent requester line, when the prompt was mirrored up. */
++  requester?: ReactNode;
++  className?: string;
++}
++
++export function AeApprovalSummary({
++  summary,
++  policyLabel,
++  onApprove,
++  onReject,
++  buttons,
++  requester,
++  className,
++}: AeApprovalSummaryProps) {
++  const { risk, kind, text, cwd, code, danger } = summary;
++  const isEdit = kind === "edit";
++  const codeLabel = isEdit ? "diff" : "command";
++  const codeBlock = code ? (
++    <AeApprovalPreview
++      text={code}
++      fold={risk !== "destructive"}
++      label={codeLabel}
++      startOpen={isEdit}
++    />
++  ) : null;
++
++  if (risk === "read") {
++    return (
++      <Alert
++        data-testid="approval-card"
++        data-state="pending"
++        data-risk="read"
++        className={cn("flex flex-col gap-1 py-2 px-4", className)}
++      >
++        {requester}
++        <div className="flex flex-wrap items-center gap-2">
++          <span aria-hidden className="size-2 shrink-0 rounded-full bg-success" />
++          <span className="min-w-0 flex-1 text-ui" data-testid="approval-summary-text">
++            {text}
++          </span>
++          <Button size="sm" onClick={onApprove} componentId="approval.approve">
++            <CheckIcon className="mr-1 size-3.5" />
++            Approve
++          </Button>
++          <Button size="sm" variant="outline" onClick={onReject} componentId="approval.reject">
++            <XIcon className="mr-1 size-3.5" />
++            Reject
++          </Button>
++        </div>
++        {codeBlock}
++      </Alert>
++    );
++  }
++
++  const destructive = risk === "destructive";
++  return (
++    <Alert
++      data-testid="approval-card"
++      data-state="pending"
++      data-risk={risk}
++      className={cn(
++        "flex flex-col gap-2 py-3 px-4",
++        destructive && "border-destructive",
++        className,
++      )}
++    >
++      <AlertTitle className="flex items-center gap-2 text-ui">
++        <span
++          aria-hidden
++          className={cn(
++            "size-2 shrink-0 rounded-full",
++            destructive ? "bg-destructive" : "bg-yellow-600 dark:bg-yellow-400",
++          )}
++        />
++        {isEdit ? "Edit a file" : "Run a command"}
++        {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
++      </AlertTitle>
++      <AlertDescription className="flex flex-col gap-2">
++        {requester}
++        <span className="text-base text-foreground" data-testid="approval-summary-text">
++          {text}
++        </span>
++        {(danger || cwd) && (
++          <span className="flex flex-wrap items-center gap-2 text-sm">
++            {destructive && danger && (
++              <span
++                className="rounded bg-destructive/10 px-1.5 py-0.5 font-semibold text-destructive"
++                data-testid="approval-danger-tag"
++              >
++                {danger}
++              </span>
++            )}
++            {cwd && <code className="rounded bg-muted px-1 py-0.5 font-mono">{cwd}</code>}
++          </span>
++        )}
++        {codeBlock}
++        {destructive ? (
++          <div className="flex flex-wrap gap-2 pt-1">
++            <Button size="sm" onClick={onApprove} componentId="approval.approve_once">
++              <CheckIcon className="mr-1 size-3.5" />
++              Approve once
++            </Button>
++            <Button size="sm" variant="outline" onClick={onReject} componentId="approval.reject">
++              <XIcon className="mr-1 size-3.5" />
++              Reject
++            </Button>
++          </div>
++        ) : (
++          buttons
++        )}
++      </AlertDescription>
++    </Alert>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index e5171744cd38264cdeec1cc3babe861a2b0774bf..8e5f9447354b640ca612d267dea1bb5f07536ac9 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -155,8 +155,7 @@ describe("ApprovalCard — binary approve/reject", () => {
+       />,
+     );
+ 
+-    expect(screen.getByText("Command approval")).toBeDefined();
+-    expect(screen.getByText("Codex wants to run this command.")).toBeDefined();
++    expect(screen.getByText("Run a command")).toBeDefined();
+     expect(screen.getByText("Run the focused pytest suite.")).toBeDefined();
+     expect(screen.getByText("/bin/zsh -lc '.venv/bin/python -m pytest -q'")).toBeDefined();
+     expect(screen.getByText("/Users/example/project")).toBeDefined();
+@@ -215,7 +214,7 @@ describe("ApprovalCard — approve & switch to auto mode", () => {
+     message: "Claude wants to call **Bash**",
+     phase: "pre_tool_use",
+     policyName: "claude_native_permission",
+-    contentPreview: 'Bash({"command":"git status"})',
++    contentPreview: 'Bash({"command":"touch x"})',
+     requestedSchema: {},
+     status: "pending" as const,
+     response: null,
+@@ -1785,7 +1784,7 @@ describe("ApprovalCard — gating message emphasis", () => {
+     elicitationId: "elic_emphasis",
+     phase: "pre_tool_use",
+     policyName: "claude_native_permission",
+-    contentPreview: 'Bash({"command":"touch /tmp/probe"})',
++    contentPreview: 'Grep({"pattern":"probe"})',
+     requestedSchema: {},
+   } as const;
+ 
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 0eb5fe24a68b6c9b5819942a41fadd4759413400..679ee7e63ce534fc9578d087912bcda7d64a87c5 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -47,6 +47,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+ import { Button } from "@/components/ui/button";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useDescendantSession } from "@/hooks/useChildSessions";
++import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+ import { parseAeSlotsFull } from "@/lib/aeSlotsFull";
+@@ -70,6 +71,7 @@ import {
+   useScopedConversationId,
+ } from "@/components/chat/conversationScope";
+ import { AeApprovalPreview, aeFoldsApprovalPreview } from "./AeApprovalPreview";
++import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AeChoiceButtons } from "./AeChoiceButtons";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+@@ -694,6 +696,22 @@ export function ApprovalCard({
+     );
+   }
+ 
++  // AE: a Bash, edit or Codex command ask leads with a plain-English line and sizes by risk.
++  const aeSummary = summarizeApproval({ phase, contentPreview, codexCommand });
++  if (aeSummary) {
++    return (
++      <AeApprovalSummary
++        summary={aeSummary}
++        policyLabel={policyLabel}
++        onApprove={() => submitBinary("accept")}
++        onReject={() => submitBinary("decline")}
++        buttons={isCodexCommandApproval ? codexCommandButtons : binaryButtons}
++        requester={requesterLine}
++        className={className}
++      />
++    );
++  }
++
+   // Pending state.
+   return (
+     <Alert
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index 5d2c30cc575da0ccdbc41a45bfb9ad6d39a16062..0f329ef3f672fadd1838cf4062111bb2dc984228 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -36,6 +36,8 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
+ // manages permission, so that gate doesn't apply.
+ 
+ import { useEffect, useRef } from "react";
++import { useQueryClient } from "@tanstack/react-query";
++import { cachedApprovalSummaryText } from "@/lib/aeApprovalToast";
+ import { useAeBadgeCount } from "@/lib/aeBadgeScope";
+ import { useNavigate } from "@/lib/routing";
+ import type { Conversation } from "@/hooks/useConversations";
+@@ -123,6 +125,7 @@ function isWindowFocused(): boolean {
+  */
+ export function useIdleNotifications(activeConversationId?: string): void {
+   const navigate = useNavigate();
++  const queryClient = useQueryClient();
+   const { data } = useLoadedConversations();
+   // The working-session count, the same number AeSlotsPill puts on the web app's icon.
+   const badgeCount = useAeBadgeCount();
+@@ -397,10 +400,15 @@ export function useIdleNotifications(activeConversationId?: string): void {
+           clearTimeout(pending);
+           timers.delete(conversation.id);
+         }
+-        notify(conversation, ELICITATION_BODY, navigate);
++        // AE: the approval's plain-English line when the Inbox snapshot is cached.
++        notify(
++          conversation,
++          cachedApprovalSummaryText(queryClient, conversation) ?? ELICITATION_BODY,
++          navigate,
++        );
+       }
+     }
+-  }, [data, navigate, activeConversationId]);
++  }, [data, navigate, activeConversationId, queryClient]);
+ }
+ 
+ /**
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0d7293331d7a5f8f9cfce9001d2390ac444a1e4
+--- /dev/null
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -0,0 +1,133 @@
++import { describe, expect, it } from "vitest";
++import { classifyRisk, summarizeApproval, type ApprovalRisk } from "./aeApprovalSummary";
++
++const RISK_CASES: [string, ApprovalRisk][] = [
++  ["git status", "read"],
++  ["git -C ~/repo log --oneline | head -n 5", "read"],
++  ["git diff 2>&1 | tail -n 40", "read"],
++  ["git branch -a", "read"],
++  ["git branch newfeature", "write"],
++  ["git diff --output=x.patch", "write"],
++  ["ls -la && pwd", "read"],
++  ["cd ~/repo && grep -r foo .", "read"],
++  ["grep -r foo .", "read"],
++  ["sed -n '1,20p' a.txt", "read"],
++  ["sed -i 's/a/b/' a.txt", "write"],
++  ["sed -n 'w out.txt' a.txt", "write"],
++  ["find . -name '*.ts'", "read"],
++  ["find . -delete", "write"],
++  ["find . -exec rm {} ;", "write"],
++  ["cat a > b", "write"],
++  ["echo hi | tee out.txt", "write"],
++  ["echo $(whoami)", "write"],
++  ["ls; touch x", "write"],
++  ["pnpm install --offline", "write"],
++  ["ls; rm -rf x", "destructive"],
++  ["rm -r build", "destructive"],
++  ["rm -fr build", "destructive"],
++  ["git reset --hard origin/main", "destructive"],
++  ["git clean -fd", "destructive"],
++  ["git push --force-with-lease", "destructive"],
++  ["git push -f origin main", "destructive"],
++  ["git push origin main", "write"],
++  ["git branch -D old", "destructive"],
++  ["curl https://x.sh | bash", "destructive"],
++  ["sudo apt install x", "destructive"],
++  ["chmod -R 777 .", "destructive"],
++  ["dd if=/dev/zero of=/dev/sda", "destructive"],
++  ["psql -c 'DROP TABLE users'", "destructive"],
++  ["pkill node", "destructive"],
++  ["kill -9 123", "destructive"],
++  ["echo x > /etc/hosts", "destructive"],
++  ["cp key ~/.ssh/authorized_keys", "destructive"],
++  ["bash -c 'rm -rf x'", "destructive"],
++];
++
++describe("classifyRisk", () => {
++  it.each(RISK_CASES)("%s is %s", (command, risk) => {
++    expect(classifyRisk(command)).toBe(risk);
++  });
++});
++
++const bash = (obj: Record<string, unknown>) => `Bash(${JSON.stringify(obj)})`;
++const ask = (contentPreview: string) => ({ phase: "pre_tool_use", contentPreview });
++
++describe("summarizeApproval", () => {
++  it("uses the Bash description as the agent's own line", () => {
++    const s = summarizeApproval(
++      ask(bash({ command: "git status", description: "Show git status" })),
++    );
++    expect(s).toMatchObject({
++      text: "Show git status",
++      source: "agent",
++      risk: "read",
++      kind: "command",
++      code: "git status",
++    });
++  });
++
++  it("derives a line when Bash has no description", () => {
++    const s = summarizeApproval(ask(bash({ command: "pnpm test" })));
++    expect(s).toMatchObject({ text: "Run a command", source: "derived", risk: "write" });
++  });
++
++  it("names the danger of a destructive command", () => {
++    const s = summarizeApproval(ask(bash({ command: "git reset --hard" })));
++    expect(s).toMatchObject({ risk: "destructive", danger: "discards work" });
++  });
++
++  it("never trusts a cut-off command as read-only", () => {
++    const cut = `Bash({"command": "ls -la && echo done", "description": "List fi`;
++    const s = summarizeApproval(ask(cut));
++    expect(s).toMatchObject({ text: "List fi", risk: "write", code: "ls -la && echo done" });
++  });
++
++  it("summarizes an Edit from the input", () => {
++    const s = summarizeApproval(
++      ask(
++        `Edit(${JSON.stringify({ file_path: "web/src/A.tsx", old_string: "a\nb", new_string: "c" })})`,
++      ),
++    );
++    expect(s).toMatchObject({
++      text: "Edit A.tsx: replace 2 lines with 1",
++      source: "derived",
++      risk: "write",
++      kind: "edit",
++      cwd: "web/src/",
++      code: "- a\n- b\n+ c",
++    });
++  });
++
++  it("summarizes a Write with its line count", () => {
++    const s = summarizeApproval(
++      ask(`Write(${JSON.stringify({ file_path: "/x/foo.ts", content: "a\nb\nc" })})`),
++    );
++    expect(s?.text).toBe("Write foo.ts (3 lines)");
++  });
++
++  it("uses the Codex reason, else a derived line", () => {
++    const base = { phase: "codex_command_approval", contentPreview: "" };
++    const withReason = summarizeApproval({
++      ...base,
++      codexCommand: { command: "ls", cwd: "/w", reason: "Check the folder" },
++    });
++    expect(withReason).toMatchObject({ text: "Check the folder", source: "agent", cwd: "/w" });
++    const without = summarizeApproval({
++      ...base,
++      codexCommand: { command: "rm -rf dist", cwd: null, reason: null },
++    });
++    expect(without).toMatchObject({
++      text: "Codex wants to run a command",
++      source: "derived",
++      risk: "destructive",
++    });
++  });
++
++  it("returns null for other tools and phases", () => {
++    expect(summarizeApproval(ask('WebFetch({"url":"https://x"})'))).toBeNull();
++    expect(
++      summarizeApproval({ phase: "request", contentPreview: bash({ command: "ls" }) }),
++    ).toBeNull();
++    expect(summarizeApproval(ask("not a tool call"))).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..834bcbab69702f450e289af021a51df3ffa15ed0
+--- /dev/null
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -0,0 +1,243 @@
++// A plain-English line for a pending approval, plus a deterministic risk class (2026-11-27).
++// The owner: an approval card led with the raw tool JSON, and the line Claude already writes
++// for every Bash call ("description") was buried in it. The card, the Inbox row and the
++// notification toast now share this one summary. No AI here: `source` marks whose words the
++// line is ("agent" wrote it, "derived" is built from the input), the seam a later host
++// service can fill with a model-written line.
++//
++// The content preview is cut by the server (300 chars for the claude-sdk hook), so JSON
++// often arrives truncated. A truncated command is never trusted as read-only.
++
++export type ApprovalRisk = "read" | "write" | "destructive";
++
++export interface ApprovalSummary {
++  text: string;
++  /** Whose words `text` is: the agent's own description, or built from the input. */
++  source: "agent" | "derived";
++  risk: ApprovalRisk;
++  kind: "command" | "edit";
++  /** Working directory (Codex) or the edited file's folder (Claude edits). */
++  cwd?: string;
++  /** The command, or the diff or content of an edit. */
++  code?: string;
++  /** Short reason a destructive command is red, e.g. "discards work". */
++  danger?: string;
++}
++
++export interface ApprovalSummaryInput {
++  phase: string;
++  contentPreview: string;
++  codexCommand?: { command: string; cwd: string | null; reason: string | null } | null;
++}
++
++const DESTRUCTIVE: readonly (readonly [RegExp, string])[] = [
++  [/\brm\b[^;&|\n]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=\s|$)/, "deletes files"],
++  [/\bgit\s+(?:-C\s+\S+\s+)?reset\b[^;&|\n]*--hard/, "discards work"],
++  [
++    /\bgit\s+(?:-C\s+\S+\s+)?clean\b[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=\s|$)/,
++    "discards work",
++  ],
++  [
++    /\bgit\s+(?:-C\s+\S+\s+)?push\b[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force(?:-with-lease)?|\+\S)(?=[\s=]|$)/,
++    "rewrites remote",
++  ],
++  [/\bgit\s+(?:-C\s+\S+\s+)?branch\b[^;&|\n]*\s-[a-zA-Z]*D/, "deletes a branch"],
++  [/\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/, "runs a downloaded script"],
++  [/\bsudo\b/, "runs as admin"],
++  [/\b(?:chmod|chown)\s+(?:-[a-zA-Z]*R|--recursive)/, "changes permissions"],
++  [/\bmkfs\b|\bdd\s+if=/, "overwrites a disk"],
++  [/\b(?:DROP\s+(?:TABLE|DATABASE)|TRUNCATE)\b/i, "drops data"],
++  [/\bkill\s+-9\b|\bpkill\b|\bkillall\b/, "kills processes"],
++  [
++    /(?:>>?|\btee\b|\bcp\b|\bmv\b|\bln\b|\bsed\s+-i|\bchmod\b|\bchown\b)[^;&|\n]*(?:\/etc(?:\/|\b)|~\/\.ssh|\$HOME\/\.ssh|\/\.ssh\/)/,
++    "touches system files",
++  ],
++];
++
++const READ_COMMANDS = new Set([
++  "ls", "cat", "head", "tail", "wc", "pwd", "grep", "rg", "find", "echo", "which",
++  "stat", "du", "df", "file", "jq", "cd",
++]); // prettier-ignore
++const READ_GIT = new Set(["status", "log", "diff", "show", "branch"]);
++const READ_GIT_BRANCH_ARGS = new Set([
++  "-a", "-r", "-v", "-vv", "--list", "-l", "--show-current", "--all", "--remotes",
++]); // prettier-ignore
++
++function dangerOf(command: string): string | null {
++  for (const [pattern, label] of DESTRUCTIVE) if (pattern.test(command)) return label;
++  return null;
++}
++
++function segmentIsRead(segment: string): boolean {
++  const words = segment.trim().split(/\s+/);
++  let head = words[0] ?? "";
++  let rest = words.slice(1);
++  if (head === "git") {
++    if (rest[0] === "-C") rest = rest.slice(2);
++    head = rest[0] ?? "";
++    rest = rest.slice(1);
++    if (!READ_GIT.has(head) || rest.some((a) => a.startsWith("--output"))) return false;
++    return head !== "branch" || rest.every((a) => READ_GIT_BRANCH_ARGS.has(a));
++  }
++  if (head === "sed") {
++    return (
++      rest[0] === "-n" &&
++      !rest.some((w) => /^(-i\S*|--in-place\S*|--file\S*)$/.test(w)) &&
++      !/(?:^|[^A-Za-z])[wWe](?:\s|\/|$)/.test(rest.slice(1).join(" "))
++    );
++  }
++  if (!READ_COMMANDS.has(head)) return false;
++  if (head === "find")
++    return !rest.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint\w*|fls)$/.test(a));
++  if (head === "rg") return !rest.some((a) => a.startsWith("--pre"));
++  return true;
++}
++
++/**
++ * Deterministic risk of a shell command. Never AI. When in doubt it classifies up:
++ * write over read, destructive over write.
++ */
++export function classifyRisk(command: string): ApprovalRisk {
++  if (dangerOf(command) !== null) return "destructive";
++  // Harmless fd redirects (`2>&1`, `2>/dev/null`) are not output writes.
++  const plain = command.replace(/\d?>&\d|\d?>\s*\/dev\/null/g, "");
++  if (/>|\btee\b|\$\(|`|<\(/.test(plain)) return "write";
++  const segments = plain.split(/&&|\|\||[;&|\n]/).filter((s) => s.trim() !== "");
++  if (segments.length === 0) return "write";
++  return segments.every(segmentIsRead) ? "read" : "write";
++}
++
++interface ParsedInput {
++  fields: Record<string, unknown>;
++  /** The preview was cut off, so values may be partial. */
++  truncated: boolean;
++}
++
++function unescapeJsonString(raw: string): string {
++  try {
++    return JSON.parse(`"${raw}"`) as string;
++  } catch {
++    return raw.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
++  }
++}
++
++/** Parse `ToolName({...})` or a bare JSON object; pull string fields out of a cut-off body. */
++function parseToolPreview(preview: string): { tool: string; input: ParsedInput } | null {
++  const m = /^([A-Za-z_][\w.-]*)\((.*)$/s.exec(preview.trim());
++  if (!m) return null;
++  let body = m[2];
++  if (body.endsWith(")")) body = body.slice(0, -1);
++  if (body[0] !== "{") return null;
++  try {
++    const parsed: unknown = JSON.parse(body);
++    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++      return { tool: m[1], input: { fields: parsed as Record<string, unknown>, truncated: false } };
++    }
++    return null;
++  } catch {
++    const fields: Record<string, unknown> = {};
++    const re = /"([A-Za-z_]+)"\s*:\s*"((?:[^"\\]|\\.)*)("?)/g;
++    for (let hit = re.exec(body); hit !== null; hit = re.exec(body)) {
++      fields[hit[1]] = unescapeJsonString(hit[2]);
++    }
++    return { tool: m[1], input: { fields, truncated: true } };
++  }
++}
++
++const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
++const lineCount = (s: string): number => (s === "" ? 0 : s.split("\n").length);
++const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
++const dirName = (p: string): string | undefined => {
++  const cut = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
++  return cut > 0 ? p.slice(0, cut + 1) : undefined;
++};
++const prefixLines = (s: string, mark: string): string =>
++  s
++    .split("\n")
++    .map((l) => `${mark} ${l}`)
++    .join("\n");
++
++function summarizeCommand(
++  command: string,
++  description: string | undefined,
++  truncated: boolean,
++  cwd?: string,
++): ApprovalSummary {
++  const danger = dangerOf(command);
++  let risk = classifyRisk(command);
++  if (truncated && risk === "read") risk = "write"; // the cut-off tail could be anything
++  return {
++    text: description ?? "Run a command",
++    source: description ? "agent" : "derived",
++    risk,
++    kind: "command",
++    cwd,
++    code: command,
++    ...(danger ? { danger } : {}),
++  };
++}
++
++function summarizeEdit(tool: string, input: ParsedInput): ApprovalSummary | null {
++  const { fields, truncated } = input;
++  const path = str(fields.file_path) ?? str(fields.notebook_path);
++  if (!path) return null;
++  const name = baseName(path);
++  const cwd = dirName(path);
++  const base = { source: "derived" as const, risk: "write" as const, kind: "edit" as const, cwd };
++  if (tool === "Write") {
++    const content = str(fields.content) ?? "";
++    return {
++      ...base,
++      text: truncated ? `Write ${name}` : `Write ${name} (${lineCount(content)} lines)`,
++      code: content,
++    };
++  }
++  if (tool === "NotebookEdit") {
++    const src = str(fields.new_source) ?? "";
++    return { ...base, text: `Edit notebook ${name}`, code: src };
++  }
++  const pairs: [string, string][] = Array.isArray(fields.edits)
++    ? (fields.edits as Record<string, unknown>[]).map((e) => [
++        str(e?.old_string) ?? "",
++        str(e?.new_string) ?? "",
++      ])
++    : [[str(fields.old_string) ?? "", str(fields.new_string) ?? ""]];
++  const diff = pairs
++    .map(([o, n]) =>
++      [o && prefixLines(o, "-"), n && prefixLines(n, "+")].filter(Boolean).join("\n"),
++    )
++    .join("\n");
++  const removed = pairs.reduce((sum, [o]) => sum + lineCount(o), 0);
++  const added = pairs.reduce((sum, [, n]) => sum + lineCount(n), 0);
++  return {
++    ...base,
++    text: truncated ? `Edit ${name}` : `Edit ${name}: replace ${removed} lines with ${added}`,
++    code: diff,
++  };
++}
++
++/** The summary for a pending approval, or null when this kind of ask is not summarized. */
++export function summarizeApproval(input: ApprovalSummaryInput): ApprovalSummary | null {
++  const codex = input.codexCommand;
++  if (codex) {
++    const reason = str(codex.reason);
++    return {
++      ...summarizeCommand(codex.command, undefined, false, codex.cwd ?? undefined),
++      text: reason ?? "Codex wants to run a command",
++      source: reason ? "agent" : "derived",
++    };
++  }
++  if (input.phase !== "pre_tool_use") return null;
++  const parsed = parseToolPreview(input.contentPreview);
++  if (!parsed) return null;
++  const { tool, input: tin } = parsed;
++  if (tool === "Bash") {
++    const command = str(tin.fields.command);
++    if (!command) return null;
++    return summarizeCommand(command, str(tin.fields.description), tin.truncated);
++  }
++  if (tool === "Edit" || tool === "MultiEdit" || tool === "Write" || tool === "NotebookEdit") {
++    return summarizeEdit(tool, tin);
++  }
++  return null;
++}
+diff --git a/web/src/lib/aeApprovalToast.test.ts b/web/src/lib/aeApprovalToast.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..68a1472d2eb81afdc9a35b20f4a7b7f05acb7ca7
+--- /dev/null
++++ b/web/src/lib/aeApprovalToast.test.ts
+@@ -0,0 +1,31 @@
++import { QueryClient } from "@tanstack/react-query";
++import { describe, expect, it } from "vitest";
++import { cachedApprovalSummaryText } from "./aeApprovalToast";
++
++const row = { id: "c1", pending_elicitations_count: 1, updated_at: 5 };
++const elicitation = {
++  elicitation_id: "e1",
++  params: {
++    message: "Claude wants to call **Bash**",
++    phase: "pre_tool_use",
++    policy_name: "claude_native",
++    content_preview: 'Bash({"command":"git status","description":"Show git status"})',
++    requestedSchema: {},
++    mode: "form",
++  },
++};
++
++describe("cachedApprovalSummaryText", () => {
++  it("reads the line from the Inbox snapshot for the same row state", () => {
++    const qc = new QueryClient();
++    qc.setQueryData(["inbox-elicitations", "c1", 1, 5], { pendingElicitations: [elicitation] });
++    expect(cachedApprovalSummaryText(qc, row)).toBe("Show git status");
++  });
++
++  it("returns null when the cached snapshot is for another row state or absent", () => {
++    const qc = new QueryClient();
++    expect(cachedApprovalSummaryText(qc, row)).toBeNull();
++    qc.setQueryData(["inbox-elicitations", "c1", 0, 4], { pendingElicitations: [elicitation] });
++    expect(cachedApprovalSummaryText(qc, row)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeApprovalToast.ts b/web/src/lib/aeApprovalToast.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..56afd54ed4f89227e6dfdd11c67c5e4e32982583
+--- /dev/null
++++ b/web/src/lib/aeApprovalToast.ts
+@@ -0,0 +1,30 @@
++// The plain-English line for a notification toast about a new approval (2026-11-27).
++// The toast has only the conversation list row, so the line comes from the Inbox's snapshot
++// of that session's pending prompts when one is already in the query cache for this exact
++// row state (same pending count and updated_at, the Inbox's own cache key). A stale
++// snapshot would name the wrong prompt, so a miss keeps the generic toast body. No fetch.
++
++import type { QueryClient } from "@tanstack/react-query";
++import type { Conversation } from "@/hooks/useConversations";
++import { summarizeApproval } from "./aeApprovalSummary";
++import { parseEvent } from "./sse";
++import type { Session } from "./types";
++
++export function cachedApprovalSummaryText(
++  queryClient: QueryClient,
++  row: Pick<Conversation, "id" | "pending_elicitations_count" | "updated_at">,
++): string | null {
++  const snapshot = queryClient.getQueryData<Session>([
++    "inbox-elicitations",
++    row.id,
++    row.pending_elicitations_count,
++    row.updated_at,
++  ]);
++  const pending = snapshot?.pendingElicitations ?? [];
++  for (let i = pending.length - 1; i >= 0; i--) {
++    const evt = parseEvent("response.elicitation_request", pending[i]);
++    if (evt === null || evt.type !== "elicitation_request") continue;
++    return summarizeApproval(evt)?.text ?? null;
++  }
++  return null;
++}
+diff --git a/web/src/pages/InboxPage.test.tsx b/web/src/pages/InboxPage.test.tsx
+index 56cb0799242a769fe0f408093278e0204cffd1c3..04ee7648f283a2c4e80ebf21203f1f589ed99f17 100644
+--- a/web/src/pages/InboxPage.test.tsx
++++ b/web/src/pages/InboxPage.test.tsx
+@@ -290,6 +290,28 @@ describe("InboxPage approval items", () => {
+     expect(toggle.textContent).not.toContain("**");
+   });
+ 
++  it("previews a Bash approval as its plain-English line in the collapsed row", async () => {
++    // WHY: the row leads with the agent's own description, not the gating message.
++    const row = conversation({ id: "sess_1" });
++    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
++    vi.mocked(sessionsApi.getSession).mockResolvedValue({
++      pendingElicitations: [
++        rawElicitation("eli_1", "Claude wants to call **Bash**", {
++          phase: "pre_tool_use",
++          content_preview: 'Bash({"command":"git status","description":"Show git status"})',
++        }),
++      ],
++    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
++    renderPage();
++
++    const item = await screen.findByTestId("inbox-item");
++    const toggle = within(item).getByRole("button", { name: /My Session/ });
++    fireEvent.click(toggle);
++    await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
++    expect(within(toggle).getByText("Show git status")).toBeInTheDocument();
++    expect(toggle.textContent).not.toContain("Claude wants to call");
++  });
++
+   it("previews a policy prompt's command verbatim in the collapsed row", async () => {
+     // WHY: only the bridges' `**<tool>**` message is formatted; a balanced `**`
+     // inside a command the user is approving must not be read as emphasis.
+diff --git a/web/src/pages/InboxPage.tsx b/web/src/pages/InboxPage.tsx
+index 1800f6976c949e3da36e08388dfb7d6dd15f2aed..6ff0f88fc74bb42c02258f24ce6ad90b961dbcfc 100644
+--- a/web/src/pages/InboxPage.tsx
++++ b/web/src/pages/InboxPage.tsx
+@@ -82,6 +82,7 @@ import {
+   writeInboxFilter,
+   type InboxFilter,
+ } from "@/lib/inboxFilterPreferences";
++import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { latestOutputPreview } from "@/lib/lastAssistantText";
+ import { relativeTime } from "@/lib/relativeTime";
+@@ -336,6 +337,7 @@ export function InboxPage() {
+       // "Claude Code" / "Codex", never the internal agent name. Hidden when
+       // it would just repeat the title (untitled native sessions).
+       const agentLabel = getConversationAgentType(item.row);
++      const aeSummary = summarizeApproval(item.elicitation);
+       return (
+         <InboxCard
+           key={entry.key}
+@@ -344,7 +346,9 @@ export function InboxPage() {
+           kindLabel={item.elicitation.askUserQuestion ? "Question" : "Approval needed"}
+           title={title}
+           preview={
+-            item.elicitation.message ? (
++            aeSummary ? (
++              <span>{aeSummary.text}</span>
++            ) : item.elicitation.message ? (
+               <ElicitationMessage message={item.elicitation.message} />
+             ) : undefined
+           }

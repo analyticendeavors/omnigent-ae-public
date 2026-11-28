@@ -76,7 +76,6 @@ const YOUR_MOVE: YourMove = {
     ],
   },
   lot: { ok: true, today: "2026-09-26", items: [] },
-  steward: { ok: true, agent: "steward", brief: null },
   pulls: {
     ok: true,
     configured: true,

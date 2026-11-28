@@ -24,6 +24,20 @@ preset reviewer's pair; the second writes. ``hand_off`` (2026-10-29) is the lead
 its family to a fresh lead (:mod:`ae_omni_policies.lead_handoff`); it writes, and
 ``post_message`` and ``schedule_checkin`` follow ``ae.handoff_to`` to the new lead.
 
+2026-11-27 added ``your_move`` and ``deploy_status``, the master chat's two read-only tools: what
+waits on the owner (the your-move route and the Admin Center counts) and where the automatic
+deploy stands (the host's auto-update state files, read here, plus the deploy hold and who is
+mid-turn).
+
+``relay_question`` (2026-11-27) is the master chat's way to answer one waiting session's pop-up
+question: the server builds the pop-up and records the owner's pick itself, and the tool's
+deliver call carries a ticket and nothing else (:mod:`ae_omni_policies.relay`).
+
+``deploy_now`` and ``deploy_hold`` (2026-11-27) are the master chat's deploy controls. A forced
+deploy acts only on a pick the server recorded from its own pop-up
+(:mod:`ae_omni_policies.deploy_now`), and the tool passes the ticket and nothing else. A hold
+set here is marked ``via master_chat`` so ending it never touches a hold set another way.
+
 Every tool is a thin HTTP call to the OmniGent server with the token
 ``omnigent login`` stored (or ``OMNIGENT_TOKEN``), through
 :mod:`ae_omni_policies.omni`: ``OMNIGENT_SERVER_URL`` when it arrives, else
@@ -53,10 +67,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -76,6 +93,10 @@ from ae_omni_policies.notes import (
     task_estimate,
 )
 from ae_omni_policies.omni import Settings, http_client
+from ae_omni_policies.question_shape import answer_content, plain_question
+from ae_omni_policies.question_shape import clean_title as _clean_title
+from ae_omni_policies.question_shape import link_safe_title as _link_safe_title
+from ae_omni_policies.schedules import CHECKIN_TEXT
 from ae_omni_policies.taskstore import UNFILED_INSTRUCTION
 
 _logger = logging.getLogger(__name__)
@@ -270,6 +291,12 @@ OMNI_CAPACITY_SCHEMA: dict[str, Any] = {
             ),
         },
     },
+    "additionalProperties": False,
+}
+
+NO_ARGUMENTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {},
     "additionalProperties": False,
 }
 
@@ -534,6 +561,31 @@ LIST_PRS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+RELAY_QUESTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "session_id": {"type": "string", "description": "The waiting session (conv_...)."},
+        "position": {"type": "integer", "minimum": 1, "description": "Which one this is, from 1."},
+        "total": {"type": "integer", "minimum": 1, "description": "How many are waiting."},
+    },
+    "required": ["session_id", "position", "total"],
+}
+
+DEPLOY_HOLD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["set", "end"]},
+        "hours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "For set: how many hours to hold deploys, 1 to 3.",
+        },
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+
 ASK_USER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -546,6 +598,22 @@ ASK_USER_SCHEMA: dict[str, Any] = {
             "description": (
                 "Two to four answers in plain English, each saying what will happen. The "
                 "first is the recommended one and is shown with (Recommended)."
+            ),
+        },
+        "relay_to": {
+            "type": "string",
+            "description": (
+                "A session id (conv_...). When the user picks one of relay_options, those exact "
+                "words are sent to that session, and the question tells the user so."
+            ),
+        },
+        "relay_options": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "The options (each also in options) that are sent to relay_to when picked. Each "
+                "is a short plain label: 80 characters at most, one line, no command, link or "
+                "code. Offer anything else as 'Answer it in chat'."
             ),
         },
     },
@@ -1009,6 +1077,31 @@ TOOLS: list[types.Tool] = [
         inputSchema=OMNI_CAPACITY_SCHEMA,
     ),
     types.Tool(
+        name="your_move",
+        description=(
+            "Everything waiting on the user, compact: the sessions that are blocked, hold an "
+            "open gate, await an approval or are to review (title, kind, how long, NEXT line, "
+            "url), the sessions that stopped with an error (title, url, a fixed reason, the time, "
+            "with the date too when not today), "
+            "the Parking Lot items due (title, due date, url), the open pull requests with "
+            "their CI (full URLs "
+            "as the route has them) and the Admin Center's urgent and to-review counts. A source "
+            "that could not be read says so in its own key and the others still fill. Read only."
+        ),
+        inputSchema=NO_ARGUMENTS_SCHEMA,
+    ),
+    types.Tool(
+        name="deploy_status",
+        description=(
+            "Where the box's automatic deploy stands: the running release, the pending one and "
+            "why it waits, the time a deferred deploy goes ahead anyway, the Admin Center hold "
+            "(held, until, seconds left), the last real deploy, the sessions that are "
+            "mid-turn now and, while a wrap-up call is out or just ended, who was told and who "
+            "has stopped. Read only."
+        ),
+        inputSchema=NO_ARGUMENTS_SCHEMA,
+    ),
+    types.Tool(
         name="omni_set_status",
         description=(
             "Set a session's ae.status label on the OmniGent server: the status field that "
@@ -1044,7 +1137,9 @@ TOOLS: list[types.Tool] = [
         name="post_message",
         description=(
             "Post a user message into a session: a re-brief on a merge conflict or red CI, a "
-            "nudge, or a check-in handed to the orchestrator."
+            "nudge, or a check-in handed to the orchestrator. Posting to a session you did not "
+            "start (and that is not your lead) asks the user first, showing the exact words, and "
+            "may answer posted: false. The answer says whether the message was delivered."
         ),
         inputSchema=POST_MESSAGE_SCHEMA,
     ),
@@ -1087,6 +1182,37 @@ TOOLS: list[types.Tool] = [
             "source is missing. Also lists the orchestrated sessions. Read only."
         ),
         inputSchema=LIST_PRS_SCHEMA,
+    ),
+    types.Tool(
+        name="relay_question",
+        description=(
+            "Show the user one waiting session's pop-up question and put his pick into that "
+            "session. One session per call. The server builds the pop-up and refuses what cannot "
+            "be relayed (then the user is told to answer in the session). Answers with answered, "
+            "skipped or stopped, plus the session's name and link."
+        ),
+        inputSchema=RELAY_QUESTION_SCHEMA,
+    ),
+    types.Tool(
+        name="deploy_now",
+        description=(
+            "Deploy the pending release now, over the sessions that are mid-turn. The server "
+            "builds a pop-up naming who gets cut and any hold it ends; only the user's click "
+            "on it starts the deploy. Takes no arguments: the tag is the pending one. Answers "
+            "requested, waiting (the user chose to wait), by_itself (nothing to cut) or why "
+            "it was refused."
+        ),
+        inputSchema=NO_ARGUMENTS_SCHEMA,
+    ),
+    types.Tool(
+        name="deploy_hold",
+        description=(
+            "Hold the box's automatic deploys for 1 to 3 hours (set), or end a hold you set "
+            "(end: the server builds a pop-up and only the user's click ends it). A hold that "
+            "already runs longer is left alone, and a hold set any other way, in Admin Center "
+            "for one, is reported and left alone. Only the master chat may call it."
+        ),
+        inputSchema=DEPLOY_HOLD_SCHEMA,
     ),
     types.Tool(
         name="ask_user",
@@ -1183,6 +1309,9 @@ WRITING_TOOLS: frozenset[str] = frozenset(
         "post_message",
         "hand_off",
         "answer_child_question",
+        "relay_question",
+        "deploy_now",
+        "deploy_hold",
         "schedule_checkin",
         "set_session_model",
         "report_review",
@@ -1409,7 +1538,7 @@ _CAPACITY_COUNTED = ("review", "parked", "reference", "unlabelled_running")
 _CAPACITY_TITLE_CHARS = 40
 
 
-def capacity_summary(data: dict[str, Any]) -> dict[str, Any]:
+def capacity_summary(data: dict[str, Any], settings: Settings | None = None) -> dict[str, Any]:
     """The few fields a lead reads from the capacity answer: slots, holders, blocked, counts.
 
     Holders are the working leads that hold a slot (helpers too when the Settings count them);
@@ -1419,7 +1548,12 @@ def capacity_summary(data: dict[str, Any]) -> dict[str, Any]:
 
     def short(row: Any, *keep: str) -> dict[str, Any]:
         row = row if isinstance(row, dict) else {}
-        out: dict[str, Any] = {"id": row.get("id"), "title": str(row.get("title") or "")}
+        out: dict[str, Any] = {
+            "id": row.get("id"),
+            "title": _link_safe_title(str(row.get("title") or "")),
+        }
+        if settings is not None and row.get("id"):
+            out["url"] = session_url(settings, f"/c/{row['id']}")
         if len(out["title"]) > _CAPACITY_TITLE_CHARS:
             out["title"] = out["title"][: _CAPACITY_TITLE_CHARS - 3] + "..."
         out.update({key: row[key] for key in keep if row.get(key) not in (None, False)})
@@ -1451,11 +1585,379 @@ def capacity_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _clean_capacity_titles(data: dict[str, Any]) -> dict[str, Any]:
+    """The full capacity answer with every session title made link safe."""
+    return {
+        key: [
+            {**row, "title": _link_safe_title(str(row["title"]))}
+            if isinstance(row, dict) and row.get("title") is not None
+            else row
+            for row in value
+        ]
+        if isinstance(value, list)
+        else value
+        for key, value in data.items()
+    }
+
+
 async def omni_capacity(client: OmniClient, args: dict[str, Any]) -> Any:
     status, data = await client.call("GET", "/v1/ae/capacity")
     if status == 200 and isinstance(data, dict):
-        return data if args.get("detail") == "full" else capacity_summary(data)
+        if args.get("detail") == "full":
+            return _clean_capacity_titles(data)
+        return capacity_summary(data, client.settings)
     return {"error": f"Could not read the capacity: {_message(status, data)}"}
+
+
+#: Rows the master chat's brief carries; the rest is a count.
+YOUR_MOVE_LOT_ITEMS = 5
+YOUR_MOVE_PULL_ITEMS = 10
+MID_TURN_ITEMS = 15
+
+
+def _failed(label: str, status: int, data: Any) -> dict[str, str]:
+    return {"error": f"Could not read {label}: {_message(status, data)}"}
+
+
+def _part_error(label: str, part: Any) -> dict[str, str] | None:
+    """The plain sentence for a your-move part that is missing or has ``ok`` false."""
+    if isinstance(part, dict) and part.get("ok") is True:
+        return None
+    error = part.get("error") if isinstance(part, dict) else None
+    why = error.get("message") if isinstance(error, dict) else None
+    return {"error": f"Could not read {label}: {why or 'no answer from the server'}"}
+
+
+def _your_move_sessions(settings: Settings, part: Any) -> list[dict[str, Any]] | dict[str, str]:
+    if (failed := _part_error("the sessions", part)) is not None:
+        return failed
+    return [
+        {
+            "id": row.get("id"),
+            "title": _link_safe_title(str(row.get("title") or "")),
+            "kind": row.get("kind"),
+            "waiting": row.get("since"),
+            "next": row.get("next"),
+            "url": session_url(settings, f"/c/{row['id']}") if row.get("id") else None,
+        }
+        for row in part.get("items") or []
+        if isinstance(row, dict)
+    ]
+
+
+def _nothing_read(label: str, part: dict[str, Any], items: list[Any]) -> dict[str, str] | None:
+    """An ``ok`` part that read nothing: not set up, every repo failed, or not the caller's to see.
+
+    A part with items passes its ``errors`` and ``note`` through beside them instead.
+    """
+    errors = [error for error in part.get("errors") or [] if isinstance(error, dict)]
+    note = str(part.get("note") or "").strip()
+    why = None
+    if part.get("configured") is False:
+        why = note or "it is not set up"
+    elif not items and errors:
+        why = f"{errors[0].get('repo')}: {errors[0].get('message')}"
+    elif not items and note:
+        why = note
+    return {"error": f"Could not read {label}: {why}"} if why else None
+
+
+def _your_move_lot(part: Any) -> dict[str, Any]:
+    if (failed := _part_error("the Parking Lot", part)) is not None:
+        return failed
+    items = [task for task in part.get("items") or [] if isinstance(task, dict)]
+    if (empty := _nothing_read("the Parking Lot", part, items)) is not None:
+        return empty
+    answer: dict[str, Any] = {
+        "due": len(items),
+        "items": [
+            {
+                "title": _link_safe_title(str(task.get("title") or "")),
+                "due": task.get("resurfaces"),
+                "url": task.get("url"),
+            }
+            for task in items[:YOUR_MOVE_LOT_ITEMS]
+        ],
+    }
+    if part.get("note"):
+        answer["note"] = part["note"]
+    return answer
+
+
+def _your_move_pulls(part: Any) -> dict[str, Any]:
+    if (failed := _part_error("the pull requests", part)) is not None:
+        return failed
+    items = [pull for pull in part.get("items") or [] if isinstance(pull, dict)]
+    if (empty := _nothing_read("the pull requests", part, items)) is not None:
+        return empty
+    answer: dict[str, Any] = {
+        "open": len(items),
+        "items": [
+            {"url": pull.get("url"), "title": pull.get("title"), "ci": pull.get("ci")}
+            for pull in items[:YOUR_MOVE_PULL_ITEMS]
+        ],
+    }
+    for key in ("errors", "note"):
+        if part.get(key):
+            answer[key] = part[key]
+    return answer
+
+
+def _your_move_stopped(settings: Settings, part: Any) -> dict[str, Any]:
+    """The failed sessions: cleaned title, link, a fixed reason phrase, the time; no error text."""
+    if (failed := _part_error("the stopped sessions", part)) is not None:
+        return failed
+    return {
+        "items": [
+            {
+                "title": _link_safe_title(str(row.get("title") or "")),
+                "url": session_url(settings, f"/c/{row['id']}") if row.get("id") else None,
+                "reason": row.get("reason"),
+                "at": row.get("at"),
+            }
+            for row in part.get("items") or []
+            if isinstance(row, dict)
+        ],
+        "more": part.get("more") or 0,
+    }
+
+
+async def your_move(client: OmniClient, args: dict[str, Any]) -> Any:  # noqa: ARG001
+    """Everything waiting on the owner, from the your-move route and the attention counts."""
+    (status, data), (a_status, a_data) = await asyncio.gather(
+        client.call("GET", "/v1/ae/your-move"),
+        client.call("GET", "/v1/ae/attention/summary"),
+    )
+    answer: dict[str, Any] = {}
+    if status == 200 and isinstance(data, dict):
+        answer["now"] = data.get("now")
+        answer["timezone"] = data.get("timezone")
+        rows = _your_move_sessions(client.settings, data.get("sessions"))
+        answer["sessions"] = rows
+        answer["counts"] = (
+            dict(Counter(str(row["kind"]) for row in rows)) if isinstance(rows, list) else rows
+        )
+        answer["lot"] = _your_move_lot(data.get("lot"))
+        answer["pulls"] = _your_move_pulls(data.get("pulls"))
+        answer["stopped"] = _your_move_stopped(client.settings, data.get("stopped"))
+    else:
+        failed = _failed("what is waiting", status, data)
+        answer |= {"sessions": failed, "lot": failed, "pulls": failed, "stopped": failed}
+    counts = a_data.get("counts") if isinstance(a_data, dict) else None
+    if a_status == 200 and isinstance(counts, dict):
+        answer["admin"] = {"urgent": counts.get("urgent"), "review": counts.get("review")}
+    else:
+        answer["admin"] = _failed("the Admin Center counts", a_status, a_data)
+    return answer
+
+
+#: One pass line of the auto-update: ``<time> from=<tag> to=<tag> result=<r> [detail=...]``.
+_PASS_LINE = re.compile(
+    r"^(?P<at>\S+) from=(?P<from>\S+) to=(?P<to>\S+) result=(?P<result>\S+)"
+    r"(?: detail=(?P<detail>.*))?$"
+)
+_GOES_AHEAD = re.compile(r"goes ahead anyway at (\d{1,2}):(\d{2})Z")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def parse_deploy_line(line: str) -> dict[str, Any] | None:
+    """One line of the auto-update ``last`` or ``log`` file as a dict, ``None`` when it is not one.
+
+    ``goes_ahead_at`` is set when the detail says "goes ahead anyway at HH:MMZ": the first
+    such time on or after the line's own time.
+    """
+    match = _PASS_LINE.match(line.strip())
+    if match is None:
+        return None
+    try:
+        at = datetime.strptime(match["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    detail = match["detail"]
+    parsed: dict[str, Any] = {
+        "at": match["at"],
+        "from": match["from"],
+        "to": match["to"],
+        "result": match["result"],
+        "detail": detail,
+        "goes_ahead_at": None,
+    }
+    ahead = _GOES_AHEAD.search(detail or "")
+    if ahead is not None:
+        hour, minute = int(ahead[1]), int(ahead[2])
+        if hour < 24 and minute < 60:
+            moment = at.replace(hour=hour, minute=minute, second=0)
+            if moment < at.replace(second=0):
+                moment += timedelta(days=1)
+            parsed["goes_ahead_at"] = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return parsed
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("AE_AUTO_UPDATE_STATE") or Path.home() / ".omnigent-ae-auto-update")
+
+
+def _tilde(path: Path) -> str:
+    home = str(Path.home())
+    text = str(path)
+    return "~" + text[len(home) :] if text == home or text.startswith(home + os.sep) else text
+
+
+def _read_pass_lines(directory: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """``(newest pass, newest result=ok line)`` from ``last`` and ``log``; raises ``OSError``."""
+    newest = None
+    for line in reversed((directory / "last").read_text(encoding="utf-8").splitlines()):
+        if line.strip():
+            newest = parse_deploy_line(line)
+            break
+    deployed = None
+    try:
+        log = (directory / "log").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        log = []
+    for line in reversed(log):
+        parsed = parse_deploy_line(line)
+        if parsed is not None and parsed["result"] == "ok":
+            deployed = parsed
+            break
+    return newest, deployed
+
+
+def _without_emails(text: str) -> str:
+    """*text* with every email address cut out: a hold's detail names who set it."""
+    return _EMAIL.sub("someone", text)
+
+
+#: result word of a pass line -> (state, which tag is running, whether ``to`` is pending).
+#: "to" is the new tag, "from" the old, "to_else_from" the new one when the line names it
+#: (a host rebuild runs after the server moved). Read from the ``status`` and ``fail`` calls
+#: in deploy/auto-update.sh.
+_DEPLOY_RESULTS: dict[str, tuple[str, str, bool]] = {
+    "noop": ("up-to-date", "from", False),
+    "ok": ("up-to-date", "to", False),
+    "host-ok": ("up-to-date", "to_else_from", False),
+    "host-failed": ("failed", "to_else_from", False),
+    "host-deferred": ("waiting", "from", False),
+    "deferred": ("waiting", "from", True),
+    "waiting": ("waiting", "from", True),
+    "held": ("held", "from", True),
+    "on-hold": ("held", "from", True),
+    "refused": ("failed", "from", True),
+    "busy": ("failed", "from", True),
+    "git-failed": ("failed", "from", True),
+    "pull-failed": ("failed", "from", True),
+    "dump-failed": ("failed", "from", True),
+    "fetch-failed": ("failed", "from", True),
+    "skipped": ("failed", "from", True),
+    "rolled-back": ("failed", "from", False),
+    "rollback-failed": ("failed", "from", False),
+}
+
+
+def _unknown_deploy(why: str) -> dict[str, Any]:
+    """Every key the tool documents, for a state that could not be read."""
+    return {
+        "state": "unknown",
+        "why": why,
+        "running_tag": None,
+        "pending_tag": None,
+        "goes_ahead_at": None,
+        "last_deploy": None,
+    }
+
+
+def _deploy_state(
+    newest: dict[str, Any] | None, deployed: dict[str, Any] | None
+) -> dict[str, Any]:
+    """The state, the one-sentence why and the tags, from the newest pass and the last deploy."""
+    if newest is None:
+        return _unknown_deploy("The newest auto-update line could not be read.") | {
+            "running_tag": (deployed or {}).get("to")
+        }
+    result = newest["result"]
+    state, which, pends = _DEPLOY_RESULTS.get(result, ("unknown", "from", False))
+    if which == "from" or (which == "to_else_from" and newest["to"] == "none"):
+        running = newest["from"]
+    else:
+        running = newest["to"]
+    if running == "none":
+        running = (deployed or {}).get("to")
+    pending = newest["to"] if pends and newest["to"] != "none" else None
+    detail = newest["detail"] or ""
+    # Only a hold's detail names a person; a fetch error's "git@host" is not one.
+    why = (_without_emails(detail) if result == "on-hold" else detail) or {
+        "noop": f"{running} is the newest release.",
+        "ok": f"Deployed {running}.",
+    }.get(result, f"The newest pass ended {result}.")
+    if state == "unknown":
+        why = f"The newest auto-update pass ended with the unrecognised result {result}."
+    return {"state": state, "why": why, "running_tag": running, "pending_tag": pending}
+
+
+async def deploy_status(client: OmniClient, args: dict[str, Any]) -> Any:  # noqa: ARG001
+    """Where the automatic deploy stands, from the host's state files and the server."""
+    directory = _state_dir()
+    try:
+        newest, deployed = await asyncio.to_thread(_read_pass_lines, directory)
+        answer = _unknown_deploy("") | _deploy_state(newest, deployed)
+        answer["goes_ahead_at"] = (newest or {}).get("goes_ahead_at")
+        answer["last_deploy"] = (
+            {"at": deployed["at"], "from": deployed["from"], "to": deployed["to"]}
+            if deployed
+            else None
+        )
+    except (OSError, UnicodeDecodeError):
+        answer = _unknown_deploy(f"No auto-update state on this host ({_tilde(directory)}).")
+    (h_status, h_data), (c_status, c_data) = await asyncio.gather(
+        client.call("GET", "/v1/ae/deploy/hold"),
+        client.call("GET", "/v1/ae/capacity"),
+    )
+    if h_status == 200 and isinstance(h_data, dict):
+        answer["hold"] = {
+            "held": h_data.get("held"),
+            "until": h_data.get("until"),
+            "remaining_s": h_data.get("remaining_s"),
+        }
+    else:
+        answer["hold"] = _failed("the deploy hold", h_status, h_data)
+    if c_status == 200 and isinstance(c_data, dict):
+        running = [
+            row
+            for name in (
+                "working",
+                "blocked",
+                "review",
+                "parked",
+                "reference",
+                "unlabelled_running",
+            )
+            for row in c_data.get(name) or []
+            if isinstance(row, dict) and row.get("live_status") == "running"
+        ]
+        answer["mid_turn"] = {
+            "items": [
+                {"id": row.get("id"), "title": row.get("title")}
+                for row in running[:MID_TURN_ITEMS]
+            ],
+            "more": max(0, len(running) - MID_TURN_ITEMS),
+        }
+    else:
+        answer["mid_turn"] = _failed("who is mid-turn", c_status, c_data)
+    # 2026-11-27: the wrap-up call, only while it waits or for an hour after it ended.
+    w_status, w_data = await client.call("GET", "/v1/ae/deploy/wrapup")
+    if w_status == 200 and isinstance(w_data, dict) and w_data.get("recent"):
+        answer["wrapup"] = {k: v for k, v in w_data.items() if k != "recent"}
+    # 2026-11-27: the owner's deploy-now request, and a hold that beats it.
+    r_status, r_data = await client.call("GET", "/v1/ae/deploy/now")
+    if r_status == 200 and isinstance(r_data, dict) and r_data.get("state") != "none":
+        answer["request"] = r_data
+        if r_data.get("state") == "held":
+            answer["request"]["why"] = (
+                "A deploy was requested, but a hold is on and a hold always wins. Within 15 "
+                "minutes of the request, the pass that finds the hold over takes it without "
+                "asking again; after that the owner asks again."
+            )
+    return answer
 
 
 async def omni_set_status(client: OmniClient, args: dict[str, Any]) -> Any:
@@ -1596,23 +2098,134 @@ async def follow_handoff(client: OmniClient, session_id: str) -> str:
     return current
 
 
-async def post_message(client: OmniClient, args: dict[str, Any]) -> Any:
+#: A message to a session outside the caller's family is refused above this length.
+POST_CONFIRM_MAX_CHARS = 2000
+SEND_IT = "Send it"
+DO_NOT_SEND = "Do not send"
+_DELIVERY_CHECK_ITEMS = 6
+
+
+async def _read_session(client: OmniClient, session_id: str) -> dict[str, Any] | None:
+    status, data = await client.call("GET", f"/v1/sessions/{session_id}")
+    return data if status == 200 and isinstance(data, dict) else None
+
+
+def _session_label(row: dict[str, Any] | None, name: str) -> str:
+    held = row.get("labels") if row else None
+    return str(held.get(name) or "").strip() if isinstance(held, dict) else ""
+
+
+def _is_fork_or_sub(row: dict[str, Any]) -> bool:
+    """A fork (labels copied) or a sub-agent session: never a session its owner's lead started."""
+    return bool(_session_label(row, FORK_SOURCE_LABEL) or row.get("parent_session_id"))
+
+
+async def _checkin_names(client: OmniClient, session_id: str) -> bool:
+    """Whether the check-in schedule on the server hands off to exactly *session_id*."""
+    try:
+        row = (await schedules.list_scheduled(client._client())).get(schedules.CHECKIN_NAME)
+    except Exception:  # noqa: BLE001 (an unreadable schedule means no exemption, never a send)
+        return False
+    if not row or row.get("state") == "paused":
+        return False
+    return schedules.handoff_clause(session_id) in str(row.get("prompt") or "")
+
+
+async def _in_family(
+    client: OmniClient, caller: str, target: str, target_row: dict[str, Any]
+) -> bool:
+    """Whether the caller is *target*, started it, or was started by it (its lead)."""
+    if not caller:
+        return False
+    if target == caller:
+        return True
+    if _session_label(target_row, labels.ORCH) == caller:
+        return not _is_fork_or_sub(target_row)
+    caller_row = await _read_session(client, caller)
+    if caller_row is None or _is_fork_or_sub(caller_row):
+        return False
+    return _session_label(caller_row, labels.ORCH) == target
+
+
+async def _delivered(client: OmniClient, target: str, text: str) -> bool:
+    """Whether a user message with exactly *text* is among the target's newest messages."""
+    seen = await omni_transcript(client, {"session_id": target, "last_n": _DELIVERY_CHECK_ITEMS})
+    return any(
+        item.get("role") == "user" and item.get("text") == text for item in seen.get("items") or []
+    )
+
+
+async def post_message(
+    client: OmniClient, session: Any, args: dict[str, Any], *, confirmed: bool = False
+) -> Any:
+    """Post a user turn; ask the user first when the target is outside the caller's family.
+
+    :param confirmed: The user's own tap already showed these words and this target (a relay
+        pick in ``ask_user``), so no second pop-up.
+    """
     session_id = str(args["session_id"])
     text = str(args["text"])
     if not text.strip():
         return {"error": "text is empty; nothing was posted"}
+    target = await follow_handoff(client, session_id)
+    row = await _read_session(client, target)
+    if row is None:
+        return {"error": f"Could not read session {target}; nothing was posted."}
+    title = _clean_title(str(row.get("title") or "")) or target
+    exempt = text == CHECKIN_TEXT and await _checkin_names(client, session_id)
+    if not confirmed and not exempt:
+        if not await _in_family(client, _caller_session(), target, row):
+            refusal = await _confirm_outside(session, title, text)
+            if refusal is not None:
+                return refusal
     event = {
         "type": "message",
         "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
     }
-    target = await follow_handoff(client, session_id)
     status, data = await client.call("POST", f"/v1/sessions/{target}/events", json_body=event)
-    if 200 <= status < 300:
-        answer: dict[str, Any] = {"posted": True, "session_id": target, "status": status}
-        if target != session_id:
-            answer["forwarded_from"] = session_id
-        return answer
-    return {"error": f"Could not post to {target}: {_message(status, data)}"}
+    if not 200 <= status < 300:
+        return {"error": f"Could not post to {target}: {_message(status, data)}"}
+    answer: dict[str, Any] = {
+        "posted": True,
+        "session_id": target,
+        "title": title,
+        "status": status,
+        "delivered": await _delivered(client, target, text),
+    }
+    if target != session_id:
+        answer["forwarded_from"] = session_id
+    return answer
+
+
+async def _confirm_outside(session: Any, title: str, text: str) -> dict[str, Any] | None:
+    """Ask the user about a message to a session this chat did not start; ``None`` means go."""
+    if len(text) > POST_CONFIRM_MAX_CHARS:
+        return {
+            "error": (
+                f"Not sent: a message to {title} (a session you did not start) may be "
+                f"{POST_CONFIRM_MAX_CHARS} characters at most, and this one is {len(text)}."
+            )
+        }
+    question = f'Send this to "{title}"? This chat did not start it.\n\n{text}'
+    schema = {
+        "type": "object",
+        "properties": {
+            "choice": {"type": "string", "title": title, "enum": [SEND_IT, DO_NOT_SEND]}
+        },
+        "required": ["choice"],
+    }
+    try:
+        result = await session.elicit(question, schema)
+    except Exception:  # noqa: BLE001 (a client without pop-ups must never send)
+        return {
+            "error": (
+                "The message was not sent: a message to a session this chat did not start needs "
+                "the user's confirmation, and pop-ups are not available here."
+            )
+        }
+    if result.action == "accept" and (result.content or {}).get("choice") == SEND_IT:
+        return None
+    return {"posted": False, "reason": "The user chose not to send it."}
 
 
 async def hand_off(client: OmniClient, args: dict[str, Any]) -> Any:
@@ -1644,66 +2257,6 @@ def _refuse(why: str) -> dict[str, Any]:
     return {"error": f"Could not answer the child's question: {why}.{_REFUSAL_TAIL}"}
 
 
-def _question_key(question: dict[str, Any]) -> str:
-    """The key the web card files an answer under: the question's id, else its text."""
-    qid = question.get("id")
-    return qid if isinstance(qid, str) and qid else str(question.get("question", ""))
-
-
-def _answer_content(
-    questions: list[dict[str, Any]], answers: Any
-) -> tuple[dict[str, Any] | None, str]:
-    """The ``content`` the web card posts for AskUserQuestion answers, or why *answers* is wrong.
-
-    The shape is ``askUserQuestion.ts``'s: a flat ``{question id or text: label | [labels]}``
-    map with every question answered; a multi-select question takes a list.
-    """
-    keys = [_question_key(q) for q in questions]
-    if not isinstance(answers, dict) or not answers:
-        return None, "answers is missing; pass one entry per question, keys " + json.dumps(keys)
-    unknown = [key for key in answers if key not in keys]
-    missing = [key for key in keys if key not in answers]
-    if unknown or missing:
-        return None, f"answers must have exactly the keys {json.dumps(keys)}"
-    content: dict[str, Any] = {}
-    for question, key in zip(questions, keys, strict=True):
-        value = answers[key]
-        if question.get("multiSelect") is True:
-            picked = [value] if isinstance(value, str) else value
-            if (
-                not isinstance(picked, list)
-                or not picked
-                or not all(isinstance(v, str) and v.strip() for v in picked)
-            ):
-                return None, f"the answer to {key!r} must be a non-empty list of strings"
-            content[key] = list(dict.fromkeys(picked))
-        else:
-            if not isinstance(value, str) or not value.strip():
-                return None, f"the answer to {key!r} must be one non-empty string"
-            content[key] = value
-    return content, ""
-
-
-def _plain_question(params: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """The questions of a plain AskUserQuestion prompt, else ``None`` for every other kind.
-
-    A tool permission, plan approval (ExitPlanMode), Codex command and MCP form or write
-    approval carry no ``ask_user_question`` payload, or carry one of their own markers beside it.
-    """
-    payload = params.get("ask_user_question")
-    questions = payload.get("questions") if isinstance(payload, dict) else None
-    if not isinstance(questions, list) or not questions:
-        return None
-    if params.get("exit_plan_mode") or params.get("command"):
-        return None
-    meta = params.get("_meta")
-    if isinstance(meta, dict) and meta.get("codex_approval_kind"):
-        return None
-    if not all(isinstance(q, dict) for q in questions):
-        return None
-    return questions
-
-
 async def answer_child_question(client: OmniClient, args: dict[str, Any]) -> Any:
     """Pass the owner's answer to a family child's AskUserQuestion; refuse every other prompt."""
     # The lead is the calling session itself, never a caller-supplied id.
@@ -1725,7 +2278,7 @@ async def answer_child_question(client: OmniClient, args: dict[str, Any]) -> Any
     session_labels = session.get("labels")
     labels = session_labels if isinstance(session_labels, dict) else {}
     owner = str(labels.get(ORCH_LABEL, "")).strip()
-    if labels.get(FORK_SOURCE_LABEL) or session.get("parent_session_id") or owner != parent:
+    if _is_fork_or_sub(session) or owner != parent:
         return _refuse(f"{child} is not a session {parent} started")
     pending = session.get("pending_elicitations")
     event = next(
@@ -1739,7 +2292,7 @@ async def answer_child_question(client: OmniClient, args: dict[str, Any]) -> Any
     if event is None:
         return {"error": f"Already answered: {elicitation_id} is not pending on {child}."}
     params = event.get("params")
-    questions = _plain_question(params if isinstance(params, dict) else {})
+    questions = plain_question(params if isinstance(params, dict) else {})
     if questions is None:
         return _refuse(
             "only a question the child asked can be relayed, not a tool permission, plan "
@@ -1748,7 +2301,7 @@ async def answer_child_question(client: OmniClient, args: dict[str, Any]) -> Any
     if args.get("cancel") is True:
         body: dict[str, Any] = {"action": "decline"}
     else:
-        content, why = _answer_content(questions, args.get("answers"))
+        content, why = answer_content(questions, args.get("answers"))
         if content is None:
             return {"error": f"Could not answer the child's question: {why}."}
         body = {"action": "accept", "content": content}
@@ -1758,6 +2311,231 @@ async def answer_child_question(client: OmniClient, args: dict[str, Any]) -> Any
     if 200 <= status < 300:
         return {"answered": True, "child_session_id": child, "elicitation_id": elicitation_id}
     return {"error": f"Could not answer the child's question: {_message(status, data)}"}
+
+
+RELAY_THERE = "I will answer it there"
+RELAY_SKIP = "Skip this one (ask me again later)"
+RELAY_STOP = "Stop for now (keep the other {n} for later)"
+RELAY_REASONS = {
+    "tool_permission": "a tool permission",
+    "plan_approval": "a plan approval",
+    "command_approval": "a command approval",
+    "mcp_form": "an MCP form",
+    "multi_select": "a multi-select question",
+    "several_questions": "several questions in one pop-up",
+    "no_options": "a question with no options",
+    "nothing_pending": "nothing any more",
+    "label_not_showable": "an option the pop-up cannot show whole",
+}
+
+
+async def _choose(session: Any, message: str, options: list[str]) -> str | None:
+    """Show *message* with *options* as a pop-up; the pick, or ``None`` on decline or cancel."""
+    schema = {
+        "type": "object",
+        "properties": {"choice": {"type": "string", "title": message, "enum": options}},
+        "required": ["choice"],
+    }
+    result = await session.elicit(message, schema)
+    if result.action != "accept":
+        return None
+    picked = str((result.content or {}).get("choice") or "")
+    return picked if picked in options else None
+
+
+async def relay_question(client: OmniClient, session: Any, args: dict[str, Any]) -> Any:
+    """Walk one waiting session: the server's pop-up, the owner's pick, then deliver by ticket."""
+    session_id = str(args["session_id"])
+    position, total = args.get("position"), args.get("total")
+    if not isinstance(position, int) or not isinstance(total, int):
+        return {"error": "position and total must be whole numbers; nothing was shown."}
+    left = max(total - position, 0)
+    caller = _caller_session()
+    status, mine = await client.call("GET", "/v1/ae/master-chat")
+    registered = mine.get("session_id") if status == 200 and isinstance(mine, dict) else None
+    if not caller or registered != caller:
+        return {
+            "error": "Only the master chat walks the waiting sessions. Ask the owner's master "
+            "chat to do it; nothing was shown."
+        }
+    status, data = await client.call(
+        "POST",
+        "/v1/ae/relay/prepare",
+        json_body={"session_id": session_id, "position": position, "total": total},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return {"error": f"Could not prepare the question: {_message(status, data)}"}
+    url = session_url(client.settings, f"/c/{session_id}")
+    stopped = {"outcome": "stopped", "left": left, "url": url}
+    relayable = data.get("relayable") is True
+    title = str(data.get("title") or session_id)
+    if relayable:
+        message, options = str(data["message"]), [str(o) for o in data["options"]]
+    else:
+        why = RELAY_REASONS.get(str(data.get("reason")), "a prompt that cannot be relayed")
+        options = [RELAY_THERE, RELAY_SKIP, RELAY_STOP.format(n=left)]
+        message = (
+            f"Master chat · question {position} of {total}\n"
+            f"{title} waits on {why}. Open it here: {url or session_id}"
+        )
+    try:
+        picked = await _choose(session, message, options)
+    except Exception as exc:  # noqa: BLE001 (a client without pop-ups gets the error name)
+        return {
+            "error": f"Pop-ups are not available here ({exc.__class__.__name__}). "
+            "Nothing was sent."
+        }
+    if picked is None or picked == options[-1]:
+        return stopped
+    if picked == options[-2]:
+        return {"outcome": "skipped", "title": title, "url": url}
+    if not relayable:
+        return {
+            "outcome": "answer_there",
+            "reason": data.get("reason"),
+            "title": title,
+            "url": url,
+        }
+    # The ticket is in the path and the body is empty: the pick was recorded by the server when
+    # the pop-up resolved, and nothing said here can change it.
+    status, answer = await client.call(
+        "POST", f"/v1/ae/relay/{quote(str(data['ticket']))}/deliver"
+    )
+    if status != 200 or not isinstance(answer, dict):
+        return {"error": f"Not answered: {_message(status, answer)}", "url": url}
+    return answer | {"url": session_url(client.settings, answer.get("path")) or url}
+
+
+#: Pass results after which ``auto-update.sh`` backs off for a while (its FAIL_BACKOFF).
+_BACKOFF_RESULTS = frozenset(
+    {"refused", "busy", "git-failed", "pull-failed", "dump-failed", "host-failed"}
+)
+
+
+#: Pass results that leave the release unable to deploy yet (its image is still building, or
+#: its tag is skipped): no deploy pop-up is offered for it.
+_NOT_READY_RESULTS = frozenset({"waiting", "skipped"})
+
+
+async def _is_master(client: OmniClient) -> bool:
+    """Whether this call comes from the caller's registered master chat."""
+    caller = _caller_session()
+    status, mine = await client.call("GET", "/v1/ae/master-chat")
+    registered = mine.get("session_id") if status == 200 and isinstance(mine, dict) else None
+    return bool(caller) and registered == caller
+
+
+async def _pending_release() -> tuple[str | None, bool]:
+    """``(pending tag, whether the last pass backs off)`` from the host's pass lines."""
+    try:
+        newest, deployed = await asyncio.to_thread(_read_pass_lines, _state_dir())
+    except (OSError, UnicodeDecodeError):
+        return None, True
+    if newest is None:
+        return None, True
+    if newest["result"] in _NOT_READY_RESULTS:
+        return (
+            None,
+            False,
+        )  # the image is still building or the tag was skipped: it cannot deploy yet
+    pending = _deploy_state(newest, deployed)["pending_tag"]
+    return pending, newest["result"] in _BACKOFF_RESULTS
+
+
+async def deploy_now(client: OmniClient, session: Any, args: dict[str, Any]) -> Any:  # noqa: ARG001
+    """Ask the server for a deploy pop-up, show it, and post the ticket on the deploy pick."""
+    if not await _is_master(client):
+        return {
+            "error": "Only the master chat starts a deploy. Ask the owner's master chat; "
+            "nothing was shown."
+        }
+    tag, backoff = await _pending_release()
+    if tag is None:
+        return {
+            "error": "No release is ready to deploy: none is waiting, or its image is still "
+            "building or its tag was skipped (deploy_status shows where it stands)."
+        }
+    for attempt in (1, 2):
+        status, data = await client.call(
+            "POST", "/v1/ae/deploy/now/prepare", json_body={"tag": tag, "backoff": backoff}
+        )
+        if status != 200 or not isinstance(data, dict):
+            return {"error": f"Could not prepare the deploy: {_message(status, data)}"}
+        if data.get("ticket") is not True:
+            return {"outcome": "by_itself", "tag": tag, "message": data.get("message")}
+        options = [str(o) for o in data["options"]]
+        try:
+            picked = await _choose(session, str(data["message"]), options)
+        except Exception as exc:  # noqa: BLE001 (a client without pop-ups gets the error name)
+            return {
+                "error": f"Pop-ups are not available here ({exc.__class__.__name__}). "
+                "Nothing was started."
+            }
+        if picked is None or picked == options[-1]:
+            return {"outcome": "waiting", "tag": tag}
+        # The ticket is in the path and there is no body: the pick was recorded by the server.
+        status, answer = await client.call("POST", f"/v1/ae/deploy/now/{quote(str(data['id']))}")
+        grew = (
+            isinstance(answer, dict)
+            and isinstance(answer.get("error"), dict)
+            and answer["error"].get("busy_grew") is True
+        )
+        if status == 409 and grew and attempt == 1:
+            continue  # more sessions turned busy while the pop-up was open: show the new list
+        if status != 200 or not isinstance(answer, dict):
+            return {"error": f"Not deployed: {_message(status, answer)}"}
+        return {"outcome": "requested"} | answer
+    return {"error": "Not deployed."}  # pragma: no cover (the loop returns on its second pass)
+
+
+_NOT_MASTER_HOLD = (
+    "Only the master chat sets or ends a deploy hold. Ask the owner's master chat; "
+    "nothing was changed."
+)
+
+
+async def deploy_hold(client: OmniClient, session: Any, args: dict[str, Any]) -> Any:
+    """Set a deploy hold, or end one behind the owner's pop-up; the answer is the server's."""
+    action = args.get("action")
+    if action not in ("set", "end"):
+        return {"error": "action is set or end."}
+    if not await _is_master(client):
+        return {"error": _NOT_MASTER_HOLD}
+    if action == "end":
+        return await _end_hold(client, session)
+    hours = args.get("hours")
+    if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= 3:
+        return {"error": "hours must be a whole number from 1 to 3; no hold was set."}
+    status, data = await client.call(
+        "POST", "/v1/ae/deploy/hold", json_body={"hours": hours, "via": "master_chat"}
+    )
+    if status != 200 or not isinstance(data, dict):
+        return {"error": f"The deploy hold was not changed: {_message(status, data)}"}
+    return data
+
+
+async def _end_hold(client: OmniClient, session: Any) -> Any:
+    """Ask the server for the end-the-hold pop-up, show it, post the ticket on the end pick."""
+    status, data = await client.call("POST", "/v1/ae/deploy/hold/end/prepare")
+    if status != 200 or not isinstance(data, dict):
+        return {"error": f"The deploy hold was not changed: {_message(status, data)}"}
+    if data.get("ticket") is not True:
+        return {"outcome": "unchanged", "message": data.get("message")}
+    options = [str(o) for o in data["options"]]
+    try:
+        picked = await _choose(session, str(data["message"]), options)
+    except Exception as exc:  # noqa: BLE001 (a client without pop-ups gets the error name)
+        return {
+            "error": f"Pop-ups are not available here ({exc.__class__.__name__}). "
+            "The hold was not ended."
+        }
+    if picked is None or picked == options[-1]:
+        return {"outcome": "kept"}
+    # The ticket is in the path and there is no body: the pick was recorded by the server.
+    status, answer = await client.call("POST", f"/v1/ae/deploy/hold/end/{quote(str(data['id']))}")
+    if status != 200 or not isinstance(answer, dict):
+        return {"error": f"The hold was not ended: {_message(status, answer)}"}
+    return {"outcome": "ended"} | answer
 
 
 async def schedule_checkin(client: OmniClient, args: dict[str, Any]) -> Any:
@@ -1963,12 +2741,68 @@ async def list_prs(client: OmniClient, args: dict[str, Any]) -> Any:
     }
 
 
-async def ask_user(session: Any, args: dict[str, Any]) -> Any:
+_RELAY_FORBIDDEN = ("`", "$", "|", ";", "&", "<", ">", "\\", "http")
+RELAY_LABEL_CHARS = 80
+_RELAY_REFUSAL = (
+    "A relay option must be a short plain label: at most 80 characters, one line, no command, "
+    'link or code. Offer that choice as "Answer it in chat" instead. No pop-up was shown.'
+)
+
+
+def _relay_label_ok(label: str) -> bool:
+    return (
+        0 < len(label) <= RELAY_LABEL_CHARS
+        and "\n" not in label
+        and "\r" not in label
+        and not any(bad in label.lower() for bad in _RELAY_FORBIDDEN)
+    )
+
+
+def _relay_note(options: list[str], relay: list[str], title: str) -> str:
+    """The pop-up text for a relay ask: every option in order, the relay ones marked.
+
+    A surface that collects no fields (an approve card, the REPL) accepts with the enum value
+    equal to ``allow`` when one is shown, else the first (``build_accept_content_from_schema``,
+    an exact comparison against the shown labels, where the first carries "(Recommended)"), so
+    when that pick is a relay option the text says approving without choosing sends it.
+    """
+    lines = [
+        f'{n}. {option} (sent to the session "{title}", exactly these words)'
+        if option in relay
+        else f"{n}. {option}"
+        for n, option in enumerate(options, 1)
+    ]
+    note = "\n\nOptions:\n" + "\n".join(lines)
+    blind = "allow" if "allow" in options[1:] else options[0]
+    if blind in relay:
+        note += f'\n\nApproving without choosing sends "{blind}" to the session "{title}".'
+    return note
+
+
+async def ask_user(client: OmniClient, session: Any, args: dict[str, Any]) -> Any:
     question = " ".join(str(args.get("question") or "").split())
     options = [" ".join(str(option).split()) for option in args.get("options") or []]
     options = [option for option in options if option]
     if not question or not 2 <= len(options) <= 4:
         return {"error": "ask_user needs a question and two to four options"}
+    relay_to = str(args.get("relay_to") or "").strip()
+    relay_raw = [str(option) for option in args.get("relay_options") or []]
+    relay = [" ".join(option.split()) for option in relay_raw]
+    target_title = ""
+    if relay_to or relay:
+        if not relay_to or not relay or not set(relay) <= set(options):
+            return {
+                "error": "relay_to and relay_options go together, and each relay option "
+                "must also be in options."
+            }
+        if not all(_relay_label_ok(label) for label in relay_raw):
+            return {"error": _RELAY_REFUSAL}
+        relay_to = await follow_handoff(client, relay_to)
+        row = await _read_session(client, relay_to)
+        if row is None:
+            return {"error": f"Could not read session {relay_to}; no pop-up was shown."}
+        target_title = _clean_title(str(row.get("title") or "")) or relay_to
+        question += _relay_note(options, relay, target_title)
     shown = [f"{options[0]} (Recommended)", *options[1:]]
     schema = {
         "type": "object",
@@ -1994,7 +2828,25 @@ async def ask_user(session: Any, args: dict[str, Any]) -> Any:
     picked = str((result.content or {}).get("choice") or "")
     if picked in shown:
         picked = options[shown.index(picked)]
-    return {"answer": picked, "action": "accept", "recommended": picked == options[0]}
+    answer: dict[str, Any] = {
+        "answer": picked,
+        "action": "accept",
+        "recommended": picked == options[0],
+    }
+    if relay_to and picked in relay:
+        sent = await post_message(
+            client, session, {"session_id": relay_to, "text": picked}, confirmed=True
+        )
+        answer["relayed"] = (
+            {
+                "session_id": sent["session_id"],
+                "title": sent["title"],
+                "delivered": sent["delivered"],
+            }
+            if sent.get("posted")
+            else {"session_id": relay_to, "title": target_title, "error": sent.get("error")}
+        )
+    return answer
 
 
 async def set_session_model(client: OmniClient, session: Any, args: dict[str, Any]) -> Any:
@@ -2024,7 +2876,7 @@ async def set_session_model(client: OmniClient, session: Any, args: dict[str, An
     options = list(data.get("options") or [])
     if len(options) < 2:
         return data | {"instruction": "Ask the user in chat whether to make this change."}
-    asked = await ask_user(session, {"question": data.get("question"), "options": options})
+    asked = await ask_user(client, session, {"question": data.get("question"), "options": options})
     if "reason" in asked:
         # No pop-ups on this client: hand the question back for the chat.
         return data | {
@@ -2146,10 +2998,11 @@ HANDLERS = {
     "list_lists": list_lists,
     "cancel_task": cancel_task,
     "omni_capacity": omni_capacity,
+    "your_move": your_move,
+    "deploy_status": deploy_status,
     "omni_set_status": omni_set_status,
     "omni_transcript": omni_transcript,
     "create_session": create_session,
-    "post_message": post_message,
     "hand_off": hand_off,
     "answer_child_question": answer_child_question,
     "schedule_checkin": schedule_checkin,
@@ -2160,10 +3013,18 @@ HANDLERS = {
     "preset_insights_read": preset_insights_read,
     "submit_preset_suggestions": submit_preset_suggestions,
 }
-# Tools that talk to the owner through the MCP session, not the server.
-SESSION_HANDLERS = {"ask_user": ask_user}
+# Tools that talk to the owner through the MCP session alone (none now: ask_user reads the
+# server to name a relay target, and post_message to confirm one).
+SESSION_HANDLERS: dict[str, Any] = {}
 # Tools that need both: the server for the change and the MCP session to ask the owner.
-CLIENT_SESSION_HANDLERS = {"set_session_model": set_session_model}
+CLIENT_SESSION_HANDLERS = {
+    "set_session_model": set_session_model,
+    "relay_question": relay_question,
+    "deploy_now": deploy_now,
+    "deploy_hold": deploy_hold,
+    "ask_user": ask_user,
+    "post_message": post_message,
+}
 
 
 #: Tools that exist only while the Decision-1 judge model is available to the caller.

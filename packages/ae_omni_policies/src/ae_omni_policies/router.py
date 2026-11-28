@@ -46,6 +46,9 @@ on a running Fabric capacity, with a task-store alarm when one is crossed.
 (:mod:`ae_omni_policies.attention`): the Needs you list across the cards (Git repos and Box
 health in phase 1), per-person dismissals, and a Review chat on one item. Admins see every
 source, box admins Box health only; an id outside the caller's sources is a 404.
+2026-11-27 added ``POST /approval-summary`` and ``GET /approval-summary/health``
+(:mod:`ae_omni_policies.approval_summary`): one plain-English sentence for an approval card, made
+by Haiku in a host service the server reaches over a Unix socket; signed in, 503 when not set up.
 2026-11-09 added ``GET /tts/voices`` and ``POST /tts`` (:mod:`ae_omni_policies.tts`): natural
 voices for Speak replies through Azure Speech, one sentence to mp3, signed in, rate limited.
 2026-11-16 added ``POST /voice-log`` (:mod:`ae_omni_policies.voice_log`): the browser's voice event
@@ -100,7 +103,7 @@ and pinned to the head SHA the card showed.
 
 2026-09-24 added ``GET /your-move`` (:mod:`ae_omni_policies.your_move`): one
 payload of everything waiting on the owner (sessions that need them, lot items due,
-the steward's latest brief, pull requests), each source isolated.
+the stopped sessions, pull requests), each source isolated.
 
 2026-09-24 (plan limits) added ``GET /limits`` and ``POST /limits/{harness}``:
 the box host's relay posts the newest Claude Code and Codex subscription
@@ -203,6 +206,7 @@ from ae_omni_policies import (
     __version__,
     admin_cards,
     agent_judge,
+    approval_summary,
     attention,
     attention_assign,
     attention_dismissals,
@@ -223,6 +227,8 @@ from ae_omni_policies import (
     decision_report,
     decision_status,
     deploy_hold,
+    deploy_now,
+    deploy_wrapup,
     escalation,
     fabric,
     family_cost,
@@ -230,15 +236,21 @@ from ae_omni_policies import (
     git_personal,
     git_tokens,
     github,
+    hold_end,
     home_security,
     host_relink,
     labels,
     lead_handoff,
     limits,
+    master_alerts,
+    master_chat,
+    master_notes,
+    master_seen,
     merge_watch,
     model_log,
     model_watch,
     newer_models,
+    owner_confirm,
     pr_compliance,
     pr_deploy,
     preset_log,
@@ -247,6 +259,7 @@ from ae_omni_policies import (
     preset_stats,
     preset_suggestions,
     prs,
+    relay,
     release,
     role_prefs,
     secret_alerts,
@@ -418,6 +431,26 @@ class GateReply(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     route: GateRoute
+
+
+class RelayPrepare(BaseModel):
+    """``POST /v1/ae/relay/prepare``: which waiting session, and where it sits in the walk."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=200)
+    position: int = Field(ge=1, le=relay.MAX_TOTAL)
+    total: int = Field(ge=1, le=relay.MAX_TOTAL)
+
+
+class DeployNowPrepare(BaseModel):
+    """``POST /v1/ae/deploy/now/prepare``: the tag, and whether a failure backoff may apply."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag: str = Field(min_length=1, max_length=60)
+    #: Read on the host by the connector; ``True`` (the default) opens a ticket.
+    backoff: bool = True
 
 
 class LinkRequest(BaseModel):
@@ -740,7 +773,7 @@ async def capacity(
     now = time.time()
     # The clock, in the zone resurface dates are reckoned in, so a scheduled
     # agent can say which lot items resurface today without guessing the date
-    # (the steward, Phase 5, 2026-09-23).
+    # (the scheduled agents, Phase 5, 2026-09-23).
     settings = Settings.from_env()
     local_now = datetime.fromtimestamp(now, ZoneInfo(settings.tz))
     summaries = sorted(
@@ -756,6 +789,8 @@ async def capacity(
         "unlabelled_running": [],
     }
     for item in summaries:
+        if master_chat.is_master(item.id):
+            continue  # the master chat holds no slot and is no part of the box's capacity
         if item.status == labels.WORKING:
             held = not (item.blocked or item.failed)
             row = item.as_dict() | {
@@ -903,6 +938,49 @@ async def tts_speak(
     return Response(content=audio, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
+class ApprovalSummaryRequest(BaseModel):
+    """A card's tool name, its derived line and its scrubbed argument preview."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool: str
+    line: str
+    args: str
+
+
+@router.get("/approval-summary/health", response_model=None)
+async def approval_summary_health() -> dict[str, bool]:
+    """Whether the host summary service answers."""
+    return {"available": await approval_summary.available()}
+
+
+@router.post(
+    "/approval-summary",
+    response_model=None,
+    dependencies=[Depends(require_json_content_type), Depends(require_trusted_origin)],
+)
+async def approval_summary_make(
+    body: ApprovalSummaryRequest,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> JSONResponse:
+    """One plain-English sentence for an approval card. Signed in only; never echoes the input."""
+    if (
+        len(body.tool) > approval_summary.MAX_TOOL
+        or len(body.line) > approval_summary.MAX_LINE
+        or len(body.args) > approval_summary.MAX_ARGS
+        or not (body.tool.strip() or body.line.strip())
+    ):
+        return JSONResponse(status_code=422, content={"error": "Summary request is too long."})
+    if approval_summary.socket_path() is None:
+        return JSONResponse(status_code=503, content={"error": "AI summaries are not set up."})
+    if (refusal := approval_summary.take_call(user)) is not None:
+        return JSONResponse(status_code=429, content={"error": refusal})
+    try:
+        text = await approval_summary.summarize(body.tool, body.line, body.args)
+    except approval_summary.SummaryUnavailable as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    return JSONResponse(content={"text": text}, headers={"Cache-Control": "no-store"})
+
+
 @router.post(
     "/voice-log",
     response_model=None,
@@ -974,23 +1052,58 @@ async def deploy_hold_set(
     body: deploy_hold.HoldRequest,
     user: Annotated[str | None, Depends(require_ae_user)],
 ) -> dict[str, Any] | JSONResponse:
-    """Hold deploys for ``hours`` (1 to 3) from now, replacing any hold; admins only."""
+    """Hold deploys for ``hours`` (1 to 3) from now, replacing any hold; admins only.
+
+    With ``"via": "master_chat"`` (2026-11-27) the caller needs a registered master chat and a
+    hold that already runs past the asked time is left as it is (answered ``changed`` false);
+    a replaced hold that still ran is remembered in the new one's ``covers``.
+    """
     if (refused := await _admin_only(request, user, "hold deploys")) is not None:
         return refused
     who = (user or "").strip() or "local"
+    via_master = body.via == deploy_hold.VIA_MASTER
+    if via_master and await _find_master(user) is None:
+        return _error(409, ErrorCode.CONFLICT, _NO_MASTER_FOR_HOLD)
     try:
-        hold = await asyncio.to_thread(deploy_hold.store().set, body.hours, who)
+        if via_master:
+            hold, running = await asyncio.to_thread(
+                deploy_hold.store().set_via_master, body.hours, who
+            )
+        else:
+            hold, running = await asyncio.to_thread(deploy_hold.store().set, body.hours, who), None
     except deploy_hold.DeployHoldSaveError as exc:
         _logger.warning("deploy hold for %sh by %s not saved: %s", body.hours, who, exc)
         return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+    if hold is None:
+        assert running is not None
+        return {
+            **deploy_hold.view(deploy_hold.Reading(running)).model_dump(),
+            "changed": False,
+            "message": f"A hold set by {running.set_by} already runs until "
+            f"{deploy_hold.clock(running.until)}, past the time asked; nothing changed.",
+        }
     # hold.set_by is what the store kept, so the log names the stored user.
     _logger.info(
-        "deploy hold set for %sh until %s by %s",
+        "deploy hold set for %sh until %s by %s%s",
         body.hours,
         deploy_hold.clock(hold.until),
         hold.set_by,
+        " via the master chat" if via_master else "",
     )
-    return deploy_hold.view(deploy_hold.Reading(hold)).model_dump()
+    answer = deploy_hold.view(deploy_hold.Reading(hold)).model_dump()
+    if not via_master:
+        return answer
+    covered = (
+        f" It covers the hold set by {hold.covers.by} until "
+        f"{deploy_hold.clock(hold.covers.until)}; ending this one puts that hold back."
+        if hold.covers is not None
+        else ""
+    )
+    return {
+        **answer,
+        "changed": True,
+        "message": f"Deploys are held until {deploy_hold.clock(hold.until)}.{covered}",
+    }
 
 
 @router.post(
@@ -1002,10 +1115,16 @@ async def deploy_hold_resume(
     request: Request,
     user: Annotated[str | None, Depends(require_ae_user)],
 ) -> dict[str, Any] | JSONResponse:
-    """End the deploy hold now; idempotent, any body is ignored; admins only."""
+    """End the deploy hold now; idempotent, any body is ignored; admins only.
+
+    A body ``{"via": "master_chat"}`` is refused (2026-11-28): the master chat ends a hold
+    through ``POST /deploy/hold/end/prepare`` and the ticket, which needs the owner's click.
+    """
     if (refused := await _admin_only(request, user, "resume deploys")) is not None:
         return refused
     who = (user or "").strip() or "local"
+    if await _asks_master_chat(request):
+        return _error(409, ErrorCode.CONFLICT, _RESUME_VIA_REFUSAL)
     try:
         before = await asyncio.to_thread(deploy_hold.store().clear)
     except deploy_hold.DeployHoldSaveError as exc:
@@ -1018,6 +1137,183 @@ async def deploy_hold_resume(
     )
     _logger.info("deploy hold cleared by %s (%s)", who, was)
     return deploy_hold.view(deploy_hold.Reading(None)).model_dump()
+
+
+_NO_MASTER_FOR_HOLD = (
+    "Holding deploys from the master chat needs a master chat. Open it from the sidebar first."
+)
+
+
+async def _asks_master_chat(request: Request) -> bool:
+    """Whether the body is a JSON object with ``via`` set to ``master_chat`` (else any body is
+    ignored, as before)."""
+    try:
+        raw = json.loads(await request.body() or b"null")
+    except ValueError:
+        return False
+    return isinstance(raw, dict) and raw.get("via") == deploy_hold.VIA_MASTER
+
+
+_RESUME_VIA_REFUSAL = (
+    "A hold is ended from the master chat through its pop-up, where you click to confirm: "
+    "ask the master chat to end the hold. This route ends a hold only without 'via'."
+)
+
+
+@router.post(
+    "/deploy/hold/end/prepare",
+    response_model=None,
+    dependencies=[Depends(require_trusted_origin)],  # no body: the caller is the signed-in user
+)
+async def deploy_hold_end_prepare(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Open a ticket to end the caller's master chat hold; see :mod:`ae_omni_policies.hold_end`.
+
+    Admin only. The master chat comes from the registry by the signed-in user.
+    """
+    if (refused := await _admin_only(request, user, "end the deploy hold")) is not None:
+        return refused
+    status, answer = await asyncio.to_thread(
+        hold_end.prepare,
+        _master_key(user),
+        _acl_user(user),
+        _permission_store(),
+        (user or "").strip() or "local",
+    )
+    return answer if status == 200 else _relay_refusal(status, answer)
+
+
+@router.post(
+    "/deploy/hold/end/{ticket}",
+    response_model=None,
+    dependencies=[Depends(require_trusted_origin)],  # no body: the ticket is the whole request
+)
+async def deploy_hold_end_confirm(
+    request: Request, ticket: str, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """End the hold against the pick the server recorded; takes the ticket only."""
+    if (refused := await _admin_only(request, user, "end the deploy hold")) is not None:
+        return refused
+    who = (user or "").strip() or "local"
+    try:
+        status, answer = await asyncio.to_thread(
+            hold_end.confirm,
+            _master_key(user),
+            _acl_user(user),
+            _permission_store(),
+            ticket,
+            who,
+        )
+    except deploy_hold.DeployHoldSaveError as exc:
+        _logger.warning("deploy hold not ended for %s: %s", who, exc)
+        return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+    if status == 200:
+        _logger.info("deploy hold ended from the master chat by %s", who)
+        return answer
+    return _relay_refusal(status, answer)
+
+
+@router.post(
+    "/deploy/now/prepare",
+    response_model=None,
+    dependencies=[Depends(require_json_content_type), Depends(require_trusted_origin)],
+)
+async def deploy_now_prepare(
+    request: Request,
+    body: DeployNowPrepare,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """Open a deploy ticket for the caller's master chat; see :mod:`ae_omni_policies.deploy_now`.
+
+    Admin only, like the hold. The master chat comes from the registry by the signed-in user,
+    never from the body.
+    """
+    if (refused := await _admin_only(request, user, "deploy now")) is not None:
+        return refused
+    status, answer = await asyncio.to_thread(
+        deploy_now.prepare,
+        _master_key(user),
+        _acl_user(user),
+        _permission_store(),
+        body.tag,
+        body.backoff,
+    )
+    return answer if status == 200 else _relay_refusal(status, answer)
+
+
+@router.post(
+    "/deploy/now/{ticket}",
+    response_model=None,
+    dependencies=[Depends(require_trusted_origin)],  # no body: the ticket is the whole request
+)
+async def deploy_now_confirm(
+    request: Request, ticket: str, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Ask the next pass to deploy, against the pick the server recorded; takes the ticket only.
+
+    Refuses (409, a plain sentence) unless every check in :func:`deploy_now.confirm` holds.
+    """
+    if (refused := await _admin_only(request, user, "deploy now")) is not None:
+        return refused
+    who = (user or "").strip() or "local"
+    status, answer = await asyncio.to_thread(
+        deploy_now.confirm,
+        _master_key(user),
+        _acl_user(user),
+        _permission_store(),
+        ticket,
+        who,
+    )
+    if status == 200:
+        _logger.info("deploy of %s requested from the master chat by %s", answer["tag"], who)
+        return answer
+    return (
+        _relay_refusal(status, answer)
+        if "busy_grew" not in answer
+        else _error(409, ErrorCode.CONFLICT, str(answer["message"]), busy_grew=True)
+    )
+
+
+@router.get("/deploy/now")
+async def deploy_now_view(
+    user: Annotated[str | None, Depends(require_ae_user)],  # noqa: ARG001 (the caller check)
+) -> dict[str, Any]:
+    """The deploy request's state: none, pending, taken, expired or held (the hold wins)."""
+    return await asyncio.to_thread(deploy_now.view)
+
+
+#: Characters of a session title the wrap-up read returns.
+_WRAPUP_TITLE_CAP = 80
+
+
+@router.get("/deploy/wrapup")
+async def deploy_wrapup_view(
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any]:
+    """The wrap-up call before a deploy: its state, deadline and who was told, by title.
+
+    Only sessions the caller may open are listed, with whether each has stopped
+    (:mod:`ae_omni_policies.deploy_wrapup`). A control file that cannot be read answers
+    state ``none``.
+    """
+    try:
+        control = await asyncio.to_thread(deploy_wrapup.read_control)
+    except ValueError:
+        control = None
+    if control is None:
+        return deploy_wrapup.view(None, {}, {})
+    told = await asyncio.to_thread(deploy_wrapup.read_told, control)
+    rows = await asyncio.to_thread(lambda: sessions.list_top_level(accessible_by=_acl_user(user)))
+    titles = {
+        row.id: (
+            labels.clip(sessions.display_title(row), _WRAPUP_TITLE_CAP),
+            deploy_wrapup.session_state(row) != "busy",
+        )
+        for row in rows
+        if row.id in told
+    }
+    return deploy_wrapup.view(control, told, titles)
 
 
 async def _box_host(request: Request) -> tuple[dict[str, Any] | None, str | None]:
@@ -1385,6 +1681,8 @@ async def box_health_cleanup_result(
     return {"kept": True}
 
 
+# Held until done: asyncio keeps only a weak reference to a created task.
+_GIT_REFRESH_TASKS: set[asyncio.Task[Any]] = set()
 # A task created with asyncio.create_task is only weakly held; keep it until done.
 _alert_runs: set[asyncio.Task[Any]] = set()
 
@@ -2626,7 +2924,7 @@ async def your_move_view(
 
     Always a 200: a source that fails carries its own ``ok: false`` and error,
     so the page renders the rest. ``fresh=true`` skips the few-second cache.
-    Sessions are those the caller may open, the steward brief the caller's own
+    Sessions are those the caller may open, the stopped sessions the caller's own
     (2026-10-21, audit A2). A non-admin gets no due lot items and no pull requests
     (2026-10-28): both come from the server's own task-store and GitHub credentials.
     """
@@ -3141,6 +3439,260 @@ async def resume_session(
         "labels": session_labels,
         **carry,
     }
+
+
+# ── the master chat (2026-11-27) ─────────────────────────────────────────
+
+MASTER_AGENT = "orchestrator"
+MASTER_TITLE = "Master chat"
+# Added to the answer of a create_session made from the master chat (it leads no family).
+MASTER_STANDALONE_NOTE = (
+    "This session started as a chat of its own, because the master chat leads no family. "
+    "Give the user its link; it does not report back here."
+)
+CODE_MASTER_NO_TARGET = "master_chat_no_target"
+CODE_MASTER_NOT_CREATED = "master_chat_not_created"
+# One server process runs (omnigent's cli.py builds a single uvicorn.Config with no workers),
+# so a lock per caller is enough to keep two clicks from creating two sessions.
+_MASTER_LOCKS: dict[str, asyncio.Lock] = {}
+# The GET answer per caller, kept this long (the sidebar polls; a POST that creates drops it).
+MASTER_VIEW_TTL_S = 5.0
+_MASTER_VIEW: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def reset_master_chat_view() -> None:
+    """Drop the cached GET answers and the per-caller locks (tests)."""
+    _MASTER_VIEW.clear()
+    _MASTER_LOCKS.clear()
+
+
+def _master_key(user: str | None) -> str:
+    return _acl_user(user) or master_chat.SINGLE_USER_KEY
+
+
+def _master_session_ok(who: str | None, session_id: str) -> bool:
+    """Whether *session_id* may be *who*'s master chat: it exists, is open and top level, and
+    *who* owns it.
+
+    Ownership is the permission store's own grant (the creator is granted owner when the
+    session is created: ``upstream/omnigent/server/routes/sessions/routes_core.py:891``), read
+    directly. ``check_session_access`` and ``_may_write_session`` pass an admin through, so
+    neither can say whether a session is the admin's own. A single-user runtime has no owners.
+    """
+    conv = get_conversation_store().get_conversation(session_id)
+    if conv is None or conv.archived or not sessions.is_top_level(conv):
+        return False
+    if who is None:
+        return True
+    from omnigent.server.auth import LEVEL_OWNER
+
+    store = _permission_store()
+    if store is None:
+        return False
+    grant = store.get(who, session_id)
+    return grant is not None and grant.level >= LEVEL_OWNER
+
+
+async def _find_master(user: str | None) -> str | None:
+    """The caller's registered master chat id when it still qualifies, else ``None``.
+
+    An id that no longer qualifies (deleted, archived, not top level, no longer the caller's)
+    is dropped from the registry. Only :func:`master_chat_open` ever sets one.
+    """
+    who = _acl_user(user)
+    key = _master_key(user)
+    registry = master_chat.store()
+    session_id = await asyncio.to_thread(lambda: registry.get(key, multi_user=who is not None))
+    if session_id is None:
+        return None
+    if await asyncio.to_thread(_master_session_ok, who, session_id):
+        return session_id
+    await asyncio.to_thread(registry.clear, key)
+    return None
+
+
+def _relay_refusal(status: int, body: dict[str, Any]) -> JSONResponse:
+    code = {400: ErrorCode.INVALID_INPUT, 403: ErrorCode.FORBIDDEN, 404: ErrorCode.NOT_FOUND}
+    return _error(status, code.get(status, ErrorCode.CONFLICT), str(body["message"]))
+
+
+@router.post(
+    "/relay/prepare",
+    response_model=None,
+    dependencies=[Depends(require_json_content_type), Depends(require_trusted_origin)],
+)
+async def relay_prepare(
+    body: RelayPrepare, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Open a ticket for one waiting session's question; see :mod:`ae_omni_policies.relay`.
+
+    The caller's master chat comes from the registry by the signed-in user, never from the
+    body. Answers ``{"relayable": true, "ticket", "message", "options"}``, or ``{"relayable":
+    false, "reason", "title", "path"}`` for a prompt the owner answers in the session itself.
+    """
+    status, answer = await asyncio.to_thread(
+        relay.prepare,
+        _master_key(user),
+        _acl_user(user),
+        _permission_store(),
+        body.session_id,
+        body.position,
+        body.total,
+    )
+    return answer if status == 200 else _relay_refusal(status, answer)
+
+
+@router.post(
+    "/relay/{ticket}/deliver",
+    response_model=None,
+    dependencies=[Depends(require_trusted_origin)],  # no body: the ticket is the whole request
+)
+async def relay_deliver(
+    request: Request, ticket: str, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Put the pick the server recorded into the session's waiting pop-up.
+
+    Takes the ticket and nothing else: the pick was recorded when the owner clicked it in his
+    master chat. Refuses (409) without a recorded pick, with a used, closed or expired ticket,
+    or after the master chat changed; answers ``{"stale"}`` when the question was answered in
+    its own chat or is a different one now.
+    """
+
+    async def resolve(target: str, elicitation_id: str, body: dict[str, Any]) -> tuple[int, str]:
+        response = await _loopback_post(
+            request, f"/v1/sessions/{target}/elicitations/{elicitation_id}/resolve", body
+        )
+        return response.status_code, response.text
+
+    try:
+        status, answer = await relay.deliver(
+            _master_key(user), _acl_user(user), _permission_store(), ticket, resolve
+        )
+    except httpx.HTTPError as exc:
+        reason = _transport_failure(exc, "answering the session's pop-up")
+        return _error(502, ErrorCode.CONFLICT, f"The answer was not delivered: {reason}.")
+    return answer if status == 200 else _relay_refusal(status, answer)
+
+
+@router.get("/master-chat")
+async def master_chat_view(
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any]:
+    """The owner's master chat id and how many sessions wait on the owner (the sidebar row).
+
+    ``waiting`` comes from the same function the your-move route uses for its sessions part
+    (:func:`your_move.sessions_source`), and is ``None`` when that read fails. The page polls
+    this route, so it reads neither the task list nor the pull requests.
+    """
+    key = _master_key(user)
+    now = time.time()
+    cached = _MASTER_VIEW.get(key)
+    if cached is not None and now - cached[0] < MASTER_VIEW_TTL_S:
+        return cached[1]
+    session_id = await _find_master(user)
+    waiting: int | None
+    try:
+        part = await your_move.sessions_source(now, _acl_user(user))
+        waiting = len(part["items"])
+    except Exception:  # noqa: BLE001 (the row still renders without a count)
+        _logger.warning("master chat: counting waiting sessions failed", exc_info=True)
+        waiting = None
+    try:
+        unseen = await asyncio.to_thread(master_alerts.unseen, key)
+    except Exception:  # noqa: BLE001 (no dot is better than no row)
+        _logger.warning("master chat: reading whether a note is unseen failed", exc_info=True)
+        unseen = False
+    answer = {"session_id": session_id, "waiting": waiting, "unseen": unseen}
+    _MASTER_VIEW[key] = (now, answer)
+    return answer
+
+
+@router.post(
+    "/master-chat/seen",
+    dependencies=[Depends(require_trusted_origin)],  # no body, so no content type to check
+)
+async def master_chat_seen(
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, bool]:
+    """Record that the caller opened their master chat now, which clears the red dot.
+
+    The only writer of the seen file (:mod:`ae_omni_policies.master_seen`). The caller's cached
+    ``GET`` answer is dropped so the next read already says ``unseen: false``.
+    """
+    key = _master_key(user)
+    await asyncio.to_thread(master_seen.store().mark, key)
+    _MASTER_VIEW.pop(key, None)
+    return {"unseen": False}
+
+
+@router.post(
+    "/master-chat",
+    response_model=None,
+    dependencies=[Depends(require_trusted_origin)],  # no body, so no content type to check
+)
+async def master_chat_open(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Find the caller's master chat, or create it (agent ``orchestrator``, title "Master chat").
+
+    The only writer of the registry. Host and workspace are chosen as :func:`resume_session`
+    chooses them. A second call finds the session the first made. Answers
+    ``{"session_id", "created"}``.
+    """
+    key = _master_key(user)
+    async with _MASTER_LOCKS.setdefault(key, asyncio.Lock()):
+        existing = await _find_master(
+            user
+        )  # looked again: the lock may have queued behind a create
+        if existing is not None:
+            return {"session_id": existing, "created": False}
+        try:
+            agent = await _resume_agent(request, MASTER_AGENT)
+            host = await _resume_host(request)
+            workspace = await _resume_workspace(request, str(host["host_id"]))
+        except _NoTarget as exc:
+            return _error(
+                503,
+                CODE_MASTER_NO_TARGET,
+                f"No master chat was started: {exc}. Start the host service on the box, "
+                "then click Master chat again.",
+            )
+        except httpx.HTTPError as exc:
+            reason = _transport_failure(exc, "finding an agent, host and workspace")
+            return _error(
+                503,
+                CODE_MASTER_NO_TARGET,
+                f"No master chat was started: {reason}. Start the host service on the box, "
+                "then click Master chat again.",
+            )
+        create = {
+            "agent_id": agent["id"],
+            "host_id": host["host_id"],
+            "workspace": workspace,
+            "title": MASTER_TITLE,
+        }
+        try:
+            created = await _loopback(request, "POST", "/v1/sessions", create)
+        except httpx.HTTPError as exc:
+            reason = _transport_failure(exc, "creating the session")
+            return _error(
+                502,
+                CODE_MASTER_NOT_CREATED,
+                f"Creating the master chat failed: {reason}. Check that the server is up, "
+                "then click Master chat again.",
+            )
+        snapshot = _json_or_none(created)
+        session_id = snapshot.get("id") if isinstance(snapshot, dict) else None
+        if created.status_code >= 300 or not isinstance(session_id, str):
+            return _error(
+                502,
+                CODE_MASTER_NOT_CREATED,
+                f"Creating the master chat failed: {created.status_code} {created.text[:200]}. "
+                "Check the server log, then click Master chat again.",
+            )
+        await asyncio.to_thread(master_chat.store().set, key, session_id)
+        _MASTER_VIEW.pop(key, None)
+        return {"session_id": session_id, "created": True}
 
 
 # ── sessions the orchestrator starts ─────────────────────────────────────
@@ -4188,10 +4740,16 @@ async def _start_session(
     # (2026-10-28): a guessed key must not return another user's session.
     mine = await _own_session_ids(_acl_user(user))
     visible = rows if mine is None else [row for row in rows if row.id in mine]
+    # The master chat leads no family (2026-11-27): a create from it starts a chat of its own.
+    # Flipped before the key is made, so a retry with the same key finds the live session.
+    from_master = master_chat.is_master(body.orchestrator)
+    if from_master:
+        body = body.model_copy(update={"standalone": True})
+    note = {"note": MASTER_STANDALONE_NOTE} if from_master else {}
     key = _session_key(body)
     live = _live_session(visible, labels.ORCH_KEY, key)
     if live is not None:
-        return _existing(live) | {"key": key}
+        return _existing(live) | {"key": key} | note
     parent = labels.orch_parent({labels.ORCH: body.orchestrator} if body.orchestrator else None)
     # A family rides in its lead's slot, so only a session the caller owns can lead it.
     if parent is not None and not await _may_write_session(user, parent):
@@ -4305,7 +4863,7 @@ async def _start_session(
             limit=limit,
         )
     try:
-        return await _create_briefed(
+        created = await _create_briefed(
             request,
             body,
             key,
@@ -4316,6 +4874,7 @@ async def _start_session(
             account_from=handoff_from,
             extra_labels=extra_labels,
         )
+        return created | note if isinstance(created, dict) else created
     finally:
         slot_cap.release(hold)
 
@@ -5316,6 +5875,11 @@ async def merge_pull_request(
             return _error(502, prs.CODE_GITHUB_FAILED, str(exc))
     prs.forget(full, number)
     your_move.reset_cache()
+    if outcome.merged:
+        # Needs you reads the held Git lists; reread them so the merged card leaves (2026-11-24).
+        task = asyncio.create_task(git_center.refresh_now(user or RESERVED_USER_LOCAL))
+        _GIT_REFRESH_TASKS.add(task)
+        task.add_done_callback(_GIT_REFRESH_TASKS.discard)
     if not outcome.merged:
         hint = f"; {prs.MERGE_SCOPES_HINT}" if outcome.status in (403, 404) else ""
         code = 409 if outcome.status in (405, 409, 422) else 502
@@ -7056,13 +7620,19 @@ async def _attention_working(user: str | None) -> dict[str, dict[str, Any]]:
 
 @router.get("/attention", response_model=None)
 async def attention_list(
-    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    fresh: Annotated[bool, Query()] = False,
 ) -> dict[str, Any] | JSONResponse:
     """Everything that needs the caller, across the cards they may see (admins; box admins).
 
     Reads caches only. A caller who may see no source gets an empty list and nothing is read.
+    ``fresh=true`` (the panel's refresh icon) first rereads the Git lists the caller may see, so
+    a pull request merged or closed elsewhere drops off (2026-11-24).
     """
     login, sources, can_chat = await _attention_viewer(request, user)
+    if fresh and ("git" in sources or "git-mine" in sources):
+        await git_center.refresh_now(login, company="git" in sources, mine="git-mine" in sources)
     held = await _attention_working(user) if sources else {}
     now = datetime.now(UTC)
     rules = _assign_rules(request, user, can_chat)
@@ -8334,6 +8904,9 @@ DEBUG_ROUTERS: list[tuple[APIRouter, str, list[str]]] = [
     # No routes: included for its lifespan, which wakes an idle lead
     # when its child's prompt is answered (2026-10-28).
     (child_wake.lifespan_router, "", ["ae"]),
+    # No routes: records the owner's pick on a master chat pop-up, the proof a relayed answer
+    # was his own click (2026-11-27).
+    (owner_confirm.lifespan_router, "", ["ae"]),
     # No routes: keeps a Stop's background shell count as a label, and posts the note
     # auto-resume sends when a host restart killed those shells (2026-11-23).
     (background_shells.lifespan_router, "", ["ae"]),
@@ -8351,6 +8924,11 @@ DEBUG_ROUTERS: list[tuple[APIRouter, str, list[str]]] = [
     (lead_handoff.lifespan_router, "", ["ae"]),
     # No routes: sums each family's spend every 15 minutes for the Family cost card (2026-10-29).
     (family_cost.lifespan_router, "", ["ae"]),
+    # No routes: tells working native sessions about a coming deploy and wakes the ones that
+    # stopped for it afterwards (2026-11-27).
+    (deploy_wrapup.lifespan_router, "", ["ae"]),
+    # No routes: posts the morning brief prompt into each master chat on weekdays (2026-11-28).
+    (master_notes.lifespan_router, "", ["ae"]),
 ]
 
 __all__ = [

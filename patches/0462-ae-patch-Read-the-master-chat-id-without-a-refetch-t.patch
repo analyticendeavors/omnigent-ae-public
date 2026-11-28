@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:07:06 -0800
+Subject: [PATCH 462/465] [ae-patch] Read the master chat id without a refetch
+ timer and show an archived master chat as an ordinary row.
+
+---
+ web/src/lib/aeMasterChat.test.tsx | 64 +++++++++++++++++++++++++++++++
+ web/src/lib/aeMasterChat.ts       | 26 +++++++++++--
+ web/src/shell/Sidebar.tsx         |  6 +--
+ 3 files changed, 90 insertions(+), 6 deletions(-)
+ create mode 100644 web/src/lib/aeMasterChat.test.tsx
+
+diff --git a/web/src/lib/aeMasterChat.test.tsx b/web/src/lib/aeMasterChat.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3113234da424b5d2aca7440db149e18724ba7b52
+--- /dev/null
++++ b/web/src/lib/aeMasterChat.test.tsx
+@@ -0,0 +1,64 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, render } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
++
++import { AeMasterChatRow } from "@/components/AeMasterChatRow";
++import { isAeMasterChat, useAeMasterChatId } from "./aeMasterChat";
++
++function IdReader() {
++  useAeMasterChatId();
++  return null;
++}
++
++const gets = () =>
++  mocks.fetch.mock.calls.filter(([, init]) => (init as RequestInit)?.method === "GET");
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  mocks.fetch.mockReset();
++  mocks.fetch.mockImplementation(() =>
++    Promise.resolve(new Response(JSON.stringify({ session_id: "m", waiting: 0 }), { status: 200 })),
++  );
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++});
++
++describe("isAeMasterChat", () => {
++  it("matches the registry id and not an archived row", () => {
++    expect(isAeMasterChat({ id: "m" }, "m")).toBe(true);
++    expect(isAeMasterChat({ id: "m", archived: false }, "m")).toBe(true);
++    expect(isAeMasterChat({ id: "m", archived: true }, "m")).toBe(false);
++    expect(isAeMasterChat({ id: "x" }, "m")).toBe(false);
++    expect(isAeMasterChat({ id: "m" }, null)).toBe(false);
++  });
++});
++
++describe("one refetch timer", () => {
++  it("sends one GET on mount and one more after 60 seconds with the row and two id readers", async () => {
++    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    render(
++      <QueryClientProvider client={qc}>
++        <MemoryRouter>
++          <AeMasterChatRow />
++          <IdReader />
++          <IdReader />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(0);
++    });
++    expect(gets()).toHaveLength(1);
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(60_000);
++    });
++    expect(gets()).toHaveLength(2);
++  });
++});
+diff --git a/web/src/lib/aeMasterChat.ts b/web/src/lib/aeMasterChat.ts
+index 2d7201c0af0b38b45c43b87b4c9cb26f72b9f6c1..b4ab04be001175e6825d14a28529b78c956520a6 100644
+--- a/web/src/lib/aeMasterChat.ts
++++ b/web/src/lib/aeMasterChat.ts
+@@ -21,9 +21,15 @@ export interface AeMasterChat {
+   waiting: number | null;
+ }
+ 
+-/** Whether a row is the master chat: its id is the one the server's registry holds. */
+-export function isAeMasterChat(row: { id: string }, masterId: string | null | undefined): boolean {
+-  return Boolean(masterId) && row.id === masterId;
++/**
++ * Whether a row is the master chat: its id is the one the server's registry holds, and it is not
++ * archived (an archived one is an ordinary row at once, before the next read drops the id).
++ */
++export function isAeMasterChat(
++  row: { id: string; archived?: boolean },
++  masterId: string | null | undefined,
++): boolean {
++  return Boolean(masterId) && row.id === masterId && row.archived !== true;
+ }
+ 
+ /** The master chat id the last `GET` read, from the query cache (null until one has). */
+@@ -84,3 +90,17 @@ export function useAeMasterChat(): AeMasterChat {
+   });
+   return data ?? { sessionId: null, waiting: null };
+ }
++
++/**
++ * Only the master chat's id, for the lists that hide it. It follows the cache the row's
++ * `useAeMasterChat` fills and never fetches or sets a timer of its own.
++ */
++export function useAeMasterChatId(): string | null {
++  const { data } = useQuery({
++    queryKey: AE_MASTER_CHAT_QUERY_KEY,
++    queryFn: fetchAeMasterChat,
++    enabled: false,
++    select: (chat: AeMasterChat) => chat.sessionId,
++  });
++  return data ?? null;
++}
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index c3d4c168d20d88b060ce74ab3d473309a1102d32..d1e9f545e53c13a933e4a3297f4e4ed9d58be389 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -241,7 +241,7 @@ import { AeConversationStatusIcon } from "@/components/AeStatusIcon";
+ import { aeIsWideMarker, aeWideMarkerReserve } from "@/components/AeSessionActivity";
+ import { useAeProjectMarker, useAeSessionRowState } from "@/hooks/aeSessionActivityHooks";
+ import { AeMasterChatRow } from "@/components/AeMasterChatRow";
+-import { isAeMasterChat, useAeMasterChat } from "@/lib/aeMasterChat";
++import { isAeMasterChat, useAeMasterChatId } from "@/lib/aeMasterChat";
+ import { AeSlotsPill } from "@/components/AeSlotsPill";
+ import { AeStatusMenu } from "@/shell/AeStatusMenu";
+ import { AeSplitMenuItem } from "@/shell/AeSplitMenuItem";
+@@ -1553,7 +1553,7 @@ function ProjectFolder({
+   }, [expanded, name, watchedRows, registerFolder]);
+   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
+   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
+-  const masterId = useAeMasterChat().sessionId;
++  const masterId = useAeMasterChatId();
+   const aeFolderOrder = useAeFolderOrder();
+   const conversations = useMemo(() => {
+     // Union the folder's own pages with its members from the globally-loaded
+@@ -2005,7 +2005,7 @@ function ConversationList({
+   // sessions render in their own group at the bottom (below "Shared with
+   // me"); a pinned-then-archived session shows under Archived, not Pinned.
+   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
+-  const masterId = useAeMasterChat().sessionId; // it has its own row at the top, not a list row
++  const masterId = useAeMasterChatId(); // it has its own row at the top, not a list row
+   const loadedSections = useMemo(() => {
+     // Merge the server pinned set in, so a pinned session outside the loaded
+     // paginated window still renders. Dedupe by id: a pinned session is usually

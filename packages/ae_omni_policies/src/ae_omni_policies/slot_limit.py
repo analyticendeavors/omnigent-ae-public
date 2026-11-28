@@ -46,6 +46,11 @@ def remember_store(store: PolicyStore | None) -> None:
     _store = store
 
 
+def current_store() -> PolicyStore | None:
+    """The server's policy store as :func:`remember_store` kept it, or ``None``."""
+    return _store
+
+
 def _whole(value: Any) -> int | None:
     """A whole number of one or more (``5`` or ``5.0``), else ``None``."""
     if isinstance(value, bool) or not isinstance(value, int | float):

@@ -531,6 +531,8 @@ def decorate(
         "enabled": bool(posted.enabled) if posted else True,
         "auto_aged": [a.model_dump() for a in posted.auto_aged] if posted else [],
     }
+    if posted and posted.last_sweep:
+        details["cleanup"]["last_sweep"] = posted.last_sweep.model_dump(mode="json")
     needs = [n.model_copy(update={"action": _need_action(n.key, offers)}) for n in view.needs]
     every = [n.model_copy(update={"action": _need_action(n.key, offers)}) for n in view.all_needs]
     del cfg

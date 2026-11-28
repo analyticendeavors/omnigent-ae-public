@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:09:46 -0800
+Subject: [PATCH 460/465] [ae-patch] Add a Master chat row to the sidebar with
+ a waiting-count pill and no working slot
+
+---
+ web/src/components/AeMasterChatRow.test.tsx | 127 ++++++++++++++++++++
+ web/src/components/AeMasterChatRow.tsx      |  71 +++++++++++
+ web/src/lib/aeLabels.test.ts                |   5 +
+ web/src/lib/aeLabels.ts                     |   5 +-
+ web/src/lib/aeMasterChat.ts                 |  94 +++++++++++++++
+ web/src/shell/Sidebar.tsx                   |   2 +
+ 6 files changed, 303 insertions(+), 1 deletion(-)
+ create mode 100644 web/src/components/AeMasterChatRow.test.tsx
+ create mode 100644 web/src/components/AeMasterChatRow.tsx
+ create mode 100644 web/src/lib/aeMasterChat.ts
+
+diff --git a/web/src/components/AeMasterChatRow.test.tsx b/web/src/components/AeMasterChatRow.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..851c770b0733bac77a87e208a7ee5d6760176676
+--- /dev/null
++++ b/web/src/components/AeMasterChatRow.test.tsx
+@@ -0,0 +1,127 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn(), toastError: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
++
++import { AeMasterChatRow } from "./AeMasterChatRow";
++
++const json = (status: number, body: unknown) =>
++  Promise.resolve(new Response(JSON.stringify(body), { status }));
++
++function Where() {
++  return <div data-testid="where">{useLocation().pathname}</div>;
++}
++
++function renderRow(path = "/") {
++  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={qc}>
++      <MemoryRouter initialEntries={[path]}>
++        <AeMasterChatRow />
++        <Routes>
++          <Route path="*" element={<Where />} />
++        </Routes>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++function answerGet(body: unknown, status = 200) {
++  mocks.fetch.mockImplementation((_url: string, init?: RequestInit) =>
++    init?.method === "POST" ? json(500, {}) : json(status, body),
++  );
++}
++
++beforeEach(() => {
++  mocks.fetch.mockReset();
++  mocks.toastError.mockReset();
++});
++afterEach(cleanup);
++
++describe("AeMasterChatRow", () => {
++  it("shows the waiting count with a plural label", async () => {
++    answerGet({ session_id: null, waiting: 9 });
++    renderRow();
++    const pill = await screen.findByTestId("ae-master-chat-count");
++    expect(pill.textContent).toBe("9");
++    expect(pill.getAttribute("aria-label")).toBe("9 sessions waiting on you");
++  });
++
++  it("says 1 session in the singular", async () => {
++    answerGet({ session_id: null, waiting: 1 });
++    renderRow();
++    expect((await screen.findByLabelText("1 session waiting on you")).textContent).toBe("1");
++  });
++
++  it.each([0, null])("shows no pill at %s", async (waiting) => {
++    answerGet({ session_id: null, waiting });
++    renderRow();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    await screen.findByTestId("ae-master-chat-row");
++    expect(screen.queryByTestId("ae-master-chat-count")).toBeNull();
++  });
++
++  it("renders without a pill when an older server answers 404", async () => {
++    answerGet({ detail: "Not Found" }, 404);
++    renderRow();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    expect(screen.getByTestId("ae-master-chat-row")).toBeTruthy();
++    expect(screen.queryByTestId("ae-master-chat-count")).toBeNull();
++  });
++
++  it("is a real link to the session when the id is known, active on that page", async () => {
++    answerGet({ session_id: "conv_m", waiting: 2 });
++    renderRow("/c/conv_m");
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).toBe("/c/conv_m"),
++    );
++    expect(screen.getByRole("link", { name: /Master chat/ }).getAttribute("aria-current")).toBe(
++      "page",
++    );
++  });
++
++  it("posts, then opens the new session, ignoring a second click meanwhile", async () => {
++    let finish: (r: Response) => void = () => {};
++    mocks.fetch.mockImplementation((_url: string, init?: RequestInit) =>
++      init?.method === "POST"
++        ? new Promise<Response>((resolve) => {
++            finish = resolve;
++          })
++        : json(200, { session_id: null, waiting: 0 }),
++    );
++    renderRow();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    const link = screen.getByRole("link", { name: /Master chat/ });
++    fireEvent.click(link);
++    fireEvent.click(link);
++    const posts = () =>
++      mocks.fetch.mock.calls.filter(([, init]) => (init as RequestInit)?.method === "POST");
++    expect(posts()).toHaveLength(1);
++    finish(
++      new Response(JSON.stringify({ session_id: "conv_new", created: true }), { status: 200 }),
++    );
++    await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/c/conv_new"));
++  });
++
++  it("shows the server's sentence when the create fails, and stays usable", async () => {
++    mocks.fetch.mockImplementation((_url: string, init?: RequestInit) =>
++      init?.method === "POST"
++        ? json(503, { error: { message: "no master chat was started: no host" } })
++        : json(200, { session_id: null, waiting: 0 }),
++    );
++    renderRow();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    const link = screen.getByRole("link", { name: /Master chat/ });
++    fireEvent.click(link);
++    await waitFor(() =>
++      expect(mocks.toastError).toHaveBeenCalledWith("no master chat was started: no host"),
++    );
++    expect(screen.getByTestId("where").textContent).toBe("/");
++    fireEvent.click(link);
++    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(2));
++  });
++});
+diff --git a/web/src/components/AeMasterChatRow.tsx b/web/src/components/AeMasterChatRow.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..07bdd1f9b50e58bf59903ad4b55bc9aa17d93ff9
+--- /dev/null
++++ b/web/src/components/AeMasterChatRow.tsx
+@@ -0,0 +1,71 @@
++// The "Master chat" row, first in the sidebar's primary navigation (omnigent-ae, 2026-11-27):
++// one click opens the owner's master chat (the `orchestrator` agent's session), creating it the
++// first time, and a pill counts the sessions waiting on the owner. The row holds no slot.
++// With the session known it is a real link to the chat page (middle click opens a tab); without
++// it a click asks the server to create it (`openAeMasterChat`) and then navigates there.
++
++import { useQueryClient } from "@tanstack/react-query";
++import { MessagesSquareIcon } from "lucide-react";
++import { type MouseEvent, useRef } from "react";
++import { toast } from "sonner";
++import { openAeMasterChat, refreshAeMasterChat, useAeMasterChat } from "@/lib/aeMasterChat";
++import { AE_COUNT_PILL, AE_COUNT_PILL_QUIET } from "@/lib/aeCountPill";
++import { useLocation, useNavigate } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
++
++export interface AeMasterChatRowProps {
++  onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
++}
++
++export function AeMasterChatRow({ onNavigate }: AeMasterChatRowProps) {
++  const { sessionId, waiting } = useAeMasterChat();
++  const queryClient = useQueryClient();
++  const navigate = useNavigate();
++  const { pathname } = useLocation();
++  const pending = useRef(false);
++  const path = sessionId ? `/c/${sessionId}` : "/";
++  const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
++    onNavigate?.(event);
++    if (sessionId) return;
++    // Not known yet: the link's own navigation is replaced by create-then-open.
++    event.preventDefault();
++    if (pending.current) return;
++    pending.current = true;
++    openAeMasterChat()
++      .then((id) => {
++        void refreshAeMasterChat(queryClient);
++        navigate(`/c/${id}`);
++      })
++      .catch((error: unknown) => {
++        toast.error(error instanceof Error ? error.message : "Opening the master chat failed.");
++      })
++      .finally(() => {
++        pending.current = false;
++      });
++  };
++  return (
++    <PrimaryNavLink
++      to={path}
++      label="Master chat"
++      icon={MessagesSquareIcon}
++      active={sessionId !== null && pathname === path}
++      onClick={onClick}
++      componentId="sidebar.ae_master_chat"
++      testId="ae-master-chat-row"
++      trailing={
++        waiting ? (
++          <span
++            data-testid="ae-master-chat-count"
++            aria-label={
++              waiting === 1 ? "1 session waiting on you" : `${waiting} sessions waiting on you`
++            }
++            className={cn(AE_COUNT_PILL, AE_COUNT_PILL_QUIET)}
++          >
++            {waiting}
++          </span>
++        ) : null
++      }
++    />
++  );
++}
+diff --git a/web/src/lib/aeLabels.test.ts b/web/src/lib/aeLabels.test.ts
+index 984002ad542cf8f027c5a3b9674674d5a5853a55..205cfd8d2cf19b638929733c965e08ffdd1b694e 100644
+--- a/web/src/lib/aeLabels.test.ts
++++ b/web/src/lib/aeLabels.test.ts
+@@ -81,6 +81,11 @@ describe("slots", () => {
+     expect(isAeSlot({ labels: { "ae.status": "parked" } })).toBe(false);
+   });
+ 
++  it("holds no slot for the master chat, like the server", () => {
++    expect(isAeSlot({ labels: { "ae.status": "working", "ae.master": "1" } })).toBe(false);
++    expect(isAeSlot({ labels: { "ae.status": "working", "ae.master": "" } })).toBe(true);
++  });
++
+   it("holds no slot while blocked on an approval or failed, like the server", () => {
+     expect(isAeSlot({ ...working("a"), pending_elicitations_count: 1 })).toBe(false);
+     expect(isAeSlot({ ...working("a"), pending_elicitations_count: 0 })).toBe(true);
+diff --git a/web/src/lib/aeLabels.ts b/web/src/lib/aeLabels.ts
+index bbd978cbd47b3b7f4ef741ec11b2be0778cf984d..1908f3a8800ab7a16d2bc2031b8c05b316f26b62 100644
+--- a/web/src/lib/aeLabels.ts
++++ b/web/src/lib/aeLabels.ts
+@@ -11,6 +11,7 @@
+ 
+ import type { Conversation } from "@/hooks/useConversations";
+ import { aeIsHelper } from "@/lib/aeFamily";
++import { isAeMasterChat } from "@/lib/aeMasterChat";
+ 
+ export const AE_NAMESPACE = "ae.";
+ 
+@@ -131,11 +132,13 @@ type AeSlotRow = Pick<
+ /**
+  * Whether a row holds a slot: `ae.status=working`, not archived, not a
+  * sub-agent (sub-agents run inside their parent's slot), and neither blocked
+- * on an approval nor failed. Mirrors `ae_omni_policies.sessions.working_sessions`.
++ * on an approval nor failed, and not the master chat (`ae.master`). Mirrors
++ * `ae_omni_policies.sessions.working_sessions`.
+  */
+ export function isAeSlot(conversation: AeSlotRow): boolean {
+   return (
+     aeStatusOf(conversation.labels) === "working" &&
++    !isAeMasterChat(conversation) &&
+     !conversation.archived &&
+     (conversation.parent_session_id ?? null) === null &&
+     (conversation.pending_elicitations_count ?? 0) === 0 &&
+diff --git a/web/src/lib/aeMasterChat.ts b/web/src/lib/aeMasterChat.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..30ca4ffa32e6dd67eabc2d1bd09830fce882c334
+--- /dev/null
++++ b/web/src/lib/aeMasterChat.ts
+@@ -0,0 +1,94 @@
++// The owner's master chat (omnigent-ae, 2026-11-27): the label that marks it, and the two
++// `/v1/ae/master-chat` routes behind the sidebar's "Master chat" row (AeMasterChatRow).
++// `GET` answers the session id (or null) and how many sessions wait on the owner; `POST` finds
++// the session or creates it. The server rules live in `ae_omni_policies.router`
++// (`master_chat_view`, `master_chat_open`); the master chat holds no working slot there
++// (`sessions.working_sessions`) and `isAeSlot` in `aeLabels.ts` mirrors that.
++
++import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect } from "react";
++import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { authenticatedFetch } from "@/lib/identity";
++
++export const AE_MASTER_KEY = "ae.master";
++export const AE_MASTER_CHAT_QUERY_KEY = ["ae", "master-chat"] as const;
++
++const REFETCH_MS = 60_000;
++/** Conversation-list changes refetch the count at most this often. */
++const LIST_REFETCH_GAP_MS = 5_000;
++
++export interface AeMasterChat {
++  /** The caller's open master chat, or null before the first click. */
++  sessionId: string | null;
++  /** Sessions waiting on the owner, or null when the server could not count them. */
++  waiting: number | null;
++}
++
++/** A conversation row labelled as the master chat. */
++export function isAeMasterChat(row: { labels?: Record<string, string> | null }): boolean {
++  return Boolean(row.labels?.[AE_MASTER_KEY]?.trim());
++}
++
++/** `GET /v1/ae/master-chat`; an older server (404) or any failure reads as nothing known. */
++export async function fetchAeMasterChat(): Promise<AeMasterChat> {
++  const res = await authenticatedFetch("/v1/ae/master-chat", { method: "GET" });
++  if (!res.ok) return { sessionId: null, waiting: null };
++  const body = (await res.json()) as { session_id?: unknown; waiting?: unknown };
++  return {
++    sessionId: typeof body.session_id === "string" ? body.session_id : null,
++    waiting: typeof body.waiting === "number" ? body.waiting : null,
++  };
++}
++
++/** `POST /v1/ae/master-chat`: the session id, creating the session the first time. Throws the server's sentence. */
++export async function openAeMasterChat(): Promise<string> {
++  const res = await authenticatedFetch("/v1/ae/master-chat", { method: "POST" });
++  const body = (await res.json().catch(() => null)) as {
++    session_id?: unknown;
++    error?: { message?: unknown };
++  } | null;
++  if (res.ok && typeof body?.session_id === "string") return body.session_id;
++  const reason = body?.error?.message;
++  throw new Error(
++    typeof reason === "string" && reason
++      ? reason
++      : `Opening the master chat failed (${res.status}).`,
++  );
++}
++
++/** Re-read the master chat now (after a click created it). */
++export function refreshAeMasterChat(queryClient: QueryClient): Promise<void> {
++  return queryClient.invalidateQueries({ queryKey: AE_MASTER_CHAT_QUERY_KEY });
++}
++
++/**
++ * The master chat's id and the waiting count: read every 60 s and on window focus, and again
++ * (at most once in 5 s) when the cached conversation rows change, since a session moving to
++ * review or blocked changes the count.
++ */
++export function useAeMasterChat(): AeMasterChat {
++  const queryClient = useQueryClient();
++  const { data } = useQuery({
++    queryKey: AE_MASTER_CHAT_QUERY_KEY,
++    queryFn: fetchAeMasterChat,
++    refetchInterval: REFETCH_MS,
++    refetchOnWindowFocus: true,
++    staleTime: LIST_REFETCH_GAP_MS,
++    retry: false,
++  });
++  useEffect(() => {
++    let timer: ReturnType<typeof setTimeout> | null = null;
++    const unsubscribe = subscribeToQueryKeys(queryClient, [["conversations"]], () => {
++      if (timer !== null) return;
++      timer = setTimeout(() => {
++        timer = null;
++        void refreshAeMasterChat(queryClient);
++      }, LIST_REFETCH_GAP_MS);
++    });
++    return () => {
++      unsubscribe();
++      if (timer !== null) clearTimeout(timer);
++    };
++  }, [queryClient]);
++  return data ?? { sessionId: null, waiting: null };
++}
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 679971a5043d4fe9a982429b9a0df3156f43b1a9..8c327f01ea0d389cb6ede694f7741b707312fced 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -240,6 +240,7 @@ import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigat
+ import { AeConversationStatusIcon } from "@/components/AeStatusIcon";
+ import { aeIsWideMarker, aeWideMarkerReserve } from "@/components/AeSessionActivity";
+ import { useAeProjectMarker, useAeSessionRowState } from "@/hooks/aeSessionActivityHooks";
++import { AeMasterChatRow } from "@/components/AeMasterChatRow";
+ import { AeSlotsPill } from "@/components/AeSlotsPill";
+ import { AeStatusMenu } from "@/shell/AeStatusMenu";
+ import { AeSplitMenuItem } from "@/shell/AeSplitMenuItem";
+@@ -1212,6 +1213,7 @@ function SidebarImpl({
+             </div>
+ 
+             <div className="flex flex-col gap-px px-2 pt-2 pb-0" data-testid="sidebar-primary-nav">
++              <AeMasterChatRow onNavigate={onNavClick} />
+               {/* "New session" routes to the home composer ("/"), which now owns
+             session creation end-to-end (host/workspace/worktree chips +
+             send). Rendered as a Link so cmd/middle-click opens it in a new

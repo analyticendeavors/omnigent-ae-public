@@ -327,11 +327,22 @@ def test_the_compact_save_prompt_is_neither_counted_nor_asked(
         COMPACT_CANCELLED_TEXT,
         COMPACT_PREP_TEXT,
         COMPACT_RESUME_TEXT,
+        WRAPUP_DONE_TEXT,
+        WRAPUP_FAILED_TEXT,
+        WRAPUP_POSTPONED_TEXT,
     )
 
     policy = rabbit_hole(hours=4, turns=60)
     event = _event({TURNS_KEY: 80}, {labels.STARTED: str(NOW - 9 * HOUR)})
-    for note in (COMPACT_PREP_TEXT, COMPACT_RESUME_TEXT, COMPACT_CANCELLED_TEXT):
+    notes = (
+        COMPACT_PREP_TEXT,
+        COMPACT_RESUME_TEXT,
+        COMPACT_CANCELLED_TEXT,
+        WRAPUP_DONE_TEXT,
+        WRAPUP_FAILED_TEXT,
+        WRAPUP_POSTPONED_TEXT,
+    )
+    for note in notes:
         event["data"] = {"user_content": note}
         assert policy(event) is None
         event["data"] = {"user_content": "Also do this. " + note}
@@ -360,3 +371,21 @@ def test_a_missing_owner_asks(monkeypatch: pytest.MonkeyPatch) -> None:
     family = _family(monkeypatch, lead_state={ACK_KEY: "1"})
     family.get_session_owner = lambda *_a, **_k: None  # type: ignore[method-assign]
     assert _asks(rabbit_hole(hours=4, turns=2)(_event(OVER)))
+
+
+def test_the_master_chat_is_never_counted_and_never_asked(
+    store: dict[str, Conversation], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import master_chat
+
+    registry = master_chat.MasterChatStore()
+    registry.set("owner", "conv_a")
+    monkeypatch.setattr(master_chat, "_store", registry)
+    event = _event({TURNS_KEY: 60}, {labels.STARTED: str(NOW - 9 * HOUR)})
+    event["context"]["conversation_id"] = "conv_a"
+    policy = rabbit_hole(hours=4, turns=60)
+    assert policy(event) is None
+    other = _event({TURNS_KEY: 60}, {labels.STARTED: str(NOW - 9 * HOUR)})
+    other["context"]["conversation_id"] = "conv_b"
+    response = policy(other)
+    assert response is not None and response["result"] == "ASK"

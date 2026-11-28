@@ -61,6 +61,7 @@ BUCKET_S = 900
 """The view sends 96 points of 15 minutes, the highest value in each."""
 
 GIB = 1024**3
+MIB = 1024**2
 # 2026-11-23: the box (32 threads) sits at 98 to 100C under sustained full load by design; the
 # chip limits itself at 100C and takes no damage. Heat is a fault only when it is hot at light
 # load (load1 under this fraction of the threads) or past the chip's own limit.
@@ -373,6 +374,22 @@ class AutoAged(BaseModel):
     bytes: Count = 0
 
 
+class SweepRun(BaseModel):
+    """The last unattended ``/tmp`` sweep (``box_cleanup --sweep``), as counts only."""
+
+    at: datetime
+    removed: Count = 0
+    bytes: Count = 0
+    skipped: Count = 0
+    failed: Count = 0
+    partial: bool = False
+
+    @field_validator("at")
+    @classmethod
+    def _utc(cls, value: datetime) -> datetime:
+        return _as_utc(value)
+
+
 class Cleanup(BaseModel):
     """The box's cleanup offer: what each button would do, from the box's own scan."""
 
@@ -380,6 +397,8 @@ class Cleanup(BaseModel):
     """``AE_BOX_HEALTH_CLEANUP`` on the box; off hides every button and stops the aging."""
     actions: list[OfferItem] = Field(default_factory=list, max_length=12)
     auto_aged: list[AutoAged] = Field(default_factory=list, max_length=5)
+    last_sweep: SweepRun | None = None
+    """Optional: older relays do not post it, and older servers ignore it."""
 
 
 class SlowScan(BaseModel):
@@ -556,6 +575,13 @@ SETTINGS: tuple[Setting, ...] = (
         "server",
     ),
     Setting(
+        "AE_BOX_HEALTH_LITTER_WARN_MB",
+        "500",
+        "At least this many MB (1 MB = 1,048,576 bytes) of /tmp files the sweep leaves alone, "
+        "for one user, get a Needs you line.",
+        "server",
+    ),
+    Setting(
         "AE_BOX_HEALTH_DOCKER_RECLAIM_WARN_GB",
         "20",
         "Docker space that could be freed, in GB, past which the card asks for a cleanup.",
@@ -677,6 +703,7 @@ class Config:
     disk_crit_pct: float
     mem_warn_pct: float
     litter_warn: int
+    litter_warn_mb: float
     docker_reclaim_warn_gb: float
     container_layer_warn_gb: float
 
@@ -708,6 +735,7 @@ def config(environ: Mapping[str, str] | None = None) -> Config:
         disk_crit_pct=_number(env, "AE_BOX_HEALTH_DISK_CRIT_PCT", 95, 1, 100),
         mem_warn_pct=_number(env, "AE_BOX_HEALTH_MEM_WARN_PCT", 90, 1, 100),
         litter_warn=int(_number(env, "AE_BOX_HEALTH_LITTER_WARN", 5000, 1, 10**9)),
+        litter_warn_mb=_number(env, "AE_BOX_HEALTH_LITTER_WARN_MB", 500, 1, 10**7),
         docker_reclaim_warn_gb=_number(
             env, "AE_BOX_HEALTH_DOCKER_RECLAIM_WARN_GB", 20, 0.1, 10**6
         ),
@@ -1494,6 +1522,11 @@ def view(stored: Stored | None, now: datetime, cfg: Config | None = None) -> Box
                     )
             stale_litter = sum(g.stale for g in user.litter)
             litter_total += stale_litter
+            # Plain-file bytes of the "other" group: names the sweep's fixed list never
+            # matches, so the sweep will not remove them. The scan has no per-file stale age
+            # or folder sizes, so this is every size of those files, not only the old ones.
+            kept_bytes = sum(g.bytes or 0 for g in user.litter if g.group == "other")
+            kept_warn = cfg.litter_warn_mb * MIB
             if stale_litter >= cfg.litter_warn:
                 bloat_tone = _worse(bloat_tone, "amber")
                 add(
@@ -1505,6 +1538,19 @@ def view(stored: Stored | None, now: datetime, cfg: Config | None = None) -> Box
                     f"Top-level /tmp entries older than {days_words} days.",
                     owner,
                     facts={"metric": float(stale_litter)},
+                )
+            elif kept_bytes >= kept_warn:
+                # Its own key shape: the sweep cannot clear these files, so no Clean up button.
+                bloat_tone = _worse(bloat_tone, "amber")
+                add(
+                    kept_bytes / kept_warn,
+                    f"litter-size:{owner}:{user.kind}",
+                    "bloat",
+                    "amber",
+                    f"{who}: {size_words(kept_bytes)} in /tmp the sweep leaves alone",
+                    "Files at the top of /tmp that match none of the sweep's fixed names.",
+                    owner,
+                    facts={"metric": float(kept_bytes)},
                 )
             users_out.append(_user_details(user))
         if slow.docker is not None:

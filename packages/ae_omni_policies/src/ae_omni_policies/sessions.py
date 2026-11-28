@@ -28,7 +28,7 @@ from omnigent.entities.conversation import Conversation
 from omnigent.runtime import get_conversation_store
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 
-from ae_omni_policies import labels
+from ae_omni_policies import labels, master_chat
 
 _logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ def list_top_level(
     store: Any | None = None,
     *,
     accessible_by: str | None = None,
+    owned_by: str | None = None,
     include_archived: bool = False,
 ) -> list[Conversation]:
     """Every top-level conversation, newest first, capped at :data:`MAX_ROWS`.
@@ -61,6 +62,7 @@ def list_top_level(
     :param store: A conversation store; defaults to the runtime's.
     :param accessible_by: Only the sessions this user has a grant on (upstream's
         ``GET /v1/sessions`` filter); ``None`` lists every user's sessions.
+    :param owned_by: Only the sessions this user owns (shared ones left out).
     :param include_archived: Also list archived rows.
     :returns: Conversation rows with labels hydrated.
     """
@@ -76,6 +78,7 @@ def list_top_level(
             order="desc",
             sort_by="created_at",
             accessible_by=accessible_by,
+            owned_by=owned_by,
         )
         rows.extend(page.data)
         if not page.has_more or not page.last_id:
@@ -92,6 +95,7 @@ def list_every_top_level(
     store: Any | None = None,
     *,
     accessible_by: str | None = None,
+    owned_by: str | None = None,
     include_archived: bool = False,
     hard_cap: int = EVERY_ROW_HARD_CAP,
 ) -> tuple[list[Conversation], bool]:
@@ -114,12 +118,39 @@ def list_every_top_level(
             order="desc",
             sort_by="created_at",
             accessible_by=accessible_by,
+            owned_by=owned_by,
         )
         rows.extend(page.data)
         if len(rows) >= hard_cap:
             return rows[:hard_cap], bool(page.has_more or len(rows) > hard_cap)
         if not page.has_more or not page.last_id:
             return rows, False
+        after = page.last_id
+
+
+def list_every_row(store: Any | None = None) -> list[Conversation]:
+    """Every conversation row, paged to the end: sub-agent and archived rows too, no cap.
+
+    The rows ``busy_count`` in ``deploy/auto-update.sh`` counts over (one SQL count with no
+    kind, archive or row limit), which is what a deploy pop-up has to read to agree with it
+    (2026-11-28). Unlike :func:`list_since` it has no age cut-off and no row cap.
+    """
+    store = store if store is not None else get_conversation_store()
+    rows: list[Conversation] = []
+    after: str | None = None
+    while True:
+        page = store.list_conversations(
+            limit=PAGE_SIZE,
+            after=after,
+            kind=None,
+            include_archived=True,
+            order="desc",
+            sort_by="created_at",
+            accessible_by=None,
+        )
+        rows.extend(page.data)
+        if not page.has_more or not page.last_id:
+            return rows
         after = page.last_id
 
 
@@ -261,11 +292,19 @@ def is_failed(conv: Conversation) -> bool:
 
 
 def working_sessions(rows: Sequence[Conversation]) -> list[Conversation]:
-    """The rows that hold a slot: ``ae.status=working``, not blocked, not failed, oldest first."""
+    """The rows that hold a slot: ``ae.status=working``, not blocked, not failed, oldest first.
+
+    The master chat never holds one (2026-11-27): the server's registry of master chat ids
+    (:mod:`ae_omni_policies.master_chat`) is asked by session id, here, which is the one place
+    the slot cap, the family counts and ``GET /v1/ae/capacity`` all read.
+    """
     working = [
         row
         for row in rows
-        if labels.is_working(row.labels) and not is_blocked(row) and not is_failed(row)
+        if labels.is_working(row.labels)
+        and not master_chat.is_master(row.id)
+        and not is_blocked(row)
+        and not is_failed(row)
     ]
     working.sort(key=started_at)
     return working
@@ -482,6 +521,7 @@ __all__ = [
     "is_failed",
     "is_helper",
     "is_top_level",
+    "list_every_row",
     "list_since",
     "list_top_level",
     "own_row",

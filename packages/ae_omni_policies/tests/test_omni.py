@@ -284,6 +284,12 @@ def test_capacity_summary_shape() -> None:
         and len(summary["holders"][0]["title"]) == 40
     )
     assert "next" not in summary["holders"][0]
+    assert "url" not in summary["holders"][0], "no settings, no link"
+    from ae_omni_policies.omni import Settings
+
+    linked = capacity_summary(data, Settings(server_url="http://box.test", token=None))
+    assert linked["holders"][0]["url"] == "http://box.test/c/a"
+    assert linked["blocked"][0]["url"] == "http://box.test/c/b"
     assert summary["helpers_working"] == 1
     assert summary["blocked"] == [{"id": "b", "title": "blocked", "failed": True}]
     assert summary["counts"] == {"review": 2}

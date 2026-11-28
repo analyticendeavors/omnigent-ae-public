@@ -21,6 +21,16 @@ its last update, so a reference chat that just got a follow-up turn is left
 alone. The first archive after deploy lands about ten minutes in. The row is read
 again right before the archive and every condition is checked a second time.
 
+A registered master chat is never archived (2026-11-28), neither by the clock nor as a
+child of an archived lead. Its agent seeds it ``reference`` so it holds no slot, and it is
+meant to stay open: the first one a user opened was archived ten minutes after their last
+message, and the registry then dropped it (:func:`ae_omni_policies.master_chat.is_master`
+is the check). The helper walk stops at a master chat, so its own children are left alone
+too. Archiving it by hand still works. The check is only as good as this process's copy of
+the registry: one server process runs today, and a second worker would not see a master
+chat another worker registered. A registry file that cannot be read registers nobody, so
+the row opens a new master chat and the old one is an ordinary ``reference`` chat again.
+
 Sessions with a grant besides the owner's are never archived: upstream limits
 archive to the owner and it stops the runner for everyone. A session the sweep
 archived and someone later unarchived is not archived again until its status
@@ -79,7 +89,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, FastAPI
 
-from ae_omni_policies import auto_resume, labels, merge_watch, retention
+from ae_omni_policies import auto_resume, labels, master_chat, merge_watch, retention
 
 _logger = logging.getLogger(__name__)
 
@@ -314,12 +324,13 @@ def _human(seconds: float) -> str:
 
 
 def is_candidate(conv: Any) -> bool:
-    """Top level, not archived, in reference (the cheap checks, no store reads)."""
+    """Top level, not archived, in reference, and not a master chat (the cheap checks)."""
     return (
         getattr(conv, "parent_conversation_id", None) is None
         and getattr(conv, "kind", None) == "default"
         and not getattr(conv, "archived", False)
         and labels.status_of(conv.labels) == labels.REFERENCE
+        and not master_chat.is_master(getattr(conv, "id", None))
     )
 
 
@@ -575,6 +586,9 @@ class Sweeper:
                 if child_id in visited:
                     continue
                 visited.add(child_id)
+                if master_chat.is_master(child_id):
+                    # Neither archived nor walked (2026-11-28): its own children stay as well.
+                    continue
                 outcome = await self._archive_child(child_id, row, lead)
                 # Descend whatever the child's own outcome (2026-10-24): an idle grandchild
                 # under a busy or already archived child still goes.

@@ -101,22 +101,21 @@ async def _listed(client: httpx.AsyncClient) -> dict[str, dict[str, Any]]:
 
 
 def test_the_decided_times() -> None:
-    assert schedules.STEWARD.rrule == "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0"
     assert schedules.SHUTDOWN.rrule == "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=17;BYMINUTE=30"
     # The shipped rows carry the fallback; seed() puts the server's zone on them.
     assert {s.timezone for s in schedules.SCHEDULES} == {"UTC"} == {schedules.TIMEZONE}
-    assert [s.agent for s in schedules.SCHEDULES] == ["steward", "shutdown"]
+    assert [s.agent for s in schedules.SCHEDULES] == ["shutdown"]
+    assert schedules.RETIRED == ("AE steward",)
     assert all(s.max_cost_usd > 0 for s in schedules.SCHEDULES)
 
 
-async def test_seed_creates_both_then_changes_nothing(sched_client: httpx.AsyncClient) -> None:
+async def test_seed_creates_the_note_then_changes_nothing(
+    sched_client: httpx.AsyncClient,
+) -> None:
     first = await schedules.seed(sched_client)
-    assert [(row["name"], row["action"]) for row in first] == [
-        ("AE steward", "created"),
-        ("AE shutdown note", "created"),
-    ]
+    assert [(row["name"], row["action"]) for row in first] == [("AE shutdown note", "created")]
     listed = await _listed(sched_client)
-    assert set(listed) == {"AE steward", "AE shutdown note"}
+    assert set(listed) == {"AE shutdown note"}
     agents = await schedules.agents_by_name(sched_client)
     for schedule in schedules.SCHEDULES:
         row = listed[schedule.name]
@@ -130,7 +129,7 @@ async def test_seed_creates_both_then_changes_nothing(sched_client: httpx.AsyncC
         assert row["next_run_at"], "the live scheduler armed it"
 
     second = await schedules.seed(sched_client)
-    assert [row["action"] for row in second] == ["unchanged", "unchanged"]
+    assert [row["action"] for row in second] == ["unchanged"]
     assert [row["id"] for row in second] == [row["id"] for row in first]
     assert await _listed(sched_client) == listed
 
@@ -138,18 +137,17 @@ async def test_seed_creates_both_then_changes_nothing(sched_client: httpx.AsyncC
 async def test_seed_patches_drift_and_leaves_a_pause_alone(
     sched_client: httpx.AsyncClient,
 ) -> None:
-    (steward, _) = await schedules.seed(sched_client)
+    (note,) = await schedules.seed(sched_client)
     paused = await sched_client.patch(
-        f"/v1/scheduled-tasks/{steward['id']}",
+        f"/v1/scheduled-tasks/{note['id']}",
         json={"state": "paused", "prompt": "an old prompt", "max_cost_usd": 9.5},
     )
     assert paused.status_code == 200, paused.text
     result = await schedules.seed(sched_client)
     assert result[0]["action"] == "updated"
     assert result[0]["changed"] == ["max_cost_usd", "prompt"]
-    assert result[1]["action"] == "unchanged"
-    row = (await _listed(sched_client))["AE steward"]
-    assert row["prompt"] == schedules.STEWARD_PROMPT
+    row = (await _listed(sched_client))["AE shutdown note"]
+    assert row["prompt"] == schedules.SHUTDOWN_PROMPT
     assert row["max_cost_usd"] == schedules.MAX_COST_USD
     assert row["state"] == "paused", "a pause is the person's; the seed never sends state"
 
@@ -164,23 +162,23 @@ async def test_seed_names_a_missing_agent(bare_sched_client: httpx.AsyncClient) 
 async def test_manual_run_records_a_failed_run_without_a_host(
     sched_client: httpx.AsyncClient,
 ) -> None:
-    (steward, _) = await schedules.seed(sched_client)
-    response = await sched_client.post(f"/v1/scheduled-tasks/{steward['id']}/run")
+    (note,) = await schedules.seed(sched_client)
+    response = await sched_client.post(f"/v1/scheduled-tasks/{note['id']}/run")
     assert response.status_code == 202, response.text
-    assert response.json() == {"triggered": True, "id": steward["id"]}
+    assert response.json() == {"triggered": True, "id": note["id"]}
     # The fire is fire-and-forget; wait for it before reading the run rows.
     pending = list(fire._PENDING_FIRES)
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
-    runs = await sched_client.get(f"/v1/scheduled-tasks/{steward['id']}/runs")
+    runs = await sched_client.get(f"/v1/scheduled-tasks/{note['id']}/runs")
     assert runs.status_code == 200, runs.text
     (run,) = runs.json()["runs"]
-    assert run["scheduled_task_id"] == steward["id"]
+    assert run["scheduled_task_id"] == note["id"]
     assert run["status"] == "failed"
     assert run["error_code"] in {"host_registry_unavailable", "no_online_host"}
     assert run["conversation_id"] is None
     assert set(run) >= {"id", "status", "scheduled_at", "fired_at", "finished_at", "error_code"}
-    listed = (await _listed(sched_client))["AE steward"]
+    listed = (await _listed(sched_client))["AE shutdown note"]
     assert listed["last_run_status"] == "failed"
 
 
@@ -201,8 +199,7 @@ async def test_main_prints_one_line_per_schedule(
     monkeypatch.setenv("OMNIGENT_TOKEN", "tok-1")
     assert await schedules.amain(["http://test/"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[0].startswith("created   AE steward  id=")
-    assert out[1].startswith("created   AE shutdown note  id=")
+    assert out[0].startswith("created   AE shutdown note  id=")
     assert await schedules.amain(["http://test", "--json"]) == 0
     assert '"action": "unchanged"' in capsys.readouterr().out
 
@@ -347,7 +344,7 @@ async def project_client(
     mock_llm.release_all()
 
 
-async def test_seed_files_both_into_automation_notes(
+async def test_seed_files_the_note_into_automation_notes(
     project_client: tuple[httpx.AsyncClient, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # No project in the rows since 2026-10-22: the server's own default files them.
@@ -364,10 +361,11 @@ async def test_seed_fills_a_missing_project_and_keeps_a_chosen_one(
 ) -> None:
     # A schedule that names its own project (none of the shipped ones do).
     client, projects = project_client
-    named = tuple(replace(s, project="Automation Notes") for s in schedules.SCHEDULES)
+    second = replace(schedules.SHUTDOWN, name="AE second note")
+    named = tuple(replace(s, project="Automation Notes") for s in (second, *schedules.SCHEDULES))
     (_, shutdown) = await schedules.seed(client, named)
     rows = await _listed(client)
-    assert rows["AE steward"]["project_id"] is None, "no Automation Notes project yet"
+    assert rows["AE second note"]["project_id"] is None, "no Automation Notes project yet"
 
     notes = projects.create(uuid.uuid4().hex, "automation notes", None)
     elsewhere = projects.create(uuid.uuid4().hex, "Elsewhere", None)
@@ -380,7 +378,7 @@ async def test_seed_fills_a_missing_project_and_keeps_a_chosen_one(
     assert result[0]["changed"] == ["project_id"]
     assert result[1]["action"] == "unchanged"
     rows = await _listed(client)
-    assert rows["AE steward"]["project_id"] == notes.id
+    assert rows["AE second note"]["project_id"] == notes.id
     assert rows["AE shutdown note"]["project_id"] == elsewhere.id
 
 
@@ -415,7 +413,7 @@ async def test_seed_files_rows_made_before_the_default_project_existed(
     assert {row["project_id"] for row in (await _listed(client)).values()} == {None}
     notes = projects.create(uuid.uuid4().hex, "Automation Notes", None)
     result = await schedules.seed(client)
-    assert [row["changed"] for row in result] == [["project_id"], ["project_id"]]
+    assert [row["changed"] for row in result] == [["project_id"]]
     rows = await _listed(client)
     assert {rows[s.name]["project_id"] for s in schedules.SCHEDULES} == {notes.id}
 
@@ -428,3 +426,32 @@ def test_checkin_prompt_is_the_text_the_server_relays_directly() -> None:
     noted = schedules.checkin_prompt("conv_orch", " PASS 2026\n deck ")
     assert parse_checkin(noted) == ("conv_orch", f"{CHECKIN_TEXT} Focus: PASS 2026 deck")
     assert parse_checkin(schedules.checkin_prompt(None, "x")) is None
+
+
+async def test_seed_deletes_a_retired_name_and_nothing_else(
+    sched_client: httpx.AsyncClient,
+) -> None:
+    agents = await schedules.agents_by_name(sched_client)
+    for name in ("AE steward", "AE steward notes", "My own task"):
+        made = await sched_client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": name,
+                "prompt": "p",
+                "rrule": schedules.SHUTDOWN.rrule,
+                "agent_id": agents["shutdown"],
+                "timezone": BOX_TZ,
+            },
+        )
+        assert made.status_code == 200, made.text
+    result = await schedules.seed(sched_client)
+    assert [(row["name"], row["action"]) for row in result] == [
+        ("AE steward", "deleted"),
+        ("AE shutdown note", "created"),
+    ]
+    assert set(await _listed(sched_client)) == {
+        "AE steward notes",
+        "My own task",
+        "AE shutdown note",
+    }
+    assert [row["action"] for row in await schedules.seed(sched_client)] == ["unchanged"]

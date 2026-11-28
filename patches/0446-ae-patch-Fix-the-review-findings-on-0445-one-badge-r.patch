@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 13:38:53 -0800
+Subject: [PATCH 446/465] [ae-patch] Fix the review findings on 0445: one badge
+ reader for every client
+
+The native badge now reads the same cached conversation lists, helpers-count policy and scope as the Session Dashboard row, subscribes to the policy, and the storage listener also wakes on a cleared localStorage. The hint and the All sessions card say child and helper sessions. Tests cover the policy resolving late and changing, a scope change that leaves the count alone, storage failures, and the radio control.
+---
+ web/src/components/AeSlotsPill.test.tsx       | 21 +++++++
+ web/src/components/AeSlotsPill.tsx            | 30 +---------
+ web/src/hooks/useIdleNotifications.test.tsx   | 59 ++++++++++++++++++-
+ web/src/hooks/useIdleNotifications.ts         | 28 ++++-----
+ web/src/lib/aeBadgeScope.test.ts              | 43 +++++++++++++-
+ web/src/lib/aeBadgeScope.ts                   | 42 ++++++++++++-
+ web/src/lib/aeSettingHints.ts                 |  2 +-
+ .../settings/AeBadgeScopeSetting.test.tsx     | 16 +++++
+ .../pages/settings/AeBadgeScopeSetting.tsx    |  2 +-
+ 9 files changed, 191 insertions(+), 52 deletions(-)
+
+diff --git a/web/src/components/AeSlotsPill.test.tsx b/web/src/components/AeSlotsPill.test.tsx
+index 43af1bbc77ebc0ec9aa538e859ba644365977b80..a7ac142f07a012b1c1da85f71affd3a75b04b5c0 100644
+--- a/web/src/components/AeSlotsPill.test.tsx
++++ b/web/src/components/AeSlotsPill.test.tsx
+@@ -3,6 +3,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import type { Conversation } from "@/hooks/useConversations";
++import { writeAeBadgeScope } from "@/lib/aeBadgeScope";
+ import { AE_PARKING_LOT_PATH } from "@/lib/aeLabels";
+ import { AE_HELPERS_COUNT_QUERY_KEY, AE_SLOT_LIMIT_QUERY_KEY } from "@/lib/aeSlotLimit";
+ import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+@@ -233,4 +234,24 @@ describe("AeSlotsPill", () => {
+       Reflect.deleteProperty(navigator, "setAppBadge");
+     }
+   });
++
++  it("re-syncs the icon badge when the scope changes while mounted", () => {
++    const setAppBadge = vi.fn(async () => undefined);
++    Object.assign(navigator, { setAppBadge });
++    window.localStorage.removeItem("omnigent:ae-badge-scope");
++    try {
++      const qc = new QueryClient();
++      qc.setQueryData(
++        ["conversations", "", false],
++        pages([row("a"), row("sub", { parent_session_id: "a" })]),
++      );
++      renderPill(qc);
++      expect(setAppBadge).toHaveBeenLastCalledWith(1);
++      act(() => writeAeBadgeScope("all"));
++      expect(setAppBadge).toHaveBeenLastCalledWith(2);
++    } finally {
++      window.localStorage.removeItem("omnigent:ae-badge-scope");
++      Reflect.deleteProperty(navigator, "setAppBadge");
++    }
++  });
+ });
+diff --git a/web/src/components/AeSlotsPill.tsx b/web/src/components/AeSlotsPill.tsx
+index 9f7106d8490c4337ec23f03749f2575c0793eaf2..794bab4cf59810a85d2c5dda285379ace93fb4fb 100644
+--- a/web/src/components/AeSlotsPill.tsx
++++ b/web/src/components/AeSlotsPill.tsx
+@@ -25,27 +25,15 @@ import {
+ } from "@/lib/aeSlotLimit";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { syncAeAppBadge } from "@/lib/aeAppBadge";
+-import { type AeBadgeScope, aeBadgeCount, useAeBadgeScope } from "@/lib/aeBadgeScope";
++import { aeCachedConversationRows, useAeBadgeCount } from "@/lib/aeBadgeScope";
+ import { AE_COUNT_PILL, AE_COUNT_PILL_ALERT, AE_COUNT_PILL_QUIET } from "@/lib/aeCountPill";
+ import { useLocation } from "@/lib/routing";
+-import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import { cn } from "@/lib/utils";
+ import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+ 
+-function cachedRows(queryClient: QueryClient) {
+-  return queryClient
+-    .getQueriesData<ConversationsInfiniteData>({ queryKey: ["conversations"] })
+-    .flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []);
+-}
+-
+ /** Slots held across every cached `["conversations", ...]` list, deduped by id. */
+ export function readAeSlotCount(queryClient: QueryClient): number {
+-  return countAeSlots(cachedRows(queryClient), readAeHelpersCount(queryClient));
+-}
+-
+-/** The app icon badge number: the slot count, or every working session when the device setting says so. */
+-export function readAeBadgeCount(queryClient: QueryClient, scope: AeBadgeScope): number {
+-  return aeBadgeCount(cachedRows(queryClient), readAeHelpersCount(queryClient), scope);
++  return countAeSlots(aeCachedConversationRows(queryClient), readAeHelpersCount(queryClient));
+ }
+ 
+ /** Subscribes to the list and helpers-count queries; the snapshot is a number, so React skips unchanged counts. */
+@@ -60,18 +48,6 @@ export function useAeSlotCount(): number {
+   return useSyncExternalStore(subscribe, read, read);
+ }
+ 
+-/** Same subscription as `useAeSlotCount`, counted by the badge scope. */
+-function useAeBadgeCount(scope: AeBadgeScope): number {
+-  const queryClient = useQueryClient();
+-  const subscribe = useCallback(
+-    (onChange: () => void) =>
+-      subscribeToQueryKeys(queryClient, [["conversations"], AE_HELPERS_COUNT_QUERY_KEY], onChange),
+-    [queryClient],
+-  );
+-  const read = useCallback(() => readAeBadgeCount(queryClient, scope), [queryClient, scope]);
+-  return useSyncExternalStore(subscribe, read, read);
+-}
+-
+ export interface AeSlotsPillProps {
+   onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
+ }
+@@ -79,7 +55,7 @@ export interface AeSlotsPillProps {
+ export function AeSlotsPill({ onNavigate }: AeSlotsPillProps) {
+   useAeHelpersCount();
+   const count = useAeSlotCount();
+-  const badge = useAeBadgeCount(useAeBadgeScope());
++  const badge = useAeBadgeCount();
+   const limit = useAeSlotLimit();
+   const full = count >= limit;
+   const { pathname } = useLocation();
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index e06f555a990d2f5bbb64f73ae89806db8a8b9929..d8f3273c367e2ed28625554c652be21ac42a24f2 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -60,10 +60,12 @@ import {
+ } from "@/hooks/useUnseenConversations";
+ import { useIdleNotifications } from "./useIdleNotifications";
+ import { writeAeBadgeScope } from "@/lib/aeBadgeScope";
++import { AE_HELPERS_COUNT_QUERY_KEY } from "@/lib/aeSlotLimit";
+ 
+-// The hook reads the cached helpers-count policy, so it needs a query client.
++// The badge number comes from the query cache (the same reader the Session
++// Dashboard row uses), so the hook needs a client holding the list.
++let client = new QueryClient();
+ function renderHook<T>(callback: () => T) {
+-  const client = new QueryClient();
+   const wrapper = ({ children }: { children: ReactNode }) => (
+     <QueryClientProvider client={client}>{children}</QueryClientProvider>
+   );
+@@ -123,6 +125,12 @@ function conv(id: string, status: Conversation["status"], pendingElicitations =
+ 
+ /** Shape a conversations list into the useConversations return value. */
+ function setConversations(list: Conversation[]): void {
++  act(() => {
++    client.setQueryData(["conversations", "", false], {
++      pages: [{ data: list, first_id: null, last_id: null, has_more: false }],
++      pageParams: [undefined],
++    });
++  });
+   useConvMock.mockReturnValue({
+     data: { pages: [{ data: list }] },
+   } as unknown as ReturnType<typeof useConversations>);
+@@ -134,6 +142,7 @@ function setWindowFocused(focused: boolean): void {
+ }
+ 
+ beforeEach(() => {
++  client = new QueryClient();
+   // Fake only the timers the settle uses, leaving Date/microtasks/etc. real so
+   // React's act scheduling and the preview promise keep working.
+   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+@@ -734,6 +743,52 @@ describe("useIdleNotifications badge scope (native shell)", () => {
+     act(() => writeAeBadgeScope("all"));
+     expect(setBadgeMock).toHaveBeenLastCalledWith(2);
+   });
++
++  it("does not resend when a scope change leaves the count unchanged", () => {
++    setConversations([{ ...conv("lead", "running"), labels: WORKING }]);
++    renderHook(() => useIdleNotifications());
++    expect(setBadgeMock).toHaveBeenLastCalledWith(1);
++    setBadgeMock.mockClear();
++
++    act(() => writeAeBadgeScope("all"));
++    expect(setBadgeMock).not.toHaveBeenCalled();
++  });
++
++  it("follows the helpers-count policy: resolving after the first tick, then a live change", () => {
++    const helper = {
++      ...conv("helper", "running"),
++      labels: { "ae.status": "working", "ae.orch": "lead" },
++    };
++    setConversations([{ ...conv("lead", "running"), labels: WORKING }, helper]);
++    renderHook(() => useIdleNotifications());
++    // The policy has not resolved: it reads as off, helpers are not counted.
++    expect(setBadgeMock).toHaveBeenLastCalledWith(1);
++
++    act(() => client.setQueryData(AE_HELPERS_COUNT_QUERY_KEY, true));
++    expect(setBadgeMock).toHaveBeenLastCalledWith(2);
++
++    act(() => client.setQueryData(AE_HELPERS_COUNT_QUERY_KEY, false));
++    expect(setBadgeMock).toHaveBeenLastCalledWith(1);
++  });
++
++  it("counts a session that only another cached list holds, as the Dashboard row does", () => {
++    setConversations([{ ...conv("lead", "running"), labels: WORKING }]);
++    act(() => {
++      client.setQueryData(["conversations", "", true], {
++        pages: [
++          {
++            data: [{ ...conv("other", "running"), labels: WORKING }],
++            first_id: null,
++            last_id: null,
++            has_more: false,
++          },
++        ],
++        pageParams: [undefined],
++      });
++    });
++    renderHook(() => useIdleNotifications());
++    expect(setBadgeMock).toHaveBeenLastCalledWith(2);
++  });
+ });
+ 
+ describe("useIdleNotifications gating", () => {
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index 8feaa67cbd76f7b2203fc068414dc59c5338ec4b..5d2c30cc575da0ccdbc41a45bfb9ad6d39a16062 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -35,10 +35,8 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
+ // re-prompted. Under the Electron desktop shell the OS notification path
+ // manages permission, so that gate doesn't apply.
+ 
+-import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useRef } from "react";
+-import { aeBadgeCount, useAeBadgeScope } from "@/lib/aeBadgeScope";
+-import { readAeHelpersCount } from "@/lib/aeSlotLimit";
++import { useAeBadgeCount } from "@/lib/aeBadgeScope";
+ import { useNavigate } from "@/lib/routing";
+ import type { Conversation } from "@/hooks/useConversations";
+ import {
+@@ -126,10 +124,10 @@ function isWindowFocused(): boolean {
+ export function useIdleNotifications(activeConversationId?: string): void {
+   const navigate = useNavigate();
+   const { data } = useLoadedConversations();
+-  const queryClientRef = useRef(useQueryClient());
+-  const badgeScope = useAeBadgeScope();
+-  const badgeScopeRef = useRef(badgeScope);
+-  badgeScopeRef.current = badgeScope;
++  // The working-session count, the same number AeSlotsPill puts on the web app's icon.
++  const badgeCount = useAeBadgeCount();
++  const badgeCountRef = useRef(badgeCount);
++  badgeCountRef.current = badgeCount;
+   const prevStatus = useRef<Map<string, ConversationStatus>>(new Map());
+   const prevElicitations = useRef<Map<string, number>>(new Map());
+   // Last badge state sent to the shell, as a `count|navigatePath|title|body` key.
+@@ -212,13 +210,9 @@ export function useIdleNotifications(activeConversationId?: string): void {
+   // it differs from the last one sent. No-op in a plain browser (`setBadgeCount`
+   // is inert outside a native shell).
+   const pushBadge = (ids: Set<string>, conversations: Conversation[]) => {
+-    // The number is the working-session count (device setting, omnigent-ae);
+-    // the unread ids still pick the Android tap target and text.
+-    const count = aeBadgeCount(
+-      conversations,
+-      readAeHelpersCount(queryClientRef.current),
+-      badgeScopeRef.current,
+-    );
++    // The number is the working-session count (omnigent-ae); the unread ids
++    // still pick the Android tap target and text.
++    const count = badgeCountRef.current;
+     const activation = badgeActivationFor(ids, conversations);
+     const key = `${count}|${activation?.navigatePath ?? ""}|${activation?.title ?? ""}|${activation?.body ?? ""}`;
+     if (key === lastSentBadge.current) return;
+@@ -281,7 +275,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
+     // pushBadge and the focus state are refs; rerun only when the map changes.
+   }, [unseenTick]);
+ 
+-  // Changing the badge scope resends the number from the current list.
++  // A change in the working count (scope, helpers policy or list) resends the badge.
+   useEffect(() => {
+     const convs = latestConversations.current;
+     if (convs === null) return;
+@@ -294,8 +288,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
+       ),
+       convs,
+     );
+-    // pushBadge reads refs; rerun only when the scope changes.
+-  }, [badgeScope]);
++    // pushBadge reads refs; rerun only when the count changes.
++  }, [badgeCount]);
+ 
+   useEffect(() => {
+     // Still loading — don't compute a badge from an absent list (and don't
+diff --git a/web/src/lib/aeBadgeScope.test.ts b/web/src/lib/aeBadgeScope.test.ts
+index 14a9a2177ba1cb56c1fd4fbc829f91c6a8d0ab42..5e5cd03fc02e569088c0576c42aa8183990a4480 100644
+--- a/web/src/lib/aeBadgeScope.test.ts
++++ b/web/src/lib/aeBadgeScope.test.ts
+@@ -1,6 +1,12 @@
+-import { beforeEach, describe, expect, it } from "vitest";
++import { act, renderHook } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { Conversation } from "@/hooks/useConversations";
+-import { aeBadgeCount, readAeBadgeScope, writeAeBadgeScope } from "@/lib/aeBadgeScope";
++import {
++  aeBadgeCount,
++  readAeBadgeScope,
++  useAeBadgeScope,
++  writeAeBadgeScope,
++} from "@/lib/aeBadgeScope";
+ 
+ function row(id: string, extra: Partial<Conversation> = {}): Conversation {
+   return {
+@@ -57,3 +63,36 @@ describe("badge scope storage", () => {
+     expect(readAeBadgeScope()).toBe("all");
+   });
+ });
++
++describe("badge scope storage failures and cross-tab changes", () => {
++  afterEach(() => vi.restoreAllMocks());
++
++  it("reads the default and still notifies when localStorage throws", () => {
++    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
++      throw new Error("blocked");
++    });
++    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
++      throw new Error("blocked");
++    });
++    expect(readAeBadgeScope()).toBe("top-level");
++    expect(() => writeAeBadgeScope("all")).not.toThrow();
++  });
++
++  it("re-reads on a storage event for its key, and when another tab clears everything", () => {
++    window.localStorage.clear();
++    const { result } = renderHook(() => useAeBadgeScope());
++    expect(result.current).toBe("top-level");
++
++    window.localStorage.setItem("omnigent:ae-badge-scope", "all");
++    act(() => {
++      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:ae-badge-scope" }));
++    });
++    expect(result.current).toBe("all");
++
++    window.localStorage.clear();
++    act(() => {
++      window.dispatchEvent(new StorageEvent("storage", { key: null }));
++    });
++    expect(result.current).toBe("top-level");
++  });
++});
+diff --git a/web/src/lib/aeBadgeScope.ts b/web/src/lib/aeBadgeScope.ts
+index 7d39ac9b1652e5fc625befc4d6126f0202bdd6a7..e5f0b5b4498a1fb9e695145aecdc7266ac0894b4 100644
+--- a/web/src/lib/aeBadgeScope.ts
++++ b/web/src/lib/aeBadgeScope.ts
+@@ -3,8 +3,12 @@
+ // "top-level" (default) is the number the Session Dashboard pill shows; "all"
+ // adds working helper and child sessions. Device-local.
+ 
+-import { useSyncExternalStore } from "react";
++import { type QueryClient, useQueryClient } from "@tanstack/react-query";
++import { useCallback, useSyncExternalStore } from "react";
+ import { aeStatusOf, countAeSlots, isAeSlot } from "@/lib/aeLabels";
++import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { AE_HELPERS_COUNT_QUERY_KEY, readAeHelpersCount } from "@/lib/aeSlotLimit";
++import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import type { Conversation } from "@/hooks/useConversations";
+ 
+ const STORAGE_KEY = "omnigent:ae-badge-scope";
+@@ -39,7 +43,8 @@ export function writeAeBadgeScope(value: AeBadgeScope): void {
+ function subscribe(listener: () => void): () => void {
+   listeners.add(listener);
+   const onStorage = (event: StorageEvent) => {
+-    if (event.key === STORAGE_KEY) listener();
++    // A null key means another tab cleared all of localStorage.
++    if (event.key === STORAGE_KEY || event.key === null) listener();
+   };
+   window.addEventListener("storage", onStorage);
+   return () => {
+@@ -76,3 +81,36 @@ export function aeBadgeCount(
+   }
+   return held.size;
+ }
++
++/** Every cached `["conversations", ...]` list's rows, flattened (callers dedupe by id). */
++export function aeCachedConversationRows(queryClient: QueryClient) {
++  return queryClient
++    .getQueriesData<ConversationsInfiniteData>({ queryKey: ["conversations"] })
++    .flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []);
++}
++
++/** The app icon badge number from the query cache, by the device's scope. */
++export function readAeBadgeCount(queryClient: QueryClient, scope: AeBadgeScope): number {
++  return aeBadgeCount(
++    aeCachedConversationRows(queryClient),
++    readAeHelpersCount(queryClient),
++    scope,
++  );
++}
++
++/**
++ * The one badge number for every client: the Home Screen app (AeSlotsPill) and the
++ * native shells (useIdleNotifications) both read it here, so they cannot differ.
++ * Re-reads when the list, the helpers-count policy or the scope changes.
++ */
++export function useAeBadgeCount(): number {
++  const queryClient = useQueryClient();
++  const scope = useAeBadgeScope();
++  const subscribeToCounts = useCallback(
++    (onChange: () => void) =>
++      subscribeToQueryKeys(queryClient, [["conversations"], AE_HELPERS_COUNT_QUERY_KEY], onChange),
++    [queryClient],
++  );
++  const read = useCallback(() => readAeBadgeCount(queryClient, scope), [queryClient, scope]);
++  return useSyncExternalStore(subscribeToCounts, read, read);
++}
+diff --git a/web/src/lib/aeSettingHints.ts b/web/src/lib/aeSettingHints.ts
+index 47b375428fa4181871b515b83de6a6937201025e..b5df4c6923328ee26808c436bb3046de94736c44 100644
+--- a/web/src/lib/aeSettingHints.ts
++++ b/web/src/lib/aeSettingHints.ts
+@@ -207,7 +207,7 @@ export const AE_SETTING_HINTS = {
+   },
+   "chat.badge_scope": {
+     label: "App icon badge counts",
+-    hint: "Top-level sessions (default): working solo and parent sessions. All sessions: helpers too. Saved on this device.",
++    hint: "Top-level sessions (default): working solo and parent sessions. All sessions: working child and helper sessions too. Saved on this device.",
+     source: "existing",
+   },
+   "chat.pin_family": {
+diff --git a/web/src/pages/settings/AeBadgeScopeSetting.test.tsx b/web/src/pages/settings/AeBadgeScopeSetting.test.tsx
+index b276120579a7105ae80a98da9f859d5d9041389f..ae366bf2a7d0bf3c900d2a8c07fa78dbe72b23a5 100644
+--- a/web/src/pages/settings/AeBadgeScopeSetting.test.tsx
++++ b/web/src/pages/settings/AeBadgeScopeSetting.test.tsx
+@@ -26,4 +26,20 @@ describe("AeBadgeScopeSetting", () => {
+     fireEvent.click(screen.getByTestId("ae-badge-scope-all"));
+     expect(readAeBadgeScope()).toBe("all");
+   });
++
++  it("is a labelled radio group with the saved choice checked, and arrow keys select", () => {
++    render(<AeBadgeScopeSetting />);
++    expect(screen.getByRole("radiogroup", { name: "App icon badge counts" })).toBeInTheDocument();
++    const top = screen.getByRole("radio", { name: /Top-level sessions/ });
++    const all = screen.getByRole("radio", { name: /All sessions/ });
++    expect(top).toHaveAttribute("aria-checked", "true");
++    expect(all).toHaveAttribute("aria-checked", "false");
++
++    fireEvent.keyDown(top, { key: "ArrowRight" });
++    expect(readAeBadgeScope()).toBe("all");
++    expect(screen.getByRole("radio", { name: /All sessions/ })).toHaveAttribute(
++      "aria-checked",
++      "true",
++    );
++  });
+ });
+diff --git a/web/src/pages/settings/AeBadgeScopeSetting.tsx b/web/src/pages/settings/AeBadgeScopeSetting.tsx
+index 6950423dfa514748c8efe2b87946b482125c7ed4..be97f4c9928ae0883f2ce937ff5715af834e5e1b 100644
+--- a/web/src/pages/settings/AeBadgeScopeSetting.tsx
++++ b/web/src/pages/settings/AeBadgeScopeSetting.tsx
+@@ -17,7 +17,7 @@ const CARDS: Record<AeBadgeScope, { label: string; title: string }> = {
+     label: "Top-level sessions",
+     title: "The badge counts working solo and parent sessions, as the Session Dashboard does.",
+   },
+-  all: { label: "All sessions", title: "The badge also counts working helper sessions." },
++  all: { label: "All sessions", title: "The badge also counts working child and helper sessions." },
+ };
+ 
+ export function AeBadgeScopeSetting() {

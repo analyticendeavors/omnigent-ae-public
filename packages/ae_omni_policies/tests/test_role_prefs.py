@@ -1171,3 +1171,53 @@ def test_lead_handoff_tokens_default_round_trip_and_left_out_when_absent(tmp_pat
 def test_lead_handoff_tokens_refuses_bad_values(bad: object) -> None:
     with pytest.raises(ValueError):
         RolesPut.model_validate(_body(lead_handoff_tokens=bad))
+
+
+def test_master_brief_at_default_round_trip_and_left_out_when_absent(tmp_path: Path) -> None:
+    path = tmp_path / "roles.json"
+    store = RolePrefsStore(path)
+    assert store.master_brief_at("u") == role_prefs.DEFAULT_BRIEF_AT == "08:00"
+    saved = store.put("u", RolesPut.model_validate(_body()))
+    assert saved.state.master_brief_at is None
+    assert "master_brief_at" not in json.loads(path.read_text())["users"]["u"]
+    store.put("u", RolesPut.model_validate(_body(revision=1, master_brief_at="07:45")))
+    assert RolePrefsStore(path).master_brief_at("u") == "07:45"
+    # A save that does not mention it keeps it; "off" reads as None; null is the default again.
+    store.put("u", RolesPut.model_validate(_body(revision=2)))
+    assert RolePrefsStore(path).master_brief_at("u") == "07:45"
+    store.put("u", RolesPut.model_validate(_body(revision=3, master_brief_at="off")))
+    assert RolePrefsStore(path).master_brief_at("u") is None
+    store.put("u", RolesPut.model_validate(_body(revision=4, master_brief_at=None)))
+    assert RolePrefsStore(path).master_brief_at("u") == "08:00"
+    assert store.master_brief_at("other") == "08:00"
+
+
+def test_master_alerts_reads_as_on_keeps_when_absent_and_is_left_out_when_unset(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "roles.json"
+    store = RolePrefsStore(path)
+    assert store.master_alerts("u") is True
+    store.put("u", RolesPut.model_validate(_body()))
+    assert "master_alerts" not in json.loads(path.read_text())["users"]["u"]
+    store.put("u", RolesPut.model_validate(_body(revision=1, master_alerts=False)))
+    assert RolePrefsStore(path).master_alerts("u") is False
+    store.put("u", RolesPut.model_validate(_body(revision=2)))  # absent keeps it
+    assert RolePrefsStore(path).master_alerts("u") is False
+    assert store.master_alerts("other") is True
+    store.put("u", RolesPut.model_validate(_body(revision=3, master_alerts=None)))
+    assert RolePrefsStore(path).master_alerts("u") is True
+    with pytest.raises(ValueError, match="master_alerts"):
+        RolesPut.model_validate(_body(master_alerts="no"))
+
+
+def test_master_brief_at_21_45_saves_and_22_00_is_refused() -> None:
+    assert RolesPut.model_validate(_body(master_brief_at="21:45")).master_brief_at == "21:45"
+    with pytest.raises(ValueError, match="21:45"):
+        RolesPut.model_validate(_body(master_brief_at="22:00"))
+
+
+@pytest.mark.parametrize("bad", ["8:00", "08:10", "24:00", "08:00:00", "Off", "", 800, True])
+def test_master_brief_at_refuses_bad_values(bad: object) -> None:
+    with pytest.raises(ValueError, match=r"master_brief_at|string"):
+        RolesPut.model_validate(_body(master_brief_at=bad))

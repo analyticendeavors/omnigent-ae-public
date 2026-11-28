@@ -336,3 +336,104 @@ def test_cli_exits_2_for_a_hold_ending_too_far_from_now(
     assert deploy_hold.main(now=NOW) == 2
     out = capsys.readouterr()
     assert out.out == "" and "more than 3 hours away" in out.err
+
+
+# ── holds set from the master chat: via and covers (2026-11-27) ──────────
+
+
+def test_a_master_hold_is_stored_with_via_and_the_hold_it_covers(tmp_path: Path) -> None:
+    path = tmp_path / "hold.json"
+    store = DeployHoldStore(path)
+    store.set(1, "member", now=NOW)
+    hold, running = store.set_via_master(3, "owner", now=NOW + 60)
+    assert running is None and hold is not None
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "until": NOW + 60 + 3 * 3600,
+        "set_at": NOW + 60,
+        "set_by": "owner",
+        "via": "master_chat",
+        "covers": {"until": NOW + 3600, "by": "member"},
+    }
+    assert DeployHoldStore(path).read(now=NOW + 120).hold == hold
+
+
+def test_a_master_hold_never_shortens_a_running_hold() -> None:
+    store = DeployHoldStore()
+    longer = store.set(3, "member", now=NOW)
+    hold, running = store.set_via_master(1, "owner", now=NOW + 60)
+    assert hold is None and running == longer
+    assert store.read(now=NOW + 61).hold == longer
+
+
+def test_a_second_master_hold_of_the_same_user_keeps_the_first_cover() -> None:
+    store = DeployHoldStore()
+    store.set(1, "member", now=NOW)
+    store.set_via_master(2, "owner", now=NOW)
+    again, _ = store.set_via_master(3, "owner", now=NOW + 60)
+    assert again is not None and again.covers is not None and again.covers.by == "member"
+    ended = store.end_via_master("owner", now=NOW + 120)
+    assert ended.kind == "restored" and ended.now is not None and ended.now.set_by == "member"
+
+
+def test_ending_restores_a_cover_only_while_it_still_runs() -> None:
+    store = DeployHoldStore()
+    store.set(1, "member", now=NOW)
+    store.set_via_master(3, "owner", now=NOW)
+    ended = store.end_via_master("owner", now=NOW + 3601)
+    assert ended.kind == "ended" and store.read(now=NOW + 3602).hold is None
+
+
+def test_ending_acts_only_on_the_users_own_master_hold() -> None:
+    store = DeployHoldStore()
+    plain_hold = store.set(2, "owner", now=NOW)
+    assert store.end_via_master("owner", now=NOW + 1).kind == "foreign"
+    assert store.read(now=NOW + 2).hold == plain_hold
+    store.clear(now=NOW)
+    store.set_via_master(2, "owner", now=NOW)
+    assert store.end_via_master("someone", now=NOW + 1).kind == "foreign"
+    assert store.end_via_master("owner", now=NOW + 2).kind == "ended"
+    assert store.end_via_master("owner", now=NOW + 3).kind == "none"
+
+
+def test_ending_with_an_expected_end_leaves_a_newer_master_hold_alone() -> None:
+    store = DeployHoldStore()
+    first = store.set_via_master(1, "owner", now=NOW)[0]
+    assert first is not None
+    newer = store.set_via_master(3, "owner", now=NOW + 60)[0]
+    assert newer is not None and newer.until != first.until
+    assert store.end_via_master("owner", until=first.until, now=NOW + 61).kind == "foreign"
+    assert store.read(now=NOW + 62).hold == newer
+    assert store.end_via_master("owner", until=newer.until, now=NOW + 62).kind == "ended"
+
+
+def test_clear_if_until_ends_only_the_named_hold() -> None:
+    store = DeployHoldStore()
+    hold = store.set(2, "owner", now=NOW)
+    assert store.clear_if_until(hold.until + 1, now=NOW + 1) is False
+    assert store.read(now=NOW + 2).hold == hold
+    assert store.clear_if_until(hold.until, now=NOW + 2) is True
+    assert store.read(now=NOW + 3).hold is None
+    assert store.clear_if_until(hold.until, now=NOW + 3) is False
+
+
+def test_a_record_from_before_via_still_reads_and_bad_via_is_dropped(tmp_path: Path) -> None:
+    path = tmp_path / "hold.json"
+    old = {"version": 1, "until": NOW + 3600, "set_at": NOW, "set_by": "owner"}
+    _write(path, old)
+    hold = DeployHoldStore(path).read(now=NOW + 1).hold
+    assert hold is not None and hold.via is None and hold.covers is None
+    _write(path, {**old, "via": "elsewhere", "covers": {"until": "x", "by": 1}})
+    hold = DeployHoldStore(path).read(now=NOW + 1).hold
+    assert hold is not None and hold.via is None and hold.covers is None
+
+
+def test_a_plain_hold_is_written_without_the_new_fields(tmp_path: Path) -> None:
+    path = tmp_path / "hold.json"
+    DeployHoldStore(path).set(1, "owner", now=NOW)
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {
+        "version",
+        "until",
+        "set_at",
+        "set_by",
+    }
