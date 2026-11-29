@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:56:31 -0800
+Subject: [PATCH 458/465] [ae-patch] Hide the status line on merged shell chips
+ and stop quoted loop delimiters from over-merging
+
+---
+ web/src/components/AeSessionActivity.test.tsx | 54 +++++++++++++++++++
+ web/src/components/AeSessionActivity.tsx      |  4 +-
+ web/src/lib/aeShellChipGroups.test.ts         |  7 +++
+ web/src/lib/aeShellChipGroups.ts              |  7 ++-
+ 4 files changed, 70 insertions(+), 2 deletions(-)
+
+diff --git a/web/src/components/AeSessionActivity.test.tsx b/web/src/components/AeSessionActivity.test.tsx
+index fa22596a440f16d02ea2b97a40213b9af4c311ef..dec4e2463d37e3646e0dfaff71eed1337c6e2763 100644
+--- a/web/src/components/AeSessionActivity.test.tsx
++++ b/web/src/components/AeSessionActivity.test.tsx
+@@ -441,6 +441,60 @@ describe("chat status line", () => {
+     expect(members).toHaveTextContent("echo second");
+   });
+ 
++  it("labels a merged chip with the shared condition and prints each member's status", () => {
++    const loop = (id: string, tail: string, status: string) => ({
++      id,
++      status,
++      command: `until [ -f x ]; do sleep 5; done; ${tail}`,
++    });
++    setup({
++      backgroundTaskCount: 2,
++      backgroundTasks: [loop("w1", "echo first", "running"), loop("w2", "echo second", "failed")],
++    });
++    wrap(<AeSessionActivityLine showsWorking />);
++    const chip = screen.getByTestId("ae-activity-shell-chip");
++    expect(chip).toHaveTextContent("until [ -f x ]");
++    expect(chip).not.toHaveTextContent("echo first");
++    fireEvent.click(chip);
++    const items = screen.getByTestId("ae-activity-shell-members").querySelectorAll("li");
++    expect(items[0]).toHaveTextContent("echo first");
++    expect(items[0]).toHaveTextContent("(running)");
++    expect(items[1]).toHaveTextContent("echo second");
++    expect(items[1]).toHaveTextContent("(failed)");
++    // The member list owns statuses; no single status line under the label.
++    expect(screen.queryByText("running")).toBeNull();
++    expect(screen.queryByText("failed")).toBeNull();
++  });
++
++  it("shows a single shell's status line", () => {
++    setup({
++      backgroundTaskCount: 1,
++      backgroundTasks: [{ id: "s1", command: "sleep 120", status: "running" }],
++    });
++    wrap(<AeSessionActivityLine showsWorking />);
++    fireEvent.click(screen.getByTestId("ae-activity-shell-chip"));
++    expect(screen.getByText("running")).toBeInTheDocument();
++  });
++
++  it("collapses again when groups shrink to three and grow back past it", () => {
++    const shells = (n: number) =>
++      Array.from({ length: n }, (_, i) => ({ id: `s${i}`, command: `sleep ${i + 1}` }));
++    setup({ backgroundTaskCount: 5, backgroundTasks: shells(5) });
++    wrap(<AeSessionActivityLine showsWorking />);
++    fireEvent.click(screen.getByTestId("ae-activity-shell-more"));
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(5);
++    act(() => {
++      useChatStore.setState({ backgroundTaskCount: 3, backgroundTasks: shells(3) });
++    });
++    expect(screen.queryByTestId("ae-activity-shell-more")).toBeNull();
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
++    act(() => {
++      useChatStore.setState({ backgroundTaskCount: 6, backgroundTasks: shells(6) });
++    });
++    expect(screen.getAllByTestId("ae-activity-shell-chip")).toHaveLength(3);
++    expect(screen.getByTestId("ae-activity-shell-more")).toHaveTextContent("+3 more");
++  });
++
+   it("opens a shell chip's details", () => {
+     setup({
+       backgroundTaskCount: 1,
+diff --git a/web/src/components/AeSessionActivity.tsx b/web/src/components/AeSessionActivity.tsx
+index 67b360b4b12d93e041a211428218bd1415990700..96465326c542561858cdefa7470f4289d1edbd81 100644
+--- a/web/src/components/AeSessionActivity.tsx
++++ b/web/src/components/AeSessionActivity.tsx
+@@ -317,7 +317,9 @@ function ShellChip({
+               {command}
+             </span>
+           )}
+-          {task.status && <span className="text-xs text-muted-foreground">{task.status}</span>}
++          {task.status && count === 1 && (
++            <span className="text-xs text-muted-foreground">{task.status}</span>
++          )}
+           {group && group.length > 1 && <AeShellGroupMembers tasks={group} />}
+         </div>
+       </PopoverContent>
+diff --git a/web/src/lib/aeShellChipGroups.test.ts b/web/src/lib/aeShellChipGroups.test.ts
+index 879084aa803a68aace1d3971c54a0a6dbf787df7..ee581829ebe2a59d9708b3c341b5265231999516 100644
+--- a/web/src/lib/aeShellChipGroups.test.ts
++++ b/web/src/lib/aeShellChipGroups.test.ts
+@@ -65,6 +65,13 @@ describe("aeGroupShells", () => {
+     ).toHaveLength(2);
+   });
+ 
++  it("does not cut at a `; do ` inside a quoted string", () => {
++    const a = "until grep '; do sleep 5; done' a; do sleep 5; done";
++    const b = "until grep '; do sleep 5; done' b; do sleep 5; done";
++    expect(aeGroupShells([{ command: a }, { command: b }])).toHaveLength(2);
++    expect(aeGroupShells([{ command: a }, { command: a }])).toHaveLength(1);
++  });
++
+   it("keeps a description and a command with the same text apart", () => {
+     expect(aeGroupShells([{ description: "sleep 1" }, { command: "sleep 1" }])).toHaveLength(2);
+   });
+diff --git a/web/src/lib/aeShellChipGroups.ts b/web/src/lib/aeShellChipGroups.ts
+index f1cded94cec9fcd807f91c457fee92065924840f..c19cc26175d661625f8db10853df8ebf4687f428 100644
+--- a/web/src/lib/aeShellChipGroups.ts
++++ b/web/src/lib/aeShellChipGroups.ts
+@@ -22,6 +22,10 @@ export function aeShellLabel(task: BackgroundTaskInfo): string {
+ const WAIT_LOOP_START = /^(?:until |while |timeout\s+\d+\s+bash\s+-c\s+'while)/;
+ const SLEEP_BODY = /^sleep \d+(?:\.\d+)?$/;
+ 
++function hasOpenQuote(s: string): boolean {
++  return (s.split("'").length - 1) % 2 === 1 || (s.split('"').length - 1) % 2 === 1;
++}
++
+ /**
+  * The whitespace-collapsed text a chip shows. A wait loop (`until`, `while`,
+  * `timeout N bash -c 'while`) whose body is only `sleep <n>` is cut at its
+@@ -32,7 +36,8 @@ export function aeShellGroupText(task: BackgroundTaskInfo): string {
+   const text = aeShellLabel(task).replace(/\s+/g, " ");
+   if (!task.description?.trim() && WAIT_LOOP_START.test(text)) {
+     const cut = text.indexOf("; do ");
+-    if (cut > 0) {
++    // A quote left open before the cut means the `; do ` sits inside a string.
++    if (cut > 0 && !hasOpenQuote(text.slice(0, cut))) {
+       const rest = text.slice(cut + 5);
+       const end = rest.indexOf("; done");
+       if (end >= 0 && SLEEP_BODY.test(rest.slice(0, end).trim())) return text.slice(0, cut);

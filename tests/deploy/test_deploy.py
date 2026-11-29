@@ -1314,7 +1314,9 @@ def test_image_workflow_attests_only_a_pushed_public_image() -> None:
     assert attest["with"] == {
         "subject-name": "${{ env.IMAGE }}",
         "subject-digest": "${{ env.IMAGE_DIGEST }}",
-        "push-to-registry": True,
+        # In GHCR the certificate-signed bundle makes cosign 2.6 refuse the
+        # release key signature, so it stays in the attestation store.
+        "push-to-registry": False,
     }
     push = steps[names.index("Push the tag")]["run"]
     assert 'docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG"' in push

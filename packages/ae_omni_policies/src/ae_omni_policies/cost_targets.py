@@ -19,11 +19,15 @@ persistence off): an id, a name, an on/off switch, a scope, a measure and a limi
   each one, alerted separately.
 
 No new Azure query: spend rules read only what :mod:`.azure_cost` already holds
-(:func:`.azure_cost.snapshot`). Cost Management is rate limited and shared. Each subscription is
-judged by its own read time (``readAt``): one over six hours old, or never read, gives status
-``cannot-evaluate`` and no alert for the rules that need it; a rate limit alone blanks nothing
-(the answer's ``note`` says it). Every target is ``cannot-evaluate`` only when Azure is not
-configured, was never read, or every subscription is too old.
+(:func:`.azure_cost.snapshot`). Cost Management is rate limited and shared. Since 2026-11-25 a tick
+calls :func:`.azure_cost.overview` once the last pass is :data:`AZURE_KICK_EVERY` old, which starts
+the card's own reading, so the numbers stay fresh on a day nobody opens the card. Unattended, that
+is at most one pass an hour (the card's two-minute retry after a transient failure runs only while
+someone has the card open), and never inside a 429 wait. Each subscription is judged by its own
+read time (``readAt``): one over six hours old, or never read, gives status ``cannot-evaluate`` and
+no alert for the rules that need it; a rate limit alone blanks nothing (the answer's ``note`` says
+it). Every target is ``cannot-evaluate`` only when Azure is not configured, was never read, or
+every subscription is too old.
 Amounts are USD as Azure reports them (its ``CostUSD`` column), so a subscription billed in GBP
 is judged against its USD limit. Only a reading that fell back to its own non-USD currency
 (Azure sent no ``CostUSD``) is skipped.
@@ -114,6 +118,7 @@ POLL_S = 60.0
 FABRIC_EVERY_S = 3600.0
 FABRIC_RETRY_S = 300.0
 FABRIC_REFRESH_WAIT_S = 60.0
+AZURE_KICK_EVERY = timedelta(hours=1)
 LIST_SCOPE_MAX = 100
 SERVICE_LIST_MAX = 50
 REASON_MAX = 160
@@ -1543,6 +1548,18 @@ async def tick(*, fabric_due: bool, now: datetime | None = None) -> None:
     """One look: a spend pass when Azure has a new reading, a Fabric pass when due."""
     global _last_fabric, _seen_at, _dirty
     at = now or datetime.now(UTC)
+    try:
+        # Start the Azure card's own reading when the last pass is an hour old (2026-11-25):
+        # only a visit to the card (or a boot) did, so a day without one aged every subscription
+        # past READING_MAX_AGE and the Admin Center showed Cost targets as unread. The hour is
+        # counted here, not left to the card's cache, because a transient failure makes the card
+        # retry in two minutes, and unattended that would be 30 passes an hour. The card's 429
+        # wait still holds (overview starts nothing inside it); this never waits for the reading.
+        last = azure_cost.snapshot()
+        if last is not None and (last["at"] is None or at - last["at"] >= AZURE_KICK_EVERY):
+            await azure_cost.overview()
+    except Exception as exc:  # noqa: BLE001  the alerts must not stop on the card's reading
+        _logger.warning("cost targets: Azure reading not started (%s)", type(exc).__name__)
     cfg = config()
     if not cfg.on:
         return

@@ -65,6 +65,8 @@ export const BOX_HEALTH_HINTS = {
     "Counted and sized, never listed, never removed. A container's ages are approximate: they use each folder's own change time.",
   cleanup:
     "Cleanups the box offers now. Each one asks you to confirm first, and the box skips anything a live session still holds.",
+  autoClean:
+    "The box's own six-hourly sweep of old test leftovers at the top of /tmp. Counts only; it never needs a click.",
   cleanAction:
     "Opens a confirm step with the exact numbers. Nothing is removed until you confirm there.",
   cleanUp: "Opens Details on the confirm step for this cleanup. Nothing is removed until you confirm.",
@@ -422,6 +424,18 @@ function cleanupSection(view: BoxHealthView): HTMLElement {
           aged
             .map((a) => `${countText(a.count)} folder${a.count === 1 ? "" : "s"} in ${a.owner}'s container`)
             .join("; "),
+      ),
+    );
+  }
+  const sweep = view.details.cleanup?.last_sweep;
+  if (sweep) {
+    nodes.push(
+      el(
+        "p",
+        { class: "bh-line bh-dim", title: BOX_HEALTH_HINTS.autoClean },
+        `Auto-clean: last run ${clock(sweep.at)}, removed ${countText(sweep.removed)} item${sweep.removed === 1 ? "" : "s"}, ${sizeText(sweep.bytes)}` +
+          (sweep.partial ? " (stopped early)" : "") +
+          (sweep.failed ? `, ${countText(sweep.failed)} failed` : ""),
       ),
     );
   }

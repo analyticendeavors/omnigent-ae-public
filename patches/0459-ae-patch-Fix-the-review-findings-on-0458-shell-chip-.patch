@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:05:44 -0800
+Subject: [PATCH 459/465] [ae-patch] Fix the review findings on 0458 shell chip
+ quote handling
+
+---
+ web/src/lib/aeShellChipGroups.test.ts | 46 ++++++++++++++++++++++++---
+ web/src/lib/aeShellChipGroups.ts      | 42 +++++++++++++++++++-----
+ 2 files changed, 75 insertions(+), 13 deletions(-)
+
+diff --git a/web/src/lib/aeShellChipGroups.test.ts b/web/src/lib/aeShellChipGroups.test.ts
+index ee581829ebe2a59d9708b3c341b5265231999516..6c499538e448af32530e213aed081c5678e76508 100644
+--- a/web/src/lib/aeShellChipGroups.test.ts
++++ b/web/src/lib/aeShellChipGroups.test.ts
+@@ -65,11 +65,47 @@ describe("aeGroupShells", () => {
+     ).toHaveLength(2);
+   });
+ 
+-  it("does not cut at a `; do ` inside a quoted string", () => {
+-    const a = "until grep '; do sleep 5; done' a; do sleep 5; done";
+-    const b = "until grep '; do sleep 5; done' b; do sleep 5; done";
+-    expect(aeGroupShells([{ command: a }, { command: b }])).toHaveLength(2);
+-    expect(aeGroupShells([{ command: a }, { command: a }])).toHaveLength(1);
++  const W = "; do sleep 5; done";
++  it.each([
++    [
++      "timeout bash -c form",
++      [
++        `timeout 30 bash -c 'while [ ! -f x ]${W}'; echo a`,
++        `timeout 30 bash -c 'while [ ! -f x ]${W}'; echo b`,
++      ],
++      [2],
++    ],
++    [
++      "escaped quote keeps the quoted delimiter inside the string",
++      [`until grep "foo\\"${W}" a${W}`, `until grep "foo\\"${W}" b${W}`],
++      [1, 1],
++    ],
++    [
++      "apostrophe inside double quotes",
++      [`until grep -q "don't" f${W}; tail1`, `until grep -q "don't" f${W}; tail2`],
++      [2],
++    ],
++    [
++      "nested quotes in the condition",
++      [
++        `until [ -z "$(pgrep -f 'x.mjs')" ]${W}; one`,
++        `until [ -z "$(pgrep -f 'x.mjs')" ]${W}; two`,
++      ],
++      [2],
++    ],
++    [
++      "quoted delimiter then a real one, same condition",
++      [`until grep '${W}' a${W}; one`, `until grep '${W}' a${W}; two`],
++      [2],
++    ],
++    [
++      "quoted delimiter then a real one, different quoted strings",
++      [`until grep '${W}' a${W}`, `until grep '${W}' b${W}`],
++      [1, 1],
++    ],
++  ])("%s", (_name, commands, counts) => {
++    const groups = aeGroupShells(commands.map((command) => ({ command })));
++    expect(groups.map((g) => g.count)).toEqual(counts);
+   });
+ 
+   it("keeps a description and a command with the same text apart", () => {
+diff --git a/web/src/lib/aeShellChipGroups.ts b/web/src/lib/aeShellChipGroups.ts
+index c19cc26175d661625f8db10853df8ebf4687f428..fb4e7f5d206b13e6bd4302d46dfe3d62b795836e 100644
+--- a/web/src/lib/aeShellChipGroups.ts
++++ b/web/src/lib/aeShellChipGroups.ts
+@@ -22,8 +22,33 @@ export function aeShellLabel(task: BackgroundTaskInfo): string {
+ const WAIT_LOOP_START = /^(?:until |while |timeout\s+\d+\s+bash\s+-c\s+'while)/;
+ const SLEEP_BODY = /^sleep \d+(?:\.\d+)?$/;
+ 
+-function hasOpenQuote(s: string): boolean {
+-  return (s.split("'").length - 1) % 2 === 1 || (s.split('"').length - 1) % 2 === 1;
++const TIMEOUT_BASH_PREFIX = /^timeout\s+\d+\s+bash\s+-c\s+'/;
++
++/**
++ * First index at or after `from` where `needle` starts outside any quotes, or -1.
++ * A backslash escapes the next character outside single quotes. With `endAtQuote`,
++ * an unquoted `'` closes the scanned script and ends the search.
++ */
++function indexOutsideQuotes(text: string, needle: string, from: number, endAtQuote: boolean) {
++  let quote: "'" | '"' | null = null;
++  for (let i = from; i < text.length; i++) {
++    const c = text[i];
++    if (quote === "'") {
++      if (c === "'") quote = null;
++    } else if (c === "\\") {
++      i += 1;
++    } else if (quote === '"') {
++      if (c === '"') quote = null;
++    } else if (text.startsWith(needle, i)) {
++      return i;
++    } else if (c === "'") {
++      if (endAtQuote) return -1;
++      quote = c;
++    } else if (c === '"') {
++      quote = c;
++    }
++  }
++  return -1;
+ }
+ 
+ /**
+@@ -35,12 +60,13 @@ function hasOpenQuote(s: string): boolean {
+ export function aeShellGroupText(task: BackgroundTaskInfo): string {
+   const text = aeShellLabel(task).replace(/\s+/g, " ");
+   if (!task.description?.trim() && WAIT_LOOP_START.test(text)) {
+-    const cut = text.indexOf("; do ");
+-    // A quote left open before the cut means the `; do ` sits inside a string.
+-    if (cut > 0 && !hasOpenQuote(text.slice(0, cut))) {
+-      const rest = text.slice(cut + 5);
+-      const end = rest.indexOf("; done");
+-      if (end >= 0 && SLEEP_BODY.test(rest.slice(0, end).trim())) return text.slice(0, cut);
++    const prefix = TIMEOUT_BASH_PREFIX.exec(text)?.[0].length;
++    const start = prefix ?? 0;
++    const cut = indexOutsideQuotes(text, "; do ", start, prefix !== undefined);
++    if (cut > 0) {
++      const body = cut + 5;
++      const end = indexOutsideQuotes(text, "; done", body, prefix !== undefined);
++      if (end >= 0 && SLEEP_BODY.test(text.slice(body, end).trim())) return text.slice(0, cut);
+     }
+   }
+   return text;

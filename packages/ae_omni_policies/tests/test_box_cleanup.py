@@ -395,6 +395,148 @@ def test_accepted_residual_risk_names_with_a_digit_still_match() -> None:
     assert box_cleanup.litter_group("tmpbackups1")
 
 
+MKTEMP_SUFFIXES = ["0AiAe9", "0DknIH", "0jHBiZ", "01EqMQ", "0uYX2S"]
+# Live mktemp suffixes that switch character class fewer than three times: refused on purpose
+# (left to the Fix chat and systemd's 10-day rule), the cost of refusing typed names.
+LOW_MIX_SUFFIXES = ["002HQG", "01WPYf", "0008Bi", "00mzu8", "027YMm"]
+TIGHT_PREFIXES = [
+    "doodle-kit-bad-",
+    "doodle-kit-",
+    "omnigent-navigation-test-",
+    "stage-render-",
+    "desk-reviewed-",
+    "omnigent-update-test-",
+    "chrome-glob-",
+    "lightsync-",
+    "rotation-test-",
+]
+
+
+@pytest.mark.parametrize("prefix", TIGHT_PREFIXES)
+def test_the_2026_11_25_mktemp_shapes_match_their_live_suffixes(prefix: str) -> None:
+    for suffix in MKTEMP_SUFFIXES:
+        hit = box_cleanup.litter_group(prefix + suffix)
+        assert hit and hit[0] == prefix + "*", (prefix, suffix)
+
+
+@pytest.mark.parametrize("prefix", TIGHT_PREFIXES)
+def test_short_human_suffixes_on_the_new_prefixes_are_kept(prefix: str) -> None:
+    for suffix in (
+        *("take01", "final2", "site01", "run001", "photos", "Photos", "backup", "v2", ""),
+        *("Take01", "Run001", "Test01", "Bob202", "HTTPS1", "2026Q4", "202611"),
+        *LOW_MIX_SUFFIXES,
+    ):
+        assert not box_cleanup.litter_group(prefix + suffix), (prefix, suffix)
+    # Wrong length or an extra character never matches.
+    for name in (prefix + "002HQ", prefix + "002HQGx", prefix + "002HQG\n", prefix + "002H-G"):
+        assert not box_cleanup.litter_group(name), name
+
+
+NEW_SHAPES = {
+    "wdbg-prof-*": ["wdbg-prof-1795658523002", "wdbg-prof-00ab12cd34ef"],
+    "wall<n>-db-test-*": [
+        "wall2-db-test-1111787-1795831870065595273-0",
+        "wall12-db-test-1170727-1795832163979807520-5",
+        "wall2-db-test-1a2b3c-abcdef0123456789-3",
+    ],
+    "uv-setuptools-*.lock": ["uv-setuptools-00d69e63e50a0946.lock"],
+    "uv-*.lock": ["uv-00d69e63e50a0946.lock"],
+    "pi-usage-*.json": ["pi-usage-3656490.json", "pi-usage-1.json"],
+}
+NEW_SHAPE_MISSES = [
+    "wdbg-prof-",
+    "wdbg-prof-1234567",
+    "wdbg-prof-ABCDEF012345",
+    "wdbg-prof-1795658523002x",
+    "wdbg-prof-1795658523002\n",
+    "wdbg-prof-17956585-23002",
+    "wall2-db-test-1111787-1795831870065595273",
+    "wall2-db-test-1111787-1795831870065595273-",
+    "wall2-db-test-1111787-1795831870065595273-0x",
+    "wall2-db-test-1111787-1795831870065595273-0\n",
+    "wall-db-test-1111787-1795831870065595273-0",
+    "wall2-db-test-xyz-1795831870065595273-0",
+    "Wall2-db-test-1111787-1795831870065595273-0",
+    "wall2-db-test-1111787-1795831870065595273-0-1",
+    "uv-00d69e63e50a094.lock",
+    "uv-00d69e63e50a09460.lock",
+    "uv-00D69E63E50A0946.lock",
+    "uv-00d69e63e50a0946.lock.bak",
+    "uv-00d69e63e50a0946.lockx",
+    "uv-00d69e63e50a0946.lock\n",
+    "uv-notes.lock",
+    "uv-setuptools-00d69e63e50a094.lock",
+    "uv-setuptools-00d69e63e50a0946.lock.x",
+    "uv-setuptools-.lock",
+    "pi-usage-.json",
+    "pi-usage-3656490.json.bak",
+    "pi-usage-3656490.jsonl",
+    "pi-usage-3656490.json\n",
+    "pi-usage-ABC.json",
+    "pi-usage-notes.json",
+    "pi-usage-12345678901234567.json",
+    "pi-usage-ab12.json",
+    "pi-usage-3656490a.json",
+    "r1_2.txt",
+    "run1.txt",
+    "x1",
+]
+
+
+def test_the_2026_11_28_shapes_match_their_live_names() -> None:
+    for label, names in NEW_SHAPES.items():
+        for name in names:
+            hit = box_cleanup.litter_group(name)
+            assert hit and hit[0] == label, name
+            assert box_health_scan.group_of(name) == label, name
+
+
+def test_the_2026_11_28_shapes_refuse_near_misses() -> None:
+    for name in NEW_SHAPE_MISSES:
+        assert not box_cleanup.litter_group(name), name
+        assert box_health_scan.group_of(name) == "other", name
+
+
+def test_the_python_tempfile_shapes_need_eight_characters_and_a_digit() -> None:
+    for prefix in ("wall-helper-tests-", "omnigent-pytest-"):
+        for suffix in ("a1b2c3d4", "k_9x0q2z", "03gfw9h_", "01yk1clq"):
+            assert box_cleanup.litter_group(prefix + suffix), (prefix, suffix)
+        for suffix in (
+            *("baseline", "backups", "a1b2c3d", "a1b2c3d45", "A1b2c3d4", "a1b2c3d4\n"),
+            *("12345678", "backup01", "release1", "v2backup", "test_run"),
+        ):
+            assert not box_cleanup.litter_group(prefix + suffix), (prefix, suffix)
+
+
+def test_other_near_misses_on_the_new_shapes_do_not_match() -> None:
+    for name in (
+        "doodle-kit-photos",
+        "doodle-kit-bad",
+        "stage-render-final",
+        "stage-render-take01",
+        "lightsync-site01",
+        "doodle-kit-bad-photos",
+        # Not added on purpose: a live browser's singleton folders look idle (2026-11-25).
+        "org.chromium.Chromium.9gGJBn",
+        "org.chromium.Chromium.scoped_dir.AbC123",
+        "org.chromium.Chromium.backup",
+    ):
+        assert not box_cleanup.litter_group(name), name
+
+
+def test_litter_pattern_labels_and_scan_groups_stay_in_step() -> None:
+    """Every removable shape is counted under its own name by the card's scan, in the same
+    order. The scan has exactly one extra group, ``*-review.*``, which is removed by the review
+    checkout path (``REVIEW_RE``), not by this table."""
+    cleanup = [label for label, _ in box_cleanup.LITTER_PATTERNS]
+    scan = [label for label, _ in box_health_scan.LITTER_GROUPS if label != "*-review.*"]
+    assert cleanup == scan
+    assert cleanup.index("doodle-kit-bad-*") < cleanup.index("doodle-kit-*")
+    # Each scan group also claims the name that the cleanup table does (prefix first).
+    for prefix in TIGHT_PREFIXES:
+        assert box_health_scan.group_of(prefix + "002HQG") == prefix + "*"
+
+
 # ── review_checkouts ────────────────────────────────────────────────────────
 
 
@@ -868,6 +1010,14 @@ def tmp_target(tmp: Path) -> Path:
     return target
 
 
+@pytest.fixture(autouse=True)
+def _sweep_log_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Every --sweep here writes its log under the test's own folder, never the real state."""
+    state = tmp_path / "state" / "box-health.json"
+    monkeypatch.setenv("AE_BOX_HEALTH_STATE_FILE", str(state))
+    return box_cleanup.sweep_log_path(state)
+
+
 def run_main(monkeypatch: pytest.MonkeyPatch, tmp: Path | None, argv: list[str]) -> int:
     if tmp is not None:
         real = box_cleanup.sweep
@@ -1183,3 +1333,128 @@ def test_a_share_above_the_remover_default_is_planned_and_removed(
     )
     assert outcome.removed == 1 and not path.exists()
     assert not outcome.skipped.get("unproven")
+
+
+def test_an_open_old_lock_file_is_skipped_at_plan_and_run_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = tmp_path / "tmp"
+    busy = tmp / "uv-00d69e63e50a0946.lock"
+    idle = tmp / "uv-setuptools-00d69e63e50a0946.lock"
+    for path in (busy, idle):
+        put(path)
+        age_tree(path, 5)
+    plan = litter(tmp, targets=[str(busy)])
+    assert [Path(c.path).name for c in plan.candidates] == [idle.name]
+    assert plan.skipped["running"] == 1
+    # Idle at plan time, held open by a process before the run: kept, not unlinked.
+    plan = litter(tmp)
+    assert plan.count == 2
+    monkeypatch.setattr(box_cleanup, "busy_targets", lambda *_a, **_k: [str(busy)])
+    outcome = box_cleanup.run_plan(plan, box_cleanup.Remover([str(tmp)], ME))
+    assert outcome.removed == 1 and outcome.skipped["running"] == 1
+    assert busy.exists() and not idle.exists()
+
+
+# ── the sweep log ───────────────────────────────────────────────────────────
+
+
+def test_each_sweep_appends_one_counts_only_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _sweep_log_in_tmp: Path
+) -> None:
+    tmp = tmp_path / "tmp"
+    made = sweep_tree(tmp)
+    assert run_main(monkeypatch, tmp, ["--sweep"]) == 0
+    assert run_main(monkeypatch, tmp, ["--sweep"]) == 0
+    raw = _sweep_log_in_tmp.read_text()
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert len(rows) == 2
+    assert set(rows[0]) == {"at", "removed", "bytes", "skipped", "failed", "partial"}
+    assert rows[0]["removed"] == 1 and rows[1]["removed"] == 0
+    assert all(isinstance(v, (int, bool)) for v in rows[0].values())
+    for name in [*os.listdir(tmp), *(p.name for p in made.values()), "sub", "old.txt"]:
+        assert name not in raw
+    assert box_cleanup.last_sweep(_sweep_log_in_tmp) == rows[1]
+    assert sorted(p.name for p in _sweep_log_in_tmp.parent.iterdir()) == sorted(
+        [_sweep_log_in_tmp.name, _sweep_log_in_tmp.name + ".lock"]
+    )
+    assert (_sweep_log_in_tmp.parent / (_sweep_log_in_tmp.name + ".lock")).read_bytes() == b""
+
+
+def test_the_sweep_log_keeps_the_last_fifty(tmp_path: Path) -> None:
+    log = tmp_path / "state" / box_cleanup.SWEEP_LOG_NAME
+    for n in range(60):
+        assert box_cleanup.append_sweep_record(log, box_cleanup.Outcome(removed=n), 1000 + n)
+    rows = box_cleanup.read_sweep_log(log)
+    assert len(rows) == box_cleanup.SWEEP_LOG_KEEP == 50
+    assert (rows[0]["removed"], rows[-1]["removed"]) == (10, 59)
+
+
+def test_a_non_utf8_byte_in_the_log_is_dropped_and_the_next_append_cleans_the_file(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "log.jsonl"
+    good = box_cleanup.sweep_record(box_cleanup.Outcome(removed=2), 5)
+    log.write_bytes(b"\xff\n" + json.dumps(good).encode() + b"\n")
+    assert [r["removed"] for r in box_cleanup.read_sweep_log(log)] == [2]
+    assert box_cleanup.append_sweep_record(log, box_cleanup.Outcome(removed=3), 6) is True
+    raw = log.read_bytes()
+    raw.decode("utf-8")
+    assert [json.loads(line)["removed"] for line in raw.splitlines()] == [2, 3]
+
+
+def test_an_append_under_a_held_lock_gives_up_fast_and_loses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    monkeypatch.setattr(box_cleanup, "SWEEP_LOCK_WAIT_S", 0.2)
+    log = tmp_path / "log.jsonl"
+    assert box_cleanup.append_sweep_record(log, box_cleanup.Outcome(removed=1), 1)
+    before = log.read_bytes()
+    fd = os.open(str(log) + ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        assert box_cleanup.append_sweep_record(log, box_cleanup.Outcome(removed=2), 2) is False
+        assert time.monotonic() - start < 2
+        assert log.read_bytes() == before
+        done = box_cleanup.Outcome(removed=4, bytes_freed=9)
+        monkeypatch.setattr(box_cleanup, "host_run", lambda *_a, **_kw: done)
+        assert box_cleanup.main(["--sweep"]) == 0
+    finally:
+        os.close(fd)
+    assert box_cleanup.append_sweep_record(log, box_cleanup.Outcome(removed=3), 3) is True
+    assert [r["removed"] for r in box_cleanup.read_sweep_log(log)] == [1, 3]
+
+
+def test_a_failed_log_write_never_changes_the_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _sweep_log_in_tmp: Path,
+) -> None:
+    done = box_cleanup.Outcome(removed=4, bytes_freed=99)
+    monkeypatch.setattr(box_cleanup, "host_run", lambda *_a, **_kw: done)
+
+    def broken(*_a: object, **_kw: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(box_cleanup.tempfile, "mkstemp", broken)
+    assert box_cleanup.main(["--sweep"]) == 0
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["removed"] == 4
+    assert not _sweep_log_in_tmp.exists()
+    # Even a state folder that is a plain file does not stop the sweep.
+    blocker = _sweep_log_in_tmp.parent.parent / "blocked"
+    blocker.write_text("x")
+    assert box_cleanup.append_sweep_record(blocker / "log", done, 1) is False
+
+
+def test_a_refused_sweep_writes_no_record(
+    monkeypatch: pytest.MonkeyPatch, _sweep_log_in_tmp: Path
+) -> None:
+    def refuse(*_a: object, **_kw: object) -> box_cleanup.Outcome:
+        raise box_cleanup.Refused("no")
+
+    monkeypatch.setattr(box_cleanup, "host_run", refuse)
+    assert box_cleanup.main(["--sweep"]) == 2
+    assert not _sweep_log_in_tmp.exists()

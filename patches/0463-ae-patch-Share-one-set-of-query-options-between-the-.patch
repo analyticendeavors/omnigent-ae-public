@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:17:48 -0800
+Subject: [PATCH 463/465] [ae-patch] Share one set of query options between the
+ master chat hooks and test the real sidebar's refetch timers.
+
+---
+ web/src/lib/aeMasterChat.test.tsx           | 34 +++++++++++++-
+ web/src/lib/aeMasterChat.ts                 | 19 +++++---
+ web/src/shell/Sidebar.aeMasterChat.test.tsx | 50 +++++++++++++++++++--
+ 3 files changed, 93 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/lib/aeMasterChat.test.tsx b/web/src/lib/aeMasterChat.test.tsx
+index 3113234da424b5d2aca7440db149e18724ba7b52..bdc1184ae2e0ccdface0049fde753812e5cecc50 100644
+--- a/web/src/lib/aeMasterChat.test.tsx
++++ b/web/src/lib/aeMasterChat.test.tsx
+@@ -8,7 +8,12 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+ vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+ 
+ import { AeMasterChatRow } from "@/components/AeMasterChatRow";
+-import { isAeMasterChat, useAeMasterChatId } from "./aeMasterChat";
++import {
++  isAeMasterChat,
++  refreshAeMasterChat,
++  useAeMasterChat,
++  useAeMasterChatId,
++} from "./aeMasterChat";
+ 
+ function IdReader() {
+   useAeMasterChatId();
+@@ -62,3 +67,30 @@ describe("one refetch timer", () => {
+     expect(gets()).toHaveLength(2);
+   });
+ });
++
++function Row() {
++  useAeMasterChat();
++  return null;
++}
++
++describe("shared query options", () => {
++  it("does not retry a failing reread when the id reader renders after the row", async () => {
++    const qc = new QueryClient(); // the app's default retry, which the row's options override
++    render(
++      <QueryClientProvider client={qc}>
++        <Row />
++        <IdReader />
++      </QueryClientProvider>,
++    );
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(0);
++    });
++    mocks.fetch.mockReset();
++    mocks.fetch.mockImplementation(() => Promise.resolve(new Response("{}", { status: 500 })));
++    await act(async () => {
++      await refreshAeMasterChat(qc);
++      await vi.advanceTimersByTimeAsync(30_000);
++    });
++    expect(gets()).toHaveLength(1);
++  });
++});
+diff --git a/web/src/lib/aeMasterChat.ts b/web/src/lib/aeMasterChat.ts
+index b4ab04be001175e6825d14a28529b78c956520a6..a5732cf1d0b273cd76833b8e66db03608abcf70e 100644
+--- a/web/src/lib/aeMasterChat.ts
++++ b/web/src/lib/aeMasterChat.ts
+@@ -73,6 +73,17 @@ export function refreshAeMasterChat(queryClient: QueryClient): Promise<void> {
+   return queryClient.invalidateQueries({ queryKey: AE_MASTER_CHAT_QUERY_KEY });
+ }
+ 
++/**
++ * The options both hooks share. react-query keeps the options of whichever observer rendered
++ * last, so they must agree on the key, the reader, `retry` and `staleTime`.
++ */
++const MASTER_CHAT_QUERY = {
++  queryKey: AE_MASTER_CHAT_QUERY_KEY,
++  queryFn: fetchAeMasterChat,
++  staleTime: STALE_MS,
++  retry: false,
++} as const;
++
+ /**
+  * The master chat's id and the waiting count: read every 60 s and on window focus, and after a
+  * click creates it (`refreshAeMasterChat`). It does not follow the conversation list: the list
+@@ -81,12 +92,9 @@ export function refreshAeMasterChat(queryClient: QueryClient): Promise<void> {
+  */
+ export function useAeMasterChat(): AeMasterChat {
+   const { data } = useQuery({
+-    queryKey: AE_MASTER_CHAT_QUERY_KEY,
+-    queryFn: fetchAeMasterChat,
++    ...MASTER_CHAT_QUERY,
+     refetchInterval: REFETCH_MS,
+     refetchOnWindowFocus: true,
+-    staleTime: STALE_MS,
+-    retry: false,
+   });
+   return data ?? { sessionId: null, waiting: null };
+ }
+@@ -97,8 +105,7 @@ export function useAeMasterChat(): AeMasterChat {
+  */
+ export function useAeMasterChatId(): string | null {
+   const { data } = useQuery({
+-    queryKey: AE_MASTER_CHAT_QUERY_KEY,
+-    queryFn: fetchAeMasterChat,
++    ...MASTER_CHAT_QUERY,
+     enabled: false,
+     select: (chat: AeMasterChat) => chat.sessionId,
+   });
+diff --git a/web/src/shell/Sidebar.aeMasterChat.test.tsx b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+index 9437d698b3bdba6ba9c134c20637a786a1a17fc6..a12cd9b50fa7a159376d70671a50e1894a323560 100644
+--- a/web/src/shell/Sidebar.aeMasterChat.test.tsx
++++ b/web/src/shell/Sidebar.aeMasterChat.test.tsx
+@@ -2,9 +2,8 @@
+ // its own row at the top, so it must not also be a row in the Default or Families grouping.
+ // A pinned ordinary row stays. The id comes from GET /v1/ae/master-chat, never from a label.
+ 
+-
+ import type * as IdentityModule from "@/lib/identity";
+-import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+@@ -94,7 +93,6 @@ function renderSidebar(onClose = vi.fn()) {
+   return Object.assign(view, { rerenderSidebar: () => view.rerender(ui()) });
+ }
+ 
+-
+ const MASTER = sid("Master chat");
+ const PINNED = row("Pinned one", 30, { "omnigent.pinned": "1" });
+ const ROWS = [
+@@ -160,3 +158,49 @@ describe.each(["default", "family"])("master chat hidden in the %s grouping", (g
+     expect(listed()).toContain(MASTER);
+   });
+ });
++
++describe("one master chat refetch timer in the real sidebar", () => {
++  afterEach(() => vi.useRealTimers());
++
++  it("reads once on mount, holds one timer for the row, and reads once more after 60 seconds", async () => {
++    vi.useFakeTimers();
++    // Answer in microtasks only, so a read finishes without a fake timer having to run.
++    mocks.fetch.mockImplementation((url: string) =>
++      Promise.resolve(
++        String(url).includes("/v1/ae/master-chat")
++          ? {
++              ok: true,
++              status: 200,
++              json: () => Promise.resolve({ session_id: MASTER, waiting: 0 }),
++            }
++          : { ok: false, status: 404, json: () => Promise.resolve({}) },
++      ),
++    );
++    const intervals = vi.spyOn(globalThis, "setInterval");
++    const cleared = vi.spyOn(globalThis, "clearInterval");
++    const liveTimers = () =>
++      intervals.mock.calls
++        .map(([, ms], i) => (ms === 60_000 ? intervals.mock.results[i]?.value : undefined))
++        .filter((id) => id !== undefined && !cleared.mock.calls.some(([gone]) => gone === id))
++        .length;
++    setView({ grouping: "default" });
++    renderSidebar();
++    const masterGets = () =>
++      mocks.fetch.mock.calls.filter(
++        ([url, init]) =>
++          String(url).includes("/v1/ae/master-chat") &&
++          ((init as RequestInit | undefined)?.method ?? "GET") === "GET",
++      );
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(0);
++    });
++    expect(masterGets()).toHaveLength(1);
++    // Two 60 second timers are live with the real sidebar: the master chat row's and one the
++    // sidebar already had. A list site calling useAeMasterChat() again would make three.
++    expect(liveTimers()).toBe(2);
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(60_000);
++    });
++    expect(masterGets()).toHaveLength(2);
++  });
++});

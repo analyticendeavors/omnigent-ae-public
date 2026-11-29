@@ -77,19 +77,6 @@ const DATA: YourMove = {
       },
     ],
   },
-  steward: {
-    ok: true,
-    agent: "steward",
-    brief: {
-      session_id: "conv_steward",
-      title: "AE steward",
-      created_at: 1_790_000_000,
-      live_status: "idle",
-      message_at: 1_790_000_100,
-      text: "Two items resurface today.",
-      truncated: false,
-    },
-  },
   pulls: {
     ok: true,
     configured: true,
@@ -355,15 +342,6 @@ describe("Your move", () => {
     Reflect.deleteProperty(navigator, "clipboard");
   });
 
-  it("keeps the brief collapsed until asked", () => {
-    const { context } = stubContext();
-    const target = hosts();
-    renderYourMoveSection(target, { data: DATA, error: null }, { context, refresh: vi.fn() });
-    const details = target.querySelector<HTMLDetailsElement>("details.brief")!;
-    expect(details.open).toBe(false);
-    expect(details.textContent).toContain("Two items resurface today.");
-  });
-
   it("renders a failing source inline and the rest as usual", () => {
     const { context } = stubContext();
     const target = hosts();
@@ -421,34 +399,11 @@ describe("Your move", () => {
         items: [],
         errors: [],
       } as YourMove["pulls"],
-      steward: { ok: true, agent: "steward", brief: null },
     };
     renderYourMoveSection(target, { data: quiet, error: null }, { context, refresh: vi.fn() });
     const node = target.querySelector<HTMLElement>("#your-move")!;
     expect(node.classList.contains("is-empty")).toBe(true);
     expect(node.querySelector<HTMLElement>(".section-body")!.hidden).toBe(true);
-  });
-
-  it("keeps the brief reachable when nothing else waits", () => {
-    const { context } = stubContext();
-    const target = hosts();
-    const briefOnly: YourMove = {
-      ...DATA,
-      sessions: { ok: true, counts: { gate: 0, awaiting: 0, blocked: 0, review: 0 }, items: [] },
-      lot: { ok: true, today: "2026-09-24", items: [] },
-      pulls: {
-        ...DATA.pulls,
-        ok: true,
-        configured: true,
-        items: [],
-        errors: [],
-      } as YourMove["pulls"],
-    };
-    renderYourMoveSection(target, { data: briefOnly, error: null }, { context, refresh: vi.fn() });
-    const node = target.querySelector<HTMLElement>("#your-move")!;
-    expect(node.classList.contains("is-empty")).toBe(false);
-    expect(node.querySelector(".section-h .count")?.textContent).toBe("0");
-    expect(node.querySelector("details.brief")).not.toBeNull();
   });
 });
 

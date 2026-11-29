@@ -231,7 +231,7 @@ def test_scan_tmp_does_not_count_harmless_tool_files_as_stale(tmp_path: Path) ->
     for name in (
         "uv-abc.lock",
         "uv-setuptools-abc.lock",
-        "pi-usage-1.json",
+        "pi-usage-x1.json",
         "pi-reauth-2.json",
         "ae-review-3.md",
         "other-old-file",

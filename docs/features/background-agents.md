@@ -49,6 +49,15 @@ When the lead's own turn ends while helpers still run, the session reads as wait
 **Where:** The session's row in the sidebar, and the status line above the composer.<br>
 **Built from:** core patch [`0074`](../../patches/0074-ae-patch-Show-when-a-session-is-working-quiet-waitin.patch)
 
+## Shell chips fold to three
+
+<p align="center"><img src="../media/shell-chips.webp" alt="Shell chips fold to three"></p>
+
+As of 2026-11-27 the waiting line above the composer shows at most three background-shell chips, with a "+N more" button for the rest, and merges identical wait loops into one chip with a ×N count, labelled with the condition they share (its popover lists every member with its status). A session that had stacked 15 wait loops filled the screen with near-identical chips; the headline count still counts every shell. A follow-up the same day shows a status line under a chip only for a single shell, and keeps wait loops apart when a quoted string contains `; do `.
+
+**Where:** The status line above the composer, while the session waits on agents or background shells.<br>
+**Built from:** core patches [`0456`](../../patches/0456-ae-patch-Fold-the-waiting-row-s-shell-chips-to-three.patch), [`0457`](../../patches/0457-ae-patch-Fix-the-review-findings-on-0456-waiting-row.patch), [`0458`](../../patches/0458-ae-patch-Hide-the-status-line-on-merged-shell-chips-.patch)
+
 ## Closed helpers stop counting
 
 <p align="center"><img src="../media/agents-closed.webp" alt="Closed helpers stop counting"></p>

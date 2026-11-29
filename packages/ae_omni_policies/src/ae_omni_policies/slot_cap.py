@@ -64,7 +64,7 @@ from omnigent.entities.conversation import Conversation
 from omnigent.policies.schema import PolicyCallable, PolicyEvent, PolicyResponse, request_user_text
 from sqlalchemy.exc import SQLAlchemyError
 
-from ae_omni_policies import labels, sessions, slot_limit
+from ae_omni_policies import labels, master_chat, sessions, slot_limit
 from ae_omni_policies.continuation import is_system_continuation
 
 _logger = logging.getLogger(__name__)
@@ -323,6 +323,10 @@ def slot_cap(
             context = event.get("context") or {}
             own = row.labels if row is not None else context.get("labels") or {}
             status = labels.status_of(own)
+            if master_chat.is_master(
+                row.id if row is not None else context.get("conversation_id")
+            ):
+                return {"result": "ALLOW"}  # the master chat holds no slot, so nothing to claim
             if status in (labels.WORKING, labels.REFERENCE):
                 return {"result": "ALLOW"}
             if status and is_system_continuation(request_user_text(event.get("data"))):

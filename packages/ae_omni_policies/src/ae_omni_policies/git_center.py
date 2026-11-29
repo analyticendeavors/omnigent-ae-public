@@ -2067,6 +2067,38 @@ async def refresh_due(scope: str = SCOPE_COMPANY, login: str | None = None) -> b
 _kicked: set[asyncio.Task[Any]] = set()
 
 
+async def refresh_now(
+    login: str | None = None, *, company: bool = True, mine: bool = True
+) -> None:
+    """Reread the company list and *login*'s own, skipping the 300 s cache; never raises.
+
+    The Needs you refresh icon and a finished merge call this (2026-11-24): the panel reads
+    only the held answers, so without it a merged pull request stays listed until the TTL.
+    A load already running when this is called began before the caller's change, so its answer
+    is not trusted: it is awaited and one more is read. A scope that is not configured, or whose
+    Git card is switched off, reads nothing; a failed scope keeps its last good answer.
+    """
+
+    async def reread(scope: str, who: str | None) -> None:
+        running = _cache.refreshing(cache_key(scope, who))
+        await overview(fresh=True, scope=scope, login=who)
+        if running:
+            await overview(fresh=True, scope=scope, login=who)
+
+    try:
+        if admin_cards.all_off("git"):
+            return
+        jobs = []
+        if company and Settings().configured:
+            jobs.append(reread(SCOPE_COMPANY, None))
+        if mine and login and _settings_for(SCOPE_MINE, login).configured:
+            jobs.append(reread(SCOPE_MINE, login))
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+    except Exception as exc:  # noqa: BLE001 (a refresh never raises into a route)
+        _logger.warning("git needs: fresh read failed (%s)", type(exc).__name__)
+
+
 def _kick(scope: str = SCOPE_COMPANY, login: str | None = None) -> None:
     key = cache_key(scope, login)
     # A switched-off Git card reads nothing, for anyone: re-checked here because a scheduled
@@ -2108,6 +2140,7 @@ __all__ = [
     "owner_env_name",
     "page",
     "refresh_due",
+    "refresh_now",
     "reset_cache",
     "scope_ids",
     "wire",

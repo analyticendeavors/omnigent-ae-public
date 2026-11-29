@@ -88,8 +88,38 @@ BACKGROUND_RESUME_TEXT = (
     "The host restarted after your last turn and killed the background shell work it left "
     "running. Check what finished, rerun what did not, and carry on."
 )
+#: Posted by the deploy wrap-up loop (:mod:`ae_omni_policies.deploy_wrapup`, 2026-11-27) to a
+#: session that stopped for a restart, once the deploy has finished.
+WRAPUP_DONE_TEXT = (
+    "The deploy you were warned about is finished and the box restarted. Carry on with the "
+    "work you stopped; your saved notes have the detail."
+)
+#: The same, when the deploy did not finish cleanly: a failed health check that was rolled back,
+#: or a failed host rebuild with the server healthy on the new tag. One text, true for both.
+WRAPUP_FAILED_TEXT = (
+    "The deploy you were warned about did not finish cleanly. Carry on with the work you "
+    "stopped; your saved notes have the detail."
+)
+#: The same, when the deploy was postponed (a hold, or the wait ran out without a result).
+WRAPUP_POSTPONED_TEXT = (
+    "The deploy you were warned about was postponed and has not happened. Carry on with the "
+    "work you stopped; your saved notes have the detail."
+)
+#: Posted on weekdays at the brief time into each owner's master chat
+#: (:mod:`ae_omni_policies.master_notes`, 2026-11-28). One fixed sentence: nothing another
+#: session wrote ever goes into it. ``agents/orchestrator/agent.yaml`` matches it whole.
+MORNING_BRIEF_TEXT = "Morning brief: give me the morning brief."
 _COMPACT_NOTES = frozenset(
-    {COMPACT_PREP_TEXT, COMPACT_RESUME_TEXT, COMPACT_CANCELLED_TEXT, BACKGROUND_RESUME_TEXT}
+    {
+        MORNING_BRIEF_TEXT,
+        COMPACT_PREP_TEXT,
+        COMPACT_RESUME_TEXT,
+        COMPACT_CANCELLED_TEXT,
+        BACKGROUND_RESUME_TEXT,
+        WRAPUP_DONE_TEXT,
+        WRAPUP_FAILED_TEXT,
+        WRAPUP_POSTPONED_TEXT,
+    }
 )
 
 
@@ -97,8 +127,9 @@ def is_system_continuation(text: str) -> bool:
     """Whether *text* is a note the server posted to continue existing work.
 
     :param text: The request's user text (``request_user_text``).
-    :returns: ``True`` for a merge watcher note, a child wake note, one of the Compact notes
-        or the background resume note.
+    :returns: ``True`` for a merge watcher note, a child wake note, one of the Compact notes,
+        the background resume note, one of the three deploy wrap-up wake texts or the
+        morning brief prompt.
     """
     head = text.strip()
     return (
@@ -116,7 +147,11 @@ __all__ = [
     "COMPACT_RESUME_REPLY",
     "COMPACT_RESUME_TEXT",
     "MERGE_WATCH_PREFIX",
+    "MORNING_BRIEF_TEXT",
     "PICK_CAP",
     "TITLE_CAP",
+    "WRAPUP_DONE_TEXT",
+    "WRAPUP_FAILED_TEXT",
+    "WRAPUP_POSTPONED_TEXT",
     "is_system_continuation",
 ]

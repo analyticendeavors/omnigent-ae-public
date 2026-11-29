@@ -1312,3 +1312,64 @@ def test_alerts_title_counts_alerts_and_other_packages_once_each() -> None:
     assert git_center._alerts_title(odd) == "3 Dependabot alerts: a"
     blanks = [{"package": ""}, {"package": "a"}, {"package": "b"}, {}]
     assert git_center._alerts_title(blanks) == "4 Dependabot alerts: a and 1 more package"
+
+
+async def test_refresh_now_rereads_both_scopes_fresh_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Needs you refresh icon and a finished merge reread past the 300 s cache."""
+    calls: list[tuple[str, str | None, bool]] = []
+
+    async def fake_overview(
+        *, fresh: bool = False, scope: str = "company", login: str | None = None, **_: Any
+    ) -> dict[str, Any]:
+        calls.append((scope, login, fresh))
+        if scope == git_center.SCOPE_MINE:
+            raise RuntimeError("boom")
+        return {}
+
+    monkeypatch.setattr(git_center, "overview", fake_overview)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    monkeypatch.setattr(
+        git_center, "_settings_for", lambda *_a, **_k: type("S", (), {"configured": True})()
+    )
+
+    await git_center.refresh_now("reid")
+    assert sorted(calls) == [("company", None, True), ("mine", "reid", True)]
+
+    calls.clear()
+    await git_center.refresh_now("reid", company=False, mine=False)
+    assert calls == []
+
+
+async def test_refresh_now_rereads_again_when_a_load_was_already_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A load that began before a merge may still list the merged pull request."""
+    calls: list[bool] = []
+
+    async def fake_overview(**_: Any) -> dict[str, Any]:
+        calls.append(True)
+        return {}
+
+    monkeypatch.setattr(git_center, "overview", fake_overview)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    monkeypatch.setattr(git_center._cache, "refreshing", lambda _key: True)
+    await git_center.refresh_now(None, mine=False)
+    assert len(calls) == 2
+
+
+async def test_refresh_now_reads_nothing_with_the_git_card_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[bool] = []
+
+    async def fake_overview(**_: Any) -> dict[str, Any]:
+        calls.append(True)
+        return {}
+
+    monkeypatch.setattr(git_center, "overview", fake_overview)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    monkeypatch.setattr(git_center.admin_cards, "all_off", lambda _card: True)
+    await git_center.refresh_now("reid")
+    assert calls == []

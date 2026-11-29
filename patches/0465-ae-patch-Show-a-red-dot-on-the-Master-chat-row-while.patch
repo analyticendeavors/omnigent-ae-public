@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:50:12 -0800
+Subject: [PATCH 465/465] [ae-patch] Show a red dot on the Master chat row
+ while a server note is unseen
+
+---
+ web/src/components/AeMasterChatRow.test.tsx | 85 +++++++++++++++++++++
+ web/src/components/AeMasterChatRow.tsx      | 40 +++++++---
+ web/src/lib/aeMasterChat.test.tsx           | 26 +++++++
+ web/src/lib/aeMasterChat.ts                 | 52 ++++++++++++-
+ 4 files changed, 188 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/AeMasterChatRow.test.tsx b/web/src/components/AeMasterChatRow.test.tsx
+index 26392790dea5817dd434e399d71bb19b0a4bb1d6..7533747be6f4fd2980d35a0dce8798391cec051a 100644
+--- a/web/src/components/AeMasterChatRow.test.tsx
++++ b/web/src/components/AeMasterChatRow.test.tsx
+@@ -173,3 +173,88 @@ describe("AeMasterChatRow", () => {
+     expect(screen.getByTestId("ae-master-chat-row").getAttribute("href")).not.toMatch(/^\/c\//);
+   });
+ });
++
++describe("AeMasterChatRow server note dot", () => {
++  const seenPosts = () =>
++    mocks.fetch.mock.calls.filter(([url]) => url === "/v1/ae/master-chat/seen");
++
++  /** GET answers `unseen` until a `seen` POST succeeds (then false), like the server. */
++  function serverWithNote(options: { seenStatus?: number; unseen?: unknown } = {}) {
++    let unseen: unknown = "unseen" in options ? options.unseen : true;
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
++      if (url === "/v1/ae/master-chat/seen") {
++        if ((options.seenStatus ?? 200) < 300) unseen = false;
++        return json(options.seenStatus ?? 200, { unseen: false });
++      }
++      if (init?.method === "POST") return json(500, {});
++      const body: Record<string, unknown> = { session_id: "conv_m", waiting: 8 };
++      if (unseen !== undefined) body.unseen = unseen;
++      return json(200, body);
++    });
++  }
++
++  function setVisibility(state: "visible" | "hidden") {
++    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
++  }
++
++  afterEach(() => setVisibility("visible"));
++
++  it("shows the dot, named for a screen reader, left of the count pill", async () => {
++    serverWithNote();
++    renderRow();
++    const dot = await screen.findByRole("img", { name: "New server note" });
++    const pill = screen.getByTestId("ae-master-chat-count");
++    expect(dot.parentElement).toBe(pill.parentElement);
++    expect(dot.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++  });
++
++  it("sits where the pill would be when there is no pill", async () => {
++    mocks.fetch.mockImplementation(() =>
++      json(200, { session_id: "conv_m", waiting: 0, unseen: true }),
++    );
++    renderRow();
++    await screen.findByRole("img", { name: "New server note" });
++    expect(screen.queryByTestId("ae-master-chat-count")).toBeNull();
++  });
++
++  it.each([false, undefined])("shows no dot when unseen is %s", async (unseen) => {
++    serverWithNote({ unseen });
++    renderRow();
++    await screen.findByTestId("ae-master-chat-count");
++    expect(screen.queryByRole("img", { name: "New server note" })).toBeNull();
++  });
++
++  it("posts seen once when the chat is open and visible, then the dot goes", async () => {
++    serverWithNote();
++    renderRow("/c/conv_m");
++    await waitFor(() => expect(seenPosts()).toHaveLength(1));
++    await waitFor(() => expect(screen.queryByRole("img", { name: "New server note" })).toBeNull());
++    expect(seenPosts()).toHaveLength(1);
++  });
++
++  it("does not post seen when the chat is not the open one", async () => {
++    serverWithNote();
++    renderRow("/c/other");
++    await screen.findByRole("img", { name: "New server note" });
++    expect(seenPosts()).toHaveLength(0);
++  });
++
++  it("does not post seen while the page is hidden, and does once it is shown", async () => {
++    setVisibility("hidden");
++    serverWithNote();
++    renderRow("/c/conv_m");
++    await screen.findByRole("img", { name: "New server note" });
++    expect(seenPosts()).toHaveLength(0);
++    setVisibility("visible");
++    document.dispatchEvent(new Event("visibilitychange"));
++    await waitFor(() => expect(seenPosts()).toHaveLength(1));
++  });
++
++  it("leaves the dot when seen fails", async () => {
++    serverWithNote({ seenStatus: 500 });
++    renderRow("/c/conv_m");
++    await waitFor(() => expect(seenPosts()).toHaveLength(1));
++    await waitFor(() => expect(gets()).toHaveLength(1));
++    expect(screen.getByRole("img", { name: "New server note" })).toBeTruthy();
++  });
++});
+diff --git a/web/src/components/AeMasterChatRow.tsx b/web/src/components/AeMasterChatRow.tsx
+index 07bdd1f9b50e58bf59903ad4b55bc9aa17d93ff9..2e1bd8b8d0e4de5d89b1401e0dc8ede8037e3f12 100644
+--- a/web/src/components/AeMasterChatRow.tsx
++++ b/web/src/components/AeMasterChatRow.tsx
+@@ -8,7 +8,12 @@ import { useQueryClient } from "@tanstack/react-query";
+ import { MessagesSquareIcon } from "lucide-react";
+ import { type MouseEvent, useRef } from "react";
+ import { toast } from "sonner";
+-import { openAeMasterChat, refreshAeMasterChat, useAeMasterChat } from "@/lib/aeMasterChat";
++import {
++  openAeMasterChat,
++  refreshAeMasterChat,
++  useAeMasterChat,
++  useAeMasterChatSeen,
++} from "@/lib/aeMasterChat";
+ import { AE_COUNT_PILL, AE_COUNT_PILL_QUIET } from "@/lib/aeCountPill";
+ import { useLocation, useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+@@ -19,12 +24,13 @@ export interface AeMasterChatRowProps {
+ }
+ 
+ export function AeMasterChatRow({ onNavigate }: AeMasterChatRowProps) {
+-  const { sessionId, waiting } = useAeMasterChat();
++  const { sessionId, waiting, unseen } = useAeMasterChat();
+   const queryClient = useQueryClient();
+   const navigate = useNavigate();
+   const { pathname } = useLocation();
+   const pending = useRef(false);
+   const path = sessionId ? `/c/${sessionId}` : "/";
++  useAeMasterChatSeen(unseen, sessionId !== null && pathname === path);
+   const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
+     onNavigate?.(event);
+     if (sessionId) return;
+@@ -54,15 +60,27 @@ export function AeMasterChatRow({ onNavigate }: AeMasterChatRowProps) {
+       componentId="sidebar.ae_master_chat"
+       testId="ae-master-chat-row"
+       trailing={
+-        waiting ? (
+-          <span
+-            data-testid="ae-master-chat-count"
+-            aria-label={
+-              waiting === 1 ? "1 session waiting on you" : `${waiting} sessions waiting on you`
+-            }
+-            className={cn(AE_COUNT_PILL, AE_COUNT_PILL_QUIET)}
+-          >
+-            {waiting}
++        unseen || waiting ? (
++          <span className="ml-auto flex items-center gap-1.5">
++            {unseen ? (
++              <span
++                role="img"
++                aria-label="New server note"
++                data-testid="ae-master-chat-dot"
++                className="size-[9px] shrink-0 rounded-full bg-destructive"
++              />
++            ) : null}
++            {waiting ? (
++              <span
++                data-testid="ae-master-chat-count"
++                aria-label={
++                  waiting === 1 ? "1 session waiting on you" : `${waiting} sessions waiting on you`
++                }
++                className={cn(AE_COUNT_PILL, AE_COUNT_PILL_QUIET)}
++              >
++                {waiting}
++              </span>
++            ) : null}
+           </span>
+         ) : null
+       }
+diff --git a/web/src/lib/aeMasterChat.test.tsx b/web/src/lib/aeMasterChat.test.tsx
+index 7f8c3024988023f3f2a8933dcd7dbb932d4006b5..cffc85ce853ca2d62a962fbfe734b19cc6507856 100644
+--- a/web/src/lib/aeMasterChat.test.tsx
++++ b/web/src/lib/aeMasterChat.test.tsx
+@@ -9,7 +9,9 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+ 
+ import { AeMasterChatRow } from "@/components/AeMasterChatRow";
+ import {
++  fetchAeMasterChat,
+   isAeMasterChat,
++  markAeMasterChatSeen,
+   refreshAeMasterChat,
+   useAeMasterChat,
+   useAeMasterChatId,
+@@ -96,3 +98,27 @@ describe("shared query options", () => {
+     expect(gets()).toHaveLength(1);
+   });
+ });
++
++describe("unseen and seen", () => {
++  const answer = (body: unknown, status = 200) =>
++    mocks.fetch.mockImplementation(() =>
++      Promise.resolve(new Response(JSON.stringify(body), { status })),
++    );
++
++  it("reads unseen true, false, and absent (an older server) as a boolean", async () => {
++    answer({ session_id: "m", waiting: 1, unseen: true });
++    expect((await fetchAeMasterChat()).unseen).toBe(true);
++    answer({ session_id: "m", waiting: 1, unseen: false });
++    expect((await fetchAeMasterChat()).unseen).toBe(false);
++    answer({ session_id: "m", waiting: 1 });
++    expect((await fetchAeMasterChat()).unseen).toBe(false);
++  });
++
++  it("posts seen with no body and throws when the server refuses", async () => {
++    answer({ unseen: false });
++    await markAeMasterChatSeen();
++    expect(mocks.fetch).toHaveBeenLastCalledWith("/v1/ae/master-chat/seen", { method: "POST" });
++    answer({}, 403);
++    await expect(markAeMasterChatSeen()).rejects.toThrow("403");
++  });
++});
+diff --git a/web/src/lib/aeMasterChat.ts b/web/src/lib/aeMasterChat.ts
+index a5732cf1d0b273cd76833b8e66db03608abcf70e..8b519a51049d674b498e69631e1ce818a265dca0 100644
+--- a/web/src/lib/aeMasterChat.ts
++++ b/web/src/lib/aeMasterChat.ts
+@@ -5,7 +5,8 @@
+ // is the one every client rule compares against (`isAeMasterChat`). The master chat holds no
+ // working slot there (`sessions.working_sessions`) and `isAeSlot` in `aeLabels.ts` mirrors that.
+ 
+-import { type QueryClient, useQuery } from "@tanstack/react-query";
++import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useRef, useState } from "react";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export const AE_MASTER_CHAT_QUERY_KEY = ["ae", "master-chat"] as const;
+@@ -19,6 +20,8 @@ export interface AeMasterChat {
+   sessionId: string | null;
+   /** Sessions waiting on the owner, or null when the server could not count them. */
+   waiting: number | null;
++  /** A server note is newer than the last time the owner opened the chat (the red dot). */
++  unseen: boolean;
+ }
+ 
+ /**
+@@ -43,15 +46,56 @@ export function readAeMasterChatId(queryClient: QueryClient): string | null {
+  */
+ export async function fetchAeMasterChat(): Promise<AeMasterChat> {
+   const res = await authenticatedFetch("/v1/ae/master-chat", { method: "GET" });
+-  if (res.status === 404) return { sessionId: null, waiting: null };
++  if (res.status === 404) return { sessionId: null, waiting: null, unseen: false };
+   if (!res.ok) throw new Error(`Reading the master chat failed (${res.status}).`);
+-  const body = (await res.json()) as { session_id?: unknown; waiting?: unknown };
++  const body = (await res.json()) as {
++    session_id?: unknown;
++    waiting?: unknown;
++    unseen?: unknown;
++  };
+   return {
+     sessionId: typeof body.session_id === "string" ? body.session_id : null,
+     waiting: typeof body.waiting === "number" ? body.waiting : null,
++    // An older server has no `unseen` field: no dot.
++    unseen: body.unseen === true,
+   };
+ }
+ 
++/** `POST /v1/ae/master-chat/seen`: the owner has the chat open, so the server clears the dot. */
++export async function markAeMasterChatSeen(): Promise<void> {
++  const res = await authenticatedFetch("/v1/ae/master-chat/seen", { method: "POST" });
++  if (!res.ok) throw new Error(`Marking the master chat seen failed (${res.status}).`);
++}
++
++/**
++ * While `unseen` is true, the master chat is the open chat and the page is visible, post `seen`
++ * once and read again. A failed post leaves the dot (and is tried again when the chat is opened
++ * or the page shown again).
++ */
++export function useAeMasterChatSeen(unseen: boolean, open: boolean): void {
++  const queryClient = useQueryClient();
++  const sent = useRef(false);
++  const [visible, setVisible] = useState(() => document.visibilityState === "visible");
++  useEffect(() => {
++    const onChange = () => setVisible(document.visibilityState === "visible");
++    document.addEventListener("visibilitychange", onChange);
++    return () => document.removeEventListener("visibilitychange", onChange);
++  }, []);
++  useEffect(() => {
++    if (!unseen) {
++      sent.current = false;
++      return;
++    }
++    if (!open || !visible || sent.current) return;
++    sent.current = true;
++    markAeMasterChatSeen()
++      .then(() => refreshAeMasterChat(queryClient))
++      .catch(() => {
++        sent.current = false;
++      });
++  }, [unseen, open, visible, queryClient]);
++}
++
+ /** `POST /v1/ae/master-chat`: the session id, creating the session the first time. Throws the server's sentence. */
+ export async function openAeMasterChat(): Promise<string> {
+   const res = await authenticatedFetch("/v1/ae/master-chat", { method: "POST" });
+@@ -96,7 +140,7 @@ export function useAeMasterChat(): AeMasterChat {
+     refetchInterval: REFETCH_MS,
+     refetchOnWindowFocus: true,
+   });
+-  return data ?? { sessionId: null, waiting: null };
++  return data ?? { sessionId: null, waiting: null, unseen: false };
+ }
+ 
+ /**

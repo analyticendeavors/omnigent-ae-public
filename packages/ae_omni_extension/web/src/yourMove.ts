@@ -18,7 +18,6 @@
 //                   button and Open on GitHub (Copy link until 2026-09-27,
 //                   when core patch P25 let the host open GitHub pull
 //                   request URLs for the sandboxed frame; openLink.ts)
-//   steward         the latest brief, collapsed
 //
 // Merge on the pull request cards (2026-09-24): Open PRs lists only pull
 // requests a session tracks, and the ones a subagent or another session opened
@@ -63,7 +62,7 @@ import {
 import { rowMenu } from "./cards";
 import { announce, body, button, el, empty, flash, notice, replaceChildren, section } from "./dom";
 import { GATE_ROUTES } from "./gate";
-import { briefIcon, ciIcon, dueIcon, pullIcon, waitIcon } from "./icons";
+import { ciIcon, dueIcon, pullIcon, waitIcon } from "./icons";
 import { parkedByTask, shortDate, taskCard } from "./lot";
 import { linkButtons, urlLinkButton } from "./openLink";
 import {
@@ -379,16 +378,6 @@ function pullCard(deps: Deps, pull: WaitingPull): HTMLElement {
   return card;
 }
 
-function when(epochSeconds: number): string {
-  return new Date(epochSeconds * 1000).toLocaleString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
 /** A labelled group inside the section: a small heading, then its cards. */
 function group(title: string, ...children: (HTMLElement | null)[]): HTMLElement {
   return el("div", { class: "ym-group" }, el("h3", { class: "ym-group-h" }, title), ...children);
@@ -447,52 +436,9 @@ function pullsGroup(deps: Deps, data: YourMove): HTMLElement | null {
   );
 }
 
-function stewardBrief(deps: Deps, data: YourMove): HTMLElement | null {
-  const part = data.steward;
-  if (!part.ok) return notice(`The brief could not be read: ${part.error.message}`, "error");
-  const brief = part.brief;
-  if (!brief) return null;
-  const details = el("details", { class: "brief" });
-  details.appendChild(
-    el(
-      "summary",
-      {},
-      briefIcon(),
-      el(
-        "span",
-        { class: "brief-when" },
-        `Steward's brief, ${when(brief.message_at ?? brief.created_at)}`,
-      ),
-    ),
-  );
-  details.appendChild(
-    el(
-      "div",
-      { class: "brief-text" },
-      brief.text ??
-        (brief.live_status === "running"
-          ? "The steward is still writing."
-          : "The run left no reply."),
-    ),
-  );
-  if (brief.truncated) {
-    details.appendChild(el("p", { class: "meta" }, "Cut short here; the session has the rest."));
-  }
-  details.appendChild(
-    el(
-      "div",
-      { class: "actions" },
-      button("Open the run", {
-        onClick: () => deps.context.navigation.openSession(brief.session_id),
-      }),
-    ),
-  );
-  return details;
-}
-
 /**
  * The Dashboard's first section: open gates and approvals, due lot items,
- * pull requests, the brief. Each source renders its own error.
+ * pull requests. Each source renders its own error.
  */
 export function renderYourMoveSection(
   host: HTMLElement,
@@ -512,10 +458,9 @@ export function renderYourMoveSection(
     return;
   }
   const n = counts(data);
-  const brief = stewardBrief(deps, data);
   const pulls = pullsGroup(deps, data);
-  // Nothing waiting but a brief or a pull request note to show: "0" keeps the body.
-  const count = n.total === 0 && (brief || pulls) ? "0" : n.total;
+  // Nothing waiting but a pull request note to show: "0" keeps the body.
+  const count = n.total === 0 && pulls ? "0" : n.total;
   const node = section("your-move", "Your move", count);
   const target = body(node);
   if (!data.sessions.ok) {
@@ -542,6 +487,5 @@ export function renderYourMoveSection(
   }
   if (pulls) target.appendChild(pulls);
   if (n.total === 0) target.appendChild(empty("Nothing is waiting on you."));
-  if (brief) target.appendChild(brief);
   replaceChildren(host, [node]);
 }

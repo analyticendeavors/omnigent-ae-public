@@ -24,7 +24,7 @@ pytest_plugins = ["tests.conftest", "tests.server.conftest"]
 
 
 @pytest.fixture(autouse=True)
-def _ae_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _ae_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Pin the env the AE layer reads, and reset its per-process caches.
 
     Header auth on a single-user runtime is what ``omnigent server`` sets up on
@@ -76,6 +76,23 @@ def _ae_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Recorded desktop sign-ins stay in memory; test_desktop_signin.py points the file at tmp_path.
     monkeypatch.setenv("AE_DESKTOP_SIGNINS_FILE", "")
     monkeypatch.delenv("AE_DESKTOP_SIGNIN_REAUTH", raising=False)
+    # The master chat registry stays in memory: no file env, and no /data folder to find.
+    monkeypatch.delenv("AE_MASTER_CHAT_STATE_FILE", raising=False)
+    from ae_omni_policies import master_chat as _master_chat
+
+    monkeypatch.setattr(_master_chat, "DATA_DIR", tmp_path / "no-data-folder")
+    # The urgent notes' state and the owner's last open stay in memory, and nothing carries over.
+    monkeypatch.delenv("AE_MASTER_NOTES_FILE", raising=False)
+    monkeypatch.delenv("AE_MASTER_SEEN_FILE", raising=False)
+    from ae_omni_policies import master_alerts as _master_alerts
+    from ae_omni_policies import master_notes as _master_notes
+    from ae_omni_policies import master_seen as _master_seen
+
+    monkeypatch.setattr(_master_notes, "DATA_DIR", tmp_path / "no-data-folder")
+    monkeypatch.setattr(_master_seen, "DATA_DIR", tmp_path / "no-data-folder")
+    _master_notes._memory.clear()
+    _master_seen.reset_store()
+    _master_alerts.reset()
     from ae_omni_policies import (
         admin_cards,
         attention_dismissals,
@@ -127,6 +144,8 @@ def _ae_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     card_secrets.reset_store()
     git_personal.reset_store()
     desktop_signin.reset_store()
+    _master_chat.reset_store()
+    router.reset_master_chat_view()
     yield
     auth.reset_provider_cache()
     slot_cap.reset_pending_claims()
@@ -146,6 +165,8 @@ def _ae_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     card_secrets.reset_store()
     git_personal.reset_store()
     desktop_signin.reset_store()
+    _master_chat.reset_store()
+    router.reset_master_chat_view()
 
 
 @pytest.fixture(autouse=True)

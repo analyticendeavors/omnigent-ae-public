@@ -28,10 +28,28 @@ IMAGE = "ghcr.io/analyticendeavors/omnigent-ae"
 # `compose ... exec -T postgres` is the pre-upgrade pg_dump (run_dump);
 # $FAKE_DOCKER_EXEC picks what it prints: ok (a dump), empty, or fail. The
 # same exec running psql is the default busy_count, and prints $FAKE_PSQL.
-# `exec -T omnigent` is the default deploy hold read, and prints $FAKE_HOLD_EXEC.
+# `exec -T omnigent` is the default deploy hold read, and prints $FAKE_HOLD_EXEC; the same exec
+# running ae_omni_policies.deploy_wrapup is the wrap-up CLI, and prints $FAKE_WRAPUP_OUT and
+# exits $FAKE_WRAPUP_RC.
 FAKE_DOCKER = """#!/usr/bin/env bash
+# The request CLI's answer: $FAKE_REQUEST_PEEK for `peek`, $FAKE_REQUEST_TAKE for `take`.
+request_answer() {
+  case "$1" in
+    *" peek "*) printf '%s' "${FAKE_REQUEST_PEEK:-none}" ;;
+    *) printf '%s' "${FAKE_REQUEST_TAKE:-none}" ;;
+  esac
+}
 printf 'docker %s\\n' "$*" >>"$FAKE_CALLS"
 case " $* " in
+  *" exec -T omnigent python -m ae_omni_policies.deploy_request "*)
+    [ -z "${FAKE_REQUEST_HANG:-}" ] || /bin/sleep 30
+    printf 'import noise\\n%s\\n' "$(request_answer " $* ")"
+    exit "${FAKE_REQUEST_RC:-0}"
+    ;;
+  *" exec -T omnigent python -m ae_omni_policies.deploy_wrapup "*)
+    printf 'import noise\\n%s\\n' "${FAKE_WRAPUP_OUT:-ok}"
+    exit "${FAKE_WRAPUP_RC:-0}"
+    ;;
   *" exec -T omnigent "*)
     printf 'import noise\\n%s\\n' "${FAKE_HOLD_EXEC:-none}"
     exit 0
@@ -96,7 +114,28 @@ printf '%s\\n' "${FAKE_BUSY:-0}"
 # test can make the hold appear between the pass's two checks. A line
 # `exit:N` exits N with nothing on stdout, as the CLI does for a corrupt
 # file. It records nothing, so the call lists stay as they were.
+# The deploy request reader the tests use (AE_AUTO_UPDATE_DEPLOY_REQUEST): `peek` prints
+# $FAKE_REQUEST_PEEK and `take TAG` prints $FAKE_REQUEST_TAKE, `none` when unset. It records
+# the verb in $FAKE_REQUEST_LOG when set, and nothing in the call list, so the call lists stay.
+FAKE_REQUEST = """#!/usr/bin/env bash
+[ -z "${FAKE_REQUEST_LOG:-}" ] || printf '%s\\n' "$*" >>"$FAKE_REQUEST_LOG"
+case "$1" in
+  peek)
+    # $FAKE_REQUEST_AT: the epoch the request was written; like the real CLI, `peek <epoch>`
+    # prints pending only for a request written after <epoch>.
+    if [ -n "${FAKE_REQUEST_AT:-}" ]; then
+      if [ "$FAKE_REQUEST_AT" -gt "${2:-0}" ]; then echo pending; else echo none; fi
+    else
+      printf '%s\\n' "${FAKE_REQUEST_PEEK:-none}"
+    fi
+    ;;
+  *) printf '%s\\n' "${FAKE_REQUEST_TAKE:-none}" ;;
+esac
+exit "${FAKE_REQUEST_RC:-0}"
+"""
+
 FAKE_HOLD = """#!/usr/bin/env bash
+[ -z "${FAKE_HOLD_LOG:-}" ] || echo read >>"$FAKE_HOLD_LOG"
 if [ -n "${FAKE_HOLD_PLAN:-}" ] && [ -s "$FAKE_HOLD_PLAN" ]; then
   line="$(head -n 1 "$FAKE_HOLD_PLAN")"
   sed -i 1d "$FAKE_HOLD_PLAN"
@@ -157,6 +196,7 @@ class Box:
             "sleep": FAKE_SLEEP,
             "busy": FAKE_BUSY,
             "hold": FAKE_HOLD,
+            "request": FAKE_REQUEST,
         }.items():
             path = bin_dir / name
             path.write_text(body)
@@ -179,6 +219,9 @@ class Box:
             "AE_AUTO_UPDATE_HOST_REBUILD": str(bin_dir / "rebuild-host"),
             "AE_AUTO_UPDATE_BUSY": str(bin_dir / "busy"),
             "AE_AUTO_UPDATE_DEPLOY_HOLD": str(bin_dir / "hold"),
+            "AE_AUTO_UPDATE_DEPLOY_REQUEST": str(bin_dir / "request"),
+            # The wrap-up call has its own tests; every other test keeps the plain wait.
+            "AE_AUTO_UPDATE_WRAPUP_S": "0",
             # Tests run failing passes back to back; the backoff has its own tests.
             "AE_AUTO_UPDATE_FAIL_BACKOFF": "0",
             "FAKE_CALLS": str(self.calls_log),
@@ -1371,6 +1414,7 @@ def _unit(path: Path) -> configparser.RawConfigParser:
 
 def test_user_units_are_the_expected_set() -> None:
     assert sorted(p.name for p in USER_UNITS.iterdir()) == [
+        "ae-approval-summary.service",
         "ae-host-config-sync@.service",
         "ae-host-config-sync@.timer",
         "ae-omnigent-auto-update.service",
@@ -1592,15 +1636,23 @@ def test_a_busy_checkout_with_nothing_to_deploy_stays_a_noop(box: Box) -> None:
 
 
 def _gate_run(
-    box: Box, check_tag_exit: int = 0, deploy_exit: int = 0, rollback_exit: int = 0
+    box: Box,
+    check_tag_exit: int = 0,
+    deploy_exit: int = 0,
+    rollback_exit: int = 0,
+    busy: int = 0,
+    **extra_env: str,
 ) -> subprocess.CompletedProcess[str]:
     """One pass with a fake ae-gate and a sudo that drops -n; every gate call is logged."""
     gate = box.bin / "ae-gate"
     gate.write_text(
         "#!/usr/bin/env bash\n"
         'printf "gate %s\\n" "$*" >>"$FAKE_CALLS"\n'
-        '[ "$1 $2" = "omnigent busy" ] && echo 0\n'
+        f'[ "$1 $2" = "omnigent busy" ] && echo {busy}\n'
         '[ "$1 $2" = "omnigent deploy-hold" ] && echo none\n'
+        '[ "$1 $2 $3" = "omnigent deploy-request peek" ] && { echo "${FAKE_REQUEST_PEEK:-none}"; exit "${FAKE_REQUEST_RC:-0}"; }\n'
+        '[ "$1 $2" = "omnigent deploy-request" ] && { echo "${FAKE_REQUEST_TAKE:-none}"; exit "${FAKE_REQUEST_RC:-0}"; }\n'
+        '[ "$1 $2" = "omnigent deploy-wrapup" ] && echo "${FAKE_WRAPUP_OUT:-ok}" && exit "${FAKE_WRAPUP_RC:-0}"\n'
         '[ "$1 $2 $3" = "omnigent pg-dump --stdout" ] && echo "CREATE TABLE t (id int);"\n'
         f'[ "$1 $2" = "omnigent check-tag" ] && exit {check_tag_exit}\n'
         f'[ "$1 $2" = "omnigent deploy" ] && exit {deploy_exit}\n'
@@ -1613,11 +1665,16 @@ def _gate_run(
     env = {
         k: v
         for k, v in box.env.items()
-        if k not in ("AE_AUTO_UPDATE_BUSY", "AE_AUTO_UPDATE_DEPLOY_HOLD")
+        if k
+        not in (
+            "AE_AUTO_UPDATE_BUSY",
+            "AE_AUTO_UPDATE_DEPLOY_HOLD",
+            "AE_AUTO_UPDATE_DEPLOY_REQUEST",
+        )
     }
     return subprocess.run(
         [str(SCRIPT)],
-        env={**env, "AE_GATE": str(gate)},
+        env={**env, "AE_GATE": str(gate), **extra_env},
         capture_output=True,
         text=True,
         check=False,
@@ -1681,3 +1738,551 @@ def test_with_the_gate_no_previous_pin_reports_rollback_failed(box: Box) -> None
     assert result.returncode == 1
     assert "no previous pin" in result.stderr
     assert "AUTO-UPDATE rollback-failed" in result.stderr
+
+
+# ── the wrap-up call (2026-11-27) ──────────────────────────────────────────
+
+
+def _wrapup_calls(box: Box) -> list[str]:
+    """The wrap-up CLI calls, reduced to the verb and its arguments."""
+    calls = []
+    for c in box.calls():
+        if "deploy_wrapup " in c:
+            calls.append(c.split("deploy_wrapup ", 1)[1])
+        elif "omnigent deploy-wrapup " in c:
+            calls.append(c.split("omnigent deploy-wrapup ", 1)[1])
+    return calls
+
+
+def test_an_acknowledged_wrapup_goes_ahead_at_twenty_minutes(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    first = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert first.returncode == 0, first.stderr
+    assert "result=deferred" in box.last()
+    assert "wrap-up call, 20 minutes" in box.last()
+    key, since, limit = (box.state / "deferred").read_text().split()
+    assert (key, limit) == ("ae-v0.13.0.1", "1200")
+    (start,) = _wrapup_calls(box)
+    assert start == f"start ae-v0.13.0.1 {since} {int(since) + 1200}"
+    # Nineteen minutes in it still waits; twenty-one minutes in it goes, well short of two hours.
+    (box.state / "deferred").write_text(f"{key} {int(time.time()) - 1140} 1200\n")
+    assert "result=deferred" in (
+        box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").stdout + box.last()
+    )
+    assert box.tag() == "ae-v0.13.0.1"
+    (box.state / "deferred").write_text(f"{key} {int(time.time()) - 1260} 1200\n")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "going ahead anyway" in result.stdout + result.stderr
+    assert _wrapup_calls(box)[-1] == "done ok", "a deploy reports ok after the health check"
+    assert len(_wrapup_calls(box)) == 2, "only the first deferral starts a call"
+
+
+@pytest.mark.parametrize(
+    ("env", "says"),
+    [
+        ({"FAKE_WRAPUP_RC": "1", "FAKE_WRAPUP_OUT": ""}, "got: no answer"),
+        ({"FAKE_WRAPUP_OUT": "ok already"}, "got: ok already"),
+        ({"FAKE_WRAPUP_OUT": "off"}, "got: off"),
+        ({"FAKE_WRAPUP_OUT": "No module named deploy_wrapup", "FAKE_WRAPUP_RC": "1"}, "no answer"),
+    ],
+)
+def test_a_wrapup_start_that_fails_keeps_the_two_hour_wait(
+    box: Box, env: dict[str, str], says: str
+) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200", **env)
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last()
+    assert "wrap-up call" not in box.last()
+    assert says in result.stdout + result.stderr
+    assert (box.state / "deferred").read_text().split()[0] == "ae-v0.13.0.1"
+    assert len((box.state / "deferred").read_text().split()) == 2
+    # Twenty-one minutes in: still waiting, because only the two hour limit applies.
+    since = int(time.time()) - 1260
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {since}\n")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert "result=deferred" in box.last()
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+def test_a_wrapup_start_that_hangs_times_out_and_keeps_the_wait(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    (box.bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in *" deploy_wrapup "*) sleep 30 ;; esac\n'
+        'case " $* " in *" pull "*) echo ok ;; esac\n'
+        "exit 0\n"
+    )
+    result = box.run(
+        FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200", AE_AUTO_UPDATE_BUSY_TIMEOUT="1"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last()
+    assert len((box.state / "deferred").read_text().split()) == 2
+
+
+def test_the_wrapup_switch_at_zero_never_calls_the_cli(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="0")
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last()
+    assert _wrapup_calls(box) == []
+    since = int(time.time()) - 1300
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {since}\n")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="0").returncode == 0
+    assert box.tag() == "ae-v0.13.0.1"
+    assert _wrapup_calls(box) == []
+    # A deploy that follows a quiet box reports nothing either.
+    (box.state / "deferred").unlink()
+    assert box.run(FAKE_BUSY="0", AE_AUTO_UPDATE_WRAPUP_S="0").returncode == 0
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box) == []
+
+
+def test_a_wrapup_switch_that_is_not_a_number_falls_back_to_1200(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="soon")
+    assert "AE_AUTO_UPDATE_WRAPUP_S=soon is not a whole number" in result.stdout + result.stderr
+    assert (box.state / "deferred").read_text().split()[2] == "1200"
+
+
+def test_a_quiet_box_deploys_without_any_wrapup_call(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="0", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box) == []
+
+
+def test_a_wrapup_that_ends_in_quiet_still_reports_ok(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert box.run(FAKE_BUSY="0", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box)[-1] == "done ok"
+
+
+def test_a_hold_with_a_waiting_wrapup_reports_held(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200", FAKE_HOLD=_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert "result=on-hold" in box.last()
+    assert _wrapup_calls(box)[-1] == "done held"
+    assert not (box.state / "deferred").exists()
+
+
+def test_a_hold_with_no_wrapup_makes_no_call(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_HOLD=_held()[0], AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert _wrapup_calls(box) == []
+
+
+def test_a_rollback_reports_failed(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    box.curl_plan.write_text("22\n0\n")
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 1300} 1200\n")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert result.returncode == 1
+    assert "AUTO-UPDATE rolled-back" in result.stderr
+    assert _wrapup_calls(box)[-1] == "done failed"
+    assert "done ok" not in _wrapup_calls(box)
+
+
+def test_a_failing_done_does_not_change_the_pass(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 1300} 1200\n")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200", FAKE_WRAPUP_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "result=ok" in box.last()
+    assert "could not report the wrap-up as ok" in result.stdout + result.stderr
+
+
+def test_with_the_gate_the_wrapup_goes_through_the_deploy_wrapup_verb(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    first = _gate_run(box, busy=1, AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert first.returncode == 0, first.stderr
+    assert "result=deferred" in box.last()
+    (start,) = _wrapup_calls(box)
+    assert start.startswith("start ae-v0.13.0.1 ")
+    assert not any(c.startswith("docker") for c in box.calls())
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 1300} 1200\n")
+    done = _gate_run(box, busy=1, AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert done.returncode == 0, done.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box)[-1] == "done ok"
+    assert "gate omnigent deploy-wrapup done ok" in box.calls()
+
+
+def test_the_switch_at_zero_ignores_a_limit_stored_by_an_earlier_pass(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    since = int(time.time()) - 1300
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {since} 1200\n")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="0")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1", "the stored 20 minute limit is ignored; two hours apply"
+    assert "result=deferred" in box.last() and "wrap-up call" not in box.last()
+    assert _wrapup_calls(box) == []
+
+
+def test_a_wrapup_value_above_the_long_limit_is_lowered_to_it(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="99999")
+    assert result.returncode == 0, result.stderr
+    assert "is above AE_AUTO_UPDATE_MAX_DEFER=7200; using 7200" in result.stdout + result.stderr
+    _, since, limit = (box.state / "deferred").read_text().split()
+    assert limit == "7200"
+    (start,) = _wrapup_calls(box)
+    assert start == f"start ae-v0.13.0.1 {since} {int(since) + 7200}"
+
+
+def _deploy_after_a_wrapup(box: Box, **env: str) -> subprocess.CompletedProcess[str]:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 1300} 1200\n")
+    box.calls_log.unlink()
+    return box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200", **env)
+
+
+def test_done_ok_is_reported_after_the_host_restart(box: Box) -> None:
+    result = _deploy_after_a_wrapup(box)
+    assert result.returncode == 0, result.stderr
+    calls = box.calls()
+    restart = next(
+        i for i, c in enumerate(calls) if "systemctl --user restart ae-omnigent-host" in c
+    )
+    done = next(i for i, c in enumerate(calls) if c.endswith("deploy_wrapup done ok"))
+    assert restart < done, "the woken turns would be cut by a host restart that came after"
+
+
+def test_a_failed_host_rebuild_still_ends_the_call_as_failed(box: Box) -> None:
+    result = _deploy_after_a_wrapup(
+        box, AE_AUTO_UPDATE_HOST_REBUILD=str(box.bin / "rebuild-host-broken")
+    )
+    assert result.returncode == 1
+    assert "result=host-failed" in box.last()
+    assert _wrapup_calls(box) == ["done failed"]
+
+
+@pytest.mark.parametrize("switch", ["1200", "0"])
+def test_a_call_that_is_out_is_ended_when_the_busy_count_fails_on_the_deploying_pass(
+    box: Box, switch: str
+) -> None:
+    box.release("ae-v0.13.0.2")
+    (box.state).mkdir(parents=True, exist_ok=True)
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 300} 1200\n")
+    result = box.run(
+        AE_AUTO_UPDATE_BUSY=str(box.bin / "dump-broken"), AE_AUTO_UPDATE_WRAPUP_S=switch
+    )
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "could not count the sessions mid-turn" in result.stdout + result.stderr
+    assert _wrapup_calls(box) == ["done ok"], "a call that is out ends once, whatever the switch"
+    assert not (box.state / "deferred").exists()
+
+
+def test_a_call_that_is_out_is_ended_when_the_switch_went_to_zero_and_the_box_is_quiet(
+    box: Box,
+) -> None:
+    # The busy count works here, so the quiet branch removes the deferred file itself: the call
+    # must be known before that, whatever the switch says now.
+    box.release("ae-v0.13.0.2")
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "deferred").write_text(f"ae-v0.13.0.1 {int(time.time()) - 300} 1200\n")
+    result = box.run(FAKE_BUSY="0", AE_AUTO_UPDATE_WRAPUP_S="0")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box) == ["done ok"], "a call that is out ends once, whatever the switch"
+    assert not (box.state / "deferred").exists()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["ae-v0.13.0.1 {since}\n", "ae-v0.13.0.1 abc nope\n"],
+    ids=["two fields", "a limit that is not a number"],
+)
+def test_a_deferred_file_without_a_numeric_limit_is_no_call_and_does_not_stop_the_pass(
+    box: Box, line: str
+) -> None:
+    box.release("ae-v0.13.0.2")
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "deferred").write_text(line.format(since=int(time.time()) - 300))
+    result = box.run(AE_AUTO_UPDATE_BUSY=str(box.bin / "dump-broken"))
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box) == []
+
+
+# ── the deploy request from the master chat (2026-11-27) ───────────────────
+
+
+def _request_log(box: Box) -> list[str]:
+    log = box.tmp / "request.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _asked(box: Box, **env: str) -> subprocess.CompletedProcess[str]:
+    """One pass with the request fake logging every call it gets."""
+    return box.run(FAKE_REQUEST_LOG=str(box.tmp / "request.log"), **env)
+
+
+def test_a_request_for_this_tag_ends_the_wait_and_deploys(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "a deploy was requested from the master chat" in result.stdout + result.stderr
+    assert _request_log(box) == ["take ae-v0.13.0.2"], "one ask for the tag, no more"
+
+
+def test_a_request_for_another_tag_is_dropped_and_the_pass_defers(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="stale")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+    assert "named another release and was dropped" in result.stdout + result.stderr
+
+
+def test_an_idle_pass_never_asks_for_a_request(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    assert _asked(box, FAKE_BUSY="0", FAKE_REQUEST_TAKE="deploy").returncode == 0
+    assert box.tag() == "ae-v0.13.0.2" and _request_log(box) == []
+
+
+def test_a_pass_with_no_new_tag_never_asks_for_a_request(box: Box) -> None:
+    assert _asked(box, FAKE_BUSY="1").returncode == 0
+    assert _request_log(box) == []
+
+
+def test_a_hold_beats_a_request(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy", FAKE_HOLD=_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert "result=on-hold" in box.last() and box.tag() == "ae-v0.13.0.1"
+    assert _request_log(box) == [], "a held pass never reaches the wait"
+
+
+def test_a_request_lifts_the_failure_backoff_for_one_pass(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    written = str(int(time.time()))
+    # The pull fails again, so this pass writes a newer failure record.
+    result = _asked(
+        box, AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_AT=written, FAKE_DOCKER_PULL="denied"
+    )
+    assert "backoff after pull-failed is lifted" in result.stdout + result.stderr
+    assert result.returncode == 1 and "result=pull-failed" in box.last()
+    assert _request_log(box)[0].startswith("peek "), "peek gets the last failure's epoch"
+    # The same request, written before that new failure, lifts nothing: the next pass backs off.
+    box.calls_log.unlink(missing_ok=True)
+    again = _asked(box, AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_AT=written)
+    assert again.returncode == 1 and "backing off" in again.stderr
+    assert box.calls() == [], "nothing is pulled the second time"
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+def test_a_request_newer_than_the_failure_deploys(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    result = _asked(box, AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_AT=str(int(time.time())))
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+
+
+def test_a_request_older_than_the_failure_lifts_nothing(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    result = _asked(
+        box, AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_AT=str(int(time.time()) - 600)
+    )
+    assert result.returncode == 1 and "backing off" in result.stderr
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+def test_a_held_pass_inside_the_backoff_window_makes_one_peek_and_keeps_the_failure(
+    box: Box,
+) -> None:
+    box.release("ae-v0.13.0.2")
+    line = _last_failure(box, ago=60)
+    held, _ = _held()
+    result = _asked(
+        box,
+        AE_AUTO_UPDATE_FAIL_BACKOFF="600",
+        FAKE_REQUEST_AT=str(int(time.time())),
+        FAKE_HOLD=held,
+    )
+    assert result.returncode == 1 and "backing off" in result.stderr
+    assert [c.split()[0] for c in _request_log(box)] == ["peek"], "one read-only peek, no take"
+    assert box.last() == line, "no on-hold record replaces the failure"
+    assert box.calls() == [], "nothing is pulled"
+    # The hold ends: the backoff still applies to the next pass, and the request still lifts it.
+    again = _asked(box, AE_AUTO_UPDATE_FAIL_BACKOFF="600")
+    assert again.returncode == 1 and "backing off" in again.stderr
+
+
+def test_a_backoff_pass_with_no_request_pending_makes_one_call_and_never_reads_the_hold(
+    box: Box,
+) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    reads = box.tmp / "hold.log"
+    result = _asked(
+        box,
+        AE_AUTO_UPDATE_FAIL_BACKOFF="600",
+        FAKE_REQUEST_PEEK="none",
+        FAKE_HOLD_LOG=str(reads),
+    )
+    assert result.returncode == 1 and "backing off" in result.stderr
+    assert len(_request_log(box)) == 1 and _request_log(box)[0].startswith("peek ")
+    assert not reads.exists(), "the hold is read only when a request is pending"
+
+
+def test_a_backoff_pass_with_the_server_down_backs_off_without_the_hold_read_line(
+    box: Box,
+) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    result = box.run(AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_RC="1", FAKE_HOLD="exit:1")
+    assert result.returncode == 1 and "backing off" in result.stderr
+    assert "could not read the deploy hold" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("peek", ["none", "garbage", ""])
+def test_a_backoff_with_no_pending_request_still_holds(box: Box, peek: str) -> None:
+    box.release("ae-v0.13.0.2")
+    _last_failure(box, ago=60)
+    result = box.run(AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_PEEK=peek)
+    assert result.returncode == 1 and "backing off" in result.stderr
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+def test_a_failing_request_cli_changes_nothing(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy", FAKE_REQUEST_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+    _last_failure(box, ago=60)
+    result = box.run(
+        AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_PEEK="pending", FAKE_REQUEST_RC="1"
+    )
+    assert result.returncode == 1 and "backing off" in result.stderr
+
+
+def test_a_request_cli_that_hangs_times_out_and_changes_nothing(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    hang = box.bin / "request-hang"
+    hang.write_text("#!/usr/bin/env bash\nsleep 30\necho deploy\n")
+    hang.chmod(0o755)
+    # The fake sleep on PATH returns at once, so use the real one by path.
+    hang.write_text("#!/usr/bin/env bash\n/bin/sleep 30\necho deploy\n")
+    result = box.run(
+        FAKE_BUSY="1", AE_AUTO_UPDATE_DEPLOY_REQUEST=str(hang), AE_AUTO_UPDATE_BUSY_TIMEOUT="1"
+    )
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+
+
+def test_a_first_busy_pass_with_a_request_starts_no_wrapup_call(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy", AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert _wrapup_calls(box) == [], "no start, and no call out to end"
+
+
+def test_a_request_while_a_wrapup_call_is_out_deploys_and_reports_done_ok_once(
+    box: Box,
+) -> None:
+    box.release("ae-v0.13.0.2")
+    assert box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_WRAPUP_S="1200").returncode == 0
+    assert len(_wrapup_calls(box)) == 1
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy", AE_AUTO_UPDATE_WRAPUP_S="1200")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert [c for c in _wrapup_calls(box) if c.startswith("done")] == ["done ok"]
+    # Both waits of the pass (before and after the pull) share one answer: one take only.
+    assert _request_log(box).count("take ae-v0.13.0.2") == 1
+
+
+def test_the_host_rebuild_wait_never_asks_for_a_request(box: Box) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert set(_request_log(box)) == {"take ae-v0.13.0.2"}
+
+
+def test_the_pending_host_retry_wait_never_takes_a_request(box: Box) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    broken = box.run(AE_AUTO_UPDATE_HOST_REBUILD=str(box.bin / "rebuild-host-broken"))
+    assert "result=host-failed" in box.last(), broken.stderr
+    box.calls_log.unlink()
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout + result.stderr
+    assert "result=deferred" in out and "host rebuild pending" in out
+    assert not any(line.startswith("take") for line in _request_log(box))
+    assert not any(c.startswith("rebuild-host") for c in box.calls())
+
+
+def test_with_the_compose_exec_the_request_cli_is_called_by_module(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_DEPLOY_REQUEST="", FAKE_REQUEST_TAKE="deploy")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert any(
+        c.endswith("exec -T omnigent python -m ae_omni_policies.deploy_request take ae-v0.13.0.2")
+        for c in box.calls()
+    )
+
+
+def test_with_the_gate_the_request_goes_through_the_deploy_request_verb(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = _gate_run(box, busy=1, FAKE_REQUEST_TAKE="deploy")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "gate omnigent deploy-request take ae-v0.13.0.2" in box.calls()
+    assert not any(c.startswith("docker") and "deploy_request" in c for c in box.calls())
+
+
+def test_with_the_gate_peek_goes_through_the_verb_with_the_failure_epoch(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    line = _last_failure(box, ago=60)
+    epoch = int(
+        subprocess.run(
+            ["date", "-u", "-d", line.split()[0], "+%s"], capture_output=True, text=True
+        ).stdout
+    )
+    result = _gate_run(box, AE_AUTO_UPDATE_FAIL_BACKOFF="600", FAKE_REQUEST_PEEK="pending")
+    assert result.returncode == 0, result.stderr
+    assert f"gate omnigent deploy-request peek {epoch}" in box.calls()
+    assert box.tag() == "ae-v0.13.0.2"
+
+
+@pytest.mark.parametrize("branch", ["gate", "compose"])
+def test_a_failing_request_cli_changes_nothing_on_a_real_branch(box: Box, branch: str) -> None:
+    box.release("ae-v0.13.0.2")
+    env = {"FAKE_REQUEST_TAKE": "deploy", "FAKE_REQUEST_RC": "1"}
+    if branch == "gate":
+        result = _gate_run(box, busy=1, **env)
+    else:
+        result = box.run(FAKE_BUSY="1", AE_AUTO_UPDATE_DEPLOY_REQUEST="", **env)
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+
+
+def test_a_hanging_request_cli_times_out_on_the_compose_branch(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(
+        FAKE_BUSY="1",
+        AE_AUTO_UPDATE_DEPLOY_REQUEST="",
+        FAKE_REQUEST_HANG="1",
+        AE_AUTO_UPDATE_BUSY_TIMEOUT="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()

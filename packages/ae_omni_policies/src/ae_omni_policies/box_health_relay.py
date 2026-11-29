@@ -1971,6 +1971,26 @@ def host_roots(settings: Settings, home: str, uid: int | None = None) -> list[st
     return [_expand(t.replace("{uid}", str(uid)), home) for t in settings.claude_roots]
 
 
+def read_last_sweep(settings: Settings) -> box_health.SweepRun | None:
+    """The newest ``box_cleanup --sweep`` record next to the state file, or ``None``. Never
+    raises: a missing or damaged log is simply no line on the card."""
+    try:
+        row = box_cleanup.last_sweep(box_cleanup.sweep_log_path(settings.state_file))
+        return (
+            box_health.SweepRun(
+                at=datetime.fromtimestamp(int(row["at"]), UTC),
+                **{k: row[k] for k in _SWEEP_FIELDS},
+            )
+            if row
+            else None
+        )
+    except Exception:  # noqa: BLE001 (the card line is optional)
+        return None
+
+
+_SWEEP_FIELDS = ("removed", "bytes", "skipped", "failed", "partial")
+
+
 def build_cleanup(
     settings: Settings,
     users: Sequence[box_health.UserHealth],
@@ -2468,6 +2488,7 @@ def slow_scan(
     cleanup: box_health.Cleanup | None = None
     with _guard(failed, "cleanup"):
         cleanup = build_cleanup(settings, result, docker, aged, now=now, tmp_root=tmp_root)
+        cleanup.last_sweep = read_last_sweep(settings)
     return box_health.SlowScan(
         read_at=datetime.fromtimestamp(now, UTC),
         stale_days=settings.stale_days,

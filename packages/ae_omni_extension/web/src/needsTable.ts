@@ -39,6 +39,9 @@ import {
   readCardOf,
   markNewUrgent,
   reviewAllNode,
+  reviewEverything,
+  reviewGroups,
+  reviewable,
   rowNode,
   slug,
   toolButton,
@@ -50,7 +53,7 @@ import { getCards } from "./cardState";
 import { button, el, notice, replaceChildren } from "./dom";
 import { describeError } from "./api";
 import { rememberedFold, saveFold } from "./fold";
-import { arrowRightIcon, checkIcon, chevronIcon, chevronsDownIcon, chevronsUpIcon, closeIcon, externalLinkIcon, layoutGridIcon } from "./icons";
+import { arrowRightIcon, checkIcon, chevronIcon, chevronsDownIcon, chevronsUpIcon, closeIcon, externalLinkIcon, layoutGridIcon, listCheckIcon } from "./icons";
 import {
   type AreaGroup,
   type Fact,
@@ -1371,7 +1374,24 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         if (!inWide()) for (const entry of area.sources) saveFold(entry.block.id, false);
       }
     };
+    // The master Review all: every reviewable item now listed (the Assigned to me and source filters already applied),
+    // one chat per safe group (home alone, units alone beside outside text, the rest together).
+    const reviewGroupsNow = data.can_chat ? reviewGroups(reviewable(p, areas.flatMap((area) => area.items))) : [];
+    const reviewTotal = reviewGroupsNow.reduce((sum, group) => sum + group.length, 0);
+    const masterReview = reviewTotal
+      ? marked(
+          toolButton(`Review all ${reviewTotal}`, listCheckIcon(), {
+            kind: "primary",
+            title:
+              `${reviewGroupsNow.length === 1 ? "Opens 1 chat" : `Opens ${reviewGroupsNow.length} chats`} that read ${reviewTotal} ${reviewTotal === 1 ? "item" : "items"} and report one root cause per item. ` +
+              `One chat per safe group: home security items always get their own. It changes nothing.`,
+            onClick: (node) => reviewEverything(p, reviewGroupsNow, node, node.closest<HTMLElement>(".attn-tools") ?? node),
+          }),
+          "tool:review-all",
+        )
+      : null;
     replaceChildren(tools, [
+      ...(masterReview ? [masterReview] : []),
       assignedSegment(attentionView(data).items, data.me, data.can_chat, () => redrawPanel(p, true)),
       // The same buttons in both modes (2026-11-18): with nothing listed they stay, disabled, so the toolbar never moves.
       marked(toolButton("Expand urgent", chevronsDownIcon(), {

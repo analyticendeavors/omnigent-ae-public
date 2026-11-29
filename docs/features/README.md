@@ -30,6 +30,8 @@ Beneath the screens sits a way of working, built from Omnigent policies: a cap o
 
 - [Triage and policies](triage-and-policies.md): A cap on working sessions, Long approval messages fold, The fork gate, Absorbed and Unfiled notes, The parking lot, Handoffs that open their own chat, Closed chats leave the list, The rabbit-hole check, Hurry modes, A pop-up guard that was removed, Agents that ship with it, Policies you can edit
 
+- [Master chat](master-chat.md): One chat that reports what waits on you across every session in four lines, asks one decision at a time as a pop-up, and passes your words to the session you name
+
 ## Many sessions
 
 Stock Omnigent lists sessions in a sidebar and opens one at a time. The fork adds a page for the whole morning, a sidebar that says what each session is doing, and up to four sessions side by side.
@@ -68,6 +70,8 @@ Inside one chat, the fork puts the session's details in a rail beside it, has th
 - [Composer](composer.md): Prompt suggestions, Ranked alternatives, Model versions and Previous models, A one-column model menu, The effort a session runs at, Fast mode, Blurred command and file menus, Token defrag while compacting, Queued notes survive a reload, Speak replies, Voice mode
 - [Action dock](action-dock.md): One strip in the composer bar, The opened list, A waiting question, Questions from sessions this chat started, Compact a big chat, One button per choice, Usage gate, Every usage window on hover, Every open pull request with its state, Update branch, Drafts with Mark ready, Hover preview, Merge from the dock, The confirm, shown whole, Deploy tracking
 
+- [Approval cards](approval-cards.md): every approval card leads with one plain-English line, from any harness and any tool, folds the code behind a click and sizes the card by how risky the call is
+
 ## Agents and pull requests
 
 Long sessions spend their time on background agents and pull requests. The fork shows both where you already look.
@@ -79,7 +83,7 @@ Long sessions spend their time on background agents and pull requests. The fork 
 </tr>
 </table>
 
-- [Background agents](background-agents.md): An Agents pane like Claude Desktop's, The model each agent ran on, Running until the lead records its return, Failed helpers, Waiting on agents, Closed helpers stop counting, Role, model, effort and spend per agent, Spend in tokens, cost or both
+- [Background agents](background-agents.md): An Agents pane like Claude Desktop's, The model each agent ran on, Running until the lead records its return, Failed helpers, Waiting on agents, Shell chips fold to three, Closed helpers stop counting, Role, model, effort and spend per agent, Spend in tokens, cost or both
 - [Pull requests](pull-requests.md): One-line receipt, The opened receipt, Hover preview on links, Merged pull requests fold, Update branch, Compliance review, Recommended merge method and Mark session done
 
 ## Accounts and admin
@@ -89,7 +93,7 @@ Running many sessions means watching plan limits and accounts. The fork shows us
 <table>
 <tr>
 <td width="50%" valign="top"><a href="./usage-and-accounts.md"><img src="../media/usage-popover-thumb.webp" alt="Usage and accounts"></a><br><b><a href="./usage-and-accounts.md">Usage and accounts</a></b><br>Plan limits per account, backup and shared Claude accounts, and a context ring that warns before the window fills.</td>
-<td width="50%" valign="top"><a href="./admin-center.md"><img src="../media/admin-board-thumb.webp" alt="Admin Center"></a><br><b><a href="./admin-center.md">Admin Center</a></b><br>A board of cards for whoever runs the server: deploy hold, host, accounts, limits and spend, plus editable global policies.</td>
+<td width="50%" valign="top"><a href="./admin-center.md"><img src="../media/admin-board-thumb.webp" alt="Admin Center"></a><br><b><a href="./admin-center.md">Admin Center</a></b><br>A tabbed page for whoever runs the server: what needs you, deploys, the host, accounts and spend, plus editable global policies.</td>
 </tr>
 </table>
 

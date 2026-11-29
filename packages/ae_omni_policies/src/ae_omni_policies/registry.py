@@ -91,6 +91,17 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         ),
     },
     {
+        "handler": "ae_omni_policies.deploy_wrapup.wrapup_note",
+        "kind": "callable",
+        "name": "AE Deploy Wrap-up Call",
+        "description": (
+            "While a release waits to deploy, a working claude-native or codex-native session "
+            "gets one note on its next tool result per turn: a restart is coming at about "
+            "HH:MM, finish the step, save notes and end the turn. Always allows; other "
+            "harnesses are untouched."
+        ),
+    },
+    {
         # Retired 2026-11-19. Hidden from the page, but registered so a stored row that still
         # names this handler can be edited: the default-policy routes refuse any handler that is
         # not in the registry. The handler abstains on every event.
@@ -137,7 +148,8 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "description": (
             "One ASK per session once it has run past `hours` since ae.started or `turns` "
             "prompts, naming the elapsed time, the turn count and the title. Accept "
-            "acknowledges for the session; decline drops that prompt. hours: 0 disables it."
+            "acknowledges for the session; decline drops that prompt. The master chat is never "
+            "asked. hours: 0 disables it."
         ),
         "params_schema": {
             "type": "object",

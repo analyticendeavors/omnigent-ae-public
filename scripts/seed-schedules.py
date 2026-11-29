@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seed the AE steward and shutdown-note scheduled tasks on an OmniGent server.
+"""Seed the AE shutdown-note scheduled task on an OmniGent server (and delete the retired steward).
 
 Run as ``just schedules-seed <server-url>`` (which uses upstream's venv, where
 the AE package is installed). The logic is ``ae_omni_policies.schedules`` so

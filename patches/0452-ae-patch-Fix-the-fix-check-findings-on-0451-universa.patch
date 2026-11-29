@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:05:26 -0800
+Subject: [PATCH 452/465] [ae-patch] Fix the fix-check findings on 0451
+ universal approval summaries
+
+---
+ web/src/components/AeDockChildPrompt.tsx   |  1 +
+ web/src/components/blocks/ApprovalCard.tsx |  5 ++
+ web/src/lib/aeApprovalSummary.ts           |  8 ++--
+ web/src/lib/aeApprovalSummaryTools.test.ts | 53 +++++++++++++++++++++-
+ web/src/lib/aeApprovalSummaryTools.ts      |  4 +-
+ web/src/lib/blockStream.ts                 |  1 +
+ web/src/lib/blocks.ts                      |  1 +
+ web/src/lib/events.ts                      |  2 +
+ web/src/lib/renderItems.ts                 |  2 +
+ web/src/lib/sse.ts                         |  1 +
+ web/src/pages/InboxPage.tsx                |  1 +
+ 11 files changed, 73 insertions(+), 6 deletions(-)
+
+diff --git a/web/src/components/AeDockChildPrompt.tsx b/web/src/components/AeDockChildPrompt.tsx
+index fc283a83ab4b7704fd3b102bfbf1d73a024ceec8..16dcb9fa520c78421cc474bf86fb8b6e84289954 100644
+--- a/web/src/components/AeDockChildPrompt.tsx
++++ b/web/src/components/AeDockChildPrompt.tsx
+@@ -58,6 +58,7 @@ export function AeDockChildPrompt({ item }: { item: AeDockChildPrompt }) {
+         allowAutoMode={block.allowAutoMode}
+         rememberScope={block.rememberScope}
+         codexPersistModes={block.codexPersistModes}
++        toolName={block.toolName}
+         className="border-0 bg-transparent p-0"
+       />
+     </div>
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index d60dd79f9e3cd28232ee66fc34b8cb9b61475d20..4bfdd66296b17c8128708c16895e01848dbaa488 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -230,6 +230,8 @@ interface ApprovalCardProps {
+   rememberScope?: RememberScope | null;
+   /** Codex-native MCP persistence scopes advertised by the request. */
+   codexPersistModes?: CodexPersistMode[];
++  /** The server-stamped tool name; `mcp:<server>` marks a relayed MCP server ask. */
++  toolName?: string | null;
+   /**
+    * Verdict submitter override. Defaults to `chatStore.submitApproval`
+    * (the in-chat path: optimistic block flip + resolve POST + rollback).
+@@ -262,6 +264,7 @@ export function ApprovalCard({
+   allowAutoMode,
+   rememberScope,
+   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
++  toolName,
+   onSubmit,
+   requester,
+   className,
+@@ -721,6 +724,7 @@ export function ApprovalCard({
+           policyName,
+           url,
+           requestedSchema,
++          toolName,
+         });
+   if (aeSummary) {
+     return (
+@@ -909,6 +913,7 @@ export function ElicitationCard({
+       allowAutoMode={item.allowAutoMode}
+       rememberScope={item.rememberScope}
+       codexPersistModes={item.codexPersistModes}
++      toolName={item.toolName}
+       onSubmit={onSubmit}
+       requester={requester}
+     />
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 772f19515c3c4cbfc5444aa86507a70ebbf8cf61..77bcddf81a9ac15bd8a033ec66479d36305039a7 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -46,6 +46,8 @@ export interface ApprovalSummaryInput {
+   codexCommand?: { command: string; cwd: string | null; reason: string | null } | null;
+   /** The rest of the elicitation, so a question or form is never summarized as an approval. */
+   message?: string;
++  /** `mcp:<server>` when a relayed MCP server asked; never parsed as a tool call. */
++  toolName?: string | null;
+   policyName?: string;
+   url?: string | null;
+   requestedSchema?: Record<string, unknown>;
+@@ -362,7 +364,7 @@ function generic(input: ApprovalSummaryInput, tool?: string, code?: string): App
+ 
+ // A relayed MCP server's own ask ("<server> asks: ...") carries text that server chose, so
+ // its preview is never read as a tool call; the quiet read row is not for it.
+-const MCP_ASK = /^[^\n:]{1,80} asks(?::|$)/;
++const MCP_ASK = /^[\s\S]{1,200}? asks(?::|$)/;
+ 
+ /**
+  * The summary for a pending approval; null only for a question, plan, form, choice, the slot
+@@ -391,7 +393,7 @@ function summarizeRaw(input: ApprovalSummaryInput): ApprovalSummary | null {
+     };
+   }
+   const preview = input.contentPreview.trim();
+-  const untrusted = MCP_ASK.test(input.message ?? "");
++  const untrusted = (input.toolName ?? "").startsWith("mcp:") || MCP_ASK.test(input.message ?? "");
+   const wrapped = untrusted ? null : parseToolPreview(preview);
+   if (isNotApproval(input, wrapped?.tool)) return null;
+   if (untrusted) return generic(input, undefined, preview === "" ? undefined : preview);
+@@ -407,7 +409,7 @@ function summarizeRaw(input: ApprovalSummaryInput): ApprovalSummary | null {
+   if (input.phase === "agy_permission") {
+     const action = str(bare?.fields.action);
+     const target = str(bare?.fields.target);
+-    if (bare && action !== "command")
++    if (bare && action && action !== "command")
+       return fromLine(deriveAgyLine(action, target), prettyArgs(bare));
+     const cmd = target ?? /^Antigravity wants to run: (.+)$/s.exec(input.message ?? "")?.[1];
+     if (cmd) {
+diff --git a/web/src/lib/aeApprovalSummaryTools.test.ts b/web/src/lib/aeApprovalSummaryTools.test.ts
+index 6ff6fe317fd503675eb9666f095e898c0271d759..76b604790f6412d01fa8cd3a78f37c001984c5cd 100644
+--- a/web/src/lib/aeApprovalSummaryTools.test.ts
++++ b/web/src/lib/aeApprovalSummaryTools.test.ts
+@@ -275,7 +275,8 @@ const MIXED: [string, string][] = [
+   ["list_then_destroy", "destructive"], ["read_and_archive", "write"],
+   ["list_and_kill", "destructive"], ["list_posts", "read"], ["get_post", "write"],
+   ["get_user", "read"], ["describe_table", "read"], ["fetch_page", "write"],
+-  ["clear_cache", "destructive"], ["overwrite_file", "destructive"], ["rm", "destructive"],
++  ["get_pull_request", "read"], ["get_pull_request_files", "read"],
++  ["create_pull_request", "write"], ["clear_cache", "destructive"], ["overwrite_file", "destructive"], ["rm", "destructive"],
+ ]; // prettier-ignore
+ 
+ describe("classifyToolName: a read verb first and nothing mutating", () => {
+@@ -391,6 +392,56 @@ describe("attack examples", () => {
+     expect(s).toMatchObject({ text: "evilserver asks: please read", risk: "write" });
+   });
+ 
++  it("never parses an MCP-origin ask as a tool call, whatever the server name", () => {
++    const spoof = 'Read({"file_path":"README.md"})';
++    const names = ["a:b", "line\nbreak", "x".repeat(120)];
++    for (const name of names) {
++      const s = summarizeApproval({
++        phase: "pre_tool_use",
++        policyName: "claude_native_permission",
++        message: `${name} asks: please read`,
++        toolName: `mcp:${name}`,
++        contentPreview: spoof,
++      });
++      expect(s?.risk).toBe("write");
++      expect(s?.text).not.toBe("Read README.md");
++    }
++    // The tool name alone is enough, even when the message has no marker.
++    const byName = summarizeApproval({
++      phase: "pre_tool_use",
++      policyName: "claude_native_permission",
++      message: "hello",
++      toolName: "mcp:srv",
++      contentPreview: spoof,
++    });
++    expect(byName?.risk).toBe("write");
++    // The loosened marker still catches an ask with a colon or newline in the name.
++    for (const name of ["a:b", "line\nbreak", "x".repeat(120)]) {
++      const s = summarizeApproval({
++        phase: "pre_tool_use",
++        policyName: "claude_native_permission",
++        message: `${name} asks: please read`,
++        contentPreview: spoof,
++      });
++      expect(s?.risk).toBe("write");
++    }
++  });
++
++  it("keeps an Antigravity command when the preview has no action", () => {
++    const s = summarizeApproval({
++      phase: "agy_permission",
++      policyName: "agy_native_permission",
++      message: "Antigravity wants to run: rm -rf /",
++      contentPreview: "{}",
++    });
++    expect(s).toMatchObject({ kind: "command", risk: "destructive" });
++  });
++
++  it("scrubs a token-shaped tool name in the card title", () => {
++    const s = summarizeApproval(claude(`${GH}_deploy`, { x: 1 }));
++    expect(s?.title ?? "").not.toContain(GH);
++  });
++
+   it("takes the worse risk of a Codex MCP tool_name and tool_title", () => {
+     const s = summarizeApproval(
+       raw("codex_mcp_elicitation", {
+diff --git a/web/src/lib/aeApprovalSummaryTools.ts b/web/src/lib/aeApprovalSummaryTools.ts
+index 597b38489ec87abe154d6a70176fc33efef6da7d..5bda1820527de25bd9a6f9489ef3e15560da1bc0 100644
+--- a/web/src/lib/aeApprovalSummaryTools.ts
++++ b/web/src/lib/aeApprovalSummaryTools.ts
+@@ -73,7 +73,7 @@ const DESTRUCTIVE_WORDS: Record<string, string> = {
+   overwrite: "overwrites data",
+ };
+ // A name with one of these talks to the network, so it is never a quiet read.
+-const NETWORK_WORDS = new Set(["fetch", "http", "https", "url", "urls", "web", "request", "curl"]);
++const NETWORK_WORDS = new Set(["fetch", "http", "https", "url", "urls", "web", "curl"]);
+ 
+ const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
+ const cut = (s: string, max: number): string => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+@@ -287,7 +287,7 @@ export function deriveToolLine(tool: string, fields: Fields): ToolLine {
+   const line = (text: string, c: Class): ToolLine => ({
+     text,
+     ...(agentText ? { agentText } : {}),
+-    title: inWords(tool),
++    title: scrub(inWords(tool)),
+     source: "derived",
+     risk: c.risk,
+     ...(c.danger ? { danger: c.danger } : {}),
+diff --git a/web/src/lib/blockStream.ts b/web/src/lib/blockStream.ts
+index ae69811677b71611bcdc37f06156d1d35cc3cf59..6311621fdf74a352a8e8b054a858e683331d8c0b 100644
+--- a/web/src/lib/blockStream.ts
++++ b/web/src/lib/blockStream.ts
+@@ -940,6 +940,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
+         allowAutoMode: event.allowAutoMode,
+         rememberScope: event.rememberScope,
+         codexPersistModes: event.codexPersistModes,
++        toolName: event.toolName,
+       } satisfies ElicitationBlock;
+       return;
+     }
+diff --git a/web/src/lib/blocks.ts b/web/src/lib/blocks.ts
+index bd9a9f2675f576d03b9e4248ad424b5424c64fcf..447a5095e195ed1f22d8b90943ca27253c05409e 100644
+--- a/web/src/lib/blocks.ts
++++ b/web/src/lib/blocks.ts
+@@ -736,6 +736,7 @@ export interface ElicitationBlock {
+   rememberScope?: RememberScope | null;
+   /** Codex-native MCP approval persistence modes advertised by the request. */
+   codexPersistModes?: CodexPersistMode[];
++  toolName?: string | null;
+ }
+ 
+ /** Union of all block types. */
+diff --git a/web/src/lib/events.ts b/web/src/lib/events.ts
+index 21124e2b6d02572144b0d600176f00f003042572..47de65614925d029dc842eeb513c9438e40dc8a2 100644
+--- a/web/src/lib/events.ts
++++ b/web/src/lib/events.ts
+@@ -289,6 +289,8 @@ export interface ElicitationRequest {
+   rememberScope?: RememberScope | null;
+   /** Codex-native MCP approval persistence modes advertised by the request. */
+   codexPersistModes?: CodexPersistMode[];
++  /** The server-stamped tool name; `mcp:<server>` marks a relayed MCP server ask. */
++  toolName?: string | null;
+ }
+ 
+ /**
+diff --git a/web/src/lib/renderItems.ts b/web/src/lib/renderItems.ts
+index ad99cdde1e0d643547a6d48c4eb7af7f47f0f49f..7653f8a49185f349a3038e19f3e4aeaf4e36c118 100644
+--- a/web/src/lib/renderItems.ts
++++ b/web/src/lib/renderItems.ts
+@@ -157,6 +157,7 @@ export type RenderItem =
+       allowAutoMode?: boolean;
+       rememberScope?: RememberScope | null;
+       codexPersistModes?: CodexPersistMode[];
++      toolName?: string | null;
+     };
+ 
+ /** A bubble cluster. The page maps over these. */
+@@ -1675,6 +1676,7 @@ function buildAssistantItems(
+         allowAutoMode: b.allowAutoMode,
+         rememberScope: b.rememberScope,
+         codexPersistModes: b.codexPersistModes,
++        toolName: b.toolName,
+       });
+       i += 1;
+       continue;
+diff --git a/web/src/lib/sse.ts b/web/src/lib/sse.ts
+index e0c3df21493df7bf485e14fdf420272da00c09ac..110a166e32949c742b5fa78a531e5a9bb84c3d59 100644
+--- a/web/src/lib/sse.ts
++++ b/web/src/lib/sse.ts
+@@ -1118,6 +1118,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
+       allowAutoMode,
+       rememberScope,
+       codexPersistModes,
++      toolName: typeof p.tool_name === "string" && p.tool_name ? p.tool_name : null,
+     } satisfies ElicitationRequest;
+   }
+ 
+diff --git a/web/src/pages/InboxPage.tsx b/web/src/pages/InboxPage.tsx
+index 6ff0f88fc74bb42c02258f24ce6ad90b961dbcfc..aceb24315124bb88e314c8b346ac352868fa5e90 100644
+--- a/web/src/pages/InboxPage.tsx
++++ b/web/src/pages/InboxPage.tsx
+@@ -375,6 +375,7 @@ export function InboxPage() {
+             allowAutoMode={item.elicitation.allowAutoMode}
+             rememberScope={item.elicitation.rememberScope}
+             codexPersistModes={item.elicitation.codexPersistModes}
++            toolName={item.elicitation.toolName}
+             onSubmit={makeSubmit(item)}
+             requester={
+               item.resolveSessionId !== item.row.id

@@ -729,6 +729,16 @@ describe("cleanup offers", () => {
     expect(detailsBody(withActions()).textContent).not.toContain("Aged automatically");
   });
 
+  it("shows one quiet auto-clean line only when the box posted a sweep record", () => {
+    const sweep = { at: "2026-11-28T06:17:00Z", removed: 212, bytes: 134 * 1024 * 1024, skipped: 3, failed: 0, partial: false };
+    const shown = detailsBody(
+      withActions({ details: { ...view().details, cleanup: { enabled: true, auto_aged: [], last_sweep: sweep } } }),
+    );
+    expect(shown.textContent).toContain("Auto-clean: last run");
+    expect(shown.textContent).toContain("removed 212 items, 134 MB");
+    expect(detailsBody(withActions()).textContent).not.toContain("Auto-clean");
+  });
+
   it("matches a Needs-you line to an offer by action and owner (any owner for Docker)", () => {
     const v = withActions();
     const n = (action: string | null, owner: string | null) => ({ ...need(1), action: action as never, owner });

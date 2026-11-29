@@ -573,6 +573,22 @@ Add this volume under `services.omnigent.volumes` in this machine's gitignored `
 
 Set `AE_ROCKY_TTS_SOCKET=/run/ae-rocky-tts/rocky.sock` in `config/server.env`, then recreate the OmniGent container with `deploy/compose.sh up -d --force-recreate omnigent`. The bridge accepts connections only through the Unix socket. `GET /v1/ae/tts/voices` includes Rocky once the model is loaded. Select Rocky in the Voice submenu for Speak replies or Voice mode. The device voice reads a sentence if synthesis fails.
 
+### AI approval summaries (optional)
+
+Approval cards whose summary line no agent wrote (source `derived` or `generic`) can show one plain-English sentence from Haiku above the derived line, labelled "AI summary". The server image has no `claude` binary, so a host service makes the call and the server reaches it over a Unix socket, the way it reaches Rocky. The service runs `claude -p --model claude-haiku-5-5` with no tools, MCP servers, settings or saved session, at most two calls at once, 15 seconds each, and never logs a request body (the arguments can hold secrets). An agent's own summary never calls it.
+
+It needs the host venv from `install-host.sh` (the same one the new-model watch uses) and a logged-in `claude`. The venv is a non-editable install, so a host set up before this release does not have the new module: run `deploy/install-host.sh` first, then check it with `~/.omnigent-host/venv/bin/python -c "import ae_omni_policies.approval_summary_bridge"` (no output means it imports; an error means the unit would crash-loop). Then copy `deploy/systemd/user/ae-approval-summary.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, then `systemctl --user enable --now ae-approval-summary.service`. The unit creates a private socket (mode 0600, in a 0700 directory) at `~/.local/state/ae-approval-summary/summary.sock`. Like Rocky, the container's user must share the host account's uid, or it cannot reach that socket.
+
+The unit loads no env file, and the service hands the model only a short allowlist of variables (never an API key or token) with the CLI's auto-memory and CLAUDE.md loading switched off and `--safe-mode` on, so the model sees none of the host user's private memory. The server limits each signed-in user to 30 requests a minute and 1,000 a day (HTTP 429), because every call spends the host owner's Claude plan.
+
+Add this volume under `services.omnigent.volumes` in this machine's gitignored `config/compose.local.yml`, replacing `<user>` with the account running the service:
+
+```yaml
+      - /home/<user>/.local/state/ae-approval-summary:/run/ae-approval-summary:ro
+```
+
+Set `AE_APPROVAL_SUMMARY_SOCKET=/run/ae-approval-summary/summary.sock` in `config/server.env`, then recreate the OmniGent container with `deploy/compose.sh up -d --force-recreate omnigent`. `GET /v1/ae/approval-summary/health` answers `{"available": true}` once both ends are up. With the socket unset or the service down, `POST /v1/ae/approval-summary` answers 503 and cards keep the derived line.
+
 ### 4. The server's config and agents
 
 Nothing to copy. The image carries `config/server.yaml` at
@@ -820,7 +836,7 @@ The `.new` file plus `test -s` keep a failed `git show` from truncating the
 installed unit; if either fails, the old unit stays and `$unit.new` is left for
 a look.
 
-### 11. The two scheduled tasks
+### 11. The scheduled task
 
 Rows, not config, created by name (create or patch, never a duplicate). From the
 host, with the venv step 8 built and the login from step 9:
@@ -830,9 +846,12 @@ host, with the venv step 8 built and the login from step 9:
 ```
 
 From a laptop with the dev setup, `just schedules-seed https://<host origin>` is
-the same call. "AE steward" (weekdays 08:00) and "AE shutdown note" (weekdays
-17:30, both in the server's `AE_TASK_STORE_TZ`, UTC when unset) then appear on the Tasks page, and the host runs
-them.
+the same call. "AE shutdown note" (weekdays 17:30, in the server's `AE_TASK_STORE_TZ`, UTC when unset) then appears on the Tasks page, and the host runs
+it. The `agents/steward/` directory stays and stays registered; only its scheduled run (and its Dashboard card) are retired. The seed deletes the retired "AE steward" row by exact name, so run `just schedules-seed` once after the release that retired the steward deploys.
+
+The master chat's morning brief (2026-11-28) keeps one row per user in `/data/ae-master-notes.json` (`AE_MASTER_NOTES_FILE` moves it): the date, the result (`posted`, `skipped: ...`, `refused: ...`) and the tries. Deleting it can send one more brief that day; a broken file reads as empty.
+
+The same row now also keeps the urgent-note marks (`notified`, `named`, `sent`, `deploy`, `note_at`, `retry`). When the chat was last opened is kept apart in `/data/ae-master-seen.json` (`AE_MASTER_SEEN_FILE` moves it); deleting it shows the red dot once more, and a broken file reads as never opened.
 
 ### 12. Verify
 
@@ -1028,7 +1047,9 @@ records `on-hold` and stops. Nothing is fetched, deployed or rebuilt.
    published yet) does not add another two hours. A count that fails, hangs or
    is not a number deploys as before, with a note in the journal. Why: a host
    restart ends every turn in flight ("The connection to the host dropped
-   unexpectedly").
+   unexpectedly"). Since 2026-11-27 the first wait on a release also sends the
+   wrap-up call (The wrap-up call, below), and when the server accepts it the
+   deploy goes ahead 20 minutes after that first wait instead of two hours.
 6. `docker pull` of the tag. Not published yet (`image.yml` still building) is
    a quiet wait for the next pass; any other pull error fails the unit.
 7. When the upstream part of the tag or the upstream code (`upstream.lock`, the
@@ -1076,6 +1097,128 @@ hold never blocks a release. The server being down, a corrupt file, or an image
 from before this change all count as unreadable. Every held pass clears
 `deferred` and `deferred-host`, so sessions still mid-turn when the hold ends
 get the full two hours of step 5, counted from then.
+
+### The wrap-up call
+
+Added 2026-11-27. Waiting up to two hours for a quiet box was too long, and a
+restart that came anyway cut sessions with no warning. On the first pass that
+defers a release (sessions mid-turn), the pass asks the server to start a
+wrap-up call. Each working claude-native or codex-native session then gets one
+note on its next tool result, once per turn: a restart is coming at about
+HH:MM UTC, finish the step you are on, save your notes and end your turn. The
+deploy goes when no session is mid-turn or 20 minutes after the first wait,
+whichever comes first, for every session, including one waiting on a pop-up.
+After the restart a loop on the server posts one message to each session that
+was told and has stopped, saying to carry on (a different text when the deploy
+did not finish cleanly, or was postponed). The "did not finish cleanly" text is sent after a failed health check with a rollback and after a failed host rebuild with the server on the new tag. The call ends only after the server
+is healthy and the host has restarted, so a woken turn is not cut by the host
+restart. A session that auto-resume already revived after a deploy is skipped,
+and one still mid-turn when the result arrives is never woken. `docs/features/master-chat.md` ("A wrap-up
+call before a deploy") says what a session hears and what it cannot.
+
+- **Switch.** `AE_AUTO_UPDATE_WRAPUP_S` (seconds, default 1200). `0` turns the
+  call off: nothing is started, a limit stored by an earlier pass is ignored,
+  and the wait keeps `AE_AUTO_UPDATE_MAX_DEFER`. A value that is not a whole
+  number falls back to 1200 with a note, and one above
+  `AE_AUTO_UPDATE_MAX_DEFER` is lowered to it.
+- **`off` means nobody can hear the call.** `start` prints `ok` only when the
+  server reports an enabled `ae_deploy_wrapup` row in the policy store it uses;
+  otherwise it prints `off`, writes no record, and the wait keeps
+  `AE_AUTO_UPDATE_MAX_DEFER`. The `config/server.yaml` seed only fills an empty
+  policy store, so on the existing box the row is added once by hand: Settings >
+  Global Policies > Add policy, type Python, handler
+  `ae_omni_policies.deploy_wrapup.wrapup_note`, name `ae_deploy_wrapup`, enabled
+  (an owner can also switch it off there). Until then nothing changes on the
+  box. Its position in the list does not matter: Voice mode must stay last because it rewrites the message at the `request` phase, and this policy acts only at the `tool_result` phase, so a hand-added row at the end is fine.
+- **Three files, one writer each**, all in the server's `/data` folder. The
+  control file `/data/ae-deploy-wrapup.json` (`AE_DEPLOY_WRAPUP_FILE`
+  overrides) holds the release, the start, the deadline and `waiting` or
+  `done` with its result, and only the CLI below writes it. The told file
+  `/data/ae-deploy-wrapup-sessions.json` (`AE_DEPLOY_WRAPUP_TOLD_FILE`
+  overrides) holds which sessions were told and woken, and only the server
+  writes it; it belongs to the release tag, so a second `start` for the same
+  release keeps who was told. The ready file `/data/ae-deploy-wrapup-ready.json`
+  (`AE_DEPLOY_WRAPUP_READY_FILE` overrides) is rewritten by the server's loop
+  every 15 seconds with whether the enabled policy row exists, and `start`
+  trusts it for 60 seconds. Every write is a temp file and an atomic rename.
+- **The CLI**, run like the hold's, through
+  `deploy/compose.sh exec -T omnigent python -m ae_omni_policies.deploy_wrapup`:
+  `start <tag> <since> <deadline>` prints `ok` (or `ok already` when the same
+  wait is open) or `off` (see above), `status` (for a person; the pass never
+  calls it) prints `none`, `waiting <tag> <since> <deadline>` or
+  `done <result> <tag> <epoch>`, and `done ok|failed|held` ends an open wait.
+  Only the last stdout line counts. The pass treats only `ok` as accepted.
+- **When the pass calls it.** `start` on the first deferral of a release (also
+  after a pause restarts the wait). `done held` when a pass finds a deploy hold
+  while a call is out. `done ok` after a deploy passes its health check and, when the host code
+  moved, after the host has restarted (also when the box went quiet before the
+  limit). A failed host rebuild reports `done failed` before the pass fails. `done failed` after a rollback
+  that came back healthy. Each `done` is best effort: a failure is a note in
+  the journal and never changes the pass. A pass that stops for any other
+  reason (a failed pull or dump) leaves the call open, and the server treats a
+  call still open 50 minutes after its deadline as postponed (the unit
+  kills a pass at 45 minutes, so a slow deploy is never called postponed).
+- **Gate verbs.** With the root-owned gate installed the pass calls
+  `sudo -n "$AE_GATE" omnigent deploy-wrapup start <tag> <since> <deadline>` and
+  `... deploy-wrapup done <ok|failed|held>` (the pass never calls `status`), the same two-branch pattern as
+  `deploy-hold`. The gate lives outside this repository: it has to learn the
+  `deploy-wrapup` verb (arguments passed to the CLI above, same output, same
+  exit codes) before the cutover. Until it does, the call fails there and the
+  fallback below applies.
+- **Fallback.** Any part that cannot run (the switch at 0, a server that is
+  down, an image from before the CLI, a timeout of `AE_AUTO_UPDATE_BUSY_TIMEOUT`
+  seconds, any answer but `ok`) leaves the deploy exactly as before: the wait
+  ends after `AE_AUTO_UPDATE_MAX_DEFER`. A broken control file reads as no call
+  on the server, and the policy answers a plain allow.
+- **The server side** is `ae_omni_policies/deploy_wrapup.py`: the tool-result
+  policy `ae_deploy_wrapup` (seeded in `config/server.yaml`; an existing policy
+  store gets the row by hand, see `off` above), the wake loop (every 15 seconds) and
+  `GET /v1/ae/deploy/wrapup`, which the master chat's `deploy_status` includes
+  while a call is out and for an hour after.
+
+### The deploy request (2026-11-27)
+
+The owner's "deploy now" from the master chat (`docs/features/master-chat.md`, "Deploys from the
+master chat"). The server writes the request only after its own pop-up recorded the owner's
+click; the script reads it and nothing else.
+
+- **Files** on the server's `/data` volume, one writer each, every write a temp file plus an
+  atomic rename: `ae-deploy-request.json` (`AE_DEPLOY_REQUEST_FILE`; written by the server:
+  `{"version": 1, "id", "tag", "at": <epoch s>, "by"}`) and `ae-deploy-taken.json`
+  (`AE_DEPLOY_TAKEN_FILE`; written by the CLI: the id of the last request it answered). A
+  request is pending until it is 15 minutes old, its id is the taken one, or its tag is the
+  release the server runs (`OMNIGENT_IMAGE_TAG`; that deploy happened, so the view says
+  `served`). A file over 4096 bytes is not read: it counts as no request. Unset, `/data` when
+  it exists, else memory only.
+- **The CLI** is `deploy/compose.sh exec -T omnigent python -m ae_omni_policies.deploy_request`.
+  It prints one word and always exits 0: `peek [<epoch>]` prints `pending` or `none` and changes nothing (with an epoch, `pending` only
+  for a request written after it; a missing or non-numeric argument counts as 0);
+  `take <tag>` prints `deploy` (a pending request names exactly that tag; recorded as taken),
+  `stale` (it names another tag; recorded as taken, so dropped) or `none`. A tag that is not a
+  release tag, a broken or hostile file and any error print `none`.
+- **Where the script asks, and only there.** (1) In the failure backoff, `peek "$LAST_EPOCH"`
+  (the last failure's time), asked first and read-only: the hold is read only when it answers
+  `pending`. A request written after that failure lifts the backoff once, with a note, so one
+  request never lifts it twice. A held pass inside the backoff window may now make the one
+  read-only peek; it never takes a request, never lifts the backoff and keeps the failure
+  record. With no request pending the pass makes that one call and never reads the hold. (2) In `wait_for_quiet` for the release
+  wait (never the host rebuild's wait), after the busy count and before the first-deferral
+  wrap-up start, `take "$TO"`: `deploy` ends the wait at once, starts no wrap-up call and sets
+  `REQUEST_TAKEN`, so the pass's second wait (after the pull and the dump) goes ahead without
+  asking again; `stale` notes that a request named another release and defers as before. An idle
+  pass, a pass with no new tag and a held pass outside the backoff window make no call. `deploy_held` is checked where it
+  was, so a hold wins over a request.
+- **Gate verb.** With the gate installed the script calls
+  `sudo -n "$AE_GATE" omnigent deploy-request peek <epoch>` and `... deploy-request take <tag>`
+  (arguments passed to the CLI above, same output). The gate lives outside this repository and
+  has to learn `deploy-request` (and pass the epoch on to `peek`) before the root cutover;
+  until then the call fails and a pass behaves as it did before.
+- **A `take` that times out.** The timeout kills the call, but the CLI inside the container may
+  still have recorded the request as taken. The pass then defers as before and the request is
+  spent; ask again.
+- **Fallback.** A failure, a timeout of `AE_AUTO_UPDATE_BUSY_TIMEOUT` seconds, an image from
+  before the CLI or any answer that is not the exact word means no request. `AE_AUTO_UPDATE_DEPLOY_REQUEST`
+  is a test override (a program run with the CLI's arguments), like `AE_AUTO_UPDATE_DEPLOY_HOLD`.
 
 ### The deploy clone
 
@@ -1286,7 +1429,22 @@ Box health `tmp_litter` cleanup and nothing else, as the box user, never root.
 It removes only top-level `/tmp` names on the fixed allowlist, owned by that user and idle for
 two days or more (a day count below two is raised to two). The six-character groups must hold a digit
 or a capital letter after the first character, and `tmp*` must hold a digit, so a name a person
-would choose (`media-backup`, `media-Photos`, `tmp_scripts`) never matches. It never removes Claude temp folders,
+would choose (`media-backup`, `media-Photos`, `tmp_scripts`) never matches.
+Since 2026-11-25 the allowlist also holds `doodle-kit-bad-*`, `doodle-kit-*`,
+`omnigent-navigation-test-*`, `stage-render-*`, `desk-reviewed-*`, `omnigent-update-test-*`,
+`chrome-glob-*`, `lightsync-*` and `rotation-test-*`, whose six-character suffix is held to a
+tighter rule (the suffix must switch character class, lowercase, capital or digit, at least
+three times, so a typed name in any case such as `take01`, `Take01`, `HTTPS1` or `2026Q4`
+never matches; about 28 percent of real suffixes fail it and are left to the Fix chat and the
+10-day rule), and `wall-helper-tests-*` and `omnigent-pytest-*` (eight characters of `a-z`,
+`0-9` and `_` with a digit that switch between letter and non-letter at least three times, so
+`backup01` and `release1` never match; about 41 percent of real ones wait). The scan's groups
+count these prefixes by prefix alone, so entries the rule refuses still count toward the warn
+line until the 10-day rule takes them. `org.chromium.Chromium.*` is deliberately not listed: a
+live browser's folder looks idle but still owns its socket. These shapes were about 11,000 of
+the old entries the card counted as "other". The first sweep after the deploy removes that
+backlog (up to 5,000 per run, the next sweep takes the rest); the hourly auto-clean and the
+Clean up button use the same list. It never removes Claude temp folders,
 review checkouts or Docker data, a symlink, a folder holding a `.git`, a folder with any
 recent file inside, or anything a process of the user has open. A run stops at 5,000 items or
 120 seconds, so a large backlog clears over a few days. The journal line holds counts only.
@@ -2006,5 +2164,5 @@ exists. Restore: the header of `deploy/backup-omnigent.sh`.
   MCP SDK's default environment (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`,
   `USER`), so `OMNIGENT_SERVER_URL` does not reach it. Otherwise it answers every
   tool call with text naming both files and the fix. After step 9, one scheduled
-  run of the steward whose first tool call returns the capacity rather than that
+  run of the shutdown agent whose first tool call returns the capacity rather than that
   text proves it.

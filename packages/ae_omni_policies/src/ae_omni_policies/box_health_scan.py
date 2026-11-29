@@ -661,6 +661,28 @@ LITTER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("tmp*", re.compile(r"^tmp[a-z0-9_]{8}$")),
     ("omnigent-codex-skills-*", re.compile(r"^omnigent-codex-skills-")),
     ("omnigent-osenv-*", re.compile(r"^omnigent-osenv-")),
+    # The 2026-11-25 shapes count by prefix alone; the cleanup also needs a random-looking
+    # suffix (box_cleanup._mixed), so a refused entry still counts here until the 10-day rule.
+    ("doodle-kit-bad-*", re.compile(r"^doodle-kit-bad-")),
+    ("doodle-kit-*", re.compile(r"^doodle-kit-")),
+    ("omnigent-navigation-test-*", re.compile(r"^omnigent-navigation-test-")),
+    ("stage-render-*", re.compile(r"^stage-render-")),
+    ("desk-reviewed-*", re.compile(r"^desk-reviewed-")),
+    ("omnigent-update-test-*", re.compile(r"^omnigent-update-test-")),
+    ("chrome-glob-*", re.compile(r"^chrome-glob-")),
+    ("lightsync-*", re.compile(r"^lightsync-")),
+    ("rotation-test-*", re.compile(r"^rotation-test-")),
+    ("wall-helper-tests-*", re.compile(r"^wall-helper-tests-")),
+    ("omnigent-pytest-*", re.compile(r"^omnigent-pytest-")),
+    # The 2026-11-28 shapes count by their full name (same shapes as the cleanup table).
+    ("wdbg-prof-*", re.compile(r"^wdbg-prof-[0-9a-f]{8,16}\Z")),
+    (
+        "wall<n>-db-test-*",
+        re.compile(r"^wall[0-9]{1,3}-db-test-[0-9a-f]{1,10}-[0-9a-f]{10,24}-[0-9]{1,3}\Z"),
+    ),
+    ("uv-setuptools-*.lock", re.compile(r"^uv-setuptools-[0-9a-f]{16}\.lock\Z")),
+    ("uv-*.lock", re.compile(r"^uv-[0-9a-f]{16}\.lock\Z")),
+    ("pi-usage-*.json", re.compile(r"^pi-usage-[0-9]{1,10}\.json\Z")),
     ("dotnet-diagnostic-*", re.compile(r"^dotnet-diagnostic-")),
     ("clr-debug-pipe-*", re.compile(r"^clr-debug-pipe-")),
     ("*-review.*", re.compile(r"^.+-review\..+$")),

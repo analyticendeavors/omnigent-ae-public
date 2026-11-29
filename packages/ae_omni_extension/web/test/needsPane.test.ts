@@ -6,7 +6,7 @@ import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createShell, type Shell } from "../src/adminShell";
 import { activateAttention, deactivateAttention, resetAttentionSeen } from "../src/attention";
-import { resetAttention, setAttention } from "../src/attentionStore";
+import { resetAttention, setAttention, setFilter } from "../src/attentionStore";
 import { adminCard, type CardId, type CardSet } from "../src/board";
 import { type CardRow, resetCardState, setCards } from "../src/cardState";
 import { FOLD_KEY, resetFolds, rememberedFold, saveFold } from "../src/fold";
@@ -49,15 +49,25 @@ const ANSWER = (): AttentionOverview =>
   );
 
 let shell: Shell | null = null;
+let reviewPosts: string[][] = [];
+let failPost = 0;
+let holdPosts = false;
+let releasePosts: Array<() => void> = [];
 function context(answer: AttentionOverview) {
   return {
     view: "fabric",
     server: {
-      request: vi.fn(async ({ method, path }: { method: string; path: string }) =>
-        `${method} ${path}` === "GET /v1/ae/attention"
+      request: vi.fn(async ({ method, path, body }: { method: string; path: string; body?: unknown }) => {
+        if (`${method} ${path}` === "POST /v1/ae/attention/review") {
+          reviewPosts.push((body as { ids: string[] }).ids);
+          if (reviewPosts.length === failPost) return { ok: false, status: 500, body: { error: { code: "x", message: "boom" } } };
+          if (holdPosts) await new Promise<void>((resolve) => releasePosts.push(resolve));
+          return { ok: true, status: 200, body: { session_id: `s${reviewPosts.length}`, path: "/s/x", existing: false } };
+        }
+        return `${method} ${path}` === "GET /v1/ae/attention"
           ? { ok: true, status: 200, body: answer }
-          : { ok: false, status: 500, body: { error: { code: "x", message: "none" } } },
-      ),
+          : { ok: false, status: 500, body: { error: { code: "x", message: "none" } } };
+      }),
     },
     storage: { user: { get: vi.fn(async () => undefined), set: vi.fn(async () => undefined) } },
     navigation: { openExternal: vi.fn(), openPage: vi.fn(), openSession: vi.fn() },
@@ -96,6 +106,10 @@ beforeEach(() => {
   resetAttentionSeen();
   resetSelection();
   resetAssignedView();
+  reviewPosts = [];
+  failPost = 0;
+  holdPosts = false;
+  releasePosts = [];
   window.localStorage.clear();
   document.body.innerHTML = '<div id="root"></div>';
   delete (window as { matchMedia?: unknown }).matchMedia;
@@ -769,7 +783,7 @@ describe("Expand urgent at wide", () => {
 
 describe("the toolbar with Assigned to me", () => {
   const tools = () => q(".attn-tools")!;
-  const labels = () => qa(".attn-tools .btn, .attn-tools .nt-view-chip").map((b) => (b.textContent ?? "").replace(/\d+$/, "").trim());
+  const labels = () => qa(".attn-tools .btn, .attn-tools .nt-view-chip").map((b) => (b.textContent ?? "").replace(/\d+$/, "").trim()).filter((l) => l !== "Review all");
 
   it("keeps the same buttons in both modes, even with nothing assigned, and a padded empty line", async () => {
     await build(1500, ANSWER_WITH_ME());
@@ -805,6 +819,95 @@ describe("the toolbar with Assigned to me", () => {
     // Already on (saved above): the chip is a toggle now, so a click here would turn it off.
     expect(q(".nt-view-chip")!.getAttribute("aria-pressed")).toBe("true");
     expect(q(".nt-pane .attn-empty")?.textContent ?? "").toContain("is assigned to you");
+  });
+});
+
+describe("the master Review all button", () => {
+  const master = () => q<HTMLButtonElement>('.attn-tools [data-mark="tool:review-all"], .attn-tools .btn[aria-label^="Review all"]');
+  const HOME = (id: string) => item(id, { source: "home", kind: "home-alarm", url: "", actions: ["review", "dismiss"] });
+
+  it("is the first toolbar button, primary, and counts every reviewable item listed", async () => {
+    await build(1500, ANSWER());
+    const first = q(".attn-tools")!.querySelector<HTMLButtonElement>(".btn")!;
+    expect(first).toBe(master());
+    expect(first.getAttribute("aria-label")).toBe("Review all 2");
+    expect(first.classList.contains("btn-primary")).toBe(true);
+    expect(first.querySelector("svg.icon-list-check")).not.toBeNull();
+    expect(first.title).toContain("Opens 1 chat");
+  });
+
+  it("is hidden when nothing is reviewable", async () => {
+    await build(1500, overview([item("b1", { source: "box", kind: "heat", url: "", actions: ["dismiss"] })], { sources: ["box"] }));
+    expect(master()).toBeNull();
+  });
+
+  it("honours Assigned to me", async () => {
+    await build(1500, MINE_ANSWER());
+    expect(master()!.getAttribute("aria-label")).toBe("Review all 2");
+    q(".nt-view-chip")!.click();
+    await flush();
+    expect(master()!.getAttribute("aria-label")).toBe("Review all 1");
+  });
+
+  it("starts one review per safe group: home alone, the rest together", async () => {
+    await build(1500, overview([item("g1"), item("g2"), HOME("h1")], { sources: ["git", "home"] }));
+    expect(master()!.getAttribute("aria-label")).toBe("Review all 3");
+    expect(master()!.title).toContain("Opens 2 chats");
+    master()!.click();
+    await flush();
+    expect(reviewPosts).toEqual([["g1", "g2"], ["h1"]]);
+  });
+
+  it("ignores a click on the redrawn button while the first run is starting", async () => {
+    holdPosts = true;
+    await build(1500, overview([item("g1"), item("g2"), HOME("h1")], { sources: ["git", "home"] }));
+    const first = master()!;
+    first.click();
+    await flush();
+    // A filter change redraws the toolbar: the button is a new element, enabled, and must not start the groups again.
+    setFilter("git");
+    await flush();
+    const redrawn = master()!;
+    expect(redrawn).not.toBe(first);
+    expect(redrawn.disabled).toBe(false);
+    redrawn.click();
+    await flush();
+    expect(reviewPosts).toEqual([["g1", "g2"]]);
+    // Let both groups finish so the run settles and the next test starts clean.
+    for (let round = 0; round < 2; round += 1) {
+      releasePosts.splice(0).forEach((release) => release());
+      await flush();
+    }
+    expect(reviewPosts).toEqual([["g1", "g2"], ["h1"]]);
+  });
+
+  it("keeps the first group's chat and reports partial failure when group 2 fails", async () => {
+    failPost = 2;
+    await build(1500, overview([item("g1"), item("g2"), HOME("h1")], { sources: ["git", "home"] }));
+    master()!.click();
+    await flush();
+    expect(reviewPosts).toEqual([["g1", "g2"], ["h1"]]);
+    const text = q(".attn")!.textContent ?? "";
+    expect(text).toContain("1 chat started; group 2 of 2 (1 item) failed");
+    expect(text).not.toContain("Could not start the review");
+    // The started group's rows read as worked.
+    expect(qa(".nt-row[data-id='g1']").length).toBeGreaterThan(0);
+  });
+
+  it("is hidden without chat rights", async () => {
+    await build(1500, { ...ANSWER(), can_chat: false });
+    expect(master()).toBeNull();
+  });
+
+  it("follows the source filter", async () => {
+    await build(1500, ANSWER());
+    expect(master()!.getAttribute("aria-label")).toBe("Review all 2");
+    setFilter("box");
+    await flush();
+    expect(master()).toBeNull();
+    setFilter("git");
+    await flush();
+    expect(master()!.getAttribute("aria-label")).toBe("Review all 2");
   });
 });
 

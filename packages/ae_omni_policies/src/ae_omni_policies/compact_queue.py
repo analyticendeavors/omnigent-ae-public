@@ -1079,6 +1079,27 @@ async def post_event(
     return response.status_code, response.text[:_LOOPBACK_BODY_MAX]
 
 
+def denied_reason(body: str) -> str | None:
+    """The reason when a 2xx answer is the events route's policy refusal, else ``None``.
+
+    A refused post is not an error status: upstream answers 200 with
+    ``{"queued": false, "denied": true, "reason": ...}`` (a full slot cap, for one), and the
+    target session gets a "[Denied by policy: ...]" line. ``post_event`` hands back the first
+    200 characters of the body, which holds the whole of such an answer; a longer reason is cut
+    and the answer then does not parse, so the check reads the flag from the text too.
+    """
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        if parsed.get("denied") is not True:
+            return None
+        reason = " ".join(str(parsed.get("reason") or "").split())
+        return reason[:200] or "no reason given"
+    return "no reason given" if '"denied": true' in body or '"denied":true' in body else None
+
+
 def _live_status(session_id: str) -> str | None:
     from omnigent.runtime import get_conversation_store
 
@@ -1157,6 +1178,7 @@ __all__ = [
     "StateFile",
     "compact_body",
     "current",
+    "denied_reason",
     "enabled",
     "lifespan_router",
     "post_event",

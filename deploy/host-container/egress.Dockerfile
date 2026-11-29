@@ -5,7 +5,7 @@
 # The tag and digest are pinned together; to move them, pick a newer
 # ubuntu/squid tag on Docker Hub, `docker pull` it, and copy both from
 # `docker image inspect --format '{{index .RepoDigests 0}}'`.
-FROM ubuntu/squid:6.6-24.04_edge@sha256:8a3baed477e2c282ab8aa5edad442f69873246964f225c5c2ae8364b6610963c
+FROM ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e983527ca2d41512958f77506
 
 COPY squid.conf /etc/squid/squid.conf
 RUN /usr/sbin/squid -k parse -f /etc/squid/squid.conf

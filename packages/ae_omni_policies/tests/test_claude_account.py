@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -55,6 +55,16 @@ class _Store:
         self.chats[session_id].pop(key, None)
 
 
+async def _until(check: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Wait for background work by condition, not by a fixed sleep that races a loaded runner."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not check():
+        if loop.time() > deadline:
+            raise AssertionError(f"condition not met within {timeout}s")
+        await asyncio.sleep(0.01)
+
+
 class _Runner:
     """Answers the forwarded event: ``status`` and ``body``, or ``None`` for no answer."""
 
@@ -63,6 +73,8 @@ class _Runner:
         self.unbound: set[str] = set()
         self.answers: dict[str, tuple[int, dict[str, str]] | None] = {}
         self.delays: dict[str, float] = {}
+        # Per-chat gate: when present, ``forward`` blocks after the delay until the test sets it.
+        self.gates: dict[str, asyncio.Event] = {}
         # Per-chat answers used one by one before ``answers``: a tuple, ``None`` or an exception.
         self.sequence: dict[str, list[Any]] = {}
         self.in_flight = 0
@@ -71,7 +83,7 @@ class _Runner:
 
 
 @pytest.fixture
-def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+async def world(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace]:
     from omnigent.server.routes import sessions as facade
     from omnigent.server.routes.sessions import ae_fork_claude_account, routes_events
 
@@ -112,6 +124,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         runner.peak = max(runner.peak, runner.in_flight)
         try:
             await asyncio.sleep(runner.delays.get(session_id, 0))
+            gate = runner.gates.get(session_id)
+            if gate is not None:
+                await gate.wait()
         finally:
             runner.in_flight -= 1
         queue = runner.sequence.get(session_id)
@@ -149,8 +164,15 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         lambda **_kw: ([store._conv(c) for c in store.chats], state.truncated),
     )
     yield state
+    for event in runner.gates.values():
+        event.set()
     for task in list(claude_account._retries.values()):
         task.cancel()
+    pending = list(claude_account._background)
+    if pending:
+        _done, still = await asyncio.wait(pending, timeout=1.0)
+        for task in still:
+            task.cancel()
 
 
 async def _put(client: httpx.AsyncClient, session_id: str, account: str) -> httpx.Response:
@@ -386,14 +408,16 @@ async def test_move_all_switches_a_few_chats_at_a_time(
 async def test_move_all_reports_a_slow_chat_as_pending_and_it_finishes_alone(
     client: httpx.AsyncClient, world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(claude_account, "MOVE_ALL_CAP_S", 0.05)
-    world.runner.delays["conv_b"] = 0.3
+    monkeypatch.setattr(claude_account, "MOVE_ALL_CAP_S", 1.0)
+    gate = world.runner.gates["conv_b"] = asyncio.Event()
     body = (await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})).json()
     assert body["moved"] == ["conv_a"]
     assert body["pending"] == [
         {"id": "conv_b", "title": "Chat conv_b", "reason": "still switching"}
     ]
-    await asyncio.sleep(0.5)
+    gate.set()
+    # The live label is stamped only once the background switch succeeds; KEY is stored earlier.
+    await _until(lambda: world.store.chats["conv_b"].get(limits.ACCOUNT_LIVE_LABEL) == "Backup")
     assert world.store.chats["conv_b"][KEY] == "Backup"
 
 
@@ -680,7 +704,7 @@ async def test_a_busy_chat_is_retried_until_its_reply_ends(
     assert world.store.chats["conv_b"][KEY] == "Backup"
     assert limits.ACCOUNT_LIVE_LABEL not in world.store.chats["conv_b"]
     del world.runner.answers["conv_b"]  # the reply ended
-    await asyncio.sleep(0.1)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     assert world.store.chats["conv_b"][limits.ACCOUNT_LIVE_LABEL] == "Backup"
     assert "conv_b" not in claude_account._retries
 
@@ -707,7 +731,7 @@ async def test_a_busy_retry_gives_up_after_its_window(
     monkeypatch.setattr(claude_account, "RETRY_FOR_S", 0.05)
     world.runner.answers["conv_b"] = (409, {"error": "claude_account_busy", "detail": "Busy."})
     await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})
-    await asyncio.sleep(0.2)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     assert "conv_b" not in claude_account._retries
     assert world.store.chats["conv_b"][KEY] == "Backup"
 
@@ -717,19 +741,23 @@ async def test_a_late_busy_refusal_never_overwrites_a_newer_pick(
 ) -> None:
     # Move-all to Backup reaches the runner first and is refused as busy, slowly; the user
     # picks Work for the chat meanwhile. The pick waits on the chat's lock, then wins.
-    world.runner.delays["conv_b"] = 0.15
+    gate = world.runner.gates["conv_b"] = asyncio.Event()
     world.runner.sequence["conv_b"] = [_BUSY, (200, {"relaunched": True})]
     mover = asyncio.create_task(
         client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})
     )
-    await asyncio.sleep(0.05)
-    put = await _put(client, "conv_b", "Work")
+    await _until(lambda: any(sid == "conv_b" for sid, _e, _t in world.runner.sent))
+    putter = asyncio.create_task(_put(client, "conv_b", "Work"))
+    # asyncio.Lock has no public waiter count; _waiters proves the PUT is queued behind move-all.
+    await _until(lambda: bool(getattr(claude_account._locks["conv_b"], "_waiters", None)))
+    gate.set()
+    put = await putter
     body = (await mover).json()
     assert put.status_code == 200 and put.json() == {"account": "Work", "relaunched": True}
     assert [row["id"] for row in body["pending"]] == ["conv_b"]
     assert world.store.chats["conv_b"][KEY] == "Work"
     assert world.store.chats["conv_b"][limits.ACCOUNT_LIVE_LABEL] == "Work"
-    await asyncio.sleep(0.1)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     assert "conv_b" not in claude_account._retries
 
 
@@ -754,7 +782,7 @@ async def test_a_busy_chat_moves_once_its_reply_ends_with_a_stamped_live_label(
     body = (await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})).json()
     assert [row["id"] for row in body["pending"]] == ["conv_b"]
     assert world.store.chats["conv_b"] == {KEY: "Backup", limits.ACCOUNT_LIVE_LABEL: "Work"}
-    await asyncio.sleep(0.2)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     assert world.store.chats["conv_b"] == {KEY: "Backup", limits.ACCOUNT_LIVE_LABEL: "Backup"}
     assert [s[0] for s in world.runner.sent].count("conv_b") == 3
     assert "conv_b" not in claude_account._retries
@@ -766,7 +794,7 @@ async def test_an_unanswered_runner_and_a_transient_error_keep_the_retry_going(
     monkeypatch.setattr(claude_account, "RETRY_EVERY_S", 0.02)
     world.runner.sequence["conv_b"] = [_BUSY, None, RuntimeError("socket reset")]
     await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})
-    await asyncio.sleep(0.3)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     sent = [s[0] for s in world.runner.sent]
     assert sent.count("conv_b") == 4  # busy, unanswered, error, then the relaunch
     assert world.store.chats["conv_b"][limits.ACCOUNT_LIVE_LABEL] == "Backup"
@@ -779,7 +807,7 @@ async def test_a_permanent_refusal_ends_the_retry(
     monkeypatch.setattr(claude_account, "RETRY_EVERY_S", 0.02)
     world.runner.sequence["conv_b"] = [_BUSY, (400, {"error": "bad", "detail": "No."})]
     await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})
-    await asyncio.sleep(0.2)
+    await _until(lambda: "conv_b" not in claude_account._retries)
     assert [s[0] for s in world.runner.sent].count("conv_b") == 2
     assert "conv_b" not in claude_account._retries
     assert (
@@ -926,10 +954,11 @@ async def test_a_host_login_moves_only_the_named_hosts_chats(
 async def test_cap_pending_chats_keep_their_own_reason(
     client: httpx.AsyncClient, world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(claude_account, "MOVE_ALL_CAP_S", 0.05)
-    world.runner.delays["conv_b"] = 0.3
+    monkeypatch.setattr(claude_account, "MOVE_ALL_CAP_S", 1.0)
+    gate = world.runner.gates["conv_b"] = asyncio.Event()
     body = (await client.post("/v1/ae/claude-account/move-all", json={"account": "Backup"})).json()
     assert body["pending"][0]["reason"] == "still switching"
+    gate.set()
 
 
 class _Hosts:

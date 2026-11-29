@@ -10,7 +10,7 @@ from omnigent.entities.conversation import Conversation
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from sqlalchemy.exc import OperationalError
 
-from ae_omni_policies import labels, sessions
+from ae_omni_policies import labels, master_chat, sessions
 from ae_omni_policies import slot_cap as slot_cap_module
 from ae_omni_policies.slot_cap import slot_cap
 
@@ -392,12 +392,23 @@ def test_the_compact_save_prompt_passes_full_slots_and_words_before_it_do_not(
         COMPACT_CANCELLED_TEXT,
         COMPACT_PREP_TEXT,
         COMPACT_RESUME_TEXT,
+        WRAPUP_DONE_TEXT,
+        WRAPUP_FAILED_TEXT,
+        WRAPUP_POSTPONED_TEXT,
     )
 
     store.rows = THREE
     own = {labels.STATUS: "review"}
     store.own[OWN] = _conv(OWN, "Ship the card", own)
-    for note in (COMPACT_PREP_TEXT, COMPACT_RESUME_TEXT, COMPACT_CANCELLED_TEXT):
+    notes = (
+        COMPACT_PREP_TEXT,
+        COMPACT_RESUME_TEXT,
+        COMPACT_CANCELLED_TEXT,
+        WRAPUP_DONE_TEXT,
+        WRAPUP_FAILED_TEXT,
+        WRAPUP_POSTPONED_TEXT,
+    )
+    for note in notes:
         assert slot_cap(mode=mode)(_request(note, own)) == {"result": "ALLOW"}
         typed = slot_cap(mode=mode)(_request("Also do this. " + note, own))
         assert typed is not None and typed["result"] in ("ASK", "DENY")
@@ -1004,3 +1015,41 @@ def test_a_malformed_source_label_keeps_the_row_and_does_not_raise(store: _Store
     store.get_conversation = boom  # type: ignore[method-assign]
     rows = [THREE[0], _side_chat("side1", "not a session")]
     assert [row.id for row in sessions.drop_orphan_side_chats(rows)] == ["c1", "side1"]
+
+
+def test_working_sessions_skip_the_master_chat() -> None:
+    master_chat.store().set("u", "m")
+    rows = [_working("m", "Master", 1), _working("c", "Other", 2)]
+    assert [row.id for row in sessions.working_sessions(rows)] == ["c"]
+
+
+def test_the_master_chat_prompt_passes_a_full_box(store: _Store) -> None:
+    store.rows = THREE
+    store.own[OWN] = _conv(OWN, "Master chat", {})
+    master_chat.store().set("u", OWN)
+    result = slot_cap(mode="block")(_request())
+    assert result == {"result": "ALLOW"}
+
+
+def test_a_master_chat_row_does_not_fill_a_slot(store: _Store) -> None:
+    master = _working("m", "Master chat", NOW - 900)
+    master_chat.store().set("u", "m")
+    store.rows = [*THREE[:2], master]
+    result = slot_cap(mode="block")(_request())
+    assert result is not None and result["result"] == "ALLOW"
+    assert labels.OVERFLOW not in result["set_labels"]
+
+
+def test_a_stale_master_label_is_an_ordinary_session() -> None:
+    """The label means nothing now: only the registry makes a master chat."""
+    rows = [_working("m", "Labelled", 1, **{"ae.master": "1"}), _working("c", "Other", 2)]
+    assert [row.id for row in sessions.working_sessions(rows)] == ["m", "c"]
+
+
+def test_a_fork_of_the_master_chat_holds_a_slot(store: _Store) -> None:
+    master_chat.store().set("u", "m")
+    # Built the way the server forks: the source's labels are copied and the source is named.
+    fork = _working(
+        "fork", "Fork of master", 1, **{"ae.master": "1", "omnigent.fork.source_id": "m"}
+    )
+    assert [row.id for row in sessions.working_sessions([fork])] == ["fork"]

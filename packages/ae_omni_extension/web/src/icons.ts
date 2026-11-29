@@ -32,7 +32,6 @@ import {
   MessageCircleQuestion,
   Play,
   Power,
-  ScrollText,
   Search,
   Sparkles,
   Split,
@@ -156,10 +155,6 @@ export function ciIcon(state: CiState): SVGElement {
 
 export function dueIcon(): SVGElement {
   return decorative(CalendarClock, "icon-due");
-}
-
-export function briefIcon(): SVGElement {
-  return decorative(ScrollText, "icon-brief");
 }
 
 export function yourMoveIcon(): SVGElement {

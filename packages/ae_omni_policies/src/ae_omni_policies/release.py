@@ -97,13 +97,15 @@ async def _refresh(transport: Any) -> tuple[str | None, str | None]:
     return latest, error
 
 
+def is_mid_turn(row: Any, *, now: float | None = None) -> bool:
+    """Whether *row* counts as mid-turn for a deploy: the rule ``busy_count`` in
+    ``deploy/auto-update.sh`` applies (a running or waiting turn and a runner seen lately)."""
+    fresh = int(time.time() if now is None else now) - RUNNER_FRESH_S
+    return row.live_status in _MID_TURN and (row.runner_last_seen or 0) >= fresh
+
+
 def _mid_turn() -> int:
-    fresh = int(time.time()) - RUNNER_FRESH_S
-    return sum(
-        1
-        for row in sessions.list_top_level()
-        if row.live_status in _MID_TURN and (row.runner_last_seen or 0) >= fresh
-    )
+    return sum(1 for row in sessions.list_top_level() if is_mid_turn(row))
 
 
 async def status(transport: Any = None) -> dict[str, Any]:
@@ -128,4 +130,4 @@ async def status(transport: Any = None) -> dict[str, Any]:
     }
 
 
-__all__ = ["newest", "reset_cache", "status", "version_of"]
+__all__ = ["is_mid_turn", "newest", "reset_cache", "status", "version_of"]

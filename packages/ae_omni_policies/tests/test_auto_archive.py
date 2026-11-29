@@ -16,7 +16,7 @@ from omnigent.server.routes._sessions.common import (
     _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
 )
 
-from ae_omni_policies import auto_archive, auto_resume, labels
+from ae_omni_policies import auto_archive, auto_resume, labels, master_chat
 from ae_omni_policies.auto_archive import StateFile, Sweeper
 
 WAIT = 600.0
@@ -539,6 +539,48 @@ async def test_an_archived_leads_idle_children_archive_with_it(
     rig.live["busy"] = "idle"
     await rig.sweep(60)
     assert rig.convs["busy"].archived
+
+
+@pytest.fixture
+def registry() -> Any:
+    """A master chat registry of its own, in memory, put back after the test."""
+    store = master_chat.MasterChatStore(None)
+    master_chat.reset_store(store)
+    yield store
+    master_chat.reset_store()
+
+
+async def test_a_registered_master_chat_is_never_archived_by_the_clock(registry: Any) -> None:
+    registry.set("owner", "master")
+    rig = Rig()
+    rig.add(Conv("master", title="Master chat"))
+    rig.add(Conv("done"))
+    await rig.sweep()
+    assert await rig.sweep(WAIT) == ["done"], "an ordinary reference chat still goes"
+    assert await rig.sweep(WAIT * 6) == []
+    assert not rig.convs["master"].archived
+    assert "master" not in rig.sweeper.since, "no clock is kept for it"
+    # The registry is what protects it: once it is no longer the master chat, the clock starts.
+    registry.clear("owner")
+    assert await rig.sweep(60) == []
+    assert await rig.sweep(WAIT) == ["master"]
+
+
+async def test_a_master_chat_is_never_archived_as_the_child_of_an_archived_lead(
+    registry: Any,
+) -> None:
+    registry.set("owner", "master")
+    rig = Rig()
+    rig.add(Conv("lead", archived=True))
+    rig.add(Conv("master", {labels.STATUS: labels.REFERENCE, labels.ORCH: "lead"}))
+    rig.add(Conv("member", {labels.STATUS: labels.WORKING, labels.ORCH: "lead"}))
+    # The walk stops at the master chat: a helper of its own is not reached through it.
+    rig.add(Conv("helper", {}, parent_conversation_id="master", kind="sub_agent"))
+    assert await rig.sweep() == []
+    assert await rig.sweep(WAIT * 2) == []
+    assert rig.archived == ["member"]
+    assert not rig.convs["master"].archived
+    assert not rig.convs["helper"].archived
 
 
 async def test_a_failed_reference_session_is_archived_after_the_clock() -> None:

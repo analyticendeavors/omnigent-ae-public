@@ -849,6 +849,84 @@ async def test_a_tick_judges_each_new_reading_once_and_the_fabric_when_due(
     assert cost_targets.alert_store().read().active_since == {"cap1": "2026-10-21T12:00:00Z"}
 
 
+@pytest.mark.parametrize(
+    ("age", "asked"),
+    [
+        (None, True),  # never read: start one
+        (timedelta(minutes=10), False),  # read recently: leave the card's cache alone
+        (timedelta(minutes=59), False),  # a transient failure's 2 minute retry stays the card's
+        (timedelta(hours=1), True),
+        (timedelta(hours=7), True),
+    ],
+)
+async def test_a_tick_starts_the_azure_reading_once_the_last_pass_is_an_hour_old(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, age: timedelta | None, asked: bool
+) -> None:
+    # 2026-11-25: only a visit to the Azure card started a reading, so a day without one left
+    # every spend target unreadable. The tick now asks the card's overview, alerts on or off,
+    # at most once an hour.
+    calls: list[str] = []
+
+    async def overview(environ: Any = None) -> dict[str, Any]:
+        calls.append("overview")
+        return {"configured": True}
+
+    snap = {**_snapshot(), "at": None if age is None else NOW - age}
+    monkeypatch.setattr(azure_cost, "overview", overview)
+    monkeypatch.setattr(azure_cost, "snapshot", lambda environ=None: snap)
+    cost_targets.reset_stores(
+        cost_targets.RuleStore(tmp_path / "r.json"), cost_targets.AlertStore(tmp_path / "a.json")
+    )
+    monkeypatch.delenv("AE_TASK_STORE_URL", raising=False)
+    assert not cost_targets.config().on
+    await cost_targets.tick(fabric_due=False, now=NOW)
+    assert calls == (["overview"] if asked else [])
+
+
+async def test_a_tick_leaves_azure_alone_when_it_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    async def overview(environ: Any = None) -> dict[str, Any]:
+        calls.append("overview")
+        return {"configured": False}
+
+    monkeypatch.setattr(azure_cost, "overview", overview)
+    monkeypatch.setattr(azure_cost, "snapshot", lambda environ=None: None)
+    cost_targets.reset_stores(
+        cost_targets.RuleStore(tmp_path / "r.json"), cost_targets.AlertStore(tmp_path / "a.json")
+    )
+    await cost_targets.tick(fabric_due=False, now=NOW)
+    assert calls == []
+
+
+async def test_a_failing_azure_reading_does_not_stop_the_tick(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def boom(environ: Any = None) -> dict[str, Any]:
+        raise RuntimeError("secret-looking text")
+
+    seen: list[str] = []
+
+    async def rows() -> tuple[list[dict[str, Any]] | None, str | None]:
+        seen.append("fabric")
+        return None, "Fabric is not configured on this server."
+
+    snap = {**_snapshot(), "at": None}
+    monkeypatch.setattr(azure_cost, "overview", boom)
+    monkeypatch.setattr(azure_cost, "snapshot", lambda environ=None: snap)
+    monkeypatch.setattr(cost_targets, "fabric_reading", rows)
+    cost_targets.reset_stores(
+        cost_targets.RuleStore(tmp_path / "r.json"), cost_targets.AlertStore(tmp_path / "a.json")
+    )
+    with caplog.at_level("WARNING", logger="ae_omni_policies.cost_targets"):
+        await cost_targets.tick(fabric_due=True, now=NOW)
+    assert seen == ["fabric"]
+    assert "Azure reading not started (RuntimeError)" in caplog.text
+    assert "secret-looking" not in caplog.text
+
+
 async def test_the_loop_survives_a_failing_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     async def boom(**_kw: Any) -> None:
         raise RuntimeError("secret-looking text")

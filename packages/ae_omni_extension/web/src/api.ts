@@ -405,16 +405,6 @@ export interface DueTask extends LotTask {
   overdue: boolean;
 }
 
-export interface StewardBrief {
-  session_id: string;
-  title: string;
-  created_at: number;
-  live_status: string | null;
-  message_at: number | null;
-  text: string | null;
-  truncated: boolean;
-}
-
 export type CiState = "passing" | "failing" | "pending" | "none" | "unknown";
 
 export interface WaitingPull {
@@ -440,9 +430,6 @@ export interface YourMove {
     | SourceError;
   lot:
     | { ok: true; today: string; items: DueTask[]; note?: string | null }
-    | SourceError;
-  steward:
-    | { ok: true; agent: string; brief: StewardBrief | null; note?: string }
     | SourceError;
   pulls:
     | {
@@ -1207,6 +1194,15 @@ export interface BoxHealthDetails {
   cleanup?: {
     enabled: boolean;
     auto_aged: Array<{ owner: string; count: number }>;
+    /** The last six-hourly /tmp sweep, counts only; absent when the box has not posted one. */
+    last_sweep?: {
+      at: string;
+      removed: number;
+      bytes: number;
+      skipped: number;
+      failed: number;
+      partial: boolean;
+    };
   };
 }
 
@@ -2171,8 +2167,9 @@ export interface AttentionOverview {
   read_at: string;
 }
 
-export const fetchAttention = (context: ExtensionContext) =>
-  call<AttentionOverview>(context, "GET", "/v1/ae/attention");
+/** `fresh` makes the server reread its Git lists first (the refresh icon); other reads use the held ones. */
+export const fetchAttention = (context: ExtensionContext, fresh = false) =>
+  call<AttentionOverview>(context, "GET", `/v1/ae/attention${fresh ? "?fresh=true" : ""}`);
 
 export interface AttentionDismissed {
   id: string;
