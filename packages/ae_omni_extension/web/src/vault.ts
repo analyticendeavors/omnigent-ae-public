@@ -9,11 +9,10 @@
 // them live in both vaults and must be rotated twice, and only 2 of 103 carry
 // an expiry, so "not changed in 180 days" is the signal that matters today.
 //
-// Layout, top to bottom: a vault switch with each vault's count; four numbers
-// (expired, expire in 60 days, no expiry set, untouched 180 days and more);
-// "Needs you", the server's short list, worst first; then "Show all 103",
-// which opens a search box, filter chips (All, On box, Both vaults, No
-// expiry, 180d+) and the secrets grouped by the first word of their name.
+// Layout, top to bottom (2026-12-23, the Cloud tab as three bands): the state in words in the band's name column;
+// four bars by the last change (vaultAges.ts), each a button that opens the list with just those secrets; a line
+// for what ran out or soon will; the vault switch and "Show all 103", which opens a search box, filter chips (All,
+// On box, Both vaults, No expiry, 180d+) and the secrets grouped by the first word of their name.
 // Groups start folded; a search opens every group with a match. Each row has
 // its On box and Both vaults badges, its expiry (with "from Entra" or "from
 // GitHub" when the issuer's date is the earlier), when it last changed, and
@@ -28,12 +27,12 @@
 // The card hands the page its Key Vault tile (tiles.ts): "103 + 10", amber
 // when a secret has expired, expires inside 60 days or has two copies that
 // changed apart. It reads on activate and on focus; the reading changes once
-// a day, so it has no timer.
+// a day, so no timer reads it; one only turns the state words when a failed read has left the answer old.
 //
 // Owners (2026-10-23, secret expiry alerts): every secret can have an owner,
 // an OmniGent user, so the server's 30 day, 7 day and expired alerts reach the
-// person who rotates it; a secret with no owner alerts the box owner. Rows and Needs
-// you lines carry the owner's initials (a dashed "?" for none), the chips gain
+// person who rotates it; a secret with no owner alerts the box owner. Rows
+// carry the owner's initials (a dashed "?" for none), the chips gain
 // one per owner plus "No owner", and a click on a row opens a strip under it
 // with an owner select and the Edit link. A group header's "Set owner for all
 // N" sets every secret in the group at once. People come from the server's
@@ -51,20 +50,26 @@ import {
   fetchVaultPeople,
   setVaultOwner,
   type VaultInventory,
-  type VaultNeed,
   type VaultSecret,
   type VaultView,
 } from "./api";
 import { liveNeedsLink } from "./attentionStore";
-import { el, notice, replaceChildren } from "./dom";
+import { type BandWords, notRefreshed, setBandState } from "./board";
+import { el, focusedControl, notice, replaceChildren, restoreFocus } from "./dom";
 import { fromText, shortDay } from "./secrets";
-import { chevronIcon, pencilIcon, searchIcon, serverIcon } from "./icons";
-import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
+import { chevronIcon, chevronRightIcon, pencilIcon, searchIcon, serverIcon } from "./icons";
+import { registerRefresh, serverOld, setTile, staleTile, type Tile } from "./tiles";
+import { type AgeId, ageBars, ageOf, AGES, dueLine } from "./vaultAges";
 
 export const VIEW_KEY = "vault.view";
 
 /** The chips; an owner's chip is "owner:<id>" and "nobody" is No owner (2026-10-23). */
-export type Filter = "all" | "box" | "both" | "none" | "old" | "nobody" | `owner:${string}`;
+export type Filter = "all" | "box" | "both" | "none" | "nobody" | RangeId | `owner:${string}`;
+
+/** What a bar or the line of what runs out shows: an age, or "due" for expired and soon. */
+export type RangeId = AgeId | "due";
+
+const isRange = (filter: Filter): boolean => filter === "due" || AGES.some(({ id }) => id === filter);
 
 export const FILTERS: ReadonlyArray<{ id: Filter; label: string }> = [
   { id: "all", label: "All" },
@@ -149,12 +154,26 @@ export function matches(row: VaultSecret, filter: Filter, query: string): boolea
       return row.expiry_state === "none";
     case "old":
       return row.untouched;
+    case "age-30":
+    case "age-91":
+    case "age-179":
+      return ageOf(row) === filter;
+    case "due":
+      return row.expiry_state === "expired" || row.expiry_state === "soon";
     case "nobody":
       return row.owner === null;
     default:
       return filter.startsWith("owner:") ? row.owner === filter.slice("owner:".length) : true;
   }
 }
+
+/** Where a row sorts under *filter*, smallest first: the oldest, or the soonest to end; null keeps today's order. */
+function rank(filter: Filter): ((row: VaultSecret) => number) | null {
+  if (filter === "due") return (row) => Date.parse(row.expires ?? "") || Infinity;
+  return isRange(filter) ? (row) => -(row.updated_days ?? Infinity) : null;
+}
+
+const ascending = (a: number, b: number): number => (a < b ? -1 : a > b ? 1 : 0);
 
 export function filterCount(view: VaultView, filter: Filter): number {
   return view.secrets.filter((row) => matches(row, filter, "")).length;
@@ -193,6 +212,35 @@ export function vaultNeedsLook(view: VaultView): boolean {
 /** How many needs the card's answer carries per vault (vault_inventory.py NEEDS_YOU_SHOWN). */
 const NEEDS_YOU_SHOWN = 6;
 
+/** The names with this expiry state: a secret held in both vaults is one secret to renew. */
+function expiryNames(inventory: VaultInventory, state: "expired" | "soon"): Set<string> {
+  return new Set(inventory.vaults.flatMap((v) => v.secrets.filter((row) => row.expiry_state === state).map((row) => row.name)));
+}
+
+/** Expired and soon-expired counts by name; a name in both lists counts as expired only. */
+function expiryCounts(inventory: VaultInventory): { expired: number; soon: number } {
+  const gone = expiryNames(inventory, "expired");
+  return { expired: gone.size, soon: [...expiryNames(inventory, "soon")].filter((name) => !gone.has(name)).length };
+}
+
+/** The names with a need of these kinds: a pair apart in both vaults is one secret. */
+function needNames(inventory: VaultInventory, ...kinds: string[]): Set<string> {
+  return new Set(inventory.vaults.flatMap((v) => v.needs_you.filter((need) => kinds.includes(need.kind)).map((need) => need.name)));
+}
+
+/**
+ * The vaults whose cut list may hide a check. The server ranks expired, soon, disabled, both,
+ * untouched, so a list that reaches untouched hides none.
+ */
+function cutViews(inventory: VaultInventory): VaultView[] {
+  return inventory.vaults.filter(
+    (v) =>
+      v.needs_you.length >= NEEDS_YOU_SHOWN &&
+      v.needs_you_total > v.needs_you.length &&
+      !v.needs_you.some((need) => need.kind === "untouched"),
+  );
+}
+
 /**
  * Secrets across the vaults whose copies changed apart or that are disabled yet in use, as
  * words ("4", or "6+"), or null when there are none. The card's answer carries only the first
@@ -201,13 +249,8 @@ const NEEDS_YOU_SHOWN = 6;
  * count gets a "+" (2026-11-07, "6 to check" read as exact with seven disabled).
  */
 function vaultChecks(inventory: VaultInventory): string | null {
-  let n = 0;
-  let more = false;
-  for (const v of inventory.vaults) {
-    n += v.needs_you.filter((need) => need.kind === "both" || need.kind === "disabled").length;
-    const cut = v.needs_you.length >= NEEDS_YOU_SHOWN && v.needs_you_total > v.needs_you.length;
-    if (cut && !v.needs_you.some((need) => need.kind === "untouched")) more = true;
-  }
+  const n = needNames(inventory, "both", "disabled").size;
+  const more = cutViews(inventory).length > 0;
   // With none shown there is nothing to claim: the cut list is all expired or expiring, which
   // the note already leads with.
   if (n === 0) return null;
@@ -253,7 +296,8 @@ export function vaultTile(inventory: VaultInventory | null, error: unknown): Til
     const note = "the box has not reported";
     return { id: "vault", value: "Not read", note, health: "attention" };
   }
-  const expiring = inventory.vaults.reduce((n, v) => n + v.counts.soon + v.counts.expired, 0);
+  const { expired, soon } = expiryCounts(inventory);
+  const expiring = expired + soon;
   const old = inventory.vaults.reduce((n, v) => n + v.counts.untouched, 0);
   const value = inventory.vaults.map((v) => String(v.count)).join(" + ");
   const look = inventory.vaults.some(vaultNeedsLook) || inventory.stale;
@@ -277,6 +321,57 @@ export function vaultTile(inventory: VaultInventory | null, error: unknown): Til
     health: look ? "attention" : "ok",
     title: extras.length ? `${counts}; ${old} untouched 180d+` : counts,
   };
+}
+
+/** How long a failed read may stand before its answer counts as old (nothing polls the vault). */
+const STALE_POLL_MS = 60_000;
+
+/** The band's state in words, for every vault. */
+export function vaultWords(inventory: VaultInventory | null, error: unknown): BandWords {
+  if (!inventory) {
+    if (!error) return { text: "Reading...", tone: "idle" };
+    return error instanceof AeRequestError && error.status === 403
+      ? { text: "Admins only", tone: "idle" }
+      : { text: "Could not be read", short: "Not read", tone: "warn" };
+  }
+  const { vaults } = inventory;
+  if (!vaults.length) {
+    return inventory.configured === false
+      ? { text: "Not set up", tone: "idle" }
+      : { text: "Not read yet", tone: "warn" };
+  }
+  const title = inventory.read_at ? `Read ${new Date(inventory.read_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : undefined;
+  const sum = (count: (view: VaultView) => number) => vaults.reduce((total, view) => total + count(view), 0);
+  const { expired, soon } = expiryCounts(inventory);
+  const unread = sum((view) => view.secrets.filter((row) => row.expiry_state === "unknown").length);
+  // The server's needs: a disabled secret the box still uses, and two copies that changed apart. Its list is
+  // cut after a few, so a count that may be short gets a "+". A shown "both" row means every
+  // disabled one ahead of it is shown too.
+  const [disabled, apart] = [needNames(inventory, "disabled").size, needNames(inventory, "both").size];
+  const cut = cutViews(inventory);
+  const disabledMore = cut.some((v) => !v.needs_you.some((need) => need.kind === "both")) ? "+" : "";
+  const apartMore = cut.length ? "+" : "";
+  // Worst first.
+  const troubles = [
+    expired ? `${expired} expired` : "",
+    soon ? `${soon} ${soon === 1 ? "expires" : "expire"} soon` : "",
+    disabled ? `${disabled}${disabledMore} disabled and in use` : "",
+    apart ? `${apart}${apartMore} to rotate in both vaults` : "",
+    inventory.alerts?.on && inventory.alerts.last_error ? "expiry alerts failed" : "",
+  ].filter(Boolean);
+  if (troubles.length) {
+    const text = troubles.join(", ");
+    return {
+      text: text[0]!.toUpperCase() + text.slice(1),
+      tone: expired ? "err" : "warn",
+      title,
+    };
+  }
+  // From an old or partial reading "nothing" would be a guess.
+  if (inventory.stale) return { text: "Reading is old", tone: "warn", title };
+  if (vaults.some((view) => view.read_from)) return { text: "Partly read", tone: "warn", title };
+  if (unread) return { text: `${unread} end ${unread === 1 ? "date" : "dates"} not read`, tone: "idle", title };
+  return { text: "Nothing expires soon", tone: "ok", title };
 }
 
 // ── remembered view ─────────────────────────────────────────────────────────
@@ -353,14 +448,17 @@ interface Parts {
   root: HTMLElement;
   status: HTMLElement;
   tabs: HTMLElement;
-  stats: HTMLElement;
-  needs: HTMLElement;
+  ages: HTMLElement;
+  due: HTMLElement;
+  range: HTMLElement;
   toggle: HTMLButtonElement;
   list: HTMLElement;
   search: HTMLInputElement;
   chips: HTMLElement;
   groups: HTMLElement;
   refreshed: HTMLElement;
+  /** The band's state line, when the section is in one. */
+  words: HTMLElement | null;
 }
 
 function safeEdit(url: string, name: string): HTMLElement | null {
@@ -369,6 +467,7 @@ function safeEdit(url: string, name: string): HTMLElement | null {
     "a",
     {
       class: "vault-edit",
+      "data-place": "Key Vault",
       href: url,
       target: "_blank",
       rel: "noopener noreferrer",
@@ -406,29 +505,6 @@ function avatar(owner: string | null, attrs: Record<string, string> = {}, tag: "
   // A custom property through the CSSOM, the way header.ts sets its bar.
   if (owner) node.style.setProperty("--owner-hue", String(ownerHue(owner)));
   return node;
-}
-
-function needRow(need: VaultNeed, row: VaultSecret | undefined): HTMLElement {
-  const tone = need.kind === "expired" ? "err" : need.kind === "untouched" ? "muted" : "warn";
-  const owner = need.owner !== undefined ? need.owner : row?.owner;
-  const alarm = alarmWords(need.alarm_at ?? row?.alert?.alarm_at);
-  return el(
-    "li",
-    { class: `vault-need need-${tone}`, "data-name": need.name, "data-kind": need.kind },
-    el("span", { class: "secret-dot", "aria-hidden": "true" }),
-    el(
-      "div",
-      { class: "vault-need-text" },
-      el("code", { class: "vault-name" }, need.name),
-      el("span", { class: "vault-why" }, alarm ? `${need.text} · ${alarm}` : need.text),
-    ),
-    el(
-      "span",
-      { class: "vault-need-tail" },
-      row ? safeEdit(row.edit_url, need.name) : null,
-      owner !== undefined ? avatar(owner) : null,
-    ),
-  );
 }
 
 /** How a row's owner shows: read-only, or a button that opens its strip. */
@@ -560,6 +636,7 @@ function ownerStrip(
           "a",
           {
             class: "vault-detail-link",
+            "data-place": text === "Rotate" ? "the Rotate page" : "Key Vault",
             href: url,
             target: "_blank",
             rel: "noopener noreferrer",
@@ -583,6 +660,9 @@ function ownerStrip(
 }
 
 function drawTabs(parts: Parts, state: State, inventory: VaultInventory, view: VaultView): void {
+  const focused = focusedControl(parts.tabs);
+  // One vault has nothing to switch to.
+  parts.tabs.hidden = inventory.vaults.length < 2;
   replaceChildren(
     parts.tabs,
     inventory.vaults.map((v) => {
@@ -593,57 +673,107 @@ function drawTabs(parts: Parts, state: State, inventory: VaultInventory, view: V
           class: `vault-tab${v.vault === view.vault ? " is-on" : ""}`,
           "aria-pressed": String(v.vault === view.vault),
           "data-vault": v.vault,
+          "data-focus-key": `tab:${v.vault}`,
+          title: `${v.vault}, ${v.count} ${v.count === 1 ? "secret" : "secrets"}`,
         },
-        el("span", { class: "vault-tab-name" }, v.vault),
-        el("span", { class: "vault-tab-n" }, String(v.count)),
+        v.vault,
       );
       tab.addEventListener("click", () => {
         if (v.vault === view.vault) return;
         remember({ vault: v.vault });
         state.picker = null;
+        // A bar or the line chose it for the other vault's secrets.
+        if (isRange(state.filter)) state.filter = "all";
         draw(parts, state);
       });
       return tab;
     }),
   );
+  restoreFocus(parts.tabs, focused);
 }
 
-function drawStats(parts: Parts, view: VaultView): void {
-  const stat = (n: number, label: string, tone: string) =>
-    el(
-      "div",
-      { class: `vault-stat${n ? ` stat-${tone}` : ""}` },
-      el("b", { class: "vault-stat-n" }, String(n)),
-      el("span", { class: "vault-stat-l" }, label),
+/** Open the list with just the secrets of one bar or of the line, or with all again; the focus goes along. */
+function showRange(parts: Parts, state: State, view: VaultView, filter: RangeId | "all"): void {
+  state.filter = filter;
+  state.query = "";
+  parts.search.value = "";
+  state.closedGroups.clear();
+  if (!remembered.open) remember({ open: true });
+  applyOpen(parts, view);
+  drawList(parts, state, view);
+  const target = filter === "all" ? parts.search : parts.range.querySelector("button");
+  target?.focus({ preventScroll: true });
+  // The list opens under the bars, which on a phone is under the fold.
+  if (filter !== "all") parts.range.scrollIntoView?.({ block: "nearest" });
+}
+
+/** The bars and the line of what ran out or soon will. */
+function drawAges(parts: Parts, state: State, view: VaultView): void {
+  const focused = focusedControl(parts.ages);
+  const on = remembered.open ? state.filter : null;
+  replaceChildren(parts.ages, [
+    el("p", { class: "va-intro" }, `When each of the ${view.secrets.length} secrets was last changed. Press a line to see them.`),
+    ...ageBars(view, on, (id) => showRange(parts, state, view, id)),
+  ]);
+  restoreFocus(parts.ages, focused);
+  // A bar that fell to 0 is no button: the focus goes to the next one that is, else to the list's own button.
+  const lost = AGES.findIndex(({ id }) => id === focused?.key);
+  if (lost >= 0 && !parts.ages.contains(document.activeElement)) {
+    const next = AGES.slice(lost + 1)
+      .map(({ id }) => parts.ages.querySelector<HTMLElement>(`button[data-age="${id}"]`))
+      .find(Boolean);
+    (next ?? parts.toggle).focus({ preventScroll: true });
+  }
+}
+
+function drawDue(parts: Parts, state: State, inventory: VaultInventory, view: VaultView): void {
+  const due = dueLine(inventory.vaults, view.vault);
+  const focused = focusedControl(parts.due);
+  let line: HTMLElement | null = null;
+  if (due) {
+    line = el(
+      "button",
+      { type: "button", class: "va-due", "data-focus-key": "due", title: alarmWords(due.row.alert?.alarm_at) ?? undefined },
+      el("span", {}, el("b", { "data-tone": due.tone }, due.first), due.rest),
+      chevronRightIcon(16),
     );
-  replaceChildren(parts.stats, [
-    stat(view.counts.expired, "expired", "err"),
-    stat(view.counts.soon, "expire in 60d", "warn"),
-    stat(view.counts.no_expiry, "no expiry set", "muted"),
-    stat(view.counts.untouched, "untouched 180d+", "warn"),
-  ]);
+    line.addEventListener("click", () => {
+      let target = view;
+      // The shown vault has none of them: go to the one with the first.
+      if (!view.secrets.some((row) => matches(row, "due", ""))) {
+        target = inventory.vaults.find((v) => v.vault === due.vault) ?? view;
+        remember({ vault: target.vault });
+        state.picker = null;
+        drawTabs(parts, state, inventory, target);
+        drawDue(parts, state, inventory, target);
+      }
+      showRange(parts, state, target, "due");
+    });
+  }
+  replaceChildren(parts.due, [line, liveNeedsLink("vault")]);
+  restoreFocus(parts.due, focused);
+  // Nothing runs out any more: the focus goes to the list's own button, as for a bar that fell to 0.
+  if (focused?.key === "due" && !line) parts.toggle.focus({ preventScroll: true });
 }
 
-function drawNeeds(parts: Parts, view: VaultView): void {
-  const byName = new Map(view.secrets.map((row) => [row.name, row]));
-  const more = view.needs_you_total - view.needs_you.length;
-  replaceChildren(parts.needs, [
-    el("h3", { class: "vault-h" }, "Needs you"),
-    view.needs_you.length
-      ? el(
-          "ul",
-          { class: "vault-needs", "aria-label": "Needs you" },
-          ...view.needs_you.map((need) => needRow(need, byName.get(need.name))),
-        )
-      : el(
-          "p",
-          { class: "secret-okline" },
-          el("span", { class: "secret-dot", "aria-hidden": "true" }),
-          "Nothing in this vault needs you.",
-        ),
-    more > 0 ? el("p", { class: "meta vault-more" }, `and ${more} more in the full list`) : null,
-    liveNeedsLink("vault"),
-  ]);
+/** Which bar's secrets the list shows, with the way back to all of them. */
+function drawRange(parts: Parts, state: State, view: VaultView): void {
+  const age = AGES.find(({ id }) => id === state.filter);
+  const words = age
+    ? `Only secrets last changed ${age.days}`
+    : state.filter === "due"
+      ? "Only secrets that ran out or end within 60 days"
+      : null;
+  parts.range.hidden = !words;
+  const shown = words ? state.filter : "";
+  if (parts.range.dataset.age === shown) return;
+  parts.range.dataset.age = shown;
+  const clear = el("button", { type: "button", class: "btn btn-quiet va-clear" }, "Show all secrets");
+  clear.addEventListener("click", () => {
+    const now = state.inventory ? chosen(state.inventory) : view;
+    if (now) showRange(parts, state, now, "all");
+  });
+  replaceChildren(parts.range, words ? [el("span", {}, words), clear] : []);
 }
 
 function drawList(parts: Parts, state: State, view: VaultView): void {
@@ -652,6 +782,9 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
   if (state.filter.startsWith("owner:") && !owners.some((chip) => chip.id === state.filter)) {
     state.filter = "all";
   }
+  const focused = focusedControl(parts.list);
+  drawAges(parts, state, view);
+  drawRange(parts, state, view);
   const editable = state.inventory?.owners_editable !== false && hasOwners(view);
   const chips: Array<{ id: Filter; label: string; owner?: string | null }> = [...FILTERS, ...owners];
   replaceChildren(
@@ -664,6 +797,7 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
           class: `vault-chip${state.filter === id ? " is-on" : ""}${owner !== undefined ? " vault-chip-owner" : ""}`,
           "aria-pressed": String(state.filter === id),
           "data-filter": id,
+          "data-focus-key": `chip:${id}`,
         },
         owner !== undefined ? avatar(owner, { "aria-hidden": "true", role: "presentation" }) : null,
         label,
@@ -678,10 +812,17 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
     }),
   );
   const searching = state.query.trim() !== "" || state.filter !== "all";
-  const groups = view.groups.flatMap((group) => {
+  const by = rank(state.filter);
+  const shown = view.groups.map((group) => {
     const rows = view.secrets.filter(
       (row) => row.group === group.id && matches(row, state.filter, state.query),
     );
+    if (by) rows.sort((a, b) => ascending(by(a), by(b)));
+    return { group, rows };
+  });
+  // Under a bar or the line, the group with the first row comes first.
+  if (by) shown.sort((a, b) => ascending(a.rows[0] ? by(a.rows[0]) : Infinity, b.rows[0] ? by(b.rows[0]) : Infinity));
+  const groups = shown.flatMap(({ group, rows }) => {
     if (!rows.length) return [];
     const key = `${view.vault}/${group.id}`;
     const open = searching ? !state.closedGroups.has(key) : state.openGroups.has(key);
@@ -692,6 +833,7 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
         class: "vault-group-head",
         "aria-expanded": String(open),
         "data-group": group.id,
+        "data-focus-key": `group:${group.id}`,
       },
       chevronIcon(),
       el("b", { class: "vault-group-label" }, group.label),
@@ -735,7 +877,7 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
           "aria-expanded": String(state.picker === groupId),
           "data-group": group.id,
         },
-        `Set owner for all ${everyone.length}`,
+        `Set owner for all ${everyone.length}${everyone.length > rows.length ? `, ${everyone.length - rows.length} not shown` : ""}`,
       );
       setAll.addEventListener("click", pick(groupId));
       if (state.picker === groupId) {
@@ -759,6 +901,10 @@ function drawList(parts: Parts, state: State, view: VaultView): void {
       ? el("ul", { class: "vault-groups" }, ...groups)
       : el("p", { class: "meta vault-empty" }, "No secret matches."),
   ]);
+  // A poll or a press draws the controls anew; the search box and the range line are not redrawn.
+  if (focused && !focused.key?.startsWith("chip:") && !focused.key?.startsWith("group:")) {
+    if (!document.activeElement || document.activeElement === document.body) restoreFocus(parts.list, focused);
+  } else restoreFocus(parts.list, focused);
 }
 
 function applyOpen(parts: Parts, view: VaultView | null): void {
@@ -816,8 +962,7 @@ function draw(parts: Parts, state: State): void {
   replaceChildren(parts.status, notes);
   if (inventory && view) {
     drawTabs(parts, state, inventory, view);
-    drawStats(parts, view);
-    drawNeeds(parts, view);
+    drawDue(parts, state, inventory, view);
     drawList(parts, state, view);
   }
   applyOpen(parts, view);
@@ -825,10 +970,10 @@ function draw(parts: Parts, state: State): void {
     ? `Read ${new Date(inventory.read_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
     : "";
   const tile = vaultTile(inventory, state.error);
-  setTile(inventory ? staleTile(tile, state.error) : tile, state.at || undefined);
+  setTile(serverOld(inventory ? staleTile(tile, state.error) : tile, !!inventory?.stale && inventory.vaults.length > 0, inventory?.read_at), state.at || undefined);
 }
 
-/** The card's body, for activateFabric to put in an adminCard; activateVault fills it. */
+/** The card's body, for activateFabric to put in a band; activateVault fills it. */
 export function vaultSection(): HTMLElement {
   const search = el("input", {
     type: "search",
@@ -840,14 +985,15 @@ export function vaultSection(): HTMLElement {
   });
   const toggle = el(
     "button",
-    { type: "button", class: "btn btn-quiet vault-toggle", "aria-controls": "vault-list" },
-    chevronIcon(),
+    { type: "button", class: "btn band-btn vault-toggle", "aria-controls": "vault-list" },
     el("span", { class: "vault-toggle-label" }),
+    chevronRightIcon(16),
   );
   toggle.hidden = true;
   const list = el(
     "div",
     { class: "vault-list", id: "vault-list" },
+    el("div", { class: "va-range", hidden: true }),
     el("label", { class: "vault-search" }, searchIcon(), search),
     el("div", { class: "vault-chips", role: "group", "aria-label": "Filter" }),
     el("div", { class: "vault-groups-wrap" }),
@@ -861,10 +1007,9 @@ export function vaultSection(): HTMLElement {
     el(
       "div",
       { class: "vault-body" },
-      el("div", { class: "vault-tabs", role: "group", "aria-label": "Vault" }),
-      el("div", { class: "vault-stats" }),
-      el("div", { class: "vault-needs-wrap" }),
-      el("div", { class: "vault-bar" }, toggle),
+      el("div", { class: "va" }),
+      el("div", { class: "va-under" }),
+      el("div", { class: "vault-bar" }, el("div", { class: "vault-tabs", role: "group", "aria-label": "Vault" }), toggle),
       list,
     ),
   );
@@ -880,8 +1025,10 @@ function partsOf(root: HTMLElement): Parts {
     root,
     status: find(".vault-status"),
     tabs: find(".vault-tabs"),
-    stats: find(".vault-stats"),
-    needs: find(".vault-needs-wrap"),
+    ages: find(".va"),
+    due: find(".va-under"),
+    range: find(".va-range"),
+    words: root.querySelector<HTMLElement>(".band-st"),
     toggle: find<HTMLButtonElement>(".vault-toggle"),
     list: find(".vault-list"),
     search: find<HTMLInputElement>(".vault-search-input"),
@@ -897,8 +1044,11 @@ function partsOf(root: HTMLElement): Parts {
 
 let onFocus: (() => void) | null = null;
 let generation = 0;
+let turn: ReturnType<typeof setTimeout> | null = null;
 
 function stopListening(): void {
+  if (turn) clearTimeout(turn);
+  turn = null;
   if (!onFocus) return;
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", onFocus);
@@ -934,6 +1084,7 @@ export function activateVault(context: ExtensionContext, root: HTMLElement): voi
     remember({ open: !remembered.open });
     const view = state.inventory ? chosen(state.inventory) : null;
     applyOpen(parts, view);
+    if (view) drawAges(parts, state, view);
     if (remembered.open) parts.search.focus({ preventScroll: true });
   });
   parts.search.addEventListener("input", () => {
@@ -942,6 +1093,19 @@ export function activateVault(context: ExtensionContext, root: HTMLElement): voi
     const view = state.inventory ? chosen(state.inventory) : null;
     if (view) drawList(parts, state, view);
   });
+  const paintWords = () => {
+    const old = notRefreshed(state.at, state.error, STALE_POLL_MS);
+    setBandState(parts.words, old ?? vaultWords(state.inventory, state.error));
+    parts.root.classList.toggle("is-stale", !!old);
+    // Nothing reads on a timer, so the words turn by themselves once a failed read leaves the answer old.
+    if (turn) clearTimeout(turn);
+    turn =
+      state.error && state.at && !old
+        ? setTimeout(() => {
+            if (live()) paintWords();
+          }, state.at + 2 * STALE_POLL_MS + 1000 - Date.now())
+        : null;
+  };
   let reading: Promise<void> | null = null;
   let drawn = "";
   const refresh = (): Promise<void> => {
@@ -966,6 +1130,7 @@ export function activateVault(context: ExtensionContext, root: HTMLElement): voi
           drawn = next;
           draw(parts, state);
         }
+        paintWords();
       })
       .finally(() => {
         reading = null;
@@ -1020,6 +1185,7 @@ export function activateVault(context: ExtensionContext, root: HTMLElement): voi
     },
   };
   draw(parts, state);
+  paintWords();
   void refresh();
   registerRefresh("vault", () => (live() ? refresh() : undefined));
   onFocus = () => {

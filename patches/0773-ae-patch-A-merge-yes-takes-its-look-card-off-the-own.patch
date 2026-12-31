@@ -1,0 +1,805 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:38:34 -0800
+Subject: [PATCH] [ae-patch] A merge yes takes its look card off the owner, and
+ the card offers Merge when only that works
+
+Looks good, merge for me left the card in Waiting on you until the pull request merged. The page now marks it merging at the press, so it leaves every count and shows as the timeline's merging row with Take it back.
+
+When the pull request changes a file the merge gate always sends to the owner, or the yes is in and the merge stopped, the card says so and offers the owner's own Merge with the pull request card's confirm.
+---
+ .../aeProgress/AeLookApprove.test.tsx         | 178 +++++++++++++++++-
+ .../components/aeProgress/AeLookApprove.tsx   |  49 ++++-
+ .../components/aeProgress/AeLookOwnMerge.tsx  | 111 +++++++++++
+ .../components/aeProgress/AeMergeForMe.tsx    |  42 ++++-
+ .../components/aeProgress/AeQuestionCards.tsx |   2 +
+ .../aeProgress/AeQuestionPane.stories.tsx     |  68 +++++++
+ web/src/lib/aeLookApprove.ts                  |  23 +++
+ web/src/lib/aeMergeForMe.ts                   |   2 +-
+ web/src/lib/aeWaitingCards.test.ts            |   9 +
+ web/src/lib/aeWaitingCards.ts                 |  14 +-
+ web/src/lib/aeWaitingInbox.ts                 |  10 +-
+ 11 files changed, 488 insertions(+), 20 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeLookOwnMerge.tsx
+
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index c4e099ee0fced10ce57561d50d23a8f1ddef0d25..bf5e8cb3efacc5d2cb7cc10cf52df9de794ac6d3 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -5,14 +5,19 @@
+ // a green box with Take it back (a DELETE), and today's card in every other case.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+ 
+ import { AeLookApprove } from "./AeLookApprove";
++import { AeMergingRow } from "./AeMergeForMe";
+ import { aeLookBinding } from "@/lib/aeLookApprove";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { aeChatQuestions } from "@/lib/aeWaitingCards";
++import { aeMergingRows } from "@/lib/aeWaitingInbox";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ 
+ const SHA = "0123456789abcdef0123456789abcdef01234567";
+ const BOUND = { repo: "acme/widgets", number: 42, sha: SHA, title: "Fix the widget menu" };
+@@ -27,12 +32,19 @@ function json(status: number, body: unknown): Response {
+ function renderApprove(
+   sessionId: string | null = null,
+   answered = false,
+-  opts: { pictures?: boolean; sha?: string } = {},
++  opts: {
++    pictures?: boolean;
++    sha?: string;
++    ownPress?: string;
++    stalled?: boolean;
++    list?: AeWaitingList;
++  } = {},
+ ) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  if (opts.list) client.setQueryData(AE_WAITING_QUERY_KEY, opts.list);
+   const binding = aeLookBinding({ ...BOUND, sha: opts.sha ?? SHA });
+   if (!binding) throw new Error("binding");
+-  return render(
++  const view = render(
+     <QueryClientProvider client={client}>
+       <AeLookApprove
+         cardId="card1"
+@@ -40,9 +52,36 @@ function renderApprove(
+         sessionId={sessionId}
+         pictures={opts.pictures ?? true}
+         answered={answered}
++        ownPress={opts.ownPress}
++        stalled={opts.stalled}
+       />
+     </QueryClientProvider>,
+   );
++  return { ...view, client };
++}
++
++/** The waiting list with the look card and one other question in the same chat. */
++function listed(over: Partial<AeWaitingItem> = {}): AeWaitingList {
++  const base = {
++    text: "Sample question",
++    choices: [],
++    pictures: [],
++    asked_at: 1,
++    session_id: "sess1",
++    session_title: "Sample chat one",
++    url: "/c/sess1",
++  };
++  return {
++    items: [
++      { ...base, id: "card1", kind: "look", merge_pr: BOUND, ...over },
++      { ...base, id: "card2", kind: "decide" },
++    ] as AeWaitingItem[],
++    queued: [],
++    counts: { look: 1, decide: 1 },
++    counts_by_session: { sess1: 2 },
++    total: 2,
++    degraded: [],
++  } as unknown as AeWaitingList;
+ }
+ 
+ const GATE_URL = `/v1/ae/git-mode?${new URLSearchParams({ pr: "https://github.com/acme/widgets/pull/42" })}`;
+@@ -413,3 +452,136 @@ describe("AeLookApprove: Looks good, merge for me", () => {
+     expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
+   });
+ });
++
++describe("AeLookApprove: the press takes the card off the owner", () => {
++  beforeEach(() => mocks.fetch.mockReset());
++  afterEach(cleanup);
++
++  const cached = (client: QueryClient) => client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++
++  it("leaves the count and the questions at once, as a merging row with Take it back", async () => {
++    routes();
++    const { client } = renderApprove("sess1", false, { list: listed() });
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await waitFor(() => expect(cached(client).total).toBe(1));
++    expect(cached(client).counts_by_session).toEqual({ sess1: 1 });
++    expect(aeChatQuestions(cached(client).items, "sess1").map((q) => q.id)).toEqual(["card2"]);
++    const [row] = aeMergingRows(cached(client).items, "sess1");
++    expect(row.pr).toMatchObject({ number: 42, head: SHA, yes: { head: SHA, coversLook: true } });
++
++    cleanup();
++    render(
++      <QueryClientProvider client={client}>
++        <AeMergingRow pr={row.pr} sessionId="sess1" nowMs={1_765_500_000_000} />
++      </QueryClientProvider>,
++    );
++    expect(screen.getByTestId("ae-merging-row").textContent).toContain("#42 merges on its own");
++    fireEvent.click(screen.getByTestId("ae-merging-take-back"));
++    await waitFor(() => expect(aeChatQuestions(cached(client).items, "sess1")).toHaveLength(2));
++    expect(aeMergingRows(cached(client).items, "sess1")).toEqual([]);
++  });
++
++  it("keeps the card on the owner when the server stored no look", async () => {
++    routes({ post: json(200, { sha: SHA, at: 1_765_500_000, covers_look: false }) });
++    const { client } = renderApprove("sess1", false, { list: listed() });
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-armed");
++    expect(cached(client).total).toBe(2);
++    expect(aeChatQuestions(cached(client).items, "sess1")).toHaveLength(2);
++  });
++
++  it("keeps the card on the owner when the yes is refused", async () => {
++    routes({ post: json(409, { error: { message: "The head moved. Nothing was recorded." } }) });
++    const { client } = renderApprove("sess1", false, { list: listed() });
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-error");
++    expect(cached(client).total).toBe(2);
++  });
++});
++
++describe("AeLookApprove: the owner's own Merge", () => {
++  beforeEach(() => mocks.fetch.mockReset());
++  afterEach(cleanup);
++
++  const PR_URL = "/v1/ae/prs/acme/widgets/42";
++  const prCard = (over: object = {}) => ({
++    repo: "acme/widgets",
++    number: 42,
++    title: "Fix the widget menu",
++    url: "https://github.com/acme/widgets/pull/42",
++    state: "open",
++    draft: false,
++    head_sha: SHA,
++    head_ref: "fix/menu",
++    base_ref: "main",
++    ci: { state: "passing", passing: 4, total: 4, failing: 0, pending: 0 },
++    mergeable: { state: "clean" },
++    review: { state: "none" },
++    merge: { allowed: true, reason: null, methods: ["squash"], default_method: "squash" },
++    ...over,
++  });
++  function ownRoutes(card: object) {
++    routes();
++    const rest = mocks.fetch.getMockImplementation()!;
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
++      if (url === PR_URL) return Promise.resolve(json(200, card));
++      if (url === `${PR_URL}/merge`) return Promise.resolve(json(200, { merged: true }));
++      return rest(url, init);
++    });
++  }
++
++  it("names the file, offers Merge and no yes, and merges the shown commit after a confirm", async () => {
++    ownRoutes(prCard());
++    const { client } = renderApprove("sess1", false, {
++      ownPress: "justfile",
++      list: listed({ own_press: "justfile" }),
++    });
++    expect(screen.getByTestId("ae-q-look-own-text").textContent).toBe(
++      "This one needs your own Merge: it changes justfile, which a chat may never merge.",
++    );
++    const merge = screen.getByTestId("ae-q-look-own-merge");
++    await waitFor(() => expect(merge).toBeEnabled());
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-approve")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-take-back")).toBeNull();
++    fireEvent.click(merge);
++    expect(calls(`${PR_URL}/merge`)).toHaveLength(0);
++    const confirm = screen.getByTestId("ae-q-look-confirm");
++    fireEvent.click(within(confirm).getByRole("button", { name: "Squash into main" }));
++    expect((await screen.findByTestId("ae-q-look-merged")).textContent).toBe("Merged.");
++    const [, init] = calls(`${PR_URL}/merge`)[0] as [string, RequestInit];
++    expect(JSON.parse(init.body as string)).toMatchObject({ sha: SHA, session_id: "sess1" });
++    expect(
++      client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)?.items.map((i) => i.id),
++    ).toEqual(["card2"]);
++  });
++
++  it.each([
++    ["new commits", { head_sha: "f".repeat(40) }, /New commits arrived/],
++    [
++      "checks still running",
++      { merge: { allowed: false, reason: "Checks are running", methods: ["squash"] } },
++      /^Checks are running$/,
++    ],
++    ["a merged pull request", { state: "merged" }, /^Already merged\.$/],
++  ])("stays off on %s and says why", async (_name, over, why) => {
++    ownRoutes(prCard(over));
++    renderApprove("sess1", false, { ownPress: "justfile" });
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-look-own-why").textContent).toMatch(why as RegExp),
++    );
++    expect(screen.getByTestId("ae-q-look-own-merge")).toBeDisabled();
++  });
++
++  it("says the merge stopped when the yes is in but nothing runs, with Take it back", async () => {
++    ownRoutes(prCard());
++    renderApprove("sess1", false, { stalled: true });
++    expect(screen.getByTestId("ae-q-look-own-text").textContent).toContain(
++      "Your yes is in, but the merge stopped.",
++    );
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-own-merge")).toBeEnabled());
++    expect(screen.queryByTestId("ae-q-look-armed")).toBeNull();
++    fireEvent.click(screen.getByTestId("ae-q-look-take-back"));
++    await waitFor(() => expect(calls(YES_URL, "DELETE")).toHaveLength(1));
++  });
++});
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 42ec2dbf0ed20a9c77304382958aaa974a779ddb..98914103dd940977d42359e79ca46336eef4738d 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -6,8 +6,11 @@ import {
+   AE_LOOK_APPROVE_ONLY,
+   AE_LOOK_MERGE_HELP,
+   AE_LOOK_MERGE_LABEL,
++  AE_LOOK_STALLED_TEXT,
+   aeLookArmedText,
+   aeLookFullSha,
++  aeLookOwnPressText,
++  aeLookPrUrl,
+   aeLookRef,
+   aeLookSameHead,
+   aeLookShortSha,
+@@ -21,6 +24,9 @@ import {
+   sayAeMergeYes,
+   takeBackAeMergeYes,
+ } from "@/lib/aeMergeForMe";
++import { aeMarkMerging } from "@/components/aeProgress/AeMergeForMe";
++import { AeLookOwnMerge } from "@/components/aeProgress/AeLookOwnMerge";
++import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { aeClock } from "@/lib/aeProgress";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+@@ -36,6 +42,11 @@ const gateKey = (b: AeLookBinding) => ["ae-look-gate", b.repo, b.number] as cons
+  * When the pull request merges on Ask me to merge, the card also offers "Looks good, merge for
+  * me": one press records the look and a one-time yes for that head. A card already answered
+  * (here or queued) keeps the pull request row but no live Approve.
++ *
++ * A yes with the look takes the card off the owner at once (`aeMarkMerging`): the timeline's
++ * merging row carries it on, with Take it back. When the pull request changes a file the gate
++ * always sends to the owner (`ownPress`), or a yes is in and the merge stopped (`stalled`), the
++ * card offers the owner's own Merge instead (2026-12-16).
+  */
+ export function AeLookApprove({
+   cardId,
+@@ -43,6 +54,8 @@ export function AeLookApprove({
+   sessionId = null,
+   pictures = false,
+   answered = false,
++  ownPress = null,
++  stalled = false,
+ }: {
+   cardId: string;
+   binding: AeLookBinding;
+@@ -51,6 +64,10 @@ export function AeLookApprove({
+   /** The card draws pictures, so a press can honestly cover a look; without them only Approve. */
+   pictures?: boolean;
+   answered?: boolean;
++  /** The changed file that only the owner's own Merge gets past the gate. */
++  ownPress?: string | null;
++  /** The yes is in, but nothing runs any more: the gate stopped. */
++  stalled?: boolean;
+ }) {
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+@@ -87,6 +104,8 @@ export function AeLookApprove({
+         setActedAt(Date.now());
+         void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+         void client.invalidateQueries({ queryKey: gateKey(binding) });
++        // The step on this card reads the yes too.
++        if (sessionId) void client.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
+       });
+   };
+   const approve = () => {
+@@ -101,6 +120,16 @@ export function AeLookApprove({
+     run(async () => {
+       const yes = await sayAeMergeYes(binding, binding.sha, sessionId, true);
+       setLocalYes({ at: yes.at, look: yes.coversLook });
++      try {
++        aeMarkMerging(
++          client,
++          { url: aeLookPrUrl(binding), repo: binding.repo, number: binding.number },
++          yes,
++          sessionId,
++        );
++      } catch {
++        // Only the early guess is lost: the refetch after this call takes the card away.
++      }
+     });
+   };
+   const takeBack = () =>
+@@ -125,7 +154,9 @@ export function AeLookApprove({
+     (yes?.look ?? false) ||
+     (fresh && read.lookApproved && aeLookSameHead(binding, read.head));
+   const mayHaveYes = yes !== null || (unsure && !readNoYes);
++  const own = !answered && !done && (ownPress !== null || stalled);
+   const offer =
++    !own &&
+     !answered &&
+     !done &&
+     yes === null &&
+@@ -189,9 +220,23 @@ export function AeLookApprove({
+     <div
+       className="mt-1.5 mb-2"
+       data-testid="ae-q-look"
+-      data-form={yes !== null ? "armed" : offer ? "merge" : "plain"}
++      data-form={own ? "own" : yes !== null ? "armed" : offer ? "merge" : "plain"}
+     >
+-      {armedText ? (
++      {own ? (
++        <>
++          <p
++            className="mt-0 mb-1.5 text-[13px] text-amber-700 dark:text-[#e8a23a]"
++            data-testid="ae-q-look-own-text"
++          >
++            {ownPress !== null ? aeLookOwnPressText(ownPress) : AE_LOOK_STALLED_TEXT}
++          </p>
++          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
++            <AeLookOwnMerge cardId={cardId} binding={binding} sessionId={sessionId} />
++            {(stalled || mayHaveYes) && takeBackButton}
++          </div>
++          <div className="mt-1.5 flex">{prLine}</div>
++        </>
++      ) : armedText ? (
+         <>
+           <div
+             role="status"
+diff --git a/web/src/components/aeProgress/AeLookOwnMerge.tsx b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b27b8407343eac704f599cef7865edd8b7dad8b
+--- /dev/null
++++ b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+@@ -0,0 +1,111 @@
++import { useState } from "react";
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { GitMergeIcon } from "lucide-react";
++import { AE_PR_POLL_MS, ConfirmMerge } from "@/components/AePrCards";
++import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
++import {
++  AE_LOOK_OWN_MERGE_MOVED,
++  aeLookRef,
++  aeLookSameHead,
++  aeLookShortSha,
++  type AeLookBinding,
++} from "@/lib/aeLookApprove";
++import { fetchAePrCard } from "@/lib/aePrs";
++import { aeDropSettled } from "@/lib/aeServerQueue";
++import type { AeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { cn } from "@/lib/utils";
++
++/**
++ * The owner's own Merge on a look card (2026-12-16), for a pull request the merge gate never lets
++ * a chat merge, or one whose merge stopped. The pull request card's own button and confirm: it
++ * merges at once, as that card does, and only while GitHub's head is the commit this card shows.
++ * The merge settles the card on the server; here it leaves the list at once.
++ */
++export function AeLookOwnMerge({
++  cardId,
++  binding,
++  sessionId,
++}: {
++  cardId: string;
++  binding: AeLookBinding;
++  sessionId: string | null;
++}) {
++  const client = useQueryClient();
++  const [confirming, setConfirming] = useState(false);
++  const [merged, setMerged] = useState(false);
++  const query = useQuery({
++    queryKey: ["ae-pr", binding.repo, binding.number],
++    queryFn: () => fetchAePrCard(binding.repo, binding.number),
++    refetchInterval: AE_PR_POLL_MS,
++    retry: false,
++  });
++  const card = query.data;
++  const moved = card !== undefined && !aeLookSameHead(binding, card.head_sha ?? null);
++  const why =
++    card === undefined
++      ? query.isError
++        ? query.error.message
++        : "Reading the pull request..."
++      : card.state !== "open"
++        ? card.state === "merged"
++          ? "Already merged."
++          : "This pull request is closed."
++        : moved
++          ? AE_LOOK_OWN_MERGE_MOVED
++          : card.merge.allowed
++            ? null
++            : (card.merge.reason ?? "GitHub does not allow the merge yet.");
++  if (merged)
++    return (
++      <p role="status" className="m-0 text-[13px] font-semibold" data-testid="ae-q-look-merged">
++        Merged.
++      </p>
++    );
++  if (confirming && card && why === null)
++    return (
++      <div
++        className="@container/aepr basis-full [&>[role=group]]:border-t-0 [&>[role=group]]:pt-0"
++        data-testid="ae-q-look-confirm"
++      >
++        <ConfirmMerge
++          card={card}
++          updateWaiting={false}
++          sessionId={sessionId ?? undefined}
++          onCancel={() => setConfirming(false)}
++          onMerged={() => {
++            setMerged(true);
++            client.setQueryData<AeWaitingList>(
++              AE_WAITING_QUERY_KEY,
++              (list) => list && aeDropSettled(list, cardId),
++            );
++            void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++          }}
++        />
++      </div>
++    );
++  return (
++    <>
++      <button
++        type="button"
++        disabled={why !== null}
++        className={cn(AE_BTN, AE_BTN_MAIN, "inline-flex items-center gap-1.5")}
++        onClick={() => setConfirming(true)}
++        aria-label={`Merge ${aeLookRef(binding)} at commit ${aeLookShortSha(binding)}`}
++        data-testid="ae-q-look-own-merge"
++      >
++        <GitMergeIcon className="size-3.5 shrink-0" aria-hidden />
++        Merge
++      </button>
++      {why && (
++        <span
++          className="text-[12.5px] text-muted-foreground"
++          role={query.isError ? "alert" : undefined}
++          data-testid="ae-q-look-own-why"
++        >
++          {why}
++        </span>
++      )}
++    </>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 6921aa855d339d4614503ce5fe2ac226160f8a08..69ad0f13769938016790cac19771e0c52197fe01 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -27,7 +27,14 @@ import {
+ } from "@/lib/aeMergeForMe";
+ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { aeClock, type AeProgressView, aeWithMerging } from "@/lib/aeProgress";
+-import type { AeWaitingList } from "@/lib/aeWaitingCards";
++import {
++  type AeLookBinding,
++  aeLookBinding,
++  aeLookPrFacts,
++  aeLookPrUrl,
++  aeLookSameHead,
++} from "@/lib/aeLookApprove";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+ 
+@@ -119,15 +126,16 @@ export function useAeMergeYesCall(pr: AeMergePr, sessionId: string | null) {
+ }
+ 
+ /**
+- * A stored yes (the server answered 200) moves the step out of Your move at once: the cached
+- * waiting list marks the item merging with that yes and refolds its counts the way the server
+- * does (merging items are never counted), and the cached progress view moves the step to
+- * "merging". The refetches that follow replace the guess. Never called for a refused or lost
+- * press; the caller keeps a failure here from reading as a lost yes.
++ * A stored yes (the server answered 200) moves the step, or the look card, out of Your move at
++ * once: the cached waiting list marks the item merging with that yes and refolds its counts the
++ * way the server does (merging items are never counted), and the cached progress view moves the
++ * step to "merging". A look card is marked only when the yes covers its look at its commit. The
++ * refetches that follow replace the guess. Never called for a refused or lost press; the caller
++ * keeps a failure here from reading as a lost yes.
+  */
+-function aeMarkMerging(
++export function aeMarkMerging(
+   client: ReturnType<typeof useQueryClient>,
+-  pr: AeMergePr,
++  pr: Pick<AeMergePr, "url" | "repo" | "number">,
+   yes: AeOwnerYes,
+   sessionId: string | null,
+ ) {
+@@ -135,6 +143,12 @@ function aeMarkMerging(
+     if (!list) return list;
+     const items = list.items.map((item) => {
+       const raw = item.pr as Record<string, unknown> | null | undefined;
++      const look = aeLookItemOf(item, pr.url);
++      if (look) {
++        if (item.own_press || !yes.coversLook || !aeLookSameHead(look, yes.head)) return item;
++        const { merge_stalled: _stalled, ...rest } = item;
++        return { ...rest, merging: true, pr: aeLookPrFacts(look, yes) };
++      }
+       if (!raw || raw.url !== pr.url) return item;
+       return {
+         ...item,
+@@ -173,8 +187,18 @@ function aeMarkMerging(
+   );
+ }
+ 
++/** The binding of a look card on the pull request at *url*, else null. */
++function aeLookItemOf(item: AeWaitingItem, url: string): AeLookBinding | null {
++  const bound = item.kind === "look" ? aeLookBinding(item.merge_pr) : null;
++  return bound && aeLookPrUrl(bound).toLowerCase() === url.toLowerCase() ? bound : null;
++}
++
+ /** The item as the server lists it once its yes is gone: no merging mark, no yes. */
+-function aeWithoutYes(item: AeWaitingList["items"][number], url: string) {
++function aeWithoutYes(item: AeWaitingItem, url: string): AeWaitingItem {
++  if (aeLookItemOf(item, url)) {
++    const { merging: _merging, merge_stalled: _stalled, ...rest } = item;
++    return { ...rest, pr: null };
++  }
+   const pr = item.pr as Record<string, unknown> | null | undefined;
+   if (!pr || pr.url !== url) return item;
+   const { merging: _merging, ...rest } = item;
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index c47715cfa42a59cf3ca13071b55340047afd1f93..adfcd94d250bbc9a2e7472661e0839552da1ac51 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -606,6 +606,8 @@ export function QuestionCard({
+           sessionId={item.session_id}
+           pictures={stripPictures.length > 0 || choicePictures !== null}
+           answered={done}
++          ownPress={item.own_press ?? null}
++          stalled={item.merge_stalled === true}
+         />
+       )}
+       {prompt && (
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index df89695203e98e8be18cda2fad380cc42ca2652d..d21ef2022d8f425fa8c6e5e382af172a85677263 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -215,6 +215,34 @@ const QUESTION_POPUP: ElicitationBlock = {
+     ],
+   },
+ };
++/** A look card on a pull request, and that pull request as the server reads it. */
++const LOOK_SHA = "0123456789abcdef0123456789abcdef01234567";
++const LOOK: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_look",
++  kind: "look",
++  text: "Look at the new menu before it merges",
++  choices: [],
++  pictures: [{ path: "/srv/out/menu.png", session_id: SESSION }],
++  asked_at: at(6),
++  merge_pr: { repo: "acme/widgets", number: 42, sha: LOOK_SHA, title: "Rework the widget menu" },
++};
++const LOOK_PR_CARD = {
++  repo: "acme/widgets",
++  number: 42,
++  title: "Rework the widget menu",
++  url: "https://github.com/acme/widgets/pull/42",
++  state: "open",
++  draft: false,
++  head_sha: LOOK_SHA,
++  head_ref: "menu",
++  base_ref: "main",
++  ci: { state: "passing", passing: 6, total: 6, failing: 0, pending: 0 },
++  mergeable: { state: "clean" },
++  review: { state: "none" },
++  merge: { allowed: true, reason: null, methods: ["squash"], default_method: "squash" },
++};
++
+ const NO_POPUPS: ElicitationBlock[] = [];
+ const NO_CODEX: { itemId: string; questions: { title: string }[] }[] = [];
+ 
+@@ -249,6 +277,7 @@ function Frame({ answer, questions, open, page = false, popups = NO_POPUPS, queu
+           bytes: content.length,
+         });
+       }
++      if (url.endsWith("/v1/ae/prs/acme/widgets/42")) return Response.json(LOOK_PR_CARD);
+       if (url.includes("/progress") && !url.endsWith("/seen") && answer) {
+         return Response.json(answer);
+       }
+@@ -426,6 +455,45 @@ export const PausedQuestion: Story = {
+   args: { questions: [BUDGET], popups: [QUESTION_POPUP], open: true, page: true },
+   parameters: { layout: "fullscreen" },
+ };
++/** The pull request changes a file only the owner may merge: their own Merge, one press. */
++export const LookOwnMerge: Story = {
++  args: { questions: [{ ...LOOK, own_press: "justfile" }], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** The yes is in but the merge gate stopped: the card is back, with Merge and Take it back. */
++export const LookMergeStopped: Story = {
++  args: { questions: [{ ...LOOK, merge_stalled: true }], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** After Looks good, merge for me: nothing on the owner, a merging row with Take it back. */
++export const LookMerging: Story = {
++  args: {
++    answer: AE_PROGRESS_PLAN_SAMPLE,
++    questions: [
++      {
++        ...LOOK,
++        merging: true,
++        pr: {
++          url: LOOK_PR_CARD.url,
++          repo: "acme/widgets",
++          number: 42,
++          title: LOOK_PR_CARD.title,
++          head: LOOK_SHA,
++          state: "open",
++          draft: false,
++          checks_passed: 4,
++          checks_total: 6,
++          review_recorded: true,
++          yes: { at: at(1), head: LOOK_SHA, covers_look: true },
++          look_approved: true,
++        },
++      },
++    ],
++    open: true,
++    page: true,
++  },
++  parameters: { layout: "fullscreen" },
++};
+ /** Two answers wait for the chat; Show opens their list over the chat, on a solid ground. */
+ export const QueuedAnswers: Story = {
+   args: {
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index ef17c7f1fc26fffeb8b54af92273c34bfcafb0f3..a3c10a8ea8c0d9b614931ac6ebce87863446fcb3 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -4,6 +4,7 @@
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { aeGitModeErrorText } from "@/lib/aeGitMode";
++import type { AeOwnerYes } from "@/lib/aeMergeForMe";
+ 
+ export interface AeLookBinding {
+   repo: string;
+@@ -111,6 +112,28 @@ export function aeLookGate(raw: unknown): AeLookGate | null {
+ 
+ export const aeLookPrUrl = (b: AeLookBinding) => `https://github.com/${b.repo}/pull/${b.number}`;
+ 
++/** The merging row's facts for a card whose yes just went in, until the server's own are read. */
++export const aeLookPrFacts = (b: AeLookBinding, yes: AeOwnerYes) => ({
++  url: aeLookPrUrl(b),
++  repo: b.repo,
++  number: b.number,
++  title: b.title,
++  head: b.sha.toLowerCase(),
++  state: "open",
++  draft: false,
++  yes: { at: yes.at, head: yes.head, covers_look: yes.coversLook },
++  look_approved: true,
++});
++
++/** Why the card asks for the owner's own Merge: a file the merge gate always sends to them. */
++export const aeLookOwnPressText = (file: string) =>
++  `This one needs your own Merge: it changes ${file}, which a chat may never merge.`;
++/** A yes is in, the checks are done and the chat sits idle: the merge gate stopped. */
++export const AE_LOOK_STALLED_TEXT =
++  "Your yes is in, but the merge stopped. The chat's last message says why. You can merge it yourself here.";
++export const AE_LOOK_OWN_MERGE_MOVED =
++  "New commits arrived since this card was filed, so look again before you merge.";
++
+ /** `GET /v1/ae/git-mode?pr=` for the card's pull request. Throws when it cannot be read. */
+ export async function fetchAeLookGate(b: AeLookBinding): Promise<AeLookGate> {
+   const res = await authenticatedFetch(
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index 4c03a48892b3d1cc1bff3f005eb3faa8fc341d9a..37f647fce945a3653c488ccad9be586ce251b46a 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -102,7 +102,7 @@ export function aeMergePr(raw: unknown): AeMergePr | null {
+ export const aeShortSha = (sha: string) => sha.slice(0, 7);
+ 
+ /** `owner/repo#123`. */
+-export const aeMergeRef = (pr: AeMergePr) => `${pr.repo}#${pr.number}`;
++export const aeMergeRef = (pr: AeYesTarget) => `${pr.repo}#${pr.number}`;
+ 
+ export type AeChecksTone = "pass" | "wait" | "unknown";
+ 
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index ff2af194cd58ce5501c7c4ca1e81edaba42c4d1c..562f9c1b5b84ece730e2e82d40b476f09865b964 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -314,4 +314,13 @@ describe("a merge wait that merges on its own", () => {
+     ]);
+     expect(aeMergingRows([merging], null)).toEqual([]);
+   });
++
++  it("takes a look card whose yes is in off the questions, one row per pull request", () => {
++    const look = item({ id: "c1", kind: "look", pr, merging: true });
++    const stopped = item({ id: "c2", kind: "look", merge_stalled: true });
++    expect(aeChatQuestions([look, stopped], "s1").map((q) => q.id)).toEqual(["c2"]);
++    expect(aeInboxItems([look], null, "s1")).toEqual([]);
++    expect(aeCountsBySession({ items: [look, stopped] })).toEqual({ s1: 1 });
++    expect(aeMergingRows([look, merging], "s1").map((row) => row.item.id)).toEqual(["c1"]);
++  });
+ });
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 10b596ed4563526780f57c8c808b02ab953cf2be..40656eec050c0ef56c5ecf4aa697a0805ed94d62 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -86,8 +86,15 @@ export interface AeWaitingItem {
+   merge_pr?: unknown;
+   /** A merge wait's pull request facts as the server read them (`prstep:` items); else null. */
+   pr?: unknown;
+-  /** A merge wait whose Merge for me yes is in at the head: listed, never counted or on the owner. */
++  /**
++   * A merge wait, or a look card, whose Merge for me yes is in at the head: listed, never counted
++   * or on the owner. A look card then carries `pr` too, for the timeline's merging row.
++   */
+   merging?: boolean;
++  /** A look card whose yes is in, but nothing has run for a while: the gate stopped. */
++  merge_stalled?: boolean;
++  /** A look card's changed file that only the owner's own Merge gets past the gate. */
++  own_press?: string | null;
+   /** The chat this item's family hangs from (its lead, or itself). */
+   family_root?: string | null;
+   /** "open", or "queued" in the list's `queued` array: the owner acted, the chat has not heard. */
+@@ -260,8 +267,8 @@ export function aeWaitingForStep(
+ 
+ /**
+  * One chat's open question cards and its family chats' (`decide`, `task`, `look`, `vote`,
+- * `run`; never a step, a merge or a stopped chat), newest first: the newest is the card shown
+- * in full.
++ * `run`; never a step, a merge, a stopped chat or a look card whose merge is under way), newest
++ * first: the newest is the card shown in full.
+  */
+ export function aeChatQuestions(
+   items: readonly AeWaitingItem[] | undefined,
+@@ -273,6 +280,7 @@ export function aeChatQuestions(
+     .filter(
+       (item) =>
+         aeWaitingIsOwn(item, sessionId, family) &&
++        !item.merging &&
+         CARD_KINDS.has(item.kind) &&
+         aeWaitingIsCard(item),
+     )
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index e34ee1a85d07e2f6fccb64a960d2c2638d772237..93db3a17506d66125ecaa6cc3b0d8a91307b85a3 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -95,15 +95,21 @@ export interface AeMergingRow {
+   pr: AeMergePr;
+ }
+ 
+-/** This chat's merge waits whose yes is in at the head: the timeline's merging rows. */
++/**
++ * This chat's merges whose yes is in at the head: the timeline's merging rows, one per pull
++ * request (a look card and a merge step can name the same one).
++ */
+ export function aeMergingRows(
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
+ ): AeMergingRow[] {
+   if (!items || !sessionId) return [];
++  const seen = new Set<string>();
+   return items.flatMap((item) => {
+     const pr = item.merging && item.session_id === sessionId ? aeMergePr(item.pr) : null;
+-    return pr ? [{ item, pr }] : [];
++    if (!pr || seen.has(pr.url)) return [];
++    seen.add(pr.url);
++    return [{ item, pr }];
+   });
+ }
+ 

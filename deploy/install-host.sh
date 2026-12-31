@@ -41,6 +41,10 @@ note "installed: $("$VENV/bin/omnigent" --version)"
 "$VENV/bin/python" -c "import ae_omni_policies.mcp, ae_omni_policies.limits_relay" \
   || die "ae_omni_policies.mcp or .limits_relay does not import from $VENV"
 
+# Count the box's gh commands for the GitHub limit badge (2026-12-23): a wrapper in front of gh,
+# taken out again with deploy/gh-count/install.sh --remove. Never fails the install.
+"$ROOT/deploy/gh-count/install.sh" || warn "the gh counting wrapper was not installed; gh itself is unchanged"
+
 # Give the host user's interactive Claude Code and Codex sessions the AE tools too
 # (omni_set_status, omni_capacity, park_fork, ...), not only the scheduled
 # agents, whose YAML names the server itself. Added 2026-09-24 after sessions

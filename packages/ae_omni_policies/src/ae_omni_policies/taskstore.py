@@ -29,6 +29,7 @@ note instead.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -115,6 +116,17 @@ FailureKind = Literal["auth", "client", "server", "transport", "parse"]
 
 # (read at, the set or None when the read failed); module-wide, like the store.
 _icon_set: tuple[float, dict[str, list[str]] | None] | None = None
+
+# The last good task list and its ETag per (app URL, client id, path), for the whole
+# process: clients are made per call. Every read still asks the app (If-None-Match),
+# so a kept list is served only on its 304. The body is kept as text and parsed for
+# each caller, so no caller can change what the next one gets.
+_lists: dict[tuple[str, str, str], tuple[str, str]] = {}
+# The only statuses kept, which bounds the dict.
+_KEPT_STATUSES = frozenset({"open", "active", "blocked", "done", "dropped", "all"})
+# An ETag worth sending back. ``*`` would match any list, and a tag httpx cannot
+# encode would fail every later read until a restart.
+_ETAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]+"')
 
 
 @dataclass(frozen=True)
@@ -228,21 +240,117 @@ class ReminderFields:
     est: str | None = None
 
 
+@dataclass(frozen=True)
+class UpdateFields:
+    """``update_task``'s changes; ``None`` (or an empty tag list) leaves a field alone.
+
+    Field names follow the worker's ``update_task`` schema; ``list_name`` is ``list``
+    there. ``due_date`` may be the literal ``none``, which clears the date and alarm.
+    """
+
+    title: str | None = None
+    notes: str | None = None
+    append_notes: str | None = None
+    due_date: str | None = None
+    due_time: str | None = None
+    add_tags: list[str] | None = None
+    remove_tags: list[str] | None = None
+    quadrant: str | None = None
+    est: str | None = None
+    list_name: str | None = None
+
+    def supplied(self) -> bool:
+        """Whether any field was passed at all, blank or not."""
+        return any(
+            value not in (None, [])
+            for value in (getattr(self, f.name) for f in dataclasses.fields(self))
+        )
+
+    def given(self) -> bool:
+        """Whether any change was asked for, with blank inputs not counting.
+
+        An empty ``append_notes``, a blank date or time and a tag list of empty
+        strings ask for nothing. A ``title``, ``notes``, ``quadrant``, ``est`` or
+        ``list_name`` counts even when blank, because each has its own refusal.
+        """
+        for f in dataclasses.fields(self):
+            value = getattr(self, f.name)
+            if value is None:
+                continue
+            if isinstance(value, list):
+                if any(str(item).strip() for item in value):
+                    return True
+            elif f.name in _BLANK_IS_NOTHING:
+                if str(value).strip():
+                    return True
+            else:
+                return True
+        return False
+
+
+# The UpdateFields whose blank value is "no change"; the rest refuse a blank.
+_BLANK_IS_NOTHING = frozenset({"append_notes", "due_date", "due_time"})
+
+
+# The store derives a task's quadrant from its two axes (q1 urgent and important,
+# q2 urgent only, q3 important only, q4 neither); these are the tools' names for them.
+QUADRANT_NAMES = {"q1": "hotfix", "q2": "admin", "q3": "feature", "q4": "neither"}
+# How much of a note update_task echoes back on each side of a change.
+NOTES_PREVIEW_CHARS = 500
+
+
+def _home_clock(instant: Any, tz: str) -> str:
+    """A stored UTC instant as ``YYYY-MM-DD HH:MM`` on *tz*'s wall clock (raw if unreadable)."""
+    try:
+        at = datetime.fromisoformat(str(instant).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        return at.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, ZoneInfoNotFoundError):
+        return str(instant)
+
+
+def due_text(task: dict[str, Any], tz: str) -> str | None:
+    """A task's due as ``create_task`` words it: ``day HH:MM (tz)``, ``day, all day``, or None."""
+    due = task.get("due_at")
+    if not due:
+        return None
+    if task.get("due_is_all_day"):
+        return f"{str(due)[:10]}, all day"
+    return f"{_home_clock(due, tz)} ({tz})"
+
+
+def _notes_preview(text: str) -> str:
+    if len(text) <= NOTES_PREVIEW_CHARS:
+        return text
+    return f"{text[:NOTES_PREVIEW_CHARS]}... ({len(text) - NOTES_PREVIEW_CHARS} more characters)"
+
+
+def _appended(current: Any, extra: str) -> str:
+    """*extra* below the task's existing note, a blank line between."""
+    kept = str(current or "").rstrip()
+    return f"{kept}\n\n{extra}" if kept else extra
+
+
 def form_component(value: str) -> str:
     """Encode like ``URLSearchParams``: ``+`` for spaces, ``*-._`` and alphanumerics bare."""
     return quote_plus(value, safe="*").replace("~", "%7E")
 
 
-def view_url(app_url: str, title: str, bucket_id: str | None) -> str:
+def view_url(app_url: str, title: str, bucket_id: str | None, *, show_done: bool = False) -> str:
     """The Parking Lot scoped to a search on the task's own title.
 
     The app has no per-task route, so this is the closest honest thing. Built
-    from what the store returned, never from a guessed id.
+    from what the store returned, never from a guessed id. *show_done* adds
+    ``qd=1``: the app hides done tasks in a search unless that flag is set, so a
+    link to a task just finished needs it.
     """
     pairs: list[tuple[str, str]] = []
     if bucket_id:
         pairs.append(("list", bucket_id))
     pairs.append(("q", title))
+    if show_done:
+        pairs.append(("qd", "1"))
     query = "&".join(f"{form_component(k)}={form_component(v)}" for k, v in pairs)
     return f"{app_url}/#/all?{query}"
 
@@ -311,6 +419,11 @@ def reset_icon_set() -> None:
     _icon_set = None
 
 
+def reset_task_lists() -> None:
+    """For tests: forget the lists :meth:`TaskStoreClient.list_tasks` kept."""
+    _lists.clear()
+
+
 def _style(value: Any) -> str | None:
     """A tag's colour or icon name as the store keeps it, or ``None`` when unset."""
     return value.strip() if isinstance(value, str) and value.strip() else None
@@ -327,6 +440,35 @@ def _describe(exc: Exception) -> str:
 def _snippet(text: str) -> str:
     flat = " ".join(text.split())
     return f"{flat[:200]}..." if len(flat) > 200 else flat
+
+
+UNKNOWN_REASON = (
+    "Could not confirm whether the change was saved. Check the task before trying again."
+)
+
+
+def _unknown(task_id: str, failed: Result) -> dict[str, Any]:
+    """The answer when a write may or may not have landed; the store's error rides along."""
+    return {
+        "outcome": "unknown",
+        "task_id": task_id,
+        "reason": UNKNOWN_REASON,
+        "detail": failed.error,
+    }
+
+
+def _same(held: Any, sent: Any) -> bool:
+    """Whether a stored value is the one sent (0/1 and booleans alike, tag case aside)."""
+    if isinstance(sent, bool) or isinstance(held, bool):
+        return held is not None and bool(held) == bool(sent)
+    if isinstance(sent, list) and isinstance(held, list):
+        return [str(t).lower() for t in held] == [str(t).lower() for t in sent]
+    return held == sent
+
+
+def _landed(task: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether *task* already holds every value in the PATCH *body*."""
+    return all(_same(task.get(key), value) for key, value in body.items())
 
 
 class TaskStoreClient:
@@ -364,7 +506,9 @@ class TaskStoreClient:
             )
         return self._http
 
-    async def _once(self, method: str, path: str, body: Any | None = None) -> Result:
+    async def _once(
+        self, method: str, path: str, body: Any | None = None, *, keep: bool = False
+    ) -> Result:
         headers = {
             "CF-Access-Client-Id": self.settings.client_id,
             "CF-Access-Client-Secret": self.settings.client_secret,
@@ -374,6 +518,10 @@ class TaskStoreClient:
             # request out of that bucket and makes the origin's logs say who called.
             "user-agent": USER_AGENT,
         }
+        key = (self.settings.app_url, self.settings.client_id, path)
+        held = _lists.get(key) if keep else None
+        if held is not None:
+            headers["if-none-match"] = held[0]
         content = None
         if body is not None:
             headers["content-type"] = "application/json"
@@ -386,6 +534,18 @@ class TaskStoreClient:
             return Result(ok=False, status=0, kind="transport", error=_describe(exc))
 
         status = response.status_code
+        if status == 304 and keep:
+            key_health.record("taskstore", True)
+            answered = response.headers.get("etag")
+            if held is None or (
+                answered and answered.removeprefix("W/") != held[0].removeprefix("W/")
+            ):
+                # Forgotten, so the one retry of a server fault reads the list in full.
+                _lists.pop(key, None)
+                return Result(
+                    ok=False, status=304, kind="server", error="304 for a list that is not kept"
+                )
+            return Result(ok=True, status=200, data=json.loads(held[1]))
         if 300 <= status < 400:
             # Access sends a bad service token to its login page (the secrets list shows it).
             key_health.record("taskstore", False, status)
@@ -429,6 +589,13 @@ class TaskStoreClient:
                 kind="server" if status >= 500 else "client",
                 error=f"{status} {message}" if message else f"{status} {_snippet(text)}",
             )
+        if keep:
+            etag = response.headers.get("etag") or ""
+            listed = isinstance(data, dict) and isinstance(data.get("tasks"), list)
+            if listed and _ETAG.fullmatch(etag):
+                _lists[key] = (etag, text)
+            else:
+                _lists.pop(key, None)
         return Result(ok=True, status=status, data=data)
 
     async def _request(
@@ -438,13 +605,19 @@ class TaskStoreClient:
         body: Any | None = None,
         *,
         retry_transport: bool = False,
+        retry: bool = True,
+        keep: bool = False,
     ) -> Result:
-        """One retry on 5xx, never on 4xx; a transport retry only when *retry_transport*."""
-        first = await self._once(method, path, body)
-        if first.ok:
+        """One retry on 5xx, never on 4xx; a transport retry only when *retry_transport*.
+
+        *retry* ``False`` sends exactly once: a write whose first answer was lost may
+        have landed, so the caller re-reads and reconciles instead of resending.
+        """
+        first = await self._once(method, path, body, keep=keep)
+        if first.ok or not retry:
             return first
         again = first.kind == "server" or (first.kind == "transport" and retry_transport)
-        return await self._once(method, path, body) if again else first
+        return await self._once(method, path, body, keep=keep) if again else first
 
     # ── the store's surface ──────────────────────────────────────────────
 
@@ -466,8 +639,12 @@ class TaskStoreClient:
         return await self._once("POST", "/tasks", fields)
 
     async def list_tasks(self, status: str = "open") -> Result:
+        """The tasks with *status*; an unchanged list costs a 304 and no body."""
         return await self._request(
-            "GET", f"/tasks?status={form_component(status)}", retry_transport=True
+            "GET",
+            f"/tasks?status={form_component(status)}",
+            retry_transport=True,
+            keep=status in _KEPT_STATUSES,
         )
 
     async def get_task(self, task_id: str) -> Result:
@@ -518,8 +695,12 @@ class TaskStoreClient:
         _icon_set = (at, data)
         return data
 
-    async def patch_task(self, task_id: str, fields: dict[str, Any]) -> Result:
-        return await self._request("PATCH", f"/tasks/{form_component(task_id)}", fields)
+    async def patch_task(
+        self, task_id: str, fields: dict[str, Any], *, retry: bool = True
+    ) -> Result:
+        return await self._request(
+            "PATCH", f"/tasks/{form_component(task_id)}", fields, retry=retry
+        )
 
     async def add_link(self, task_id: str, url: str, label: str) -> Result:
         return await self._request(
@@ -528,8 +709,8 @@ class TaskStoreClient:
             {"kind": "url", "url": url, "label": label},
         )
 
-    def view_url(self, title: str, bucket_id: str | None) -> str:
-        return view_url(self.settings.app_url, title, bucket_id)
+    def view_url(self, title: str, bucket_id: str | None, *, show_done: bool = False) -> str:
+        return view_url(self.settings.app_url, title, bucket_id, show_done=show_done)
 
     # ── the worker's tools ───────────────────────────────────────────────
 
@@ -882,32 +1063,338 @@ class TaskStoreClient:
             "link_id": link_id,
         }
 
-    async def complete(self, task_id: str, status: str = "done") -> dict[str, Any]:
-        """Mark a parked task ``done`` (or ``dropped``) and name the issue it links.
+    async def _read_back(
+        self, task_id: str, patched: Result, fallback: dict[str, Any], warnings: list[str]
+    ) -> dict[str, Any]:
+        """The task as the store now holds it, after a PATCH that succeeded.
 
-        Added 2026-09-28: a pull request merged into ``dev`` never fires its
-        ``Closes`` line, so the issue and the task both stayed open after the
-        work shipped. The caller closes the returned issue itself; this only
-        moves the task. Never raises.
+        A failed re-read falls back to the PATCH's own answer (the store returns the
+        task) and says so in *warnings*; the write itself already landed.
+        """
+        back = await self.get_task(task_id)
+        if back.ok and isinstance(back.data, dict):
+            return back.data
+        warnings.append(
+            f"Saved, but reading the task back failed ({back.error}); the after values are "
+            "from the save's own answer."
+        )
+        return patched.data if isinstance(patched.data, dict) else fallback
 
-        :param task_id: The parked task's id.
+    async def _write_once(
+        self, task_id: str, body: dict[str, Any]
+    ) -> tuple[Result, Literal["saved", "rejected", "unknown"]]:
+        """PATCH *body* exactly once and say whether it landed.
+
+        A definite rejection (4xx, or Access refusing the call) wrote nothing. Any
+        other failure (timeout, dropped connection, 5xx, an unreadable answer) may
+        have written, so the task is re-read: if it holds every value sent, the
+        write landed; if the re-read fails or differs, nobody can tell. Never resent.
+        """
+        patched = await self.patch_task(task_id, body, retry=False)
+        if patched.ok:
+            return patched, "saved"
+        if patched.kind in ("client", "auth"):
+            return patched, "rejected"
+        back = await self.get_task(task_id)
+        if back.ok and isinstance(back.data, dict) and _landed(back.data, body):
+            return Result(ok=True, status=back.status, data=back.data), "saved"
+        return patched, "unknown"
+
+    async def complete(
+        self, task_id: str, status: str = "done", note: str | None = None
+    ) -> dict[str, Any]:
+        """Mark a task ``done`` (or ``dropped``) and name the issue it links.
+
+        Added 2026-09-28 for parked tasks: a pull request merged into ``dev`` never
+        fires its ``Closes`` line, so the issue and the task both stayed open after the
+        work shipped. The caller closes the returned issue itself; this only moves the
+        task. 2026-12-02: any task, an optional *note* appended to its note in the same
+        PATCH, and the status read back before and after (a repeating task the store
+        rolls to its next date stays ``open``, and a warning says so). Never raises.
+
+        :param task_id: The task's id.
         :param status: ``done`` or ``dropped``.
-        :returns: ``{"outcome": "completed", "task_id", "title", "status",
-            "issue_url"}`` or ``{"outcome": "not_completed", "task_id", "reason"}``.
+        :param note: Text appended below the task's note before it closes.
+        :returns: ``{"outcome": "completed" | "rolled_forward", "task_id", "title",
+            "status", "status_before", "status_after", "url", "issue_url",
+            "warnings"}``; ``rolled_forward`` is a repeating task the store moved to its
+            next date (still open), so the caller must not close its issue. A definite
+            refusal is ``{"outcome": "not_completed", "task_id", "reason"}``; a write
+            that may or may not have landed is ``{"outcome": "unknown", ...}``.
         """
         read = await self.get_task(task_id)
         if not read.ok:
             return {"outcome": "not_completed", "task_id": task_id, "reason": read.error}
         task = read.data if isinstance(read.data, dict) else {}
-        patched = await self.patch_task(task_id, {"status": status})
-        if not patched.ok:
+        body: dict[str, Any] = {"status": status}
+        extra = build_task_notes(note)
+        if extra:
+            body = {"notes": _appended(task.get("notes"), extra), "status": status}
+        patched, landed = await self._write_once(task_id, body)
+        if landed == "rejected":
             return {"outcome": "not_completed", "task_id": task_id, "reason": patched.error}
+        if landed == "unknown":
+            return _unknown(task_id, patched)
+        warnings: list[str] = []
+        after = await self._read_back(task_id, patched, {**task, **body}, warnings)
+        status_after = after.get("status")
+        rolled = status_after != status
+        if rolled:
+            warnings.append(
+                f"The store kept it {status_after}: a repeating task moves to its next date "
+                f"when it is done, so only this occurrence finished."
+                if status == "done" and after.get("recurrence")
+                else f"The store answered status {status_after}, not {status}."
+            )
+        title = task.get("title")
         return {
-            "outcome": "completed",
+            "outcome": "rolled_forward" if rolled else "completed",
             "task_id": task_id,
-            "title": task.get("title"),
+            "title": title,
             "status": status,
+            "status_before": task.get("status"),
+            "status_after": status_after,
+            "url": self.view_url(str(title or ""), task.get("bucket_id"), show_done=True),
             "issue_url": issue_url_of(task.get("links")),
+            "warnings": warnings,
+        }
+
+    async def _find_list(
+        self, wanted: str
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
+        """The visible list called *wanted* (case aside), every list read, and why not.
+
+        :returns: ``(bucket, buckets, None)`` on exactly one match, else
+            ``(None, buckets, refusal)``, where *refusal* is the ``reason`` and extras
+            for the caller's not-done answer (the real names, and what to do).
+        """
+        listed = await self.list_buckets()
+        if not listed.ok:
+            return None, [], {"reason": f"Could not read the lists ({listed.error})."}
+        payload = listed.data if isinstance(listed.data, dict) else {}
+        buckets = [b for b in payload.get("buckets") or [] if isinstance(b, dict)]
+        visible = [b for b in buckets if not b.get("hidden")]
+        hits = [b for b in visible if str(b.get("name") or "").strip().lower() == wanted.lower()]
+        if len(hits) == 1:
+            return hits[0], buckets, None
+        return (
+            None,
+            buckets,
+            {
+                "reason": (
+                    f'More than one list is called "{wanted}".'
+                    if hits
+                    else f'No list is called "{wanted}".'
+                ),
+                "lists": [b.get("name") for b in visible],
+                "instruction": (
+                    "Ask the user which list they mean, then call again with its exact name."
+                ),
+            },
+        )
+
+    def _view(self, task: dict[str, Any], buckets: list[dict[str, Any]]) -> dict[str, Any]:
+        """The fields ``update_task`` can change, as its answer shows them."""
+        names = {b.get("id"): b.get("name") for b in buckets}
+        bucket_id = task.get("bucket_id")
+        reminder = task.get("reminder_at")
+        tz = self.settings.tz
+        return {
+            "title": task.get("title"),
+            "notes": str(task.get("notes") or ""),
+            "due": due_text(task, tz),
+            "reminder": f"{_home_clock(reminder, tz)} ({tz})" if reminder else None,
+            "tags": list(task.get("tags") or []),
+            "quadrant": QUADRANT_NAMES.get(str(task.get("quadrant"))),
+            "estimate": task.get("estimate"),
+            "list": names.get(bucket_id, bucket_id) if bucket_id else None,
+        }
+
+    async def update(
+        self, task_id: str, change: UpdateFields, *, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Edit a task: read it, PATCH only what was asked, read it back.
+
+        Added 2026-12-02 (the worker's ``update_task``, same contract). Every input
+        is checked before any request; a task that cannot be read is never written;
+        a tag must already be in the vocabulary and a list must already exist (the
+        real names come back otherwise). ``due_date`` ``none`` clears the date and the
+        alarm; a date alone is all-day with no alarm, a date and time sets the alarm
+        to that home-clock instant, exactly as ``create_task`` does. Never raises.
+
+        :param task_id: The task's id.
+        :param change: What to change; at least one field.
+        :param now: Override for "now", used only to warn about a time already past.
+        :returns: ``{"outcome": "updated", "task_id", "title_before", "title_after",
+            "changes": {field: {"before", "after"}}, "url", "url_is", "warnings"}``;
+            ``{"outcome": "unchanged", "task_id", "reason", "warnings"}`` when there was
+            nothing to write; ``{"outcome": "not_updated", "task_id", "reason", ...}`` on
+            a definite refusal; ``{"outcome": "unknown", ...}`` when a write may or may
+            not have landed (never resent).
+        """
+
+        def refuse(reason: str, **extra: Any) -> dict[str, Any]:
+            return {"outcome": "not_updated", "task_id": task_id, "reason": reason, **extra}
+
+        if change.notes is not None and not change.notes.strip():
+            return refuse(
+                "notes cannot be blank: that would erase the note. Give the new text, or use "
+                "append_notes to add below it. Nothing was changed."
+            )
+        if not change.supplied():
+            return refuse(
+                "Nothing to change: give at least one of title, notes, append_notes, due_date, "
+                "due_time, add_tags, remove_tags, quadrant, est or list."
+            )
+        if not change.given():
+            return {
+                "outcome": "unchanged",
+                "task_id": task_id,
+                "reason": "Every value given was blank, so nothing was written.",
+                "warnings": [],
+            }
+        body: dict[str, Any] = {}
+        warnings: list[str] = []
+        if change.title is not None:
+            title = one_line(change.title)
+            if not title:
+                return refuse("title cannot be empty.")
+            body["title"] = title
+        if change.notes is not None and change.append_notes is not None:
+            return refuse(
+                "Give notes (replaces the note) or append_notes (adds below it), not both."
+            )
+        day = (change.due_date or "").strip()
+        clock = (change.due_time or "").strip()
+        clear = day.lower() == "none"
+        if clock and not day:
+            return refuse("due_time needs a due_date.")
+        if clock and clear:
+            return refuse('due_time cannot go with due_date "none".')
+        if day and not clear and not is_real_date(day):
+            return refuse(f'due_date "{change.due_date}" is not a real YYYY-MM-DD date or "none".')
+        if clock and not TIME_ONLY.match(clock):
+            return refuse(f'due_time "{change.due_time}" is not HH:MM on a 24-hour clock.')
+        if change.quadrant is not None:
+            if change.quadrant not in TASK_QUADRANT_AXES:
+                return refuse(
+                    f'quadrant "{change.quadrant}" is not one of {", ".join(TASK_QUADRANT_AXES)}.'
+                )
+            body.update(TASK_QUADRANT_AXES[change.quadrant])
+        if change.est is not None:
+            estimate = task_estimate(change.est)
+            if estimate is None:
+                return refuse(f'est "{change.est}" maps to no estimate. Use {ACCEPTED_ESTIMATES}.')
+            body["estimate"] = estimate
+        add = normalize_task_tags(change.add_tags)
+        drop = normalize_task_tags(change.remove_tags)
+        if both := [tag for tag in add if tag in drop]:
+            return refuse(f"A tag cannot be both added and removed: {', '.join(both)}.")
+        wanted = (change.list_name or "").strip()
+        if change.list_name is not None and not wanted:
+            return refuse("list cannot be empty; name an existing list.")
+
+        read = await self.get_task(task_id)
+        if not read.ok:
+            return refuse(read.error)
+        before = read.data if isinstance(read.data, dict) else {}
+
+        if change.notes is not None:
+            body["notes"] = build_task_notes(change.notes)
+        elif extra := build_task_notes(change.append_notes):
+            body["notes"] = _appended(before.get("notes"), extra)
+        if add or drop:
+            have = [str(tag) for tag in before.get("tags") or []]
+            if add:
+                listed = await self.list_tags()
+                if not listed.ok:
+                    return refuse(f"Could not read the tag vocabulary ({listed.error}).")
+                payload = listed.data if isinstance(listed.data, dict) else {}
+                known = {
+                    str(tag["name"]).lower(): str(tag["name"])
+                    for tag in payload.get("tags") or []
+                    if isinstance(tag, dict) and tag.get("name")
+                }
+                if unknown := [tag for tag in add if tag not in known]:
+                    return refuse(
+                        f"Not in the tag vocabulary: {', '.join(unknown)}. Nothing was changed.",
+                        tags=sorted(known.values()),
+                        instruction=(
+                            "Use exact names from this list (list_tags gives them with counts), "
+                            "or ask the user whether to make the tag in the app first."
+                        ),
+                    )
+                add = [known[tag] for tag in add]
+            lowered = {tag.lower() for tag in have}
+            if missing := [tag for tag in drop if tag not in lowered]:
+                warnings.append(f"Not on the task, so not removed: {', '.join(missing)}.")
+            kept = [tag for tag in have if tag.lower() not in drop]
+            body["tags"] = kept + [tag for tag in add if tag.lower() not in lowered]
+        buckets: list[dict[str, Any]] = []
+        if wanted:
+            bucket, buckets, refusal = await self._find_list(wanted)
+            if bucket is None:
+                return refuse(**(refusal or {"reason": f'No list is called "{wanted}".'}))
+            body["bucket_id"] = bucket.get("id")
+        if clear:
+            body.update(due_at=None, due_is_all_day=0, reminder_at=None)
+        elif day and clock:
+            at = home_clock_instant(day, clock, self.settings.tz)
+            body.update(due_at=at, due_is_all_day=0, reminder_at=at)
+            if datetime.fromisoformat(at.replace("Z", "+00:00")) <= (now or datetime.now(UTC)):
+                warnings.append(
+                    "That time has already passed, so no reminder will be pushed. "
+                    "The date is saved anyway."
+                )
+        elif day:
+            body.update(due_at=f"{day}T00:00:00Z", due_is_all_day=1, reminder_at=None)
+            if before.get("reminder_at"):
+                warnings.append(
+                    "A date alone makes the task all-day, so its alarm was cleared. Call again "
+                    "with due_time as well to keep one."
+                )
+
+        if not body:
+            return {
+                "outcome": "unchanged",
+                "task_id": task_id,
+                "reason": "Nothing to write: no change was left after the blank inputs.",
+                "warnings": warnings,
+            }
+        patched, landed = await self._write_once(task_id, body)
+        if landed == "rejected":
+            return refuse(patched.error)
+        if landed == "unknown":
+            return _unknown(task_id, patched)
+        after = await self._read_back(task_id, patched, {**before, **body}, warnings)
+
+        old, new = self._view(before, buckets), self._view(after, buckets)
+        changes = {
+            name: (
+                {"before": _notes_preview(old[name]), "after": _notes_preview(new[name])}
+                if name == "notes"
+                else {"before": old[name], "after": new[name]}
+            )
+            for name in old
+            if old[name] != new[name]
+        }
+        if not changes:
+            warnings.append("Nothing changed: the task already had these values.")
+        title_after = str(after.get("title") or "")
+        bucket_after = after.get("bucket_id")
+        return {
+            "outcome": "updated",
+            "task_id": task_id,
+            "title_before": before.get("title"),
+            "title_after": title_after,
+            "changes": changes,
+            "url": self.view_url(title_after, bucket_after),
+            "url_is": (
+                "the task's list, searched down to this task (the app has no per-task route)"
+                if bucket_after
+                else "every task, searched down to this one (the app has no per-task route)"
+            ),
+            "warnings": warnings,
         }
 
     async def list_lists(self) -> dict[str, Any]:
@@ -976,29 +1463,9 @@ class TaskStoreClient:
         bucket: dict[str, Any] | None = None
         wanted = (fields.list_name or "").strip()
         if wanted:
-            listed = await self.list_buckets()
-            if not listed.ok:
-                return refuse(f"Could not read the lists ({listed.error}).")
-            payload = listed.data if isinstance(listed.data, dict) else {}
-            visible = [
-                b
-                for b in payload.get("buckets") or []
-                if isinstance(b, dict) and not b.get("hidden")
-            ]
-            hits = [
-                b for b in visible if str(b.get("name") or "").strip().lower() == wanted.lower()
-            ]
-            if len(hits) != 1:
-                return refuse(
-                    f'More than one list is called "{wanted}".'
-                    if hits
-                    else f'No list is called "{wanted}".',
-                    lists=[b.get("name") for b in visible],
-                    instruction=(
-                        "Ask the user which list they mean, then call again with its exact name."
-                    ),
-                )
-            bucket = hits[0]
+            bucket, _, refusal = await self._find_list(wanted)
+            if bucket is None:
+                return refuse(**(refusal or {"reason": f'No list is called "{wanted}".'}))
 
         due_at: str | None = None
         reminder_at: str | None = None
@@ -1156,10 +1623,13 @@ __all__ = [
     "Settings",
     "TaskStoreClient",
     "TaskStoreError",
+    "UpdateFields",
+    "due_text",
     "find_parking_lot",
     "form_component",
     "issue_url_of",
     "repo_of",
     "reset_icon_set",
+    "reset_task_lists",
     "view_url",
 ]

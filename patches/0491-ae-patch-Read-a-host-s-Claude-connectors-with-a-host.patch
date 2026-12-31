@@ -1,0 +1,1483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:46:01 -0800
+Subject: [PATCH] [ae-patch] Read a host's Claude connectors with a host probe
+ and an owner-only route
+
+---
+ omnigent/host/ae_claude_connectors.py         | 278 ++++++++++++++++++
+ omnigent/host/connect.py                      |  18 ++
+ omnigent/host/frames.py                       |  88 ++++++
+ omnigent/server/app.py                        |  10 +
+ omnigent/server/host_registry.py              |  14 +
+ .../server/routes/ae_claude_connectors.py     | 123 ++++++++
+ omnigent/server/routes/host_tunnel.py         |   6 +
+ openapi.json                                  | 158 ++++++++++
+ tests/host/test_ae_claude_connectors.py       | 264 +++++++++++++++++
+ tests/host/test_connect.py                    |  29 ++
+ tests/host/test_frames.py                     |  52 ++++
+ .../routes/test_ae_claude_connectors.py       | 173 +++++++++++
+ 12 files changed, 1213 insertions(+)
+ create mode 100644 omnigent/host/ae_claude_connectors.py
+ create mode 100644 omnigent/server/routes/ae_claude_connectors.py
+ create mode 100644 tests/host/test_ae_claude_connectors.py
+ create mode 100644 tests/server/routes/test_ae_claude_connectors.py
+
+diff --git a/omnigent/host/ae_claude_connectors.py b/omnigent/host/ae_claude_connectors.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8631a934fd5e3c6ae2901426a5eef1acf384f17e
+--- /dev/null
++++ b/omnigent/host/ae_claude_connectors.py
+@@ -0,0 +1,278 @@
++"""Which connectors Claude on this host can reach, read with no chat open.
++
++A throwaway ``claude`` answers ``mcp_status`` over the stream-json control
++protocol, as a running session does (``runner/ae_context_usage.py``). No user
++turn is ever sent. Everything Claude says (the ``initialize`` answer names the
++account's email, organisation and plan; each server row carries its config)
++stays in this process: only the fields :func:`sanitize` names leave it.
++
++No value from a request reaches argv, the environment or the working folder.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import os
++import shutil
++import time
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any, TypedDict
++
++from omnigent.inner._proc import remember_process_group, spawn_kwargs
++from omnigent.inner._subprocess_lifecycle import terminate_subprocess
++from omnigent.runner.identity import strip_runner_auth_secrets
++
++PROBE_TIMEOUT_SECONDS = 25.0
++PROBE_CACHE_SECONDS = 300.0
++REFRESH_FLOOR_SECONDS = 30.0
++POLL_SECONDS = 0.5
++# Claude lists servers a moment after ``initialize``; do not trust an early list.
++MIN_POLLS = 4
++MAX_ROWS = 200
++MAX_NAME = 120
++_LINE_LIMIT = 8 * 1024 * 1024
++_ARGS = (
++    "-p",
++    "--no-session-persistence",
++    "--input-format",
++    "stream-json",
++    "--output-format",
++    "stream-json",
++    "--verbose",
++    "--settings",
++    '{"disableAllHooks": true}',
++)
++_SESSION_ENV_VARS = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")
++
++
++class ClaudeConnectorsResult(TypedDict):
++    account: dict[str, str]
++    state: str
++    checked_at: str
++    account_connectors_readable: bool
++    connectors: list[dict[str, str]]
++    truncated: bool
++
++
++def sanitize(servers: list[Any]) -> tuple[list[dict[str, str]], bool]:
++    """Reduce Claude's server rows to name, source and status."""
++    rows: list[dict[str, str]] = []
++    for server in servers:
++        if not isinstance(server, dict) or server.get("status") == "disabled":
++            continue
++        raw = server.get("name")
++        if not isinstance(raw, str):
++            continue
++        name = "".join(c for c in raw if c.isprintable())[:MAX_NAME]
++        if not name:
++            continue
++        status = server.get("status")
++        rows.append(
++            {
++                "name": name,
++                "source": "claude_account"
++                if server.get("scope") == "claudeai"
++                else "this_machine",
++                "status": "connected"
++                if status == "connected"
++                else "needs_sign_in"
++                if status == "needs-auth"
++                else "failed",
++            }
++        )
++    return rows[:MAX_ROWS], len(rows) > MAX_ROWS
++
++
++def _cwd() -> Path:
++    """The probe's own empty folder, so no project's servers or settings apply."""
++    cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
++    path = cache / "omnigent" / "ae-claude-connectors"
++    path.mkdir(parents=True, exist_ok=True, mode=0o700)
++    return path
++
++
++def _child_env(account_env: dict[str, str]) -> dict[str, str]:
++    env = {
++        key: value
++        for key, value in strip_runner_auth_secrets(dict(os.environ)).items()
++        if key not in _SESSION_ENV_VARS and not key.startswith(("CLAUDE_CODE_", "OMNIGENT_"))
++    }
++    env.update(account_env)
++    return env
++
++
++def _signed_out(account: object) -> bool:
++    """Claude 2.1.333 signed out answers ``tokenSource: "none"`` and no key source."""
++    if not isinstance(account, dict) or not account:
++        return True
++    return account.get("tokenSource") == "none" and account.get("apiKeySource") in (None, "none")
++
++
++async def _ask_claude(binary: str, env: dict[str, str]) -> tuple[bool, list[Any]]:
++    """Return ``(signed_in, server rows)`` from one throwaway ``claude``."""
++    process = await asyncio.create_subprocess_exec(
++        binary,
++        *_ARGS,
++        cwd=_cwd(),
++        env=env,
++        stdin=asyncio.subprocess.PIPE,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.DEVNULL,
++        limit=_LINE_LIMIT,
++        **spawn_kwargs(),
++    )
++    remember_process_group(process)
++    sequence = 0
++
++    async def request(subtype: str) -> dict[str, Any]:
++        nonlocal sequence
++        assert process.stdin is not None and process.stdout is not None
++        sequence += 1
++        request_id = str(sequence)
++        message = {
++            "type": "control_request",
++            "request_id": request_id,
++            "request": {"subtype": subtype},
++        }
++        process.stdin.write((json.dumps(message) + "\n").encode())
++        await process.stdin.drain()
++        while line := await process.stdout.readline():
++            try:
++                reply = json.loads(line)
++            except ValueError:
++                continue
++            response = reply.get("response") if isinstance(reply, dict) else None
++            if (
++                not isinstance(response, dict)
++                or reply.get("type") != "control_response"
++                or response.get("request_id") != request_id
++            ):
++                continue
++            body = response.get("response")
++            if response.get("subtype") != "success" or not isinstance(body, dict):
++                raise ValueError("Claude refused a control request")
++            return body
++        raise ValueError("Claude stopped early")
++
++    servers: list[Any] = []
++    try:
++        # The deadline also covers a server that never leaves "pending": what
++        # was last listed is reported, with that server as failed.
++        try:
++            async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
++                account = (await request("initialize")).get("account")
++                if _signed_out(account):
++                    return False, []
++                polls = 0
++                while True:
++                    await asyncio.sleep(POLL_SECONDS)
++                    listed = (await request("mcp_status")).get("mcpServers")
++                    if not isinstance(listed, list):
++                        raise ValueError("Claude sent no server list")
++                    servers = listed
++                    polls += 1
++                    if (
++                        polls >= MIN_POLLS
++                        and servers
++                        and not any(
++                            isinstance(s, dict) and s.get("status") in ("pending", "connecting")
++                            for s in servers
++                        )
++                    ):
++                        break
++                    # A host with no servers at all never lists one.
++                    if polls >= MIN_POLLS * 3 and not servers:
++                        break
++        except TimeoutError:
++            if not servers:
++                raise
++        return True, servers
++    finally:
++        remember_process_group(process)
++        await terminate_subprocess(
++            process, label="Claude connectors probe", terminate_timeout=0.5, kill_timeout=0.5
++        )
++
++
++def _account() -> tuple[str, dict[str, str]]:
++    """The host's active Claude account name (``""``: the CLI login) and its label."""
++    from omnigent.onboarding import claude_accounts
++
++    name = claude_accounts._read()["active"] or ""
++    if not name:
++        return "", {"label": "Claude Code login", "kind": "cli_login"}
++    return name, {"label": claude_accounts.account_label(name)[:MAX_NAME], "kind": "token"}
++
++
++def _account_env() -> dict[str, str]:
++    from omnigent.onboarding.claude_accounts import account_env_for_launch
++
++    # The token, if any, goes into the child's environment and nowhere else.
++    env = account_env_for_launch(dict(os.environ), account_name=None)
++    if env and not env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
++        raise RuntimeError("the account has no token")
++    return env
++
++
++class HostClaudeConnectors:
++    """One probe at a time per host, with a short cache per account."""
++
++    def __init__(self) -> None:
++        self._flight: tuple[str, asyncio.Task[ClaudeConnectorsResult]] | None = None
++        self._cache: dict[str, tuple[float, ClaudeConnectorsResult]] = {}
++
++    def _cached(self, name: str, max_age: float) -> ClaudeConnectorsResult | None:
++        entry = self._cache.get(name)
++        if entry is None or time.monotonic() - entry[0] >= max_age:
++            return None
++        return entry[1]
++
++    async def probe(self, *, refresh: bool = False) -> ClaudeConnectorsResult:
++        """Return the connectors list; raise when Claude could not be asked."""
++        name, account = await asyncio.to_thread(_account)
++        max_age = REFRESH_FLOOR_SECONDS if refresh else PROBE_CACHE_SECONDS
++        while True:
++            if cached := self._cached(name, max_age):
++                return cached
++            if self._flight is None or self._flight[1].done():
++                self._flight = (name, asyncio.create_task(self._read_and_cache(name, account)))
++            flying, task = self._flight
++            if flying == name:
++                # A caller that joins gets the same answer, or the same failure.
++                return await asyncio.shield(task)
++            await asyncio.wait([task])
++
++    async def _read_and_cache(self, name: str, account: dict[str, str]) -> ClaudeConnectorsResult:
++        result = await self._read_once(account)
++        self._cache[name] = (time.monotonic(), result)
++        return result
++
++    async def _read_once(self, account: dict[str, str]) -> ClaudeConnectorsResult:
++        state, signed_in, servers = "ok", False, []
++        env: dict[str, str] | None = None
++        with contextlib.suppress(Exception):  # an account error never leaves the host
++            env = await asyncio.to_thread(_account_env)
++        if env is None:
++            state = "account_unavailable"
++        else:
++            binary = os.environ.get("OMNIGENT_CLAUDE_PATH") or shutil.which("claude")
++            if not binary:
++                raise FileNotFoundError("claude is not installed")
++            signed_in, servers = await _ask_claude(binary, _child_env(env))
++            if not signed_in:
++                state = "not_signed_in"
++        rows, truncated = sanitize(servers)
++        return {
++            "account": account,
++            "state": state,
++            "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
++            "account_connectors_readable": not (
++                account["kind"] == "token"
++                and not any(row["source"] == "claude_account" for row in rows)
++            ),
++            "connectors": rows,
++            "truncated": truncated,
++        }
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index ec4955db35c121923b534e5800e2645d70918832..89d7220069870285eb93eb69f8a6276ba603ea25 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -62,6 +62,8 @@ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+     HOST_CAPABILITIES,
+     WORKSPACE_MISSING_ERROR_CODE,
++    HostAeClaudeConnectorsFrame,
++    HostAeClaudeConnectorsResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirFrame,
+     HostCreateDirResultFrame,
+@@ -1189,6 +1191,9 @@ class HostProcess:
+         from omnigent.host.mcp_tools import HostMcpTools
+ 
+         self._mcp_tools = HostMcpTools()
++        from omnigent.host.ae_claude_connectors import HostClaudeConnectors
++
++        self._ae_claude_connectors = HostClaudeConnectors()
+         # Retain the host's refreshable auth context after the first tunnel
+         # handshake so runner launches can reuse its warm bearer. Failed or
+         # unavailable resolution is not latched, allowing a later reconnect
+@@ -3439,6 +3444,17 @@ class HostProcess:
+             )
+         return HostMcpToolsResultFrame(request_id=frame.request_id, status="ok", **result)
+ 
++    async def _handle_ae_claude_connectors(
++        self, frame: HostAeClaudeConnectorsFrame
++    ) -> HostAeClaudeConnectorsResultFrame:
++        try:
++            result = await self._ae_claude_connectors.probe(refresh=frame.refresh)
++        except Exception:  # noqa: BLE001 — only a fixed status leaves the host
++            return HostAeClaudeConnectorsResultFrame(request_id=frame.request_id, status="failed")
++        return HostAeClaudeConnectorsResultFrame(
++            request_id=frame.request_id, status="ok", **result
++        )
++
+     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
+         """Read the bound session bundle using this host's existing credentials."""
+         from urllib.parse import quote
+@@ -5017,6 +5033,8 @@ class HostProcess:
+         elif isinstance(frame, HostMcpToolsFrame):
+             tools_result = await self._handle_mcp_tools(frame)
+             await ws.send(encode_host_frame(tools_result))
++        elif isinstance(frame, HostAeClaudeConnectorsFrame):
++            await ws.send(encode_host_frame(await self._handle_ae_claude_connectors(frame)))
+         elif isinstance(frame, HostHarnessStartupFrame):
+             startup_result = await asyncio.to_thread(self._handle_harness_startup, frame)
+             await ws.send(encode_host_frame(startup_result))
+diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
+index 06893a94d3b9e83eb0599952734c8f3f23f0289a..0361f14abba853b92f5d0a0c1d9e1d8e1e467d52 100644
+--- a/omnigent/host/frames.py
++++ b/omnigent/host/frames.py
+@@ -58,6 +58,7 @@ CAP_HARNESS_STARTUP = "harness_startup"
+ CAP_PLUGINS = "plugins"
+ CAP_SKILL_CONTENT = "skill_content"
+ CAP_MCP_TOOLS = "mcp_tools"
++CAP_AE_CLAUDE_CONNECTORS = "ae_claude_connectors"
+ 
+ # Every capability THIS build supports; reported verbatim in the hello frame.
+ HOST_CAPABILITIES: list[str] = [
+@@ -66,6 +67,7 @@ HOST_CAPABILITIES: list[str] = [
+     CAP_PLUGINS,
+     CAP_SKILL_CONTENT,
+     CAP_MCP_TOOLS,
++    CAP_AE_CLAUDE_CONNECTORS,
+     CAP_MCP_INVENTORY,
+     CAP_HARNESS_STARTUP,
+ ]
+@@ -159,6 +161,8 @@ class HostFrameKind(str, Enum):
+     SKILL_CONTENT_RESULT = "host.skill_content_result"
+     MCP_TOOLS = "host.mcp_tools"
+     MCP_TOOLS_RESULT = "host.mcp_tools_result"
++    AE_CLAUDE_CONNECTORS = "host.ae_claude_connectors"
++    AE_CLAUDE_CONNECTORS_RESULT = "host.ae_claude_connectors_result"
+     HARNESS_STARTUP = "host.harness_startup"
+     HARNESS_STARTUP_RESULT = "host.harness_startup_result"
+     MCP_SERVERS = "host.mcp_servers"
+@@ -1136,6 +1140,28 @@ class HostMcpToolsResultFrame:
+     error: str | None = None
+ 
+ 
++@dataclass
++class HostAeClaudeConnectorsFrame:
++    """Server → host: ask Claude which connectors it can reach, only on demand."""
++
++    request_id: str
++    refresh: bool = False
++
++
++@dataclass
++class HostAeClaudeConnectorsResultFrame:
++    """Host → server: connector names, sources and statuses, without config."""
++
++    request_id: str
++    status: str
++    account: dict[str, str] = field(default_factory=dict)
++    state: str = "account_unavailable"
++    checked_at: str = ""
++    account_connectors_readable: bool = False
++    connectors: list[dict[str, str]] = field(default_factory=list)
++    truncated: bool = False
++
++
+ @dataclass
+ class HostImportedLocalSession:
+     """One local transcript the host read, normalized for import.
+@@ -1302,6 +1328,8 @@ HostFrame = (
+     | HostSkillContentResultFrame
+     | HostMcpToolsFrame
+     | HostMcpToolsResultFrame
++    | HostAeClaudeConnectorsFrame
++    | HostAeClaudeConnectorsResultFrame
+     | HostHarnessStartupFrame
+     | HostHarnessStartupResultFrame
+     | HostMcpServersFrame
+@@ -1779,6 +1807,28 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "error": frame.error,
+             }
+         )
++    if isinstance(frame, HostAeClaudeConnectorsFrame):
++        return _encode_payload(
++            {
++                "kind": HostFrameKind.AE_CLAUDE_CONNECTORS.value,
++                "request_id": frame.request_id,
++                "refresh": frame.refresh,
++            }
++        )
++    if isinstance(frame, HostAeClaudeConnectorsResultFrame):
++        return _encode_payload(
++            {
++                "kind": HostFrameKind.AE_CLAUDE_CONNECTORS_RESULT.value,
++                "request_id": frame.request_id,
++                "status": frame.status,
++                "account": frame.account,
++                "state": frame.state,
++                "checked_at": frame.checked_at,
++                "account_connectors_readable": frame.account_connectors_readable,
++                "connectors": frame.connectors,
++                "truncated": frame.truncated,
++            }
++        )
+     if isinstance(frame, HostHarnessStartupFrame):
+         return _encode_payload(
+             {
+@@ -2220,6 +2270,13 @@ def _decode_known_host_frame(
+             )
+         case HostFrameKind.MCP_TOOLS_RESULT:
+             return _decode_mcp_tools_result(msg)
++        case HostFrameKind.AE_CLAUDE_CONNECTORS:
++            return HostAeClaudeConnectorsFrame(
++                request_id=_required_str(msg, "request_id"),
++                refresh=_required_bool(msg, "refresh"),
++            )
++        case HostFrameKind.AE_CLAUDE_CONNECTORS_RESULT:
++            return _decode_ae_claude_connectors_result(msg)
+         case HostFrameKind.IMPORT_LOCAL:
+             return _decode_import_local(msg)
+         case HostFrameKind.IMPORT_LOCAL_BY_ID:
+@@ -2941,6 +2998,37 @@ def _decode_mcp_tools_result(msg: _JsonObject) -> HostMcpToolsResultFrame:
+         )
+ 
+ 
++def _decode_ae_claude_connectors_result(msg: _JsonObject) -> HostAeClaudeConnectorsResultFrame:
++    request_id = _required_str(msg, "request_id")
++    try:
++        status = _required_str(msg, "status")
++        if status != "ok":
++            return HostAeClaudeConnectorsResultFrame(request_id=request_id, status=status)
++        account = msg.get("account")
++        raw = msg.get("connectors")
++        if not isinstance(account, dict) or not isinstance(raw, list) or len(raw) > 200:
++            raise ValueError("invalid connector list")
++        connectors: list[dict[str, str]] = []
++        for row in raw:
++            if not isinstance(row, dict):
++                raise ValueError("invalid connector")
++            connectors.append(
++                {key: _required_str(row, key) for key in ("name", "source", "status")}
++            )
++        return HostAeClaudeConnectorsResultFrame(
++            request_id=request_id,
++            status=status,
++            account={key: _required_str(account, key) for key in ("label", "kind")},
++            state=_required_str(msg, "state"),
++            checked_at=_required_str(msg, "checked_at"),
++            account_connectors_readable=_required_bool(msg, "account_connectors_readable"),
++            connectors=connectors,
++            truncated=_required_bool(msg, "truncated"),
++        )
++    except ValueError:
++        return HostAeClaudeConnectorsResultFrame(request_id=request_id, status="failed")
++
++
+ def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
+     """Decode a host.import_local frame."""
+     return HostImportLocalFrame(
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index cf72d7cd7adebab3240f9c9e477571bd151fb4e5..6c88e6b9e90df71301f0eb6ce88a63552fd636a8 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -3908,6 +3908,9 @@ def create_app(
+     # not enabled (host connects get 404), rather than silently broken.
+     if host_store is not None:
+         from omnigent.server.host_connect_observers import notify_host_connected
++        from omnigent.server.routes.ae_claude_connectors import (
++            create_ae_claude_connectors_router,
++        )
+         from omnigent.server.routes.harness_startup import create_harness_startup_router
+         from omnigent.server.routes.host_tunnel import create_host_tunnel_router
+         from omnigent.server.routes.hosts import create_hosts_router
+@@ -3985,6 +3988,13 @@ def create_app(
+             prefix="/v1",
+             tags=["hosts"],
+         )
++        app.include_router(
++            create_ae_claude_connectors_router(
++                host_registry, host_store, auth_provider=auth_provider
++            ),
++            prefix="/v1",
++            tags=["hosts"],
++        )
+         app.include_router(
+             create_mcp_servers_router(host_registry, host_store, auth_provider=auth_provider),
+             prefix="/v1",
+diff --git a/omnigent/server/host_registry.py b/omnigent/server/host_registry.py
+index 0658c5eaea7580ff82ce615b501b9f01d8e36e40..bc323d824838f0c8f875873ab92f7f8aab0b685f 100644
+--- a/omnigent/server/host_registry.py
++++ b/omnigent/server/host_registry.py
+@@ -40,6 +40,7 @@ from omnigent.db.account_authority import (
+ from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
+ from omnigent.host.frames import (
+     CAP_CODEX_SIDE_CHAT,
++    HostAeClaudeConnectorsResultFrame,
+     HostHelloFrame,
+     HostMcpServersResultFrame,
+     HostMcpToolsResultFrame,
+@@ -143,6 +144,14 @@ def _fail_pending_mcp_tools(conn: HostConnection) -> None:
+             future.set_exception(ConnectionError("host disconnected"))
+ 
+ 
++def _fail_pending_ae_claude_connectors(conn: HostConnection) -> None:
++    """Settle connector reads immediately when their host connection disappears."""
++    while conn.pending_ae_claude_connectors:
++        _request_id, future = conn.pending_ae_claude_connectors.popitem()
++        if not future.done():
++            future.set_exception(ConnectionError("host disconnected"))
++
++
+ def _fail_pending_inventory(pending: dict[str, asyncio.Future[Any]], host_id: str) -> None:
+     """Fail inventory waiters on their owner loops and clear the retired map."""
+     try:
+@@ -483,6 +492,9 @@ class HostConnection:
+     pending_mcp_tools: dict[str, asyncio.Future[HostMcpToolsResultFrame]] = field(
+         default_factory=dict
+     )
++    pending_ae_claude_connectors: dict[str, asyncio.Future[HostAeClaudeConnectorsResultFrame]] = (
++        field(default_factory=dict)
++    )
+     pending_mcp_servers: dict[str, asyncio.Future[HostMcpServersResultFrame]] = field(
+         default_factory=dict,
+     )
+@@ -587,6 +599,7 @@ class HostRegistry:
+                 _fail_pending_plugins(old)
+                 _fail_pending_skill_content(old)
+                 _fail_pending_mcp_tools(old)
++                _fail_pending_ae_claude_connectors(old)
+                 _fail_pending_skills(old)
+                 _fail_pending_mcp_servers(old)
+             self._hosts[key] = conn
+@@ -635,6 +648,7 @@ class HostRegistry:
+         _fail_pending_plugins(removed)
+         _fail_pending_skill_content(removed)
+         _fail_pending_mcp_tools(removed)
++        _fail_pending_ae_claude_connectors(removed)
+         _fail_pending_skills(removed)
+         _fail_pending_mcp_servers(removed)
+         return True
+diff --git a/omnigent/server/routes/ae_claude_connectors.py b/omnigent/server/routes/ae_claude_connectors.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..718880742951dec701fefc78dff2df0ae8466ab1
+--- /dev/null
++++ b/omnigent/server/routes/ae_claude_connectors.py
+@@ -0,0 +1,123 @@
++"""Owner-only read of the connectors Claude can reach on a connected host."""
++
++from __future__ import annotations
++
++import asyncio
++import secrets
++from datetime import datetime
++from typing import Literal
++
++from fastapi import APIRouter, HTTPException, Request
++from pydantic import BaseModel, ConfigDict, Field, ValidationError
++
++from omnigent.host.frames import (
++    CAP_AE_CLAUDE_CONNECTORS,
++    HostAeClaudeConnectorsFrame,
++    HostAeClaudeConnectorsResultFrame,
++    encode_host_frame,
++)
++from omnigent.server.auth import AuthProvider
++from omnigent.server.host_registry import HostConnection, HostRegistry
++from omnigent.server.routes._auth_helpers import require_user
++from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
++from omnigent.stores.host_store import HostStore
++
++# Longer than the host's own 25 s probe deadline.
++_TIMEOUT_S = 35.0
++
++
++class ClaudeConnectorAccount(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    label: str = Field(max_length=120)
++    kind: Literal["cli_login", "token"]
++
++
++class ClaudeConnector(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    name: str = Field(max_length=120)
++    source: Literal["claude_account", "this_machine"]
++    status: Literal["connected", "needs_sign_in", "failed"]
++
++
++class ClaudeConnectorsResponse(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    account: ClaudeConnectorAccount
++    state: Literal["ok", "not_signed_in", "account_unavailable"]
++    checked_at: str = Field(max_length=40)
++    account_connectors_readable: bool
++    connectors: list[ClaudeConnector] = Field(max_length=200)
++    truncated: bool
++
++
++def create_ae_claude_connectors_router(
++    host_registry: HostRegistry,
++    host_store: HostStore,
++    *,
++    auth_provider: AuthProvider | None = None,
++) -> APIRouter:
++    router = APIRouter()
++
++    @router.get("/hosts/{host_id}/claude-connectors")
++    async def get_claude_connectors(
++        request: Request, host_id: str, refresh: bool = False
++    ) -> ClaudeConnectorsResponse:
++        user_id = require_user(request, auth_provider)
++        host = await asyncio.to_thread(
++            resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
++        )
++        conn = host_registry.get(host_id)
++        if conn is None:
++            raise host_absent_error(host)
++        if CAP_AE_CLAUDE_CONNECTORS not in conn.hello.capabilities:
++            raise HTTPException(status_code=501, detail="update the host to list connectors")
++        result = await _ask_host(host_registry, conn, refresh)
++        if result.status != "ok":
++            raise HTTPException(status_code=502, detail="host connectors lookup failed")
++        try:
++            datetime.fromisoformat(result.checked_at)
++            return ClaudeConnectorsResponse.model_validate(
++                {
++                    "account": result.account,
++                    "state": result.state,
++                    "checked_at": result.checked_at,
++                    "account_connectors_readable": result.account_connectors_readable,
++                    "connectors": result.connectors,
++                    "truncated": result.truncated,
++                }
++            )
++        except (ValidationError, ValueError):
++            raise HTTPException(
++                status_code=502, detail="host sent a malformed connectors reply"
++            ) from None
++
++    return router
++
++
++async def _ask_host(
++    host_registry: HostRegistry, conn: HostConnection, refresh: bool
++) -> HostAeClaudeConnectorsResultFrame:
++    """Ask over the host tunnel, with bounded waiting and cleanup."""
++    request_id = secrets.token_hex(8)
++    future: asyncio.Future[HostAeClaudeConnectorsResultFrame] = (
++        asyncio.get_running_loop().create_future()
++    )
++    conn.pending_ae_claude_connectors[request_id] = future
++    try:
++        host_registry.send_text(
++            conn,
++            encode_host_frame(HostAeClaudeConnectorsFrame(request_id=request_id, refresh=refresh)),
++        )
++        return await asyncio.wait_for(future, timeout=_TIMEOUT_S)
++    except ConnectionError as exc:
++        raise HTTPException(
++            status_code=502, detail=f"host '{conn.host_id}' connection lost"
++        ) from exc
++    except TimeoutError as exc:
++        raise HTTPException(
++            status_code=504,
++            detail=(
++                f"host '{conn.host_id}' did not report its connectors within {_TIMEOUT_S:.0f}s"
++            ),
++        ) from exc
++    finally:
++        conn.pending_ae_claude_connectors.pop(request_id, None)
+diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
+index 067b8bf29f7d9ba7f2e5c1457e7a77fff2e3fa59..651712b7e5024b8483ef8d3c4ddf2244dd34ed16 100644
+--- a/omnigent/server/routes/host_tunnel.py
++++ b/omnigent/server/routes/host_tunnel.py
+@@ -32,6 +32,7 @@ from omnigent.debug_logging import debug_event, set_current_user_id
+ from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
+ from omnigent.host.frames import (
+     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
++    HostAeClaudeConnectorsResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirResultFrame,
+     HostCreateWorktreeResultFrame,
+@@ -905,6 +906,11 @@ async def _receive_loop(
+             if tools_future is not None and not tools_future.done():
+                 tools_future.set_result(frame)
+             continue
++        if isinstance(frame, HostAeClaudeConnectorsResultFrame):
++            connectors_future = conn.pending_ae_claude_connectors.pop(frame.request_id, None)
++            if connectors_future is not None and not connectors_future.done():
++                connectors_future.set_result(frame)
++            continue
+         if isinstance(frame, HostImportLocalSessionFrame):
+             queue = conn.pending_import_local.get(frame.request_id)
+             if queue is not None:
+diff --git a/openapi.json b/openapi.json
+index 6890cc614dd4912b2abfa4d8d4872eb77c7dc07f..d3b1b30e6fb4969153d4c5fef3defc425df337cb 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -877,6 +877,112 @@
+         "title": "ChildSessionSummary",
+         "type": "object"
+       },
++      "ClaudeConnector": {
++        "additionalProperties": false,
++        "properties": {
++          "name": {
++            "maxLength": 120,
++            "title": "Name",
++            "type": "string"
++          },
++          "source": {
++            "enum": [
++              "claude_account",
++              "this_machine"
++            ],
++            "title": "Source",
++            "type": "string"
++          },
++          "status": {
++            "enum": [
++              "connected",
++              "needs_sign_in",
++              "failed"
++            ],
++            "title": "Status",
++            "type": "string"
++          }
++        },
++        "required": [
++          "name",
++          "source",
++          "status"
++        ],
++        "title": "ClaudeConnector",
++        "type": "object"
++      },
++      "ClaudeConnectorAccount": {
++        "additionalProperties": false,
++        "properties": {
++          "kind": {
++            "enum": [
++              "cli_login",
++              "token"
++            ],
++            "title": "Kind",
++            "type": "string"
++          },
++          "label": {
++            "maxLength": 120,
++            "title": "Label",
++            "type": "string"
++          }
++        },
++        "required": [
++          "label",
++          "kind"
++        ],
++        "title": "ClaudeConnectorAccount",
++        "type": "object"
++      },
++      "ClaudeConnectorsResponse": {
++        "additionalProperties": false,
++        "properties": {
++          "account": {
++            "$ref": "#/components/schemas/ClaudeConnectorAccount"
++          },
++          "account_connectors_readable": {
++            "title": "Account Connectors Readable",
++            "type": "boolean"
++          },
++          "checked_at": {
++            "maxLength": 40,
++            "title": "Checked At",
++            "type": "string"
++          },
++          "connectors": {
++            "items": {
++              "$ref": "#/components/schemas/ClaudeConnector"
++            },
++            "maxItems": 200,
++            "title": "Connectors",
++            "type": "array"
++          },
++          "state": {
++            "enum": [
++              "ok",
++              "not_signed_in",
++              "account_unavailable"
++            ],
++            "title": "State",
++            "type": "string"
++          },
++          "truncated": {
++            "title": "Truncated",
++            "type": "boolean"
++          }
++        },
++        "required": [
++          "account",
++          "state",
++          "checked_at",
++          "account_connectors_readable",
++          "connectors",
++          "truncated"
++        ],
++        "title": "ClaudeConnectorsResponse",
++        "type": "object"
++      },
+       "ClearCodexGoalResponse": {
+         "description": "Response body for `DELETE /v1/sessions/{id}/codex_goal`.",
+         "properties": {
+@@ -10698,6 +10804,58 @@
+         ]
+       }
+     },
++    "/v1/hosts/{host_id}/claude-connectors": {
++      "get": {
++        "operationId": "get_claude_connectors_v1_hosts__host_id__claude_connectors_get",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "host_id",
++            "required": true,
++            "schema": {
++              "title": "Host Id",
++              "type": "string"
++            }
++          },
++          {
++            "in": "query",
++            "name": "refresh",
++            "required": false,
++            "schema": {
++              "default": false,
++              "title": "Refresh",
++              "type": "boolean"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/ClaudeConnectorsResponse"
++                }
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Get Claude Connectors",
++        "tags": [
++          "hosts"
++        ]
++      }
++    },
+     "/v1/hosts/{host_id}/credentials/detected": {
+       "get": {
+         "description": "List adoptable credentials already present on a connected host.\n\nBacks the setup dialog's \"adopt an existing credential\" affordance: the\nhost reports which UI-auth-family credentials it already has as\nNON-secret descriptors (family + source label + env var name), so the UI\ncan offer a one-click \"Use it\". Owner-scoped and flag-gated like the\ncredential-write route (404 when disabled). Never returns a secret value.\n\n**Returns:** `{\"object\": \"detected_credentials\", \"credentials\": [...]}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 when disabled or host unknown, 403 when not the owner, 409 when offline or the host daemon is too old to detect credentials, 502/504 on host failure/timeout.",
+diff --git a/tests/host/test_ae_claude_connectors.py b/tests/host/test_ae_claude_connectors.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f2857739eaadc3821da7e561f6302407511e44f
+--- /dev/null
++++ b/tests/host/test_ae_claude_connectors.py
+@@ -0,0 +1,264 @@
++"""The connectors probe names, sources and statuses only, from a throwaway claude."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import os
++import sys
++from pathlib import Path
++
++import pytest
++
++from omnigent.host import ae_claude_connectors as probe_module
++from omnigent.host.ae_claude_connectors import HostClaudeConnectors, sanitize
++
++pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake claude needs a shebang")
++
++_TOKEN = "made-up-token-value"
++_SERVERS = [
++    {
++        "name": "claude.ai example",
++        "status": "needs-auth",
++        "scope": "claudeai",
++        "config": {"url": "https://example.invalid/private"},
++        "error": "private error",
++    },
++    {"name": "local-docs", "status": "connected", "scope": "user", "tools": [{"name": "x"}]},
++]
++_FAKE = """#!{python}
++import json, os, subprocess, sys, time
++from pathlib import Path
++out = Path({out!r})
++mode = json.loads((out / "mode.json").read_text())
++with (out / "runs.jsonl").open("a") as runs:
++    runs.write(json.dumps({{"argv": sys.argv[1:], "env": sorted(os.environ),
++        "token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"), "cwd": os.getcwd()}}) + "\\n")
++if mode.get("hang"):
++    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
++    (out / "child.pid").write_text(str(child.pid))
++    time.sleep(60)
++for line in sys.stdin:
++    message = json.loads(line)
++    subtype = message["request"]["subtype"]
++    if subtype == "initialize":
++        body = {{"account": mode["account"]}}
++    else:
++        body = {{"mcpServers": mode["servers"]}}
++    print(json.dumps({{"type": "system", "subtype": "noise"}}))
++    print(json.dumps({{"type": "control_response", "response": {{"subtype": "success",
++        "request_id": message["request_id"], "response": body}}}}), flush=True)
++"""
++
++
++class _Fake:
++    def __init__(self, root: Path) -> None:
++        self.root = root
++        self.active = ""
++        self.set()
++
++    def set(self, **mode: object) -> None:
++        mode.setdefault("account", {"email": "someone@example.invalid", "tokenSource": "oauth"})
++        mode.setdefault("servers", _SERVERS)
++        (self.root / "mode.json").write_text(json.dumps(mode))
++
++    def runs(self) -> list[dict]:
++        path = self.root / "runs.jsonl"
++        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
++
++
++@pytest.fixture
++def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Fake:
++    script = tmp_path / "claude"
++    script.write_text(_FAKE.format(python=sys.executable, out=str(tmp_path)))
++    script.chmod(0o755)
++    state = _Fake(tmp_path)
++    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(script))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    monkeypatch.setenv("CLAUDECODE", "1")
++    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "inherited")
++    monkeypatch.setattr(probe_module, "POLL_SECONDS", 0.01)
++
++    def account() -> tuple[str, dict[str, str]]:
++        kind = "token" if state.active else "cli_login"
++        return state.active, {"label": state.active or "Claude Code login", "kind": kind}
++
++    monkeypatch.setattr(probe_module, "_account", account)
++    monkeypatch.setattr(
++        probe_module,
++        "_account_env",
++        lambda: {"CLAUDE_CODE_OAUTH_TOKEN": _TOKEN} if state.active else {},
++    )
++    return state
++
++
++def test_sanitize_maps_statuses_and_drops_everything_else() -> None:
++    statuses = ["connected", "needs-auth", "failed", "pending", "something-new", None]
++    rows, truncated = sanitize(
++        [{"name": f"s{i}", "status": s, "url": "private"} for i, s in enumerate(statuses)]
++        + [{"name": "off", "status": "disabled"}, {"name": 4}, {"name": "\x00\n"}, "junk"]
++    )
++    assert [r["status"] for r in rows] == [
++        "connected",
++        "needs_sign_in",
++        "failed",
++        "failed",
++        "failed",
++        "failed",
++    ]
++    assert all(set(r) == {"name", "source", "status"} for r in rows)
++    assert not truncated
++
++
++def test_sanitize_sources_and_caps() -> None:
++    rows, _ = sanitize(
++        [
++            {"name": "a\x1b" + "b" * 200, "status": "connected", "scope": "claudeai"},
++            {"name": "c", "status": "connected", "scope": "user"},
++        ]
++    )
++    assert rows[0]["name"] == "a" + "b" * 119
++    assert [r["source"] for r in rows] == ["claude_account", "this_machine"]
++    many = [{"name": str(i), "status": "connected"} for i in range(201)]
++    assert len(sanitize(many)[0]) == 200
++    assert sanitize(many)[1]
++    assert not sanitize(many[:200])[1]
++
++
++async def test_probe_uses_fixed_argv_and_a_clean_environment(fake: _Fake) -> None:
++    result = await HostClaudeConnectors().probe()
++    assert result["state"] == "ok"
++    assert result["connectors"] == [
++        {"name": "claude.ai example", "source": "claude_account", "status": "needs_sign_in"},
++        {"name": "local-docs", "source": "this_machine", "status": "connected"},
++    ]
++    assert "private" not in json.dumps(result)
++    assert "example.invalid" not in json.dumps(result)
++    (run,) = fake.runs()
++    assert run["argv"] == list(probe_module._ARGS)
++    assert "CLAUDECODE" not in run["env"]
++    assert "CLAUDE_CODE_SESSION_ID" not in run["env"]
++    assert "OMNIGENT_CLAUDE_PATH" not in run["env"]
++    assert Path(run["cwd"]) == fake.root / "cache" / "omnigent" / "ae-claude-connectors"
++    assert not list(Path(run["cwd"]).iterdir())
++
++
++async def test_a_token_reaches_only_the_child(
++    fake: _Fake, caplog: pytest.LogCaptureFixture
++) -> None:
++    caplog.set_level(logging.DEBUG)
++    fake.active = "Backup"
++    fake.set(servers=_SERVERS[1:])
++    result = await HostClaudeConnectors().probe()
++    assert fake.runs()[0]["token"] == _TOKEN
++    assert result["account"] == {"label": "Backup", "kind": "token"}
++    assert result["account_connectors_readable"] is False
++    assert _TOKEN not in json.dumps(result)
++    assert _TOKEN not in caplog.text
++
++
++@pytest.mark.parametrize("account", [{"tokenSource": "none", "apiProvider": "firstParty"}, None])
++async def test_signed_out(fake: _Fake, account: object) -> None:
++    fake.set(account=account)
++    result = await HostClaudeConnectors().probe()
++    assert (result["state"], result["connectors"]) == ("not_signed_in", [])
++
++
++async def test_unavailable_account_starts_nothing(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    def fail() -> dict[str, str]:
++        raise RuntimeError(_TOKEN)
++
++    monkeypatch.setattr(probe_module, "_account_env", fail)
++    result = await HostClaudeConnectors().probe()
++    assert result["state"] == "account_unavailable"
++    assert _TOKEN not in json.dumps(result)
++    assert not fake.runs()
++
++
++async def test_a_server_stuck_pending_is_reported_as_failed(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(probe_module, "PROBE_TIMEOUT_SECONDS", 2.0)
++    fake.set(servers=[{"name": "slow", "status": "pending"}])
++    result = await HostClaudeConnectors().probe()
++    assert result["connectors"][0]["status"] == "failed"
++
++
++def _alive(pid: int) -> bool:
++    """A zombie waiting for its new parent to reap it counts as dead."""
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    stat = Path(f"/proc/{pid}/stat")
++    return not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
++
++
++async def test_timeout_kills_the_process_group(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(probe_module, "PROBE_TIMEOUT_SECONDS", 2.0)
++    fake.set(hang=True)
++    host = HostClaudeConnectors()
++    with pytest.raises(TimeoutError):
++        await host.probe()
++    pid = int((fake.root / "child.pid").read_text())
++    for _ in range(100):
++        if not _alive(pid):
++            break
++        await asyncio.sleep(0.05)
++    assert not _alive(pid)
++    assert not host._cache
++
++
++async def test_cache_single_flight_and_refresh_floor(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    now = [1000.0]
++    monkeypatch.setattr(probe_module.time, "monotonic", lambda: now[0])
++    # asyncio's clock is time.monotonic too, so stand in for the child.
++    asked: list[str] = []
++
++    async def ask(binary: str, env: dict[str, str]) -> tuple[bool, list]:
++        asked.append(env.get("CLAUDE_CODE_OAUTH_TOKEN", ""))
++        await asyncio.sleep(0)
++        return True, _SERVERS
++
++    monkeypatch.setattr(probe_module, "_ask_claude", ask)
++    host = HostClaudeConnectors()
++    first, second = await asyncio.gather(host.probe(), host.probe(refresh=True))
++    assert first is second and len(asked) == 1
++    now[0] += 29
++    await host.probe(refresh=True)
++    assert len(asked) == 1
++    now[0] += 2
++    await host.probe()
++    assert len(asked) == 1
++    await host.probe(refresh=True)
++    assert len(asked) == 2
++    now[0] += 301
++    await host.probe()
++    assert len(asked) == 3
++    fake.active = "Backup"
++    await host.probe()
++    assert asked[-1] == _TOKEN and len(asked) == 4
++
++
++async def test_joined_callers_share_one_failure(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    asked: list[int] = []
++
++    async def ask(binary: str, env: dict[str, str]) -> tuple[bool, list]:
++        asked.append(1)
++        await asyncio.sleep(0.05)
++        raise ValueError("Claude stopped early")
++
++    monkeypatch.setattr(probe_module, "_ask_claude", ask)
++    host = HostClaudeConnectors()
++    results = await asyncio.gather(host.probe(), host.probe(), return_exceptions=True)
++    assert [type(r) for r in results] == [ValueError, ValueError]
++    assert len(asked) == 1
+diff --git a/tests/host/test_connect.py b/tests/host/test_connect.py
+index 70929103b03a1bbd908e47ab67484efca74d5316..b3b7fa888eca296f435d09c1c4e31739c8d44dbd 100644
+--- a/tests/host/test_connect.py
++++ b/tests/host/test_connect.py
+@@ -38,6 +38,8 @@ from omnigent.host.connect import (
+ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+     WORKSPACE_MISSING_ERROR_CODE,
++    HostAeClaudeConnectorsFrame,
++    HostAeClaudeConnectorsResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirFrame,
+     HostCreateDirResultFrame,
+@@ -8762,6 +8764,33 @@ async def test_host_mcp_tools_failure_is_private(monkeypatch, caplog, error, sta
+     assert "synthetic-private-config" not in encode_host_frame(result) + caplog.text
+ 
+ 
++async def test_host_answers_ae_claude_connectors_over_the_tunnel(monkeypatch, caplog):
++    async def probe(self, *, refresh):
++        if refresh:
++            raise RuntimeError("synthetic-private-error")
++        return {
++            "account": {"label": "Claude Code login", "kind": "cli_login"},
++            "state": "ok",
++            "checked_at": "2026-01-01T00:00:00+00:00",
++            "account_connectors_readable": True,
++            "connectors": [],
++            "truncated": False,
++        }
++
++    monkeypatch.setattr("omnigent.host.ae_claude_connectors.HostClaudeConnectors.probe", probe)
++    host = _make_host_process()
++    ws = _RecordingWS()
++    for refresh, status in ((False, "ok"), (True, "failed")):
++        host._start_frame_task(
++            ws, encode_host_frame(HostAeClaudeConnectorsFrame("c", refresh=refresh))
++        )
++        await _drain_frame_tasks(host)
++        result = decode_host_frame(ws.sent[-1])
++        assert isinstance(result, HostAeClaudeConnectorsResultFrame)
++        assert (result.request_id, result.status) == ("c", status)
++    assert "synthetic-private-error" not in ws.sent[-1] + caplog.text
++
++
+ @pytest.mark.parametrize(
+     ("serve", "expected"),
+     [
+diff --git a/tests/host/test_frames.py b/tests/host/test_frames.py
+index 4a252764efbedfb28bb09c34a8c63b530313f311..206685a7dd4634f9be1dbf853bb5455d296bd1f5 100644
+--- a/tests/host/test_frames.py
++++ b/tests/host/test_frames.py
+@@ -9,6 +9,8 @@ import pytest
+ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+     WORKSPACE_MISSING_ERROR_CODE,
++    HostAeClaudeConnectorsFrame,
++    HostAeClaudeConnectorsResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirFrame,
+     HostCreateDirResultFrame,
+@@ -2428,6 +2430,56 @@ def test_mcp_tools_allow_list_and_correlated_malformed_result():
+     assert (frame.request_id, frame.status, frame.tools) == ("m", "failed", [])
+ 
+ 
++_CONNECTORS = {
++    "account": {"label": "Claude Code login", "kind": "cli_login"},
++    "state": "ok",
++    "checked_at": "2026-01-01T00:00:00+00:00",
++    "account_connectors_readable": True,
++    "connectors": [{"name": "docs", "source": "this_machine", "status": "connected"}],
++    "truncated": False,
++}
++
++
++@pytest.mark.parametrize(
++    "frame",
++    [
++        HostAeClaudeConnectorsFrame("c"),
++        HostAeClaudeConnectorsFrame("c", refresh=True),
++        HostAeClaudeConnectorsResultFrame("c", "ok", **_CONNECTORS),
++        HostAeClaudeConnectorsResultFrame("c", "failed"),
++    ],
++)
++def test_ae_claude_connectors_round_trip(frame):
++    assert decode_host_frame(encode_host_frame(frame)) == frame
++
++
++@pytest.mark.parametrize(
++    "broken",
++    [
++        {"connectors": "private"},
++        {"connectors": [{"name": "docs"}]},
++        {"connectors": [_CONNECTORS["connectors"][0]] * 201},
++        {"account": None},
++        {"truncated": "yes"},
++    ],
++)
++def test_ae_claude_connectors_allow_list_and_correlated_malformed_result(broken):
++    payload = {
++        "kind": "host.ae_claude_connectors_result",
++        "request_id": "c",
++        "status": "ok",
++        **_CONNECTORS,
++        "connectors": [{**_CONNECTORS["connectors"][0], "config": {"url": "private"}}],
++        "account": {**_CONNECTORS["account"], "email": "private"},
++    }
++    assert decode_host_frame(json.dumps(payload)) == HostAeClaudeConnectorsResultFrame(
++        "c", "ok", **_CONNECTORS
++    )
++    assert decode_host_frame(
++        json.dumps({**payload, **broken})
++    ) == HostAeClaudeConnectorsResultFrame("c", "failed")
++
++
+ def test_legacy_runner_exit_has_unknown_connection_history() -> None:
+     """An old host's exit report remains valid without connection evidence."""
+     frame = decode_host_frame(
+diff --git a/tests/server/routes/test_ae_claude_connectors.py b/tests/server/routes/test_ae_claude_connectors.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6e6ab58abb34d22eb04671c234e7980dc24dd17
+--- /dev/null
++++ b/tests/server/routes/test_ae_claude_connectors.py
+@@ -0,0 +1,173 @@
++"""The Claude connectors route is owner-only, bounded and strict."""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Iterator
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++from fastapi import FastAPI, Request
++from fastapi.responses import JSONResponse
++
++from omnigent.errors import OmnigentError
++from omnigent.host.frames import (
++    CAP_AE_CLAUDE_CONNECTORS,
++    HOST_CAPABILITIES,
++    HostAeClaudeConnectorsFrame,
++    HostAeClaudeConnectorsResultFrame,
++    HostHelloFrame,
++    decode_host_frame,
++)
++from omnigent.server.host_registry import HostConnection, HostRegistry
++from omnigent.server.routes import ae_claude_connectors as route
++from omnigent.stores.host_store import HostStore
++
++_HOST_ID = "a828988dc0b441fb8d04dad3761773b9"
++_URL = f"/v1/hosts/{_HOST_ID}/claude-connectors"
++_OWNER = {"x-test-user": "owner"}
++_BODY = {
++    "account": {"label": "Claude Code login", "kind": "cli_login"},
++    "state": "ok",
++    "checked_at": "2026-01-01T00:00:00+00:00",
++    "account_connectors_readable": True,
++    "connectors": [
++        {"name": "claude.ai example", "source": "claude_account", "status": "needs_sign_in"}
++    ],
++    "truncated": False,
++}
++
++
++class _Auth:
++    def get_user_id(self, request: Request) -> str | None:
++        return request.headers.get("x-test-user")
++
++
++def _register(registry: HostRegistry, *capabilities: str) -> HostConnection:
++    return registry.register(
++        _HOST_ID,
++        AsyncMock(),
++        HostHelloFrame(
++            version="test",
++            frame_protocol_version=1,
++            name="laptop",
++            capabilities=list(capabilities),
++        ),
++        owner="owner",
++    )
++
++
++@pytest.fixture
++def connectors_app(db_uri: str) -> Iterator[tuple[FastAPI, HostRegistry]]:
++    registry = HostRegistry()
++    hosts = HostStore(db_uri)
++    hosts.upsert_on_connect(_HOST_ID, "laptop", "owner")
++    app = FastAPI()
++    app.include_router(
++        route.create_ae_claude_connectors_router(registry, hosts, auth_provider=_Auth()),
++        prefix="/v1",
++    )
++
++    @app.exception_handler(OmnigentError)
++    async def handle_error(request: Request, exc: OmnigentError) -> JSONResponse:
++        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
++
++    yield app, registry
++
++
++def _client(app: FastAPI) -> httpx.AsyncClient:
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
++
++
++def test_this_build_advertises_the_capability() -> None:
++    assert CAP_AE_CLAUDE_CONNECTORS in HOST_CAPABILITIES
++
++
++@pytest.mark.parametrize(
++    "change,status",
++    [
++        ({}, 200),
++        ({"status": "failed"}, 502),
++        ({"connectors": [{**_BODY["connectors"][0], "status": "pending"}]}, 502),
++        ({"connectors": [{**_BODY["connectors"][0], "url": "private"}]}, 502),
++        ({"account": {"label": "x", "kind": "cli_login", "email": "private"}}, 502),
++        ({"state": "bogus"}, 502),
++        ({"checked_at": "private text"}, 502),
++    ],
++)
++async def test_owner_gets_a_strict_answer(connectors_app, change: dict, status: int) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_CLAUDE_CONNECTORS)
++    async with _client(app) as client:
++        task = asyncio.create_task(client.get(_URL + "?refresh=true", headers=_OWNER))
++        frame = decode_host_frame(await asyncio.wait_for(conn.outbound_queue.get(), 2))
++        assert isinstance(frame, HostAeClaudeConnectorsFrame)
++        assert frame.refresh is True
++        result = HostAeClaudeConnectorsResultFrame(
++            frame.request_id, **{"status": "ok", **_BODY, **change}
++        )
++        conn.pending_ae_claude_connectors[frame.request_id].set_result(result)
++        response = await task
++    assert response.status_code == status
++    if status == 200:
++        assert response.json() == _BODY
++    assert "private" not in response.text
++    assert not conn.pending_ae_claude_connectors
++
++
++@pytest.mark.parametrize(
++    "url,user,status",
++    [
++        (_URL, "stranger", 403),
++        (_URL, None, 401),
++        ("/v1/hosts/" + "0" * 32 + "/claude-connectors", "owner", 404),
++    ],
++)
++async def test_only_the_owner_reaches_the_host(
++    connectors_app, url: str, user: str | None, status: int
++) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_CLAUDE_CONNECTORS)
++    async with _client(app) as client:
++        response = await client.get(url, headers={"x-test-user": user} if user else {})
++    assert response.status_code == status
++    assert conn.outbound_queue.empty()
++
++
++async def test_old_host_is_not_asked(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry)
++    async with _client(app) as client:
++        response = await client.get(_URL, headers=_OWNER)
++    assert response.status_code == 501
++    assert conn.outbound_queue.empty()
++
++
++async def test_offline_host_is_a_conflict(connectors_app) -> None:
++    app, _ = connectors_app
++    async with _client(app) as client:
++        response = await client.get(_URL, headers=_OWNER)
++    assert response.status_code == 409
++
++
++async def test_a_silent_host_times_out(connectors_app, monkeypatch: pytest.MonkeyPatch) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_CLAUDE_CONNECTORS)
++    monkeypatch.setattr(route, "_TIMEOUT_S", 0.05)
++    async with _client(app) as client:
++        response = await client.get(_URL, headers=_OWNER)
++    assert response.status_code == 504
++    assert not conn.pending_ae_claude_connectors
++
++
++async def test_a_disconnect_settles_the_waiting_request(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_CLAUDE_CONNECTORS)
++    async with _client(app) as client:
++        task = asyncio.create_task(client.get(_URL, headers=_OWNER))
++        await asyncio.wait_for(conn.outbound_queue.get(), 2)
++        registry.deregister(_HOST_ID)
++        response = await asyncio.wait_for(task, 2)
++    assert response.status_code == 502
++    assert not conn.pending_ae_claude_connectors

@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:06:24 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the one-card progress
+ bar
+
+---
+ web/src/components/AeActionDock.test.tsx      | 43 ++++++++++++--
+ web/src/components/AeActionDock.tsx           | 59 +++++++++++++++----
+ .../components/aeProgress/AeProgressSheet.tsx |  8 +--
+ .../aeProgress/AeProgressTrack.test.tsx       |  8 +--
+ web/src/lib/aeActionDock.test.ts              | 15 +++++
+ web/src/lib/aeActionDock.ts                   |  9 +++
+ 6 files changed, 118 insertions(+), 24 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index fb8257d63c04bc9c70ee0bea4511e592e64aa514..982904214464520ca68858b4342fafc96ede0040 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -166,11 +166,12 @@ function serveLive() {
+ }
+ 
+ /** Every request but the progress read, which the dock makes for any chat. */
+-const readsBesidesProgress = () =>
+-  vi
+-    .mocked(authenticatedFetch)
+-    .mock.calls.map(([input]) => String(input))
+-    .filter((path) => !path.endsWith("/progress"));
++const readsBesidesProgress = () => {
++  const paths = vi.mocked(authenticatedFetch).mock.calls.map(([input]) => String(input));
++  const progress = paths.filter((path) => path.endsWith("/progress"));
++  expect(progress).toEqual(["/v1/ae/sessions/s1/progress"]);
++  return paths.filter((path) => !progress.includes(path));
++};
+ 
+ const question: Question = {
+   elicitationId: "e1",
+@@ -1336,6 +1337,38 @@ describe("the dock with the chat's progress", () => {
+     offset.mockRestore();
+   });
+ 
++  it("a second press on the progress button closes the tray", async () => {
++    serveWithProgress({});
++    renderDock([], [question]);
++    const button = await screen.findByTestId("ae-progress-track");
++    fireEvent.click(button);
++    const caret = screen.getByTestId("ae-dock-caret");
++    expect(caret).toHaveAttribute("aria-controls", screen.getByTestId("ae-dock-tray").id);
++    fireEvent.click(button);
++    expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++    expect(button).toHaveAttribute("aria-expanded", "false");
++    expect(caret).not.toHaveAttribute("aria-controls");
++  });
++
++  it("names the tray's sections with headings above the timeline's own", async () => {
++    serveWithProgress({});
++    renderDock([], [question]);
++    fireEvent.click(await screen.findByTestId("ae-progress-track"));
++    const names = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
++    expect(names).toEqual(["Needs you", "Timeline"]);
++  });
++
++  it("Escape without progress hands focus from the tray to the caret", async () => {
++    serve({ 180: card(180) });
++    renderDock([`Opened ${url(180)}`]);
++    fireEvent.click(await screen.findByTestId("ae-dock-merge"));
++    const inside = within(screen.getByTestId("ae-dock-tray")).getAllByRole("button")[0]!;
++    inside.focus();
++    fireEvent.keyDown(inside, { key: "Escape" });
++    expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++    expect(screen.getByTestId("ae-dock-caret")).toHaveFocus();
++  });
++
+   it("no record: no progress, and the list keeps its own sizes", async () => {
+     serve({ 180: card(180) });
+     renderDock([`Opened ${url(180)}`]);
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 3f2164a320351c826101cdb4e65c62c9900eb187..f605bc20695d53e15ab6cc6492ec20f1cb2afcd3 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -54,6 +54,7 @@ import {
+   aeDockSummary,
+   aeDraftText,
+   aeMergeText,
++  aeTrayMaxHeight,
+   aeWaitingText,
+ } from "@/lib/aeActionDock";
+ import {
+@@ -611,7 +612,10 @@ function DockConfirm({
+   );
+ }
+ 
+-function Caret({ open, total, onClick }: { open: boolean; total: number; onClick: () => void }) {
++const Caret = forwardRef<
++  HTMLButtonElement,
++  { open: boolean; total: number; controls?: string; onClick: () => void }
++>(function Caret({ open, total, controls, onClick }, ref) {
+   // No total: the tray holds only the progress timeline.
+   const label = open
+     ? total
+@@ -622,9 +626,11 @@ function Caret({ open, total, onClick }: { open: boolean; total: number; onClick
+       : "Show the progress timeline";
+   return (
+     <button
++      ref={ref}
+       type="button"
+       className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+       aria-expanded={open}
++      aria-controls={controls}
+       aria-label={label}
+       onClick={onClick}
+       data-testid="ae-dock-caret"
+@@ -632,7 +638,7 @@ function Caret({ open, total, onClick }: { open: boolean; total: number; onClick
+       <AeTablerSvg node={open ? AE_ICON_CHEVRON_DOWN : AE_ICON_CHEVRON_UP} className="size-4" />
+     </button>
+   );
+-}
++});
+ 
+ /**
+  * Short of width, the badges drop to icon and count before the lead's text
+@@ -683,6 +689,32 @@ function useAeBadgeCompaction(
+   }, [leadRef, badgesRef, compact, setCompact, layoutKey]);
+ }
+ 
++/**
++ * With the timeline in it the tray also stops short of the viewport's top. The
++ * cap is written to the element, so it holds before the scroll to the timeline.
++ */
++function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, capped: boolean) {
++  useLayoutEffect(() => {
++    const scroller = ref.current;
++    const tray = scroller?.parentElement;
++    if (!open || !capped || !scroller || !tray) return;
++    const measure = () => {
++      const box = tray.getBoundingClientRect();
++      // The tray sits on the bar, so its bottom is the bar's top. Its own
++      // padding and border take room above the scroll area.
++      const chrome = scroller.getBoundingClientRect().top - box.top;
++      const cap = aeTrayMaxHeight(window.innerHeight, box.bottom, chrome);
++      scroller.style.maxHeight = cap === null ? "" : `${cap}px`;
++    };
++    measure();
++    window.addEventListener("resize", measure);
++    return () => {
++      window.removeEventListener("resize", measure);
++      scroller.style.maxHeight = "";
++    };
++  }, [ref, open, capped]);
++}
++
+ /** Nothing outside a query client (isolated composer tests render without one). */
+ export function AeActionDock({
+   sessionId,
+@@ -729,6 +761,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const scrollerRef = useRef<HTMLDivElement>(null);
+   const timelineRef = useRef<HTMLDivElement>(null);
+   const trackRef = useRef<HTMLButtonElement>(null);
++  const caretRef = useRef<HTMLButtonElement>(null);
+   const trayId = useId();
+   const { data: view } = useAeProgress(sessionId ?? null);
+   const progress = aeProgressShows(view) ? view : null;
+@@ -750,6 +783,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     setScrollChild(childId ?? null);
+   });
+   const now = Date.now();
++  // Before the scroll below, which needs the final height.
++  useAeTrayCap(scrollerRef, open, hasProgress);
+   useLayoutEffect(() => {
+     // With progress the whole tray scrolls; without it the list does.
+     const scroller = hasProgress ? scrollerRef.current : listRef.current;
+@@ -771,7 +806,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key !== "Escape") return;
+       // Focus inside the tray would be lost with it.
+-      if (tray?.contains(document.activeElement)) trackRef.current?.focus();
++      if (tray?.contains(document.activeElement)) (trackRef.current ?? caretRef.current)?.focus();
+       openedForConfirm.current = false;
+       setConfirming(null);
+       setOpen(false);
+@@ -870,11 +905,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           nowMs={nowMs}
+           open={open}
+           controls={open ? trayId : undefined}
+-          onClick={() => {
+-            // An open tray only scrolls, so a confirm in it stays.
+-            if (open) setScrollTo("timeline");
+-            else toggle(true, "timeline");
+-          }}
++          onClick={() => toggle(!open, open ? null : "timeline")}
+         />
+       )}
+       {summary && lead && (
+@@ -944,7 +975,13 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+       )}
+       {progress || !liveNotice || open || total > 1 ? (
+         <span className="order-last flex shrink-0 items-center">
+-          <Caret open={open} total={total} onClick={() => toggle(!open)} />
++          <Caret
++            ref={caretRef}
++            open={open}
++            total={total}
++            controls={open ? trayId : undefined}
++            onClick={() => toggle(!open)}
++          />
+         </span>
+       ) : null}
+       {open && (
+@@ -967,7 +1004,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             }
+             data-testid="ae-dock-scroll"
+           >
+-            {progress && summary && <p className={cn(TRAY_HEADING, "pt-1")}>Needs you</p>}
++            {progress && summary && <h2 className={cn(TRAY_HEADING, "pt-1")}>Needs you</h2>}
+             {summary && (
+               <ul
+                 ref={listRef}
+@@ -1005,7 +1042,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             )}
+             {progress && (
+               <div ref={timelineRef} className={cn(summary && "mt-1 border-t border-border")}>
+-                <p className={cn(TRAY_HEADING, "pt-2")}>Timeline</p>
++                <h2 className={cn(TRAY_HEADING, "pt-2")}>Timeline</h2>
+                 <AeProgressSheet view={progress} nowMs={nowMs} />
+               </div>
+             )}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index fca640cd6054ec5768ca2d800fba411cbc8d460e..d0ecaffae6674e2a89f212a4f913b0f96a80cf2d 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -209,7 +209,7 @@ function AskGroup({
+   const steps: AeProgressCheckpoint[] = aeProgressSteps(view);
+   return (
+     <section className="mt-1 border-t border-border pt-2">
+-      <h3 className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
++      <h4 className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
+         <span className="col-span-2 flex items-center gap-2 text-[11.5px] font-normal tracking-wider whitespace-nowrap text-muted-foreground uppercase">
+           {aeAskHeading(index, ask.at)}
+           {index > 0 && ask.addedMin !== null && ask.addedMin > 0 && (
+@@ -229,7 +229,7 @@ function AskGroup({
+         <span className="text-xs font-normal whitespace-nowrap text-muted-foreground">
+           {aeAskCounts(ask)}
+         </span>
+-      </h3>
++      </h4>
+       <ul>
+         {ask.checkpoints.map((step, position) => (
+           <StepRow
+@@ -294,9 +294,9 @@ export function AeProgressSheet({ view, nowMs }: { view: AeProgressView; nowMs:
+       className="py-2 text-sm"
+     >
+       <div className="flex items-baseline justify-between gap-3">
+-        <h2 className="min-w-0 font-semibold">
++        <h3 className="min-w-0 font-semibold">
+           {`${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`}
+-        </h2>
++        </h3>
+         {finish !== null && (
+           <span
+             className={cn(
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index ea55577999ff525df6cc8f8fdcf519c2a2d721e8..4f8fea119349c7c195a541a5de966dce3da809f3 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -111,7 +111,7 @@ describe("progress track", () => {
+     expect(finish).not.toHaveClass("text-amber-700");
+     expect(row).toHaveAccessibleName(/, about .*\. Open the timeline$/);
+     const sheet = await openSheet();
+-    const header = within(sheet).getByRole("heading", { level: 2 }).nextElementSibling;
++    const header = within(sheet).getByRole("heading", { level: 3 }).nextElementSibling;
+     expect(header).toHaveTextContent(/^about /);
+     expect(header).toHaveClass("text-muted-foreground");
+     expect(rowOf("Your Merge click").getByText("clock stops here")).toBeInTheDocument();
+@@ -125,7 +125,7 @@ describe("progress track", () => {
+     expect(row).toHaveAccessibleName(/, needs you\. Open the timeline$/);
+     expect(row.textContent).toContain("+1 more needs you");
+     const sheet = await openSheet();
+-    const header = within(sheet).getByRole("heading", { level: 2 }).nextElementSibling;
++    const header = within(sheet).getByRole("heading", { level: 3 }).nextElementSibling;
+     expect(header).toHaveTextContent("needs you");
+     expect(header).toHaveClass(...amber);
+     expect(rowOf("Your Merge click").getByText("clock stops here")).toHaveClass(...amber);
+@@ -171,7 +171,7 @@ describe("progress sheet", () => {
+     const sheet = await openSheet();
+     expect(sheet).toHaveTextContent("2 of 7 done · 2 running");
+     expect(sheet).toHaveTextContent(/Finish moved from .* to .*: 2 asks added/);
+-    const groups = within(sheet).getAllByRole("heading", { level: 3 });
++    const groups = within(sheet).getAllByRole("heading", { level: 4 });
+     expect(groups).toHaveLength(3);
+     expect(groups[0]).toHaveTextContent(/Ask 1 · /);
+     expect(groups[0]).toHaveTextContent("2 of 5");
+@@ -232,7 +232,7 @@ describe("progress sheet", () => {
+       unplaced: AE_PROGRESS_SAMPLE.unplaced.map((message) => ({ ...message, id: "" })),
+     });
+     const sheet = await openSheet();
+-    expect(within(sheet).getAllByRole("heading", { level: 3 })).toHaveLength(2);
++    expect(within(sheet).getAllByRole("heading", { level: 4 })).toHaveLength(2);
+     expect(noId.checkpoints.length).toBeGreaterThan(1);
+     expect(AE_PROGRESS_SAMPLE.unplaced.length).toBeGreaterThan(1);
+     expect(errors.mock.calls.filter((call) => /\bkey\b/.test(call.join(" ")))).toEqual([]);
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 952eb0ed849869ed00239e052b3df25798b0dec3..7f76dab71f386772000fe5b93b7c60e804a20e12 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -19,6 +19,7 @@ import {
+   aeDockQuestions,
+   aeDockQuestionText,
+   aeDockSummary,
++  aeTrayMaxHeight,
+   aeDockWaiting,
+   aeDraftText,
+   aeHolderName,
+@@ -443,3 +444,17 @@ describe("a child's prompt in the dock", () => {
+     expect(summary.more).toBe(1);
+   });
+ });
++
++describe("aeTrayMaxHeight", () => {
++  it.each([
++    ["a tall window: 60% of the viewport", 900, 760, 540],
++    ["a tall message box: the room above the bar", 900, 300, 287],
++    ["no room at all", 400, 10, 0],
++  ])("%s", (_name, viewport, barTop, cap) => {
++    expect(aeTrayMaxHeight(viewport, barTop, 5)).toBe(cap);
++  });
++
++  it("says nothing before the bar is measured", () => {
++    expect(aeTrayMaxHeight(900, 0, 0)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 9f117121b891f9d86cb9fa1dd4ac10b63d7ce06b..f302457ec2fcec625e45f5cf26a9f0f9e04cc2d0 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -467,6 +467,15 @@ export function aeWaitingText(item: AeDockWaiting): string {
+   return item.receipt.word;
+ }
+ 
++/**
++ * The tray's scroll height in px: at most 60% of the viewport, and no more than
++ * fits above the bar with a gap at the top. Null while the bar is unmeasured.
++ */
++export function aeTrayMaxHeight(viewport: number, barTop: number, chrome: number): number | null {
++  if (barTop <= 0) return null;
++  return Math.max(0, Math.floor(Math.min(viewport * 0.6, barTop - 8 - chrome)));
++}
++
+ /** The dock's header and accessible name: "3 waiting". */
+ export function aeDockCountText(total: number): string {
+   return `${total} waiting`;

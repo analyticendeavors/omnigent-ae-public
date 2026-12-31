@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:49:36 -0800
+Subject: [PATCH] [ae-patch] Show the server's count of chats at work, and let
+ an open chat go back to working
+
+---
+ web/src/components/AeSlotsPill.test.tsx       | 78 +++++++++++++++-
+ web/src/components/AeSlotsPill.tsx            | 29 ++++--
+ .../components/aeRail/AeRailTriage.test.tsx   |  2 +-
+ web/src/lib/aeBadgeScope.ts                   | 17 +++-
+ web/src/lib/aeSlotLimit.test.tsx              |  4 +-
+ web/src/lib/aeSlotLimit.ts                    | 22 ++++-
+ web/src/lib/aeSlotsUsed.ts                    | 89 +++++++++++++++++++
+ web/src/shell/AeStatusMenu.test.tsx           | 26 ++++--
+ web/src/shell/AeStatusMenu.tsx                | 14 ++-
+ 9 files changed, 253 insertions(+), 28 deletions(-)
+ create mode 100644 web/src/lib/aeSlotsUsed.ts
+
+diff --git a/web/src/components/AeSlotsPill.test.tsx b/web/src/components/AeSlotsPill.test.tsx
+index a7ac142f07a012b1c1da85f71affd3a75b04b5c0..a3fdd420e6fcd868e166aceca3acc82b5acaca93 100644
+--- a/web/src/components/AeSlotsPill.test.tsx
++++ b/web/src/components/AeSlotsPill.test.tsx
+@@ -1,14 +1,26 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { act, cleanup, render, screen } from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { writeAeBadgeScope } from "@/lib/aeBadgeScope";
+ import { AE_PARKING_LOT_PATH } from "@/lib/aeLabels";
+-import { AE_HELPERS_COUNT_QUERY_KEY, AE_SLOT_LIMIT_QUERY_KEY } from "@/lib/aeSlotLimit";
++import {
++  AE_HELPERS_COUNT_QUERY_KEY,
++  AE_SLOT_LIMIT_QUERY_KEY,
++  AE_SLOTS_USED_QUERY_KEY,
++} from "@/lib/aeSlotLimit";
+ import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import { AeSlotsPill, readAeSlotCount } from "./AeSlotsPill";
+ 
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++// No server answer unless a test gives one: the pill counts in the browser.
++beforeEach(() => {
++  mocks.fetch.mockReset();
++  mocks.fetch.mockRejectedValue(new TypeError("Failed to fetch"));
++});
+ afterEach(cleanup);
+ 
+ function row(id: string, extra: Partial<Conversation> = {}): Conversation {
+@@ -255,3 +267,65 @@ describe("AeSlotsPill", () => {
+     }
+   });
+ });
++
++describe("the server's count", () => {
++  const capacity = (slots_used: number) => async () =>
++    new Response(JSON.stringify({ limit: 4, helpers_count: false, slots_used }), { status: 200 });
++
++  it("falls back before the first answer, then shows it and keeps it when a refetch fails", async () => {
++    let answer: (value: Response) => void = () => {};
++    mocks.fetch.mockImplementation(
++      () =>
++        new Promise<Response>((resolve) => {
++          answer = resolve;
++        }),
++    );
++    const qc = new QueryClient();
++    qc.setQueryData(["conversations", "", false], pages([row("a")]));
++    renderPill(qc);
++    expect(screen.getByTestId("ae-slots-count").textContent).toBe("1/3");
++
++    await act(async () => answer(await capacity(2)()));
++    await screen.findByText("2/4");
++
++    mocks.fetch.mockRejectedValue(new TypeError("Failed to fetch"));
++    await act(() => qc.refetchQueries({ queryKey: AE_SLOTS_USED_QUERY_KEY }));
++    expect(screen.getByTestId("ae-slots-count").textContent).toBe("2/4");
++  });
++
++  it("asks again when the list changes, at most once in 5 seconds", async () => {
++    vi.useFakeTimers();
++    try {
++      mocks.fetch.mockImplementation(capacity(1));
++      const qc = new QueryClient();
++      renderPill(qc);
++      await act(() => vi.advanceTimersByTimeAsync(100));
++      expect(mocks.fetch).toHaveBeenCalledTimes(1);
++      for (const ids of [["a"], ["a", "b"], ["a", "b", "c"]]) {
++        act(() => {
++          qc.setQueryData(["conversations", "", false], pages(ids.map((id) => row(id))));
++        });
++      }
++      await act(() => vi.advanceTimersByTimeAsync(4_000));
++      expect(mocks.fetch).toHaveBeenCalledTimes(1);
++      await act(() => vi.advanceTimersByTimeAsync(1_500));
++      expect(mocks.fetch).toHaveBeenCalledTimes(2);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("does not ask while the page is hidden", () => {
++    const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
++    try {
++      const qc = new QueryClient();
++      qc.setQueryData(AE_SLOT_LIMIT_QUERY_KEY, 3);
++      qc.setQueryData(AE_HELPERS_COUNT_QUERY_KEY, false);
++      renderPill(qc);
++      expect(qc.getQueryState(AE_SLOTS_USED_QUERY_KEY)?.fetchStatus).toBe("idle");
++      expect(qc.getQueryState(AE_SLOTS_USED_QUERY_KEY)?.dataUpdateCount).toBe(0);
++    } finally {
++      hidden.mockRestore();
++    }
++  });
++});
+diff --git a/web/src/components/AeSlotsPill.tsx b/web/src/components/AeSlotsPill.tsx
+index fc007dfd7329c428eceb649f298fd099eca3e1bf..106a7e409efa5668e258fe539ef3584926f9cf14 100644
+--- a/web/src/components/AeSlotsPill.tsx
++++ b/web/src/components/AeSlotsPill.tsx
+@@ -3,15 +3,12 @@
+ // omnigent-ae merged its Parking Lot and Your move pages into one Dashboard
+ // and this row became the one nav entry for it,
+ // docs/design/dashboard-review.md in omnigent-ae): how many sessions
+-// hold a slot (`ae.status=working`, top-level, not archived), read from the
+-// `["conversations"]` query cache the sidebar already keeps warm, so it costs
+-// no request and repaints with every list delta. Red at the limit. Links to
++// hold a slot, the server's `slots_used` (`lib/aeSlotsUsed.ts`). Red at the limit. Links to
+ // the Parking Lot page (an extension, Phase 3 of omnigent-ae; the route is
+ // fixed so the link ships before the page).
+ //
+-// The count follows the rows the browser has loaded. The server's slot cap
+-// (`ae_omni_policies.slot_cap`, and `GET /v1/ae/capacity`) is the authority;
+-// this pill is the glanceable copy of it.
++// Until the server first answers, the count is the browser's own from the
++// `["conversations"]` cache the sidebar keeps warm.
+ 
+ import { LayoutDashboardIcon } from "lucide-react";
+ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+@@ -19,12 +16,15 @@ import { type MouseEvent, useCallback, useEffect, useSyncExternalStore } from "r
+ import { AE_PARKING_LOT_PATH, countAeSlots, isAeDashboardPath } from "@/lib/aeLabels";
+ import {
+   AE_HELPERS_COUNT_QUERY_KEY,
++  AE_SLOTS_USED_QUERY_KEY,
+   readAeHelpersCount,
++  readAeSlotsUsed,
+   useAeHelpersCount,
+   useAeSlotLimit,
+ } from "@/lib/aeSlotLimit";
+ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { useAeServerSlots } from "@/lib/aeSlotsUsed";
+ import { syncAeAppBadge } from "@/lib/aeAppBadge";
+ import { aeCachedConversationRows, useAeBadgeCount } from "@/lib/aeBadgeScope";
+ import { AE_COUNT_PILL, AE_COUNT_PILL_ALERT, AE_COUNT_PILL_QUIET } from "@/lib/aeCountPill";
+@@ -32,8 +32,13 @@ import { useLocation } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+ 
+-/** Slots held across every cached `["conversations", ...]` list, deduped by id. */
++/**
++ * Slots held: the server's count, else (until it first answers) the one across
++ * every cached `["conversations", ...]` list, deduped by id.
++ */
+ export function readAeSlotCount(queryClient: QueryClient): number {
++  const server = readAeSlotsUsed(queryClient);
++  if (server !== null) return server;
+   return countAeSlots(
+     aeCachedConversationRows(queryClient),
+     readAeHelpersCount(queryClient),
+@@ -41,14 +46,19 @@ export function readAeSlotCount(queryClient: QueryClient): number {
+   );
+ }
+ 
+-/** Subscribes to the list and helpers-count queries; the snapshot is a number, so React skips unchanged counts. */
++/** Subscribes to the server count, list and helpers-count queries; the snapshot is a number, so React skips unchanged counts. */
+ export function useAeSlotCount(): number {
+   const queryClient = useQueryClient();
+   const subscribe = useCallback(
+     (onChange: () => void) =>
+       subscribeToQueryKeys(
+         queryClient,
+-        [["conversations"], AE_HELPERS_COUNT_QUERY_KEY, AE_MASTER_CHAT_QUERY_KEY],
++        [
++          ["conversations"],
++          AE_SLOTS_USED_QUERY_KEY,
++          AE_HELPERS_COUNT_QUERY_KEY,
++          AE_MASTER_CHAT_QUERY_KEY,
++        ],
+         onChange,
+       ),
+     [queryClient],
+@@ -63,6 +73,7 @@ export interface AeSlotsPillProps {
+ 
+ export function AeSlotsPill({ onNavigate }: AeSlotsPillProps) {
+   useAeHelpersCount();
++  useAeServerSlots();
+   const count = useAeSlotCount();
+   const badge = useAeBadgeCount();
+   const limit = useAeSlotLimit();
+diff --git a/web/src/components/aeRail/AeRailTriage.test.tsx b/web/src/components/aeRail/AeRailTriage.test.tsx
+index a6610524fcfb63a1e488d8b77ea67b1c74b6e604..d9794a25241eaffd605fbba7517c50a250a0704f 100644
+--- a/web/src/components/aeRail/AeRailTriage.test.tsx
++++ b/web/src/components/aeRail/AeRailTriage.test.tsx
+@@ -163,7 +163,7 @@ describe("AeRailTriage", () => {
+           )
+         : route(url, init),
+     );
+-    show({ "ae.status": "parked" });
++    show({ "ae.status": "reference" });
+     fireEvent.click(screen.getByRole("button", { name: "Working" }));
+     await waitFor(() => expect(mocks.toast).toHaveBeenCalled());
+     expect(String(mocks.toast.mock.calls[0][0])).toContain("all 3 slots are working");
+diff --git a/web/src/lib/aeBadgeScope.ts b/web/src/lib/aeBadgeScope.ts
+index c908cb85a3e4628872fe4469d97a5ccc13de3da8..02a775b08cd68a7a2d6e183238539388dc8b0180 100644
+--- a/web/src/lib/aeBadgeScope.ts
++++ b/web/src/lib/aeBadgeScope.ts
+@@ -8,7 +8,12 @@ import { useCallback, useSyncExternalStore } from "react";
+ import { aeStatusOf, countAeSlots, isAeSlot } from "@/lib/aeLabels";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+-import { AE_HELPERS_COUNT_QUERY_KEY, readAeHelpersCount } from "@/lib/aeSlotLimit";
++import {
++  AE_HELPERS_COUNT_QUERY_KEY,
++  AE_SLOTS_USED_QUERY_KEY,
++  readAeHelpersCount,
++  readAeSlotsUsed,
++} from "@/lib/aeSlotLimit";
+ import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import type { Conversation } from "@/hooks/useConversations";
+ 
+@@ -93,6 +98,9 @@ export function aeCachedConversationRows(queryClient: QueryClient) {
+ 
+ /** The app icon badge number from the query cache, by the device's scope. */
+ export function readAeBadgeCount(queryClient: QueryClient, scope: AeBadgeScope): number {
++  // "top-level" is the pill's number, so it is the server's once there is one.
++  const server = scope === "top-level" ? readAeSlotsUsed(queryClient) : null;
++  if (server !== null) return server;
+   return aeBadgeCount(
+     aeCachedConversationRows(queryClient),
+     readAeHelpersCount(queryClient),
+@@ -113,7 +121,12 @@ export function useAeBadgeCount(): number {
+     (onChange: () => void) =>
+       subscribeToQueryKeys(
+         queryClient,
+-        [["conversations"], AE_HELPERS_COUNT_QUERY_KEY, AE_MASTER_CHAT_QUERY_KEY],
++        [
++          ["conversations"],
++          AE_SLOTS_USED_QUERY_KEY,
++          AE_HELPERS_COUNT_QUERY_KEY,
++          AE_MASTER_CHAT_QUERY_KEY,
++        ],
+         onChange,
+       ),
+     [queryClient],
+diff --git a/web/src/lib/aeSlotLimit.test.tsx b/web/src/lib/aeSlotLimit.test.tsx
+index 017dac5cf8c49f412e13364af0a7fa7e9077a084..6367320271a6519bd37897a56c6f8addb3e99095 100644
+--- a/web/src/lib/aeSlotLimit.test.tsx
++++ b/web/src/lib/aeSlotLimit.test.tsx
+@@ -129,10 +129,10 @@ describe("useAeSlotLimit", () => {
+     mocks.fetch.mockResolvedValueOnce(json(200, { limit: 6, helpers_count: true }));
+     await refreshAeSlotLimit(qc);
+     const fresh = await fetchAeSlotRules();
+-    expect(fresh).toEqual({ limit: 6, helpersCount: true });
++    expect(fresh).toEqual({ limit: 6, helpersCount: true, slotsUsed: null });
+     expect(mocks.fetch.mock.calls.length).toBeGreaterThanOrEqual(2);
+     finishOld(json(200, { limit: 3, helpers_count: false }));
+-    await expect(old).resolves.toEqual({ limit: 3, helpersCount: false });
++    await expect(old).resolves.toEqual({ limit: 3, helpersCount: false, slotsUsed: null });
+   });
+ 
+   it("stays on three when the route cannot answer", async () => {
+diff --git a/web/src/lib/aeSlotLimit.ts b/web/src/lib/aeSlotLimit.ts
+index e67246f12d97740fa0a1cdebd60cdfab5e2189c4..507794f3583f9518262f6e5fe4ac876b0e1f828c 100644
+--- a/web/src/lib/aeSlotLimit.ts
++++ b/web/src/lib/aeSlotLimit.ts
+@@ -12,6 +12,8 @@ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export const AE_SLOT_LIMIT_QUERY_KEY = ["ae", "slot-limit"] as const;
+ export const AE_HELPERS_COUNT_QUERY_KEY = ["ae", "helpers-count"] as const;
++/** The server's count of chats at work (`lib/aeSlotsUsed.ts` keeps it fresh). */
++export const AE_SLOTS_USED_QUERY_KEY = ["ae", "slots-used"] as const;
+ 
+ /**
+  * A policy save can move the limit at any time: this tab asks again at once
+@@ -24,10 +26,12 @@ export function parseAeSlotLimit(value: unknown): number | null {
+   return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : null;
+ }
+ 
+-/** The two settings one `GET /v1/ae/capacity` answer carries, from one policy snapshot. */
++/** What one `GET /v1/ae/capacity` answer carries for the counts, from one policy snapshot. */
+ export interface AeSlotRules {
+   limit: number;
+   helpersCount: boolean;
++  /** `slots_used`, or `null` when the answer carried none. */
++  slotsUsed: number | null;
+ }
+ 
+ let inFlightRules: Promise<AeSlotRules> | null = null;
+@@ -42,10 +46,16 @@ export function fetchAeSlotRules(): Promise<AeSlotRules> {
+   const request = (async () => {
+     const res = await authenticatedFetch("/v1/ae/capacity", { method: "GET" });
+     if (!res.ok) throw new Error(`GET /v1/ae/capacity answered ${res.status}`);
+-    const answer = (await res.json()) as { limit?: unknown; helpers_count?: unknown };
++    const answer = (await res.json()) as {
++      limit?: unknown;
++      helpers_count?: unknown;
++      slots_used?: unknown;
++    };
+     const limit = parseAeSlotLimit(answer.limit);
+     if (limit === null) throw new Error("GET /v1/ae/capacity carried no slot limit");
+-    return { limit, helpersCount: answer.helpers_count === true };
++    const used = answer.slots_used;
++    const slotsUsed = typeof used === "number" && Number.isInteger(used) && used >= 0 ? used : null;
++    return { limit, helpersCount: answer.helpers_count === true, slotsUsed };
+   })();
+   inFlightRules = request;
+   const clear = () => {
+@@ -76,6 +86,7 @@ export function refreshAeSlotLimit(queryClient: QueryClient): Promise<void> {
+   // pre-save limit and helpers setting; drop it so the refetch asks again.
+   inFlightRules = null;
+   void queryClient.invalidateQueries({ queryKey: AE_HELPERS_COUNT_QUERY_KEY });
++  void queryClient.invalidateQueries({ queryKey: AE_SLOTS_USED_QUERY_KEY });
+   return queryClient.invalidateQueries({ queryKey: AE_SLOT_LIMIT_QUERY_KEY });
+ }
+ 
+@@ -113,6 +124,11 @@ export function useAeHelpersCount(): boolean {
+   return data ?? false;
+ }
+ 
++/** The last count of chats at work the server gave, or `null` before there is one. */
++export function readAeSlotsUsed(queryClient: QueryClient): number | null {
++  return queryClient.getQueryData<number>(AE_SLOTS_USED_QUERY_KEY) ?? null;
++}
++
+ /** The last limit the server gave, or the fallback. */
+ export function readAeSlotLimit(queryClient: QueryClient): number {
+   return queryClient.getQueryData<number>(AE_SLOT_LIMIT_QUERY_KEY) ?? AE_SLOT_LIMIT;
+diff --git a/web/src/lib/aeSlotsUsed.ts b/web/src/lib/aeSlotsUsed.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b866ac34562dcfb4b112e176aa315325b80048e
+--- /dev/null
++++ b/web/src/lib/aeSlotsUsed.ts
+@@ -0,0 +1,89 @@
++// The server's count of chats at work (`slots_used` on `GET /v1/ae/capacity`),
++// asked again when a chat enters or leaves that count in the conversation list
++// (at most once in 5 seconds), every minute, and never while the page is hidden.
++// `useAeSlotCount` and the app badge read the cached answer and fall back to the
++// browser's own count until there is one; a failed refetch keeps the last one.
++
++import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
++import { useEffect, useSyncExternalStore } from "react";
++import { aeCachedConversationRows } from "@/lib/aeBadgeScope";
++import { aeStatusOf, isAeSlot } from "@/lib/aeLabels";
++import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
++import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import {
++  AE_HELPERS_COUNT_QUERY_KEY,
++  AE_SLOT_LIMIT_QUERY_KEY,
++  AE_SLOTS_USED_QUERY_KEY,
++  fetchAeSlotRules,
++} from "@/lib/aeSlotLimit";
++
++const DEBOUNCE_MS = 1_000;
++const MIN_GAP_MS = 5_000;
++const EVERY_MS = 60_000;
++
++function subscribeVisibility(onChange: () => void): () => void {
++  document.addEventListener("visibilitychange", onChange);
++  return () => document.removeEventListener("visibilitychange", onChange);
++}
++
++const isVisible = () => document.visibilityState !== "hidden";
++
++/** The rows that could count, and whether each does: a change here is worth asking about. */
++function countSignature(queryClient: QueryClient): string {
++  const masterId = readAeMasterChatId(queryClient);
++  const parts = new Set<string>();
++  for (const row of aeCachedConversationRows(queryClient)) {
++    if (aeStatusOf(row.labels) !== "working") continue;
++    parts.add(`${row.id} ${row.labels?.["ae.orch"] ?? ""} ${isAeSlot(row, masterId)}`);
++  }
++  return [...parts].sort().join("\n");
++}
++
++/** Fetches and refreshes the server's count. Mounted by the sidebar's Dashboard row. */
++export function useAeServerSlots(): void {
++  const queryClient = useQueryClient();
++  const visible = useSyncExternalStore(subscribeVisibility, isVisible, isVisible);
++  useQuery({
++    queryKey: AE_SLOTS_USED_QUERY_KEY,
++    queryFn: async () => {
++      const rules = await fetchAeSlotRules();
++      queryClient.setQueryData(AE_SLOT_LIMIT_QUERY_KEY, rules.limit);
++      queryClient.setQueryData(AE_HELPERS_COUNT_QUERY_KEY, rules.helpersCount);
++      if (rules.slotsUsed === null) throw new Error("GET /v1/ae/capacity carried no slot count");
++      return rules.slotsUsed;
++    },
++    enabled: visible,
++    refetchInterval: EVERY_MS,
++    refetchIntervalInBackground: false,
++    staleTime: MIN_GAP_MS,
++    retry: false,
++  });
++  useEffect(() => {
++    if (!visible) return;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    let seen = countSignature(queryClient);
++    const unsubscribe = subscribeToQueryKeys(
++      queryClient,
++      [["conversations"], AE_MASTER_CHAT_QUERY_KEY],
++      () => {
++        const next = countSignature(queryClient);
++        if (next === seen) return;
++        seen = next;
++        if (timer !== undefined) return;
++        const state = queryClient.getQueryState(AE_SLOTS_USED_QUERY_KEY);
++        const last = Math.max(state?.dataUpdatedAt ?? 0, state?.errorUpdatedAt ?? 0);
++        timer = setTimeout(
++          () => {
++            timer = undefined;
++            void queryClient.invalidateQueries({ queryKey: AE_SLOTS_USED_QUERY_KEY });
++          },
++          Math.max(DEBOUNCE_MS, last + MIN_GAP_MS - Date.now()),
++        );
++      },
++    );
++    return () => {
++      unsubscribe();
++      clearTimeout(timer);
++    };
++  }, [queryClient, visible]);
++}
+diff --git a/web/src/shell/AeStatusMenu.test.tsx b/web/src/shell/AeStatusMenu.test.tsx
+index 058d634a83dd241ad48587d1c0bcc1e250f73e8d..35cf69f3f1a2849d2738663d4403326045886c17 100644
+--- a/web/src/shell/AeStatusMenu.test.tsx
++++ b/web/src/shell/AeStatusMenu.test.tsx
+@@ -226,11 +226,7 @@ describe("applyAeStatus", () => {
+         ],
+       }),
+     });
+-    const wrote = await applyAeStatus(
+-      new QueryClient(),
+-      conv("s1", { labels: { "ae.status": "parked" } }),
+-      "working",
+-    );
++    const wrote = await applyAeStatus(new QueryClient(), conv("s1"), "working");
+     expect(wrote).toBe(false);
+     expect(patchCalls()).toHaveLength(0);
+     const message = mocks.toast.mock.calls[0][0] as string;
+@@ -239,6 +235,26 @@ describe("applyAeStatus", () => {
+     expect(message).not.toContain("sidebar");
+   });
+ 
++  it("lets a blocked, review or parked chat go back to working at a full count", async () => {
++    serve({ capacity: json(200, { limit: 1, slots_used: 1, working: [{ id: "a" }] }) });
++    const wrote = await Promise.all(
++      ["blocked", "review", "parked"].map((status) =>
++        applyAeStatus(
++          new QueryClient(),
++          conv("s1", { labels: { "ae.status": status } }),
++          "working",
++        ),
++      ),
++    );
++    expect(wrote).toEqual([true, true, true]);
++    expect(mocks.toast).not.toHaveBeenCalled();
++  });
++
++  it("refuses by the server's slots_used, which counts chats it does not list", async () => {
++    serve({ capacity: json(200, { limit: 3, slots_used: 3, working: [{ id: "a" }] }) });
++    expect(await checkAeSlotRoom(new QueryClient(), "s1")).toMatchObject({ ok: false, used: 3 });
++  });
++
+   it("writes Working when the server has a free slot", async () => {
+     serve({
+       capacity: json(200, { limit: 3, slots_used: 2, working: [{ id: "a" }, { id: "b" }] }),
+diff --git a/web/src/shell/AeStatusMenu.tsx b/web/src/shell/AeStatusMenu.tsx
+index 71f6b0ca3960c5ebbffde048299186d2d207a0de..758b12646efcb1273f78e8e724a076a1905bc6a0 100644
+--- a/web/src/shell/AeStatusMenu.tsx
++++ b/web/src/shell/AeStatusMenu.tsx
+@@ -4,6 +4,7 @@
+ // `PATCH /v1/sessions/{id}`. Parked is label-only there, so it is here; the
+ // labels PATCH does not consult the slot cap, so Working asks
+ // `GET /v1/ae/capacity` first and refuses at the limit (omnigent-ae patch P4).
++// A blocked, review or parked chat is still open and goes back without the check.
+ 
+ import type { QueryClient } from "@tanstack/react-query";
+ import { useQueryClient } from "@tanstack/react-query";
+@@ -35,7 +36,9 @@ import { AeMenuFold } from "@/shell/AeMenuFold";
+ 
+ /** What each item writes, mirroring the Parking Lot page's button titles. */
+ export const AE_STATUS_HINTS: Record<AeStatus, string> = {
+-  working: "Set ae.status to working (takes a slot; refused when all slots are working)",
++  working:
++    "Set ae.status to working (takes a slot; a chat with no status or a reference chat is " +
++    "refused when all slots are working)",
+   blocked: "Set ae.status to blocked (waiting on someone; holds no slot)",
+   review: "Set ae.status to review (the Parking Lot's Done)",
+   parked:
+@@ -199,7 +202,8 @@ export async function checkAeSlotRoom(
+       const families = new Set(holding.map((row) => (helpers ? row.id : (row.family ?? row.id))));
+       const held = new Set([...families, ...working.map((row) => row.id)]);
+       if (!helpers && ridesInHeldSlot(queryClient, sessionId, held)) return { ok: true };
+-      const used = families.size;
++      // The server's own count; an older server sends none.
++      const used = typeof answer.slots_used === "number" ? answer.slots_used : families.size;
+       if (used < limit) return { ok: true };
+       return {
+         ok: false,
+@@ -329,8 +333,10 @@ export async function applyAeStatus(
+   conversation: Row,
+   status: AeStatus | null,
+ ): Promise<boolean> {
+-  if (aeStatusOf(conversation.labels) === status) return false;
+-  if (status === "working") {
++  const current = aeStatusOf(conversation.labels);
++  if (current === status) return false;
++  const open = current === "blocked" || current === "review" || current === "parked";
++  if (status === "working" && !open) {
+     const room = await checkAeSlotRoom(queryClient, conversation.id);
+     if (!room.ok) {
+       showToast(slotsFullMessage(room));

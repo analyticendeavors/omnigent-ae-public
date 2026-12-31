@@ -1,0 +1,1037 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:07:23 -0800
+Subject: [PATCH] [ae-patch] Show Needs response as a small speech-bubble
+ marker and size the sidebar title slot to what it holds
+
+The awaiting state in SessionStateBadge was a 104px "Needs response" pill
+that took title room from every lead and standalone row. It is now a 20px
+round marker (a 12px speech bubble on a brand-accent tint) with the same
+tooltip and aria-label; the tooltip opens above it. On a hovered or focused
+row the marker stays visible just left of the pin, archive and menu buttons,
+and the hover reserve grows by the marker plus a 4px gap only on rows that
+show it.
+
+The rest-state slot left of the chevron is now sized to what it holds
+(spinner 14, unseen dot 7, marker 20, the measured time text) instead of a
+fixed 34px, on lead rows and standalone rows alike. Hover and menu-open
+reserves are unchanged.
+---
+ web/src/components/AeAwaitingMarker.tsx       |  21 +++
+ web/src/components/SessionStateBadge.test.tsx |  23 ++-
+ web/src/components/SessionStateBadge.tsx      |  18 +-
+ web/src/lib/aeElementWidth.ts                 |  35 ++++
+ web/src/lib/aeLeadRowSlots.test.ts            | 159 ++++++++++++++----
+ web/src/lib/aeLeadRowSlots.ts                 | 111 ++++++++++--
+ web/src/shell/Sidebar.aeLeadSlots.test.tsx    |  49 ++++--
+ web/src/shell/Sidebar.aeStatus.test.tsx       |   4 +-
+ web/src/shell/Sidebar.test.tsx                |  52 +++---
+ web/src/shell/Sidebar.tsx                     | 117 +++++++++----
+ 10 files changed, 453 insertions(+), 136 deletions(-)
+ create mode 100644 web/src/components/AeAwaitingMarker.tsx
+ create mode 100644 web/src/lib/aeElementWidth.ts
+
+diff --git a/web/src/components/AeAwaitingMarker.tsx b/web/src/components/AeAwaitingMarker.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e41b055a40a767d69f0e4f4beeb811a2558dabb
+--- /dev/null
++++ b/web/src/components/AeAwaitingMarker.tsx
+@@ -0,0 +1,21 @@
++// The "Needs response" marker (omnigent-ae, 2026-12-10): a 20px round speech bubble
++// in the brand pink, in place of the 104px "Needs response" pill, so a waiting chat
++// keeps most of its title in the narrow sidebar. The count and wording stay in the
++// tooltip and aria-label (aeAwaitingTooltip), on SessionStateBadge's wrapper. Its
++// 20px (size-5) is AE_AWAITING_MARKER_W in aeLeadRowSlots.ts, which rows reserve.
++
++import { MessageCircleIcon } from "lucide-react";
++
++export function AeAwaitingMarker() {
++  return (
++    <span
++      aria-hidden
++      data-testid="ae-awaiting-marker"
++      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-brand-accent/20 text-brand-accent"
++    >
++      {/* `!`: the phone sidebar sets every glyph to 16px (index.css), which would
++          crowd the 20px circle; the bubble keeps 12px everywhere. */}
++      <MessageCircleIcon className="size-3!" strokeWidth={2.6} />
++    </span>
++  );
++}
+diff --git a/web/src/components/SessionStateBadge.test.tsx b/web/src/components/SessionStateBadge.test.tsx
+index 8df382f2ae29a68faef7e2cc351ddb01c131c4cd..8ad102eab295e342a3667a71686a7e95cb08682b 100644
+--- a/web/src/components/SessionStateBadge.test.tsx
++++ b/web/src/components/SessionStateBadge.test.tsx
+@@ -1,4 +1,4 @@
+-import { cleanup, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { SessionStateBadge } from "./SessionStateBadge";
+@@ -15,14 +15,25 @@ function renderBadge(state: SessionState) {
+ afterEach(cleanup);
+ 
+ describe("SessionStateBadge — per-state rendering", () => {
+-  it("renders awaiting as a 'Needs response' tag with a count-aware accessible label", () => {
++  it("renders awaiting as a 20px speech-bubble marker with a count-aware accessible label", () => {
+     renderBadge({ kind: "awaiting", count: 3 });
+     const badge = screen.getByTestId("session-state-badge");
+     expect(badge).toHaveAttribute("data-state", "awaiting");
+     expect(badge).toHaveAttribute("aria-label", "3 approval prompts waiting");
+-    // The approval indicator is a visible text tag (not an icon-only dot), so
+-    // it reads as "Needs response" at a glance in the row.
+-    expect(badge).toHaveTextContent("Needs response");
++    // A round pink marker in place of the 104px "Needs response" pill, so the
++    // title keeps its room; the wording lives in the tooltip and label.
++    const marker = within(badge).getByTestId("ae-awaiting-marker");
++    expect(marker).toHaveClass("size-5", "rounded-full", "bg-brand-accent/20", "text-brand-accent");
++    expect(marker.querySelector("svg")).toHaveClass("size-3!");
++    expect(badge).not.toHaveTextContent("Needs response");
++  });
++
++  it("keeps the awaiting tooltip text unchanged", async () => {
++    renderBadge({ kind: "awaiting", count: 2, cards: 1 });
++    const badge = screen.getByTestId("session-state-badge");
++    fireEvent.focus(badge);
++    const tips = await screen.findAllByText("2 approval prompts and 1 question waiting");
++    expect(tips.length).toBeGreaterThan(0);
+   });
+ 
+   it("uses singular wording when only one prompt is pending", () => {
+@@ -37,7 +48,7 @@ describe("SessionStateBadge — per-state rendering", () => {
+     renderBadge({ kind: "awaiting", count: 0, cards: 1 });
+     const badge = screen.getByTestId("session-state-badge");
+     expect(badge).toHaveAttribute("aria-label", "1 question waiting");
+-    expect(badge).toHaveTextContent("Needs response");
++    expect(within(badge).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+     cleanup();
+     renderBadge({ kind: "awaiting", count: 2, cards: 3 });
+     expect(screen.getByTestId("session-state-badge")).toHaveAttribute(
+diff --git a/web/src/components/SessionStateBadge.tsx b/web/src/components/SessionStateBadge.tsx
+index 84e49aa6adc4bd838da6c14bbd89f0d57c4387c1..749352447968013c901745b8a41647c4b829ff02 100644
+--- a/web/src/components/SessionStateBadge.tsx
++++ b/web/src/components/SessionStateBadge.tsx
+@@ -1,9 +1,8 @@
+-// Sidebar status indicator. Approval surfaces as a "Needs response" tag so
++// Sidebar status indicator. Approval surfaces as a pink speech-bubble marker so
+ // it reads at a glance; other states stay compact. Verbose copy
+ // (incl. the approval count) lives in the tooltip.
+ 
+ import { RunningDot } from "@/components/RunningDot";
+-import { Badge } from "@/components/ui/badge";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import type { SessionState } from "@/hooks/useSessionState";
+ import { cn } from "@/lib/utils";
+@@ -12,6 +11,7 @@ import { CircleAlertIcon } from "lucide-react";
+ import { aeDescribeSessionState } from "@/components/AeSessionActivity";
+ import { isAeSessionState } from "@/lib/aeSessionActivity";
+ import { aeAwaitingTooltip } from "@/lib/aeAwaiting";
++import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
+ 
+ export interface SessionStateBadgeProps {
+   state: SessionState;
+@@ -22,6 +22,8 @@ interface Visual {
+   ariaLabel: string;
+   tooltip: string;
+   render: () => ReactElement;
++  /** Where the tooltip opens; left unless set. */
++  side?: "top" | "left";
+ }
+ 
+ function describe(state: SessionState): Visual {
+@@ -33,11 +35,11 @@ function describe(state: SessionState): Visual {
+         kind: state.kind,
+         ariaLabel: tooltip,
+         tooltip,
+-        render: () => (
+-          <Badge className="border-transparent bg-brand-accent/15 text-brand-accent">
+-            Needs response
+-          </Badge>
+-        ),
++        render: () => <AeAwaitingMarker />,
++        // Above the bubble (the mockup's spot): on hover a lead's bubble sits left
++        // of the row actions, too far in for a left tooltip, which then flipped
++        // right over the actions.
++        side: "top",
+       };
+     }
+     case "running":
+@@ -109,7 +111,7 @@ export function SessionStateBadge({ state }: SessionStateBadgeProps) {
+       </TooltipTrigger>
+       {/* Opens left: the badge sits at the right edge of the narrow
+           sidebar, so a right-opening tooltip would overflow the panel. */}
+-      <TooltipContent side="left">{visual.tooltip}</TooltipContent>
++      <TooltipContent side={visual.side ?? "left"}>{visual.tooltip}</TooltipContent>
+     </Tooltip>
+   );
+ }
+diff --git a/web/src/lib/aeElementWidth.ts b/web/src/lib/aeElementWidth.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ada38193ebe9c407c73ff1e69f715208fb338f11
+--- /dev/null
++++ b/web/src/lib/aeElementWidth.ts
+@@ -0,0 +1,35 @@
++// A row's time text, measured (omnigent-ae, 2026-12-10): the title's reserve follows
++// the text's rendered width ("2d" is about half of "11mo") instead of the 34px column.
++
++import { useCallback, useEffect, useRef, useState } from "react";
++
++/**
++ * A callback ref and the element's rendered width in px, rounded up, kept current
++ * with a ResizeObserver. Null until measured, and where nothing can be measured
++ * (no ResizeObserver, or a zero width as in jsdom), so callers keep their fallback.
++ */
++export function useAeElementWidth<T extends HTMLElement>(): [
++  (el: T | null) => void,
++  number | null,
++] {
++  const [width, setWidth] = useState<number | null>(null);
++  const observer = useRef<ResizeObserver | null>(null);
++  const ref = useCallback((el: T | null) => {
++    observer.current?.disconnect();
++    observer.current = null;
++    if (el === null) {
++      setWidth(null);
++      return;
++    }
++    const measure = () => {
++      const w = Math.ceil(el.getBoundingClientRect().width);
++      setWidth(w > 0 ? w : null);
++    };
++    measure();
++    if (typeof ResizeObserver === "undefined") return;
++    observer.current = new ResizeObserver(measure);
++    observer.current.observe(el);
++  }, []);
++  useEffect(() => () => observer.current?.disconnect(), []);
++  return [ref, width];
++}
+diff --git a/web/src/lib/aeLeadRowSlots.test.ts b/web/src/lib/aeLeadRowSlots.test.ts
+index 84000b654cb362d9490173678fc0f1561a623ea5..e9b7ee299d896167a6f46ec5ffaafb517a6dc495 100644
+--- a/web/src/lib/aeLeadRowSlots.test.ts
++++ b/web/src/lib/aeLeadRowSlots.test.ts
+@@ -7,7 +7,21 @@ import {
+   AE_LEAD_CHEVRON_SLOT,
+   AE_LEAD_SPINNER_SLOT,
+   AE_LEAD_TIME_SLOT,
++  AE_AWAITING_MARKER_W,
++  AE_LEAD_AWAITING_SLOT,
++  AE_LEAD_ACTIONS_RESERVE_AWAITING,
++  AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING,
++  AE_ROW_AWAITING_RESERVE,
++  AE_ROW_AWAITING_RESERVE_SHARED,
++  AE_ROW_AWAITING_SLOT,
++  AE_ROW_AWAITING_ACTIONS_RESERVE,
++  AE_ROW_AWAITING_ACTIONS_RESERVE_MENU,
++  AE_ROW_TIME_RESERVE,
++  AE_ROW_TIME_RESERVE_SHARED,
++  AE_ROW_TIME_SHARED_RIGHT,
+   aeLeadRowGeometry,
++  aeSlotMarkerWidth,
++  aeTimeWidthStyle,
+ } from "@/lib/aeLeadRowSlots";
+ 
+ const classes = (cls: string) => cls.split(/\s+/);
+@@ -23,75 +37,160 @@ describe("lead row slots", () => {
+     expect(AE_LEAD_TIME_SLOT).toContain(AE_TIME_COLUMN);
+     expect(AE_LEAD_SPINNER_SLOT).toContain("w-4");
+     // chevron 4 + 20, gap 4 -> time at 28.
+-    const idle = aeLeadRowGeometry({ shared: false, wide: null, marker: false, spinner: false });
++    const idle = aeLeadRowGeometry({
++      shared: false,
++      wide: null,
++      marker: false,
++      slotWidth: 18,
++      spinner: false,
++    });
+     expect(idle.markerRight).toBe(28);
+   });
+ 
++  it("sizes markers to what they draw", () => {
++    expect(AE_AWAITING_MARKER_W).toBe(20);
++    expect(aeSlotMarkerWidth("awaiting")).toBe(20);
++    expect(aeSlotMarkerWidth("unseen")).toBe(7);
++    expect(aeSlotMarkerWidth("disconnected")).toBe(8);
++    expect(aeSlotMarkerWidth("running")).toBe(14);
++    expect(aeSlotMarkerWidth("error")).toBe(14);
++    // The draft pencil (no session state).
++    expect(aeSlotMarkerWidth(null)).toBe(14);
++  });
++
+   describe("geometry", () => {
+     const g = aeLeadRowGeometry;
+-    const none = { marker: false, spinner: false };
+-    it("idle, not shared: the title runs to the time slot, with no spinner room held", () => {
+-      // time 28..62, then the 8px title gap (the spinner used to hold 66..82, reserve 90).
+-      expect(g({ shared: false, wide: null, ...none })).toEqual({
++    const idle = { marker: false, spinner: false };
++    it("idle, not shared: the title runs to the time text's measured width", () => {
++      // "2d" is 18px wide: 28..46, then the 8px title gap.
++      expect(g({ shared: false, wide: null, slotWidth: 18, ...idle })).toEqual({
+         markerRight: 28,
+         spinnerRight: null,
+         spinnerInTime: false,
+         sharedRight: null,
+-        reserve: 70,
++        reserve: 54,
+       });
+     });
+-    it("idle, shared: the icon sits left of the time slot", () => {
+-      expect(g({ shared: true, wide: null, ...none })).toEqual({
++    it("keeps the 34px column while the time is unmeasured", () => {
++      expect(g({ shared: false, wide: null, slotWidth: null, ...idle }).reserve).toBe(70);
++    });
++    it("an empty time slot leaves the title running to the chevron", () => {
++      expect(g({ shared: false, wide: null, slotWidth: 0, ...idle }).reserve).toBe(36);
++    });
++    it("idle, shared: the icon sits left of the time text", () => {
++      expect(g({ shared: true, wide: null, slotWidth: 18, ...idle })).toEqual({
+         markerRight: 28,
+         spinnerRight: null,
+         spinnerInTime: false,
+-        sharedRight: 66,
+-        reserve: 98,
++        sharedRight: 50,
++        reserve: 82,
+       });
+     });
+     it.each([
+-      ["pill", 132],
++      ["awaiting", 20, 56],
++      ["unseen", 7, 43],
++    ] as const)("a %s marker keeps %ipx, not the 34px column", (kind, w, reserve) => {
++      const r = g({
++        shared: false,
++        wide: null,
++        marker: true,
++        slotWidth: aeSlotMarkerWidth(kind),
++        spinner: false,
++      });
++      expect(aeSlotMarkerWidth(kind)).toBe(w);
++      expect(r.markerRight).toBe(28);
++      expect(r.reserve).toBe(reserve);
++    });
++    it.each([
+       ["scheduled", 96],
+       ["badge", 72],
+-    ] as const)("wide %s marker, not shared, no spinner", (wide, left) => {
+-      const r = g({ shared: false, wide, marker: true, spinner: false });
++    ] as const)("wide %s badge, not shared, no spinner", (wide, left) => {
++      const r = g({ shared: false, wide, marker: true, slotWidth: 14, spinner: false });
+       expect(r.markerRight).toBe(28);
+       expect(r.reserve).toBe(left + 8);
+     });
+-    it("wide pill, shared: the icon clears the pill", () => {
+-      expect(g({ shared: true, wide: "pill", marker: true, spinner: false })).toEqual({
++    it("the bubble, shared: the icon clears it", () => {
++      expect(g({ shared: true, wide: null, marker: true, slotWidth: 20, spinner: false })).toEqual({
+         markerRight: 28,
+         spinnerRight: null,
+         spinnerInTime: false,
+-        sharedRight: 136,
+-        reserve: 168,
++        sharedRight: 52,
++        reserve: 84,
+       });
+     });
+-    it("a spinner with nothing else in the time slot takes the time's place", () => {
+-      const r = g({ shared: false, wide: null, marker: false, spinner: true });
++    it("a spinner with nothing else in the time slot takes the time's place at 14px", () => {
++      const r = g({ shared: false, wide: null, marker: false, slotWidth: 18, spinner: true });
+       expect(r.spinnerInTime).toBe(true);
+       expect(r.spinnerRight).toBe(28);
+-      // Nothing shifts when thinking starts: the reserve is the idle row's.
+-      expect(r.reserve).toBe(g({ shared: false, wide: null, ...none }).reserve);
++      expect(r.reserve).toBe(28 + 14 + 8);
+     });
+-    it("a spinner beside a narrow marker sits left of the time slot", () => {
+-      const r = g({ shared: false, wide: null, marker: true, spinner: true });
++    it("a spinner beside the bubble sits left of it", () => {
++      const r = g({ shared: false, wide: null, marker: true, slotWidth: 20, spinner: true });
+       expect(r.spinnerInTime).toBe(false);
+-      expect(r.spinnerRight).toBe(66);
+-      expect(r.reserve).toBe(66 + 16 + 8);
++      expect(r.spinnerRight).toBe(28 + 20 + 4);
++      expect(r.reserve).toBe(52 + 16 + 8);
+     });
+-    it("a spinner beside a wide marker starts left of it, never over it", () => {
+-      const r = g({ shared: false, wide: "pill", marker: true, spinner: true });
++    it("a spinner beside a wide badge starts left of it, never over it", () => {
++      const r = g({ shared: false, wide: "badge", marker: true, slotWidth: 14, spinner: true });
+       expect(r.markerRight).toBe(28);
+-      expect(r.spinnerRight).toBe(28 + 104 + 4);
+-      expect(r.reserve).toBe(136 + 16 + 8);
+-      const shared = g({ shared: true, wide: "scheduled", marker: true, spinner: true });
++      expect(r.spinnerRight).toBe(28 + 44 + 4);
++      expect(r.reserve).toBe(76 + 16 + 8);
++      const shared = g({
++        shared: true,
++        wide: "scheduled",
++        marker: true,
++        slotWidth: 14,
++        spinner: true,
++      });
+       expect(shared.spinnerRight).toBe(28 + 68 + 4);
+       expect(shared.sharedRight).toBe(100 + 16 + 4);
+       expect(shared.reserve).toBe(shared.sharedRight! + 24 + 8);
+     });
+   });
+ 
++  describe("needs-response bubble on hover", () => {
++    it("moves a lead's bubble 4px left of the actions and keeps it in view", () => {
++      const c = classes(AE_LEAD_AWAITING_SLOT);
++      expect(c).toContain("md:group-hover:right-[110px]!");
++      expect(c).toContain(
++        "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:right-[110px]!",
++      );
++      expect(c).toContain("md:group-has-[[aria-expanded=true]]:right-[110px]!");
++      expect(AE_LEAD_AWAITING_SLOT).not.toContain("opacity-0");
++      // Only the bubble's own box takes the pointer, for its tooltip.
++      expect(c).toContain("pointer-events-none");
++      expect(c).toContain("md:group-hover:*:pointer-events-auto");
++    });
++    it("grows a lead's hover reserve by the bubble and a 4px gap, only for that row", () => {
++      // 106 (actions) + 4 + 20.
++      expect(classes(AE_LEAD_ACTIONS_RESERVE_AWAITING)).toEqual([
++        "md:group-hover:pr-[130px]!",
++        "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[130px]!",
++      ]);
++      expect(AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING).toBe("md:pr-[130px]!");
++    });
++    it("does the same on a row outside a family", () => {
++      expect(AE_ROW_AWAITING_RESERVE).toBe("pr-[34px]");
++      expect(AE_ROW_AWAITING_RESERVE_SHARED).toBe("pr-14");
++      expect(classes(AE_ROW_AWAITING_SLOT)).toContain("md:group-hover:right-20");
++      expect(AE_ROW_AWAITING_SLOT).not.toContain("opacity-0");
++      expect(AE_ROW_AWAITING_ACTIONS_RESERVE).toBe(
++        "md:group-hover:pr-26 md:group-has-[:focus-visible]:pr-26",
++      );
++      expect(AE_ROW_AWAITING_ACTIONS_RESERVE_MENU).toBe("md:pr-26");
++    });
++  });
++
++  describe("time text on a row outside a family", () => {
++    it("reserves the measured width plus the gap, 34px until measured", () => {
++      expect(AE_ROW_TIME_RESERVE).toBe("pr-[calc(var(--ae-time-w,34px)+16px)]");
++      expect(AE_ROW_TIME_RESERVE_SHARED).toBe("pr-[calc(var(--ae-time-w,34px)+44px)]");
++      expect(AE_ROW_TIME_SHARED_RIGHT).toBe("right-[calc(var(--ae-time-w,34px)+12px)]");
++      expect(aeTimeWidthStyle(null)).toBeUndefined();
++      expect(aeTimeWidthStyle(17)).toEqual({ "--ae-time-w": "17px" });
++    });
++  });
++
+   describe("actions overlay", () => {
+     it("takes no pointer events, exists only at md and up, and stays clear of the chevron", () => {
+       const c = classes(AE_LEAD_ACTIONS_OVERLAY);
+diff --git a/web/src/lib/aeLeadRowSlots.ts b/web/src/lib/aeLeadRowSlots.ts
+index d1421a2fa29beb4bd8ec3736956acc82c1f2fcdd..e8e052cfec0163e245a56ae66d016ca69a478ee7 100644
+--- a/web/src/lib/aeLeadRowSlots.ts
++++ b/web/src/lib/aeLeadRowSlots.ts
+@@ -1,6 +1,7 @@
+ // A family lead row's fixed right-hand slots (omnigent-ae, 2026-10-26). Reading
+ // right to left: the open/close chevron (20px, 4px from the edge), then the time or
+-// alert dot (the 34px AE_TIME_COLUMN). Each slot is absolutely placed from the
++// alert dot (right-aligned in the 34px AE_TIME_COLUMN; the title's reserve follows
++// what the slot holds, aeLeadRowGeometry). Each slot is absolutely placed from the
+ // row's right edge, so none moves when the pointer arrives; the hover actions
+ // overlay the time column and never reach the chevron, and the title truncates at
+ // their left edge. Rows: shell/Sidebar.tsx,
+@@ -10,7 +11,7 @@
+ // time's place, since "now" is all the time would say. It used to keep a 16px slot
+ // of its own on every lead row, which left about 28px of the title empty on an
+ // idle row (the owner, 2026-10-26). Only when the time slot holds another marker (an
+-// unseen dot, a draft, "Needs response") does the spinner sit left of it.
++// unseen dot, a draft, the "Needs response" bubble) does the spinner sit left of it.
+ 
+ import { AE_TIME_COLUMN } from "@/lib/aeFamilyBadge";
+ 
+@@ -30,18 +31,41 @@ const GAP = 4;
+ const CHEVRON_RIGHT = 4;
+ const CHEVRON_W = 20;
+ const TIME_RIGHT = CHEVRON_RIGHT + CHEVRON_W + GAP; // 28
+-const TIME_W = 34;
+-const TIME_END = TIME_RIGHT + TIME_W; // 62
+ const SPINNER_W = 16;
+ const SHARED_W = 24;
+ const TITLE_GAP = 8;
+ 
++/** The "Needs response" marker: a 20px round speech bubble (AeAwaitingMarker). */
++export const AE_AWAITING_MARKER_W = 20;
++
++// What the time slot holds, px wide, so the title runs up to it at rest (the owner,
++// 2026-12-10: the slot used to keep 34px for a 14px spinner or a 7px dot). The time
++// text is measured where it renders; 34px (the column) stands in until it is.
++const CONTENT_W = {
++  awaiting: AE_AWAITING_MARKER_W,
++  spinner: 14,
++  unseen: 7,
++  disconnected: 8,
++  icon: 14,
++} as const;
++const TIME_FALLBACK_W = 34;
++
++/**
++ * How wide a marker in the time slot is: the speech bubble, the unseen dot, the
++ * disconnected ring, a spinner, or a 14px icon (an error, or the draft pencil, `null`).
++ */
++export function aeSlotMarkerWidth(kind: string | null): number {
++  if (kind === "awaiting" || kind === "unseen" || kind === "disconnected") return CONTENT_W[kind];
++  if (kind === "running" || kind === "starting") return CONTENT_W.spinner;
++  return CONTENT_W.icon;
++}
++
+ /**
+- * How wide a wide marker is, from the reserves the other rows give it (reserve minus
+- * the 4px right offset and the 8px title gap): the "Needs response" pill pr-29 -> 104,
+- * a scheduled time pr-20 -> 68, any other activity badge pr-14 -> 44.
++ * How wide a wide activity badge is, from the reserves the other rows give it
++ * (reserve minus the 4px right offset and the 8px title gap): a scheduled time
++ * pr-20 -> 68, any other activity badge pr-14 -> 44.
+  */
+-const WIDE_WIDTH = { pill: 104, scheduled: 68, badge: 44 } as const;
++const WIDE_WIDTH = { scheduled: 68, badge: 44 } as const;
+ export type AeLeadWideMarker = keyof typeof WIDE_WIDTH;
+ 
+ export interface AeLeadRowGeometry {
+@@ -62,24 +86,35 @@ export interface AeLeadRowGeometry {
+ 
+ /**
+  * Where a lead's markers sit and how much padding the title keeps, decided by
+- * (shared, wide marker, another marker in the time slot, spinner showing). The
+- * spinner takes the time slot when nothing else is there; otherwise it sits left of
+- * the marker (a wide one is right-anchored at the time slot and grows left). The
+- * shared icon sits left of whatever is leftmost. An idle row keeps only the time
+- * slot, so the title runs to it.
++ * (shared, wide badge, what the time slot holds, spinner showing). The time slot is
++ * right-anchored and as wide as what it holds: the marker, the time text, the
++ * spinner when it takes the time's place, or nothing. Otherwise the spinner sits
++ * left of the marker (a wide badge grows left from the time slot). The shared icon
++ * sits left of whatever is leftmost.
+  */
+ export function aeLeadRowGeometry(opts: {
+   shared: boolean;
+   wide: AeLeadWideMarker | null;
+   /** The time slot holds a marker of its own (a state badge or the draft pencil). */
+   marker: boolean;
++  /**
++   * The marker's width (aeSlotMarkerWidth) when `marker`, else the time text's
++   * rendered width; 0 when the slot is empty, null while the time is unmeasured.
++   */
++  slotWidth: number | null;
+   spinner: boolean;
+ }): AeLeadRowGeometry {
+-  const markerLeft = opts.wide === null ? TIME_END : TIME_RIGHT + WIDE_WIDTH[opts.wide];
+   const spinnerInTime = opts.spinner && !opts.marker;
+   const spinnerBeside = opts.spinner && opts.marker;
++  const content =
++    opts.wide !== null
++      ? WIDE_WIDTH[opts.wide]
++      : spinnerInTime
++        ? CONTENT_W.spinner
++        : (opts.slotWidth ?? TIME_FALLBACK_W);
++  const markerLeft = TIME_RIGHT + content;
+   const spinnerRight = spinnerInTime ? TIME_RIGHT : spinnerBeside ? markerLeft + GAP : null;
+-  const left = spinnerBeside ? markerLeft + GAP + SPINNER_W : Math.max(markerLeft, TIME_END);
++  const left = spinnerBeside ? markerLeft + GAP + SPINNER_W : markerLeft;
+   const sharedRight = opts.shared ? left + GAP : null;
+   const reserve = sharedRight === null ? left + TITLE_GAP : sharedRight + SHARED_W + TITLE_GAP;
+   return { markerRight: TIME_RIGHT, spinnerRight, spinnerInTime, sharedRight, reserve };
+@@ -105,6 +140,52 @@ export const AE_LEAD_ACTIONS_RESERVE = [
+ /** The same reserve while the row's menu is open (it is portaled, so :hover drops). */
+ export const AE_LEAD_ACTIONS_RESERVE_MENU = "md:pr-[106px]!";
+ 
++// The "Needs response" bubble stays in view while the actions show, 4px left of
++// them (106 + 4 = 110), and takes the pointer (its own box only, `*:`, so the rest
++// of the slot still clicks through to the row) so its tooltip can be reached; the
++// title then ends at
++// the bubble: 110 + 20 = 130. `!` beats the slot's inline right offset and the row's
++// inline padding. Written out in full for Tailwind.
++export const AE_LEAD_AWAITING_SLOT = [
++  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center",
++  "md:group-hover:*:pointer-events-auto md:group-hover:right-[110px]!",
++  "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:right-[110px]!",
++  "md:group-has-[[aria-expanded=true]]:right-[110px]!",
++].join(" ");
++export const AE_LEAD_ACTIONS_RESERVE_AWAITING = [
++  "md:group-hover:pr-[130px]!",
++  "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[130px]!",
++].join(" ");
++export const AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING = "md:pr-[130px]!";
++
++// A row outside a family puts its marker in a 24px box at right-1 (center 16px from
++// the edge, under the kebab), so the bubble's left edge is 4 + 2 + 20 = 26 and the
++// title keeps the 8px gap: 34. With the shared icon it keeps the dot rows' pr-14.
++// While its pin, archive and kebab show (pr-20, 80px), the box moves 80px in and the
++// title ends at it: 80 + 24 = 104 (pr-26).
++export const AE_ROW_AWAITING_RESERVE = "pr-[34px]";
++export const AE_ROW_AWAITING_RESERVE_SHARED = "pr-14";
++export const AE_ROW_AWAITING_SLOT = [
++  "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center",
++  "md:group-hover:*:pointer-events-auto md:group-hover:right-20",
++  "md:group-has-[:focus-visible]:right-20 md:group-has-[[aria-expanded=true]]:right-20",
++].join(" ");
++export const AE_ROW_AWAITING_ACTIONS_RESERVE =
++  "md:group-hover:pr-26 md:group-has-[:focus-visible]:pr-26";
++export const AE_ROW_AWAITING_ACTIONS_RESERVE_MENU = "md:pr-26";
++
++// A row outside a family puts its time right-2, right-aligned in the 34px column; the
++// title ends 8px before the text's rendered width (the --ae-time-w style the row
++// sets), and the shared icon sits 4px left of it.
++export const AE_ROW_TIME_RESERVE = "pr-[calc(var(--ae-time-w,34px)+16px)]";
++export const AE_ROW_TIME_RESERVE_SHARED = "pr-[calc(var(--ae-time-w,34px)+44px)]";
++export const AE_ROW_TIME_SHARED_RIGHT = "right-[calc(var(--ae-time-w,34px)+12px)]";
++
++/** The --ae-time-w style for a measured time text; nothing while unmeasured. */
++export function aeTimeWidthStyle(width: number | null): Record<string, string> | undefined {
++  return width === null ? undefined : { "--ae-time-w": `${width}px` };
++}
++
+ /** The buttons inside the wrapper take clicks even though the wrapper does not. */
+ export const AE_LEAD_ACTION_BUTTON = "pointer-events-auto";
+ 
+diff --git a/web/src/shell/Sidebar.aeLeadSlots.test.tsx b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+index 026360d86afdc972b6e8d7185b060d00b89caddb..316d74da2628f981a080193b98feca2c12099c41 100644
+--- a/web/src/shell/Sidebar.aeLeadSlots.test.tsx
++++ b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+@@ -184,10 +184,11 @@ describe("lead row slots", () => {
+     ).toBe(idle);
+   });
+ 
+-  it("keeps no room for a spinner on an idle lead, so the title runs to the time", () => {
++  it("keeps no room for a spinner on an idle lead, so the title runs to what the slot holds", () => {
+     renderSidebar();
+     expect(within(lead()).queryByTestId("ae-lead-spinner")).toBeNull();
+-    expect(link().style.paddingRight).toBe("70px");
++    // No time shown here, so the slot is empty: 28 + the 8px title gap.
++    expect(link().style.paddingRight).toBe("36px");
+   });
+ 
+   it("puts a thinking lead's spinner in the time slot, in place of the time", () => {
+@@ -198,8 +199,8 @@ describe("lead row slots", () => {
+     expect(spinner.getAttribute("data-in-time")).toBe("true");
+     expect(within(lead()).queryByTestId("ae-lead-time")).toBeNull();
+     expect(within(lead()).queryByTestId("session-row-updated")).toBeNull();
+-    // Same reserve as idle: the title does not move when thinking starts.
+-    expect(link().style.paddingRight).toBe("70px");
++    // The slot is as wide as the 14px spinner: 28 + 14 + the 8px title gap.
++    expect(link().style.paddingRight).toBe("50px");
+   });
+ 
+   it("shows the folded-running spinner in the time slot", () => {
+@@ -210,27 +211,49 @@ describe("lead row slots", () => {
+     expect(within(lead()).queryByTestId("ae-family-fold-running")).toBeNull();
+   });
+ 
+-  it("reserves a wide pill's width for a shared lead and puts the icon clear of it", () => {
++  it("reserves the 20px bubble for a shared lead and puts the icon clear of it", () => {
+     useRows(ROWS.map((c) => (c.id === sid("Lead") ? { ...c, owner: "other@example.com" } : c)));
+     mocks.states.set(sid("Lead"), { kind: "awaiting", count: 1 });
+     renderSidebar();
+-    expect(link().style.paddingRight).toBe("168px");
+-    expect(within(lead()).getByRole("img", { name: "Shared session" }).style.right).toBe("136px");
++    // Bubble 28..48, icon 52..76, then the 8px title gap.
++    expect(link().style.paddingRight).toBe("84px");
++    expect(within(lead()).getByRole("img", { name: "Shared session" }).style.right).toBe("52px");
+   });
+ 
+-  it("puts the folded-running spinner left of a wide marker in the time slot", () => {
++  it("sizes an idle lead's slot to its unseen dot, not the 34px column", () => {
++    mocks.states.set(sid("Lead"), { kind: "unseen" });
++    renderSidebar();
++    expect(link().style.paddingRight).toBe(`${28 + 7 + 8}px`);
++  });
++
++  it("keeps the bubble in view left of the actions on hover, and widens only that row's reserve", () => {
++    mocks.states.set(sid("Lead"), { kind: "awaiting", count: 1 });
++    renderSidebar();
++    const slot = within(lead()).getByTestId("ae-lead-time");
++    expect(slot.className).toContain("md:group-hover:right-[110px]!");
++    expect(slot.className).not.toContain("md:group-hover:opacity-0");
++    expect(link().className).toContain("md:group-hover:pr-[130px]!");
++    expect(link().className).not.toContain("md:group-hover:pr-[106px]!");
++    // The tooltip text is unchanged.
++    expect(
++      within(slot).getByRole("img", { name: "1 approval prompt waiting" }),
++    ).toBeInTheDocument();
++    expect(within(slot).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
++  });
++
++  it("puts the folded-running spinner left of the bubble in the time slot", () => {
+     mocks.states.set(sid("Lead"), { kind: "awaiting", count: 1 });
+     useRows(ROWS.map((c) => (c.id === sid("Child A") ? { ...c, status: "running" as const } : c)));
+     renderSidebar();
+     fireEvent.click(chevron());
+-    const pill = within(lead()).getByTestId("ae-lead-time");
+-    expect(pill.style.right).toBe("28px");
+-    expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("136px");
+-    expect(link().style.paddingRight).toBe("160px");
++    const marker = within(lead()).getByTestId("ae-lead-time");
++    expect(marker.style.right).toBe("28px");
++    expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("52px");
++    expect(link().style.paddingRight).toBe("76px");
+   });
+ 
+   it("lets focus on the chevron leave the time and spinner alone, but not focus in the actions", () => {
+-    mocks.states.set(sid("Lead"), { kind: "awaiting", count: 1 });
++    mocks.states.set(sid("Lead"), { kind: "unseen" });
+     renderSidebar();
+     const hide = within(lead()).getByTestId("ae-lead-time").className;
+     expect(hide).toContain(
+diff --git a/web/src/shell/Sidebar.aeStatus.test.tsx b/web/src/shell/Sidebar.aeStatus.test.tsx
+index e35cf6c706e010b7c46705f9563283190e1bdcba..78a6bf81a5b3efab44fb09528cc4de484abb35f5 100644
+--- a/web/src/shell/Sidebar.aeStatus.test.tsx
++++ b/web/src/shell/Sidebar.aeStatus.test.tsx
+@@ -382,7 +382,7 @@ describe("open question card marker", () => {
+     const [card] = badgeOf("c");
+     expect(card).toHaveAttribute("data-state", "awaiting");
+     expect(card).toHaveAccessibleName("1 question waiting");
+-    expect(within(card).getByText("Needs response")).toBeInTheDocument();
++    expect(within(card).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+     expect(badgeOf("p")[0]).toHaveAccessibleName("1 approval prompt waiting");
+     expect(badgeOf("s")).toHaveLength(0);
+   });
+@@ -393,7 +393,7 @@ describe("open question card marker", () => {
+     const badges = badgeOf("b");
+     expect(badges).toHaveLength(1);
+     expect(badges[0]).toHaveAccessibleName("1 approval prompt and 2 questions waiting");
+-    expect(screen.getAllByText("Needs response")).toHaveLength(1);
++    expect(screen.getAllByTestId("ae-awaiting-marker")).toHaveLength(1);
+   });
+ });
+ 
+diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
+index 670e5dfaf8e8aafba0f5e5c3c3bc5be7d0bf1c8b..d9e66a603214cb43ea17ecec3cae2c8487a649a8 100644
+--- a/web/src/shell/Sidebar.test.tsx
++++ b/web/src/shell/Sidebar.test.tsx
+@@ -639,11 +639,12 @@ describe("Sidebar session list", () => {
+     expect(row.className).not.toMatch(/(?:^|\s)md:pr-20(?:\s|$)/);
+   });
+ 
+-  it("narrows the awaiting row's reserve on the same trigger that fades its tag", () => {
+-    // The "Needs response" tag is absolutely positioned, so the row's right
+-    // padding is the only thing keeping the title clear of it. If the padding
+-    // narrows on a trigger the tag's fade doesn't share, the title slides under
+-    // a still-visible tag — which is what a plain click did via `focus-within`.
++  it("keeps the awaiting bubble in view, left of the actions, on the trigger that widens the reserve", () => {
++    // The bubble is absolutely positioned, so the row's right padding is the only
++    // thing keeping the title clear of it. On hover and keyboard focus the actions
++    // show and the bubble moves left of them (right-20) instead of fading, so its
++    // tooltip can be reached; the reserve widens by the bubble on the same
++    // triggers (pr-26), so the title never slides under it.
+     mockConversations([
+       conv("conv_awaiting", "Claude Code", {
+         title: "Awaiting row title",
+@@ -655,16 +656,17 @@ describe("Sidebar session list", () => {
+     const row = screen.getByText("Awaiting row title").closest("a")!;
+     const tag = screen.getByTestId("session-state-badge");
+     expect(tag).toHaveAttribute("data-state", "awaiting");
++    expect(tag).toHaveAttribute("aria-label", "1 approval prompt waiting");
++    expect(row).toHaveClass("pr-[34px]");
+ 
+-    // Every state that narrows the reserve must also fade the tag, and vice
+-    // versa, so the two can never disagree about whether the space is free.
+     for (const trigger of ["md:group-hover:", "md:group-has-[:focus-visible]:"]) {
+-      expect(row.className).toContain(`${trigger}pr-20`);
+-      expect(tag.parentElement!.className).toContain(`${trigger}opacity-0`);
++      expect(row.className).toContain(`${trigger}pr-26`);
++      expect(row.className).not.toContain(`${trigger}pr-20`);
++      expect(tag.parentElement!.className).toContain(`${trigger}right-20`);
++      expect(tag.parentElement!.className).not.toContain(`${trigger}opacity-0`);
+     }
+-    // `focus-within` fires for a plain mouse click, which the tag's fade does
+-    // not react to — the mismatch that put the title under the selected row's
+-    // tag.
++    // `focus-within` fires for a plain mouse click, which the bubble does not
++    // react to.
+     expect(row.className).not.toContain("focus-within");
+   });
+ 
+@@ -685,9 +687,9 @@ describe("Sidebar session list", () => {
+     expect(slot).toHaveClass("right-1", "w-6", "justify-center");
+   });
+ 
+-  it("does not constrain a row's awaiting pill to the dot slot", () => {
+-    // The "Needs response" pill is wider than the dot markers; the size-6 box
+-    // would clip its label, so the pill keeps its natural width.
++  it("centers a row's awaiting bubble in the dot slot, under the kebab", () => {
++    // The 20px "Needs response" bubble fits the size-6 box, so it lines up with
++    // the dot markers.
+     mockConversations([
+       conv("conv_awaiting", "Claude Code", {
+         title: "Awaiting row",
+@@ -697,8 +699,7 @@ describe("Sidebar session list", () => {
+     renderSidebar();
+ 
+     const slot = screen.getByTestId("session-state-badge").parentElement!;
+-    expect(slot).toHaveClass("right-1");
+-    expect(slot).not.toHaveClass("w-6");
++    expect(slot).toHaveClass("right-1", "w-6", "justify-center");
+   });
+ 
+   it("offers the four display filters and defaults to My sessions", () => {
+@@ -1332,7 +1333,7 @@ describe("Sidebar session list", () => {
+     );
+     expect(within(workingRow).queryByText("now")).toBeNull();
+ 
+-    // Awaiting rows keep the "Needs response" badge without a timestamp.
++    // Awaiting rows keep the "Needs response" bubble without a timestamp.
+     const awaitingRow = screen.getByRole("link", { name: /conv_awaiting/ }).closest("li")!;
+     expect(within(awaitingRow).getByTestId("session-state-badge")).toHaveAttribute(
+       "data-state",
+@@ -2669,7 +2670,7 @@ describe("Sidebar collapsed project marker", () => {
+     // marker surfaces on the project header.
+     const header = screen.getByRole("button", { name: /^Customer X/ });
+     expect(header).toHaveAttribute("aria-expanded", "false");
+-    expect(within(header).getByText("Needs response")).toBeInTheDocument();
++    expect(within(header).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+   });
+ 
+   it("drops the header marker once the project is expanded", () => {
+@@ -2686,7 +2687,7 @@ describe("Sidebar collapsed project marker", () => {
+     const header = screen.getByRole("button", { name: /^Customer X/ });
+     expect(header).toHaveAttribute("aria-expanded", "true");
+     // The visible row now owns the badge; the header no longer carries it.
+-    expect(within(header).queryByText("Needs response")).toBeNull();
++    expect(within(header).queryByTestId("ae-awaiting-marker")).toBeNull();
+   });
+ 
+   it("shows no header marker when no filed row has one", () => {
+@@ -2697,7 +2698,7 @@ describe("Sidebar collapsed project marker", () => {
+     renderSidebar();
+ 
+     const header = screen.getByRole("button", { name: /^Customer X/ });
+-    expect(within(header).queryByText("Needs response")).toBeNull();
++    expect(within(header).queryByTestId("ae-awaiting-marker")).toBeNull();
+   });
+ 
+   // A dot/spinner marker on a collapsed project must sit in the same size-6
+@@ -2732,10 +2733,9 @@ describe("Sidebar collapsed project marker", () => {
+     );
+   });
+ 
+-  // The "awaiting" pill is wider than the dot markers; constraining it to the
+-  // size-6 box would clip its "Needs response" label, so it keeps its natural
+-  // width.
+-  it("does not constrain the collapsed-project awaiting pill to the dot slot", () => {
++  // The 20px "Needs response" bubble fits the size-6 box, so it lines up with
++  // the dot markers down the sidebar.
++  it("centers the collapsed-project awaiting bubble in the dot slot", () => {
+     projectsMock.push("Customer X");
+     mockConversations([
+       conv("conv_awaiting", "Claude Code", {
+@@ -2746,7 +2746,7 @@ describe("Sidebar collapsed project marker", () => {
+     renderSidebar();
+ 
+     const slot = screen.getByTestId("session-state-badge").parentElement!;
+-    expect(slot).not.toHaveClass("w-6");
++    expect(slot).toHaveClass("w-6");
+   });
+ });
+ 
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 92591cc5c39d3d3fd9adeea96abbf9ceafe5e596..1fa6eafdb2be9167300d84889ea13fc9c2c9e03b 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -281,7 +281,21 @@ import {
+   AE_LEAD_SPINNER_SLOT,
+   AE_LEAD_TIME_SLOT,
+   aeLeadRowGeometry,
++  aeSlotMarkerWidth,
++  AE_LEAD_AWAITING_SLOT,
++  AE_LEAD_ACTIONS_RESERVE_AWAITING,
++  AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING,
++  AE_ROW_AWAITING_RESERVE,
++  AE_ROW_AWAITING_RESERVE_SHARED,
++  AE_ROW_AWAITING_SLOT,
++  AE_ROW_AWAITING_ACTIONS_RESERVE,
++  AE_ROW_AWAITING_ACTIONS_RESERVE_MENU,
++  AE_ROW_TIME_RESERVE,
++  AE_ROW_TIME_RESERVE_SHARED,
++  AE_ROW_TIME_SHARED_RIGHT,
++  aeTimeWidthStyle,
+ } from "@/lib/aeLeadRowSlots";
++import { useAeElementWidth } from "@/lib/aeElementWidth";
+ import { useAeFamilyClosed } from "@/lib/aeFamilyClosed";
+ import { AeFamilyDot, AeFamilyFilterBar } from "@/shell/AeFamilyDot";
+ import * as AeTree from "@/shell/AeFamilyTree";
+@@ -353,14 +367,13 @@ import { ALT_KEY, ARIA_MOD_KEY, CompactShortcutKeys, MOD_KEY } from "@/component
+ const SESSION_STATE_SLOT_CLASS =
+   "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center transition-opacity md:group-hover:opacity-0 md:group-has-[:focus-visible]:opacity-0 md:group-has-[[aria-expanded=true]]:opacity-0";
+ 
+-// Small markers (running/starting/unseen dot, or the draft pencil when there's
+-// no session state) get a fixed size-6 centered box so their glyph lands 16px
+-// from the right edge — lining up vertically with the desktop kebab and the
+-// size-6 section-header icons above (the marker column) in every viewport. The
+-// "awaiting" pill keeps its natural width — a fixed box would clip its "Needs
+-// response" label.
++// Small markers (running/starting/unseen dot, the 20px "Needs response" bubble,
++// or the draft pencil when there's no session state) get a fixed size-6 centered
++// box so their glyph lands 16px from the right edge, lining up vertically with
++// the desktop kebab and the size-6 section-header icons above (the marker column)
++// in every viewport. Wide activity badges keep their natural width.
+ function isDotMarker(state: SessionState | null): boolean {
+-  return state === null || (state.kind !== "awaiting" && !aeIsWideMarker(state));
++  return state === null || !aeIsWideMarker(state);
+ }
+ const SESSION_STATE_DOT_SLOT_CLASS = "w-6 justify-center";
+ 
+@@ -3507,9 +3520,8 @@ function SectionHeader({
+               : hasPersistentAction
+                 ? "mr-7"
+                 : clusterRestMargin,
+-            // Dot/spinner markers get the fixed size-6 centered box (center
+-            // lands 16px from the edge, matching the rows). The "awaiting"
+-            // pill keeps its natural width so its label isn't clipped.
++            // Dot/spinner/bubble markers get the fixed size-6 centered box
++            // (center lands 16px from the edge, matching the rows).
+             isDotMarker(marker) && "w-6",
+             // Fade out so the revealed kebab takes the marker's place,
+             // mirroring a row's time/marker slot.
+@@ -5091,17 +5103,22 @@ function ConversationRowImpl({
+   const hasSessionIndicator = (sessionState !== null || showDraftIndicator) && !leadSpinner;
+   // The "Show → Updated" timestamp takes the indicator slot only when it's free.
+   const show = useContext(SidebarShowContext);
++  // The time text's rendered width: the title runs up to it, not to the 34px column.
++  const [timeRef, timeWidth] = useAeElementWidth<HTMLSpanElement>();
++  const awaiting = sessionState?.kind === "awaiting";
+   const leadGeometry = aeLeadRowGeometry({
+     shared: showSharedIndicator,
+-    wide:
+-      sessionState?.kind === "awaiting"
+-        ? "pill"
+-        : aeIsWideMarker(sessionState)
+-          ? sessionState?.kind === "scheduled"
+-            ? "scheduled"
+-            : "badge"
+-          : null,
++    wide: aeIsWideMarker(sessionState)
++      ? sessionState?.kind === "scheduled"
++        ? "scheduled"
++        : "badge"
++      : null,
+     marker: hasSessionIndicator,
++    slotWidth: hasSessionIndicator
++      ? aeSlotMarkerWidth(sessionState?.kind ?? null)
++      : show.includes("updated")
++        ? timeWidth
++        : 0,
+     spinner: leadSlots.slots && (leadSpinner || leadSlots.foldedRunning),
+   });
+   // A lead's spinner in the time slot replaces the time.
+@@ -5344,16 +5361,16 @@ function ConversationRowImpl({
+         !selectionMode &&
+           (leadSlots.slots
+             ? undefined // paddingRight below, from aeLeadRowGeometry
+-            : sessionState?.kind === "awaiting"
++            : awaiting
+               ? showSharedIndicator
+-                ? "pr-36"
+-                : "pr-29"
++                ? AE_ROW_AWAITING_RESERVE_SHARED
++                : AE_ROW_AWAITING_RESERVE
+               : aeIsWideMarker(sessionState)
+                 ? aeWideMarkerReserve(sessionState, showSharedIndicator)
+                 : showUpdated
+                   ? showSharedIndicator
+-                    ? "pr-18"
+-                    : "pr-11"
++                    ? AE_ROW_TIME_RESERVE_SHARED
++                    : AE_ROW_TIME_RESERVE
+                   : hasSessionIndicator && showSharedIndicator
+                     ? "pr-14"
+                     : hasTrailingIndicator
+@@ -5368,18 +5385,34 @@ function ConversationRowImpl({
+         // the title ends at their left edge.
+         !selectionMode &&
+           (leadSlots.slots
+-            ? AE_LEAD_ACTIONS_RESERVE
+-            : "md:group-hover:pr-20 md:group-has-[:focus-visible]:pr-20"),
++            ? awaiting
++              ? AE_LEAD_ACTIONS_RESERVE_AWAITING
++              : AE_LEAD_ACTIONS_RESERVE
++            : awaiting
++              ? AE_ROW_AWAITING_ACTIONS_RESERVE
++              : "md:group-hover:pr-20 md:group-has-[:focus-visible]:pr-20"),
+         !selectionMode &&
+           menuOpen &&
+-          (leadSlots.slots ? AE_LEAD_ACTIONS_RESERVE_MENU : "md:pr-20"),
++          (leadSlots.slots
++            ? awaiting
++              ? AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING
++              : AE_LEAD_ACTIONS_RESERVE_MENU
++            : awaiting
++              ? AE_ROW_AWAITING_ACTIONS_RESERVE_MENU
++              : "md:pr-20"),
+         // An open menu drops :hover (it is portaled), so keep the row lit.
+         !selectionMode && leadSlots.slots && menuOpen && !isActive && "bg-muted dark:bg-muted/50",
+         selectionMode && "pr-2 pl-8",
+         !selectionMode && isActive && SIDEBAR_ACTIVE_HIGHLIGHT,
+         selectionMode && isSelected && SIDEBAR_ACTIVE_HIGHLIGHT,
+       )}
+-      style={!selectionMode && leadSlots.slots ? { paddingRight: leadGeometry.reserve } : undefined}
++      style={
++        selectionMode
++          ? undefined
++          : leadSlots.slots
++            ? { paddingRight: leadGeometry.reserve }
++            : aeTimeWidthStyle(timeWidth)
++      }
+       onClick={(e) => {
+         recentClickTimesRef.current = [...recentClickTimesRef.current.slice(-1), performance.now()];
+         // Swallow the click that trails a drag so it doesn't navigate.
+@@ -5590,12 +5623,20 @@ function ConversationRowImpl({
+       ) : hasSessionIndicator ? (
+         <span
+           className={cn(
+-            leadSlots.slots ? AE_LEAD_SLOT_FADE_OUT : SESSION_STATE_SLOT_CLASS,
++            // The "Needs response" bubble stays in view, left of the actions, while
++            // they show; every other marker fades for them.
++            awaiting
++              ? leadSlots.slots
++                ? AE_LEAD_AWAITING_SLOT
++                : AE_ROW_AWAITING_SLOT
++              : leadSlots.slots
++                ? AE_LEAD_SLOT_FADE_OUT
++                : SESSION_STATE_SLOT_CLASS,
+             overlayTop,
+             leadSlots.slots ? AE_LEAD_TIME_SLOT : "right-1",
+-            // The wide "awaiting" pill keeps its natural width; every other
+-            // marker (running/starting/unseen dot, or the draft pencil) sits in
+-            // the fixed centered box so it lines up under the kebab.
++            // A wide activity badge keeps its natural width; every other marker
++            // (running/starting/unseen dot, the bubble, or the draft pencil) sits
++            // in the fixed centered box so it lines up under the kebab.
+             isDotMarker(sessionState) && !leadSlots.slots && SESSION_STATE_DOT_SLOT_CLASS,
+           )}
+           data-testid={leadSlots.slots ? "ae-lead-time" : undefined}
+@@ -5626,7 +5667,9 @@ function ConversationRowImpl({
+           )}
+           style={leadSlots.slots ? { right: leadGeometry.markerRight } : undefined}
+         >
+-          <SessionUpdatedLabel updatedAt={conversation.updated_at} />
++          <span ref={timeRef} className="inline-block">
++            <SessionUpdatedLabel updatedAt={conversation.updated_at} />
++          </span>
+         </span>
+       ) : null}
+       {!selectionMode && leadSlots.slots && leadGeometry.spinnerRight !== null && (
+@@ -5664,13 +5707,15 @@ function ConversationRowImpl({
+               : hasSessionIndicator
+                 ? "right-8"
+                 : showUpdated
+-                  ? "right-11"
++                  ? AE_ROW_TIME_SHARED_RIGHT
+                   : "right-1",
+           )}
+           style={
+-            leadSlots.slots && leadGeometry.sharedRight !== null
+-              ? { right: leadGeometry.sharedRight }
+-              : undefined
++            leadSlots.slots
++              ? leadGeometry.sharedRight !== null
++                ? { right: leadGeometry.sharedRight }
++                : undefined
++              : aeTimeWidthStyle(timeWidth)
+           }
+         >
+           <UsersIcon className="size-3.5" aria-hidden="true" />

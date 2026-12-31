@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:29:20 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the chat bottom gap
+ patch
+
+A chat shorter than its viewport is bottom-aligned, so its last message rests on
+the composer. The virtualizer also watches the list itself, whose offset moves as
+it grows while the column keeps its height. Stale spacer comments are updated, the
+tests that proved nothing are dropped, and a browser test measures the gap.
+---
+ .../chat/test_short_chat_rests_on_composer.py | 73 +++++++++++++++++++
+ .../chat/Transcript.noSpacer.test.tsx         | 47 ++++++------
+ web/src/components/chat/Transcript.tsx        | 24 +++---
+ web/src/pages/ChatPage.historyLoad.test.tsx   | 13 ----
+ 4 files changed, 109 insertions(+), 48 deletions(-)
+ create mode 100644 tests/e2e_ui/chat/test_short_chat_rests_on_composer.py
+
+diff --git a/tests/e2e_ui/chat/test_short_chat_rests_on_composer.py b/tests/e2e_ui/chat/test_short_chat_rests_on_composer.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4742f486d3db1dd2dc6f2ad94e66aee9a42a7143
+--- /dev/null
++++ b/tests/e2e_ui/chat/test_short_chat_rests_on_composer.py
+@@ -0,0 +1,73 @@
++"""Real-layout coverage: a short chat's last message sits on the composer."""
++
++from __future__ import annotations
++
++from playwright.sync_api import Page, expect
++
++_VIEWPORT = {"width": 1280, "height": 900}
++# The column keeps 24px of bottom padding under the last message.
++_MAX_GAP_PX = 32
++
++_GAP = """
++() => {
++  const rows = document.querySelectorAll('.chat-conversation-content [data-index]');
++  const scroller = document.querySelector('.chat-conversation-content').parentElement;
++  const last = rows[rows.length - 1];
++  return scroller.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
++}
++"""
++
++_LIFT = """
++(px) => {
++  const column = document.querySelector('.chat-conversation-content');
++  column.parentElement.style.paddingBottom = px;
++}
++"""
++
++
++def _seed_one_turn(session_id: str) -> None:
++    from omnigent.entities import MessageData, NewConversationItem
++    from omnigent.stores.conversation_store.sqlalchemy_store import (
++        SqlAlchemyConversationStore,
++    )
++    from tests.e2e_ui.conftest import _server_state
++
++    SqlAlchemyConversationStore(str(_server_state["database_uri"])).append(
++        session_id,
++        [
++            NewConversationItem(
++                type="message",
++                response_id="resp_short",
++                data=MessageData(
++                    role="user", content=[{"type": "input_text", "text": "short prompt"}]
++                ),
++            ),
++            NewConversationItem(
++                type="message",
++                response_id="resp_short",
++                data=MessageData(
++                    role="assistant",
++                    agent="hello_world",
++                    content=[{"type": "output_text", "text": "short reply"}],
++                ),
++            ),
++        ],
++    )
++
++
++def test_short_chat_rests_on_the_composer(page: Page, seeded_session: tuple[str, str]) -> None:
++    base_url, session_id = seeded_session
++    _seed_one_turn(session_id)
++    page.set_viewport_size(_VIEWPORT)
++    page.goto(f"{base_url}/c/{session_id}")
++    expect(page.get_by_text("short reply")).to_be_visible()
++    page.wait_for_timeout(500)
++
++    gap = page.evaluate(_GAP)
++    assert 0 <= gap <= _MAX_GAP_PX, f"blank space under the last message: {gap}px"
++
++    # The open dock tray pads the scroller; closing it restores the padding.
++    page.evaluate(_LIFT, "200px")
++    assert abs(page.evaluate(_GAP) - (gap + 200)) <= 2
++    page.evaluate(_LIFT, "")
++    assert abs(page.evaluate(_GAP) - gap) <= 2
+diff --git a/web/src/components/chat/Transcript.noSpacer.test.tsx b/web/src/components/chat/Transcript.noSpacer.test.tsx
+index eeb2a45b47d88b09074b0c5ed3b9a77372e364f7..6e6797e38f5d331c8c3500a9de7e16f316aa3e52 100644
+--- a/web/src/components/chat/Transcript.noSpacer.test.tsx
++++ b/web/src/components/chat/Transcript.noSpacer.test.tsx
+@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, expect, it, vi } from "vitest";
+ import type * as BubbleParts from "@/components/chat/chatBubbleParts";
+ import { TooltipProvider } from "@/components/ui/tooltip";
++import type { UserMessageBlock } from "@/lib/blocks";
+ import { useChatStore } from "@/store/chatStore";
+ import { Transcript } from "./Transcript";
+ 
+@@ -14,24 +15,14 @@ vi.mock("@/components/chat/chatBubbleParts", async (importOriginal) => ({
+ 
+ afterEach(cleanup);
+ 
+-it("opens a short last turn at the bottom with nothing reserved under it", () => {
+-  useChatStore.setState({
+-    conversationId: "conv-short",
+-    blocks: [
+-      {
+-        type: "user_message",
+-        ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "u1", itemId: "u1" },
+-        content: [{ type: "input_text", text: "short last turn" }],
+-      },
+-    ],
+-  });
+-  const el = document.createElement("div");
+-  Object.defineProperties(el, {
+-    scrollHeight: { configurable: true, value: 1_000 },
+-    clientHeight: { configurable: true, value: 500 },
+-    scrollTop: { configurable: true, writable: true, value: 0 },
+-  });
++const message: UserMessageBlock = {
++  type: "user_message",
++  ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "u1", itemId: "u1" },
++  content: [{ type: "input_text", text: "short last turn" }],
++};
+ 
++function renderTranscript(blocks: UserMessageBlock[]) {
++  useChatStore.setState({ conversationId: "conv-short", blocks });
+   const view = render(
+     <QueryClientProvider client={new QueryClient()}>
+       <TooltipProvider>
+@@ -40,11 +31,7 @@ it("opens a short last turn at the bottom with nothing reserved under it", () =>
+             hostId={null}
+             setConversationEl={vi.fn()}
+             containerEl={null}
+-            scroller={{
+-              el,
+-              state: { isAtBottom: true, escapedFromLock: false },
+-              stopScroll: vi.fn(),
+-            }}
++            scroller={null}
+             setScroller={vi.fn()}
+             sendScrollNonce={0}
+             hasMoreHistory={false}
+@@ -59,8 +46,20 @@ it("opens a short last turn at the bottom with nothing reserved under it", () =>
+       </TooltipProvider>
+     </QueryClientProvider>,
+   );
++  return { view, column: view.container.querySelector(".chat-conversation-content")! };
++}
++
++// jsdom has no layout: these pin the class contract that does the bottom alignment.
++it("rests a chat with messages on the composer with nothing reserved under it", () => {
++  const { view, column } = renderTranscript([message]);
+ 
+   expect(view.queryByTestId("latest-turn-spacer")).toBeNull();
+-  // One pixel short of the maximum is where stick-to-bottom parks.
+-  expect(el.scrollTop).toBe(499);
++  expect(column.classList).toContain("min-h-full");
++  expect(column.classList).toContain("justify-end");
++});
++
++it("leaves the empty new chat laid out from the top", () => {
++  const { column } = renderTranscript([]);
++
++  expect(column.classList).not.toContain("justify-end");
+ });
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index c5c56ed17baf366734857180f47a630609a73c02..86951ae57089c295dcc4581e342cf461308af89a 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -86,7 +86,7 @@ export interface TranscriptProps {
+   agentsError: unknown;
+   /** True while a managed-sandbox launch is in flight (cold-launch spinner). */
+   sandboxLaunching: boolean;
+-  /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
++  /** Composer growth re-measure handle; unused here since omnigent-ae dropped the spacer. */
+   spacerMeasureRef: React.RefObject<(() => void) | null>;
+ }
+ 
+@@ -201,7 +201,7 @@ function TranscriptImpl({
+     return ids;
+   }, [blocks]);
+   // Keep every bubble-derived surface on one coherent model so the
+-  // rail/spacer/indicators always describe the rows being rendered.
++  // rail/indicators always describe the rows being rendered.
+   const display = useMemo(
+     () => ({
+       conversationId,
+@@ -250,7 +250,7 @@ function TranscriptImpl({
+ 
+   // Virtualizer-derived geometry (scroll handle, active turn, range nonce),
+   // published by VirtualBubbleList. The rail reads the active turn and the
+-  // spacer the range nonce, all from the virtualizer's model rather than the
++  // message deep link the range nonce, all from the virtualizer's model rather than the
+   // windowed DOM. `scrollToItem` is held in a ref so `ensureItemVisible` keeps a
+   // stable identity; the reactive fields are lifted to state.
+   const scrollToItemRef = useRef<((itemId: string) => boolean) | null>(null);
+@@ -363,6 +363,8 @@ function TranscriptImpl({
+               hasPinnedBanner ? "pt-4" : "pt-20",
+               showArcaBanner && "chat-content-under-arca-banner",
+               CHAT_COLUMN_WIDTH,
++              // omnigent-ae: a chat shorter than its viewport rests on the composer.
++              display.bubbles.length > 0 && "min-h-full justify-end",
+             )}
+           >
+             {/* Scroll helpers — must live inside StickToBottom to access context. */}
+@@ -508,14 +510,14 @@ export function activeTurnIdAtBubbleIndex(bubbles: Bubble[], midIndex: number):
+  * The window is one flex child of the content div, sized to the full measured
+  * height (`getTotalSize`) with each row absolutely positioned. Keeping the
+  * wrapper at full height preserves `scrollHeight`, so StickToBottom's
+- * at-bottom math, the TranscriptScrollbar, and the LatestTurnSpacer all keep
++ * at-bottom math and the TranscriptScrollbar keep
+  * measuring the whole transcript even though most rows are unmounted. Rows are
+  * keyed by `bubbleKey` so measured heights follow a bubble across a streaming
+  * rebuild or a history prepend.
+  */
+ /**
+  * Transcript geometry derived from the virtualizer's model (all items, mounted
+- * or not) — the single source of truth the rail and spacer read instead of
++ * or not) — the single source of truth the rail reads instead of
+  * scanning the windowed DOM.
+  */
+ export interface TranscriptGeometry {
+@@ -523,8 +525,8 @@ export interface TranscriptGeometry {
+   scrollToItem: (itemId: string) => boolean;
+   /** itemId of the user turn owning the viewport midpoint, or null. */
+   activeTurnId: string | null;
+-  /** Bumps whenever the mounted range changes, so the spacer can re-measure a
+-   *  windowed-out anchor that has since remounted. */
++  /** Bumps whenever the mounted range changes, so a message deep link can retry
++   *  a row that has since mounted. */
+   rangeNonce: number;
+ }
+ 
+@@ -604,7 +606,7 @@ export function VirtualBubbleList({
+   hasTasks: boolean;
+   disableVirtualization: boolean;
+   messageId?: string | null;
+-  /** Publishes virtualizer-derived geometry up to the rail/spacer. */
++  /** Publishes virtualizer-derived geometry up to the rail and deep link. */
+   onGeometryChange: (geometry: TranscriptGeometry) => void;
+ }) {
+   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
+@@ -692,6 +694,7 @@ export function VirtualBubbleList({
+     const observer = new ResizeObserver(() => measure(true));
+     observer.observe(scrollEl); // viewport height changes
+     if (wrapper.parentElement) observer.observe(wrapper.parentElement); // content reflow above
++    observer.observe(wrapper); // a bottom-aligned list moves as it grows
+     return () => observer.disconnect();
+   }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
+ 
+@@ -878,7 +881,7 @@ export function VirtualBubbleList({
+         void c.scrollToBottom("instant");
+       };
+       pinBottom();
+-      // Runs after sibling layout effects (notably LatestTurnSpacer) but before
++      // Runs after sibling layout effects but before
+       // the browser's next paint.
+       queueMicrotask(() => {
+         if (!done && restoringRef.current === conversationId) pinBottom();
+@@ -1033,8 +1036,7 @@ export function VirtualBubbleList({
+   }, [bubbles, scrollEl, virtualizer]);
+ 
+   // Publish geometry (scroll handle, active turn, range nonce) up to the rail
+-  // and spacer. rangeNonce bumps on any mounted-range change so a windowed-out
+-  // spacer anchor that has remounted gets a fresh measure.
++  // and deep link. rangeNonce bumps on any mounted-range change.
+   const rangeNonce = (range?.startIndex ?? -1) * 100003 + (range?.endIndex ?? -1);
+   useEffect(() => {
+     onGeometryChange({ scrollToItem, activeTurnId, rangeNonce });
+diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
+index b8126bc81b4d987924832bcedd677dfc79dfa387..081e73b2d7340f85178d70531e1cf1337b2a71be 100644
+--- a/web/src/pages/ChatPage.historyLoad.test.tsx
++++ b/web/src/pages/ChatPage.historyLoad.test.tsx
+@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
+ import { Profiler, useEffect, useState } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { UserMessageBlock } from "@/lib/blocks";
+-import { ScrollToBottomOnSend } from "@/components/chat/chatBubbleParts";
+ import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+ import { useChatStore } from "@/store/chatStore";
+ import {
+@@ -255,18 +254,6 @@ function fingerDragUpAndSettle(el: HTMLElement) {
+   });
+ }
+ 
+-describe("ScrollToBottomOnSend", () => {
+-  it("returns to the bottom on each send without any reserved space", () => {
+-    stickContext.scrollToBottom.mockReset();
+-    const { rerender } = render(<ScrollToBottomOnSend nonce={0} />);
+-    expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
+-
+-    rerender(<ScrollToBottomOnSend nonce={1} />);
+-
+-    expect(stickContext.scrollToBottom).toHaveBeenCalledWith("instant");
+-  });
+-});
+-
+ describe("HistoryAutoLoader", () => {
+   beforeEach(() => {
+     // A touch-armed page schedules a settle timer before it fetches.

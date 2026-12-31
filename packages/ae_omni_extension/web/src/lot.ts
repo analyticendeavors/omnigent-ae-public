@@ -138,9 +138,21 @@ export function resetLotState(): void {
  * button had already sent `openExternal` by then, the app switched away, and the copy never
  * landed. An async function runs up to its first `await` at once, so doing the sync copy first
  * keeps it inside the tap, ahead of any host call the caller makes next.
+ *
+ * With *html* (a social draft, 2026-11-30) both paths put text/html on the clipboard beside the
+ * plain text, so the paste keeps its paragraphs.
  */
-export async function copyText(text: string): Promise<boolean> {
-  if (copyBySelection(text)) return true;
+export async function copyText(text: string, html?: string): Promise<boolean> {
+  if (copyBySelection(text, html)) return true;
+  if (html !== undefined && typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function") {
+    try {
+      const blob = (value: string, type: string) => new Blob([value], { type });
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob(text, "text/plain"), "text/html": blob(html, "text/html") })]);
+      return true;
+    } catch {
+      // Refused: the plain write below is still worth a try.
+    }
+  }
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -150,17 +162,26 @@ export async function copyText(text: string): Promise<boolean> {
   return false;
 }
 
-function copyBySelection(text: string): boolean {
+function copyBySelection(text: string, html?: string): boolean {
   const area = el("textarea", { class: "clip", "aria-hidden": "true" });
   area.value = text;
   document.body.appendChild(area);
   area.select();
+  // One shot, for this execCommand only: it replaces the textarea's plain copy with both types.
+  const both = (event: ClipboardEvent): void => {
+    if (html === undefined || !event.clipboardData) return;
+    event.clipboardData.setData("text/plain", text);
+    event.clipboardData.setData("text/html", html);
+    event.preventDefault();
+  };
+  if (html !== undefined) document.addEventListener("copy", both);
   let copied = false;
   try {
     copied = document.execCommand("copy");
   } catch {
     copied = false;
   }
+  document.removeEventListener("copy", both);
   area.remove();
   return copied;
 }

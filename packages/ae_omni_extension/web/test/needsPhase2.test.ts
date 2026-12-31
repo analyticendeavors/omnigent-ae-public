@@ -32,6 +32,7 @@ import {
 } from "../src/needsSelect";
 import { resetTiles } from "../src/tiles";
 import { item, overview } from "./attentionFixtures";
+import { resetBars } from "../src/footBars";
 
 vi.mock("../src/boxHealth", () => ({ openCleanup: vi.fn(() => true) }));
 // The Social card's picture route is covered in its own tests; here only the states matter.
@@ -89,7 +90,21 @@ async function mount(list: AttentionOverview, extra: Record<string, Reply | (() 
   return { node, table, ...made };
 }
 
+const LA = "America/Los_Angeles";
+/** The snooze list at the faked Monday 10:00 AM on the Los Angeles clock (2026-12-15). */
+const MONDAY_ROWS = [
+  "Later today1:00 PM",
+  "Tonight6:00 PM",
+  "Tomorrow AMTue 9:00 AM",
+  "Tomorrow PMTue 1:00 PM",
+  "This weekendSat 9:00 AM",
+  "Next MondayNov 23, 9:00 AM",
+  "Next TuesdayNov 24, 9:00 AM",
+  "Pick a date...",
+];
+
 beforeEach(() => {
+  resetBars();
   resetTiles();
   resetAttention();
   resetFolds();
@@ -269,21 +284,50 @@ describe("a bulk dismiss", () => {
 });
 
 describe("a bulk snooze and Review N", () => {
-  it("snoozes the selected rows from the three choices and says until when", async () => {
-    const { node, request } = await mount(overview(ROWS()), {
+  it("snoozes the selected rows from the snooze list and says until when, on the home clock", async () => {
+    const { node, request } = await mount(overview(ROWS(), { home_tz: LA }), {
       "POST /v1/ae/attention/bulk": ok({ results: [{ id: "a", ok: true, status: 200 }, { id: "b", ok: true, status: 200 }], succeeded: 2, failed: 0, until: "2026-11-17T17:00:00Z" }),
     });
     await pick(node, "a");
     await pick(node, "b");
     barButton(node, /^Snooze/).click();
     await flush();
-    expect(all(bar(node), ".nt-bulk-choice").map((b) => b.textContent)).toEqual(["Tomorrow", "Monday", "In a week"]);
-    barButton(node, /Tomorrow/).click();
+    // Monday 10:00 AM on the home clock (the faked time): every row, each with its time.
+    expect(all(bar(node), ".nt-bulk-choice").map((b) => b.textContent)).toEqual(MONDAY_ROWS);
+    expect(all(bar(node), '.nt-bulk-menu [role="separator"]')).toHaveLength(2);
+    barButton(node, /^Tomorrow AM/).click();
     await flush();
     await flush();
-    expect(posted(request, "/v1/ae/attention/bulk")).toEqual([{ action: "snooze", ids: ["a", "b"], until: "tomorrow" }]);
-    expect(q(node, ".nt-bulk-line")!.textContent).toMatch(/^Snoozed 2 until \w{3} \d+:\d{2}; back sooner if they get worse$/);
+    expect(posted(request, "/v1/ae/attention/bulk")).toEqual([{ action: "snooze", ids: ["a", "b"], until: "tomorrow_am" }]);
+    expect(q(node, ".nt-bulk-line")!.textContent).toBe("Snoozed 2 until Tue 9:00 AM; back sooner if they get worse");
     expect(pickedIds()).toEqual([]);
+  });
+
+  it("snoozes the selected rows to a picked date and time, sent as at", async () => {
+    const { node, request } = await mount(overview(ROWS(), { home_tz: LA }), {
+      "POST /v1/ae/attention/bulk": ok({ results: [{ id: "a", ok: true, status: 200 }], succeeded: 1, failed: 0, until: "2026-12-31T17:00:00Z" }),
+    });
+    await pick(node, "a");
+    barButton(node, /^Snooze/).click();
+    await flush();
+    const pickBtn = barButton(node, /^Pick a date/);
+    expect(pickBtn.getAttribute("aria-expanded")).toBe("false");
+    pickBtn.click();
+    const panel = q(bar(node), ".snz-pick")!;
+    expect(panel.hidden).toBe(false);
+    expect(pickBtn.getAttribute("aria-expanded")).toBe("true");
+    const [date, time] = all(panel, "input") as HTMLInputElement[];
+    expect(document.activeElement).toBe(date);
+    expect(date.min).toBe("2026-11-16");
+    expect(time.value).toBe("09:00");
+    date.value = "2026-12-31";
+    date.dispatchEvent(new Event("input"));
+    const go = q(panel, ".snz-go") as HTMLButtonElement;
+    expect(go.textContent).toBe("Snooze to Thu Dec 31, 9:00 AM");
+    go.click();
+    await flush();
+    await flush();
+    expect(posted(request, "/v1/ae/attention/bulk")).toEqual([{ action: "snooze", ids: ["a"], until: "pick", at: "2026-12-31T17:00:00Z" }]);
   });
 
   it("starts one Review across the selected rows", async () => {
@@ -302,14 +346,14 @@ describe("a bulk snooze and Review N", () => {
 
 describe("Snooze in the opened row and the Snoozed fold", () => {
   const open = async (node: HTMLElement, id: string) => {
-    q(node, `[data-id="${id}"] .nt-toggle`)!.click();
+    q(node, `.nt-rows [data-id="${id}"] .nt-toggle`)!.click();
     await flush();
-    return q(node, `[data-id="${id}"]`)!;
+    return q(node, `.nt-rows [data-id="${id}"]`)!;
   };
 
-  it("offers the three choices in the opened row's Snooze menu and says when it will be back", async () => {
+  it("offers the snooze list in the opened row's Snooze menu and says when it will be back", async () => {
     // Layout B (2026-11-16): Snooze is a dropdown button in the toolbar, no longer a box of three buttons.
-    const { node, request } = await mount(overview(ROWS()), {
+    const { node, request } = await mount(overview(ROWS(), { home_tz: LA }), {
       "POST /v1/ae/attention/snooze": ok({ id: "a", until: "2026-11-23T17:00:00Z" }),
     });
     const row = await open(node, "a");
@@ -322,13 +366,16 @@ describe("Snooze in the opened row and the Snoozed fold", () => {
     trigger.click();
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     const choices = all(drop, '[role="menuitem"]');
-    expect(choices.map((b) => b.textContent)).toEqual(["Tomorrow", "Monday", "In a week"]);
-    choices[1]!.click();
+    expect(choices.map((b) => b.textContent)).toEqual(MONDAY_ROWS);
+    expect(choices[0]!.getAttribute("aria-label")).toBe("Snooze Alpha until Later today, 1:00 PM");
+    expect(choices[0]!.title).toBe("Snooze until 1:00 PM. It comes back sooner if it gets worse.");
+    expect(all(drop, '[role="separator"]')).toHaveLength(2);
+    choices[5]!.click();
     await flush();
     await flush();
-    expect(posted(request, "/v1/ae/attention/snooze")).toEqual([{ id: "a", until: "monday" }]);
+    expect(posted(request, "/v1/ae/attention/snooze")).toEqual([{ id: "a", until: "next_monday" }]);
     const toast = q(node, ".attn-toast")!.textContent!;
-    expect(toast).toMatch(/Snoozed until \w{3} \d+:\d{2}; back sooner if it gets worse: Alpha/);
+    expect(toast).toContain("Snoozed until Mon Nov 23, 9:00 AM; back sooner if it gets worse: Alpha");
     expect(q(node, ".attn-toast")!.querySelector("button")!.textContent).toBe("Undo");
   });
 
@@ -341,31 +388,74 @@ describe("Snooze in the opened row and the Snoozed fold", () => {
     expect(q(node, ".nt-snooze-menu")).toBeNull();
   });
 
-  it("lists snoozed items in a Snoozed (N) fold and Wake brings one back", async () => {
+  it("lists snoozed items in the Snoozed bar, soonest first, and Wake now brings one back", async () => {
     const asleep = item("z", { title: "Zulu", snoozed: { at: "2026-11-16T10:00:00Z", until: "2026-11-23T17:00:00Z" } });
-    const { node, request } = await mount(overview(ROWS(), { snoozed: [asleep] }), {
+    const sooner = item("y", { title: "Yankee", snoozed: { at: "2026-11-16T10:00:00Z", until: "2026-11-17T17:00:00Z" } });
+    const { node, request } = await mount(overview(ROWS(), { snoozed: [asleep, sooner], snoozed_total: 2, home_tz: LA }), {
       "POST /v1/ae/attention/wake": ok({ id: "z", woke: true }),
     });
-    const head = q(node, ".attn-snoozed-head")!;
-    expect(head.textContent).toBe("Snoozed (1)");
+    const barNode = q(node, '.nt-fbars .nt-fbar[data-bar="snoozed"]')!;
+    const head = q(barNode, ".nt-fbar-h")!;
+    expect(q(head, ".nt-fbar-cnt")!.textContent).toBe("2");
+    expect(q(head, ".nt-fbar-sum")!.textContent).toBe("next back Tue 9:00 AM");
+    expect(head.getAttribute("aria-label")).toBe("Show 2 snoozed items, next back Tue 9:00 AM");
     expect(head.getAttribute("aria-expanded")).toBe("false");
     head.click();
-    expect(head.getAttribute("aria-expanded")).toBe("true");
-    const row = q(node, ".attn-snoozed-list li")!;
-    expect(row.textContent).toContain("Zulu");
-    expect(row.textContent).toMatch(/back \w{3} \d+:\d{2}/);
+    await flush();
+    const openHead = q(node, '.nt-fbar[data-bar="snoozed"] .nt-fbar-h')!;
+    expect(openHead.getAttribute("aria-expanded")).toBe("true");
+    const rows = all(node, '.nt-fbar[data-bar="snoozed"] .nt-fbar-row');
+    expect(rows.map((r) => r.dataset.id)).toEqual(["y", "z"]);
+    const row = rows[1]!;
+    expect(q(row, ".nt-fbar-ft b")!.textContent).toBe("Zulu");
+    expect(q(row, ".nt-fbar-back")!.textContent).toBe("back Mon Nov 23, 9:00 AM");
     q(row, "button")!.click();
     await flush();
     expect(posted(request, "/v1/ae/attention/wake")).toEqual([{ id: "z" }]);
   });
 });
 
+describe("the bars under the lines (2026-12-15)", () => {
+  const asleep = (n: number) =>
+    item(`z${n}`, { title: `Sleeper ${n}`, snoozed: { at: "2026-11-16T10:00:00Z", until: `2026-11-${String(17 + n).padStart(2, "0")}T17:00:00Z` } });
+
+  it("lists five rows first, Show N more brings the rest and moves the focus to the first new row", async () => {
+    const list = [1, 2, 3, 4, 5, 6, 7].map(asleep);
+    const { node } = await mount(overview(ROWS(), { snoozed: list, snoozed_total: 9, home_tz: LA }));
+    const sel = '.nt-fbar[data-bar="snoozed"]';
+    // The count is the server's total: the size budget cut two rows.
+    expect(q(node, `${sel} .nt-fbar-cnt`)!.textContent).toBe("9");
+    q(node, `${sel} .nt-fbar-h`)!.click();
+    await flush();
+    const rows = all(node, `${sel} .nt-fbar-row`);
+    expect(rows.filter((r) => !r.hidden)).toHaveLength(5);
+    const more = q(node, `${sel} .nt-fbar-more`)!;
+    expect(more.textContent).toBe("Show 2 more");
+    expect(more.title).toBe("Show the other 2 snoozed items");
+    more.click();
+    expect(rows.filter((r) => !r.hidden)).toHaveLength(7);
+    expect(document.activeElement).toBe(rows[5]);
+    expect(q(node, `${sel} .nt-fbar-more`)).toBeNull();
+  });
+
+  it("counts only the rows drawn when a filter narrows the list, and draws no bar for nothing", async () => {
+    const list = [1, 2].map(asleep);
+    const { node } = await mount(overview(ROWS(), { snoozed: list, snoozed_total: 9, home_tz: LA }));
+    expect(q(node, '.nt-fbar[data-bar="snoozed"] .nt-fbar-cnt')!.textContent).toBe("9");
+    expect(q(node, '.nt-fbar[data-bar="dismissed"]')).toBeNull();
+    expect(q(node, '.nt-fbar[data-bar="reports"]')).toBeNull();
+    setFilter("issues");
+    await flush();
+    expect(q(node, '.nt-fbar[data-bar="snoozed"]')).toBeNull();
+  });
+});
+
 describe("the history box", () => {
   const open = async (node: HTMLElement, id: string) => {
-    q(node, `[data-id="${id}"] .nt-toggle`)!.click();
+    q(node, `.nt-rows [data-id="${id}"] .nt-toggle`)!.click();
     await flush();
     await flush();
-    return q(node, `[data-id="${id}"]`)!;
+    return q(node, `.nt-rows [data-id="${id}"]`)!;
   };
 
   it("loads the item's history when the row opens and lists each event with its time", async () => {
@@ -388,6 +478,14 @@ describe("the history box", () => {
     expect(all(box, ".nt-hist-what").map((n) => n.textContent)).toEqual(["First seen", "Snoozed", "Woke", "Chat started"]);
     expect(q(box, ".nt-hist-by")!.textContent).toBe(" by alice");
     expect(all(box, ".nt-hist-when").every((n) => n.textContent!.length > 0)).toBe(true);
+  });
+
+  it("says how many older steps did not fit", async () => {
+    const { node } = await mount(overview(ROWS()), {
+      "GET /v1/ae/attention/history?id=a": ok({ id: "a", first_seen: null, events: [{ at: "2026-11-16T09:00:00Z", what: "woke", by: null }], more: 12 }),
+    });
+    const row = await open(node, "a");
+    expect(q(row, ".nt-hist-body")!.textContent).toContain("12 older steps are not shown.");
   });
 
   it("encodes the id so the bridge's query pattern accepts it", async () => {
@@ -423,7 +521,7 @@ describe("the Age column", () => {
         item("none", { title: "None", first_seen: null }),
       ]),
     );
-    const age = (id: string) => q(node, `[data-id="${id}"] .nt-age`)!.textContent;
+    const age = (id: string) => q(node, `.nt-rows [data-id="${id}"] .nt-age`)!.textContent;
     expect(age("old")).toBe("Age: 3 d");
     expect(age("new")).toBe("Age: 1 h");
     expect(age("none")).toBe("Age: ");
@@ -432,7 +530,7 @@ describe("the Age column", () => {
 
   it("repeats Age and Checked on the row's second line for the folded columns", async () => {
     const { node } = await mount(overview([item("old", { first_seen: "2026-11-13T18:00:00Z" })], { read_at: "2026-11-16T17:58:00Z" }));
-    expect(q(node, '[data-id="old"] .attn-text')!.dataset.fold).toBe("Age 3 d · Checked 2 min ago");
+    expect(q(node, '.nt-rows [data-id="old"] .attn-text')!.dataset.fold).toBe("Age 3 d · Checked 2 min ago");
   });
 });
 
@@ -440,9 +538,9 @@ describe("a Social row", () => {
   const post = (fields = {}) =>
     item("social:li-tool-1", { source: "social", kind: "post-overdue", title: "Diagram tool", url: "", slot: "li-tool-1", visual: { kind: "tool", key: "https://img.example/x.jpg" }, actions: ["dismiss"], ...fields });
   const open = async (node: HTMLElement) => {
-    q(node, '[data-id="social:li-tool-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-tool-1"] .nt-toggle')!.click();
     await flush();
-    return q(node, '[data-id="social:li-tool-1"]')!;
+    return q(node, '.nt-rows [data-id="social:li-tool-1"]')!;
   };
 
   it("shows the post's picture from the card's own route, as a blob", async () => {
@@ -498,7 +596,7 @@ describe("a Social row", () => {
     const button = q(row, '[data-extra="post"]')!;
     expect(button.textContent).toBe("Open the post");
     button.click();
-    expect(openCard).toHaveBeenCalledWith("social", "ship");
+    expect(openCard).toHaveBeenCalledWith("social", "social");
   });
 });
 
@@ -589,10 +687,10 @@ describe("the Activity tab", () => {
   });
 
   it("is a tab after the area tabs and before Services, only when the server has the route", () => {
-    const connected = { ship: ["git"], box: ["box"], cloud: ["fabric", "azure"], money: ["spend", "accounts"] } as never;
+    const connected = { ship: ["git"], social: [], box: ["box"], cloud: ["fabric", "azure"], money: ["spend", "accounts"] } as never;
     expect(tabsFor(connected).map((t) => t.id)).toEqual(["overview", "ship", "box", "cloud", "money", "services"]);
     expect(tabsFor(connected, true).map((t) => t.id)).toEqual(["overview", "ship", "box", "cloud", "money", "activity", "services"]);
-    const few = { ship: ["git"], box: [], cloud: [], money: [] } as never;
+    const few = { ship: ["git"], social: [], box: [], cloud: [], money: [] } as never;
     expect(tabsFor(few, true).map((t) => t.id)).toEqual(["overview", "activity", "services"]);
   });
 });
@@ -675,11 +773,14 @@ describe("selection words", () => {
     expect(bulkWords("snooze", { results: [], succeeded: 0, failed: 0 }).line).toBe("Snoozed 0");
   });
 
-  it("says when a snooze ends on the viewer's clock", () => {
-    expect(untilText("not a date")).toBe("");
-    expect(untilText("2026-11-23T09:05:00")).toBe("Mon 9:05");
-    expect(snoozedLine("2026-11-23T09:00:00")).toBe("Snoozed until Mon 9:00; back sooner if it gets worse");
-    expect(snoozedLine(undefined)).toBe("Snoozed; back sooner if it gets worse");
+  it("says when a snooze ends on the home clock, 12 hour", () => {
+    const tz = "America/Los_Angeles";
+    const now = Date.parse("2026-11-20T10:00:00-08:00");
+    expect(untilText("not a date", tz, now)).toBe("");
+    expect(untilText("2026-11-23T17:05:00Z", tz, now)).toBe("Mon 9:05 AM");
+    // The file fakes the clock at Monday 2026-11-16 10:00 AM in Los Angeles.
+    expect(snoozedLine("2026-11-19T17:00:00Z", tz)).toBe("Snoozed until Thu 9:00 AM; back sooner if it gets worse");
+    expect(snoozedLine(undefined, tz)).toBe("Snoozed; back sooner if it gets worse");
   });
 });
 
@@ -799,13 +900,13 @@ describe("the history cache after an action", () => {
       "POST /v1/ae/attention/snooze": ok({ id: "a", until: "2026-11-23T17:00:00Z" }),
     });
     const reads = () => request.mock.calls.filter(([c]) => String(c.path).startsWith("/v1/ae/attention/history")).length;
-    const toggle = () => q(node, '[data-id="a"] .nt-toggle')!.click();
+    const toggle = () => q(node, '.nt-rows [data-id="a"] .nt-toggle')!.click();
     toggle();
     await flush();
     await flush();
     expect(reads()).toBe(1);
-    q(node, '[data-id="a"] .nt-snooze-drop .btn-menu')!.click();
-    q(node, '[data-id="a"] .nt-snooze-drop [role="menuitem"]')!.click();
+    q(node, '.nt-rows [data-id="a"] .nt-snooze-drop .btn-menu')!.click();
+    q(node, '.nt-rows [data-id="a"] .nt-snooze-drop [role="menuitem"]')!.click();
     await flush();
     await flush();
     toggle();
@@ -947,12 +1048,12 @@ describe("a bulk action's result and focus (2026-11-19, review round 1)", () => 
   });
 
   it("shows the Snooze choices as a menu under the button, out of the bar's flow, and Escape closes it", async () => {
-    const { node } = await mount(overview(ROWS()));
+    const { node } = await mount(overview(ROWS(), { home_tz: LA }));
     await pick(node, "a");
     barButton(node, /^Snooze/).click();
     await flush();
     const menu = q(bar(node), ".nt-bulk-snooze > .nt-bulk-menu")!;
-    expect(all(menu, "button").map((b) => b.textContent)).toEqual(["Tomorrow", "Monday", "In a week"]);
+    expect(all(menu, ".nt-bulk-choice").map((b) => b.textContent)).toEqual(MONDAY_ROWS);
     expect(css).toMatch(/\.nt-bulk-menu \{\s*position: absolute;/);
     bar(node).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(q(bar(node), ".nt-bulk-menu")).toBeNull();
@@ -1003,16 +1104,13 @@ describe("a bulk action's result and focus (2026-11-19, review round 1)", () => 
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("applies the inline note rules at every width, ahead of the stack-band comment, and keeps focus when a new selection starts on the note's Close", async () => {
+  it("applies the inline note rules at every width and keeps focus when a new selection starts on the note's Close", async () => {
     const at = css.indexOf(".attn-top > .nt-bulk-result.is-inline {");
     const open = css.indexOf("@container admin (min-width: 521px) {", css.lastIndexOf("}\n\n", at));
     expect(at).toBeGreaterThan(0);
     // The three is-inline rules sit before the 521 px container block opens, so they apply on the phone too.
     expect(open).toBeGreaterThan(at);
     expect(css.indexOf(".attn-top:has(> .nt-bulk-result.is-inline:not([hidden])) > :is(.attn-tools, .nt-bulk)")).toBeLessThan(open);
-    expect(css.indexOf('.as-ov[data-wall="stack"] .attn-top > .nt-bulk-result.is-inline {')).toBeLessThan(open);
-    const comment = css.indexOf("At the stack band the tools share the heading's row");
-    expect(css.slice(comment).match(/^[^{]*\{/)![0]).toMatch(/\.attn-counts, \.nt-dlink\)/);
 
     const { node } = await mount(overview(ROWS()), {
       "POST /v1/ae/attention/bulk": ok({ results: [{ id: "a", ok: true, status: 200 }], succeeded: 1, failed: 0 }),
@@ -1050,22 +1148,17 @@ describe("a bulk action's result and focus (2026-11-19, review round 1)", () => 
     expect(q(node, ".attn-top > .nt-bulk-result")!.classList.contains("is-inline")).toBe(false);
   });
 
-  it("scopes the rule that hides the tools to where the bar shows, and keeps the counts readable to assistive tech at the stack band", () => {
+  it("scopes the rule that hides the tools to where the bar shows", () => {
     expect(css).toMatch(/@container admin \(min-width: 521px\) \{\s*\.attn-top:has\(> \.nt-bulk\[data-count\]:not\(\[data-count="0"\], \[hidden\]\)\) > \.attn-tools \{\s*display: none;/);
-    const stack = css.slice(css.indexOf('.as-ov[data-wall="stack"] .attn-top:has(> .nt-bulk'));
-    const rule = stack.slice(0, stack.indexOf("}"));
-    expect(rule).toContain("clip: rect(0 0 0 0)");
-    expect(rule).not.toContain("display: none");
     // The phone layout hides the bar, so the tools stay (the hiding rule is not outside the container query).
     expect(css).not.toMatch(/\n\.attn-top:has\(> \.nt-bulk\[data-count\][^{]*\{\s*display: none/);
   });
 
-  it("says leaving selection mode once, 'Selection cleared', and gives the arrows a 44 px hit box on coarse pointers", async () => {
+  it("says leaving selection mode once, 'Selection cleared'", async () => {
     const { node } = await mount(overview(ROWS()));
     await pick(node, "a");
     barButton(node, /Clear/).click();
     await flush();
     expect(q(node, ".nt-bulk-status")!.textContent).toBe("Selection cleared");
-    expect(css).toMatch(/@media \(pointer: coarse\) \{\s*\.nt-opens \{\s*width: 44px;\s*height: 44px;/);
   });
 });

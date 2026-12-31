@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:16:50 -0800
+Subject: [PATCH] [ae-patch] Fix the jump pill review findings: find a late
+ scroller, count the chat's faded last 32 px and cover cleanup
+
+---
+ .../components/blocks/AeReadFirst.test.tsx    | 162 +++++++++++++-----
+ web/src/components/blocks/AeReadFirst.tsx     |  46 +++--
+ .../blocks/AskUserQuestionForm.test.tsx       |  35 ++++
+ web/src/lib/aeJumpPill.test.ts                |  13 +-
+ web/src/lib/aeJumpPill.ts                     |   8 +
+ 5 files changed, 208 insertions(+), 56 deletions(-)
+
+diff --git a/web/src/components/blocks/AeReadFirst.test.tsx b/web/src/components/blocks/AeReadFirst.test.tsx
+index c05fd7afef69cdbe1ec9131a09b591030f88540f..9ce1bffa17d0a0bcbf2f19d451345272bf1e41b1 100644
+--- a/web/src/components/blocks/AeReadFirst.test.tsx
++++ b/web/src/components/blocks/AeReadFirst.test.tsx
+@@ -30,26 +30,47 @@ describe("AeReadFirst outside a question (2026-12-01)", () => {
+ });
+ 
+ describe("the jump pill follows geometry (2026-12-02)", () => {
+-  function setup() {
+-    const resizers: (() => void)[] = [];
++  const JUMP = "ask-user-question-jump";
++  const rects = { target: 1500, scrollerBottom: 800 };
++  let ros: { observed: Element[]; disconnected: boolean; cb: () => void }[] = [];
++  let frames: (() => void)[] = [];
++  let scroller: HTMLElement;
++
++  // Geometry is stubbed before render, so the mount measurement sees it.
++  function setup({ scrollable = true } = {}) {
++    rects.target = 1500;
++    rects.scrollerBottom = 800;
++    ros = [];
++    frames = [];
+     vi.stubGlobal(
+       "ResizeObserver",
+       class {
++        rec: (typeof ros)[number];
+         constructor(cb: () => void) {
+-          resizers.push(cb);
++          this.rec = { observed: [], disconnected: false, cb };
++          ros.push(this.rec);
++        }
++        observe(el: Element) {
++          this.rec.observed.push(el);
++        }
++        disconnect() {
++          this.rec.disconnected = true;
+         }
+-        observe() {}
+-        disconnect() {}
+       },
+     );
+     vi.stubGlobal("IntersectionObserver", undefined);
+-    const frames: (() => void)[] = [];
+     vi.stubGlobal("requestAnimationFrame", (cb: () => void) => frames.push(cb));
+-    const scroller = document.createElement("div");
+-    scroller.style.overflowY = "auto";
++    vi.stubGlobal("cancelAnimationFrame", vi.fn());
++    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
++      this: Element,
++    ) {
++      if (this.getAttribute("data-testid") === "target") return { top: rects.target } as DOMRect;
++      if (this === scroller) return { bottom: rects.scrollerBottom } as DOMRect;
++      return { top: 0, bottom: 0 } as DOMRect;
++    });
++    scroller = document.createElement("div");
++    if (scrollable) scroller.style.overflowY = "auto";
+     document.body.appendChild(scroller);
+-    let targetTop = 1500;
+-    scroller.getBoundingClientRect = () => ({ bottom: 800 }) as DOMRect;
+     const view = render(
+       <>
+         <AeReadFirst reading="read me" question />
+@@ -57,36 +78,99 @@ describe("the jump pill follows geometry (2026-12-02)", () => {
+       </>,
+       { container: scroller.appendChild(document.createElement("div")) },
+     );
+-    screen.getByTestId("target").getBoundingClientRect = () => ({ top: targetTop }) as DOMRect;
+-    // Mount measured before the stub; re-measure through the scroller's own event.
+-    return {
+-      scroller,
+-      resizers,
+-      flush: () => act(() => frames.splice(0).forEach((cb) => cb())),
+-      move: (top: number) => {
+-        targetTop = top;
+-      },
+-      view,
+-    };
++    return view;
+   }
++  const flush = () => act(() => frames.splice(0).forEach((cb) => cb()));
++  const scrollScroller = () => {
++    act(() => scroller.dispatchEvent(new Event("scroll")));
++    flush();
++  };
++  afterEach(() => {
++    vi.restoreAllMocks();
++    vi.unstubAllGlobals();
++    scroller?.remove();
++  });
+ 
+-  it("shows while the question is below the view, hides after a scroll or a resize brings it in", () => {
+-    const t = setup();
+-    act(() => t.scroller.dispatchEvent(new Event("scroll")));
+-    t.flush();
+-    expect(screen.queryByTestId("ask-user-question-jump")).not.toBeNull();
+-    t.move(300);
+-    act(() => t.scroller.dispatchEvent(new Event("scroll")));
+-    t.flush();
+-    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
+-    t.move(1500);
+-    act(() => t.scroller.dispatchEvent(new Event("scroll")));
+-    t.flush();
+-    expect(screen.queryByTestId("ask-user-question-jump")).not.toBeNull();
+-    t.move(300);
+-    act(() => t.resizers.forEach((cb) => cb()));
+-    t.flush();
+-    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
+-    t.scroller.remove();
++  it("measures on mount, with no event", () => {
++    setup();
++    expect(screen.queryByTestId(JUMP)).not.toBeNull();
++    cleanup();
++    rects.target = 300;
++    render(
++      <>
++        <AeReadFirst reading="read me" question />
++        <div data-testid="target" />
++      </>,
++      { container: scroller.appendChild(document.createElement("div")) },
++    );
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++  });
++
++  it("hides after a scroll or a resize brings the question in, and shows when it leaves", () => {
++    setup();
++    rects.target = 300;
++    scrollScroller();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++    rects.target = 1500;
++    scrollScroller();
++    expect(screen.queryByTestId(JUMP)).not.toBeNull();
++    rects.target = 300;
++    act(() => ros.forEach((r) => r.cb()));
++    flush();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++  });
++
++  it("counts the faded last 32 px of the chat as below the view", () => {
++    setup();
++    rects.target = 790;
++    scrollScroller();
++    expect(screen.queryByTestId(JUMP)).not.toBeNull();
++    rects.target = 760;
++    scrollScroller();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++  });
++
++  it("falls back to the window when no ancestor scrolls", () => {
++    vi.stubGlobal("innerHeight", 700);
++    setup({ scrollable: false });
++    expect(screen.queryByTestId(JUMP)).not.toBeNull();
++    rects.target = 100;
++    act(() => window.dispatchEvent(new Event("scroll")));
++    flush();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++  });
++
++  it("binds to a scroller that becomes scrollable after mount", () => {
++    setup({ scrollable: false });
++    rects.target = 500;
++    rects.scrollerBottom = 400;
++    act(() => window.dispatchEvent(new Event("scroll")));
++    flush();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++    scroller.style.overflowY = "auto";
++    act(() => window.dispatchEvent(new Event("scroll")));
++    flush();
++    expect(screen.queryByTestId(JUMP)).not.toBeNull();
++    expect(ros.some((r) => r.observed.includes(scroller))).toBe(true);
++    rects.target = 100;
++    scrollScroller();
++    expect(screen.queryByTestId(JUMP)).toBeNull();
++  });
++
++  it("removes its listeners and observers on unmount", () => {
++    const view = setup();
++    const removed = vi.spyOn(scroller, "removeEventListener");
++    const winRemoved = vi.spyOn(window, "removeEventListener");
++    act(() => scroller.dispatchEvent(new Event("scroll")));
++    expect(frames.length).toBe(1);
++    view.unmount();
++    expect(removed).toHaveBeenCalledWith("scroll", expect.any(Function));
++    expect(winRemoved).toHaveBeenCalledWith("scroll", expect.any(Function));
++    expect(cancelAnimationFrame).toHaveBeenCalled();
++    expect(ros.every((r) => r.disconnected)).toBe(true);
++    const errors = vi.spyOn(console, "error");
++    scroller.dispatchEvent(new Event("scroll"));
++    flush();
++    expect(errors).not.toHaveBeenCalled();
+   });
+ });
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index 2304ea18cb0e21e170d8334e29633b51841adc26..42799e35d7eba34f0d8a60e8b012ebc60e1a260e 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -11,7 +11,7 @@ import "./AeReadFirst.css";
+ import { ArrowDownIcon } from "lucide-react";
+ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+ import { scrollParent } from "@/hooks/useAeRevealTop";
+-import { aeQuestionBelowView } from "@/lib/aeJumpPill";
++import { aeChatViewBottom, aeQuestionBelowView } from "@/lib/aeJumpPill";
+ import { aeLabelReadingTables } from "@/lib/aeReadingLayout";
+ import { cn } from "@/lib/utils";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+@@ -28,35 +28,49 @@ function JumpToQuestion() {
+   }, []);
+   useEffect(() => {
+     if (!target) return;
+-    const scroller = scrollParent(target);
++    let scroller: HTMLElement | null = null;
+     let frame = 0;
+     let queued = false;
++    let ro: ResizeObserver | null = null;
++    const schedule = () => {
++      if (queued) return;
++      queued = true;
++      frame = requestAnimationFrame(measure);
++    };
++    // The scroller can be hidden or absent at mount (a sidebar drag); look again until found,
++    // then move the scroll listener from the window to it.
++    const bind = () => {
++      const found = scrollParent(target);
++      if (!found || found === scroller) return;
++      window.removeEventListener("scroll", schedule);
++      scroller?.removeEventListener("scroll", schedule);
++      scroller = found;
++      scroller.addEventListener("scroll", schedule, { passive: true });
++      ro?.observe(scroller);
++    };
+     // Geometry, not observer entries: the oldest entry of a batch can be stale. A question
+     // scrolled past above needs no pill.
+-    const measure = () => {
++    function measure() {
+       queued = false;
+-      const viewBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
++      bind();
++      const viewBottom = scroller
++        ? aeChatViewBottom(scroller.getBoundingClientRect().bottom)
++        : window.innerHeight;
+       setOffScreen(
+         aeQuestionBelowView({ targetTop: target.getBoundingClientRect().top, viewBottom }),
+       );
+-    };
+-    const schedule = () => {
+-      if (queued) return;
+-      queued = true;
+-      frame = requestAnimationFrame(measure);
+-    };
+-    measure();
+-    const scrollTarget: HTMLElement | Window = scroller ?? window;
+-    scrollTarget.addEventListener("scroll", schedule, { passive: true });
++    }
++    window.addEventListener("scroll", schedule, { passive: true });
+     const io =
+       typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(schedule);
+     io?.observe(target);
+-    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+-    if (scroller) ro?.observe(scroller);
++    ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+     if (target.parentElement) ro?.observe(target.parentElement);
++    measure();
+     return () => {
+       cancelAnimationFrame(frame);
+-      scrollTarget.removeEventListener("scroll", schedule);
++      window.removeEventListener("scroll", schedule);
++      scroller?.removeEventListener("scroll", schedule);
+       io?.disconnect();
+       ro?.disconnect();
+     };
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index d8715ba646f59511543bfe9f6abf0fc16538dcb2..5cef354131c0a009ce7cb52d72bf23e0126e06c5 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -53,6 +53,41 @@ describe("AskUserQuestionForm reading and tiles", () => {
+     expect(table.querySelector("tbody td")?.getAttribute("role")).toBe("cell");
+   });
+ 
++  it("ignores a stale first entry in a batch: the target's geometry decides (2026-12-02)", () => {
++    let cb!: IntersectionObserverCallback;
++    vi.stubGlobal(
++      "IntersectionObserver",
++      class {
++        constructor(c: IntersectionObserverCallback) {
++          cb = c;
++        }
++        observe() {}
++        disconnect() {}
++      },
++    );
++    vi.stubGlobal("requestAnimationFrame", (run: () => void) => {
++      run();
++      return 1;
++    });
++    try {
++      draw();
++      const el = screen.getByTestId("ask-user-question-progress").parentElement as HTMLElement;
++      el.getBoundingClientRect = () => ({ top: 300 }) as DOMRect;
++      act(() =>
++        cb(
++          [
++            { isIntersecting: false, boundingClientRect: { top: 900 } },
++            { isIntersecting: true, boundingClientRect: { top: 300 } },
++          ] as IntersectionObserverEntry[],
++          {} as IntersectionObserver,
++        ),
++      );
++      expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
++    } finally {
++      vi.unstubAllGlobals();
++    }
++  });
++
+   it("offers a jump to the question while it is below the screen (2026-12-01)", () => {
+     const observers: { cb: IntersectionObserverCallback; el?: Element }[] = [];
+     vi.stubGlobal(
+diff --git a/web/src/lib/aeJumpPill.test.ts b/web/src/lib/aeJumpPill.test.ts
+index 41dd947dffb5883d62a389f2b16dfb6aea9dbf76..669fd8f6110fe58be7ce3ce976c4a9db566833b2 100644
+--- a/web/src/lib/aeJumpPill.test.ts
++++ b/web/src/lib/aeJumpPill.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeQuestionBelowView } from "./aeJumpPill";
++import { aeChatViewBottom, aeQuestionBelowView, AE_CHAT_FADE_PX } from "./aeJumpPill";
+ 
+ describe("aeQuestionBelowView", () => {
+   it("is false above the view and inside it", () => {
+@@ -11,3 +11,14 @@ describe("aeQuestionBelowView", () => {
+     expect(aeQuestionBelowView({ targetTop: 1200, viewBottom: 800 })).toBe(true);
+   });
+ });
++
++describe("aeChatViewBottom", () => {
++  it("stops the readable view above the fade, so a row in the fade counts as below", () => {
++    expect(AE_CHAT_FADE_PX).toBe(32);
++    const viewBottom = aeChatViewBottom(800);
++    expect(viewBottom).toBe(768);
++    expect(aeQuestionBelowView({ targetTop: 766, viewBottom })).toBe(false);
++    expect(aeQuestionBelowView({ targetTop: 768, viewBottom })).toBe(true);
++    expect(aeQuestionBelowView({ targetTop: 798, viewBottom })).toBe(true);
++  });
++});
+diff --git a/web/src/lib/aeJumpPill.ts b/web/src/lib/aeJumpPill.ts
+index f39ebc830e9f1e395d4dbf8060eb6db45519e4b3..1938c89c8e71aa67a7f2e0b233ef9216225c1d4c 100644
+--- a/web/src/lib/aeJumpPill.ts
++++ b/web/src/lib/aeJumpPill.ts
+@@ -5,3 +5,11 @@
+ export function aeQuestionBelowView(args: { targetTop: number; viewBottom: number }): boolean {
+   return args.targetTop >= args.viewBottom - 1;
+ }
++
++/** The chat scroller fades its last 32 px (`.chat-scroll-fade` and `.chat-scroll-composer-fade` in index.css); a row there is not readable. */
++export const AE_CHAT_FADE_PX = 32;
++
++/** The bottom edge below which a row cannot be read: the scroller's bottom minus its fade. */
++export function aeChatViewBottom(scrollerBottom: number): number {
++  return scrollerBottom - AE_CHAT_FADE_PX;
++}

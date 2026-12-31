@@ -25,6 +25,19 @@ ME = os.getuid()
 UUID_A = "3f2a1c00-1111-4222-8333-" + "444455556666"
 UUID_B = "9a8b7c00-1111-4222-8333-" + "444455556666"
 SECRET = "ZQX-client-acme"
+# Neutral stand-ins for a box's own shapes; the longer kit prefix goes first.
+EXTRA = (
+    "acme-kit-bad-:suffix6,acme-kit-:suffix6,demo-render-:suffix6,"
+    "acme-helper-tests-:tempfile8,demo:dbtest"
+)
+
+
+@pytest.fixture(autouse=True)
+def _box_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tables are built at import; build them again with the test's setting."""
+    monkeypatch.setenv("AE_TMP_LITTER_EXTRA", EXTRA)
+    monkeypatch.setattr(box_cleanup, "LITTER_PATTERNS", box_cleanup.litter_patterns())
+    monkeypatch.setattr(box_health_scan, "LITTER_GROUPS", box_health_scan.litter_groups())
 
 
 def put(path: Path, text: str = "x") -> Path:
@@ -400,10 +413,10 @@ MKTEMP_SUFFIXES = ["0AiAe9", "0DknIH", "0jHBiZ", "01EqMQ", "0uYX2S"]
 # (left to the Fix chat and systemd's 10-day rule), the cost of refusing typed names.
 LOW_MIX_SUFFIXES = ["002HQG", "01WPYf", "0008Bi", "00mzu8", "027YMm"]
 TIGHT_PREFIXES = [
-    "doodle-kit-bad-",
-    "doodle-kit-",
+    "acme-kit-bad-",
+    "acme-kit-",
     "omnigent-navigation-test-",
-    "stage-render-",
+    "demo-render-",
     "desk-reviewed-",
     "omnigent-update-test-",
     "chrome-glob-",
@@ -434,10 +447,10 @@ def test_short_human_suffixes_on_the_new_prefixes_are_kept(prefix: str) -> None:
 
 NEW_SHAPES = {
     "wdbg-prof-*": ["wdbg-prof-1795658523002", "wdbg-prof-00ab12cd34ef"],
-    "wall<n>-db-test-*": [
-        "wall2-db-test-1111787-1795831870065595273-0",
-        "wall12-db-test-1170727-1795832163979807520-5",
-        "wall2-db-test-1a2b3c-abcdef0123456789-3",
+    "demo<n>-db-test-*": [
+        "demo2-db-test-1111787-1795831870065595273-0",
+        "demo12-db-test-1170727-1795832163979807520-5",
+        "demo2-db-test-1a2b3c-abcdef0123456789-3",
     ],
     "uv-setuptools-*.lock": ["uv-setuptools-00d69e63e50a0946.lock"],
     "uv-*.lock": ["uv-00d69e63e50a0946.lock"],
@@ -450,14 +463,14 @@ NEW_SHAPE_MISSES = [
     "wdbg-prof-1795658523002x",
     "wdbg-prof-1795658523002\n",
     "wdbg-prof-17956585-23002",
-    "wall2-db-test-1111787-1795831870065595273",
-    "wall2-db-test-1111787-1795831870065595273-",
-    "wall2-db-test-1111787-1795831870065595273-0x",
-    "wall2-db-test-1111787-1795831870065595273-0\n",
-    "wall-db-test-1111787-1795831870065595273-0",
-    "wall2-db-test-xyz-1795831870065595273-0",
-    "Wall2-db-test-1111787-1795831870065595273-0",
-    "wall2-db-test-1111787-1795831870065595273-0-1",
+    "demo2-db-test-1111787-1795831870065595273",
+    "demo2-db-test-1111787-1795831870065595273-",
+    "demo2-db-test-1111787-1795831870065595273-0x",
+    "demo2-db-test-1111787-1795831870065595273-0\n",
+    "demo-db-test-1111787-1795831870065595273-0",
+    "demo2-db-test-xyz-1795831870065595273-0",
+    "Demo2-db-test-1111787-1795831870065595273-0",
+    "demo2-db-test-1111787-1795831870065595273-0-1",
     "uv-00d69e63e50a094.lock",
     "uv-00d69e63e50a09460.lock",
     "uv-00D69E63E50A0946.lock",
@@ -498,7 +511,7 @@ def test_the_2026_11_28_shapes_refuse_near_misses() -> None:
 
 
 def test_the_python_tempfile_shapes_need_eight_characters_and_a_digit() -> None:
-    for prefix in ("wall-helper-tests-", "omnigent-pytest-"):
+    for prefix in ("acme-helper-tests-", "omnigent-pytest-"):
         for suffix in ("a1b2c3d4", "k_9x0q2z", "03gfw9h_", "01yk1clq"):
             assert box_cleanup.litter_group(prefix + suffix), (prefix, suffix)
         for suffix in (
@@ -510,12 +523,12 @@ def test_the_python_tempfile_shapes_need_eight_characters_and_a_digit() -> None:
 
 def test_other_near_misses_on_the_new_shapes_do_not_match() -> None:
     for name in (
-        "doodle-kit-photos",
-        "doodle-kit-bad",
-        "stage-render-final",
-        "stage-render-take01",
+        "acme-kit-photos",
+        "acme-kit-bad",
+        "demo-render-final",
+        "demo-render-take01",
         "lightsync-site01",
-        "doodle-kit-bad-photos",
+        "acme-kit-bad-photos",
         # Not added on purpose: a live browser's singleton folders look idle (2026-11-25).
         "org.chromium.Chromium.9gGJBn",
         "org.chromium.Chromium.scoped_dir.AbC123",
@@ -531,7 +544,7 @@ def test_litter_pattern_labels_and_scan_groups_stay_in_step() -> None:
     cleanup = [label for label, _ in box_cleanup.LITTER_PATTERNS]
     scan = [label for label, _ in box_health_scan.LITTER_GROUPS if label != "*-review.*"]
     assert cleanup == scan
-    assert cleanup.index("doodle-kit-bad-*") < cleanup.index("doodle-kit-*")
+    assert cleanup.index("acme-kit-bad-*") < cleanup.index("acme-kit-*")
     # Each scan group also claims the name that the cleanup table does (prefix first).
     for prefix in TIGHT_PREFIXES:
         assert box_health_scan.group_of(prefix + "002HQG") == prefix + "*"

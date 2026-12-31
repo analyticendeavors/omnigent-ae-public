@@ -34,15 +34,24 @@
 // header carries an "On hold" pill. Calls, polling and the status line are
 // unchanged. It also hands the page its Release and Deploy hold tiles
 // (tiles.ts) after every draw, and its reads to the header's refresh button.
+//
+// 2026-12-22, the Ship tab redesign: the card is one full width line with a gate (deployLine.ts, where the
+// words and the drawing live now). The ring, the "On hold" pill, the release and hold lines, the card's
+// heading row and its fold are gone; calls, polling, the status line and the tiles are unchanged. "by you"
+// needs the viewer's login, which the page takes from what Needs you already read. While a hold is on, the
+// card redraws as each minute of it ends, with no request: the clock is never a minute behind, and a choice the
+// server would refuse (it ends before the hold in force does) is free again on time.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { type DeployHold, describeError, fetchDeployHold, holdDeploys, resumeDeploys } from "./api";
-import { adminCard, ring } from "./board";
+import { onAttention, viewerLogin } from "./attentionStore";
+import { cardGear } from "./board";
 import { whenText } from "./databricks";
+import { drawLine, envText, holderName, holdOverdue, lineNodes, lineState, releaseName, secondsLeft, settleGate } from "./deployLine";
 import { button, el, notice, replaceChildren } from "./dom";
 import { fetchRelease, type Release } from "./header";
-import { pauseIcon, rocketIcon, startIcon } from "./icons";
-import { registerRefresh, setTile, shortLeft, type Tile } from "./tiles";
+import { startIcon } from "./icons";
+import { registerRefresh, serverOld, setTile, shortLeft, type Tile } from "./tiles";
 
 export const POLL_MS = 60_000;
 /** The hold choices until the server's first answer names its own. */
@@ -50,146 +59,15 @@ export const DEFAULT_CHOICES: readonly number[] = [1, 2, 3];
 
 type Pending = { kind: "hold"; hours: number } | { kind: "resume" };
 
-/** One line of the card; a muted one is context, not news. */
-export interface Line {
-  text: string;
-  muted: boolean;
-  /** The release line: what runs and what is queued, drawn in mono with an arrow. */
-  release?: { running: string; queued: string | null };
-  /** The hold line's holder: *lead* is the text before the name, *full* the whole address for a tooltip. */
-  by?: { lead: string; name: string; full: string };
-}
-
-/** "pat.lee" for "pat.lee@example.com"; a value with no "@" stays whole. */
-export function holderName(setBy: string): string {
-  const at = setBy.indexOf("@");
-  return at > 0 ? setBy.slice(0, at) : setBy;
-}
-
 // ── words ───────────────────────────────────────────────────────────────────
 
-/**
- * "ae-v0.18.0.6 is waiting to deploy for 2 busy sessions", or null when nothing
- * waits. While a hold is on, the hold is what it waits for, not the sessions.
- */
-export function waitingText(release: Release, held = false): string | null {
-  if (release.state !== "waiting") return null;
-  const what = release.latest ?? "A newer release";
-  if (held) return `${what} is waiting for the hold to end`;
-  const busy = release.mid_turn;
-  const why = busy > 0 ? ` for ${busy} busy ${busy === 1 ? "session" : "sessions"}` : "";
-  return `${what} is waiting to deploy${why}`;
-}
-
-/** The muted line when the newest release cannot be told, with the reason when there is one. */
-export function unknownText(reason: string | null): string {
-  return reason ? `The newest release is unknown (${reason}).` : "The newest release is unknown.";
-}
-
-/**
- * "The server lacks 1 setting config/server.env.example sets: AE_X.", or null
- * when none is missing (2026-10-20: a missed AE_LIMITS_STATE_FILE blanked the
- * Usage card after every deploy, and nothing said so).
- */
-export function envText(missing: string[] | null | undefined): string | null {
-  if (!missing?.length) return null;
-  const what = missing.length === 1 ? "setting" : "settings";
-  return `The server lacks ${missing.length} ${what} config/server.env.example sets: ${missing.join(", ")}.`;
-}
-
-/** Why a queued release waits, or null when nothing waits or nothing holds it back. */
-export function waitReason(release: Release, held = false): string | null {
-  if (release.state !== "waiting") return null;
-  if (held) return "Waiting for the hold to end";
-  const busy = release.mid_turn;
-  return busy > 0 ? `Waiting for ${busy} busy ${busy === 1 ? "session" : "sessions"}` : null;
-}
-
-/**
- * The release lines: "ae-v0.18.0.5 -> ae-v0.18.0.6 queued" (or "Running
- * ae-v0.18.0.5" when nothing waits), why it waits, why the newest is unknown,
- * and env drift.
- */
-export function releaseLines(release: Release | null, error: unknown, held = false): Line[] {
-  if (error) return [{ text: unknownText(describeError(error)), muted: true }];
-  if (!release) return [{ text: "Reading...", muted: true }];
-  const lines: Line[] = [];
-  const queued = release.state === "waiting" ? release.latest : null;
-  if (release.running) {
-    lines.push({
-      text: queued ? `${release.running} \u2192 ${queued} queued` : `Running ${release.running}`,
-      muted: false,
-      release: { running: release.running, queued },
-    });
-  } else {
-    const waiting = waitingText(release, held);
-    if (waiting) lines.push({ text: waiting, muted: false });
-  }
-  const reason = release.running ? waitReason(release, held) : null;
-  if (reason) lines.push({ text: reason, muted: true });
-  if (release.error || release.state === "unknown") {
-    lines.push({ text: unknownText(release.error), muted: true });
-  }
-  const drift = envText(release.env_missing);
-  if (drift) lines.push({ text: drift, muted: false });
-  return lines;
-}
-
-/** "1 h 12 min left", rounded up to the minute. */
-export function leftText(seconds: number): string {
-  const minutes = Math.max(1, Math.ceil(seconds / 60));
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  if (hours === 0) return `${rest} min left`;
-  return rest === 0 ? `${hours} h left` : `${hours} h ${rest} min left`;
-}
-
-/** What the page says when no hold is on. */
+/** What a hold does, as the hold buttons' label says it on hover. */
 export function idleText(choices: readonly number[]): string {
   const most = Math.max(...choices);
   return (
     "Deploys run automatically. " +
     `A hold pauses them for up to ${most} ${most === 1 ? "hour" : "hours"} and ends on its own.`
   );
-}
-
-/** Seconds left on *hold*, counted down from when its answer arrived (`at`). */
-export function secondsLeft(hold: DeployHold, at: number, now: number): number {
-  return Math.max(0, hold.remaining_s - (now - at) / 1000);
-}
-
-/**
- * The hold lines. *error* is a failed read; *hold.error* is a hold the server
- * could not read, which never blocks a deploy.
- */
-export function holdLines(
-  hold: DeployHold | null,
-  error: unknown,
-  now: number,
-): Line[] {
-  // A failed read leaves the last good hold below it, so Resume stays while that hold is on.
-  const failed: Line[] = error
-    ? [{ text: `The hold could not be read (${describeError(error)}).`, muted: true }]
-    : [];
-  if (!hold) return failed;
-  if (hold.error) {
-    const text = `The hold could not be read (${hold.error}), so deploys go ahead.`;
-    return [...failed, { text, muted: true }];
-  }
-  if (!hold.held) return [...failed, { text: idleText(choicesOf(hold)), muted: true }];
-  const until = hold.until ? Date.parse(hold.until) : Number.NaN;
-  const lead = Number.isNaN(until) ? "Held" : `Held until ${whenText(until, now)}`;
-  // The time left is the ring's (holdRing).
-  if (!hold.set_by) return [...failed, { text: lead, muted: false }];
-  const name = holderName(hold.set_by);
-  return [
-    ...failed,
-    {
-      text: `${lead} by ${name}`,
-      muted: false,
-      by: { lead: `${lead} by `, name, full: hold.set_by },
-    },
-  ];
 }
 
 /** How much of the hold is left, 0 to 1: of its own length when known, else of the longest choice. */
@@ -203,12 +81,6 @@ export function holdFraction(hold: DeployHold, at: number, now: number): number 
   return Math.min(1, secondsLeft(hold, at, now) / whole);
 }
 
-/** "1:50" for 1 h 50 min left, rounded up to the minute. */
-export function clockLeft(seconds: number): string {
-  const minutes = Math.max(1, Math.ceil(seconds / 60));
-  return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
-}
-
 /** The Release tile: what runs, and a newer release waiting. */
 export function releaseTile(release: Release | null, error: unknown, held = false): Tile {
   if (error || !release || !release.running) {
@@ -219,9 +91,9 @@ export function releaseTile(release: Release | null, error: unknown, held = fals
       health: error ? "attention" : "idle",
     };
   }
-  const running = release.running.replace(/^ae-/, "");
+  const running = releaseName(release.running);
   if (release.state === "waiting") {
-    const latest = release.latest?.replace(/^ae-/, "") ?? "a newer release";
+    const latest = release.latest ? releaseName(release.latest) : "a newer release";
     return {
       id: "release",
       value: running,
@@ -236,7 +108,7 @@ export function releaseTile(release: Release | null, error: unknown, held = fals
   return { id: "release", value: running, note, health: "ok" };
 }
 
-/** The Deploy hold tile: the time left and a bar, or Off. */
+/** The Deploy hold tile: the time left and a bar, or No hold ("Off" read as deploys being off). */
 export function holdTile(hold: DeployHold | null, error: unknown, at: number, now: number): Tile {
   if (!hold || hold.error) {
     return {
@@ -246,7 +118,10 @@ export function holdTile(hold: DeployHold | null, error: unknown, at: number, no
       health: hold?.error || error ? "attention" : "idle",
     };
   }
-  if (!hold.held) return { id: "hold", value: "Off", note: "deploys run automatically", health: "idle" };
+  if (!hold.held) return { id: "hold", value: "No hold", note: "deploys run automatically", health: "idle" };
+  if (holdOverdue(hold, at, now)) {
+    return { id: "hold", value: "Unknown", note: "should have ended", health: "attention" };
+  }
   const left = secondsLeft(hold, at, now);
   return {
     id: "hold",
@@ -277,17 +152,36 @@ export function failedText(pending: Pending, error: unknown): string {
   return `Could not ${what}: ${describeError(error)}`;
 }
 
-/** The wait before the next read: 60 s, or just past the end of a hold that ends sooner. */
-export function nextDelay(hold: DeployHold | null, at: number, now: number): number {
+/**
+ * The wait before the next read: 60 s, or just past the end of a hold that ends sooner. An end that passed
+ * while a slow release read was still out has had no check yet: 1 s. Once a check has *failed*, or the
+ * server's own answer had no time left, the usual 60 s.
+ */
+export function nextDelay(hold: DeployHold | null, at: number, now: number, failed = false): number {
   if (!hold?.held) return POLL_MS;
-  const ending = secondsLeft(hold, at, now) * 1000 + 1000;
-  return Math.max(1000, Math.min(POLL_MS, ending));
+  const left = secondsLeft(hold, at, now);
+  if (left > 0) return Math.min(POLL_MS, left * 1000 + 1000);
+  return failed || hold.remaining_s <= 0 ? POLL_MS : 1000;
+}
+
+/** The wait until the hold's clock shows the next minute, or null with no time left to count. */
+export function nextTick(hold: DeployHold | null, at: number, now: number): number | null {
+  const left = hold?.held && !hold.error ? secondsLeft(hold, at, now) : 0;
+  // A little past the minute: a timer may fire a millisecond early.
+  return left > 0 ? (left % 60 || 60) * 1000 + 50 : null;
+}
+
+/** True for a choice that ends before the hold in force does: the server refuses it (deploy_hold.py, set_no_shorter). */
+export function tooShort(hours: number, hold: DeployHold | null, at: number, now: number): boolean {
+  return hold !== null && hold.held && !hold.error && secondsLeft(hold, at, now) > hours * 3600;
 }
 
 // ── the section ─────────────────────────────────────────────────────────────
 
 interface SectionState {
   release: Release | null;
+  /** When the release's answer arrived (0 before one did). */
+  releaseAt: number;
   releaseError: unknown;
   hold: DeployHold | null;
   /** When the hold's answer arrived, for counting its time down. */
@@ -300,10 +194,13 @@ interface SectionState {
   /**
    * The hold (held or not, and its `until`) the status notice describes, or
    * null when it describes none; a later read that differs in either clears it.
+   * `done` marks an action that worked: "on hold until" goes once that time has passed.
    */
-  notice: { held: boolean; until: string | null } | null;
+  notice: { held: boolean; until: string | null; done: boolean } | null;
   /** When the latest action started or ended (see `clock`). */
   lastAction: number;
+  /** When the last action failed, while its notice stands. */
+  failedAt: number | null;
   /** A counter, not a time: orders reads against actions without clock skew. */
   clock: number;
 }
@@ -312,14 +209,11 @@ interface Section {
   context: ExtensionContext;
   state: SectionState;
   root: HTMLElement;
-  release: HTMLElement;
-  hold: HTMLElement;
+  /** The line with its gate, and the words under it (deployLine.ts). */
+  track: HTMLElement;
+  note: HTMLElement;
   acts: HTMLElement;
   status: HTMLElement;
-  /** The ring's place, empty while no hold is on. */
-  ring: HTMLElement;
-  /** The header's "On hold" pill. */
-  pill: HTMLElement;
   live: () => boolean;
   render: () => void;
   readRelease: () => Promise<void>;
@@ -332,56 +226,20 @@ function keyOf(pending: Pending): string {
   return pending.kind === "hold" ? `deploy:hold:${pending.hours}` : "deploy:resume";
 }
 
-function lineNodes(lines: Line[]): HTMLElement[] {
-  return lines.map((line) => {
-    if (line.by) {
-      // The name never breaks mid-word; the full address is its tooltip.
-      return el(
-        "p",
-        { class: line.muted ? "deploy-line deploy-line-muted" : "deploy-line" },
-        line.by.lead,
-        el("span", { class: "deploy-holder", title: line.by.full }, line.by.name),
-      );
-    }
-    if (!line.release) {
-      return el(
-        "p",
-        { class: line.muted ? "deploy-line deploy-line-muted" : "deploy-line" },
-        line.text,
-      );
-    }
-    // The same words, drawn: the versions in mono, the arrow, "queued" muted.
-    const { running, queued } = line.release;
-    const node = el(
-      "p",
-      { class: "deploy-line deploy-ver", "aria-label": line.text },
-      queued ? el("code", {}, running) : `Running ${running}`,
-    );
-    if (queued) {
-      node.append(
-        el("span", { class: "deploy-arrow", "aria-hidden": "true" }, " \u2192 "),
-        el("code", { class: "deploy-queued" }, queued),
-        el("span", { class: "deploy-dim" }, " queued"),
-      );
-    }
-    return node;
-  });
-}
-
 function actionButton(
   section: Section,
   pending: Pending,
   label: string,
   busyLabel: string,
-  icon: SVGElement,
   title: string,
 ): HTMLButtonElement {
   const { state } = section;
   const pressed = state.pending !== null && keyOf(state.pending) === keyOf(pending);
-  const node = button(pressed ? busyLabel : label, {
+  const node: HTMLButtonElement = button(pressed ? busyLabel : label, {
     title,
     disabled: state.pending !== null,
-    onClick: () => act(section, pending),
+    kind: pending.kind === "resume" ? "primary" : "quiet",
+    onClick: () => (node.getAttribute("aria-disabled") === "true" ? undefined : act(section, pending)),
   });
   node.classList.add("deploy-btn");
   node.dataset.focusKey = keyOf(pending);
@@ -390,39 +248,35 @@ function actionButton(
     node.classList.add("deploy-seg-btn");
     node.setAttribute("aria-label", pressed ? busyLabel : `Hold ${pending.hours} h`);
     if (!pressed) node.textContent = `${pending.hours} h`;
+  } else {
+    node.prepend(startIcon());
   }
-  node.prepend(icon);
   return node;
 }
 
-function actionButtons(section: Section): HTMLElement[] {
-  const { hold } = section.state;
-  const segments = choicesOf(hold).map((hours) =>
-    actionButton(
-      section,
-      { kind: "hold", hours },
-      `Hold ${hours} h`,
-      "Holding...",
-      pauseIcon(),
-      `Pause deploys for ${hours} h from now`,
-    ),
-  );
-  // Only the first segment carries the pause icon: it labels the control.
-  for (const node of segments.slice(1)) node.querySelector("svg")?.remove();
+function actionButtons(section: Section, now: number): HTMLElement[] {
+  const { hold, holdAt } = section.state;
+  const choices = choicesOf(hold);
+  const segments = choices.map((hours) => {
+    const short = tooShort(hours, hold, holdAt, now);
+    const title = short ? "The hold already runs longer. Resume first." : `Pause deploys for ${hours} h from now`;
+    const node = actionButton(section, { kind: "hold", hours }, `Hold ${hours} h`, "Holding...", title);
+    // aria-disabled, not disabled: the keyboard still reaches it, and its title says why.
+    if (short) node.setAttribute("aria-disabled", "true");
+    return node;
+  });
   const nodes: HTMLElement[] = [
-    el("div", { class: "deploy-seg", role: "group", "aria-label": "Hold deploys for" }, ...segments),
+    el(
+      "div",
+      { class: "deploy-hold", role: "group", "aria-labelledby": "deploy-hold-label", "aria-describedby": "deploy-hold-help" },
+      el("span", { class: "deploy-label", id: "deploy-hold-label", title: idleText(choices) }, hold?.held ? "Change hold" : "Hold deploys"),
+      // The label's title for a screen reader and the keyboard, which never reach the label.
+      el("span", { class: "sr-only", id: "deploy-hold-help" }, idleText(choices)),
+      el("div", { class: "deploy-seg" }, ...segments),
+    ),
   ];
   if (hold?.held) {
-    nodes.push(
-      actionButton(
-        section,
-        { kind: "resume" },
-        "Resume",
-        "Resuming...",
-        startIcon(),
-        "End the hold so deploys run again",
-      ),
-    );
+    nodes.push(actionButton(section, { kind: "resume" }, "Resume", "Resuming...", "End the hold so deploys run again"));
   }
   return nodes;
 }
@@ -433,30 +287,32 @@ function render(section: Section): void {
   const active = document.activeElement as HTMLElement | null;
   const focusKey =
     state.focusKey ?? (section.root.contains(active) ? active?.dataset.focusKey : undefined);
-  replaceChildren(
-    section.release,
-    lineNodes(releaseLines(state.release, state.releaseError, state.hold?.held === true)),
+  drawLine(
+    section.track,
+    section.note,
+    lineState({
+      release: state.release,
+      releaseError: state.releaseError,
+      hold: state.hold,
+      holdError: state.holdError,
+      holdAt: state.holdAt,
+      now,
+      me: viewerLogin(),
+    }),
   );
-  replaceChildren(
-    section.hold,
-    lineNodes(holdLines(state.hold, state.holdError, now)),
-  );
-  replaceChildren(section.acts, actionButtons(section));
-  const held = state.hold?.held === true && !state.hold.error ? state.hold : null;
-  replaceChildren(section.ring, [
-    held
-      ? ring(
-          holdFraction(held, state.holdAt, now),
-          clockLeft(secondsLeft(held, state.holdAt, now)),
-          "left",
-          "ring-warn",
-          leftText(secondsLeft(held, state.holdAt, now)),
-        )
-      : null,
-  ]);
-  section.pill.hidden = !held;
-  setTile(releaseTile(state.release, state.releaseError, held !== null));
-  setTile(holdTile(state.hold, state.holdError, state.holdAt, now), state.holdAt);
+  // The buttons stay when nothing about them changed: a redraw each minute must not take a press or the focus.
+  const nodes = actionButtons(section, now);
+  const same = nodes.length === section.acts.children.length && nodes.every((node, i) => node.isEqualNode(section.acts.children[i]!));
+  if (!same) replaceChildren(section.acts, nodes);
+  const overdue = holdOverdue(state.hold, state.holdAt, now);
+  if (overdue && state.notice?.done) {
+    state.notice = null;
+    replaceChildren(section.status, []);
+  }
+  const held = state.hold?.held === true && !state.hold.error && !overdue;
+  // The last good answer stays on the tiles; a failed read marks it old and does not move its time (2026-12-23).
+  setTile(serverOld(releaseTile(state.release, state.releaseError, held), !!state.releaseError && !!state.release, null), state.releaseAt || undefined);
+  setTile(serverOld(holdTile(state.hold, state.holdError, state.holdAt, now), !!state.holdError && !!state.hold, null), state.holdAt || undefined);
   // Only a focus the redraw dropped (body, nothing, or the removed button) is put back;
   // a control the user moved to meanwhile keeps it.
   const here = document.activeElement;
@@ -478,6 +334,7 @@ async function act(section: Section, pending: Pending): Promise<void> {
   state.pending = pending;
   state.focusKey = keyOf(pending);
   state.notice = null;
+  state.failedAt = null;
   state.lastAction = ++state.clock;
   replaceChildren(section.status, []);
   section.render();
@@ -494,13 +351,14 @@ async function act(section: Section, pending: Pending): Promise<void> {
     state.holdAt = Date.now();
     state.holdError = null;
     outcome = notice(doneText(pending, hold, state.holdAt), "ok");
-    state.notice = { held: hold.held, until: hold.until };
+    state.notice = { held: hold.held, until: hold.until, done: true };
   } catch (error) {
     if (!section.live()) return;
     outcome = notice(failedText(pending, error), "error");
     failedAction = true;
+    state.failedAt = Date.now();
     // A read that shows another hold (the server applied it after all) clears this.
-    state.notice = state.hold ? { held: state.hold.held, until: state.hold.until } : null;
+    state.notice = state.hold ? { held: state.hold.held, until: state.hold.until, done: false } : null;
   }
   state.pending = null;
   state.lastAction = ++state.clock;
@@ -513,33 +371,42 @@ async function act(section: Section, pending: Pending): Promise<void> {
 }
 
 /**
- * The Deploys card (board.ts), for activateFabric to put first in the first
- * column; activateDeploys fills it.
+ * The Deploys card (board.ts), for activateFabric to put first on the Ship
+ * tab; activateDeploys fills it. It has no heading row and so no fold: board.ts
+ * folds only a card with a toggle. The hidden title names it for a screen reader
+ * and for the board's "Turned off" line.
  */
 export function deploysSection(): HTMLElement {
-  return adminCard(
-    "deploys",
-    "Deploys",
-    rocketIcon(),
-    [el("span", { class: "admin-pill admin-pill-warn deploy-pill", hidden: true }, "On hold")],
+  return el(
+    "section",
+    { class: "admin-card admin-card-deploys", "data-card": "deploys", "data-group": "ship", "aria-labelledby": "admin-deploys-h" },
+    el("h3", { class: "admin-card-title sr-only", id: "admin-deploys-h" }, "Deploys"),
     el(
       "div",
-      { class: "card card-fabric deploy-card" },
-      el("div", { class: "deploy-ring" }),
-      el(
-        "div",
-        { class: "deploy-info" },
-        el("div", { class: "deploy-release" }),
-        el("div", { class: "deploy-hold" }),
-        el("div", { class: "deploy-acts", role: "group", "aria-label": "Deploy hold" }),
-      ),
+      { class: "deploy-main" },
+      lineNodes(),
+      el("div", { class: "deploy-side" }, el("div", { class: "deploy-acts" }), cardGear("deploys", "Deploys")),
     ),
+    el("p", { class: "deploy-note", hidden: true }),
     el("div", { class: "page-status deploy-status", "aria-live": "polite" }),
   );
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
+/** Redraws the card as each minute of a hold ends. */
+let ticker: ReturnType<typeof setTimeout> | null = null;
+let stopGate: (() => void) | null = null;
+/** Takes a failed action's message away. */
+let dropFailure: (() => void) | null = null;
+/** How long a failed action's message stays before a good status read may clear it. */
+const FAILED_MS = 30_000;
+
+/** The person left the Ship tab: a failure they have seen is not there when they come back. */
+export function leaveDeploys(): void {
+  dropFailure?.();
+}
 let onFocus: (() => void) | null = null;
+let stopViewer: (() => void) | null = null;
 /**
  * Bumped by every activate and deactivate, as in databricks.ts: a read or an
  * action still out from an earlier activation finds its number stale, so it
@@ -549,15 +416,11 @@ let generation = 0;
 
 /** Read and draw the section *root* (from deploysSection) and keep it fresh. */
 export function activateDeploys(context: ExtensionContext, root: HTMLElement): void {
-  const release = root.querySelector<HTMLElement>(".deploy-release");
-  const hold = root.querySelector<HTMLElement>(".deploy-hold");
+  const track = root.querySelector<HTMLElement>(".dl-track");
+  const note = root.querySelector<HTMLElement>(".deploy-note");
   const acts = root.querySelector<HTMLElement>(".deploy-acts");
   const status = root.querySelector<HTMLElement>(".deploy-status");
-  const ringPlace = root.querySelector<HTMLElement>(".deploy-ring");
-  const pill = root.querySelector<HTMLElement>(".deploy-pill");
-  if (!release || !hold || !acts || !status || !ringPlace || !pill) {
-    throw new Error("Deploys section is missing");
-  }
+  if (!track || !note || !acts || !status) throw new Error("Deploys section is missing");
   const mine = ++generation;
   const live = () => generation === mine;
   if (onFocus) {
@@ -566,6 +429,7 @@ export function activateDeploys(context: ExtensionContext, root: HTMLElement): v
   }
   const state: SectionState = {
     release: null,
+    releaseAt: 0,
     releaseError: null,
     hold: null,
     holdAt: 0,
@@ -573,44 +437,50 @@ export function activateDeploys(context: ExtensionContext, root: HTMLElement): v
     pending: null,
     focusKey: null,
     notice: null,
+    failedAt: null,
     lastAction: 0,
     clock: 0,
   };
-  const takeRelease = (result: PromiseSettledResult<Release>) => {
+  const readRelease = async (): Promise<void> => {
+    const [result] = await Promise.allSettled([fetchRelease(context)]);
+    if (!live()) return;
     if (result.status === "fulfilled") {
       state.release = result.value;
+      state.releaseAt = Date.now();
       state.releaseError = null;
     } else {
       state.releaseError = result.reason ?? new Error("Request failed");
     }
+    section.render();
+  };
+  const readHold = async (begin: number): Promise<void> => {
+    const [result] = await Promise.allSettled([fetchDeployHold(context)]);
+    // A read that began before an action, or answers during one, would put the old hold back.
+    if (!live() || state.pending || state.lastAction > begin) return;
+    if (result.status === "fulfilled") {
+      state.hold = result.value;
+      state.holdAt = Date.now();
+      state.holdError = null;
+      // The notice describes a state that no longer holds, or a failure that is old news by now.
+      const { notice, failedAt } = state;
+      const stale = failedAt !== null && Date.now() - failedAt >= FAILED_MS;
+      if (stale || (notice && (notice.held !== state.hold.held || notice.until !== state.hold.until))) {
+        state.notice = null;
+        state.failedAt = null;
+        replaceChildren(status, []);
+      }
+    } else {
+      state.holdError = result.reason ?? new Error("Request failed");
+    }
+    section.render();
   };
   let reading: Promise<void> | null = null;
   const refresh = (): Promise<void> => {
     if (reading) return reading;
     const begin = ++state.clock;
-    reading = Promise.allSettled([fetchRelease(context), fetchDeployHold(context)])
-      .then(([releaseResult, holdResult]) => {
-        if (!live()) return;
-        takeRelease(releaseResult);
-        // A read that began before an action, or answers during one, would put the old hold back.
-        if (!state.pending && state.lastAction <= begin) {
-          if (holdResult.status === "fulfilled") {
-            state.hold = holdResult.value;
-            state.holdAt = Date.now();
-            state.holdError = null;
-            // The notice describes a state that no longer holds.
-            const { notice } = state;
-            if (notice && (notice.held !== state.hold.held || notice.until !== state.hold.until)) {
-              state.notice = null;
-              replaceChildren(status, []);
-            }
-          } else {
-            state.holdError = holdResult.reason ?? new Error("Request failed");
-          }
-        }
-        section.render();
-        section.schedule();
-      })
+    // Each answer is drawn as it lands: a slow release must not delay the hold's clock.
+    reading = Promise.all([readRelease(), readHold(begin)])
+      .then(() => section.schedule())
       .finally(() => {
         reading = null;
       });
@@ -620,22 +490,19 @@ export function activateDeploys(context: ExtensionContext, root: HTMLElement): v
     context,
     state,
     root,
-    release,
-    hold,
+    track,
+    note,
     acts,
     status,
-    ring: ringPlace,
-    pill,
     live,
     render: () => {
-      if (live()) render(section);
-    },
-    readRelease: async () => {
-      const [result] = await Promise.allSettled([fetchRelease(context)]);
       if (!live()) return;
-      takeRelease(result);
       render(section);
+      if (ticker) clearTimeout(ticker);
+      const wait = nextTick(state.hold, state.holdAt, Date.now());
+      ticker = wait === null ? null : setTimeout(section.render, wait);
     },
+    readRelease,
     readAll: () => {
       const again = (): Promise<void> => (reading ? reading.then(again) : refresh());
       return again();
@@ -648,9 +515,17 @@ export function activateDeploys(context: ExtensionContext, root: HTMLElement): v
           // A hidden tab does not poll; visibilitychange reads on return.
           if (live() && document.visibilityState === "visible") void refresh();
         },
-        nextDelay(state.hold, state.holdAt, Date.now()),
+        nextDelay(state.hold, state.holdAt, Date.now(), state.holdError !== null),
       );
     },
+  };
+  stopGate?.();
+  stopGate = () => settleGate(track);
+  dropFailure = () => {
+    if (state.failedAt === null) return;
+    state.notice = null;
+    state.failedAt = null;
+    replaceChildren(status, []);
   };
   section.render();
   void refresh();
@@ -660,12 +535,27 @@ export function activateDeploys(context: ExtensionContext, root: HTMLElement): v
   };
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", onFocus);
+  // Needs you may name the viewer after the hold was drawn: "by pat.lee" turns into "by you" then.
+  let me = viewerLogin();
+  stopViewer?.();
+  stopViewer = onAttention(() => {
+    if (viewerLogin() === me) return;
+    me = viewerLogin();
+    section.render();
+  });
 }
 
 export function deactivateDeploys(): void {
   generation++;
   if (timer) clearTimeout(timer);
   timer = null;
+  if (ticker) clearTimeout(ticker);
+  ticker = null;
+  stopGate?.();
+  stopGate = null;
+  dropFailure = null;
+  stopViewer?.();
+  stopViewer = null;
   if (onFocus) {
     window.removeEventListener("focus", onFocus);
     document.removeEventListener("visibilitychange", onFocus);

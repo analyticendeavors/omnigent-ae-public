@@ -15,10 +15,14 @@ written (atomically) before the memory cache is replaced, and no lock is held wh
 the store is read.
 
 **Two modes.** ``"mode": "log"`` reads the run log (both files, the highest ``rev`` per
-``run_key``, ``at`` inside the window). When the log has no line in the window (insights off)
-the answer is ``"mode": "fallback"``: top-level sessions updated in the window, grouped by
-their preset, with cost and wall time from the session itself, raises and step-downs from the
-model log, and no hung count, review or takeaways.
+``run_key``, ``at`` inside the window). A line's cost, tokens and wall time are the session's
+totals since it was created, so each run is what its end added to the session's earlier ends
+(:func:`read_log_runs`, 2026-11-30: summing the totals counted 826M tokens as 2,211M). The
+changes against the prior window are left out until the log reaches back to that window's start
+(within a day). When the log has no line in the window (insights off) the answer is ``"mode":
+"fallback"``: top-level sessions updated in the window, grouped by their preset, with cost and
+wall time from the session itself, raises and step-downs from the model log, and no hung count,
+review or takeaways.
 
 **Takeaway rules** (log mode only, at most :data:`MAX_TAKEAWAYS` per view, largest gap first;
 each carries ``metric``: cost, tokens, time or hang, and the card hides the metric the viewer did
@@ -38,10 +42,12 @@ that flagged children that had already delivered their report.
 2. Time: the same rule on median wall time, when rule 1 did not fire for that preset.
 3. Tokens: rule 1 on tokens per run (same thresholds; runs without tokens do not count).
 4. Hangs: an agent role (Codex counted on its own) stopped mid tool call with no result (see
-   :mod:`ae_omni_policies.preset_runs`) in at least :data:`MIN_HANG_RUNS` runs.
+   :mod:`ae_omni_policies.preset_runs`) in at least :data:`MIN_HANG_RUNS` sessions. A hang mark
+   stays on every later line of its session, so sessions are counted, not runs (the same for
+   the KPI and per-preset hung counts).
 
-The gap that ranks a takeaway is the larger/smaller ratio for rules 1 and 2 and the hung run
-count over :data:`MIN_HANG_RUNS` plus 1 for rule 3.
+The gap that ranks a takeaway is the larger/smaller ratio for rules 1 to 3 and the hung session
+count over :data:`MIN_HANG_RUNS` plus 1 for rule 4.
 """
 
 from __future__ import annotations
@@ -81,11 +87,15 @@ MIN_COMPARE_WALL_S = 180
 #: The first ``hang_rule`` of a run-log line whose hang marks mean a stop; lines without it used
 #: the 15 minute idle rule, which flagged 168 finished subagents out of 176 in a 7 day log.
 MIN_HANG_RULE = 2
-#: Runs a role must hang in before the hang takeaway fires.
+#: Sessions a role must hang in before the hang takeaway fires.
 MIN_HANG_RUNS = 3
 MAX_TAKEAWAYS = 3
 #: Runs kept per preset for the row pop-up (newest first).
 MAX_RECENT = 50
+#: The answer stays under this many characters: the page's channel refuses a body over 32,768
+#: (2026-12-23: 30 days of runs reached 33,143, so the whole card failed). The oldest runs of the
+#: longest lists are left out first; ``runs`` keeps the full count, so the page can say so.
+MAX_CHARS = 30_000
 CUSTOM_ID = "custom"
 LEAD_PICKS_ID = "lead-picks"
 _DAY = 86400.0
@@ -281,9 +291,74 @@ def run_from_line(line: Mapping[str, Any]) -> dict[str, Any]:
         "review_findings": int(_num(review.get("findings_returned")) or 0),
         "review_fixed": int(_num(review.get("findings_fixed")) or 0),
         "review_reported": bool(review.get("reported")),
+        "review_rounds": _round_reviewers(review.get("rounds")),
         "flags": [f"{name} hung" for name in dict.fromkeys(hung)],
         "hung_roles": list(dict.fromkeys(hung)),
     }
+
+
+def _round_reviewers(rounds: Any) -> list[dict[str, Any]]:
+    """Per round ``{"reviewers": [...], "mismatch": bool}`` (``[]`` reviewers for an older round
+    or one without the list); ``[]`` when the line has no rounds. Lets the weekly read compare
+    reviewer kinds."""
+    if not isinstance(rounds, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rounds:
+        r = r if isinstance(r, Mapping) else {}
+        detail = r.get("reviewer_detail")
+        out.append(
+            {
+                "reviewers": [d for d in detail if isinstance(d, dict)]
+                if isinstance(detail, list)
+                else [],
+                "mismatch": bool(r.get("reviewer_mismatch")),
+            }
+        )
+    return out
+
+
+#: The by-model fields a run-log line carries as session totals.
+_CUMULATIVE = ("usd", "input_tokens", "output_tokens", "total_tokens")
+
+
+def _above_peak(value: Any, peaks: dict[Any, float], key: Any) -> float | None:
+    """*value* less the highest earlier one under *key*, never below 0; remembers the peak."""
+    number = _num(value)
+    if number is None:
+        return None
+    peak = peaks.get(key, 0)
+    peaks[key] = max(peak, number)
+    return max(number - peak, 0)
+
+
+def _per_end(line: Mapping[str, Any], peaks: dict[Any, float]) -> dict[str, Any]:
+    """A copy of *line* holding what this end added to its session's *peaks* (updated here)."""
+    out = {**line, "wall_s": _above_peak(line.get("wall_s"), peaks, "wall_s")}
+    cost = line.get("cost")
+    if not isinstance(cost, dict):
+        return out
+    by = cost.get("by_model")
+    buckets: dict[str, Any] = {}
+    if isinstance(by, dict):
+        for model, bucket in by.items():
+            if isinstance(bucket, dict):
+                bucket = {
+                    k: _above_peak(v, peaks, (model, k)) if k in _CUMULATIVE else v
+                    for k, v in bucket.items()
+                }
+            buckets[model] = bucket
+    usds = [_num(b.get("usd")) for b in buckets.values() if isinstance(b, dict)]
+    usds = [u for u in usds if u is not None]
+    if usds:
+        usd = sum(usds)
+    else:
+        # No numeric bucket spend: the line's own total, delta'd the same way.
+        usd = _above_peak(cost.get("total_usd"), peaks, "total_usd")
+    if usd == 0:
+        usd = None  # no new spend: a run, but not a data point for the cost medians
+    out["cost"] = {**cost, "by_model": buckets or by, "total_usd": usd}
+    return out
 
 
 def read_log_runs(since: float, until: float) -> list[dict[str, Any]]:
@@ -291,7 +366,19 @@ def read_log_runs(since: float, until: float) -> list[dict[str, Any]]:
 
     Each ``run_key`` keeps its highest ``rev``'s content but its earliest ``at``, so a review
     amendment never moves a run between windows or sparkline days.
+
+    A session that ends again writes a new line whose cost, tokens and ``wall_s`` are its totals
+    so far, so each run gets only what it adds: each value less the highest one on the session's
+    earlier lines (whatever their preset, and in the window or not), never below 0. The highest,
+    not the previous one, because the totals fall when a family shrinks and the regrowth must not
+    count twice. A session's runs therefore add up to its peak. A session's first line in the
+    log counts whole.
     """
+    return _read_log(since, until)[0]
+
+
+def _read_log(since: float, until: float) -> tuple[list[dict[str, Any]], float | None]:
+    """:func:`read_log_runs` plus the earliest ``at`` anywhere in the log (None when empty)."""
     best: dict[str, dict[str, Any]] = {}
     for n, line in enumerate(_read_jsonl(preset_runs.log_path())):
         at = _num(line.get("at"))
@@ -307,6 +394,11 @@ def read_log_runs(since: float, until: float) -> list[dict[str, Any]]:
         if rev >= old["_rev"]:
             old["_rev"] = rev
             old["line"] = line
+    peaks: dict[str, dict[Any, float]] = {}
+    for b in sorted(best.values(), key=lambda b: b["first"]):
+        session = b["line"].get("session")
+        if session is not None:
+            b["line"] = _per_end(b["line"], peaks.setdefault(str(session), {}))
     out = []
     for b in best.values():
         if not since <= b["first"] <= until:
@@ -320,7 +412,7 @@ def read_log_runs(since: float, until: float) -> list[dict[str, Any]]:
         )
         run["at"] = b["first"]
         out.append(run)
-    return out
+    return out, min((b["first"] for b in best.values()), default=None)
 
 
 #: Most sessions the fallback reads in one recompute.
@@ -473,6 +565,11 @@ def _tokens_text(value: float) -> str:
     return f"{round(value)}"
 
 
+def _hung_sessions(runs: list[dict[str, Any]]) -> int:
+    """Sessions among *runs* with a hang: the mark repeats on each later end of a session."""
+    return len({r["session"] or id(r) for r in runs if r["hung_roles"]})
+
+
 def _gap_ratio(mine: float, rest: float) -> float:
     return max(mine / rest, rest / mine)
 
@@ -600,25 +697,27 @@ def takeaways(runs: list[dict[str, Any]], names: Mapping[str, str]) -> list[dict
         for role in run["hung_roles"]:
             hangs.setdefault(role, []).append(run)
     for role, hung_runs in hangs.items():
-        if len(hung_runs) < MIN_HANG_RUNS:
+        count = _hung_sessions(hung_runs)
+        if count < MIN_HANG_RUNS:
             continue
-        presets: dict[str, int] = {}
+        by_preset_hung: dict[str, list[dict[str, Any]]] = {}
         for run in hung_runs:
-            presets[run["preset"]] = presets.get(run["preset"], 0) + 1
+            by_preset_hung.setdefault(run["preset"], []).append(run)
+        presets = {pid: _hung_sessions(rs) for pid, rs in by_preset_hung.items()}
         listing = ", ".join(f"{names.get(p, p)} ({n})" for p, n in presets.items())
         found.append(
             (
-                len(hung_runs) / MIN_HANG_RUNS + 1,
+                count / MIN_HANG_RUNS + 1,
                 {
                     "id": f"hang:{role}",
                     "metric": "hang",
                     "level": "warn",
-                    "text": f"{role} hung {len(hung_runs)} times",
+                    "text": f"{role} hung {count} times",
                     "why": (
                         "Stopped mid tool call with no result for "
                         f"{int(preset_runs.HANG_AFTER_BUILDER_S // 60)} minutes (builders, Codex) "
                         f"or {int(preset_runs.HANG_AFTER_S // 60)} (others) in "
-                        f"{len(hung_runs)} runs. Presets: {listing}."
+                        f"{count} sessions. Presets: {listing}."
                     ),
                     "preset": max(presets, key=lambda p: presets[p]),
                 },
@@ -710,7 +809,7 @@ def build_view(
                 "daily_tokens": daily_tokens,
                 "raises": sum(r["raises"] for r in runs),
                 "step_downs": sum(r["step_downs"] for r in runs),
-                "hung_runs": sum(1 for r in runs if r["hung_roles"]),
+                "hung_runs": _hung_sessions(runs),
                 "daily": daily,
                 "recent": [
                     {
@@ -764,7 +863,7 @@ def build_view(
             "wall_change_s": (wall - wall_prior) if wall is not None and wall_prior else None,
             "raises": sum(r["raises"] for r in cur),
             "step_downs": sum(r["step_downs"] for r in cur),
-            "hung_runs": sum(1 for r in cur if r["hung_roles"]) if log_mode else None,
+            "hung_runs": _hung_sessions(cur) if log_mode else None,
         },
         "takeaways": takeaways(cur, names) if log_mode else [],
         "presets": presets,
@@ -780,12 +879,13 @@ def compute(
     """Build the answer for *days* from the log, or from sessions when the log is empty."""
     now = time.time() if now is None else now
     since = now - days * _DAY
-    both = read_log_runs(since - days * _DAY, now)
+    both, earliest = _read_log(since - days * _DAY, now)
     cur = [r for r in both if r["at"] >= since]
     if cur:
-        return build_view(
-            cur, [r for r in both if r["at"] < since], days=days, now=now, mode="log"
-        )
+        # A log that starts inside the prior window would compare a full window with part of one.
+        covered = earliest is not None and earliest <= since - days * _DAY + _DAY
+        prior = [r for r in both if r["at"] < since] if covered else []
+        return build_view(cur, prior, days=days, now=now, mode="log")
     if store_factory is None:
         from omnigent.runtime import get_conversation_store
 
@@ -906,6 +1006,28 @@ def _spawn(days: int, gen: int) -> None:
     ).start()
 
 
+def _size(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def fit(view: dict[str, Any]) -> dict[str, Any]:
+    """*view* under :data:`MAX_CHARS`: the longest list of recent runs loses its oldest first.
+
+    Every figure of a preset is worked out over all its runs before this, so only the pop-up's
+    list gets shorter. *view* itself (the shared cache) is not changed.
+    """
+    over = _size(view) - MAX_CHARS
+    if over <= 0:
+        return view
+    presets = [{**p, "recent": list(p.get("recent") or [])} for p in view.get("presets") or []]
+    while over > 0:
+        longest = max(presets, key=lambda p: len(p["recent"]), default=None)
+        if longest is None or not longest["recent"]:
+            break
+        over -= _size(longest["recent"].pop()) + 1  # the comma before it
+    return {**view, "presets": presets}
+
+
 def overview(days: int) -> dict[str, Any]:
     """The cache for *days* now (``{"state": "warming"}`` with none), refreshing when old.
 
@@ -958,7 +1080,7 @@ def overview(days: int) -> dict[str, Any]:
         if error:
             return {"state": "error", "days": days, "note": f"Could not read the runs ({error})"}
         return {"state": "warming", "days": days}
-    view = dict(entry["view"])
+    view = dict(fit(entry["view"]))
     if refreshing:
         view["refreshing"] = True
     return view

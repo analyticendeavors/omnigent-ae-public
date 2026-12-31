@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:57:46 -0800
+Subject: [PATCH] [ae-patch] Cap the progress blocks and line so a long chat
+ keeps every kind visible, and colour a later user step as waiting on an older
+ server
+
+---
+ .../components/aeProgress/AeProgressSheet.tsx |  4 +-
+ .../aeProgress/AeProgressTrack.test.tsx       | 21 ++++++++++
+ .../components/aeProgress/AeProgressTrack.tsx | 11 +++--
+ .../components/aeProgress/aeProgressSample.ts | 11 ++++-
+ web/src/lib/aeProgress.test.ts                | 34 ++++++++++++++++
+ web/src/lib/aeProgress.ts                     | 40 ++++++++++++++++++-
+ 6 files changed, 114 insertions(+), 7 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index e5f5267025dc645c08aad49fe1dff4ea79b64ee0..011f749b1cbeccd6e1c1d6a64da3fc086a39c2e6 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -6,11 +6,13 @@ import { ChevronDownIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
+ import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeProgressSeen } from "@/hooks/useAeProgressSeen";
+ import {
++  AE_SEGMENT_CAP,
+   aeAnswerStarts,
+   aeAskFinish,
+   aeAskLine,
+   aeLeftText,
+   aeBucketCounts,
++  aeCapSegments,
+   aeClock,
+   aeCountText,
+   aeDoneToday,
+@@ -323,7 +325,7 @@ function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+         </p>
+       )}
+       <AeProgressBar
+-        segments={aeLeftSegments(view)}
++        segments={aeCapSegments(aeLeftSegments(view), AE_SEGMENT_CAP.sheet)}
+         look="blocks"
+         className="mt-2.5 gap-[3px] [&>span]:h-2.5"
+       />
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 3df9a1386d24ed959fce92e1f04a47ef6e032fad..d54ab7b2cb3ef89f65e4f5e915b9a0be7b314ce8 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -125,11 +125,32 @@ describe("progress track", () => {
+     expect(line.className).toContain("hidden");
+     expect(line.className).toContain("@max-[200px]:flex");
+     expect(line.className).toContain("absolute");
++    expect(line.className).toContain("overflow-hidden");
+     expect(line.children).toHaveLength(15);
+     expect(line.firstElementChild!.className).toContain("h-[3px]");
+     expect(screen.getByTestId("ae-progress-on-you").className).toContain("@max-[110px]:hidden");
+   });
+ 
++  it("caps a long chat's blocks, line and sheet header, keeping every kind", async () => {
++    vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
++    const counts = { ...AE_PROGRESS_PLAN_SAMPLE.counts, left: 120, waiting: 113 };
++    setup({ ...AE_PROGRESS_PLAN_SAMPLE, counts });
++    await track();
++    expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("120 left");
++    const kinds = (id: string) =>
++      [...screen.getByTestId(id).children].map((one) => one.getAttribute("data-segment"));
++    for (const [id, cap] of [
++      ["ae-progress-bar", 24],
++      ["ae-progress-line", 30],
++    ] as const) {
++      expect(kinds(id)).toHaveLength(cap);
++      expect(kinds(id)).toContain("running");
++      expect(kinds(id)).toContain("you");
++    }
++    const sheet = within(await openSheet());
++    expect(sheet.getByTestId("ae-progress-bar").children).toHaveLength(40);
++  });
++
+   it("hides the pill when nothing is on the user", async () => {
+     const plan = AE_PROGRESS_PLAN_SAMPLE;
+     setup({ ...plan, counts: { ...plan.counts, on_you: 0, on_you_now: 0, waiting: 10 } });
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 38ba47838ea168dd7e03fa9da605af1283db4d71..9c4023b5746bf78de8d5a8db7fc8776cd5d8a231 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -4,6 +4,8 @@
+ import { forwardRef, useEffect, useState } from "react";
+ import {
+   AE_PROGRESS_WARN_TEXT,
++  AE_SEGMENT_CAP,
++  aeCapSegments,
+   aeLeft,
+   aeLeftText,
+   aeLeftSegments,
+@@ -40,7 +42,7 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+       >
+         {segments.length > 0 && (
+           <AeProgressBar
+-            segments={segments}
++            segments={aeCapSegments(segments, AE_SEGMENT_CAP.blocks)}
+             look="blocks"
+             className={cn(
+               "max-w-30 min-w-12 grow basis-0 overflow-hidden",
+@@ -75,10 +77,13 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+       </span>
+       {segments.length > 0 && (
+         <AeProgressBar
+-          segments={segments}
++          segments={aeCapSegments(segments, AE_SEGMENT_CAP.line)}
+           look="line"
+           testId="ae-progress-line"
+-          className={cn("pointer-events-none absolute inset-x-1 bottom-px", LINE_SHOWN)}
++          className={cn(
++            "pointer-events-none absolute inset-x-1 bottom-px overflow-hidden",
++            LINE_SHOWN,
++          )}
+         />
+       )}
+     </>
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 05c17363c14c63e616e2b0ffbc6c4cc247253615..e94a58e81fd43d3cec23cfccb9346f37eb325a13 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -525,9 +525,16 @@ export const AE_PROGRESS_LONG_ASK_SAMPLE = {
+   ],
+ };
+ 
+-/** The closed bar's shape: 14 left (5 running, 2 on you, 7 waiting), machine work done today. */
++/**
++ * The closed bar's shape: 14 left (5 running, 2 on you, 7 waiting), machine work done today.
++ * The last timeline step is left out, so the sheet lists the same 14.
++ */
+ export const AE_PROGRESS_LEFT_SAMPLE = {
+   ...AE_PROGRESS_PLAN_SAMPLE,
+-  counts: { ...AE_PROGRESS_PLAN_SAMPLE.counts, left: 14, waiting: 7 },
++  counts: { ...AE_PROGRESS_PLAN_SAMPLE.counts, total: 20, left: 14, waiting: 7 },
+   machine_finish_at: pm(23, 24),
++  asks: AE_PROGRESS_PLAN_SAMPLE.asks.map((ask) => ({
++    ...ask,
++    checkpoints: ask.checkpoints.filter((one) => one.id !== "s21"),
++  })),
+ };
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index 3591079f13dd69c1932c32ec74005c7fbe48a6cf..cc10947a4bfde21de8c09423ed9a6c45d5a49977 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -26,6 +26,8 @@ import {
+   aeOwnerRole,
+   aeProgressOwner,
+   aeLeftSegments,
++  aeCapSegments,
++  AE_SEGMENT_CAP,
+   aeProgressSegments,
+   aeProgressShows,
+   aeProgressSteps,
+@@ -202,6 +204,38 @@ describe("progress words", () => {
+     expect(aeMovedText(bare)).toBeNull();
+   });
+ 
++  it("colours an older server's user step amber only when it can be done now", () => {
++    const view = parseAeProgress({
++      has_record: true,
++      asks: [
++        {
++          checkpoints: [
++            { id: "a", name: "Build", state: "running", owner: "agent:Builder" },
++            { id: "b", name: "Review", state: "next", owner: "user", after: ["a"] },
++            { id: "c", name: "Sign off", state: "next", owner: "user" },
++          ],
++        },
++      ],
++    })!;
++    expect(aeLeftSegments(view)).toEqual(["running", "you", "waiting"]);
++  });
++
++  it("scales a long chat's segments to the cap, every kind kept", () => {
++    const long = [
++      ...Array<"running">(3).fill("running"),
++      ...Array<"you">(1).fill("you"),
++      ...Array<"waiting">(116).fill("waiting"),
++    ];
++    const capped = aeCapSegments(long, AE_SEGMENT_CAP.blocks);
++    expect(capped).toHaveLength(AE_SEGMENT_CAP.blocks);
++    expect(capped.filter((s) => s === "you")).toHaveLength(1);
++    expect(capped.filter((s) => s === "running")).toHaveLength(1);
++    expect(capped.at(-1)).toBe("waiting");
++    expect(aeCapSegments(long.slice(0, 10), AE_SEGMENT_CAP.blocks)).toEqual(long.slice(0, 10));
++    const even = aeCapSegments([...Array(60).fill("running"), ...Array(60).fill("waiting")], 30);
++    expect(even.filter((s) => s === "running")).toHaveLength(15);
++  });
++
+   it("sorts an older server's segments: done, running, on you, waiting", () => {
+     expect(aeProgressSegments(full, NOW)).toEqual([
+       "done",
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index cfc2faa888081eac898ae98a05a563a440f6f57f..39241af8db409468d8924f8df26d16252b172e8a 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -505,11 +505,49 @@ export function aeProgressSegments(view: AeProgressView, nowMs: number): AeProgr
+  */
+ export function aeLeftSegments(view: AeProgressView): AeProgressSegment[] {
+   const { plan } = view;
+-  if (!plan) return sortSegments(aeProgressSteps(view).filter(isOpen).map(bucket));
++  if (!plan) {
++    const steps = aeProgressSteps(view);
++    // Only a user step that can be acted on now is amber; a later one waits like any other.
++    const open = steps.filter(isOpen);
++    return sortSegments(
++      open.map((s) => (aeOnYou(s) && !aeReachable(s, steps) ? "waiting" : bucket(s))),
++    );
++  }
+   const { running, onYou, waiting } = aeBucketCounts(plan);
+   return [...repeat("running", running), ...repeat("you", onYou), ...repeat("waiting", waiting)];
+ }
+ 
++/** Most segments each bar draws, so a long chat's blocks stay at least about 1 px wide. */
++export const AE_SEGMENT_CAP = { blocks: 24, line: 30, sheet: 40 } as const;
++
++/**
++ * Sorted segments scaled down to `cap`, each kind in proportion, and every kind
++ * present keeps at least one segment.
++ */
++export function aeCapSegments(segments: AeProgressSegment[], cap: number): AeProgressSegment[] {
++  if (segments.length <= cap) return segments;
++  const kinds = SEGMENT_ORDER.filter((kind) => segments.includes(kind));
++  const exact = kinds.map(
++    (kind) => (segments.filter((s) => s === kind).length * cap) / segments.length,
++  );
++  const shares = exact.map((n) => Math.max(1, Math.floor(n)));
++  let spare = cap - shares.reduce((a, b) => a + b, 0);
++  while (spare > 0) {
++    const i = exact.reduce(
++      (best, n, j) => (n - shares[j] > exact[best] - shares[best] ? j : best),
++      0,
++    );
++    shares[i] += 1;
++    spare -= 1;
++  }
++  while (spare < 0) {
++    const i = shares.reduce((best, n, j) => (n > shares[best] ? j : best), 0);
++    shares[i] -= 1;
++    spare += 1;
++  }
++  return kinds.flatMap((kind, i) => repeat(kind, shares[i]));
++}
++
+ /** Open steps, from the server's count when it sends one. */
+ export const aeLeft = (view: AeProgressView) =>
+   view.plan?.left ?? aeProgressSteps(view).filter(isOpen).length;

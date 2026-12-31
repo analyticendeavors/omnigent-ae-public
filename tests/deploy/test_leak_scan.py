@@ -738,7 +738,9 @@ def test_output_is_capped_at_fifty_lines_with_counts(tmp_path: Path) -> None:
 def test_the_committed_tree_is_clean_on_the_generic_classes() -> None:
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout")
-    proc = scan("tree", "--ref", "HEAD", cwd=ROOT)
+    # The whole tree takes under 120 s on a quiet box, not on a full one (2026-12-29).
+    env = {**os.environ, "AE_LEAK_SCAN_SECONDS": "600"}
+    proc = scan("tree", "--ref", "HEAD", cwd=ROOT, env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
@@ -1499,18 +1501,36 @@ def test_codeowners_gives_the_scanner_paths_to_the_approver_team() -> None:
         for ln in (ROOT / ".github" / "CODEOWNERS").read_text().splitlines()
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
+    paths = [path for path, *_ in lines]
     owned = {path: owners for path, *owners in lines}
     assert "*" not in owned, "a catch-all owner would need a review the box account cannot give"
+    team = ["@analyticendeavors/leak-approvers"]
+    # Only the CI-only workflows go without an owner (2026-12-11); every other workflow,
+    # new files included, stays owned through the directory line.
+    ci_only = [
+        "/.github/workflows/ci.yml",
+        "/.github/workflows/ci-box-fallback.yml",
+        "/.github/workflows/image.yml",
+        "/.github/workflows/scorecard.yml",
+    ]
     assert owned == {
-        path: ["@analyticendeavors/leak-approvers"]
-        for path in (
-            "/.github/workflows/",
-            "/.github/CODEOWNERS",
-            "/scripts/leak-scan.py",
-            "/scripts/leak-allowlist.txt",
-            "/scripts/leak-fork-baseline.txt",
-        )
+        "/.github/workflows/": team,
+        "/.github/workflows/ci.yml": [],
+        "/.github/workflows/ci-box-fallback.yml": [],
+        "/.github/workflows/image.yml": [],
+        "/.github/workflows/scorecard.yml": [],
+        "/.github/CODEOWNERS": team,
+        "/scripts/leak-scan.py": team,
+        # It runs inside fork-backstop.yml's scan job (2026-12-23).
+        "/scripts/ci-stuck-sweep.sh": team,
+        "/scripts/leak-allowlist.txt": team,
+        "/scripts/leak-fork-baseline.txt": team,
     }
+    # The last matching line wins, so the unowned lines must come after the directory line.
+    assert all(paths.index(p) > paths.index("/.github/workflows/") for p in ci_only)
+    # The workflows that gate merging or reach the public fork are never in the unowned list.
+    for kept in ("leak-pr.yml", "release.yml", "patch-rebase.yml", "fork-backstop.yml"):
+        assert f"/.github/workflows/{kept}" not in owned
 
 
 def _hook_env(tmp_path: Path, **extra: str) -> dict[str, str]:

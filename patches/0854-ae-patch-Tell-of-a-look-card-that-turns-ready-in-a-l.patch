@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:55:06 -0800
+Subject: [PATCH] [ae-patch] Tell of a look card that turns ready in a later
+ turn
+
+The end of a turn only speaks for cards filed during it, so an older card that turned ready while its chat ran again was never told of. The handed-off band also no longer holds an unready card whose reply was emptied before it stopped being ready.
+---
+ .../aeProgress/AeHandedOffBand.test.tsx           | 15 +++++++++++++++
+ web/src/components/aeProgress/AeHandedOffBand.tsx | 12 +++++++++---
+ web/src/hooks/useIdleNotifications.test.tsx       | 14 +++++++++-----
+ web/src/hooks/useIdleNotifications.ts             |  7 +++++--
+ 4 files changed, 38 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.test.tsx b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+index 905ea90dd81bfee5af6766646e51d434c8e6b65b..2eeadac5dd9d14c1112d7f7239e4ee0ea4da4c83 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.test.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+@@ -139,6 +139,21 @@ describe("AeHandedOffBand", () => {
+     expect(cardOf("card_look").getByRole("textbox")).toHaveValue("");
+   });
+ 
++  it("holds no unready card whose reply was emptied while it was ready", () => {
++    const look = item({ id: "card_look", kind: "look", choices: [] });
++    const { client, poll } = show(handedOf([look, OLDER]));
++    const field = () => cardOf("card_look").getByRole("textbox");
++    fireEvent.change(field(), { target: { value: "Bigger" } });
++    fireEvent.change(field(), { target: { value: "" } });
++    act(() =>
++      client.setQueryData(AE_WAITING_QUERY_KEY, { items: [{ ...look, getting_ready: true }] }),
++    );
++    poll(handedOf([OLDER]));
++    expect(screen.getAllByTestId("ae-q-card").map((one) => one.dataset.item)).toEqual([
++      "card_door",
++    ]);
++  });
++
+   it("keeps each card's typed reply across polls, and holds it for the dock", () => {
+     const { client, poll } = show(handedOf([item(), OLDER]));
+     const hold = () => aeCardHoldOf(client, aeHandedOffHoldKey("me"))?.item.id ?? null;
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.tsx b/web/src/components/aeProgress/AeHandedOffBand.tsx
+index 5f6b62f26325932e8ff1e7abc5a09cb48571968f..56cd3533701b5a0353e66b2b452b002c6d9d318b 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.tsx
+@@ -39,7 +39,8 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   const queryClient = useQueryClient();
+   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+   // A look card that stops being ready under a typed reply left the band, but is not answered. It
+-  // stays while the band does, so emptying the reply to rewrite it does not take it away.
++  // stays while the band does, so emptying the reply to rewrite it does not take it away. A reply
++  // emptied, sent or dismissed before that holds nothing.
+   const typed = useRef(new Set<string>());
+   const unready = (useAeWaitingShown() ?? []).filter(
+     (item) => item.getting_ready && typed.current.has(item.id),
+@@ -62,7 +63,9 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   );
+ 
+   const edit = (item: AeWaitingItem, change: Partial<Omit<Draft, "item">>) => {
+-    if (change.text || change.files?.length) typed.current.add(item.id);
++    const { text, files } = { ...(drafts[item.id] ?? { text: "", files: [] }), ...change };
++    if (text || files.length > 0) typed.current.add(item.id);
++    else if (!item.getting_ready) typed.current.delete(item.id);
+     setDrafts((was) => {
+       const draft = { ...(was[item.id] ?? { text: "", files: [] }), ...change, item };
+       if (draft.text || draft.files.length > 0) return { ...was, [item.id]: draft };
+@@ -93,7 +96,10 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+           onReply={(text) => edit(item, { text })}
+           attached={drafts[item.id]?.files}
+           onAttached={(files) => edit(item, { files })}
+-          onAnswered={() => onAnswered?.(item.id)}
++          onAnswered={() => {
++            typed.current.delete(item.id);
++            onAnswered?.(item.id);
++          }}
+           onDismiss={() => edit(item, { text: "", files: [] })}
+           onJump={() => navigate(item.url)}
+         />
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index 68abb28052e1ce812f463ff6e8afd00036bd1c90..6f1a3ea87347f2565471259d0cdd265fe589af0e 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -241,12 +241,16 @@ describe("useIdleNotifications look cards", () => {
+     }
+   });
+ 
+-  it("leaves a card to the turn's own notification while its chat works", () => {
++  it("leaves a card to the end of the turn that filed it, but not an older one", () => {
++    setConversations([conv("a", "idle")]);
++    const { rerender } = renderHook(() => useIdleNotifications());
+     setConversations([conv("a", "running")]);
+-    list(look({ getting_ready: true }));
+-    renderHook(() => useIdleNotifications());
+-    list(look());
+-    expect(showMock).not.toHaveBeenCalled();
++    rerender();
++    const filed = { id: "c2", text: "Look at the menu", asked_at: Date.now() / 1000 };
++    list(look({ getting_ready: true }), look({ ...filed, getting_ready: true }));
++    list(look(), look(filed));
++    expect(showMock).toHaveBeenCalledOnce();
++    expect(showMock.mock.calls[0][0]).toMatchObject({ body: "Look at the pills" });
+   });
+ 
+   it("stays quiet for one ready from the start, one answered, and the chat in view", () => {
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index 6cea2a79cc018718e646ce376d33a6c3889c6d53..91682f6a4071d8312f3bc738dc11799e5a26d1f7 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -320,8 +320,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
+     for (const item of looks) {
+       if (!was.has(item.id) || !aeWaitsOnOwner(item) || saidReady.current.has(item.id)) continue;
+       const chat = latestConversations.current?.find((one) => one.id === item.session_id);
+-      // A chat at work says so itself when its turn ends.
+-      if (!chat || chat.status === "running") continue;
++      if (!chat) continue;
++      // The end of the turn that filed a card says so itself; it leaves out an older card.
++      const since = runningSince.current.get(chat.id) ?? Infinity;
++      const filedNow = item.asked_at * 1000 >= since - CARD_CLOCK_SLACK_MS;
++      if (chat.status === "running" && filedNow) continue;
+       if (windowFocusedRef.current && chat.id === activeIdRef.current) continue;
+       saidReady.current.add(item.id);
+       notify(chat, aeNotifyText(item.text), navigateRef.current, item.url);

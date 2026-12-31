@@ -5,9 +5,10 @@
 // Selection survives a redraw (ids, not nodes) and drops ids that left the list (`keepOnly`),
 // so a bulk action never reaches an item the person can no longer see.
 
-import { type AttentionItem, type BulkAnswer, type BulkResult, assignedElsewhere } from "./api";
+import { type AttentionItem, type BulkAnswer, type BulkResult, assignedElsewhere, notForYou } from "./api";
 import { BATCH_MAX, actionsOf, isPersonal } from "./attention";
 import { viewerLogin } from "./attentionStore";
+import { backText } from "./snoozeChoices";
 
 /** Most ids one bulk request takes (the server's BULK_MAX); a longer selection goes in pieces. */
 export const BULK_MAX = 50;
@@ -76,9 +77,9 @@ export function groupState(ids: string[]): GroupState {
 export const snoozable = (item: AttentionItem): boolean =>
   !isPersonal(item) && item.dismissible && actionsOf(item).includes("dismiss");
 
-/** Items Review can take (never one assigned to another admin: the server leaves those out). */
+/** Items Review can take (never one assigned to another admin or another person's issue: the server leaves those out). */
 export const reviewable_ = (item: AttentionItem): boolean =>
-  !isPersonal(item) && actionsOf(item).includes("review") && !assignedElsewhere(item, viewerLogin());
+  !isPersonal(item) && actionsOf(item).includes("review") && !assignedElsewhere(item, viewerLogin()) && !notForYou(item);
 
 /** A Social post row: Posted and Skip post change the plan the Social card shows; Dismiss would only hide the row. */
 export const isSocialPost = (item: Pick<AttentionItem, "source" | "slot">): boolean => item.source === "social" && Boolean(item.slot);
@@ -159,24 +160,18 @@ export function bulkWords(action: "dismiss" | "snooze", answer: BulkAnswer): Bul
   };
 }
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/** "Mon 9:00": when a snooze ends, on the viewer's own clock (24-hour, no leading zero on the hour). */
-export function untilText(iso: string | undefined): string {
-  const at = iso ? new Date(iso) : null;
-  if (!at || Number.isNaN(at.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${WEEKDAYS[at.getDay()]} ${at.getHours()}:${pad(at.getMinutes())}`;
+/**
+ * "Wed 9:00 AM": when a snooze ends, on the home clock *tz* (12 hour, 2026-12-15; "today 1:00 PM" for today and the
+ * date past five days, as the Snoozed bar says it).
+ */
+export function untilText(iso: string | undefined, tz: string, now = Date.now()): string {
+  return backText(iso, tz, now);
 }
 
-export const SNOOZE_CHOICES: Array<{ id: "tomorrow" | "monday" | "week"; label: string; title: string }> = [
-  { id: "tomorrow", label: "Tomorrow", title: "Hide it until tomorrow at 9:00" },
-  { id: "monday", label: "Monday", title: "Hide it until Monday at 9:00" },
-  { id: "week", label: "In a week", title: "Hide it for seven days" },
-];
-
-/** "Snoozed until Mon 9:00; back sooner if it gets worse". */
-export const snoozedLine = (until: string | undefined): string => {
-  const when = untilText(until);
-  return `Snoozed${when ? ` until ${when}` : ""}; back sooner if it gets worse`;
+/** "Snoozed until Wed 9:00 AM". */
+export const snoozedUntil = (until: string | undefined, tz = ""): string => {
+  const when = untilText(until, tz);
+  return `Snoozed${when ? ` until ${when}` : ""}`;
 };
+/** "Snoozed until Wed 9:00 AM; back sooner if it gets worse". */
+export const snoozedLine = (until: string | undefined, tz: string): string => `${snoozedUntil(until, tz)}; back sooner if it gets worse`;

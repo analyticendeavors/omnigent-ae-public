@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:45:47 -0800
+Subject: [PATCH] [ae-patch] Launch a skills: none claude-sdk agent without
+ auto-memory or claude.ai connectors
+
+A skills: none agent (the AE Draft reply chat, which reads text written by
+strangers) gets CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 and
+ENABLE_CLAUDEAI_MCP_SERVERS=false in the CLI environment, never replacing a value
+already present, and --strict-mcp-config. When AE_SKILLS_NONE_CHECK_FILE is set,
+the launch is refused unless that file reads ok for the CLI and SDK versions
+about to run, so a CLI or SDK change stops such a chat at its next turn until the
+deploy check proves the context empty again. Logic in the new
+omnigent/inner/ae_skills_none_env.py; five lines and one import in claude_sdk_executor.py.
+
+A session labelled ae.notice=off gets no framework notice and no role preset:
+team_notice returns None, and its callers already send the notice-off block. The
+Draft reply chat sets that label, so the owner's preset text never reaches it.
+---
+ omnigent/inner/ae_skills_none_env.py   | 143 +++++++++++++++++++++++++
+ omnigent/inner/ae_team.py              |   4 +
+ omnigent/inner/claude_sdk_executor.py  |   7 +-
+ tests/inner/test_ae_skills_none_env.py | 110 +++++++++++++++++++
+ tests/inner/test_ae_team.py            |  12 ++-
+ 5 files changed, 274 insertions(+), 2 deletions(-)
+ create mode 100644 omnigent/inner/ae_skills_none_env.py
+ create mode 100644 tests/inner/test_ae_skills_none_env.py
+
+diff --git a/omnigent/inner/ae_skills_none_env.py b/omnigent/inner/ae_skills_none_env.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0729bf2c3b92d07668706779404bb8e2f771ca72
+--- /dev/null
++++ b/omnigent/inner/ae_skills_none_env.py
+@@ -0,0 +1,143 @@
++"""Launch a ``skills: none`` claude-sdk agent with nothing private in its context.
++
++An agent that reads text written by strangers (the AE Draft reply chat) runs with
++``skills: none``, which gives the CLI ``setting_sources=[]``. A probe on 2026-12-11
++(CLI 2.1.341, claude_agent_sdk 0.2.94) showed that this drops the host skills, the
++CLAUDE.md files and the user-scope MCP servers, but the auto-memory MEMORY.md still
++loaded; ``CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`` stopped it. Those are side effects of
++one CLI version, so for such an agent this module also:
++
++- sets ``CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`` and ``ENABLE_CLAUDEAI_MCP_SERVERS=false``
++  in the CLI's environment, never replacing a value the launch or the process
++  environment already carries;
++- passes ``--strict-mcp-config``, the CLI's documented switch for "only the servers
++  passed in";
++- when ``AE_SKILLS_NONE_CHECK_FILE`` is set, refuses the launch unless that file's
++  one line reads ``ok`` for the CLI and SDK versions about to run. A deploy check
++  writes the file after it has proven the context empty for that pair, so a CLI or
++  SDK change stops every such chat at its next turn until the check passes again.
++  Unset, nothing is gated.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++from collections.abc import Callable, Mapping, MutableMapping
++from pathlib import Path
++
++CHECK_FILE_ENV = "AE_SKILLS_NONE_CHECK_FILE"
++REFUSAL = "Draft reply is off until the drafter context check passes for this CLI version."
++ENV_DEFAULTS: dict[str, str] = {
++    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
++    "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
++}
++STRICT_MCP_FLAG = "strict-mcp-config"
++_CLI_PACKAGE = "@anthropic-ai/claude-code"
++_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
++
++
++def cli_identity(cli_path: str | None) -> str:
++    """
++    Name the Claude CLI build at *cli_path* without running it.
++
++    :param cli_path: The CLI binary, e.g. ``"~/.local/node/bin/claude"``; None means
++        the SDK's bundled CLI.
++    :returns: The version from the npm package beside the binary (``"2.1.341"``), else
++        a version-named file (the native installer's layout), else
++        ``"size-<bytes>-mtime-<ns>"``; ``"bundled"`` for None, ``"missing"`` when absent.
++    """
++    if not cli_path:
++        return "bundled"
++    try:
++        real = Path(cli_path).resolve(strict=True)
++        stat = real.stat()
++    except OSError:
++        return "missing"
++    for folder in list(real.parents)[:3]:
++        try:
++            manifest = json.loads((folder / "package.json").read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            continue
++        if isinstance(manifest, dict) and manifest.get("name") == _CLI_PACKAGE:
++            return str(manifest.get("version", "unknown"))
++    if _VERSION_RE.match(real.name):
++        return real.name
++    return f"size-{stat.st_size}-mtime-{stat.st_mtime_ns}"
++
++
++def sdk_version() -> str:
++    """
++    :returns: The claude_agent_sdk version loaded in this process, e.g. ``"0.2.94"``.
++    """
++    try:
++        import claude_agent_sdk
++    except ImportError:
++        return "missing"
++    return str(getattr(claude_agent_sdk, "__version__", "unknown"))
++
++
++def check_passes(line: str, cli: str, sdk: str) -> bool:
++    """
++    Whether one check-file line clears a launch of *cli* and *sdk*.
++
++    :param line: e.g. ``"ok cli=2.1.341 sdk=0.2.94 at=2026-12-11T01:00:00Z"``.
++    :param cli: From :func:`cli_identity`.
++    :param sdk: From :func:`sdk_version`.
++    :returns: True only for an ``ok`` line naming exactly that pair.
++    """
++    words = line.split()
++    if not words or words[0] != "ok":
++        return False
++    fields = dict(word.split("=", 1) for word in words[1:] if "=" in word)
++    return fields.get("cli") == cli and fields.get("sdk") == sdk
++
++
++def launch_refusal(find_cli: Callable[[], str | None], environ: Mapping[str, str]) -> str | None:
++    """
++    :param find_cli: Returns the CLI binary about to launch (before any sandbox wrap);
++        called only when the check file is named.
++    :param environ: The process environment that names the check file.
++    :returns: :data:`REFUSAL` when the check file is named and does not clear this
++        launch, else None.
++    """
++    path = environ.get(CHECK_FILE_ENV, "").strip()
++    if not path:
++        return None
++    try:
++        line = Path(path).read_text(encoding="utf-8").partition("\n")[0]
++    except OSError:
++        return REFUSAL
++    return None if check_passes(line, cli_identity(find_cli()), sdk_version()) else REFUSAL
++
++
++def apply(
++    options: MutableMapping[str, object],
++    setting_sources: list[str] | None,
++    find_cli: Callable[[], str | None],
++    environ: Mapping[str, str] | None = None,
++) -> str | None:
++    """
++    Confine a ``skills: none`` launch, in place.
++
++    :param options: The ``ClaudeAgentOptions`` keyword arguments; its ``env`` and
++        ``extra_args`` dicts are changed in place.
++    :param setting_sources: The resolved setting sources; only ``[]`` (``skills:
++        none``) is touched.
++    :param find_cli: Returns the CLI binary about to launch, for the check-file gate.
++    :param environ: The process environment; ``os.environ`` when None.
++    :returns: A refusal message when the launch must not start, else None.
++    """
++    if setting_sources != []:
++        return None
++    inherited = os.environ if environ is None else environ
++    env = options.setdefault("env", {})
++    extra_args = options.setdefault("extra_args", {})
++    if not isinstance(env, dict) or not isinstance(extra_args, dict):
++        return REFUSAL
++    for name, value in ENV_DEFAULTS.items():
++        if name not in env and name not in inherited:
++            env[name] = value
++    extra_args[STRICT_MCP_FLAG] = None
++    return launch_refusal(find_cli, inherited)
+diff --git a/omnigent/inner/ae_team.py b/omnigent/inner/ae_team.py
+index a2f93983127635c81832fedbc30e821edcfeb9c7..5df9b83c1289d0e4dd265943bbcf7a24d8921950 100644
+--- a/omnigent/inner/ae_team.py
++++ b/omnigent/inner/ae_team.py
+@@ -13,6 +13,8 @@ if TYPE_CHECKING:
+ 
+ TEAM_LABEL = "ae.team"
+ TEAM_LIMIT = 6
++# A session labelled ae.notice=off gets no notice and no role preset (the Draft reply chat).
++NOTICE_LABEL = "ae.notice"
+ 
+ 
+ def codex_team_context(content: object) -> dict[str, object] | None:
+@@ -30,6 +32,8 @@ def codex_team_context(content: object) -> dict[str, object] | None:
+ 
+ def team_notice(conv: Conversation, store: ConversationStore) -> dict[str, object] | None:
+     """The roster notice plus the role preset in force, in every mode."""
++    if conv.labels.get(NOTICE_LABEL) == "off":
++        return None
+     return with_roles(_team_notice(conv, store), conv, store)
+ 
+ 
+diff --git a/omnigent/inner/claude_sdk_executor.py b/omnigent/inner/claude_sdk_executor.py
+index 111b2feabfbd0e2c80ee799a831f76810fd1bf40..d693737df88c773e5afca18367f7e528ca218a60 100644
+--- a/omnigent/inner/claude_sdk_executor.py
++++ b/omnigent/inner/claude_sdk_executor.py
+@@ -45,7 +45,7 @@ from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+ from omnigent._platform import resolve_cli_binary, stable_user_id
+ from omnigent.cli_invocation import cli_invocation
+ from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
+-from omnigent.inner import _proc
++from omnigent.inner import _proc, ae_skills_none_env
+ from omnigent.inner.bundle_skills import ensure_bundle_plugin_manifest
+ from omnigent.inner.hook_scripts import subagent_router
+ from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
+@@ -2694,6 +2694,11 @@ class ClaudeSDKExecutor(Executor):
+         # branch).
+         if resolved.setting_sources is not None:
+             options_kwargs["setting_sources"] = resolved.setting_sources
++        if refusal := ae_skills_none_env.apply(
++            options_kwargs, resolved.setting_sources, _find_system_claude
++        ):
++            yield ExecutorError(message=refusal, retryable=False)
++            return
+         try:
+             reasoning_effort = validate_effort(
+                 cfg.extra.get("reasoning_effort"), "Claude Agent SDK", CLAUDE_EFFORTS
+diff --git a/tests/inner/test_ae_skills_none_env.py b/tests/inner/test_ae_skills_none_env.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b0a4681f87d73edb40fef0629c6b954ca5e140c
+--- /dev/null
++++ b/tests/inner/test_ae_skills_none_env.py
+@@ -0,0 +1,110 @@
++"""Tests for the skills: none launch confinement and its check-file gate."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++
++from omnigent.inner import ae_skills_none_env as mod
++
++
++def _options() -> dict[str, object]:
++    return {"env": {}, "extra_args": {"no-session-persistence": None}}
++
++
++def _cli(tmp_path: Path, version: str = "2.1.341") -> str:
++    package = tmp_path / "claude-code"
++    (package / "bin").mkdir(parents=True)
++    (package / "package.json").write_text(
++        json.dumps({"name": "@anthropic-ai/claude-code", "version": version})
++    )
++    binary = package / "bin" / "claude.exe"
++    binary.write_text("")
++    return str(binary)
++
++
++def test_none_sets_both_variables_and_strict_flag() -> None:
++    options = _options()
++    assert mod.apply(options, [], lambda: None, environ={}) is None
++    assert options["env"] == {
++        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
++        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
++    }
++    assert options["extra_args"] == {"no-session-persistence": None, "strict-mcp-config": None}
++
++
++@pytest.mark.parametrize("sources", [None, ["user"], ["user", "project"]])
++def test_all_and_lists_change_nothing(sources: list[str] | None, tmp_path: Path) -> None:
++    options = _options()
++    gated = {mod.CHECK_FILE_ENV: str(tmp_path / "missing")}
++    assert mod.apply(options, sources, lambda: None, environ=gated) is None
++    assert options == _options()
++
++
++def test_existing_values_are_kept() -> None:
++    options = _options()
++    options["env"] = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}
++    environ = {"ENABLE_CLAUDEAI_MCP_SERVERS": "true"}
++    mod.apply(options, [], lambda: None, environ=environ)
++    assert options["env"] == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}
++
++
++def test_cli_identity_reads_the_package_version(tmp_path: Path) -> None:
++    assert mod.cli_identity(_cli(tmp_path)) == "2.1.341"
++    assert mod.cli_identity(None) == "bundled"
++    assert mod.cli_identity(str(tmp_path / "nope")) == "missing"
++    native = tmp_path / "versions" / "2.1.400"
++    native.parent.mkdir()
++    native.write_text("")
++    assert mod.cli_identity(str(native)) == "2.1.400"
++    other = tmp_path / "claude"
++    other.write_text("x")
++    assert mod.cli_identity(str(other)).startswith("size-1-mtime-")
++
++
++@pytest.mark.parametrize(
++    "content",
++    [
++        None,
++        "stale at=2026-12-11T01:00:00Z\n",
++        "fail cli=2.1.341 sdk={sdk} at=2026-12-11T01:00:00Z why=memory_paths\n",
++        "ok cli=2.1.340 sdk={sdk} at=2026-12-11T01:00:00Z\n",
++        "ok cli=2.1.341 sdk=0.0.1 at=2026-12-11T01:00:00Z\n",
++        "",
++    ],
++)
++def test_gate_refuses_unless_ok_for_this_pair(content: str | None, tmp_path: Path) -> None:
++    check = tmp_path / "drafter-check"
++    if content is not None:
++        check.write_text(content.format(sdk=mod.sdk_version()))
++    cli = _cli(tmp_path)
++    environ = {mod.CHECK_FILE_ENV: str(check)}
++    assert mod.apply(_options(), [], lambda: cli, environ=environ) == mod.REFUSAL
++
++
++def test_gate_passes_ok_for_this_pair(tmp_path: Path) -> None:
++    check = tmp_path / "drafter-check"
++    check.write_text(f"ok cli=2.1.341 sdk={mod.sdk_version()} at=2026-12-11T01:00:00Z\n")
++    cli = _cli(tmp_path)
++    assert mod.apply(_options(), [], lambda: cli, environ={mod.CHECK_FILE_ENV: str(check)}) is None
++
++
++def test_gate_off_when_variable_unset_never_looks_up_the_cli() -> None:
++    def boom() -> str:
++        raise AssertionError("the CLI lookup must not run without the check file")
++
++    assert mod.apply(_options(), [], boom, environ={}) is None
++
++
++@pytest.mark.asyncio
++async def test_executor_refuses_the_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    from omnigent.inner import claude_sdk_executor as ex
++    from omnigent.inner.executor import ExecutorError
++
++    monkeypatch.setenv(mod.CHECK_FILE_ENV, str(tmp_path / "missing"))
++    executor = ex.ClaudeSDKExecutor(cwd=str(tmp_path), skills_filter="none")
++    events = [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
++    assert [type(e) for e in events] == [ExecutorError]
++    assert events[0].message == mod.REFUSAL
+diff --git a/tests/inner/test_ae_team.py b/tests/inner/test_ae_team.py
+index 113dfd7c5cab061b59807cfdf9d50c833b5abe22..b1e3554e0266580885cc73b6603e9e36fa8508f6 100644
+--- a/tests/inner/test_ae_team.py
++++ b/tests/inner/test_ae_team.py
+@@ -6,7 +6,7 @@ from unittest.mock import Mock
+ import pytest
+ 
+ from omnigent.entities.conversation import Conversation, MessageData
+-from omnigent.inner.ae_team import TEAM_LABEL, render_team_notice, team_notice
++from omnigent.inner.ae_team import NOTICE_LABEL, TEAM_LABEL, render_team_notice, team_notice
+ from omnigent.inner.native_attachments import expand_framework_notices, framework_notice_block
+ 
+ 
+@@ -126,3 +126,13 @@ def test_a_child_session_is_told_it_is_a_helper_not_the_lead() -> None:
+         [{"role": "user", "content": [framework_notice_block(notice)]}]
+     )
+     assert expanded == [{"role": "system", "content": [{"type": "input_text", "text": text}]}]
++
++
++def test_a_session_with_the_notice_off_gets_no_notice_and_no_preset() -> None:
++    store = Mock()
++    labels = {NOTICE_LABEL: "off", TEAM_LABEL: json.dumps({"version": 1, "mode": "solo"})}
++    assert team_notice(conversation("drafter", labels=labels), store) is None
++    store.get_conversation.assert_not_called()
++    other = team_notice(conversation("parent", labels={NOTICE_LABEL: "on"}), store)
++    assert other is not None
++    assert other["ae_team"] == {"mode": "auto", "members": []}

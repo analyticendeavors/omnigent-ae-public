@@ -3,12 +3,12 @@
 //
 // Every row has a real checkbox with a label that names its item; each source and each area has a
 // select-all checkbox that shows `indeterminate` when only some of its rows are picked. The bar is
-// a labelled region: "N selected", Dismiss, Snooze (three choices), Review N (only for someone who
+// a labelled region: "N selected", Dismiss, Snooze (the snooze list), Review N (only for someone who
 // can start chats) and Clear. Each action answers per item ("Dismissed 7, 2 could not be
 // dismissed", with the reasons), and the ones that failed stay selected so they can be tried again.
 // Selection itself lives in needsSelect.ts (ids, so it survives a redraw and drops what vanished).
 
-import { type AttentionItem, type BulkAnswer, bulkAttention, describeError, type SnoozeChoice } from "./api";
+import { type AttentionItem, type BulkAnswer, bulkAttention, describeError, type SnoozeUntil } from "./api";
 import { type Panel, reloadPanel, reviewMany } from "./attention";
 import { button, el, replaceChildren } from "./dom";
 import { forgetHistory } from "./historyCache";
@@ -25,11 +25,11 @@ import {
   planBulk,
   reviewCap,
   setPicked,
-  SNOOZE_CHOICES,
   SOCIAL_BULK_NOTE,
   togglePicked,
   untilText,
 } from "./needsSelect";
+import { clearSnoozeDraft, homeTz, snoozeList, withDividers } from "./snoozeMenu";
 
 const groupIds = new WeakMap<HTMLInputElement, string[]>();
 
@@ -70,14 +70,6 @@ function paintGroup(input: HTMLInputElement): void {
   input.indeterminate = state === "some";
 }
 
-// Other places that draw rows (the pane) register their element here, so the bulk bar's selection reaches
-// their checkboxes too (2026-11-18: one selection for every place a row can appear).
-const pickRoots = new Set<ParentNode>();
-export function watchPicks(root: ParentNode): () => void {
-  pickRoots.add(root);
-  return () => void pickRoots.delete(root);
-}
-
 /** Bring every checkbox under *root* in line with the selection (no redraw, so focus stays). */
 export function syncPicks(root: ParentNode): void {
   for (const input of root.querySelectorAll<HTMLInputElement>("input[data-pick]")) {
@@ -93,9 +85,11 @@ export interface BulkBar {
   /** A visually hidden polite status node: selection entry and exit, and every action's result text. */
   status: HTMLElement;
   /** Redraw the bar for the listed items (call after every table draw). */
-  update: (items: AttentionItem[], canChat: boolean, shown?: ReadonlySet<string>) => void;
+  update: (items: AttentionItem[], canChat: boolean, shown?: ReadonlySet<string>, folded?: ReadonlySet<string>) => void;
   /** Call when a table draw has finished: if a selection ended in it and focus fell to the body, the first tool takes it. */
   settle: () => void;
+  /** Show a result in the bulk result note (an action started outside the bar: the issues line's Mark N reviewed). */
+  say: (text: string, reasons?: Array<{ error: string; count: number }>, tone?: "ok" | "error") => void;
   stop: () => void;
 }
 
@@ -104,6 +98,8 @@ export function createBulkBar(p: Panel): BulkBar {
   let items: AttentionItem[] = [];
   let canChat = false;
   let shownIds: ReadonlySet<string> | null = null;
+  /** Listed here, but behind a card list's Show more. */
+  let foldedIds: ReadonlySet<string> = new Set();
   let busy = false;
   let snoozeOpen = false;
   const count = el("span", { class: "nt-bulk-n" });
@@ -181,6 +177,7 @@ export function createBulkBar(p: Panel): BulkBar {
     result.dataset.result = text ? tone : "";
     result.hidden = !text;
     line.textContent = text;
+    line.title = text;
     replaceChildren(why, [
       reasons.length ? el("ul", { class: "nt-bulk-why" }, ...reasons.map((r) => el("li", {}, r.count > 1 ? `${r.error} (${r.count} items)` : r.error))) : null,
     ]);
@@ -200,7 +197,7 @@ export function createBulkBar(p: Panel): BulkBar {
     }
   };
 
-  const run = async (action: "dismiss" | "snooze", ids: string[], until?: SnoozeChoice, extra = ""): Promise<void> => {
+  const run = async (action: "dismiss" | "snooze", ids: string[], until?: SnoozeUntil, extra = ""): Promise<void> => {
     if (busy || !ids.length) return;
     busy = true;
     snoozeOpen = false;
@@ -212,7 +209,7 @@ export function createBulkBar(p: Panel): BulkBar {
     let stopped: unknown = null;
     try {
       for (const piece of chunks(ids)) {
-        const answer = await bulkAttention(p.context, action, piece, until);
+        const answer = await bulkAttention(p.context, action, piece, until?.until, until?.at);
         answers.push(answer);
         const worked = answer.results.filter((r) => r.ok).map((r) => r.id);
         forgetHistory(...worked);
@@ -223,8 +220,9 @@ export function createBulkBar(p: Panel): BulkBar {
     }
     try {
       const joined = joinAnswers(answers);
+      if (action === "snooze" && joined.succeeded) clearSnoozeDraft("bulk");
       const words = bulkWords(action, joined);
-      const when = action === "snooze" && joined.until ? ` until ${untilText(joined.until)}; back sooner if they get worse` : "";
+      const when = action === "snooze" && joined.until ? ` until ${untilText(joined.until, homeTz())}; back sooner if they get worse` : "";
       const line = `${words.line}${joined.succeeded ? when : ""}${extra ? `. ${extra}` : ""}`;
       if (stopped === null) {
         show(line, words.reasons, words.failed.length ? "error" : "ok");
@@ -282,14 +280,9 @@ export function createBulkBar(p: Panel): BulkBar {
         open.setAttribute("aria-label", `Snooze ${plan.snooze.length} selected`);
         open.replaceChildren(clockIcon(), el("span", {}, "Snooze"));
         open.disabled = busy;
-        const choices = snoozeOpen
-          ? SNOOZE_CHOICES.map((choice) => {
-              const b = button(choice.label, { title: choice.title, onClick: () => void run("snooze", plan.snooze, choice.id) });
-              b.classList.add("nt-bulk-choice");
-              b.setAttribute("aria-label", `Snooze ${plan.snooze.length} selected until ${choice.label}`);
-              return b;
-            })
-          : [];
+        // The shared snooze list (2026-12-15): label and muted time, dividers, and Pick a date with its panel.
+        const list = snoozeOpen ? snoozeList(`${plan.snooze.length} selected`, (choice) => void run("snooze", plan.snooze, choice), "bulk:snooze", Date.now(), "bulk") : null;
+        for (const b of list?.items ?? []) b.classList.add("nt-bulk-choice");
         // The choices are a small menu under the Snooze button, out of the flow: inline they overflowed the card at the
         // wide band and made the bar taller at the stack band (measured 2026-11-19).
         controlNodes.push(
@@ -297,7 +290,7 @@ export function createBulkBar(p: Panel): BulkBar {
             "span",
             { class: "nt-bulk-snooze", role: "group", "aria-label": "Snooze the selected items" },
             open,
-            choices.length ? el("span", { class: "nt-bulk-menu", role: "group", "aria-label": "Snooze until" }, ...choices) : null,
+            list ? el("span", { class: "nt-bulk-menu snz-list", role: "group", "aria-label": "Snooze until" }, ...withDividers(list.items), list.panel) : null,
           ),
         );
       }
@@ -341,12 +334,14 @@ export function createBulkBar(p: Panel): BulkBar {
       controlNodes.push(clear);
     }
     replaceChildren(controls, controlNodes);
-    const away = shownIds ? plan.items.filter((item) => !shownIds!.has(item.id)).length : 0;
+    const folded = plan.items.filter((item) => foldedIds.has(item.id)).length;
+    const away = shownIds ? plan.items.filter((item) => !shownIds!.has(item.id)).length - folded : 0;
     note.textContent = [
       plan.dismissOnly
         ? `${plan.dismissOnly} of these ${plan.dismissOnly === 1 ? "takes" : "take"} Dismiss only (your own Git repos).`
         : "",
       away ? `${away} selected ${away === 1 ? "is" : "are"} on another tab or filter; the buttons reach them too.` : "",
+      folded ? `${folded} selected ${folded === 1 ? "is" : "are"} behind Show more; the buttons reach ${folded === 1 ? "it" : "them"} too.` : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -378,7 +373,6 @@ export function createBulkBar(p: Panel): BulkBar {
     // A selection the person changes (Clear, unticking) is announced even while an old result note is still up.
     if (moved) suppressExit = false;
     syncPicks(p.root);
-    for (const other of pickRoots) syncPicks(other);
     draw();
     // The old result goes after the redraw, so the bar is back before the note's Close button (where focus may sit) hides.
     if (moved) show("");
@@ -388,12 +382,14 @@ export function createBulkBar(p: Panel): BulkBar {
     node,
     note: result,
     status,
+    say: (text, reasons, tone) => show(text, reasons, tone),
     settle: () => {
       // A table draw rebuilds the tools after the bar was fitted, so the first tool is looked up again here.
       if (lost && focusLost()) toolsFirst()?.focus();
       lost = false;
     },
-    update: (next, chat, shown) => {
+    update: (next, chat, shown, folded) => {
+      foldedIds = folded ?? new Set();
       items = next;
       canChat = chat;
       shownIds = shown ?? null;

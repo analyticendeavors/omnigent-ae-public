@@ -58,7 +58,7 @@ function notesLink(model: ModelWatchModel): HTMLElement {
   if (!notes || !/^https:\/\//.test(notes.url)) return el("span", { class: "meta" }, "No release notes yet");
   const link = el(
     "a",
-    { href: notes.url, target: "_blank", rel: "noopener noreferrer" },
+    { href: notes.url, target: "_blank", rel: "noopener noreferrer", "data-place": "the release notes" },
     "Release notes",
   );
   return notes.status === "ok"

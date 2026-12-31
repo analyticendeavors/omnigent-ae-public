@@ -45,13 +45,25 @@
 // counted since the server started. A refused required key turns the block
 // red, a refused optional one or an expiry inside 60 days amber. "All vault
 // secrets" jumps to the Key Vault card (vault.ts), where every secret is.
+//
+// 2026-12-23, a band of its own under Box health (the owner's vote): the state in
+// words beside the name ("All 24 stored", "2 need you"), then one tile per service
+// (secretServices.ts) in place of the counts and the chips. A problem's tile does
+// what its chip did. The counts, the vault read and the next expiry are the state's
+// tooltip. The band folds and is switched on and off with Box health.
+//
+// The same day, the owner's vote on what a press does: every tile is a button that opens the service's own keys
+// under its row, the same rows the full list has. So a service that works can be looked at too, and Rotate stands
+// beside the key's dates and its hint. One service is open at a time.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { describeError, fetchSecrets, ADMIN_RECHECK_MS, isAdminOnly, type SecretKey, type SecretsStatus } from "./api";
-import { goToCard } from "./cardNav";
+import { goToCard, OPEN_KEY_EVENT } from "./cardNav";
 import { liveNeedsButton } from "./attentionStore";
-import { el, notice, replaceChildren } from "./dom";
-import { chevronIcon } from "./icons";
+import { type BandWords, bandState, cardGear, notRefreshed, setBandKeys, setBandState } from "./board";
+import { el, focusedControl, notice, replaceChildren, restoreFocus } from "./dom";
+import { chevronRightIcon, closeIcon, keyIcon } from "./icons";
+import { byWorst, type Problem, problemKeys, type Service, servicesOf } from "./secretServices";
 import { isOpen, setOpen } from "./sections";
 import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
 
@@ -75,42 +87,27 @@ const soonRows = (rows: SecretKey[]) =>
 const failedRows = (rows: SecretKey[]) =>
   rows.filter((row) => row.present && row.check === "failed");
 
-export type SecretsTone = "on" | "warn" | "failed";
+type SecretsTone = "on" | "warn" | "failed";
 
 /**
  * Red for a missing, expired or refused required key (the host's included);
- * amber for an expiry inside 60 days or a refused optional key.
+ * amber for an expiry inside 60 days or an expired or refused optional key.
  */
 export function toneOf(status: SecretsStatus): SecretsTone {
-  if (
-    status.missing.length ||
-    status.host_missing?.length ||
-    expiredRows(status.required).length ||
-    failedRows(status.required).length
-  ) {
-    return "failed";
-  }
-  const all = rowsOf(status);
-  return soonRows(all).length || failedRows(all).length ? "warn" : "on";
+  const found = problemKeys(status);
+  return found.some((problem) => problem.tone === "err") ? "failed" : found.length ? "warn" : "on";
 }
 
-const TONE_CLASS: Record<SecretsTone, string> = {
-  on: "fabric-on",
-  warn: "fabric-on secrets-warn",
-  failed: "fabric-failed",
-};
-
-export function pillText(status: SecretsStatus): string {
-  const n = status.missing.length + (status.host_missing?.length ?? 0);
-  if (n) return `${n} required missing`;
-  const expired = expiredRows(status.required).length;
-  if (expired) return `${expired} required expired`;
-  const failing = failedRows(status.required).length;
-  if (failing) return `${failing} required refused`;
-  const soon = soonRows(rowsOf(status)).length;
-  if (soon) return `${soon} expiring`;
-  const refused = failedRows(rowsOf(status)).length;
-  return refused ? `${refused} refused` : "All present";
+/** The band's state: how many services need the owner (one per coloured tile), else how many keys are stored. */
+export function stateWords(status: SecretsStatus): BandWords {
+  const all = rowsOf(status);
+  const bad = servicesOf(status).filter((service) => service.problem).length;
+  const stored = count(all);
+  return {
+    text: bad ? `${bad} need${bad === 1 ? "s" : ""} you` : stored === all.length ? `All ${stored} stored` : `${stored} of ${all.length} stored`,
+    tone: ({ on: "ok", warn: "warn", failed: "err" } as const)[toneOf(status)],
+    title: [...(bad ? [] : [okLine(status)]), `${metaItems(status).join(", ")}.`].join(" "),
+  };
 }
 
 const count = (rows: SecretKey[]) => rows.filter((row) => row.present).length;
@@ -141,43 +138,19 @@ export function metaItems(status: SecretsStatus): string[] {
   ];
 }
 
-/** A key that needs the owner, as one chip: what it turns on, and why. */
-export interface Problem {
-  row: SecretKey;
-  text: string;
-  tone: "err" | "warn";
-}
-
 /**
  * Missing, expired, refused and inside-60-day keys, worst first. Unset optional
- * keys are not problems. Keys of one feature with the same trouble share a chip
+ * keys are not problems. Keys of one feature with the same trouble are one
  * (the three Azure spend keys refused together read as one "Azure card").
  */
 export function problems(status: SecretsStatus): Problem[] {
-  const required = new Set(status.required.map((row) => row.key));
-  const out: Problem[] = [];
   const seen = new Set<string>();
-  const push = (problem: Problem) => {
-    const id = `${problem.row.use}\u0000${problem.text}`;
-    if (seen.has(id)) return;
-    seen.add(id);
-    out.push(problem);
-  };
-  for (const row of rowsOf(status)) {
-    const need = required.has(row.key);
-    if (!row.present) {
-      if (need) push({ row, text: "missing", tone: "err" });
-      continue;
-    }
-    if (row.expiry_state === "expired") {
-      push({ row, text: "expired", tone: need ? "err" : "warn" });
-    } else if (row.check === "failed") {
-      push({ row, text: `refused (${row.check_detail ?? "error"})`, tone: need ? "err" : "warn" });
-    } else if (row.expiry_state === "soon") {
-      push({ row, text: `expires in ${row.days_left ?? 0}d`, tone: "warn" });
-    }
-  }
-  return out.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === "err" ? -1 : 1));
+  return problemKeys(status)
+    .filter((problem) => {
+      const id = `${problem.row.use}\u0000${problem.text}`;
+      return !seen.has(id) && seen.add(id);
+    })
+    .sort(byWorst);
 }
 
 /** The green line when nothing needs the owner: the nearest expiry, or that none is set. */
@@ -349,6 +322,7 @@ export function noticeTexts(status: SecretsStatus): Array<{ text: string; kind: 
 
 /** A link only to a page on the web; the server builds these, but a page never trusts a string. */
 function safeLink(
+  key: string,
   url: string | null | undefined,
   text: string,
   label: string,
@@ -359,6 +333,8 @@ function safeLink(
     "a",
     {
       class: "secret-link",
+      "data-place": "that page",
+      "data-focus-key": `${key}:${text}`,
       href: url,
       target: "_blank",
       rel: "noopener noreferrer",
@@ -369,8 +345,11 @@ function safeLink(
   );
 }
 
-/** One key: its dot, what it turns on, state, expiry, last change and the two links. */
-function keyRow(row: SecretKey, required: boolean): HTMLElement {
+/**
+ * One key: its dot, what it turns on, state, expiry, last change and the two links. *place* tells the links of a
+ * service's panel from the same links in the full list, so a redraw gives the focus back to the right one.
+ */
+function keyRow(row: SecretKey, required: boolean, place = ""): HTMLElement {
   const state = row.expiry_state ?? "unknown";
   const off = !row.present;
   const failed = row.present && row.check === "failed";
@@ -452,8 +431,8 @@ function keyRow(row: SecretKey, required: boolean): HTMLElement {
     el(
       "div",
       { class: "secret-links" },
-      safeLink(row.edit_url, "Edit", `Edit ${row.key} in Key Vault`),
-      safeLink(row.rotate_url, "Rotate", `Rotate ${row.key}`, row.rotate_hint),
+      safeLink(place + row.key, row.edit_url, "Edit", `Edit ${row.key} in Key Vault`),
+      safeLink(place + row.key, row.rotate_url, "Rotate", `Rotate ${row.key}`, row.rotate_hint),
     ),
     needsAction && row.rotate_hint ? el("p", { class: "secret-hint" }, row.rotate_hint) : null,
   );
@@ -472,33 +451,95 @@ function keyList(title: string, rows: SecretKey[], required: boolean): HTMLEleme
   );
 }
 
-/** A chip for a key that needs the owner; it opens the key's Rotate page when there is one. */
-function problemChip(problem: Problem): HTMLElement {
-  const { row } = problem;
-  const parts = [
-    el("span", { class: "secret-dot", "aria-hidden": "true" }),
-    el("span", { class: "secret-chip-use" }, row.use),
-    el("span", { class: "secret-chip-why" }, problem.text),
-  ];
-  const label = `${row.use} (${row.key}): ${problem.text}`;
-  const url = row.rotate_url;
-  const cls = `secret-chip chip-${problem.tone}`;
-  if (row.present && url && url.startsWith("https://")) {
-    return el(
-      "a",
-      {
-        class: cls,
-        href: url,
-        target: "_blank",
-        rel: "noopener noreferrer",
-        "aria-label": `${label}. Rotate`,
-        title: row.rotate_hint ?? undefined,
-        "data-key": row.key,
-      },
-      ...parts,
-    );
-  }
-  return el("span", { class: cls, "aria-label": label, "data-key": row.key }, ...parts);
+const slug = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+const panelId = (service: Service): string => `svc-panel-${slug(service.name)}`;
+const tileKey = (name: string): string => `svc:${name}`;
+
+/** The service whose panel is open, by name: a redraw after a read draws it open again. */
+let openService: string | null = null;
+
+/** One service: a button that opens its keys under its row. */
+function serviceTile(service: Service, press: () => void): HTMLElement {
+  const tile = el(
+    "button",
+    { type: "button", class: "svc-link", "aria-expanded": "false", "aria-controls": panelId(service), "data-focus-key": tileKey(service.name) },
+    el("span", { class: "band-dot", "aria-hidden": "true" }),
+    el("span", { class: "svc-text" }, el("b", {}, service.name), " ", el("span", { class: "svc-words" }, service.words)),
+  );
+  tile.addEventListener("click", press);
+  return el("li", { class: "svc", "data-tone": service.tone, "data-key": service.problem?.row.key }, tile);
+}
+
+/** The keys of one service, as the full list draws them. The cross and Escape (serviceList) close it. */
+function servicePanel(service: Service, isRequired: (row: SecretKey) => boolean, close: () => void): HTMLElement {
+  const n = service.rows.length;
+  const cross = el(
+    "button",
+    { type: "button", class: "btn btn-quiet btn-icon svc-close", "aria-label": `Close ${service.name}`, title: `Close ${service.name}`, "data-focus-key": `svc-close:${service.name}` },
+    closeIcon(),
+  );
+  cross.addEventListener("click", close);
+  const node = el(
+    "li",
+    { class: "svc-panel", id: panelId(service) },
+    el(
+      "div",
+      { class: "svc-panel-top" },
+      el("b", {}, service.name),
+      el("span", { class: "svc-panel-words" }, `${service.words}, ${n} ${n === 1 ? "key" : "keys"}`),
+      cross,
+    ),
+    el("ul", { class: "secret-keys", "aria-label": `Keys of ${service.name}` }, ...service.rows.map((row) => keyRow(row, isRequired(row), "svc:"))),
+  );
+  return node;
+}
+
+/** The tiles. The panel follows its tile in the page; the sheet's dense grid fills the row before it, at any width. */
+function serviceList(status: SecretsStatus): HTMLElement {
+  const services = servicesOf(status);
+  const required = new Set([...status.required.map((row) => row.key), ...status.missing, ...(status.host_missing ?? [])]);
+  const list = el("ul", { class: "svcs", "aria-label": "Services" });
+  const show = (name: string | null): void => {
+    openService = name;
+    list.querySelector(".svc-panel")?.remove();
+    services.forEach((service, index) => {
+      const tile = tiles[index]!;
+      const open = service.name === name;
+      tile.querySelector(".svc-link")!.setAttribute("aria-expanded", String(open));
+      if (!open) return;
+      tile.after(
+        servicePanel(service, (row) => required.has(row.key), () => {
+          show(null);
+          tile.querySelector<HTMLElement>(".svc-link")!.focus({ preventScroll: true });
+        }),
+      );
+    });
+  };
+  const tiles = services.map((service) => serviceTile(service, () => show(openService === service.name ? null : service.name)));
+  list.append(...tiles);
+  // Escape in the panel or on a tile. A tip or a dialog takes its Escape before it gets here.
+  list.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || openService === null) return;
+    const tile = tiles[services.findIndex((service) => service.name === openService)];
+    event.stopPropagation();
+    show(null);
+    tile?.querySelector<HTMLElement>(".svc-link")!.focus({ preventScroll: true });
+  });
+  // A service that left the list takes its panel with it.
+  if (openService) show(services.some((service) => service.name === openService) ? openService : null);
+  return list;
+}
+
+/** Open the service of *key* in *list* and bring it into view with the focus; false while no tile has that key. */
+function revealKey(list: HTMLElement, status: SecretsStatus | null, key: string): boolean {
+  const service = status ? servicesOf(status).find((one) => one.rows.some((row) => row.key === key)) : undefined;
+  if (!service) return false;
+  const tile = [...list.querySelectorAll<HTMLElement>(".svc-link")].find((one) => one.dataset.focusKey === tileKey(service.name));
+  if (!tile) return false;
+  if (tile.getAttribute("aria-expanded") !== "true") tile.click();
+  tile.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  tile.focus({ preventScroll: true });
+  return true;
 }
 
 /** Show or hide the rows, and say so on the toggle. */
@@ -514,58 +555,27 @@ function applyKeysOpen(node: HTMLElement, open: boolean, total: number): void {
   }
 }
 
+/** The band's content: the services, the foot, the keys and what to do about them. */
 export function card(status: SecretsStatus): HTMLElement {
   const total = rowsOf(status).length;
-  const found = problems(status);
   const toggle = el(
     "button",
-    { type: "button", class: "btn btn-quiet secret-toggle", "aria-controls": "secret-groups" },
-    chevronIcon(),
+    {
+      type: "button",
+      class: "btn btn-quiet band-btn secret-toggle",
+      "aria-controls": "secret-groups",
+      "data-focus-key": "secrets:keys",
+    },
     el("span", { class: "secret-toggle-label" }),
+    chevronRightIcon(),
   );
-  const vaultLink = el(
-    "button",
-    { type: "button", class: "secret-vault-link" },
-    "All vault secrets \u2192",
-  );
+  const vaultLink = el("button", { type: "button", class: "band-link secret-vault-link" }, "All vault secrets", chevronRightIcon());
   vaultLink.addEventListener("click", () => goToCard("vault"));
   const node = el(
     "article",
-    { class: `card card-fabric secrets-card ${TONE_CLASS[toneOf(status)]}` },
-    el(
-      "div",
-      { class: "fabric-row" },
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el(
-        "div",
-        { class: "fabric-title" },
-        el("span", { class: "fabric-name" }, "Secrets on this box"),
-        el("span", { class: "fabric-state" }, pillText(status)),
-      ),
-      el("div", { class: "fabric-acts" }, liveNeedsButton("secrets")),
-      el(
-        "p",
-        { class: "fabric-meta" },
-        ...metaItems(status).map((item) => el("span", { class: "fabric-meta-item" }, item)),
-      ),
-    ),
-    found.length
-      ? el(
-          "div",
-          { class: "secret-chips", role: "list", "aria-label": "Keys that need you" },
-          ...found.map((problem) => {
-            const chip = problemChip(problem);
-            chip.setAttribute("role", "listitem");
-            return chip;
-          }),
-        )
-      : el(
-          "p",
-          { class: "secret-okline" },
-          el("span", { class: "secret-dot", "aria-hidden": "true" }),
-          okLine(status),
-        ),
-    el("div", { class: "secret-bar" }, toggle, vaultLink),
+    { class: "secrets-card" },
+    serviceList(status),
+    el("div", { class: "band-foot" }, toggle, el("div", { class: "band-acts" }, liveNeedsButton("secrets"), vaultLink)),
     el(
       "div",
       { class: "secret-groups", id: "secret-groups" },
@@ -595,23 +605,51 @@ interface SectionState {
   drawn: string;
 }
 
-function render(list: HTMLElement, refreshed: HTMLElement, state: SectionState): void {
+function render(
+  list: HTMLElement,
+  refreshed: HTMLElement,
+  words: HTMLElement | null,
+  state: SectionState,
+  boxWords: HTMLElement | null,
+): void {
   // Every focus reads again; redrawing an unchanged card would make a screen
   // reader announce its role="alert" notice each time (dual review, 2026-10-20).
   const drawn = JSON.stringify([
+    // "Checked today" turns into a date at midnight.
+    new Date().toDateString(),
     state.status,
     state.error ? describeError(state.error) : null,
     state.adminOnly,
   ]);
   if (drawn !== state.drawn) {
     state.drawn = drawn;
+    const focused = focusedControl(list);
     draw(list, state);
+    restoreFocus(list, focused);
+    // The control under the focus is gone (its service or its link left): the nearest one takes it.
+    if (focused && !list.contains(document.activeElement)) {
+      const near = openService ? `[data-focus-key="${tileKey(openService)}"]` : ".secret-toggle";
+      list.querySelector<HTMLElement>(near)?.focus({ preventScroll: true });
+    }
   }
+  const old = notRefreshed(state.at, state.error, STALE_POLL_MS);
+  // Counted as `problems` does: keys of one feature with the same trouble are one.
+  setBandKeys(boxWords, state.status ? problems(state.status).length : 0);
+  setBandState(
+    words,
+    state.status
+      ? (old ?? stateWords(state.status))
+      : state.adminOnly
+        ? { text: "Admins only", tone: "idle" }
+        : state.error
+          ? { text: "Could not be read", short: "Not read", tone: "warn" }
+          : { text: "Reading...", tone: "idle" },
+  );
   refreshed.textContent = state.at
     ? `Updated ${new Date(state.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
     : "";
   const tile = secretsTile(state.status, state.error);
-  setTile(state.status ? staleTile(tile, state.error) : tile, state.at);
+  setTile(state.status ? { ...staleTile(tile, state.error), ...(old ? { summary: "Secrets not refreshed" } : {}) } : tile, state.at);
 }
 
 function draw(list: HTMLElement, state: SectionState): void {
@@ -630,25 +668,49 @@ function draw(list: HTMLElement, state: SectionState): void {
   }
 }
 
-/** The secrets' block, for activateFabric to put under the host's in the Box health card; activateSecrets fills it. */
+/** The secrets' band, for activateFabric to put under Box health in its card; activateSecrets fills it. */
 export function secretsSection(): HTMLElement {
   return el(
     "div",
-    { class: "admin-block admin-secrets" },
-    el("p", { class: "meta refreshed secrets-refreshed" }),
-    el("section", { class: "cards fabric-list secrets-list", "aria-label": "Secrets on this box" }),
+    { class: "band admin-secrets", "data-band": "secrets", role: "group", "aria-labelledby": "admin-secrets-h" },
+    el(
+      "header",
+      { class: "admin-card-top" },
+      el(
+        "h3",
+        { class: "admin-card-h", id: "admin-secrets-h" },
+        el("span", { class: "admin-badge", "aria-hidden": "true" }, keyIcon(16)),
+        el("span", {}, "Secrets", el("span", { class: "band-long" }, " on this box")),
+      ),
+      bandState(),
+      // Secrets has no switch of its own: its settings are the box card's.
+      cardGear("box", "Secrets on this box"),
+    ),
+    el(
+      "div",
+      { class: "band-body" },
+      el("p", { class: "meta refreshed secrets-refreshed" }),
+      el("section", { class: "cards secrets-list", "aria-label": "Secrets on this box" }),
+    ),
   );
 }
 
 let onFocus: (() => void) | null = null;
+/** Stops listening for the Renew button's jump. */
+let onOpenKey: (() => void) | null = null;
 /** The look-again after an admin_only answer (2026-10-28). */
 let recheck: ReturnType<typeof setTimeout> | null = null;
+let redraw: ReturnType<typeof setTimeout> | null = null;
+/** The secrets have no poll; a failed focus read counts as old on the box band's 60 s. */
+const STALE_POLL_MS = 60_000;
 /** Bumped by every activate and deactivate, as in host.ts. */
 let generation = 0;
 
 function stopListening(): void {
   if (recheck) clearTimeout(recheck);
   recheck = null;
+  if (redraw) clearTimeout(redraw);
+  redraw = null;
   if (!onFocus) return;
   window.removeEventListener("focus", onFocus);
   document.removeEventListener("visibilitychange", onFocus);
@@ -658,13 +720,45 @@ function stopListening(): void {
 /** Read and draw the section *root* (from secretsSection), again on every focus. */
 export function activateSecrets(context: ExtensionContext, root: HTMLElement): void {
   const list = root.querySelector<HTMLElement>(".secrets-list");
-  // In the Box health card the header's time is the host's, so this one may be gone.
+  // On the page the header has the time, so this one may be gone.
   const refreshed = root.querySelector<HTMLElement>(".secrets-refreshed") ?? el("p");
+  const words = root.querySelector<HTMLElement>(".band-st");
   if (!list) throw new Error("Secrets section is missing");
   const mine = ++generation;
   const live = () => generation === mine;
   stopListening();
   const state: SectionState = { status: null, at: 0, error: null, adminOnly: false, adminSince: 0, drawn: "" };
+  // The box band above, which says on a phone's folded line that keys here need the owner.
+  const boxWords = root.closest(".admin-card")?.querySelector<HTMLElement>('[data-band="box"] .band-st') ?? null;
+  /** The key a Renew button asked for before the first read landed. */
+  let wanted: string | null = null;
+  onOpenKey?.();
+  const openKey = (event: Event) => {
+    const key = (event as CustomEvent<string>).detail;
+    wanted = null;
+    if (revealKey(list, state.status, key)) event.preventDefault();
+    else if (!state.status) wanted = key;
+  };
+  root.addEventListener(OPEN_KEY_EVENT, openKey);
+  onOpenKey = () => root.removeEventListener(OPEN_KEY_EVENT, openKey);
+  const paint = () => {
+    render(list, refreshed, words, state, boxWords);
+    // Only while the jump's focus still rests on the band: the viewer may have gone on.
+    if (wanted && state.status) {
+      if (document.activeElement === root) revealKey(list, state.status, wanted);
+      wanted = null;
+    }
+    // Nothing reads on a timer, so the words are drawn again when they turn: at midnight, and when a
+    // failed read leaves the last answer too old to stand as fresh.
+    if (redraw) clearTimeout(redraw);
+    const next = new Date();
+    next.setHours(24, 0, 1, 0);
+    const oldAt = state.error && state.at ? state.at + 2 * STALE_POLL_MS + 1000 : 0;
+    const turn = oldAt > Date.now() ? Math.min(oldAt, next.getTime()) : next.getTime();
+    redraw = setTimeout(() => {
+      if (live()) paint();
+    }, turn - Date.now());
+  };
   let reading: Promise<void> | null = null;
   const refresh = (): Promise<void> => {
     if (reading) return reading;
@@ -691,7 +785,7 @@ export function activateSecrets(context: ExtensionContext, root: HTMLElement): v
       )
       .then(() => {
         if (!live()) return;
-        render(list, refreshed, state);
+        paint();
         if (recheck) clearTimeout(recheck);
         recheck = state.adminOnly
           ? setTimeout(() => {
@@ -704,7 +798,7 @@ export function activateSecrets(context: ExtensionContext, root: HTMLElement): v
       });
     return reading;
   };
-  render(list, refreshed, state);
+  paint();
   void refresh();
   registerRefresh("secrets", () => (live() ? refresh() : undefined));
   onFocus = () => {
@@ -717,4 +811,7 @@ export function activateSecrets(context: ExtensionContext, root: HTMLElement): v
 export function deactivateSecrets(): void {
   generation++;
   stopListening();
+  onOpenKey?.();
+  onOpenKey = null;
+  openService = null;
 }

@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:02:01 -0800
+Subject: [PATCH] [ae-patch] Add the master chat's Off mode to the slim panel
+ and say where Away returns
+
+---
+ .../components/aeRail/AeRailMaster.test.tsx   | 66 +++++++++++++++++--
+ web/src/components/aeRail/AeRailMaster.tsx    |  6 +-
+ web/src/lib/aeMasterMode.test.ts              |  8 +++
+ web/src/lib/aeMasterMode.ts                   | 19 +++++-
+ 4 files changed, 88 insertions(+), 11 deletions(-)
+
+diff --git a/web/src/components/aeRail/AeRailMaster.test.tsx b/web/src/components/aeRail/AeRailMaster.test.tsx
+index e8f70289c2cd160aa07da3a3f5ede230984d1e3e..e3744df6d3d59ef824daee35c21f9116c12f8045 100644
+--- a/web/src/components/aeRail/AeRailMaster.test.tsx
++++ b/web/src/components/aeRail/AeRailMaster.test.tsx
+@@ -187,21 +187,73 @@ describe("AeRailMaster", () => {
+   it("is one Tab stop, and arrow keys move and select (Away only opens the hand-over)", async () => {
+     renderPanel();
+     const ask = await screen.findByRole("radio", { name: "Ask first" });
++    const off = screen.getByRole("radio", { name: "Off" });
+     const steer = screen.getByRole("radio", { name: "Steer" });
+     const away = screen.getByRole("radio", { name: "Away" });
+-    expect([ask.tabIndex, steer.tabIndex, away.tabIndex]).toEqual([0, -1, -1]);
++    expect([off.tabIndex, ask.tabIndex, steer.tabIndex, away.tabIndex]).toEqual([-1, 0, -1, -1]);
+     fireEvent.keyDown(ask, { key: "ArrowLeft" });
++    expect(document.activeElement).toBe(off);
++    await waitFor(() => expect(posts()).toEqual([{ mode: "off" }]));
++    await waitFor(() => expect((off as HTMLButtonElement).disabled).toBe(false));
++    fireEvent.keyDown(off, { key: "ArrowLeft" });
+     expect(document.activeElement).toBe(away);
+     expect(screen.getByTestId("ae-rail-master-handover")).toBeTruthy();
+-    expect(posts()).toEqual([]);
++    expect(posts()).toEqual([{ mode: "off" }]);
+     expect(away.tabIndex).toBe(0);
+     fireEvent.keyDown(away, { key: "ArrowRight" });
++    expect(document.activeElement).toBe(off);
++    await waitFor(() => expect(posts()).toEqual([{ mode: "off" }, { mode: "off" }]));
++    await waitFor(() => expect((off as HTMLButtonElement).disabled).toBe(false));
++    fireEvent.keyDown(off, { key: "ArrowDown" });
+     expect(document.activeElement).toBe(ask);
+-    await waitFor(() => expect(posts()).toEqual([{ mode: "ask" }]));
+-    await waitFor(() => expect((ask as HTMLButtonElement).disabled).toBe(false));
+-    fireEvent.keyDown(ask, { key: "ArrowDown" });
+-    expect(document.activeElement).toBe(steer);
+-    await waitFor(() => expect(posts()).toEqual([{ mode: "ask" }, { mode: "steer" }]));
++    await waitFor(() =>
++      expect(posts()).toEqual([{ mode: "off" }, { mode: "off" }, { mode: "ask" }]),
++    );
++  });
++
++  it("shows four modes with Off first, and Off's helper text when Off is on", async () => {
++    current = modeBody({ mode: "off" });
++    renderPanel();
++    const off = await screen.findByRole("radio", { name: "Off" });
++    const names = screen.getAllByRole("radio").map((r) => r.textContent);
++    expect(names).toEqual(["Off", "Ask first", "Steer", "Away"]);
++    expect(off.getAttribute("aria-checked")).toBe("true");
++    const hint = screen.getByTestId("ae-rail-master-mode-hint").textContent ?? "";
++    expect(hint).toMatch(/Nothing runs by itself/);
++    expect(hint).toMatch(/no check-ins, brief or notes/);
++    expect(hint).toMatch(/cards at the top still update/);
++    expect(hint).toMatch(/answers only when you write/);
++  });
++
++  it("posts Off on a click", async () => {
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Off" }));
++    await waitFor(() => expect(posts()).toEqual([{ mode: "off" }]));
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-rail-master-mode-hint").textContent).toMatch(
++        /Nothing runs by itself/,
++      ),
++    );
++  });
++
++  it("says the hand-over returns to the mode held now", async () => {
++    current = modeBody({ mode: "steer" });
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Away" }));
++    expect(screen.getByTestId("ae-rail-master-handover-returns").textContent).toBe(
++      "Afterwards it returns to Steer.",
++    );
++  });
++
++  it("in Away, the hand-over names the mode the server will return to", async () => {
++    current = modeBody({ mode: "away", away_until: Date.now() / 1000 + 3600, previous: "off" });
++    renderPanel();
++    const away = await screen.findByRole("radio", { name: "Away" });
++    await waitFor(() => expect(away.getAttribute("aria-checked")).toBe("true"));
++    fireEvent.click(away);
++    expect(screen.getByTestId("ae-rail-master-handover-returns").textContent).toBe(
++      "Afterwards it returns to Off.",
++    );
+   });
+ 
+   it("names the day when the Away end is not today", async () => {
+diff --git a/web/src/components/aeRail/AeRailMaster.tsx b/web/src/components/aeRail/AeRailMaster.tsx
+index 2aade15d2ca32440c5bf349aad36145c462b11b1..b840c80f9540b3bcdea72c3331dcd11c515c0a23 100644
+--- a/web/src/components/aeRail/AeRailMaster.tsx
++++ b/web/src/components/aeRail/AeRailMaster.tsx
+@@ -18,6 +18,7 @@ import {
+   aeAwayClock,
+   aeAwayDay,
+   aeAwayEndFrom,
++  aeAwayReturns,
+   aeAwayWhen,
+   aeDeployUnknown,
+   useAeMasterMode,
+@@ -127,7 +128,7 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+       <div
+         role="radiogroup"
+         aria-label="Master chat mode"
+-        className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted p-0.5"
++        className="grid grid-cols-4 gap-0.5 rounded-lg bg-muted p-0.5"
+         data-session={sessionId}
+       >
+         {AE_MASTER_MODES.map((mode) => {
+@@ -193,6 +194,9 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+           <AeRailMuted className="py-0">
+             {`Away ends at a time you set (${AE_AWAY_MAX_HOURS} hours at most), or when you write here.`}
+           </AeRailMuted>
++          <AeRailMuted className="py-0" data-testid="ae-rail-master-handover-returns">
++            {aeAwayReturns(state.mode === "away" ? (state.previous ?? "ask") : state.mode)}
++          </AeRailMuted>
+           <p className="text-xs">{AE_AWAY_MAY}</p>
+           <p className="text-xs">{AE_AWAY_NEVER}</p>
+           <div className="flex flex-wrap gap-2">
+diff --git a/web/src/lib/aeMasterMode.test.ts b/web/src/lib/aeMasterMode.test.ts
+index 700784cff43ea788997f615ed7e7cfa22466e44b..175a5dc0581a18039ea2a924325ec71f25df2089 100644
+--- a/web/src/lib/aeMasterMode.test.ts
++++ b/web/src/lib/aeMasterMode.test.ts
+@@ -74,8 +74,16 @@ describe("aeMasterModeOf", () => {
+       mergeCap: 5,
+       awayAvailable: true,
+       wakesToday: 3,
++      previous: "ask",
+     });
+   });
++  it("reads Off, and the mode an Away window returns to", () => {
++    expect(aeMasterModeOf({ ...body, mode: "off", away_until: null })?.mode).toBe("off");
++    expect(aeMasterModeOf({ ...body, mode: "off", away_until: null })?.previous).toBeNull();
++    expect(aeMasterModeOf({ ...body, previous: "off" })?.previous).toBe("off");
++    expect(aeMasterModeOf({ ...body, previous: "steer" })?.previous).toBe("steer");
++    expect(aeMasterModeOf({ ...body, previous: "away" })?.previous).toBe("ask");
++  });
+   it("refuses an unknown mode or an Away without an end", () => {
+     expect(aeMasterModeOf({ ...body, mode: "auto" })).toBeNull();
+     expect(aeMasterModeOf({ ...body, away_until: null })).toBeNull();
+diff --git a/web/src/lib/aeMasterMode.ts b/web/src/lib/aeMasterMode.ts
+index 2607c5f0f6dd21a649796480c1cb9434326ebe32..207216aca0d81a1333ac515f02bc38cb84de0b7b 100644
+--- a/web/src/lib/aeMasterMode.ts
++++ b/web/src/lib/aeMasterMode.ts
+@@ -1,5 +1,5 @@
+-// The master chat's mode (omnigent-ae, 2026-12-03): Ask first, Steer or Away with an end
+-// time. Only the owner's own click sets it (POST /v1/ae/master-chat/mode, a browser-only
++// The master chat's mode (omnigent-ae, 2026-12-03): Off, Ask first, Steer or Away with an end
++// time; Away returns to the mode held before it. Only the owner's own click sets it (POST /v1/ae/master-chat/mode, a browser-only
+ // route); the master chat itself has no tool that sets or extends a mode. The slim side panel
+ // (AeRailMaster) reads and sets it here.
+ 
+@@ -7,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+ import type { AeRailSectionId } from "@/lib/aeSessionRail";
+ 
+-export const AE_MASTER_MODES = ["ask", "steer", "away"] as const;
++export const AE_MASTER_MODES = ["off", "ask", "steer", "away"] as const;
+ export type AeMasterMode = (typeof AE_MASTER_MODES)[number];
+ 
+ // Not under ["ae", "master-chat"]: the rail list subscribes to that prefix for the master chat
+@@ -18,6 +18,7 @@ export const AE_MASTER_MODE_QUERY_KEY = ["ae", "master-mode"] as const;
+ export const AE_AWAY_MAX_HOURS = 24;
+ 
+ export const AE_MASTER_MODE_LABELS: Record<AeMasterMode, string> = {
++  off: "Off",
+   ask: "Ask first",
+   steer: "Steer",
+   away: "Away",
+@@ -25,6 +26,7 @@ export const AE_MASTER_MODE_LABELS: Record<AeMasterMode, string> = {
+ 
+ /** Helper text for each mode, shown as the button's tooltip and under the switch. */
+ export const AE_MASTER_MODE_HINTS: Record<AeMasterMode, string> = {
++  off: "Nothing runs by itself: no check-ins, brief or notes. The cards at the top still update. The chat answers only when you write.",
+   ask: "Reports only. Every merge, resume and nudge waits for your yes.",
+   steer:
+     "Resumes stopped work, re-briefs red pull requests and sets merged work to reference, only in sessions it started. Merges and deploys wait for you.",
+@@ -36,6 +38,11 @@ export const AE_AWAY_MAY =
+   "May: everything in Steer, plus merge pull requests that are green and reviewed (through the merge gate).";
+ export const AE_AWAY_NEVER = "Never: force push, delete work, answer a design question for you.";
+ 
++/** The hand-over line naming the mode Away returns to when it ends. */
++export function aeAwayReturns(mode: AeMasterMode): string {
++  return `Afterwards it returns to ${AE_MASTER_MODE_LABELS[mode]}.`;
++}
++
+ export interface AeMasterModeState {
+   mode: AeMasterMode;
+   /** Epoch seconds, only in Away. */
+@@ -45,11 +52,16 @@ export interface AeMasterModeState {
+   /** False where the browser sign-in check is not installed: the server refuses Away. */
+   awayAvailable: boolean;
+   wakesToday: number;
++  /** The mode Away returns to when it ends; only in Away (Ask first when the server names none). */
++  previous: Exclude<AeMasterMode, "away"> | null;
+ }
+ 
+ const count = (v: unknown): number =>
+   typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
+ 
++const returnMode = (v: unknown): Exclude<AeMasterMode, "away"> =>
++  v === "off" || v === "steer" ? v : "ask";
++
+ /** The server's answer, or null when it is not one. */
+ export function aeMasterModeOf(raw: unknown): AeMasterModeState | null {
+   if (typeof raw !== "object" || raw === null) return null;
+@@ -68,6 +80,7 @@ export function aeMasterModeOf(raw: unknown): AeMasterModeState | null {
+     mergeCap: count(body.merge_cap),
+     awayAvailable: body.away_available === true,
+     wakesToday: count(body.wakes_today),
++    previous: mode === "away" ? returnMode(body.previous) : null,
+   };
+ }
+ 

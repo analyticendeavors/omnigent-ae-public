@@ -1,0 +1,1250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:57:12 -0800
+Subject: [PATCH] [ae-patch] Show a sent conflict fix as the chat's until its
+ push, and let a look card follow the live head.
+
+Fix conflicts now marks the shared waiting list at once and the Timeline lists the sent fix with the chat it went to, so the count, the inbox and every other place agree. After 30 minutes without a clear it offers Ask again. A look card names the commit GitHub has now, its buttons act on it, and a press refused for a moved head rereads the card and says to press again.
+---
+ web/src/components/AeActionDock.tsx           |   3 +
+ web/src/components/AePrCards.tsx              |   3 +
+ .../aeProgress/AeFixConflicts.test.tsx        | 206 ++++++++++++++++--
+ .../components/aeProgress/AeFixConflicts.tsx  | 115 +++++++---
+ web/src/components/aeProgress/AeFixingRow.tsx |  38 ++++
+ .../aeProgress/AeLookApprove.test.tsx         |  59 +++++
+ .../components/aeProgress/AeLookApprove.tsx   |  33 ++-
+ .../components/aeProgress/AeMergeForMe.tsx    |   2 +-
+ .../components/aeProgress/AeProgressSheet.tsx |  17 +-
+ .../components/aeProgress/AeQuestionCards.tsx |   2 +
+ .../aeProgress/AeWaitingInbox.test.tsx        |   6 +-
+ .../components/aeProgress/AeWaitingInbox.tsx  |   3 +
+ web/src/lib/aeConflictFix.ts                  | 146 +++++++++++++
+ web/src/lib/aeLookApprove.ts                  |   3 +
+ web/src/lib/aeLookHead.ts                     |  60 +++++
+ web/src/lib/aeMergeForMe.ts                   |   3 +
+ web/src/lib/aeWaitingCards.ts                 |  24 +-
+ web/src/lib/aeWaitingInbox.ts                 |  11 +-
+ web/src/lib/aeWaitingRefresher.test.ts        |  33 +++
+ web/src/lib/aeWaitingRound3.test.ts           |  14 +-
+ 20 files changed, 712 insertions(+), 69 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeFixingRow.tsx
+ create mode 100644 web/src/lib/aeConflictFix.ts
+ create mode 100644 web/src/lib/aeLookHead.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 75211b658b2595697b469833d87246b3ee3ecb6e..51ba852ed180647d2534de86900256964b63a314 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -634,6 +634,9 @@ function DockFix({ url, fallback }: { url: string; fallback: ReactElement | null
+       sessionId={conflict.session_id}
+       prUrl={url}
+       sentAt={conflict.fix_sent_at}
++      fixing={Boolean(conflict.fixing)}
++      sentTo={conflict.fix_sent_to}
++      sentToTitle={conflict.fix_sent_to_title}
+       nowMs={Date.now()}
+       small
+     />
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index ea508144e672b3b5dfd59c5314f3809396d4a9a6..e7a60ae2362dcc1742d064b564587a716fe64e5f 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -282,6 +282,9 @@ function ConflictLine({ card }: { card: AePrCard }) {
+             sessionId={item.session_id}
+             prUrl={card.url}
+             sentAt={item.fix_sent_at}
++            fixing={Boolean(item.fixing)}
++            sentTo={item.fix_sent_to}
++            sentToTitle={item.fix_sent_to_title}
+             nowMs={Date.now()}
+           />
+         </span>
+diff --git a/web/src/components/aeProgress/AeFixConflicts.test.tsx b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+index 75dae18ab8a7121902f26f458d2469093d9dba1a..0d8ba5df6a20c26a5c319a9495c8ebaac4cc3f05 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.test.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+@@ -1,40 +1,210 @@
+-import { act, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, fireEvent, render, screen, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { ReactNode } from "react";
+ 
+-vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++vi.mock("@/lib/routing", () => ({
++  Link: ({ to, children, ...rest }: { to: string; children: ReactNode }) => (
++    <a href={to} {...rest}>
++      {children}
++    </a>
++  ),
++}));
+ 
+ import { AeFixConflicts } from "./AeFixConflicts";
++import { AeFixingRow } from "./AeFixingRow";
++import { aeResetFixMarks } from "@/lib/aeConflictFix";
++import {
++  AE_WAITING_QUERY_KEY,
++  aeResetWaitingTag,
++  fetchAeWaiting,
++  useAeWaitingShown,
++  type AeWaitingItem,
++  type AeWaitingList,
++} from "@/lib/aeWaitingCards";
++import { aeConflictItemFor } from "@/lib/aeWaitingInbox";
+ 
++const URL = "https://github.com/o/r/pull/5";
++const NOW = new Date("2026-12-10T12:00:00Z").getTime();
++
++function withClient(node: ReactNode, client = new QueryClient()) {
++  return <QueryClientProvider client={client}>{node}</QueryClientProvider>;
++}
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  aeResetFixMarks();
++  aeResetWaitingTag();
++});
+ afterEach(() => vi.useRealTimers());
+ 
+-describe("Fix conflicts cooldown", () => {
+-  it("turns back into Fix conflicts when the 5 minutes end, with no new clock from above", () => {
++describe("Fix conflicts once sent", () => {
++  it("says where the line went while the fix is the chat's, and turns back only when it is not", () => {
+     vi.useFakeTimers();
+-    const now = new Date("2026-12-10T12:00:00Z").getTime();
+-    vi.setSystemTime(now);
+-    render(
+-      <AeFixConflicts
+-        sessionId="s1"
+-        prUrl="https://github.com/o/r/pull/5"
+-        sentAt={(now - 4 * 60_000) / 1000}
+-        nowMs={now}
+-      />,
++    vi.setSystemTime(NOW);
++    const props = {
++      sessionId: "s1",
++      prUrl: URL,
++      sentAt: (NOW - 10 * 60_000) / 1000,
++      nowMs: NOW,
++      sentTo: "conv_b",
++      sentToTitle: "Builder",
++    };
++    const view = render(withClient(<AeFixConflicts {...props} fixing />));
++    const chip = screen.getByTestId("ae-fix-conflicts");
++    expect(chip).toHaveAttribute("aria-disabled", "true");
++    expect(chip).toHaveTextContent(/^Sent to Builder/);
++    expect(within(chip).getByRole("link", { name: "Builder" })).toHaveAttribute(
++      "href",
++      "/c/conv_b",
+     );
+-    expect(screen.getByTestId("ae-fix-conflicts")).toBeDisabled();
++    // Ten minutes on, past the old 5 minute cooldown, it is still the chat's.
+     act(() => {
+-      vi.advanceTimersByTime(61_000);
++      vi.advanceTimersByTime(10 * 60_000);
+     });
+-    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent("Fix conflicts");
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent to Builder/);
++    view.rerender(withClient(<AeFixConflicts {...props} fixing={false} />));
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent("Ask again");
+     expect(screen.getByTestId("ae-fix-conflicts")).toBeEnabled();
++    expect(screen.getByTestId("ae-fix-conflicts-again")).toHaveTextContent(
++      /^Fix sent .* did not clear it$/,
++    );
++  });
++});
++
++const CONFLICT: AeWaitingItem = {
++  id: "conflict:o/r#5",
++  kind: "conflict",
++  text: "PR #5 (o/r) conflicts with main: Widget",
++  choices: [],
++  pictures: [],
++  session_id: "conv_b",
++  session_title: "Builder",
++  asked_at: 1,
++  url: URL,
++  can_fix: true,
++  fix_sent_at: null,
++} as AeWaitingItem;
++
++const LIST: AeWaitingList = {
++  items: [CONFLICT],
++  queued: [],
++  counts: { conflict: 1 },
++  total: 1,
++  degraded: [],
++  replaced: [],
++  counts_by_session: { conv_b: 1 },
++  counts_by_family: { conv_b: 1 },
++};
++
++function Row({ testId }: { testId: string }) {
++  const item = aeConflictItemFor(useAeWaitingShown(), URL);
++  if (!item?.session_id) return null;
++  return (
++    <div data-testid={testId}>
++      <AeFixConflicts
++        sessionId={item.session_id}
++        prUrl={URL}
++        sentAt={item.fix_sent_at}
++        nowMs={Date.now()}
++        fixing={Boolean(item.fixing)}
++        sentTo={item.fix_sent_to}
++        sentToTitle={item.fix_sent_to_title}
++      />
++    </div>
++  );
++}
++
++describe("Fix conflicts on every surface at once", () => {
++  it("a click marks the shared list, and a read that started before it does not undo the mark", async () => {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    client.setQueryData(AE_WAITING_QUERY_KEY, LIST);
++    let answerRead: (value: unknown) => void = () => {};
++    fetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
++      if (path === "/v1/ae/cards/waiting") {
++        return new Promise((done) => {
++          answerRead = done;
++        });
++      }
++      if (path === "/v1/ae/prs/fix-conflicts") {
++        return {
++          ok: true,
++          status: 200,
++          json: async () => ({
++            ok: true,
++            message: "Fix conflicts: merge main in.",
++            session_id: "conv_b",
++            session_title: "Builder",
++            sent_at: Date.now() / 1000,
++          }),
++        };
++      }
++      if (init?.method === "POST") {
++        return { ok: true, status: 200, json: async () => ({ queue_id: "qa_1" }) };
++      }
++      throw new Error(`unexpected ${path}`);
++    });
++    render(
++      withClient(
++        <>
++          <Row testId="dock" />
++          <Row testId="timeline" />
++        </>,
++        client,
++      ),
++    );
++    // A poll on its way, from before the click.
++    const before = fetchAeWaiting();
++    await act(async () => {});
++    fireEvent.click(within(screen.getByTestId("dock")).getByTestId("ae-fix-conflicts"));
++    await act(async () => {});
++    const other = within(screen.getByTestId("timeline")).getByTestId("ae-fix-conflicts");
++    expect(other).toHaveTextContent(/^Sent to Builder/);
++    expect(client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)).toMatchObject({
++      total: 0,
++      counts: { conflict: 0 },
++      counts_by_session: {},
++    });
++    answerRead({ ok: true, status: 200, headers: new Headers(), json: async () => LIST });
++    const read = await before;
++    await act(async () => {
++      client.setQueryData(AE_WAITING_QUERY_KEY, read);
++    });
++    expect(read.items[0]).toMatchObject({ fixing: true, fix_sent_to: "conv_b" });
++    expect(
++      within(screen.getByTestId("timeline")).getByTestId("ae-fix-conflicts"),
++    ).toHaveTextContent(/^Sent to Builder/);
+   });
+ });
+ 
+ describe("Fix conflicts in the dock's row", () => {
+   it("small keeps the button 24 px on a phone: no 44 px minimum, no auto height", () => {
+-    render(<AeFixConflicts sessionId="s1" prUrl="https://github.com/o/r/pull/5" nowMs={0} small />);
++    render(withClient(<AeFixConflicts sessionId="s1" prUrl={URL} nowMs={0} small />));
+     const cls = screen.getByTestId("ae-fix-conflicts").className.split(/\s+/);
+     expect(cls).toContain("max-md:min-h-0");
+     expect(cls).not.toContain("max-md:min-h-11");
+     expect(cls).not.toContain("max-md:h-auto");
+   });
+ });
++
++describe("the Timeline's line for a sent fix", () => {
++  it("names the pull request, the chat it went to and whether that chat is on it", () => {
++    const sent = {
++      ...CONFLICT,
++      url: "https://github.com/o/r/pull/954",
++      fixing: true,
++      fix_sent_at: NOW / 1000,
++      fix_sent_to: "conv_b",
++      fix_sent_to_title: "Builder",
++      fix_chat_busy: true,
++    };
++    const view = render(<AeFixingRow item={sent} nowMs={NOW} />);
++    const row = screen.getByTestId("ae-fixing-row");
++    expect(row).toHaveTextContent(/^PR #954 conflict: fix sent .+ to Builder, working$/);
++    expect(within(row).getByRole("link", { name: "Builder" })).toHaveAttribute("href", "/c/conv_b");
++    view.rerender(<AeFixingRow item={{ ...sent, fix_chat_busy: false }} nowMs={NOW} />);
++    expect(screen.getByTestId("ae-fixing-row")).toHaveTextContent(/idle, waiting for its push$/);
++  });
++});
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+index 75bdf9e1419767d512328ee83abd98a37d8650b8..0bf4819be244ab46b96f2feebe9b1a724ea67700 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -1,22 +1,33 @@
+ // Fix conflicts (omnigent-ae, 2026-12-10): one tap asks the pull request's chat to merge its base
+ // in. The server reads the pull request again and hands back the line; it goes through the
+-// chat's queue. One head is asked about once per 5 minutes, so the button says when it was sent.
++// chat's queue. While the server lists the fix as the chat's (`fixing`), the chip says where the
++// line went; a fix that did not clear the conflict in 30 minutes asks again.
+ 
++import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
++import { aeMarkFixing } from "@/lib/aeConflictFix";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeFixConflicts } from "@/lib/aeWaitingInbox";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ 
+-/** The server's cooldown per head (pr_conflicts.COOLDOWN_S). */
+-const COOLDOWN_MS = 5 * 60 * 1000;
++interface Sent {
++  at: number;
++  to: string;
++  title: string | null;
++}
+ 
+ export function AeFixConflicts({
+   sessionId,
+   prUrl,
+   sentAt,
+   nowMs,
++  fixing = false,
++  sentTo,
++  sentToTitle,
+   small = false,
+ }: {
+   sessionId: string;
+@@ -24,54 +35,86 @@ export function AeFixConflicts({
+   /** When the server last sent it for this head, epoch seconds. */
+   sentAt?: number | null;
+   nowMs: number;
++  /** The server lists the fix as the chat's: sent for this head, not yet past its wait. */
++  fixing?: boolean;
++  /** The chat the line went to, and its title when the caller may see it. */
++  sentTo?: string | null;
++  sentToTitle?: string | null;
+   /** The dock's one-line pull request row: a 24 px button, also on a phone. */
+   small?: boolean;
+ }) {
++  const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+-  const [sentHere, setSentHere] = useState<number | null>(null);
+-  // Re-rendered once the cooldown ends, so the button comes back without a new clock from above.
+-  const [, setEnded] = useState(0);
+-  const last = Math.max(sentHere ?? 0, sentAt ? sentAt * 1000 : 0);
+-  const now = Math.max(nowMs, Date.now());
+-  const cooling = last > 0 && now - last < COOLDOWN_MS;
+-  const left = cooling ? last + COOLDOWN_MS - now : 0;
++  // The instant echo of a click, until the shared list says the fix is the chat's.
++  const [sentHere, setSentHere] = useState<Sent | null>(null);
+   useEffect(() => {
+-    if (left <= 0) return;
+-    const timer = setTimeout(() => setEnded((n) => n + 1), left + 50);
+-    return () => clearTimeout(timer);
+-  }, [left]);
++    if (fixing) setSentHere(null);
++  }, [fixing]);
++  const sent: Sent | null = fixing
++    ? { at: sentAt ?? 0, to: sentTo ?? sessionId, title: sentToTitle ?? null }
++    : sentHere;
+   const fix = async () => {
+     setBusy(true);
+     try {
+-      await aeFixConflicts(sessionId, prUrl);
+-      setSentHere(Date.now());
++      const done = await aeFixConflicts(sessionId, prUrl);
++      setSentHere({ at: done.sentAt, to: done.sessionId, title: done.title });
++      aeMarkFixing(client, prUrl, done.sentAt, done.sessionId, done.title);
++      void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY }, { cancelRefetch: false });
+     } catch (error) {
+       showToast(`Fix conflicts not sent: ${error instanceof Error ? error.message : "try again"}.`);
+     } finally {
+       setBusy(false);
+     }
+   };
+-  const label = busy
+-    ? "Fixing…"
+-    : cooling
+-      ? `last sent ${aeClock(last / 1000, undefined, now)}`
+-      : "Fix conflicts";
++  const chip = cn(
++    AE_BTN,
++    AE_BTN_MAIN,
++    "shrink-0 whitespace-nowrap",
++    small && "h-6 px-2 py-0 text-xs max-md:min-h-0",
++  );
++  const now = Math.max(nowMs, Date.now());
++  if (sent) {
++    const clock = sent.at ? ` ${aeClock(sent.at, undefined, now)}` : "";
++    return (
++      <span
++        className={cn(chip, "cursor-default opacity-60")}
++        aria-disabled="true"
++        data-testid="ae-fix-conflicts"
++      >
++        {sent.title ? (
++          <>
++            Sent to&nbsp;
++            <Link to={`/c/${sent.to}`} className="underline" data-testid="ae-fix-conflicts-chat">
++              {sent.title}
++            </Link>
++            {clock}
++          </>
++        ) : (
++          `Sent${clock}`
++        )}
++      </span>
++    );
++  }
++  // Sent for this head, past its wait, and still conflicting: the owner's again.
++  const again = sentAt ? `Fix sent ${aeClock(sentAt, undefined, now)} did not clear it` : null;
+   return (
+-    <button
+-      type="button"
+-      className={cn(
+-        AE_BTN,
+-        AE_BTN_MAIN,
+-        "shrink-0 whitespace-nowrap",
+-        small && "h-6 px-2 py-0 text-xs max-md:min-h-0",
+-        (busy || cooling) && "opacity-60",
++    <span className="contents">
++      {again && !small && (
++        <span className="text-[12.5px] text-muted-foreground" data-testid="ae-fix-conflicts-again">
++          {again}
++        </span>
+       )}
+-      disabled={busy || cooling}
+-      aria-label={cooling ? `Fix conflicts, ${label}` : undefined}
+-      onClick={() => void fix()}
+-      data-testid="ae-fix-conflicts"
+-    >
+-      {label}
+-    </button>
++      <button
++        type="button"
++        className={cn(chip, busy && "opacity-60")}
++        disabled={busy}
++        title={again ?? undefined}
++        aria-label={again ? `Ask again: ${again}` : undefined}
++        onClick={() => void fix()}
++        data-testid="ae-fix-conflicts"
++      >
++        {busy ? "Fixing…" : again ? "Ask again" : "Fix conflicts"}
++      </button>
++    </span>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeFixingRow.tsx b/web/src/components/aeProgress/AeFixingRow.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2194286ed0037c82897396b5f313ad220289677c
+--- /dev/null
++++ b/web/src/components/aeProgress/AeFixingRow.tsx
+@@ -0,0 +1,38 @@
++// A conflict whose fix is sent (omnigent-ae, 2026-12-17): one quiet Timeline line outside Your
++// move that names the chat the line went to and whether it is on it.
++
++import { aeClock } from "@/lib/aeProgress";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { Link } from "@/lib/routing";
++
++/** The pull request number in a GitHub pull request URL, or null. */
++function prNumber(url: string | null | undefined): string | null {
++  return /\/pull\/(\d+)/.exec(url ?? "")?.[1] ?? null;
++}
++
++export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: number }) {
++  const number = prNumber(item.url);
++  const when = item.fix_sent_at ? ` ${aeClock(item.fix_sent_at, undefined, nowMs)}` : "";
++  const state = item.fix_chat_busy === false ? "idle, waiting for its push" : "working";
++  const to = item.fix_sent_to;
++  return (
++    <div
++      className="mt-1.5 flex items-center gap-2 text-[12.5px] text-muted-foreground"
++      data-testid="ae-fixing-row"
++    >
++      <span aria-hidden className="size-2 shrink-0 rounded-full bg-amber-500" />
++      <span className="min-w-0 flex-1">
++        {`${number ? `PR #${number}` : "PR"} conflict: fix sent${when}`}
++        {to && item.fix_sent_to_title ? (
++          <>
++            {" to "}
++            <Link to={`/c/${to}`} className="font-semibold text-link hover:underline">
++              {item.fix_sent_to_title}
++            </Link>
++          </>
++        ) : null}
++        {`, ${state}`}
++      </span>
++    </div>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index ade3c391e8155d7d8dbe1c048d318d837b316bae..93d01457686700499e1bf5ddabd8d139eaac4229 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -40,6 +40,8 @@ function renderApprove(
+     ownPress?: string;
+     stalled?: boolean;
+     list?: AeWaitingList;
++    liveHead?: string;
++    filedSha?: string;
+   } = {},
+ ) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+@@ -56,6 +58,8 @@ function renderApprove(
+         answered={answered}
+         ownPress={opts.ownPress}
+         stalled={opts.stalled}
++        liveHead={opts.liveHead}
++        filedSha={opts.filedSha}
+       />
+     </QueryClientProvider>,
+   );
+@@ -455,6 +459,61 @@ describe("AeLookApprove: Looks good, merge for me", () => {
+   });
+ });
+ 
++describe("AeLookApprove: the card follows the live head", () => {
++  const LIVE = `f215275${"e".repeat(33)}`;
++  beforeEach(() => mocks.fetch.mockReset());
++  afterEach(cleanup);
++
++  it("says commits arrived since the pictures, names the live commit and the press sends it", async () => {
++    routes();
++    renderApprove("sess1", false, { liveHead: LIVE });
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    expect(screen.getByTestId("ae-q-look-moved").textContent).toBe(
++      "New commits since these pictures (0123456 to f215275)",
++    );
++    expect(merge.textContent).toBe("Looks good, merge for me (f215275)");
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve only (f215275)");
++    fireEvent.click(merge);
++    await waitFor(() => expect(calls(YES_URL, "POST")).toHaveLength(1));
++    const [, init] = calls(YES_URL, "POST")[0] as [string, RequestInit];
++    expect(JSON.parse(init.body as string).sha).toBe(LIVE);
++  });
++
++  it("names the move from the filed head once the card itself moved", () => {
++    routes();
++    renderApprove(null, false, { sha: LIVE, filedSha: SHA, liveHead: LIVE });
++    expect(screen.getByTestId("ae-q-look-moved").textContent).toBe(
++      "New commits since these pictures (0123456 to f215275)",
++    );
++  });
++
++  it("shows no note while the card is at the live head", async () => {
++    routes();
++    renderApprove("sess1", false, { liveHead: SHA });
++    await screen.findByTestId("ae-q-look-merge");
++    expect(screen.queryByTestId("ae-q-look-moved")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-merge").textContent).toBe("Looks good, merge for me");
++  });
++
++  it.each(["merge", "approve"])(
++    "a %s refused for a moved head rereads the list and the gate and says to press again",
++    async (button) => {
++      const moved = json(409, {
++        error: { code: "merge_head_moved", message: "New commits arrived.", head: LIVE },
++      });
++      routes(button === "merge" ? { post: moved } : { approve: moved });
++      const { client } = renderApprove("sess1");
++      const reread = vi.spyOn(client, "invalidateQueries");
++      fireEvent.click(await screen.findByTestId(`ae-q-look-${button}`));
++      expect((await screen.findByTestId("ae-q-look-error")).textContent).toBe(
++        "It moved to f215275 just now; the card shows it now. Press again.",
++      );
++      expect(reread).toHaveBeenCalledWith({ queryKey: AE_WAITING_QUERY_KEY });
++      expect(reread).toHaveBeenCalledWith({ queryKey: ["ae-look-gate", "acme/widgets", 42] });
++    },
++  );
++});
++
+ describe("AeLookApprove: the press takes the card off the owner", () => {
+   beforeEach(() => mocks.fetch.mockReset());
+   afterEach(cleanup);
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 98914103dd940977d42359e79ca46336eef4738d..0df33d359ae825a34311ad86dd72787fa235c326 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -30,6 +30,7 @@ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { aeClock } from "@/lib/aeProgress";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
++import { AeHeadMovedError, aeLookMovedText, aeLookPressAgainText } from "@/lib/aeLookHead";
+ 
+ /** Past the gate read's 30 s server cache, with a margin. */
+ const GATE_SETTLE_MS = 35_000;
+@@ -50,12 +51,14 @@ const gateKey = (b: AeLookBinding) => ["ae-look-gate", b.repo, b.number] as cons
+  */
+ export function AeLookApprove({
+   cardId,
+-  binding,
++  binding: bound,
+   sessionId = null,
+   pictures = false,
+   answered = false,
+   ownPress = null,
+   stalled = false,
++  filedSha = null,
++  liveHead = null,
+ }: {
+   cardId: string;
+   binding: AeLookBinding;
+@@ -68,7 +71,17 @@ export function AeLookApprove({
+   ownPress?: string | null;
+   /** The yes is in, but nothing runs any more: the gate stopped. */
+   stalled?: boolean;
++  /** The head the card's pictures were filed at, when the card moved since. */
++  filedSha?: string | null;
++  /** The head GitHub has now, as the server last read it. */
++  liveHead?: string | null;
+ }) {
++  // The card follows the live head: a press acts on it, and the card says what moved.
++  const binding = liveHead ? { ...bound, sha: liveHead } : bound;
++  const pictured = filedSha ?? bound.sha;
++  const moved = pictured.toLowerCase() !== binding.sha.toLowerCase();
++  // Each button names the commit it acts on once that is not the pictured one.
++  const at = moved ? ` (${aeLookShortSha(binding)})` : "";
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [done, setDone] = useState(false);
+@@ -96,6 +109,10 @@ export function AeLookApprove({
+     work()
+       .catch((error: unknown) => {
+         if (error instanceof AeMergeYesError && error.unsure) setUnsure(true);
++        if (error instanceof AeHeadMovedError) {
++          setFailure(aeLookPressAgainText(error.head));
++          return;
++        }
+         setFailure(error instanceof Error ? error.message : String(error));
+       })
+       .finally(() => {
+@@ -210,9 +227,7 @@ export function AeLookApprove({
+         ? "Approved"
+         : answered
+           ? "Answered"
+-          : offer || yes !== null
+-            ? AE_LOOK_APPROVE_ONLY
+-            : "Approve"}
++          : `${offer || yes !== null ? AE_LOOK_APPROVE_ONLY : "Approve"}${at}`}
+     </button>
+   );
+ 
+@@ -267,7 +282,7 @@ export function AeLookApprove({
+               data-testid="ae-q-look-merge"
+             >
+               <GitMergeIcon className="size-3.5 shrink-0" aria-hidden />
+-              {AE_LOOK_MERGE_LABEL}
++              {`${AE_LOOK_MERGE_LABEL}${at}`}
+             </button>
+             {approveButton}
+             {mayHaveYes && takeBackButton}
+@@ -284,6 +299,14 @@ export function AeLookApprove({
+           {prLine}
+         </div>
+       )}
++      {moved && !answered && !done && (
++        <p
++          className="mt-1 mb-0 text-[12.5px] text-amber-700 dark:text-[#e8a23a]"
++          data-testid="ae-q-look-moved"
++        >
++          {aeLookMovedText(pictured, binding.sha)}
++        </p>
++      )}
+       {failure && (
+         <p
+           role="alert"
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 52ed369aa9501780fd3fc3edde5962a42f4a1810..4e6527f772fcd0d89e4d375231077de53b33bc6e 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -158,7 +158,7 @@ export function aeMarkMerging(
+         pr: { ...raw, yes: { at: yes.at, head: yes.head, covers_look: yes.coversLook } },
+       };
+     });
+-    const counted = items.filter((item) => !item.merging);
++    const counted = items.filter((item) => !item.merging && !item.fixing);
+     const by = (key: "session_id" | "family_root") => {
+       const out: Record<string, number> = {};
+       for (const item of counted) {
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 115463c28843621701a44336b98c8ceeaf48c328..7fb2b1d73632422cdbd835f17fb997695a1a205f 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -63,6 +63,8 @@ import {
+ import { aeMergingWhen } from "@/lib/aeMergeForMe";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AeMergingRow } from "./AeMergeForMe";
++import { AeFixingRow } from "./AeFixingRow";
++import { aeFixingRows } from "@/lib/aeConflictFix";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+@@ -390,6 +392,7 @@ function OldHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+ }
+ 
+ const LINE = "flex items-baseline justify-between gap-2.5";
++const NO_FIXING: readonly AeWaitingItem[] = [];
+ 
+ /**
+  * When the machine work is done, the merges that wait only on their checks, what then waits on
+@@ -401,12 +404,14 @@ function MachineFinish({
+   nowMs,
+   sessionId,
+   merging,
++  fixing = NO_FIXING,
+ }: {
+   view: AeProgressView;
+   seen: AeProgressSeen | null;
+   nowMs: number;
+   sessionId: string | null;
+   merging: readonly AeMergingFacts[];
++  fixing?: readonly AeWaitingItem[];
+ }) {
+   const plan = view.plan!;
+   const finish = aeMachineFinishText(view, undefined, nowMs);
+@@ -419,7 +424,13 @@ function MachineFinish({
+         : null;
+   const starts = aeAnswerStarts(view, nowMs);
+   const moved = aeMovedSince(seen, undefined, nowMs);
+-  if (finish === null && plan.onYouAfter === 0 && moved === null && merging.length === 0) {
++  if (
++    finish === null &&
++    plan.onYouAfter === 0 &&
++    moved === null &&
++    merging.length === 0 &&
++    fixing.length === 0
++  ) {
+     return null;
+   }
+   return (
+@@ -447,6 +458,9 @@ function MachineFinish({
+       {merging.map(({ item, pr }) => (
+         <AeMergingRow key={item.id} pr={pr} sessionId={sessionId} nowMs={nowMs} />
+       ))}
++      {fixing.map((item) => (
++        <AeFixingRow key={item.id} item={item} nowMs={nowMs} />
++      ))}
+       {unknown !== null && unknown !== "Finish unknown" && (
+         <p className="text-[12.5px] text-muted-foreground">{unknown}</p>
+       )}
+@@ -750,6 +764,7 @@ export function AeProgressSheet({
+             nowMs={nowMs}
+             sessionId={sessionId ?? null}
+             merging={aeMergingRows(waiting, sessionId)}
++            fixing={aeFixingRows(waiting, sessionId, family, isMaster)}
+           />
+           {inboxBox}
+         </>
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index adfcd94d250bbc9a2e7472661e0839552da1ac51..6235ca649ac291860f2d31570a609e1db183fe04 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -63,6 +63,7 @@ import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
+ import { AePausedBand } from "@/components/aeProgress/AePausedBand";
+ import { AeLookApprove } from "@/components/aeProgress/AeLookApprove";
+ import { aeLookBinding } from "@/lib/aeLookApprove";
++import { aeLookHeads } from "@/lib/aeLookHead";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
+ import { useComposerAttachments } from "@/hooks/useComposerAttachments";
+@@ -608,6 +609,7 @@ export function QuestionCard({
+           answered={done}
+           ownPress={item.own_press ?? null}
+           stalled={item.merge_stalled === true}
++          {...aeLookHeads(item)}
+         />
+       )}
+       {prompt && (
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 492ae8648580d765d4899a35d748f89eb779b6e6..3ed0dedfc01a08c10ee359d9e383db5a57564f8b 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -594,7 +594,11 @@ describe("a conflict in the inbox", () => {
+     await act(async () => {});
+     expect(fetchMock).toHaveBeenCalledWith("/v1/ae/prs/fix-conflicts", expect.anything());
+     expect(queue().map((m) => m.text)).toEqual(["Merge main in. [fix]"]);
+-    expect(within(r).getByTestId("ae-fix-conflicts")).toBeDisabled();
++    expect(within(r).getByTestId("ae-fix-conflicts")).toHaveAttribute("aria-disabled", "true");
++    expect(within(r).getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent/);
++    // The shared list is marked at once: the conflict is the chat's now, not on the owner.
++    expect(cached()).toMatchObject({ total: 0 });
++    expect(cached().items[0]).toMatchObject({ fixing: true });
+   });
+ 
+   it("has no Open chat in the pane of the chat it belongs to", () => {
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index bba8047627f55d617e00d4735cf0061a673cabf7..9a14f754e48d9b948e0c62178a4e6da2d7a358ca 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -136,6 +136,9 @@ function KindButtons({
+             sessionId={item.session_id}
+             prUrl={item.url}
+             sentAt={item.fix_sent_at}
++            fixing={Boolean(item.fixing)}
++            sentTo={item.fix_sent_to}
++            sentToTitle={item.fix_sent_to_title}
+             nowMs={nowMs}
+           />
+         )}
+diff --git a/web/src/lib/aeConflictFix.ts b/web/src/lib/aeConflictFix.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..487b5bdcd55f9ea843b1322e06989f1c3dbfbb93
+--- /dev/null
++++ b/web/src/lib/aeConflictFix.ts
+@@ -0,0 +1,146 @@
++// A sent Fix conflicts (omnigent-ae, 2026-12-17): the server lists the conflict as the chat's
++// (`fixing`) until its head changes, it stops conflicting or 30 minutes pass. These helpers mark
++// the shared waiting list at the click, so every surface shows the sent state at once, and keep
++// a list read that started before the click from undoing the mark.
++
++import type { QueryClient } from "@tanstack/react-query";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++
++/** How long a click's mark waits for the server to show it. */
++export const AE_FIX_HOLD_MS = 30_000;
++
++interface FixMark {
++  sentAt: number;
++  sentTo: string;
++  title: string | null;
++  markedMs: number;
++}
++
++const marks = new Map<string, FixMark>();
++
++const prKey = (url: string) => url.trim().replace(/\/+$/, "").toLowerCase();
++
++function marked(item: AeWaitingItem, mark: FixMark): AeWaitingItem {
++  return {
++    ...item,
++    fixing: true,
++    fix_sent_at: mark.sentAt,
++    fix_sent_to: mark.sentTo,
++    fix_sent_to_title: mark.title,
++    // The line is queued for the chat, so it reads as working until the server says otherwise.
++    fix_chat_busy: item.fix_chat_busy ?? true,
++  };
++}
++
++/** The list with its counts folded again the way the server folds them. */
++export function aeRecountWaiting(list: AeWaitingList, items: AeWaitingItem[]): AeWaitingList {
++  const counted = items.filter((item) => !item.merging && !item.fixing);
++  const by = (key: "session_id" | "family_root") => {
++    const out: Record<string, number> = {};
++    for (const item of counted) {
++      const id = item.session_id;
++      const name = key === "family_root" ? (item.family_root ?? id) : id;
++      if (id && name) out[name] = (out[name] ?? 0) + 1;
++    }
++    return out;
++  };
++  return {
++    ...list,
++    items,
++    total: counted.length,
++    counts: Object.fromEntries(
++      Object.keys(list.counts).map((kind) => [
++        kind,
++        counted.filter((item) => item.kind === kind).length,
++      ]),
++    ),
++    counts_by_session: by("session_id"),
++    counts_by_family: by("family_root"),
++  };
++}
++
++function withMarks(list: AeWaitingList, pick: (url: string) => FixMark | null): AeWaitingList {
++  let changed = false;
++  const items = list.items.map((item) => {
++    if (item.kind !== "conflict" || !item.url) return item;
++    const mark = pick(prKey(item.url));
++    if (!mark) return item;
++    changed = true;
++    return marked(item, mark);
++  });
++  return changed ? aeRecountWaiting(list, items) : list;
++}
++
++/** Mark the cached list at a click: the conflict of `prUrl` is the chat's now, not the owner's. */
++export function aeMarkFixing(
++  client: QueryClient,
++  prUrl: string,
++  sentAt: number,
++  sentTo: string,
++  title: string | null,
++): void {
++  const key = prKey(prUrl);
++  const mark = { sentAt, sentTo, title, markedMs: Date.now() };
++  marks.set(key, mark);
++  client.setQueryData<AeWaitingList>(
++    AE_WAITING_QUERY_KEY,
++    (list) => list && withMarks(list, (url) => (url === key ? mark : null)),
++  );
++}
++
++/**
++ * A list read: the marks re-applied to it when it started before the click and its item lacks
++ * the send. A mark goes once the server shows it, or after `AE_FIX_HOLD_MS`.
++ */
++export function aeHoldFixes(list: AeWaitingList, startedMs: number): AeWaitingList {
++  if (marks.size === 0) return list;
++  const now = Date.now();
++  for (const [key, mark] of marks) {
++    const shown = list.items.find(
++      (item) =>
++        item.kind === "conflict" &&
++        item.url &&
++        prKey(item.url) === key &&
++        (item.fix_sent_at ?? 0) >= mark.sentAt - 1,
++    );
++    if (shown || now - mark.markedMs > AE_FIX_HOLD_MS) marks.delete(key);
++  }
++  return withMarks(list, (url) => {
++    const mark = marks.get(url);
++    return mark && startedMs < mark.markedMs ? mark : null;
++  });
++}
++
++/** Test seam: forget every mark. */
++export function aeResetFixMarks(): void {
++  marks.clear();
++}
++
++/**
++ * The fixing conflicts the timeline shows outside Your move: this chat's and its family's, or
++ * every one in the master chat.
++ */
++export function aeFixingRows(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
++  master = false,
++): AeWaitingItem[] {
++  if (!items || !sessionId) return [];
++  return items.filter(
++    (item) =>
++      item.kind === "conflict" &&
++      item.fixing &&
++      (master ||
++        item.session_id === sessionId ||
++        Boolean(item.session_id && family?.has(item.session_id))),
++  );
++}
++
++/** The chats with any listed item, counted or not: a change in one rereads the list. */
++export function aeListedChats(list: AeWaitingList | undefined): ReadonlySet<string> {
++  const out = new Set<string>();
++  for (const item of list?.items ?? []) if (item.session_id) out.add(item.session_id);
++  return out;
++}
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index a3c10a8ea8c0d9b614931ac6ebce87863446fcb3..e13fe0f076cfa7b8cee649500c7ce8fe1f2bd8a9 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -4,6 +4,7 @@
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { aeGitModeErrorText } from "@/lib/aeGitMode";
++import { aeRefusalCopy, aeThrowIfHeadMoved } from "@/lib/aeLookHead";
+ import type { AeOwnerYes } from "@/lib/aeMergeForMe";
+ 
+ export interface AeLookBinding {
+@@ -44,7 +45,9 @@ export async function approveAeLook(cardId: string): Promise<void> {
+     throw new Error("Could not reach the server, so nothing was approved. Try again.");
+   }
+   if (!res.ok) {
++    const copy = aeRefusalCopy(res);
+     const text = await aeGitModeErrorText(res, "change");
++    await aeThrowIfHeadMoved(copy, text);
+     throw new Error(
+       text.startsWith("Changing the Git mode failed")
+         ? `Approve failed (${res.status}). Reload the page and try again.`
+diff --git a/web/src/lib/aeLookHead.ts b/web/src/lib/aeLookHead.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3366ca427b8062818f99db6e656846e9c3723e8f
+--- /dev/null
++++ b/web/src/lib/aeLookHead.ts
+@@ -0,0 +1,60 @@
++// A look card that follows its pull request's live head (omnigent-ae, 2026-12-17): commits after
++// the pictures move the card to the new head, and a press refused for a moved head says where it
++// moved instead of ending the card.
++
++/** The refusal code the yes and approve-look routes answer for a head that moved. */
++export const AE_HEAD_MOVED = "merge_head_moved";
++
++/** A press refused because the pull request's head moved; `head` is GitHub's head now. */
++export class AeHeadMovedError extends Error {
++  readonly head: string | null;
++  constructor(message: string, head: string | null) {
++    super(message);
++    this.name = "AeHeadMovedError";
++    this.head = head;
++  }
++}
++
++/** A copy of a refused answer to read later, when the response can be copied. */
++export function aeRefusalCopy(res: Response): Response | null {
++  return typeof res.clone === "function" ? res.clone() : null;
++}
++
++/** Throws `AeHeadMovedError` when the refusal `copy` is a moved head; else returns. */
++export async function aeThrowIfHeadMoved(copy: Response | null, text: string): Promise<void> {
++  if (!copy) return;
++  const body = (await copy.json().catch(() => null)) as {
++    error?: { code?: unknown; head?: unknown };
++  } | null;
++  if (body?.error?.code !== AE_HEAD_MOVED) return;
++  const head = body.error.head;
++  throw new AeHeadMovedError(text, typeof head === "string" && head ? head : null);
++}
++
++const FULL_SHA = /^[0-9a-f]{40}$/i;
++
++/** A look item's heads: the one its pictures were filed at and the one GitHub has now. */
++export function aeLookHeads(item: { merge_pr?: unknown; live_head?: string | null }): {
++  filedSha: string | null;
++  liveHead: string | null;
++} {
++  const bound = (item.merge_pr ?? {}) as Record<string, unknown>;
++  const filed = bound.filed_sha;
++  const live = item.live_head;
++  return {
++    filedSha: typeof filed === "string" && FULL_SHA.test(filed) ? filed.toLowerCase() : null,
++    liveHead: typeof live === "string" && FULL_SHA.test(live) ? live.toLowerCase() : null,
++  };
++}
++
++/** "New commits since these pictures (28ca5ec to f215275)". */
++export function aeLookMovedText(from: string, to: string): string {
++  return `New commits since these pictures (${from.slice(0, 7)} to ${to.slice(0, 7)})`;
++}
++
++/** What a press refused for a moved head says: the card now shows the new head. */
++export function aeLookPressAgainText(head: string | null): string {
++  return head
++    ? `It moved to ${head.slice(0, 7)} just now; the card shows it now. Press again.`
++    : "It moved just now; the card shows it now. Press again.";
++}
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index 37f647fce945a3653c488ccad9be586ce251b46a..40004b3c54a26148184c2ad1fe7ba15a49e2419c 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -6,6 +6,7 @@
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { aeGitModeErrorText } from "@/lib/aeGitMode";
++import { aeRefusalCopy, aeThrowIfHeadMoved } from "@/lib/aeLookHead";
+ import { parseAePrUrl } from "@/lib/aePrs";
+ 
+ /** The owner's stored yes, as the waiting list reports it. */
+@@ -267,7 +268,9 @@ async function send(
+   // Only a refusal (4xx) says nothing was stored; a 5xx may come after the store wrote.
+   if (!res.ok && what === "say" && res.status >= 500) throw lost();
+   if (!res.ok) {
++    const copy = aeRefusalCopy(res);
+     const text = await aeGitModeErrorText(res, "change");
++    await aeThrowIfHeadMoved(copy, text);
+     throw new AeMergeYesError(
+       text.startsWith("Changing the Git mode failed")
+         ? `${what === "say" ? AE_MERGE_FOR_ME_LABEL : AE_MERGE_FOR_ME_TAKE_BACK} failed (${res.status}). Reload the page and try again.`
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index fcafc2ae67a54cd6c002dd32d916b4bb25766e7d..84cf632c2432078697922545d901d0c2304c3cd4 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -7,6 +7,7 @@
+ 
+ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { aeBindWaitingClient, aeHoldLineAnswers } from "@/lib/aeServerQueue";
++import { aeHoldFixes, aeListedChats } from "@/lib/aeConflictFix";
+ import { AeOpenCounts, aePromptsOf } from "@/lib/aeOpenCounts";
+ import { aeResetWaitingMemo, aeWaitingMemo } from "@/lib/aeWaitingMemo";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+@@ -81,6 +82,15 @@ export interface AeWaitingItem {
+   can_fix?: boolean;
+   /** A `conflict` item: when Fix conflicts was last sent for this head (epoch seconds). */
+   fix_sent_at?: number | null;
++  /** A `conflict` item whose fix is sent and still the chat's: listed, never counted. */
++  fixing?: boolean;
++  /** A fixing conflict: the chat the line went to, its title when the caller may see it. */
++  fix_sent_to?: string | null;
++  fix_sent_to_title?: string | null;
++  /** A fixing conflict: whether that chat is running or waiting now. */
++  fix_chat_busy?: boolean;
++  /** A look card: the head GitHub has now, when the server read one. */
++  live_head?: string | null;
+   /** The ids of the replaced cards this card now carries. */
+   replaces?: string[];
+   /** A look card's bound pull request as the server read it: {repo, number, sha, title}. */
+@@ -352,7 +362,8 @@ export function aeCountsBySession(
+   if (list.counts_by_session) return list.counts_by_session;
+   const out: Record<string, number> = {};
+   for (const item of list.items ?? []) {
+-    if (item.session_id && !item.merging) out[item.session_id] = (out[item.session_id] ?? 0) + 1;
++    if (item.session_id && !item.merging && !item.fixing)
++      out[item.session_id] = (out[item.session_id] ?? 0) + 1;
+   }
+   return out;
+ }
+@@ -472,7 +483,7 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
+   // Items a line in this tab's queue answers stay queued until it sends (aeHoldLineAnswers).
+   if (res.status === 304 && memo.list) {
+-    return aeWithoutRunning(aeHoldLineAnswers(memo.list), startedMs);
++    return aeWithoutRunning(aeHoldFixes(aeHoldLineAnswers(memo.list), startedMs), startedMs);
+   }
+   if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+@@ -480,7 +491,7 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   memo.list = list;
+   // A stopped chat that left the list starts clean when it stops again.
+   aeStoppedPrune(list);
+-  return aeWithoutRunning(aeHoldLineAnswers(list), startedMs);
++  return aeWithoutRunning(aeHoldFixes(aeHoldLineAnswers(list), startedMs), startedMs);
+ }
+ 
+ /** Test seam: forget the last tag. */
+@@ -602,8 +613,11 @@ export function aeWaitingRefresher(queryClient: QueryClient, gapMs = 5_000) {
+   let timer: ReturnType<typeof setTimeout> | null = null;
+   const held = new Set<string>();
+   const marked = (ids: Iterable<string>) => {
+-    const counts = countsOf(queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY));
+-    for (const id of ids) if (counts.has(id)) return true;
++    const list = queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY);
++    const counts = countsOf(list);
++    // An uncounted item (a merge under way, a fix sent) also clears on a reread.
++    const listed = aeListedChats(list);
++    for (const id of ids) if (counts.has(id) || listed.has(id)) return true;
+     return false;
+   };
+   const invalidate = () => {
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 03cf211ade2df14cf8d73a4e57ff2a0d9452ae84..2469e81ccf293411555cb4bffd91893310e4dcba 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -77,6 +77,7 @@ export function aeInboxItems(
+       !own.has(item.id) &&
+       !merging.has(item.id) &&
+       !item.merging &&
++      !item.fixing &&
+       !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")) &&
+       // This chat's own pop-up already shows as its card in the chat and the paused band.
+       !(sessionId && item.session_id === sessionId && item.kind === "prompt"),
+@@ -358,10 +359,18 @@ async function postJson(path: string, body: unknown): Promise<Record<string, unk
+  * through the chat's own queue so it never lands in the middle of a turn. Throws with the
+  * server's reason (a fork, a cooldown, no conflict now).
+  */
+-export async function aeFixConflicts(sessionId: string, prUrl: string): Promise<void> {
++export async function aeFixConflicts(
++  sessionId: string,
++  prUrl: string,
++): Promise<{ sentAt: number; sessionId: string; title: string | null }> {
+   const data = await postJson("/v1/ae/prs/fix-conflicts", { session_id: sessionId, pr: prUrl });
+   if (typeof data.message !== "string") throw new Error("the server sent no line to send");
+   aeDeliver(sessionId, data.message);
++  return {
++    sentAt: typeof data.sent_at === "number" ? data.sent_at : Date.now() / 1000,
++    sessionId: typeof data.session_id === "string" ? data.session_id : sessionId,
++    title: typeof data.session_title === "string" ? data.session_title : null,
++  };
+ }
+ 
+ /** Undo a replace: the older card opens again and the chat is told, through its queue. */
+diff --git a/web/src/lib/aeWaitingRefresher.test.ts b/web/src/lib/aeWaitingRefresher.test.ts
+index 5db6e04839a78869e07c08747c16c870cded84d9..a26e1e9683bf73315fe516c2ea8aea57aa39ce7f 100644
+--- a/web/src/lib/aeWaitingRefresher.test.ts
++++ b/web/src/lib/aeWaitingRefresher.test.ts
+@@ -35,3 +35,36 @@ describe("the waiting list while a chat works and reads are slow", () => {
+     stop();
+   });
+ });
++
++describe("the waiting list rereads for a chat with only an uncounted item", () => {
++  beforeEach(() => void vi.useFakeTimers());
++  afterEach(() => void vi.useRealTimers());
++
++  it("refetches once when a chat whose only item is a sent fix or a merge changes", async () => {
++    for (const mark of [{ fixing: true }, { merging: true }]) {
++      const qc = new QueryClient();
++      const only = { id: "conflict:o/r#5", kind: "conflict", session_id: "s1", ...mark };
++      qc.setQueryData(
++        AE_WAITING_QUERY_KEY,
++        aeReadWaitingList({ items: [only] as never, counts_by_session: {} }),
++      );
++      const read = vi.fn(async () => aeReadWaitingList({ items: [] }));
++      const stop = new QueryObserver(qc, {
++        queryKey: AE_WAITING_QUERY_KEY,
++        queryFn: read,
++        staleTime: Infinity,
++      }).subscribe(() => {});
++      const refresher = aeWaitingRefresher(qc);
++      refresher.changed(["s1"]);
++      // oxlint-disable-next-line no-await-in-loop -- one case at a time
++      await vi.advanceTimersByTimeAsync(10);
++      expect(read).toHaveBeenCalledTimes(1);
++      refresher.changed(["s2"]); // a chat with nothing listed reads nothing
++      // oxlint-disable-next-line no-await-in-loop -- one case at a time
++      await vi.advanceTimersByTimeAsync(10_000);
++      expect(read).toHaveBeenCalledTimes(1);
++      refresher.dispose();
++      stop();
++    }
++  });
++});
+diff --git a/web/src/lib/aeWaitingRound3.test.ts b/web/src/lib/aeWaitingRound3.test.ts
+index 510f74eaf8d90bde41d434830ac5e6c599b86b63..45331a8062746454e4b4cd2f368be2cc8c39254c 100644
+--- a/web/src/lib/aeWaitingRound3.test.ts
++++ b/web/src/lib/aeWaitingRound3.test.ts
+@@ -8,12 +8,13 @@ import { aeBindWaitingClient } from "@/lib/aeServerQueue";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { aeActionNotSent, aeQueuedSent } from "@/lib/aeQueuedActions";
+ import { type AePrCard, aePrConflicts } from "@/lib/aePrs";
+-import { type AeWaitingItem, aeReplacedBy } from "@/lib/aeWaitingCards";
++import { type AeWaitingItem, aeCountsBySession, aeReplacedBy } from "@/lib/aeWaitingCards";
+ import {
+   aeAnswerItem,
+   aeChatSummary,
+   aeComposerAnswer,
+   aeConflictItemFor,
++  aeInboxItems,
+   aeOwnRowsOnYou,
+   aeFixConflicts,
+   aeRestoreCard,
+@@ -119,6 +120,17 @@ describe("round 3 review fixes", () => {
+     expect(aeOwnRowsOnYou(rows, "s1", family, { plan: false, master: false })).toBe(3);
+     expect(aeOwnRowsOnYou(rows, "s1", family, { plan: false, master: true })).toBe(0);
+   });
++
++  it("leaves a conflict whose fix is sent out of Your move, off the track and out of the count", () => {
++    const conflict = item({ id: "conflict:o/r#5", kind: "conflict", choices: [] });
++    const sent = { ...conflict, fixing: true, fix_sent_at: 1, fix_sent_to: "s1" };
++    const flags = { plan: false, master: false };
++    expect(aeOwnRowsOnYou(aeInboxItems([conflict], null, "s1"), "s1", undefined, flags)).toBe(1);
++    expect(aeInboxItems([sent], null, "s1")).toEqual([]);
++    expect(aeOwnRowsOnYou(aeInboxItems([sent], null, "s1"), "s1", undefined, flags)).toBe(0);
++    expect(aeCountsBySession({ items: [conflict] })).toEqual({ s1: 1 });
++    expect(aeCountsBySession({ items: [sent] })).toEqual({});
++  });
+ });
+ 
+ describe("a chat's line in the grouped inbox", () => {

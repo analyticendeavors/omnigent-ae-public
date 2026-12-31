@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:57:15 -0800
+Subject: [PATCH] [ae-patch] Answer a chat's tracked pull requests from its
+ registry when asked for the list alone
+
+The server asks every active chat once a minute which pull requests it tracks, and the only answer was the whole panel, which runs gh for each of them. The panel route now takes tracked_only and hands it to the runner and to the host: the answer is the registry's list, with no gh, no git, no discovery and no title lookup. A corrupt or busy registry and a missing workspace answer as the full read does. Without the flag nothing changes, and a runner or host that predates it ignores it and answers in full.
+---
+ omnigent/host/connect.py                      |   4 +
+ omnigent/runner/ae_tracked_prs.py             |  29 ++++
+ omnigent/runner/resource_routes.py            |  11 +-
+ .../routes/sessions/routes_resources.py       |  11 +-
+ openapi.json                                  |  11 ++
+ tests/runner/test_ae_tracked_prs.py           | 142 ++++++++++++++++++
+ tests/server/routes/test_session_resources.py |  31 ++++
+ 7 files changed, 234 insertions(+), 5 deletions(-)
+ create mode 100644 omnigent/runner/ae_tracked_prs.py
+ create mode 100644 tests/runner/test_ae_tracked_prs.py
+
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index 8a105879973b71d1396b6afac3f38a7008bd95b6..35a14421daa47228a13e4a1e554a21c8705c5272 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -3759,6 +3759,10 @@ class HostProcess:
+                 exclude=cast("str | None", params.get("exclude")),
+                 limit=_coerce_int(params.get("limit", 500)),
+             )
++        if op == "github_info" and params.get("tracked_only"):
++            from omnigent.runner.ae_tracked_prs import tracked_prs
++
++            return tracked_prs("", session_id=session_id)
+         if op == "github_info":
+             return r.github_info(session_id, cast("str | None", params.get("pr_url")))
+         if op == "github_changes":
+diff --git a/omnigent/runner/ae_tracked_prs.py b/omnigent/runner/ae_tracked_prs.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..85136aa2d39f20208a3a91f32ea4a557e48529c2
+--- /dev/null
++++ b/omnigent/runner/ae_tracked_prs.py
+@@ -0,0 +1,29 @@
++"""The session's tracked pull requests from the registry file alone (``tracked_only``).
++
++A server that only needs to know which pull requests a chat tracks used to load the whole
++panel (:func:`omnigent.runner.pr_resource.pr_info`), which runs ``gh`` for the selected pull
++request and for every stale title. This read runs no ``gh`` and no ``git``, discovers nothing
++and records nothing: the entries, their ``relationship`` and any stored ``title`` are as the
++registry has them. A corrupt or busy registry raises :class:`ValueError`, as in the full read,
++so an unreadable list never looks like an empty one.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from omnigent.runner.session_prs import SessionPrRegistry
++
++
++def tracked_prs(_root: str, *, session_id: str) -> dict[str, Any]:
++    """The tracked list of *session_id*; ``tracked_only`` tells it from a full answer.
++
++    :param _root: Workspace path, unused: the caller has checked that it exists.
++    :raises ValueError: If the registry is corrupt or busy.
++    """
++    return {
++        "object": "session.github.info",
++        "tracked_only": True,
++        "tracking_available": True,
++        "prs": [entry.model_dump() for entry in SessionPrRegistry(session_id).list()],
++    }
+diff --git a/omnigent/runner/resource_routes.py b/omnigent/runner/resource_routes.py
+index 259742eb08f38817068c2ece9508e9080b0c8086..345ce0d4a58ac1ecc7e407c5b93964a0a043f944 100644
+--- a/omnigent/runner/resource_routes.py
++++ b/omnigent/runner/resource_routes.py
+@@ -1304,10 +1304,11 @@ def register_resource_routes(
+         return root
+ 
+     async def _github_call(session_id: str, operation: str, **kwargs: Any) -> JSONResponse:
+-        from omnigent.runner import pr_resource
++        from omnigent.runner import ae_tracked_prs, pr_resource
+ 
+         root = await _github_workspace_root(session_id)
+-        function = getattr(pr_resource, operation)
++        module = ae_tracked_prs if operation == "tracked_prs" else pr_resource
++        function = getattr(module, operation)
+         try:
+             result = await asyncio.to_thread(function, root, session_id=session_id, **kwargs)
+         except ValueError as exc:
+@@ -1315,7 +1316,11 @@ def register_resource_routes(
+         return JSONResponse(status_code=200, content=result)
+ 
+     @app.get("/v1/sessions/{session_id}/resources/github")
+-    async def read_github_info(session_id: str, pr_url: str | None = None) -> JSONResponse:
++    async def read_github_info(
++        session_id: str, pr_url: str | None = None, tracked_only: bool = False
++    ) -> JSONResponse:
++        if tracked_only:
++            return await _github_call(session_id, "tracked_prs")
+         return await _github_call(session_id, "pr_info", pr_url=pr_url)
+ 
+     @app.get("/v1/sessions/{session_id}/resources/github/changes")
+diff --git a/omnigent/server/routes/sessions/routes_resources.py b/omnigent/server/routes/sessions/routes_resources.py
+index cbc10430a44c3976a4ea123025c5fd7f5063e9c1..6fbb5a1eb4b98c5155a13a84aae2736f85cd589a 100644
+--- a/omnigent/server/routes/sessions/routes_resources.py
++++ b/omnigent/server/routes/sessions/routes_resources.py
+@@ -2970,6 +2970,7 @@ def register_resources_routes(
+         request: Request,
+         session_id: str,
+         pr_url: str | None = None,
++        tracked_only: bool = False,
+     ) -> dict[str, Any]:
+         """
+         Return GitHub context (repo, branch, base ref, PR) for a session.
+@@ -2980,15 +2981,21 @@ def register_resources_routes(
+ 
+         :param request: The incoming FastAPI request (for auth).
+         :param session_id: Session/conversation identifier.
++        :param tracked_only: Return only the tracked list (``prs``) from the
++            session's registry, with no ``gh`` or ``git`` call. An older runner
++            or host ignores it and returns the full payload.
+         :returns: The ``session.github.info`` object.
+         """
+         conv = await _validate_session(session_id, request, LEVEL_READ)
++        params = {"pr_url": pr_url} if pr_url else {}
++        if tracked_only:
++            params["tracked_only"] = "true"
+         return await _fs_get_with_host_fallback(
+             session_id,
+             conv,
+             op="github_info",
+-            host_params={"pr_url": pr_url} if pr_url else {},
+-            runner_params={"pr_url": pr_url} if pr_url else None,
++            host_params=params,
++            runner_params=params or None,
+             runner_path=f"/v1/sessions/{session_id}/resources/github",
+         )
+ 
+diff --git a/openapi.json b/openapi.json
+index eaadb5493d880a1c48904ed0a7a5c36ec6a4d8e5..44671a32f0574c85056efba7b18b90d62a300bd8 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -16727,6 +16727,17 @@
+               ],
+               "title": "Pr Url"
+             }
++          },
++          {
++            "description": "Return only the tracked list (`prs`) from the session's registry, with no `gh` or `git` call. An older runner or host ignores it and returns the full payload.",
++            "in": "query",
++            "name": "tracked_only",
++            "required": false,
++            "schema": {
++              "default": false,
++              "title": "Tracked Only",
++              "type": "boolean"
++            }
+           }
+         ],
+         "responses": {
+diff --git a/tests/runner/test_ae_tracked_prs.py b/tests/runner/test_ae_tracked_prs.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d933008d16e99ab00467eff4f03add8315446d7
+--- /dev/null
++++ b/tests/runner/test_ae_tracked_prs.py
+@@ -0,0 +1,142 @@
++"""``tracked_only`` answers from the session's registry: no gh, no git, no write."""
++
++from __future__ import annotations
++
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++
++from omnigent.host.frames import HostFsRequestFrame
++from omnigent.runner import create_runner_app, pr_resource
++from omnigent.runner import github_resource as github
++from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
++from tests.host.test_connect import _cleanup_host, _make_host_process
++from tests.runner.helpers import NullServerClient
++
++PATH = "/v1/sessions/session/resources/github"
++SHORT = {"tracked_only": "true"}
++
++
++def url(number: int) -> str:
++    return f"https://github.com/example/one/pull/{number}"
++
++
++@pytest.fixture
++def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SessionPrRegistry:
++    """130 tracked pull requests whose titles are all due for a new look."""
++    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
++    held = SessionPrRegistry("session")
++    refs = [PullRequestRef.from_url(url(n)) for n in range(1, 131)]
++    held.record(refs[:1], relationship="attached", source="user", timestamp=1)
++    held.record(refs[1:], relationship="created", source="test", timestamp=2)
++    held.update_titles({url(1): "First"}, timestamp=1)
++    return held
++
++
++@pytest.fixture
++def calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
++    """Counts every way the panel reaches gh or git."""
++    seen: list[Any] = []
++
++    def git_output(*args: Any, **_kwargs: Any) -> tuple[int, str]:
++        seen.append(args)
++        return 1, ""
++
++    def count(*args: Any, **_kwargs: Any) -> tuple[int, str, str]:
++        seen.append(args)
++        return 1, "", "not signed in"
++
++    monkeypatch.setattr(github.shutil, "which", lambda _: "/bin/gh")
++    monkeypatch.setattr(github, "_gh", count)
++    monkeypatch.setattr(github, "_git", count)
++    monkeypatch.setattr(pr_resource, "_git_output", git_output)
++    return seen
++
++
++@pytest.fixture
++def host() -> Iterator[Any]:
++    process = _make_host_process()
++    yield process
++    _cleanup_host(process)
++
++
++def runner(root: Path) -> httpx.AsyncClient:
++    app = create_runner_app(
++        runner_workspace=root,
++        server_client=NullServerClient(),  # type: ignore[arg-type]
++    )
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runner")
++
++
++def ask(host: Any, workspace: Path, **params: Any) -> Any:
++    return host._handle_fs_request(
++        HostFsRequestFrame(
++            request_id="r",
++            op="github_info",
++            workspace=str(workspace),
++            session_id="session",
++            params=params,
++        )
++    )
++
++
++async def test_sixty_reads_of_130_pull_requests_run_nothing(
++    tmp_path: Path, registry: SessionPrRegistry, calls: list[Any]
++) -> None:
++    before = registry.path.read_bytes()
++    async with runner(tmp_path) as client:
++        for _ in range(60):
++            response = await client.get(PATH, params=SHORT)
++    assert response.status_code == 200 and calls == []
++    body = response.json()
++    assert body["tracked_only"] is True and len(body["prs"]) == 130
++    by_url = {entry["url"]: entry for entry in body["prs"]}
++    first, second = by_url[url(1)], by_url[url(2)]
++    assert (first["relationship"], first["title"]) == ("attached", "First")
++    assert (second["relationship"], second["title"]) == ("created", None)
++    assert registry.path.read_bytes() == before
++
++
++async def test_without_the_flag_the_panel_still_asks(
++    tmp_path: Path, registry: SessionPrRegistry, calls: list[Any]
++) -> None:
++    async with runner(tmp_path) as client:
++        response = await client.get(PATH)
++    assert response.status_code == 200 and calls
++    assert "tracked_only" not in response.json() and len(response.json()["prs"]) == 130
++
++
++async def test_an_unreadable_registry_is_an_error_never_an_empty_list(
++    tmp_path: Path, registry: SessionPrRegistry, host: Any
++) -> None:
++    registry.path.write_text("{broken")
++    async with runner(tmp_path) as client:
++        full = await client.get(PATH)
++        short = await client.get(PATH, params=SHORT)
++    assert full.status_code == short.status_code == 400
++    offline, offline_short = ask(host, tmp_path), ask(host, tmp_path, **SHORT)
++    assert offline_short.status == "error"
++    assert offline_short.error_status == offline.error_status
++
++
++async def test_a_host_serves_the_list_and_a_missing_workspace_is_a_404(
++    tmp_path: Path, registry: SessionPrRegistry, calls: list[Any], host: Any
++) -> None:
++    result = ask(host, tmp_path, **SHORT)
++    assert result.status == "ok" and len(result.payload["prs"]) == 130
++    assert result.payload["tracked_only"] is True and calls == []
++    for params in ({}, SHORT):
++        gone = ask(host, tmp_path / "gone", **params)
++        assert (gone.status, gone.error_status) == ("error", 404)
++
++
++async def test_a_chat_with_no_registry_tracks_nothing(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[Any]
++) -> None:
++    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
++    async with runner(tmp_path) as client:
++        response = await client.get(PATH, params=SHORT)
++    assert response.json()["prs"] == [] and calls == []
+diff --git a/tests/server/routes/test_session_resources.py b/tests/server/routes/test_session_resources.py
+index 934bd35037beb3193cb41932c4b9f890e537f606..ced32da47bfb23c43ab99e09252cf5822e907d7f 100644
+--- a/tests/server/routes/test_session_resources.py
++++ b/tests/server/routes/test_session_resources.py
+@@ -3050,6 +3050,18 @@ async def test_github_info_proxies_to_runner(client: httpx.AsyncClient) -> None:
+ 
+ 
+ @pytest.mark.asyncio
++async def test_github_info_hands_tracked_only_to_the_runner(client: httpx.AsyncClient) -> None:
++    """The flag travels as a query; without it the runner is asked as before."""
++    fake_runner = _FakeRunnerClient(payload={"object": "session.github.info", "prs": []})
++    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
++    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github"
++
++    assert (await client.get(path, params={"tracked_only": "1"})).status_code == 200
++    assert (await client.get(path)).status_code == 200
++
++    assert fake_runner.get_params == [{"tracked_only": "true"}, None]
++
++
+ async def test_github_changes_proxies_to_runner(client: httpx.AsyncClient) -> None:
+     """GET /resources/github/changes proxies the PR file list to the runner."""
+     fake_runner = _FakeRunnerClient(payload={"object": "list", "data": [], "has_more": False})
+@@ -9306,6 +9318,25 @@ async def test_selected_pr_reaches_offline_host(
+     assert captured["params"]["pr_url"] == url
+ 
+ 
++async def test_tracked_only_reaches_offline_host(
++    offline_env_client: httpx.AsyncClient,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from omnigent.server.routes import _host_filesystem
++
++    asked: list[Any] = []
++
++    async def read(**kwargs: Any) -> dict[str, Any]:
++        asked.append((kwargs["op"], kwargs["params"]))
++        return {"object": "session.github.info", "prs": []}
++
++    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read)
++    path = f"/v1/sessions/{_OFFLINE_SESSION}/resources/github"
++    assert (await offline_env_client.get(path, params={"tracked_only": "1"})).status_code == 200
++    assert (await offline_env_client.get(path)).status_code == 200
++    assert asked == [("github_info", {"tracked_only": "true"}), ("github_info", {})]
++
++
+ async def test_pr_attachment_uses_bound_session_when_runner_offline(
+     offline_env_client: httpx.AsyncClient,
+     monkeypatch: pytest.MonkeyPatch,

@@ -8,19 +8,19 @@ Stock Omnigent's composer sends your prompt to the session and lets you pick its
 
 <p align="center"><img src="../media/composer-suggestions.webp" alt="Prompt suggestions"></p>
 
-When a turn finishes, a short Haiku side call predicts what you will type next, and the composer shows it as grey ghost text over the empty box. Tab fills it in without sending, so you can edit it first; typing anything hides it. It works in Claude sessions on any account and in Codex sessions too. The suggestion stays until your next prompt, so a reload or a second tab still shows it. When the reply offers a phrase to say (Say "draft it" and I'll start), the suggestion is that phrase alone, not the whole offer sentence.
+When a turn finishes, a short Haiku side call predicts what you will type next, and the composer shows it as grey ghost text over the empty box. Tab fills it in without sending, so you can edit it first; typing anything hides it. It works in Claude sessions on any account and in Codex sessions too. The suggestion stays until your next prompt, so a reload or a second tab still shows it. On a server with a data volume it also survives a server restart. It is kept for seven days. When the reply offers a phrase to say (Say "draft it" and I'll start), the suggestion is that phrase alone, not the whole offer sentence.
 
 **Where:** The composer of any idle session, after a turn ends. The chip on the right reads "Tab to use" ("Tap to use" on a phone).<br>
-**Built from:** core patches [`0123`](../../patches/0123-ae-patch-Predict-the-next-prompt-after-each-Claude-t.patch), [`0128`](../../patches/0128-ae-patch-Predict-the-next-prompt-in-every-session-on.patch), [`0183`](../../patches/0183-ae-patch-Keep-the-composer-s-prompt-suggestion-until.patch), [`0436`](../../patches/0436-ae-patch-Suggest-the-offered-phrase-not-the-reply-s-.patch)
+**Built from:** core patches [`0123`](../../patches/0123-ae-patch-Predict-the-next-prompt-after-each-Claude-t.patch), [`0128`](../../patches/0128-ae-patch-Predict-the-next-prompt-in-every-session-on.patch), [`0183`](../../patches/0183-ae-patch-Keep-the-composer-s-prompt-suggestion-until.patch), [`0436`](../../patches/0436-ae-patch-Suggest-the-offered-phrase-not-the-reply-s-.patch), [`0811`](../../patches/0811-ae-patch-Keep-the-composer-s-prompt-suggestion-acros.patch)
 
 ## Ranked alternatives
 
 <p align="center"><img src="../media/composer-alternatives.webp" alt="Ranked alternatives"></p>
 
-The side call offers up to three clearly different guesses, best first. Alt+] and Alt+[ step through them in place, and the counter on the chip (1/3) shows which one you are on. Esc hides them until the next turn.
+The side call offers up to three clearly different guesses, best first. When the reply offers a phrase to say (Say "ship it" to ...), that phrase comes first, on its own. Alt+] and Alt+[ step through them in place, and the counter on the chip (1/3) shows which one you are on. Esc hides them until the next turn.
 
 **Where:** The counter on the suggestion chip, or Alt+] and Alt+[. Settings > Chat lets you rebind the keys.<br>
-**Built from:** core patch [`0132`](../../patches/0132-ae-patch-Offer-up-to-three-ranked-prompt-suggestions.patch)
+**Built from:** core patches [`0132`](../../patches/0132-ae-patch-Offer-up-to-three-ranked-prompt-suggestions.patch), [`0537`](../../patches/0537-ae-patch-Put-the-phrases-a-reply-offers-first-in-the.patch), [`0538`](../../patches/0538-ae-patch-Fix-the-review-findings-on-0537-read-offers.patch), [`0539`](../../patches/0539-ae-patch-Fix-the-fix-check-findings-on-0538-read-off.patch)
 
 ## Model versions and Previous models
 
@@ -28,8 +28,10 @@ The side call offers up to three clearly different guesses, best first. Alt+] an
 
 The host names Claude models by family alone (Opus, Sonnet), so the menu never said which version a pick runs. The fork labels each row with its version (Opus 5.5) and lists the older versions your subscription still serves under Previous models, so you can pin a session to one. When the host's catalog lags a release (Claude Code 2.1.322 still reported Fable 5.1 when Fable 5.2 was already answering), the fork's list of known models replaces the catalog's newest row of that family, so Fable 5.2 is the main row and Fable 5.1 sits under Previous models. When the catalog's row is an alias (`opus`, `fable`), that row stays as it is, labeled with its own version, and a new row for the newer model sits just above it, so picking "Opus 6" starts Opus 6 and not whatever `opus` still maps to. The alias row keeps the catalog's model and label, so if the CLI alias already resolves to the newer model, pick the new row explicitly. A Claude model id the host does not list (`claude-fable-5-2`, for example) reads as its version label (Fable 5.2) on the composer's model chip and on the menu's (current) row, instead of the raw id. A dated or otherwise suffixed id keeps its raw text, so it stays distinct from the base model.
 
+Since 2026-12-17 the menu leads with the newest version of each model family that your account can use, under a short name such as "Opus 5", with the exact model id on hover. Older versions, the one in use included, are under Previous models (More models in a Codex chat).
+
 **Where:** The model chip under the composer, then the Claude Code row. The New session dialog shows the same list.<br>
-**Built from:** core patches [`0108`](../../patches/0108-ae-patch-Show-Claude-model-versions-and-a-Previous-m.patch), [`0339`](../../patches/0339-ae-patch-web-Claude-Fable-5.2-becomes-the-main-Fable.patch), [`0351`](../../patches/0351-ae-patch-web-a-newer-model-gets-its-own-picker-row-n.patch), [`0352`](../../patches/0352-ae-patch-Fix-the-review-findings-on-0351.patch), [`0343`](../../patches/0343-ae-patch-web-an-unlisted-Claude-model-id-reads-as-it.patch), [`0344`](../../patches/0344-ae-patch-web-Fix-the-review-findings-on-0343-a-dated.patch)
+**Built from:** core patches [`0108`](../../patches/0108-ae-patch-Show-Claude-model-versions-and-a-Previous-m.patch), [`0339`](../../patches/0339-ae-patch-web-Claude-Fable-5.2-becomes-the-main-Fable.patch), [`0351`](../../patches/0351-ae-patch-web-a-newer-model-gets-its-own-picker-row-n.patch), [`0352`](../../patches/0352-ae-patch-Fix-the-review-findings-on-0351.patch), [`0343`](../../patches/0343-ae-patch-web-an-unlisted-Claude-model-id-reads-as-it.patch), [`0344`](../../patches/0344-ae-patch-web-Fix-the-review-findings-on-0343-a-dated.patch), [`0781`](../../patches/0781-ae-patch-Show-the-current-version-of-each-model-fami.patch)
 
 ## A one-column model menu
 
@@ -82,6 +84,38 @@ A message you send while the chat is busy waits in the queue above the composer 
 
 **Where:** The queued notes above the composer, after a reload.<br>
 **Built from:** core patches [`0285`](../../patches/0285-ae-patch-Keep-queued-notes-through-a-page-reload.patch), [`0286`](../../patches/0286-ae-patch-Fix-the-review-findings-on-keeping-queued-n.patch), [`0287`](../../patches/0287-ae-patch-Tell-the-user-when-queued-notes-wait-for-si.patch)
+
+**Kept while it is being sent (2026-12-23, patch [`0864`](../../patches/0864-ae-patch-Keep-a-queued-message-until-the-server-has-.patch)):** a note leaves the queue before its send, and a reload before the server answered used to lose it. It now stays stored until the answer. After such a reload it waits for Retry, and the notice says it may have arrived, so look in the chat first; it never sends itself again, because a terminal chat cannot tell a repeat once the first copy is in its transcript. A note a policy refuses while another chat is on screen goes back to its own queue for Retry, with a notice that quotes it; before, it vanished. Both notices stay until you close them (patch [`0865`](../../patches/0865-ae-patch-Say-when-a-queued-message-may-have-arrived-.patch)). A note that was on its way comes back in its own place in the queue (patch [`0867`](../../patches/0867-ae-patch-Keep-a-sent-message-in-its-place-among-the-.patch)).
+
+## Queued messages keep their order
+
+Two messages sent one after the other while a chat is busy arrive in the order you sent them, also when the first is still on its way as the second goes out. A queue in one chat never moves a message of another.
+
+**Where:** The queue above the message box.<br>
+**Built from:** core patches [`0866`](../../patches/0866-ae-patch-Keep-two-queued-messages-sent-one-by-one-in.patch), [`0868`](../../patches/0868-ae-patch-Place-a-sent-message-by-its-own-chat-alone.patch)
+
+## Is this long chat still one task?
+
+A chat that has worked for hours asks once, on a card right above the message box, whether it is still one task. The card names the time worked and shows each ask with how far it is, and offers **Keep going**, **Hand off what is left** and **Park it**. Nothing stops while it waits. The hours, the message count and the off switch are in [Triage and policies](triage-and-policies.md#the-rabbit-hole-check).
+
+**Where:** Above the message box, once per chat.<br>
+**Built from:** core patch [`0785`](../../patches/0785-ae-patch-Ask-whether-a-long-chat-is-still-one-task-o.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
+
+## Pictures inside the chat
+
+A picture an agent names in its message shows in the message, where before it could only send a link. That covers PNG, JPEG, GIF and WebP files in the chat's workspace. Pictures load as you scroll to them, and a picture used twice is read once.
+
+A picture from a web address is never loaded, so opening a chat contacts no outside site. A missing picture, a sleeping host or a file over 10 MB shows its description instead. The text you read inside a question card stays free of pictures; a question brings its pictures on the card itself.
+
+**Where:** Any message in a chat.<br>
+**Built from:** core patches [`0613`](../../patches/0613-ae-patch-Show-local-and-raster-data-images-inline-in.patch), [`0614`](../../patches/0614-ae-patch-Read-inline-chat-images-without-waking-the-.patch), [`0615`](../../patches/0615-ae-patch-Load-inline-chat-images-near-the-viewport-a.patch), [`0616`](../../patches/0616-ae-patch-Keep-question-card-readings-image-free-with.patch)
+
+## A Go to bottom button you can see
+
+When you scroll up in a chat, a round Go to bottom button appears just above the composer and jumps straight back to the newest message. Stock Omnigent draws it as a faint outline in the page's own colour, half faded by the chat's bottom edge, so on a dark chat it is close to invisible. The fork fills it in the inverse of the page: a near-white circle with a dark arrow on a dark chat, a dark circle with a light arrow on a light chat, 38 px across with a soft shadow, sitting just clear of the fade. Hover keeps it solid, keyboard focus shows a ring around it, and screen readers and the tooltip call it "Go to bottom".
+
+**Where:** Any chat, scrolled up from the bottom.<br>
+**Built from:** core patch [`0672`](../../patches/0672-ae-patch-Make-the-chat-s-Go-to-bottom-button-a-fille.patch)
 
 ## Speak replies
 

@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:01:51 -0800
+Subject: [PATCH] [ae-patch] Tighten the SharePoint video file check
+
+The first check admitted more than a video file: percent-encoded controls and separators, semicolons, double slashes and .aspx path-info before an .mp4 tail. The path is now limited to a fixed character set and valid escapes, refuses those shapes, and counts 1 to 1,500 characters like the server.
+---
+ ...useExtensionHostServices.aeGithub.test.tsx | 10 ++++
+ web/src/lib/aeExternalUrls.test.ts            | 29 ++++++++++-
+ web/src/lib/aeExternalUrls.ts                 | 50 +++++++++++++------
+ 3 files changed, 72 insertions(+), 17 deletions(-)
+
+diff --git a/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx b/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
+index ca76e4d8e3329ec496c3a91e5a7eb47949d34ab3..e36fffa812bca18c0d592231b5491aff83538230 100644
+--- a/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
++++ b/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
+@@ -246,6 +246,16 @@ describe("navigation.openExternal and a SharePoint video file", () => {
+     expect(open).toHaveBeenCalledWith(url, "_blank");
+   });
+ 
++  it("refuses a SharePoint page with an .mp4 path-info tail", async () => {
++    await expect(
++      openExternal()?.(
++        { url: "https://contoso.sharepoint.com/sites/team/SitePages/Home.aspx/x.mp4" },
++        signal(),
++      ),
++    ).rejects.toMatchObject({ code: "PermissionDenied" });
++    expect(open).not.toHaveBeenCalled();
++  });
++
+   it("refuses a SharePoint link that is not a video file", async () => {
+     await expect(
+       openExternal()?.(
+diff --git a/web/src/lib/aeExternalUrls.test.ts b/web/src/lib/aeExternalUrls.test.ts
+index 1e9e3aabace8d33ffb746ceddd637d810b45f8fb..bfa3b0b90183de58c9d3aa40c9c0cd5987d0c857 100644
+--- a/web/src/lib/aeExternalUrls.test.ts
++++ b/web/src/lib/aeExternalUrls.test.ts
+@@ -310,6 +310,7 @@ describe("isAeSharepointFileUrl", () => {
+     "https://contoso.sharepoint.com/sites/team/Shared%20Documents/clips/My%20Short%20(Pat)%20v2.mp4",
+     "https://contoso-my.sharepoint.com/personal/pat_example_com/Documents/Videos/My%20Short%20(Pat).mp4",
+     "https://contoso.sharepoint.com/sites/team/Shared%20Documents/clip.MP4",
++    "https://contoso.sharepoint.com/sites/t/a%28b%29%20c.mp4",
+   ])("accepts %s", (url) => {
+     expect(isAeSharepointFileUrl(url)).toBe(true);
+   });
+@@ -331,13 +332,37 @@ describe("isAeSharepointFileUrl", () => {
+     ["no path", "https://contoso.sharepoint.com"],
+     ["a raw space", "https://contoso.sharepoint.com/sites/t/My Short.mp4"],
+     ["a dot segment", "https://contoso.sharepoint.com/sites/t/../a.mp4"],
+-    ["a path over 1,500 characters", `https://contoso.sharepoint.com/${"a".repeat(1497)}.mp4`],
++    ["a control escape", "https://contoso.sharepoint.com/a%00.mp4"],
++    ["a bad escape", "https://contoso.sharepoint.com/a%zz.mp4"],
++    ["an encoded slash", "https://contoso.sharepoint.com/a%2Fb.mp4"],
++    ["an encoded backslash", "https://contoso.sharepoint.com/a%5Cb.mp4"],
++    ["an encoded question mark", "https://contoso.sharepoint.com/a.aspx%3Fx=.mp4"],
++    ["an encoded hash", "https://contoso.sharepoint.com/a%23.mp4"],
++    ["a double encoding", "https://contoso.sharepoint.com/a%25.mp4"],
++    ["a semicolon", "https://contoso.sharepoint.com/a;b.mp4"],
++    ["a page then a semicolon", "https://contoso.sharepoint.com/p.aspx;.mp4"],
++    ["a double slash", "https://contoso.sharepoint.com//evil.example/a.mp4"],
++    ["aspx path-info", "https://contoso.sharepoint.com/sites/x/SitePages/Home.aspx/x.mp4"],
++    ["ashx path-info", "https://contoso.sharepoint.com/h.ASHX/x.mp4"],
++    ["encoded aspx path-info", "https://contoso.sharepoint.com/h%2Easpx/x.mp4"],
++    ["a query that ends in .mp4", "https://contoso.sharepoint.com/a?x=.mp4"],
++    ["a fragment that ends in .mp4", "https://contoso.sharepoint.com/a#.mp4"],
++    ["a backslash", "https://contoso.sharepoint.com/a\\b.mp4"],
++    ["an encoded dot segment", "https://contoso.sharepoint.com/sites/t/%2e%2e/a.mp4"],
++    ["an upper-case host", "https://Contoso.sharepoint.com/a.mp4"],
++    ["a leading hyphen", "https://-contoso.sharepoint.com/a.mp4"],
++    ["a trailing hyphen", "https://contoso-.sharepoint.com/a.mp4"],
++    ["xn-- on a -my host", "https://xn--contoso-my.sharepoint.com/a.mp4"],
++    ["a trailing-dot host", "https://contoso.sharepoint.com./a.mp4"],
++    ["a caret", "https://contoso.sharepoint.com/a^b.mp4"],
++    ["a double quote", 'https://contoso.sharepoint.com/a"b.mp4'],
++    ["a path of 1,501 characters", `https://contoso.sharepoint.com/${"a".repeat(1497)}.mp4`],
+   ])("refuses %s", (_name, url) => {
+     expect(isAeSharepointFileUrl(url)).toBe(false);
+   });
+ 
+   it("accepts a path of exactly 1,500 characters", () => {
+-    expect(isAeSharepointFileUrl(`https://contoso.sharepoint.com/${"a".repeat(1495)}.mp4`)).toBe(
++    expect(isAeSharepointFileUrl(`https://contoso.sharepoint.com/${"a".repeat(1496)}.mp4`)).toBe(
+       true,
+     );
+   });
+diff --git a/web/src/lib/aeExternalUrls.ts b/web/src/lib/aeExternalUrls.ts
+index 4670492bdf649d37632da6738ac9e4e7888a0b94..5c3511f2d1a1522601981bee2c13d15720b099ff 100644
+--- a/web/src/lib/aeExternalUrls.ts
++++ b/web/src/lib/aeExternalUrls.ts
+@@ -209,28 +209,48 @@ export function isAeYoutubePostsUrl(url: unknown): url is string {
+ // the button could only fall back to "Copy link". One shape is admitted: a link
+ // to an .mp4 file on a one-label SharePoint host, `<label>.sharepoint.com` or
+ // the personal-site form `<label>-my.sharepoint.com` (the same label rule
+-// covers both). It is https with no userinfo, port, query or fragment, and a
+-// punycode label (xn--) is refused so a lookalike tenant cannot show in the
+-// address bar as Unicode. The path is printable ASCII with no space (percent
+-// escapes as the browser writes them, parentheses allowed), at most 1,500
+-// characters, and must end in .mp4 in any letter case, so the button only ever
+-// opens a video file and any other SharePoint page stays refused. The worst an
+-// extension can do with it is open a video file link in a new tab; SharePoint
+-// asks the signed-in person to sign in, and shows nothing otherwise.
+-const SHAREPOINT_FILE_LINK =
+-  /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sharepoint\.com(\/[!-~]{0,1499})$/;
++// covers both; lower-case only). It is https with no userinfo, port, query or
++// fragment, and a punycode label (xn--) is refused so a lookalike tenant cannot
++// show in the address bar as Unicode. The path is `/` and then 1 to 1,500
++// characters (the server's own limit) of letters, digits and
++// `. _ ~ - ! $ & ' ( ) * + , = : @ /`, plus `%XX` escapes (two hex digits). It
++// must end in .mp4 in any letter case. Refused: any `%` without two hex digits;
++// an escape for a control character (`%00` to `%1F`, `%7F`), `/`, `\`, `?`, `#`,
++// `;` or `%` itself (so nothing hides a separator or double-encodes); `;` and
++// `//` anywhere; and path-info, a segment before the last ending in `.aspx`,
++// `.ashx`, `.asmx` or `.svc` (a page that would run with `x.mp4` as its tail).
++// The browser must also read the string back as the same URL. So the button
++// only ever opens a video file and any other SharePoint page stays refused. The
++// worst an extension can do with it is open a video file link in a new tab;
++// SharePoint asks the signed-in person to sign in, and shows nothing otherwise.
++const SHAREPOINT_HOST = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.sharepoint\.com\//;
++const SHAREPOINT_PATH = /^(?:[A-Za-z0-9._~!$&'()*+,=:@/-]|%[0-9A-Fa-f]{2})+$/;
++const SHAREPOINT_PATH_MAX = 1500;
++const SHAREPOINT_BAD_ESCAPES = new Set([0x2f, 0x5c, 0x3f, 0x23, 0x3b, 0x25]);
++const SHAREPOINT_PAGE_SEGMENT = /\.(?:aspx|ashx|asmx|svc)$/i;
+ 
+ /**
+  * True for `https://<label>.sharepoint.com/<path>` and
+  * `https://<label>-my.sharepoint.com/<path>` where the path ends in `.mp4`, and
+- * nothing else (no query, fragment, port, userinfo, or other file type).
++ * nothing else (no query, fragment, port, userinfo, other file type, or
++ * encoded separator).
+  */
+ export function isAeSharepointFileUrl(url: unknown): url is string {
+   if (typeof url !== "string") return false;
+-  const match = SHAREPOINT_FILE_LINK.exec(url);
+-  if (!match || url.startsWith("https://xn--")) return false;
+-  const path = match[1];
+-  if (/[?#]/.test(path) || !/\.mp4$/i.test(path)) return false;
++  const host = SHAREPOINT_HOST.exec(url);
++  if (!host || url.startsWith("https://xn--")) return false;
++  const path = url.slice(host[0].length - 1); // starts with the slash
++  if (path.length < 2 || path.length > SHAREPOINT_PATH_MAX + 1) return false;
++  if (!SHAREPOINT_PATH.test(path) || path.includes("//") || !/\.mp4$/i.test(path)) return false;
++  for (const [, hex] of path.matchAll(/%([0-9A-Fa-f]{2})/g)) {
++    const code = parseInt(hex, 16);
++    if (code < 0x20 || code === 0x7f || SHAREPOINT_BAD_ESCAPES.has(code)) return false;
++  }
++  const segments = path.split("/");
++  segments.pop();
++  const decode = (s: string) =>
++    s.replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
++  if (segments.some((seg) => SHAREPOINT_PAGE_SEGMENT.test(decode(seg)))) return false;
+   // The browser must read the string as the same URL, character for character.
+   try {
+     return new URL(url).href === url;

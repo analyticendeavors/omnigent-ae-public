@@ -148,7 +148,7 @@ async def find_tasks(http: httpx.AsyncClient, owner: str = "local") -> list[dict
         row
         for row in response.json().get("scheduled_tasks") or []
         if isinstance(row, dict)
-        and row.get("name") == TASK_NAME
+        and schedules.name_key(row.get("name")) == schedules.name_key(TASK_NAME)
         and (not row.get("owner_user_id") or row.get("owner_user_id") == owner)
     ]
     return sorted(rows, key=lambda r: str(r.get("created_at") or ""))
@@ -360,6 +360,48 @@ def _clean(text: Any, limit: int) -> str:
     return _CONTROL.sub(" ", str(text)).strip()[:limit]
 
 
+def _by_reviewer_kind(runs: list[dict[str, Any]]) -> tuple[int, int, dict[str, Any]]:
+    """``(rounds, rounds with per-reviewer tokens, cost per fixed finding by reviewer kind)``.
+
+    Only reviewers with tokens count, and rounds flagged ``mismatch`` (reviewers claimed more
+    fixes than the round) are left out. Cost and tokens are kept apart: ``usd_per_fixed`` uses
+    only reviewers that have a cost and their own fixed findings, so an unpriced reviewer never
+    reads as $0. Either ratio is ``None`` when its fixed count is 0 or nothing was priced.
+    Tokens leave out cache reads, so compare kinds by ``usd_per_fixed`` (2026-12-11)."""
+    rounds = with_tokens = 0
+    kinds: dict[str, dict[str, float]] = {}
+    for run in runs:
+        for rnd in run.get("review_rounds") or []:
+            rounds += 1
+            counted = [d for d in rnd["reviewers"] if isinstance(d.get("tokens"), (int, float))]
+            with_tokens += bool(counted)
+            if rnd["mismatch"]:
+                continue
+            for d in counted:
+                k = kinds.setdefault(
+                    str(d.get("kind")),
+                    {"tokens": 0.0, "fixed": 0, "usd": 0.0, "priced": 0, "fixed_priced": 0},
+                )
+                fixed = d["findings_fixed"] if isinstance(d.get("findings_fixed"), int) else 0
+                k["tokens"] += d["tokens"]
+                k["fixed"] += fixed
+                if isinstance(d.get("cost_usd"), (int, float)):
+                    k["usd"] += d["cost_usd"]
+                    k["priced"] += 1
+                    k["fixed_priced"] += fixed
+    by_kind = {
+        kind: {
+            "fixed": int(k["fixed"]),
+            "tokens_per_fixed": round(k["tokens"] / k["fixed"]) if k["fixed"] else None,
+            "usd_per_fixed": round(k["usd"] / k["fixed_priced"], 4)
+            if k["priced"] and k["fixed_priced"]
+            else None,
+        }
+        for kind, k in sorted(kinds.items())
+    }
+    return rounds, with_tokens, by_kind
+
+
 def _preset_aggregate(owner: str, pid: str, runs: list[dict[str, Any]]) -> dict[str, Any]:
     """One owner's one preset's compact stats over *runs* (already scoped to the window).
 
@@ -378,6 +420,7 @@ def _preset_aggregate(owner: str, pid: str, runs: list[dict[str, Any]]) -> dict[
     for r in runs:
         for role in r.get("hung_roles") or []:
             hangs[role] = hangs.get(role, 0) + 1
+    rounds, with_tokens, by_kind = _by_reviewer_kind(runs)
     return {
         "owner": owner,
         "id": pid,
@@ -391,6 +434,9 @@ def _preset_aggregate(owner: str, pid: str, runs: list[dict[str, Any]]) -> dict[
         "review_findings": sum(r.get("review_findings") or 0 for r in runs),
         "review_fixed": sum(r.get("review_fixed") or 0 for r in runs),
         "reviews_reported": sum(1 for r in runs if r.get("review_reported")),
+        "review_rounds": rounds,
+        "review_rounds_with_tokens": with_tokens,
+        "cost_per_fixed_finding_by_reviewer_kind": by_kind,
     }
 
 

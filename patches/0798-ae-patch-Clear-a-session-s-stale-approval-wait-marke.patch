@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:34:16 -0800
+Subject: [PATCH] [ae-patch] Clear a session's stale approval-wait markers when
+ a fresh Claude launches
+
+---
+ omnigent/harnesses/claude_native/bridge.py    | 34 +++++++++++++++++++
+ omnigent/runner/native/orchestration.py       |  6 ++++
+ .../test_claude_native_bridge.py              | 16 +++++++++
+ .../test_claude_native_pending_prompt.py      | 25 ++++++++++++++
+ 4 files changed, 81 insertions(+)
+
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 292924e950fce9610d56691cdfc9149cb00a1cd6..08df72b19c720b220908b24a1994175b8e85dcff 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -1598,6 +1598,36 @@ def clear_approval_wait_marker(marker: Path) -> None:
+         marker.unlink(missing_ok=True)
+ 
+ 
++def clear_session_approval_wait_markers(session_id: str, *, bridge_dir: Path | None = None) -> int:
++    """
++    Remove every approval-wait marker for one session.
++
++    Called when a fresh Claude is about to launch for the session: no Claude of
++    this session is alive under the runner then, so a marker left by a hook
++    that died with the old terminal (a host restart) cannot be live. Left in
++    place it reads as a parked permission prompt for up to
++    :data:`APPROVAL_WAIT_ORPHAN_GRACE_S` and refuses the resume message.
++
++    :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
++    :param bridge_dir: Derive the marker root from this bridge, matching the
++        hook writer and :func:`approval_wait_is_fresh`.
++    :returns: Number of markers removed.
++    """
++    root = bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME if bridge_dir else _APPROVAL_WAIT_ROOT
++    try:
++        markers = list(root.glob(f"{_approval_wait_digest(session_id)}.*.wait"))
++    except OSError:
++        return 0
++    removed = 0
++    for marker in markers:
++        try:
++            marker.unlink()
++        except OSError:
++            continue
++        removed += 1
++    return removed
++
++
+ def approval_wait_is_fresh(session_id: str, *, bridge_dir: Path | None = None) -> bool:
+     """
+     Whether a permission hook is parked on this session's verdict right now.
+@@ -1654,7 +1684,11 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
+     stop = threading.Event()
+ 
+     def _refresh() -> None:
++        # Refresh only a marker that still exists: one removed on purpose (a
++        # fresh Claude launch clears the session's markers) must stay gone.
+         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
++            if not marker.exists():
++                return
+             touch_approval_wait_marker(marker)
+ 
+     touch_approval_wait_marker(marker)
+diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
+index 468b3f25c7b1a2aa3d60a22a941c6c56b4d4b640..d946e3d6d77b23858aac485bce36b256014f7a61 100644
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -9169,6 +9169,12 @@ async def _auto_create_claude_terminal(
+         if cancelled is not None:
+             raise cancelled from seed_error
+         raise
++    # No Claude of this session is alive under this runner, so a marker left by a
++    # hook that died with the old terminal (a host restart) is stale: drop it
++    # before the resume message meets it as a pending prompt.
++    from omnigent.harnesses.claude_native.bridge import clear_session_approval_wait_markers
++
++    await asyncio.to_thread(clear_session_approval_wait_markers, session_id, bridge_dir=bridge_dir)
+     _logger.info(
+         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
+         "env_keys=%s cwd=%s scrollback=%d",
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index de7fb99e314692722b00c5e4c5345d656050e483..e5f3a418d70729ee65dcf81b79bfaff6dc0286df 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -13184,6 +13184,22 @@ def test_hold_approval_wait_marker_refreshes_until_released(
+     assert len(touches) == settled, "the refresher must stop when the block exits"
+ 
+ 
++def test_hold_approval_wait_marker_refresh_does_not_recreate_a_removed_marker(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A marker removed while the hook is held stays gone across refresh ticks."""
++    monkeypatch.setattr(claude_native_bridge, "APPROVAL_WAIT_MARKER_REFRESH_S", 0.02)
++    marker = tmp_path / "approval-waits" / "digest.1234.wait"
++    marker.parent.mkdir()
++
++    with claude_native_bridge.hold_approval_wait_marker(marker):
++        assert marker.exists()
++        marker.unlink()
++        time.sleep(0.15)
++        assert not marker.exists()
++
++
+ def test_augment_claude_args_registers_the_mcp_elicitation_hook_only_with_a_server(
+     tmp_path: Path,
+ ) -> None:
+diff --git a/tests/harnesses/claude_native/test_claude_native_pending_prompt.py b/tests/harnesses/claude_native/test_claude_native_pending_prompt.py
+index 06b8e0bb55f02ab2c4822bdd38ac363f6cb89985..f4ab4d6e2d96cc555279c2e7c1d2f1d304d526ea 100644
+--- a/tests/harnesses/claude_native/test_claude_native_pending_prompt.py
++++ b/tests/harnesses/claude_native/test_claude_native_pending_prompt.py
+@@ -64,6 +64,31 @@ def test_live_hook_protects_a_prompt_even_during_a_torn_capture(
+     assert not bridge.has_pending_user_prompt(native_bridge)
+ 
+ 
++def test_launch_clear_drops_a_dead_hooks_marker_that_still_blocks_delivery(
++    native_bridge: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A marker left by a hook killed with the old terminal blocks until the launch clears it."""
++    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: "")
++    marker = _park_hook(native_bridge)
++    assert bridge.has_pending_user_prompt(native_bridge)
++    assert (
++        bridge.clear_session_approval_wait_markers("session-question", bridge_dir=native_bridge)
++        == 1
++    )
++    assert not marker.exists()
++    assert not bridge.has_pending_user_prompt(native_bridge)
++
++
++def test_launch_clear_leaves_another_sessions_markers_alone(native_bridge: Path) -> None:
++    """Only the named session's markers go."""
++    mine = _park_hook(native_bridge)
++    other = bridge.approval_wait_marker_path("session-other", bridge_dir=native_bridge)
++    bridge.touch_approval_wait_marker(other)
++    bridge.clear_session_approval_wait_markers("session-question", bridge_dir=native_bridge)
++    assert not mine.exists()
++    assert other.exists()
++
++
+ @pytest.mark.parametrize(
+     "pane",
+     [

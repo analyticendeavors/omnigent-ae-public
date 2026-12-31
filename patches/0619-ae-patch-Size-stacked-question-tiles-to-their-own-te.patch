@@ -1,0 +1,830 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 19:53:42 -0800
+Subject: [PATCH] [ae-patch] Size stacked question tiles to their own text and
+ keep Details on the title line
+
+Stacked choice tiles are only as tall as their own text; tiles side by side in
+a row still match. The Recommended pill and the Details toggle move onto the
+title line, a long description with no line break is clamped to two lines with
+Details shown only when the text is cut, and tap-to-send tiles get the same
+clamp with the toggle as a sibling of the send button.
+---
+ .../components/blocks/AeActionTile.test.tsx   |  97 ++++++++--
+ web/src/components/blocks/AeActionTile.tsx    | 140 +++++++++------
+ .../blocks/AeChoiceButtons.test.tsx           |   4 +-
+ .../components/blocks/AeOptionTile.test.tsx   | 165 +++++++++++-------
+ web/src/components/blocks/AeOptionTile.tsx    | 123 +++++++------
+ .../blocks/AskUserQuestionForm.stories.tsx    |  36 ++++
+ .../components/blocks/AskUserQuestionForm.tsx |   1 -
+ web/src/hooks/useAeSummaryClamp.ts            |  29 +++
+ 8 files changed, 403 insertions(+), 192 deletions(-)
+ create mode 100644 web/src/hooks/useAeSummaryClamp.ts
+
+diff --git a/web/src/components/blocks/AeActionTile.test.tsx b/web/src/components/blocks/AeActionTile.test.tsx
+index 0f9a976c1676080433ef5fe17ab1db7077af6152..90ebacad587d70c488b1417c1e3a691deba92f3e 100644
+--- a/web/src/components/blocks/AeActionTile.test.tsx
++++ b/web/src/components/blocks/AeActionTile.test.tsx
+@@ -1,5 +1,5 @@
+-import { fireEvent, render, screen } from "@testing-library/react";
+-import { describe, expect, it, vi } from "vitest";
++import { fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { AeActionTile } from "./AeActionTile";
+ 
+ describe("AeActionTile", () => {
+@@ -20,20 +20,17 @@ describe("AeActionTile", () => {
+     expect(onClick).toHaveBeenCalledOnce();
+   });
+ 
+-  it("with tagBelow puts the tag under the summary and keeps the name", () => {
++  it("puts the Recommended pill on the title line after the name, with no footer row", () => {
+     render(
+-      <AeActionTile
+-        index={1}
+-        label="Ship it (Recommended)"
+-        description="Now."
+-        tagBelow
+-        onClick={vi.fn()}
+-      />,
++      <AeActionTile index={1} label="Ship it (Recommended)" description="Now." onClick={vi.fn()} />,
+     );
+-    const summary = screen.getByText("Now.");
++    const name = screen.getByText("Ship it");
+     const tag = screen.getByText("Recommended");
+-    expect(summary.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+-    expect(screen.getByText("Ship it").textContent).toBe("Ship it");
++    const titleLine = name.parentElement!;
++    expect(titleLine.contains(tag)).toBe(true);
++    expect(name.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(screen.getByText("Now.").parentElement!.children).toHaveLength(2);
++    expect(titleLine.parentElement!.children).toHaveLength(2);
+   });
+ 
+   it("draws a plain label whole, with its description announced", () => {
+@@ -105,3 +102,77 @@ describe("AeActionTile key hint", () => {
+     expect(cls).not.toContain("px-3");
+   });
+ });
++
++describe("AeActionTile long description", () => {
++  const LONG = "word ".repeat(80).trim();
++  const size = (scroll: number, client: number) => {
++    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(scroll);
++    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(client);
++  };
++  afterEach(() => vi.restoreAllMocks());
++
++  it("clamps to two lines and offers Details, a sibling of the send button, when cut", () => {
++    size(120, 40);
++    const onClick = vi.fn();
++    render(
++      <AeActionTile
++        index={1}
++        label="Ship it"
++        ariaLabel="Ship it"
++        description={LONG}
++        onClick={onClick}
++      />,
++    );
++    const desc = screen.getByText(LONG);
++    expect(desc.className).toContain("line-clamp-2");
++    const toggle = screen.getByTestId("ask-user-question-option-details-toggle");
++    const send = screen.getByRole("button", { name: "Ship it" });
++    expect(send.contains(toggle)).toBe(false);
++    expect(toggle.getAttribute("aria-controls")).toBe(desc.id);
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    // The 44px toggle box (top-0, min-h-11) ends at or above the summary, which starts below a 38px title row plus padding.
++    expect(toggle.className).toContain("top-0");
++    expect(toggle.className).toContain("min-h-11");
++    fireEvent.click(toggle);
++    expect(onClick).not.toHaveBeenCalled();
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(desc.className).not.toContain("line-clamp-2");
++    fireEvent.click(toggle);
++    expect(desc.className).toContain("line-clamp-2");
++    expect(onClick).not.toHaveBeenCalled();
++    fireEvent.click(send);
++    expect(onClick).toHaveBeenCalledOnce();
++  });
++
++  it("offers no Details when the text fits", () => {
++    size(40, 40);
++    render(<AeActionTile index={1} label="Ship it" description="Short." onClick={vi.fn()} />);
++    expect(screen.queryByTestId("ask-user-question-option-details-toggle")).toBeNull();
++  });
++});
++
++describe("AeActionTile fonts", () => {
++  afterEach(() => vi.restoreAllMocks());
++
++  it("measures again once document.fonts.ready resolves, not after unmount", async () => {
++    let ready!: () => void;
++    const fonts = { ready: new Promise<void>((r) => {
++        ready = r;
++      }) };
++    Object.defineProperty(document, "fonts", { value: fonts, configurable: true });
++    let scroll = 40;
++    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => scroll);
++    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(40);
++    const { unmount } = render(
++      <AeActionTile index={1} label="Ship it" description="Text." onClick={vi.fn()} />,
++    );
++    expect(screen.queryByTestId("ask-user-question-option-details-toggle")).toBeNull();
++    scroll = 120;
++    ready();
++    await waitFor(() =>
++      expect(screen.getByTestId("ask-user-question-option-details-toggle")).toBeDefined(),
++    );
++    unmount();
++    Reflect.deleteProperty(document, "fonts");
++  });
++});
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index 839dca1b0bec3f9dee3a91b593202f95b4fa7a10..4f1ef47f01dcf4a96ae956b0b4accdece32f24bf 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -1,7 +1,12 @@
+ // A one-tap choice tile (omnigent-ae, 2026-12-01): looks like `AeOptionTile`, but it is a
+ // button that sends its answer at once. Used by choice cards and the plan card.
++// 2026-12-03: a long description is clamped to two lines, with a Details toggle only when the
++// text is really cut. The toggle is a sibling of the send button (no nested interactive
++// elements), so it never sends; the rest of the tile does.
+ 
+-import { useId } from "react";
++import { ChevronDownIcon } from "lucide-react";
++import { useId, useState } from "react";
++import { useAeSummaryClamp } from "@/hooks/useAeSummaryClamp";
+ import { useOmnigentAnalytics } from "@/lib/analytics";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+ import { AE_KEY_CHIP, AE_TILE_BASE } from "@/lib/aeTile";
+@@ -24,8 +29,6 @@ interface AeActionTileProps {
+   pressed?: boolean;
+   /** The button's accessible name when the visible text would also read out the summary. */
+   ariaLabel?: string;
+-  /** Draw the Recommended tag in a bottom row of the tile (a question form's tiles), not beside the name. */
+-  tagBelow?: boolean;
+   /** A question form's tile: shows its number key in the top-right corner (desktop) and announces it. */
+   keyHint?: number;
+ }
+@@ -42,7 +45,6 @@ export function AeActionTile({
+   plainLabel,
+   pressed,
+   ariaLabel,
+-  tagBelow,
+   keyHint,
+ }: AeActionTileProps) {
+   const { trackClick } = useOmnigentAnalytics();
+@@ -50,71 +52,95 @@ export function AeActionTile({
+   const { text, recommended } = plainLabel
+     ? { text: label, recommended: false }
+     : aeOptionLabel(label);
++  const [open, setOpen] = useState(false);
++  const { ref: descRef, cut } = useAeSummaryClamp(!!description, open, description);
+   return (
+-    <button
+-      type="button"
+-      disabled={disabled}
+-      aria-disabled={pressed ? true : undefined}
+-      onClick={() => {
+-        if (pressed) return;
+-        if (componentId) trackClick(componentId, "button");
+-        onClick();
+-      }}
+-      title={title}
+-      aria-label={ariaLabel ?? title}
+-      aria-describedby={description ? descId : undefined}
+-      aria-keyshortcuts={keyHint ? String(keyHint) : undefined}
+-      data-ae-choice-index={index}
+-      data-recommended={recommended ? "true" : "false"}
+-      data-component-id={componentId}
+-      data-testid={testId}
+-      className={cn(
+-        AE_TILE_BASE,
+-        "relative px-2.5 py-1.5",
+-        "text-left disabled:cursor-not-allowed disabled:opacity-60",
+-        pressed && "cursor-not-allowed border-primary bg-primary/5 ring-1 ring-primary",
+-      )}
+-    >
+-      <span
++    <div className="relative flex min-w-0">
++      <button
++        type="button"
++        disabled={disabled}
++        aria-disabled={pressed ? true : undefined}
++        onClick={() => {
++          if (pressed) return;
++          if (componentId) trackClick(componentId, "button");
++          onClick();
++        }}
++        title={title}
++        aria-label={ariaLabel ?? title}
++        aria-describedby={description ? descId : undefined}
++        aria-keyshortcuts={keyHint ? String(keyHint) : undefined}
++        data-ae-choice-index={index}
++        data-recommended={recommended ? "true" : "false"}
++        data-component-id={componentId}
++        data-testid={testId}
+         className={cn(
+-          "flex min-w-0 flex-col items-start [overflow-wrap:anywhere]",
+-          (tagBelow || keyHint) && "flex-1 self-stretch",
+-          keyHint && "@md/askq:[@media(pointer:fine)]:pr-7",
++          AE_TILE_BASE,
++          "relative flex-1 px-2.5 py-1.5",
++          "text-left disabled:cursor-not-allowed disabled:opacity-60",
++          pressed && "cursor-not-allowed border-primary bg-primary/5 ring-1 ring-primary",
+         )}
+       >
+-        <span className="flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
+-          <span className="min-w-0 leading-snug font-medium">{text}</span>
+-          {recommended && !tagBelow && (
+-            <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
+-              Recommended
+-            </span>
++        <span
++          className={cn(
++            "flex min-w-0 flex-col items-start [overflow-wrap:anywhere]",
++            keyHint && "flex-1 self-stretch",
++            keyHint && "@md/askq:[@media(pointer:fine)]:pr-7",
+           )}
+-        </span>
+-        {description && (
+-          <span id={descId} className="text-[13px] leading-snug text-muted-foreground">
+-            {description}
+-          </span>
+-        )}
+-        {recommended && tagBelow && (
++        >
+           <span
+             className={cn(
+-              "mt-auto flex min-h-8 items-center justify-between gap-2 pt-1 self-stretch",
++              "flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]",
++              // Room on this line for the Details toggle (and the key chip beside it).
++              cut && "min-h-[38px] pr-[5.25rem]",
++              cut && keyHint && "@md/askq:[@media(pointer:fine)]:pr-[7.5rem]",
+             )}
+           >
+-            <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
+-              Recommended
+-            </span>
++            <span className="min-w-0 leading-snug font-medium">{text}</span>
++            {recommended && (
++              <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
++                Recommended
++              </span>
++            )}
+           </span>
++          {description && (
++            <span
++              id={descId}
++              ref={descRef}
++              className={cn(
++                "text-[13px] leading-snug text-muted-foreground",
++                !open && "line-clamp-2",
++              )}
++            >
++              {description}
++            </span>
++          )}
++        </span>
++        {keyHint && (
++          <kbd
++            aria-hidden="true"
++            className={cn(AE_KEY_CHIP, "pointer-events-none absolute top-1.5 right-2.5")}
++          >
++            {keyHint}
++          </kbd>
+         )}
+-      </span>
+-      {keyHint && (
+-        <kbd
+-          aria-hidden="true"
+-          className={cn(AE_KEY_CHIP, "pointer-events-none absolute top-1.5 right-2.5")}
++      </button>
++      {cut && (
++        <button
++          type="button"
++          aria-expanded={open}
++          aria-controls={descId}
++          aria-label={`Details for ${text}`}
++          data-testid="ask-user-question-option-details-toggle"
++          onClick={() => setOpen((was) => !was)}
++          className={cn(
++            "absolute top-0 right-1 flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
++            keyHint && "@md/askq:[@media(pointer:fine)]:right-9",
++          )}
+         >
+-          {keyHint}
+-        </kbd>
++          Details
++          <ChevronDownIcon className={cn("size-4 transition-transform", open && "rotate-180")} />
++        </button>
+       )}
+-    </button>
++    </div>
+   );
+ }
+diff --git a/web/src/components/blocks/AeChoiceButtons.test.tsx b/web/src/components/blocks/AeChoiceButtons.test.tsx
+index 034c0445a40d60c89afd433ce2ec75b19055f70a..d3c07214ed798edc0352297d50dca3d1b84af3f6 100644
+--- a/web/src/components/blocks/AeChoiceButtons.test.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.test.tsx
+@@ -25,7 +25,9 @@ describe("AeChoiceButtons on a phone", () => {
+     expect(tile.className).toContain("min-w-0");
+     expect(tile.className).not.toContain("whitespace-nowrap");
+     expect(tile.textContent).toContain(long);
+-    expect(tile.parentElement?.parentElement?.className).toContain("min-w-0");
++    // The tile sits in its own min-w-0 wrapper (beside the Details toggle), then the column.
++    expect(tile.parentElement?.className).toContain("min-w-0");
++    expect(tile.parentElement?.parentElement?.parentElement?.className).toContain("min-w-0");
+   });
+ 
+   it("sends exactly the tile's value, once, and draws no Dismiss when a choice declines", () => {
+diff --git a/web/src/components/blocks/AeOptionTile.test.tsx b/web/src/components/blocks/AeOptionTile.test.tsx
+index dff45f7bbe1205cac063c58a8c2d9cb105724d21..79493a864b87e9ba60d6fadd87ae5dca9529e748 100644
+--- a/web/src/components/blocks/AeOptionTile.test.tsx
++++ b/web/src/components/blocks/AeOptionTile.test.tsx
+@@ -118,22 +118,21 @@ describe("AeOptionTile details", () => {
+ });
+ 
+ const TWO = "@md/askq:grid-cols-2";
+-const AUTO_ROWS = "@md/askq:auto-rows-fr @md/askq:has-[[aria-expanded=true]]:auto-rows-auto";
++const ROWS_MD = "@md/askq:auto-rows-fr @md/askq:has-[[aria-expanded=true]]:auto-rows-auto";
++const ROWS_XL = "@xl/askq:auto-rows-fr @xl/askq:has-[[aria-expanded=true]]:auto-rows-auto";
+ const THREE = "@xl/askq:grid-cols-3";
+ 
+ describe("aeTileGridClass", () => {
+   it.each([
+-    [1, []],
+-    [2, [TWO]],
+-    [3, [THREE]],
+-    [4, [TWO]],
+-    [5, [TWO]],
+-    [6, [TWO, THREE]],
+-    [7, [TWO]],
+-  ])("lays out %i choices", (count, columns) => {
+-    expect(aeTileGridClass(count)).toBe(
+-      ["grid grid-cols-1 gap-2", AUTO_ROWS, ...columns].join(" "),
+-    );
++    [1, [], []],
++    [2, [ROWS_MD], [TWO]],
++    [3, [ROWS_XL], [THREE]],
++    [4, [ROWS_MD], [TWO]],
++    [5, [ROWS_MD], [TWO]],
++    [6, [ROWS_MD], [TWO, THREE]],
++    [7, [ROWS_MD], [TWO]],
++  ])("lays out %i choices", (count, rows, columns) => {
++    expect(aeTileGridClass(count)).toBe(["grid grid-cols-1 gap-2", ...rows, ...columns].join(" "));
+   });
+ });
+ 
+@@ -143,72 +142,74 @@ describe("aeTileGridClass heights", () => {
+   });
+ });
+ 
+-describe("AeOptionTile bottom row", () => {
+-  const rowOf = (el: HTMLElement) => el.parentElement!;
+-  it("puts the Recommended tag and the Details button in one row after the summary", () => {
+-    render(
+-      <QueryClientProvider client={new QueryClient()}>
+-        <AeOptionTile
+-          type="radio"
+-          id="a"
+-          label="Rename (Recommended)"
+-          description="Do it."
+-          details="More."
+-        />
+-      </QueryClientProvider>,
+-    );
+-    const button = screen.getByTestId("ask-user-question-option-details-toggle");
+-    const tag = screen.getByText("Recommended");
+-    expect(rowOf(button)).toBe(rowOf(tag));
+-    expect(button.className).not.toContain("absolute");
+-    const summary = screen.getByText("Do it.");
+-    expect(summary.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+-    // The tag is read once, in the name, not again in the description.
+-    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended Do it.");
+-    expect(screen.getByRole("radio")).toHaveAccessibleDescription("Do it.");
++describe("AeOptionTile top area", () => {
++  const wrap = (ui: React.ReactElement) =>
++    render(<QueryClientProvider client={new QueryClient()}>{ui}</QueryClientProvider>);
++
++  it("has no stretch class: a stacked tile is only as tall as its text", () => {
++    wrap(<AeOptionTile type="radio" id="a" label="Rename" description="Do it." />);
++    const tile = screen.getByRole("radio").closest("[data-recommended]")!;
++    expect(tile.classList.contains("h-full")).toBe(false);
++    expect(tile.className).not.toMatch(/\bh-full\b|\bself-stretch\b/);
++    // One column never gets equal row heights.
++    expect(aeTileGridClass(1)).not.toContain("auto-rows-fr");
++    expect(aeTileGridClass(3)).not.toContain("@md/askq:auto-rows-fr");
+   });
+ 
+-  it("keeps the exact accessible name of a choice with and without a tag or summary", () => {
+-    const { rerender } = render(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" />);
+-    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended");
+-    rerender(<AeOptionTile type="radio" id="a" label="Rename" description="Do it." />);
+-    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Do it.");
+-    rerender(<AeOptionTile type="radio" id="a" label="Rename" />);
+-    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename");
++  it("puts the Recommended pill on the title line, after the label", () => {
++    wrap(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" description="Do it." />);
++    const title = screen.getByTestId("ask-user-question-option-title");
++    const pill = screen.getByText("Recommended");
++    expect(pill.parentElement).toBe(title);
++    expect(screen.getByText("Rename").parentElement).toBe(title);
++    expect(
++      screen.getByText("Rename").compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
++    expect(title.contains(screen.getByText("Do it."))).toBe(false);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended Do it.");
++    expect(screen.getByRole("radio")).toHaveAccessibleDescription("Do it.");
+   });
+ 
+-  it("picks the choice on a click on the tag or the empty part of the row, never on Details", () => {
++  it("renders the Details toggle in the top area, outside the label, and never picks on it", () => {
+     const onChange = vi.fn();
+-    render(
+-      <QueryClientProvider client={new QueryClient()}>
+-        <AeOptionTile
+-          type="radio"
+-          id="a"
+-          label="Rename (Recommended)"
+-          details="More."
+-          onChange={onChange}
+-        />
+-      </QueryClientProvider>,
++    wrap(
++      <AeOptionTile
++        type="radio"
++        id="a"
++        label="Rename (Recommended)"
++        description="Do it."
++        details="More."
++        keyHint={1}
++        onChange={onChange}
++      />,
+     );
+     const button = screen.getByTestId("ask-user-question-option-details-toggle");
++    const tile = screen.getByRole("radio").closest("[data-recommended]")!;
++    expect(button.parentElement).toBe(tile);
++    expect(button.closest("label")).toBeNull();
++    expect(button.className).toContain("absolute");
++    expect(button.className).toContain("min-h-11");
++    expect(button.className).toContain("focus-visible:ring-2");
++    expect(button.className).not.toMatch(/(^|\s)focus:/);
++    // Nothing in the tile after the label but the key chip and the toggle: no row of its own.
++    expect(Array.from(tile.children).map((c) => c.tagName)).toEqual(["LABEL", "KBD", "BUTTON"]);
+     fireEvent.click(button);
+     expect(onChange).not.toHaveBeenCalled();
+-    fireEvent.click(screen.getByText("Recommended"));
+-    expect(onChange).toHaveBeenCalledTimes(1);
+-    expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(true);
+-    cleanup();
+-    onChange.mockClear();
+-    render(<AeOptionTile type="radio" id="b" label="Hold" details="More." onChange={onChange} />);
+-    fireEvent.click(screen.getByTestId("ask-user-question-option-details-toggle").parentElement!);
++    expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(false);
++    fireEvent.click(screen.getByText("Do it."));
+     expect(onChange).toHaveBeenCalledTimes(1);
+   });
+ 
+-  it("draws a bottom row with the tag only for a tag and no details", () => {
+-    render(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" />);
+-    expect(screen.getByText("Recommended").parentElement!.querySelector("button")).toBeNull();
++  it("keeps the exact accessible name of a choice with and without a tag or summary", () => {
++    const { rerender } = render(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended");
++    rerender(<AeOptionTile type="radio" id="a" label="Rename" description="Do it." />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Do it.");
++    rerender(<AeOptionTile type="radio" id="a" label="Rename" />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename");
+   });
+ 
+-  it("draws no bottom row for a tile with neither a tag nor details", () => {
++  it("draws no extra row for a tile with neither a tag nor details", () => {
+     const { container } = render(
+       <AeOptionTile type="radio" id="a" label="Rename" description="Do it." />,
+     );
+@@ -216,6 +217,40 @@ describe("AeOptionTile bottom row", () => {
+   });
+ });
+ 
++describe("AeOptionTile long summary", () => {
++  const LONG = "word ".repeat(80).trim();
++  const size = (scroll: number, client: number) => {
++    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(scroll);
++    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(client);
++  };
++  afterEach(() => vi.restoreAllMocks());
++
++  it("clamps to two lines and offers Details when the text is cut", () => {
++    size(80, 40);
++    render(<AeOptionTile type="radio" id="a" label="Rename" description={LONG} />);
++    const summary = screen.getByText(LONG);
++    expect(summary.className).toContain("line-clamp-2");
++    const toggle = screen.getByTestId("ask-user-question-option-details-toggle");
++    // The 44px box (top-0, min-h-11) ends at the summary top, not over its first line.
++    expect(toggle.className).toContain("top-0");
++    expect(toggle.className).toContain("min-h-11");
++    expect(toggle.getAttribute("aria-controls")).toBe(summary.id);
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(summary.className).not.toContain("line-clamp-2");
++    expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(false);
++    // Still offered while open, so it can be closed again.
++    fireEvent.click(toggle);
++    expect(summary.className).toContain("line-clamp-2");
++  });
++
++  it("offers no Details when the text fits", () => {
++    size(40, 40);
++    render(<AeOptionTile type="radio" id="a" label="Rename" description="Short one." />);
++    expect(screen.queryByTestId("ask-user-question-option-details-toggle")).toBeNull();
++  });
++});
++
+ describe("AeOptionTile Send button", () => {
+   it("shows Send only while checked and given onSend, and presses it once", () => {
+     const onSend = vi.fn();
+@@ -253,7 +288,7 @@ describe("AeOptionTile Send button", () => {
+ });
+ 
+ describe("AeOptionTile key hint", () => {
+-  it("renders no footer row for a key hint alone, and the grid gives every row one height", () => {
++  it("renders no footer row for a key hint alone, and the grid gives side-by-side rows one height", () => {
+     render(<AeOptionTile type="radio" id="k" label="Plain" description="One line" keyHint={2} />);
+     const tile = screen.getByRole("radio").closest("[data-recommended]")!;
+     // Only the label and the corner chip are children of the tile: no footer div.
+diff --git a/web/src/components/blocks/AeOptionTile.tsx b/web/src/components/blocks/AeOptionTile.tsx
+index 71366533eb06b17fb3a9c786d6791a62efad0e69..d1bf4edf5eed9036bc2509e52211e495ed6c25fe 100644
+--- a/web/src/components/blocks/AeOptionTile.tsx
++++ b/web/src/components/blocks/AeOptionTile.tsx
+@@ -2,12 +2,16 @@
+ // are the native input's own <label>, so keyboard and screen reader behaviour are the input's.
+ // 2026-12-02: a choice with details gets a "Details" button beside that label and a panel below
+ // it. Both sit outside the label (a button inside a label is invalid), so neither selects.
+-// 2026-12-02: the Recommended tag and the Details button share a bottom row of the tile, so the
+-// name gets the whole text width; tiles in a grid row stretch to one height.
++// 2026-12-03: the Recommended tag is a pill on the title line and the Details button sits in the
++// tile's top-right, on the summary's line, so no tile carries a row of its own for them. Tiles
++// are as tall as their text; only tiles side by side in a row match heights (the grid does that,
++// through the default stretch). A long summary with no line break is clamped to two lines and
++// gets a Details toggle only when the text is really cut.
+ 
+ import { CheckIcon, ChevronDownIcon } from "lucide-react";
+-import { type InputHTMLAttributes, useId, useRef, useState } from "react";
++import { type InputHTMLAttributes, useId, useState } from "react";
+ import { Button } from "@/components/ui/button";
++import { useAeSummaryClamp } from "@/hooks/useAeSummaryClamp";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+ import { AE_KEY_CHIP, AE_TILE_CHECKED } from "@/lib/aeTile";
+ import { cn } from "@/lib/utils";
+@@ -15,11 +19,16 @@ import { AeOptionDetails } from "./AeOptionDetails";
+ 
+ /** Columns follow the card's width: 3 or 6 choices go three across when wide; 2, 4 or more two. */
+ export function aeTileGridClass(count: number): string {
++  // Equal row heights only where tiles really sit side by side: at the breakpoint that opens the
++  // second column (two, four or more choices) or the third (three choices). In one column each
++  // tile keeps its own height. An open Details panel also releases the row.
++  const sideBySide =
++    count === 3
++      ? "@xl/askq:auto-rows-fr @xl/askq:has-[[aria-expanded=true]]:auto-rows-auto"
++      : count >= 2 && "@md/askq:auto-rows-fr @md/askq:has-[[aria-expanded=true]]:auto-rows-auto";
+   return cn(
+     "grid grid-cols-1 gap-2",
+-    // Side by side, every row is as tall as the tallest tile; one column (a phone) and any open
+-    // Details panel keep each tile at its own height.
+-    "@md/askq:auto-rows-fr @md/askq:has-[[aria-expanded=true]]:auto-rows-auto",
++    sideBySide,
+     (count === 2 || count >= 4) && "@md/askq:grid-cols-2",
+     (count === 3 || count === 6) && "@xl/askq:grid-cols-3",
+   );
+@@ -56,7 +65,12 @@ export function AeOptionTile({
+   const summaryId = useId();
+   const tagId = useId();
+   const nameId = useId();
+-  const inputRef = useRef<HTMLInputElement>(null);
++  // A summary with no Details of its own is clamped to two lines; `cut` says it overflowed.
++  const clampable = !!description && !details;
++  const clamped = clampable && !open;
++  const { ref: summaryRef, cut } = useAeSummaryClamp(clampable, open, description);
++  const toggle = !!details || cut;
++  const controls = details ? panelId : summaryId;
+   // The name a screen reader read before the tag left the label: name, tag, summary.
+   const labelledBy = [nameId, recommended && tagId, description && summaryId]
+     .filter(Boolean)
+@@ -65,7 +79,7 @@ export function AeOptionTile({
+     <div
+       data-recommended={recommended ? "true" : "false"}
+       // Only a checked tile looks selected; a recommended one is told apart by its tag.
+-      className={`relative flex h-full min-h-11 min-w-0 flex-col rounded-lg border bg-muted/40 text-ui text-foreground hover:bg-muted ${AE_TILE_CHECKED}`}
++      className={`relative flex min-h-11 min-w-0 flex-col rounded-lg border bg-muted/40 text-ui text-foreground hover:bg-muted ${AE_TILE_CHECKED}`}
+     >
+       <label
+         htmlFor={input.id}
+@@ -73,24 +87,43 @@ export function AeOptionTile({
+       >
+         <input
+           {...input}
+-          ref={inputRef}
+-          // The Recommended tag sits outside the label, so the name is built from its parts.
++          // The Recommended tag sits outside the name span, so the name is built from its parts.
+           aria-labelledby={labelledBy}
+           aria-describedby={description ? summaryId : undefined}
+           aria-keyshortcuts={keyHint ? String(keyHint) : undefined}
+-          className="mt-1 size-[13px] shrink-0"
++          className={cn("size-[13px] shrink-0", toggle ? "mt-2.5" : "mt-1")}
+         />
+-        <span
+-          className={cn(
+-            "flex min-w-0 flex-col items-start [overflow-wrap:anywhere]",
+-            keyHint && "@md/askq:[@media(pointer:fine)]:pr-7",
+-          )}
+-        >
+-          <span id={nameId} className="min-w-0 font-medium">
+-            {text}
++        <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
++          <span
++            data-testid="ask-user-question-option-title"
++            className={cn(
++              "flex min-w-0 flex-wrap items-center gap-x-2",
++              // Room on this line for the Details toggle (and the key chip beside it).
++              toggle && "min-h-[34px] pr-[5.25rem]",
++              keyHint &&
++                (toggle
++                  ? "@md/askq:[@media(pointer:fine)]:pr-[7.5rem]"
++                  : "@md/askq:[@media(pointer:fine)]:pr-7"),
++            )}
++          >
++            <span id={nameId} className="min-w-0 font-medium">
++              {text}
++            </span>
++            {recommended && (
++              <span
++                id={tagId}
++                className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary"
++              >
++                Recommended
++              </span>
++            )}
+           </span>
+           {description && (
+-            <span id={summaryId} className="text-sm text-muted-foreground">
++            <span
++              id={summaryId}
++              ref={summaryRef}
++              className={cn("text-sm text-muted-foreground", clamped && "line-clamp-2")}
++            >
+               {description}
+             </span>
+           )}
+@@ -104,44 +137,24 @@ export function AeOptionTile({
+           {keyHint}
+         </kbd>
+       )}
+-      {(recommended || details) && (
+-        // Level with the text (radio 13px + gap-2 + px-3), not the radio. It starts where the
+-        // summary ends; the Details button's 44px hit area reaches down into the bottom padding,
+-        // never up over the text. A click on the tag or the empty part picks, like the label.
+-        <div
+-          onClick={(event) => {
+-            if (!(event.target as HTMLElement).closest("button")) inputRef.current?.click();
+-          }}
++      {toggle && (
++        // Outside the label (a button inside a label is invalid), so it never picks. It sits on
++        // the title line, left of the key chip; its 44px hit area runs into the tile's padding.
++        <button
++          type="button"
++          aria-expanded={open}
++          aria-controls={controls}
++          aria-label={`Details for ${text}`}
++          data-testid="ask-user-question-option-details-toggle"
++          onClick={() => setOpen((was) => !was)}
+           className={cn(
+-            "-mt-2.5 cursor-pointer flex-wrap items-start justify-between gap-x-2 pr-2 pb-3 pl-[calc(0.75rem+13px+0.5rem)]",
+-            "flex",
++            "absolute top-0 right-1 flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
++            keyHint && "@md/askq:[@media(pointer:fine)]:right-9",
+           )}
+         >
+-          {recommended && (
+-            <span
+-              id={tagId}
+-              className="mt-[13px] rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary"
+-            >
+-              Recommended
+-            </span>
+-          )}
+-          {details && (
+-            <button
+-              type="button"
+-              aria-expanded={open}
+-              aria-controls={panelId}
+-              aria-label={`Details for ${text}`}
+-              data-testid="ask-user-question-option-details-toggle"
+-              onClick={() => setOpen((was) => !was)}
+-              className="-mb-3 ml-auto flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+-            >
+-              Details
+-              <ChevronDownIcon
+-                className={cn("size-4 transition-transform", open && "rotate-180")}
+-              />
+-            </button>
+-          )}
+-        </div>
++          Details
++          <ChevronDownIcon className={cn("size-4 transition-transform", open && "rotate-180")} />
++        </button>
+       )}
+       {details && open && <AeOptionDetails id={panelId} details={details} />}
+       {onSend && input.checked && (
+diff --git a/web/src/components/blocks/AskUserQuestionForm.stories.tsx b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+index 0922da8f92fc5754f3666ce7eb373577734bc8b5..6dc3c36891fd80472bbe42a2d7aa804d594c3670 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.stories.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+@@ -393,3 +393,39 @@ export const TilesLongName = tileQuestion("tileslong", [
+   { label: "Hold", description: `Leave it open.${MORE}` },
+   { label: "Stop", description: `Stop here.${MORE}` },
+ ]);
++
++// Tiles at their own height: a long multi-line choice with the tag, two short ones, and a long
++// summary with no line break (clamped to two lines, Details only when cut).
++const wide = (story: Story): Story => ({ ...story, parameters: { layout: "fullscreen" } });
++export const TilesOwnHeight = wide(
++  tileQuestion("tilesown", [
++    {
++      label: "Open the PR (Recommended)",
++      description: `Opens it ready, attaches it and starts the watchers.\n\nMerge still waits on your word. The reviews are done, the branch is pushed and rebased on main, and the checks have passed on the last push.`,
++    },
++    { label: "Open as draft", description: "Opens it as a draft." },
++    { label: "Hold", description: "Open no PR yet." },
++  ]),
++);
++export const TilesLongUnbroken = wide(
++  tileQuestion("tileslongun", [
++    {
++      label: "Ship it",
++      description:
++        "Ship the change to every user now, with the rollout watched for an hour by the deploy watcher and rolled back by hand if any check on the dashboard turns red during that hour, then close the ticket.",
++    },
++    { label: "Hold", description: `Leave it.${MORE}` },
++    { label: "Stop", description: "Stop here." },
++  ]),
++);
++
++// Tap-to-send tiles (no choice has details) with long summaries that have no line break.
++const LONGPARA =
++  "Ship the change to every user now, with the rollout watched for an hour by the deploy watcher and rolled back by hand if any check on the dashboard turns red during that hour, then close the ticket and tell the team in the channel.";
++export const TilesActionLong = wide(
++  tileQuestion("tilesactlong", [
++    { label: "Ship it now (Recommended)", description: LONGPARA },
++    { label: "Ship it to a tenth first", description: LONGPARA },
++    { label: "Hold", description: "Leave it." },
++  ]),
++);
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 6a97fb035373528f04a2165e23c60ecd9a7af886..1da34860cb77489a0901a82bb60752f2179ee3b0 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -426,7 +426,6 @@ export function AskUserQuestionForm({
+                     index={at + 1}
+                     keyHint={at < 4 ? at + 1 : undefined}
+                     ariaLabel={opt.label}
+-                    tagBelow
+                     pressed={sentLabel === opt.label}
+                     disabled={sent && sentLabel !== opt.label}
+                     onClick={() => sendOne(opt.label)}
+diff --git a/web/src/hooks/useAeSummaryClamp.ts b/web/src/hooks/useAeSummaryClamp.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a25989db6b83130608bf43cd25bb8a78ecc270c
+--- /dev/null
++++ b/web/src/hooks/useAeSummaryClamp.ts
+@@ -0,0 +1,29 @@
++// A tile summary clamped to two lines (omnigent-ae, 2026-12-03). `cut` is true when the text is
++// really cut off, measured with a ResizeObserver (scrollHeight over clientHeight), so a Details
++// toggle shows only then. While `open` the clamp is off and the last measure is kept, so the
++// toggle stays to close it again.
++import { useLayoutEffect, useRef, useState } from "react";
++
++export function useAeSummaryClamp(enabled: boolean, open: boolean, text: string | undefined) {
++  const ref = useRef<HTMLSpanElement>(null);
++  const [cut, setCut] = useState(false);
++  useLayoutEffect(() => {
++    const el = ref.current;
++    if (!el || !enabled || open) return;
++    const measure = () => setCut(el.scrollHeight > el.clientHeight);
++    measure();
++    // Web fonts change line breaks after first paint: measure once more when they are ready.
++    let alive = true;
++    document.fonts?.ready?.then(() => {
++      if (alive) measure();
++    });
++    if (typeof ResizeObserver === "undefined") return () => void (alive = false);
++    const observer = new ResizeObserver(measure);
++    observer.observe(el);
++    return () => {
++      alive = false;
++      observer.disconnect();
++    };
++  }, [enabled, open, text]);
++  return { ref, cut: enabled && cut };
++}

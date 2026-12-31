@@ -155,8 +155,6 @@ async def test_an_unreadable_file_is_unknown_never_empty_and_is_left_alone(
         with pytest.raises(LogUnreadable):
             await store.track(T0, {}, set(), blocked=lambda _i: False, off_sources=set())
         assert path.read_text() == bad
-    path.write_text("")
-    assert (await store.snapshot()).ok is True
     path.unlink()
     assert (await store.snapshot()).ok is True
 
@@ -332,3 +330,140 @@ async def test_an_assigned_row_waits_while_its_card_is_off_and_resumes_clean_pas
     snap = await store.snapshot()
     assert snap.assigned("a") is None
     assert snap.items["a"]["events"][-2]["what"] == "unassigned"
+
+
+async def test_rows_stored_under_a_renamed_id_move_and_are_not_logged_as_done(
+    tmp_path: Path,
+) -> None:
+    """The comments and Databricks tracker rows got new ids on 2026-12-15 while both were open."""
+    renamed = {
+        "social-comments": "social:yt-comments",
+        "social-dbx:aaaaaaaaaaa": "social:dbx:aaaaaaaaaaa",
+    }
+    info = {"source": "social", "kind": "k", "title": "t", "scope": "social:all"}
+    stamp = attention_log.iso(T0)
+    path = tmp_path / "log.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "items": {
+                    old: {
+                        "first_seen": stamp,
+                        "last_seen": stamp,
+                        "events": [],
+                    }
+                    for old in renamed
+                },
+                "done": [{"id": "social-dbx:bbbbbbbbbbb", "done_at": stamp}],
+                "tracked": {old: {**info, "misses": 0} for old in renamed},
+            }
+        )
+    )
+    store = LogStore(path)
+    for minutes in (5, 10, 15):
+        await store.track(
+            T0 + timedelta(minutes=minutes),
+            dict.fromkeys(renamed.values(), info),
+            {"social:all"},
+            blocked=lambda _i: False,
+            off_sources=set(),
+        )
+    saved = json.loads(path.read_text())
+    assert set(saved["items"]) == set(saved["tracked"]) == set(renamed.values())
+    assert [row["id"] for row in saved["done"]] == ["social:dbx:bbbbbbbbbbb"]
+    snap = await store.snapshot()
+    for new in renamed.values():
+        assert snap.first_seen(new) == stamp
+        assert [e["what"] for e in snap.events(new)] == ["first-seen"]
+
+
+# ── the chats beside the events, and a damaged file (2026-12-23) ─────────────
+
+
+async def test_a_chat_stands_beside_its_event_and_goes_with_it(tmp_path: Path) -> None:
+    store, path = new_store(tmp_path), tmp_path / "log.json"
+    await store.add_events([("a", "chat-started", "p")], T0, "conv_1")
+    await store.add_events([("a", "chat-started", "p")], T0, "conv_2")
+    body = json.loads(path.read_text())
+    # An older server reads `items`, `done` and `tracked` and answers their events unchanged.
+    assert "conv_" not in json.dumps({k: v for k, v in body.items() if k != "chats"})
+    first = dict(body["items"]["a"]["events"][0])
+    assert first.pop("ref") in body["chats"]["a"]
+    assert first == {
+        "at": "2026-11-03T12:00:00Z",
+        "what": "chat-started",
+        "by": "p",
+    }
+
+    def chats(snap: attention_log.Snapshot) -> list[str | None]:
+        return [e.get("chat") for e in snap.events("a")[1:]]
+
+    assert chats(await store.snapshot()) == ["conv_1", "conv_2"]
+    # A file without the map, or with a damaged one, is a good log without buttons.
+    for damaged in (
+        None,
+        [],
+        {"a": 7},
+        {"a": {body["items"]["a"]["events"][0]["ref"]: 7}, "b": {"x": "y"}},
+    ):
+        path.write_text(json.dumps({**body, "chats": damaged}))
+        snap = await store.snapshot()
+        assert snap.ok and chats(snap) == [None, None]
+    path.write_text(json.dumps({k: v for k, v in body.items() if k != "chats"}))
+    snap = await store.snapshot()
+    assert snap.ok and chats(snap) == [None, None]
+    # An event that is dropped takes its chat along.
+    path.write_text(json.dumps(body))
+    await store.add_events([("b", "chat-started", "p")], T0 + timedelta(days=31), "conv_3")
+    assert list(json.loads(path.read_text())["chats"]) == ["b"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b" \n",
+        b"\xff\xfe\x00",
+        b'{"items": {"a": {"events": [null]}}, "done": [], "tracked": {}}',
+        b'{"items": {"a": {"events": {}}}, "done": [], "tracked": {}}',
+        b'{"items": {"a": {"events": [{"at": 7}]}}, "done": [], "tracked": {}}',
+        b'{"items": {"a": {"events": [{"what": []}]}}, "done": [], "tracked": {}}',
+        b'{"items": {}, "done": [{"id": "box:x", "source": []}], "tracked": {}}',
+        b'{"items": {}, "done": [{"title": 5}], "tracked": {}}',
+        b'{"items": {}, "done": [], "tracked": {"a": {"misses": "x"}}}',
+        b"[" * 200_000,
+    ],
+)
+async def test_a_damaged_file_is_unknown_and_left_alone(tmp_path: Path, content: bytes) -> None:
+    store, path = new_store(tmp_path), tmp_path / "log.json"
+    path.write_bytes(content)
+    assert not (await store.snapshot()).ok
+    with pytest.raises(LogUnreadable):
+        await store.add_events([("a", "dismissed", "p")], T0)
+    assert path.read_bytes() == content
+
+
+def test_a_time_no_calendar_can_move_is_no_time() -> None:
+    for text in ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-10:00", "soon", 7, None):
+        assert attention_log.parse(text) is None
+
+
+async def test_a_chat_stays_with_its_event_when_the_cap_drops_one_of_the_same_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, path = new_store(tmp_path), tmp_path / "log.json"
+    monkeypatch.setattr(attention_log, "MAX_EVENTS", 2)
+    for chat in ("conv_1", "conv_2", "conv_3"):
+        await store.add_events([("a", "chat-started", "p")], T0, chat)
+    events = (await store.snapshot()).events("a")[1:]
+    assert [e.get("chat") for e in events] == ["conv_2", "conv_3"]
+    # What names a chat is not handed out, and a file of the positional marks has no buttons.
+    assert all("ref" not in e for e in events)
+    body = json.loads(path.read_text())
+    for event in body["items"]["a"]["events"]:
+        del event["ref"]
+    body["chats"] = {"a": {"2026-11-03T12:00:00Z p 1": "conv_2"}}
+    path.write_text(json.dumps(body))
+    snap = await store.snapshot()
+    assert snap.ok and [e.get("chat") for e in snap.events("a")[1:]] == [None, None]

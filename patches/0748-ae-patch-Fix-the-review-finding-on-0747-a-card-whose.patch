@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:18:05 -0800
+Subject: [PATCH] [ae-patch] Fix the review finding on 0747: a card whose
+ answer failed to send says so
+
+When a card's queued answer fails to send (an upload refused, say), the store puts
+the line back for Retry with its files and card marker. The card left it out of its
+queue position, so it read open with its box cleared, and its own box could not
+send again. The card now counts such a line as "Not sent, in your queue (Retry)" in
+the warning tone; deleting the line reopens the card. The queue position, the rows
+and the holds still leave a failed line out.
+---
+ .../aeProgress/AeQuestionCards.test.tsx       | 27 +++++++++++++++++++
+ .../components/aeProgress/AeQuestionCards.tsx | 17 +++++++++---
+ web/src/lib/aeWaitingActions.test.ts          | 10 +++++++
+ web/src/lib/aeWaitingActions.ts               | 15 +++++++++++
+ web/src/store/chatStore.test.ts               | 19 +++++++++++++
+ 5 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index c593cc6e911bdf7956ca4b1f0d36404d075ec2ee..89a550364bdf12c46cd1beb6d1277eccc18d548f 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -973,6 +973,33 @@ describe("AeQuestionCards round 3", () => {
+       }
+     });
+ 
++    it("shows a failed send as not sent, keeps its files, and reopens when the line is deleted", async () => {
++      renderCards([item({})]);
++      const reply = screen.getByTestId("ae-q-reply");
++      const shot = png();
++      paste(reply, { files: [shot] });
++      fireEvent.keyDown(reply, { key: "Enter" });
++      await act(async () => {});
++      // The upload failed: the store puts the line back for Retry, files and marker kept.
++      act(() =>
++        useChatStore.setState((st) => ({
++          queuedMessages: st.queuedMessages.map((m) => ({ ...m, requiresRetry: true })),
++        })),
++      );
++      const note = screen.getByTestId("ae-q-note");
++      expect(note.textContent).toBe("Not sent, in your queue (Retry)");
++      expect(note.className).toContain("text-amber-700");
++      expect(queue()[0].files).toEqual([shot]);
++      expect((screen.getAllByTestId("ae-q-choice")[0] as HTMLButtonElement).disabled).toBe(true);
++
++      act(() => useChatStore.setState({ queuedMessages: [] }));
++      expect(screen.queryByTestId("ae-q-note")).toBeNull();
++      fireEvent.change(reply, { target: { value: "Keep $5" } });
++      fireEvent.keyDown(reply, { key: "Enter" });
++      await act(async () => {});
++      expect(posts()).toEqual([answerPost("Keep $5")]);
++    });
++
+     it("leaves a text paste to the box", () => {
+       renderCards([item({})]);
+       expect(paste(screen.getByTestId("ae-q-reply"), { text: "plain words" })).toBe(true);
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 0157240ed8e212b3437a05d2b536cfb245943dcf..c47715cfa42a59cf3ca13071b55340047afd1f93 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -47,7 +47,12 @@ import {
+   AE_TILE_MAIN,
+ } from "@/lib/aeButtonLook";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+-import { aeOrdinal, aeQueuedExplain, aeQueuedPosition } from "@/lib/aeWaitingActions";
++import {
++  aeOrdinal,
++  aeQueuedExplain,
++  aeQueuedPosition,
++  aeQueuedRetry,
++} from "@/lib/aeWaitingActions";
+ import { aeAnswerItem, aeExplainItem, aeRestoreCard } from "@/lib/aeWaitingInbox";
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+ import { useChatStore } from "@/store/chatStore";
+@@ -366,8 +371,10 @@ export function QuestionCard({
+   // Answered while a line carrying its marker waits in the chat's queue, while that line is
+   // sending, or once the server reports the chat has it; deleting the queued line undoes it.
+   const queuedAt = aeQueuedPosition(item, queued);
++  // The answer's send failed and its line waits for Retry: not answered, yet not open either.
++  const retry = !queuedAt && aeQueuedRetry(item, queued);
+   const sending = aeActionInFlight(item.id);
+-  const done = Boolean(queuedAt || item.answered_pending || sending?.kind === "answer");
++  const done = Boolean(queuedAt || retry || item.answered_pending || sending?.kind === "answer");
+   // Set on the tap itself, so a second tap before the queue re-renders the card queues nothing;
+   // cleared once the card is answerable again (its queued line deleted).
+   const queuedRef = useRef(false);
+@@ -778,14 +785,16 @@ export function QuestionCard({
+       {busy && (
+         <p
+           role="status"
+-          className={cn("mt-1.5 text-xs", gone ? AMBER_TEXT : "text-muted-foreground")}
++          className={cn("mt-1.5 text-xs", gone || retry ? AMBER_TEXT : "text-muted-foreground")}
+           data-testid="ae-q-note"
+         >
+           {gone
+             ? "Answered elsewhere"
+             : queuedAt
+               ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
+-              : "Answered, the chat reads it next"}
++              : retry
++                ? "Not sent, in your queue (Retry)"
++                : "Answered, the chat reads it next"}
+         </p>
+       )}
+       {viewer && (
+diff --git a/web/src/lib/aeWaitingActions.test.ts b/web/src/lib/aeWaitingActions.test.ts
+index 0e7b3a3fe725701ca61a6867acd3830995f1152e..f7c37c4826d3ba3a46626edbfe3142a49ad93813 100644
+--- a/web/src/lib/aeWaitingActions.test.ts
++++ b/web/src/lib/aeWaitingActions.test.ts
+@@ -13,6 +13,7 @@ import {
+   aeQueuedClear,
+   aeQueuedExplain,
+   aeQueuedPosition,
++  aeQueuedRetry,
+   aeStepClearedLine,
+   aeStepDoneLine,
+   aeStripFormatChars,
+@@ -157,6 +158,15 @@ describe("the chat's lines match the server's words", () => {
+     );
+   });
+ 
++  it("counts a card's failed answer line for Retry apart from its queue position", () => {
++    const line = { conversationId: "conv_a", text: aeAnswerLine(card, "Yes"), requiresRetry: true };
++    expect(aeQueuedPosition(card, [line])).toBeNull();
++    expect(aeQueuedRetry(card, [line])).toBe(true);
++    expect(aeQueuedRetry(card, [{ ...line, requiresRetry: false }])).toBe(false);
++    expect(aeQueuedRetry(card, [{ ...line, conversationId: "conv_b" }])).toBe(false);
++    expect(aeQueuedRetry(card, [{ ...line, text: aeExplainLine(card) }])).toBe(false);
++  });
++
+   it("puts the marker on its own line under an answer of several lines, so a quoted last line still counts", () => {
+     const line = aeAnswerLine(card, "Results:\n> export failed");
+     expect(line.endsWith("> export failed\n[card card_nav]")).toBe(true);
+diff --git a/web/src/lib/aeWaitingActions.ts b/web/src/lib/aeWaitingActions.ts
+index fa606787e286756679c07876eb5f6f663ebbaa36..4e0b2ec9ebe1173402781661a6387ba9f20d3672 100644
+--- a/web/src/lib/aeWaitingActions.ts
++++ b/web/src/lib/aeWaitingActions.ts
+@@ -151,6 +151,21 @@ export function aeQueuedPosition(
+   return at === -1 ? null : at + 1;
+ }
+ 
++/**
++ * Whether an answer of this item waits in its chat's queue for Retry after a failed send. Only
++ * the card's own display counts it; `aeQueuedPosition` and the holds leave such a line out.
++ */
++export function aeQueuedRetry(item: AeWaitingItem, queued: readonly AeQueuedLike[]): boolean {
++  if (!item.session_id || aeItemMarkers(item).length === 0) return false;
++  return queued.some(
++    (m) =>
++      m.conversationId === item.session_id &&
++      m.requiresRetry === true &&
++      lineKind(m.text) === "answer" &&
++      carries(item, m.text),
++  );
++}
++
+ /** Whether a clear of this item waits in its chat's queue (its row is hidden meanwhile). */
+ export function aeQueuedClear(item: AeWaitingItem, queued: readonly AeQueuedLike[]): boolean {
+   if (!item.session_id) return false;
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index b9c0f5f919453a588fbfc74918e5b0e3f33da0cc..ece9d9c298f6f96f9e4cf47afa75b99599781cd5 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -18130,6 +18130,25 @@ describe("chatStore — background cross-session flush", () => {
+     expect(uploads).toEqual(["/v1/sessions/conv_idle/resources/files"]);
+   });
+ 
++  it("enqueueFor on an idle chat: a failed upload requeues the line for Retry with its files", async () => {
++    seedSession("conv_up", []);
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      if (String(input).endsWith("/resources/files")) {
++        return mockResponse({ detail: "upload refused" }, { ok: false, status: 500 });
++      }
++      return defaultFetchHandler(input, init);
++    });
++    await useChatStore.getState().switchTo("conv_up");
++    useChatStore.setState({ boundAgentId: "agent_xyz", queuedMessages: [] });
++    const file = new File(["png!"], "shot.png", { type: "image/png" });
++    const line = "see the attached file(s) [card c1]";
++    useChatStore.getState().enqueueFor("conv_up", line, undefined, [file]);
++    await vi.waitFor(() =>
++      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
++    );
++    expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: line, files: [file] });
++  });
++
+   it("enqueueFor keeps a busy chat's files on the queued line until it sends", async () => {
+     const file = new File(["png!"], "shot.png", { type: "image/png" });
+     const uploads: string[] = [];

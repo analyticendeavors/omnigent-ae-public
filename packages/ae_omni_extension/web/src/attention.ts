@@ -49,6 +49,7 @@ import {
   describeError,
   dismissAttention,
   assignedElsewhere,
+  notForYou,
   heldByWorkingChat,
   fetchAttention,
   fetchCompliance,
@@ -59,26 +60,31 @@ import {
   startAttentionBatch,
   startAttentionChat,
   startAttentionReviewMany,
+  updateBranchPr,
 } from "./api";
 import {
   getAttention,
   getFilter,
+  attentionChanged,
+  type HomeInvestigator,
   onAttention,
   resetAttention,
   setAttention,
   setFilter,
+  setHomeInvestigator,
   setRereader,
   SOURCE_NAMES,
   uncounted,
   viewerLogin,
 } from "./attentionStore";
 import { openCleanup } from "./boxHealth";
-import { rowMenu } from "./cards";
+import { deferForMenuPress, endPress, holdRowMenu, rowMenu } from "./cards";
 import { openDialog } from "./dialog";
-import { button, el, flash, notice, replaceChildren } from "./dom";
+import { announce, button, el, flash, notice, replaceChildren } from "./dom";
 import { sayInRow } from "./rowMessages";
 import { attentionView } from "./attentionView";
 import { onCardState } from "./cardState";
+import { inPlainWords } from "./needsCards";
 import { rememberedFold, saveFold } from "./fold";
 import {
   checkIcon,
@@ -90,24 +96,33 @@ import {
   gitMergeIcon,
   listCheckIcon,
   messageIcon,
+  pencilIcon,
+  inboxIcon,
+  refreshIcon,
   restoreIcon,
   skipIcon,
   terminalIcon,
   toolIcon,
 } from "./icons";
 import { forgetHistory } from "./historyCache";
+import { isTaking, takeOn } from "./issueReader";
 import { changePlan, registerPlanButton, resetPosts } from "./needsPost";
 import { copyText } from "./lot";
 import { type MessageSink, openOrShow } from "./openLink";
 import {
   type MergeHooks,
+  claimUpdate,
   confirmIsOpen,
   dropConfirm,
+  isUpdating,
   keepConfirm,
   mergingNode,
   openConfirm,
+  releaseUpdate,
   urlKey,
 } from "./prs";
+import { confirmStart, holdWhileStarting, NOT_CONFIRMED, resetStarts, StartAbandoned, StartPending, startVerdict, STILL_STARTING, StartUnconfirmed } from "./startConfirm";
+import { fixedCount, getGit, listedPull, repoOfUrl } from "./gitStore";
 import { registerRefresh } from "./tiles";
 import { counts as yourMoveCounts } from "./yourMove";
 
@@ -190,6 +205,29 @@ export const GROUPS: Record<AttentionSource, GroupSpec[]> = {
   social: [
     { key: "post-overdue", name: "Posts past their slot", kinds: ["post-overdue"] },
     { key: "post-today", name: "Posts due today", kinds: ["post-today"] },
+    { key: "dbx-live", name: "Add to DBX Tracker", kinds: ["dbx-live"] },
+    { key: "yt-comments", name: "YouTube comments", kinds: ["yt-comments"] },
+  ],
+  streams: [
+    { key: "stream-empty", name: "Guest slot empty", kinds: ["stream-empty"] },
+    { key: "stream-tasks", name: "Stream tasks open", kinds: ["stream-tasks"] },
+  ],
+  studio: [{ key: "studio-link", name: "Shorts ready to link", kinds: ["studio-link"] }],
+  shorts: [{ key: "shorts-review", name: "Shorts to review", kinds: ["shorts-review"] }],
+  issues: [
+    { key: "issue-hold", name: "Uploads paused", kinds: ["issue-hold"] },
+    { key: "issue-sentinel", name: "Workflow failing", kinds: ["issue-sentinel"] },
+    { key: "issue-stream", name: "Guest slot empty", kinds: ["issue-stream"] },
+    { key: "issue-shorts", name: "Shorts to approve", kinds: ["issue-shorts"] },
+    { key: "issue-checklist", name: "Your review box", kinds: ["issue-checklist"] },
+    { key: "issue-prune", name: "Pruning to run", kinds: ["issue-prune"] },
+    { key: "issue-review", name: "To review", kinds: ["issue-review"] },
+    { key: "issue-report", name: "Reports", kinds: ["issue-report"] },
+  ],
+  community: [
+    { key: "community-late", name: "No reply for a week", kinds: ["community-late"] },
+    { key: "community-reply", name: "They replied", kinds: ["community-reply"] },
+    { key: "community-new", name: "New issues and pull requests", kinds: ["community-new"] },
   ],
 };
 
@@ -207,6 +245,11 @@ export const SOURCE_ORDER: AttentionSource[] = [
   "accounts",
   "family",
   "social",
+  "streams",
+  "studio",
+  "shorts",
+  "issues",
+  "community",
 ];
 
 export interface Line {
@@ -293,14 +336,18 @@ export function resetRowOrder(): void {
 const inFixedOrder = (items: AttentionItem[]) =>
   [...items].sort((a, b) => (rowSeq.get(a.id) ?? Infinity) - (rowSeq.get(b.id) ?? Infinity));
 
-export function buildBlocks(items: AttentionItem[], only: AttentionSource | null = null): Block[] {
+/**
+ * Blocks per source in the fixed order. A source in *keep* gets a block even with no items: the GitHub
+ * issues line stays when every issue is a hidden report, so its "N reports hidden" link still shows.
+ */
+export function buildBlocks(items: AttentionItem[], only: AttentionSource | null = null, keep: readonly AttentionSource[] = []): Block[] {
   const blocks: Block[] = [];
   for (const source of SOURCE_ORDER) {
     if (only && only !== source) continue;
     // 2026-11-14: a source whose card this viewer hid stays in the list. Hiding hides the card
     // only (Reid's D2 pick); a card turned off for everyone is already absent from the answer.
     const mine = inFixedOrder(items.filter((item) => item.source === source));
-    if (!mine.length) continue;
+    if (!mine.length && !keep.includes(source)) continue;
     const specs = GROUPS[source];
     const known = new Set(specs.flatMap((spec) => spec.kinds));
     const groups: Group[] = [];
@@ -458,12 +505,21 @@ export interface Worked {
   path: string;
   /** "waiting": the chat blocked or finished, so the owner acts. Missing means working. */
   status?: "working" | "waiting";
+  /** The server's words for a finished confined chat (the issues reviewer); never the chat's own text. */
+  note?: string;
   /** Just started from this page (false: the server said a chat already holds it). */
   started: boolean;
 }
 
 /** The Session Dashboard's page id (plugin.py PAGE_ID), where Your move lives. */
 export const DASHBOARD_PAGE_ID = "analyticendeavors.parking-lot.lot";
+
+/** Open the Session Dashboard, where the Parking Lot is (Take it on's result line); a refusal shows in the row. */
+export function openLotPage(p: Panel, id: string, fallback: HTMLElement): void {
+  Promise.resolve(p.context.navigation.openPage(DASHBOARD_PAGE_ID)).catch((error: unknown) =>
+    sayInRow(p, id, `Could not open the Parking Lot (${describeError(error)}).`, "error", fallback),
+  );
+}
 
 /** "2 chats waiting on you", from the Your move reader's own count of sessions that wait on the owner. */
 export function waitingText(n: number): string {
@@ -508,9 +564,17 @@ export interface Panel {
   lastFilter: AttentionSource | null;
   /** The newest Your move read; an older answer that arrives late is dropped. */
   waitSeq: number;
+  /** Set for a second place that draws rows of this list (guestPanel): how it draws itself again. */
+  guest?: () => void;
+  /** Set while the list is read again until the server's reread ends; calling it stops that. */
+  stopReread: (() => void) | null;
 }
 
 let panel: Panel | null = null;
+/** The second places on the page now (an opened repo's rows, repoRows.ts, 2026-12-23). */
+const guests = new Set<Panel>();
+/** Whether *p* is on the page: the list itself, or a second place. */
+const onPage = (p: Panel | undefined): boolean => p !== undefined && (panel === p || guests.has(p));
 let generation = 0;
 let onFocus: (() => void) | null = null;
 let stopStore: (() => void) | null = null;
@@ -543,13 +607,94 @@ export function part(p: Panel, selector: string): HTMLElement {
   return found;
 }
 
+/** How often the list is read again while the server rereads GitHub, and how many times. */
+export const REREAD_MS = 4_000;
+export const REREAD_TRIES = 6;
+export const REREADING_WORDS = "Reading GitHub again.";
+
+/** The page header's refresh icon looks busy, but stays usable, while a reread is followed. */
+function markRereading(p: Panel, on: boolean): void {
+  p.root.closest("main")?.querySelector(".admin-refresh")?.toggleAttribute("aria-busy", on);
+}
+
+/** List reads are numbered: an answer older than the newest one drawn is dropped. */
+let listAsked = 0;
+let listDrawn = 0;
+
+function readList(p: Panel, fresh = false): { answer: Promise<AttentionOverview>; newest: () => boolean } {
+  const seq = ++listAsked;
+  const newest = (): boolean => {
+    if (seq < listDrawn) return false;
+    listDrawn = seq;
+    return true;
+  };
+  return { answer: fetchAttention(p.context, fresh).then((data) => inPlainWords(data)), newest };
+}
+
+/**
+ * The server answered from its held lists while it still rereads GitHub: read the plain list again until
+ * the mark is gone. Stops when the tab is hidden, the page is left or a newer refresh starts.
+ */
+function followReread(p: Panel): void {
+  if (document.visibilityState === "hidden") return;
+  let timer: ReturnType<typeof setTimeout>;
+  let tries = 0;
+  const stop = (): void => {
+    if (p.stopReread !== stop) return;
+    p.stopReread = null;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", hidden);
+    markRereading(p, false);
+    if (panel === p) draw(p, true);
+  };
+  const hidden = (): void => {
+    if (document.visibilityState === "hidden") stop();
+  };
+  const next = (): void => {
+    timer = setTimeout(() => {
+      tries++;
+      const { answer, newest } = readList(p);
+      answer.then(
+        (data) => {
+          if (p.stopReread !== stop || panel !== p) return;
+          const drawn = newest();
+          if (drawn) setAttention(data);
+          if ((drawn && !data.rereading) || tries >= REREAD_TRIES) stop();
+          else next();
+        },
+        // The list on screen still stands; try again.
+        () => {
+          if (p.stopReread !== stop) return;
+          if (tries >= REREAD_TRIES) stop();
+          else next();
+        },
+      );
+    }, REREAD_MS);
+  };
+  p.stopReread = stop;
+  document.addEventListener("visibilitychange", hidden);
+  markRereading(p, true);
+  draw(p, true);
+  next();
+}
+
 function refresh(p: Panel, fresh = false): Promise<void> {
-  return fetchAttention(p.context, fresh).then(
+  if (fresh && panel === p) p.stopReread?.();
+  const { answer, newest } = readList(p, fresh);
+  // A second place (guestPanel) may have been left meanwhile: its answer is still the list's.
+  const wanted = (): boolean => onPage(p) || Boolean(p.guest && panel);
+  return answer.then(
     (data) => {
-      if (panel === p) setAttention(data);
+      if (!wanted()) return;
+      if (newest()) setAttention(data);
+      // What is on screen decides, so a dropped answer never starts the polling again. The list on the page
+      // follows it, also when a second place asked; only now is its own older follow done with.
+      if (!fresh || !panel || !getAttention().data?.rereading) return;
+      if (p.guest) panel.stopReread?.();
+      if (!panel.stopReread) followReread(panel);
     },
     (error: unknown) => {
-      if (panel === p) setAttention(null, error ?? new Error("Request failed"));
+      if (wanted() && newest()) setAttention(null, error ?? new Error("Request failed"));
     },
   );
 }
@@ -638,14 +783,15 @@ function titleNode(p: Panel, item: AttentionItem, row: HTMLElement): HTMLElement
   return link;
 }
 
-function workingOf(p: Panel, item: AttentionItem): Worked | null {
+export function workingOf(p: Panel, item: AttentionItem): Worked | null {
   if (item.working) {
     return { ...item.working, started: false };
   }
   return p.worked.get(item.id) ?? null;
 }
 
-function workingNode(p: Panel, work: Worked, text: HTMLElement, id: string): HTMLElement {
+function workingNode(p: Panel, work: Worked, text: HTMLElement, item: AttentionItem): HTMLElement {
+  const id = item.id;
   const open = el(
     "button",
     {
@@ -660,11 +806,17 @@ function workingNode(p: Panel, work: Worked, text: HTMLElement, id: string): HTM
       sayInRow(p, id, `Could not open the chat (${describeError(error)}). It is at ${work.path}.`, "error", text),
     );
   });
+  // A community row's chat drafts a reply (2026-12-11): its two lines say so, and that nothing is posted yet.
+  if (item.source === "community") {
+    const words = work.status === "waiting" ? "Draft ready. Nothing posted yet." : "Claude is drafting a reply.";
+    return el("span", { class: `attn-working${work.status === "waiting" ? " attn-waiting" : ""}` }, words, " ", open);
+  }
   if (work.status === "waiting") {
+    // The server's own words for a confined chat's report (2026-12-12): never text the chat wrote.
     return el(
       "span",
       { class: "attn-working attn-waiting" },
-      `${work.title} finished. Its answer, and any command to run, is in the chat.`,
+      work.note ? `${work.title} finished. ${work.note}` : `${work.title} finished. Its answer, and any command to run, is in the chat.`,
       " ",
       open,
     );
@@ -696,10 +848,16 @@ export function originOf(item: Pick<AttentionItem, "source" | "kind">): string {
   return [SOURCE_NAMES[item.source], group?.name].filter(Boolean).join(" · ");
 }
 
+/** The place each row was built for: a row whose merge runs stays with it. */
+const rowPlaces = new WeakMap<HTMLElement, Panel>();
+/** Keep *row* with *p* while its merge runs, for a row built outside `rowNode`. */
+export const keepRowWith = (p: Panel, row: HTMLElement): void => void rowPlaces.set(row, p);
+
 /** The row's frame: dot, text column and the empty actions column. */
 function rowShell(p: Panel, item: AttentionItem, meta: string) {
   if (p.table) {
     const made = p.table.shell(p, item, meta);
+    keepRowWith(p, made.row);
     made.text.append(titleNode(p, item, made.row));
     return made;
   }
@@ -731,30 +889,90 @@ function rowShell(p: Panel, item: AttentionItem, meta: string) {
 export function rowNode(p: Panel, item: AttentionItem, data: AttentionOverview): HTMLElement {
   const row = rowNodeBuilt(p, item, data);
   // The table fits the opened state and the primary button to the finished row, a rebuilt one included.
-  if (p.table && row.classList.contains("nt-row")) p.table.finish(p, row, item, data);
+  if (p.table && (p.guest || row.classList.contains("nt-row"))) p.table.finish(p, row, item, data);
   return row;
 }
 
 function rowNodeBuilt(p: Panel, item: AttentionItem, data: AttentionOverview): HTMLElement {
   // A merge in flight is not drawn again: its result lands on the node that asked for it.
+  // One that runs in the page's other place stays there: this place draws its own row, with Merge off.
   const live = item.url ? mergingNode(item.url) : undefined;
-  if (live) return live;
+  if (live && !elsewhere(p, rowPlaces.get(live))) return live;
   const merged = item.url ? mergedRows.get(urlKey(item.url)) : undefined;
   if (merged) return mergedRowNode(p, item, merged);
   // The table's group rows already name the source and the group, so its rows leave them out.
   const meta = [p.table ? "" : originOf(item), item.meta, item.back ? `back: ${item.back}` : ""]
     .filter(Boolean)
     .join(" · ");
-  const { row, text, actions } = rowShell(p, item, meta);
+  const tasks = item.tasks ?? [];
+  const { row, text, actions } = rowShell(p, item, [...tasks, meta].filter(Boolean).join(", "));
   let keepMerge: (() => void) | null = null;
+  // What is open, by name (2026-12-15): a bare count sent the reader to the card to find out which.
+  if (tasks.length) text.append(el("span", { class: "attn-tasks" }, ...tasks.map((name) => el("span", { class: "attn-task" }, name))));
   text.append(el("span", { class: "attn-meta" }, meta));
   const work = workingOf(p, item);
+  // A community row with a draft chat, working or waiting (2026-12-11): the line and its Open chat only, no chip and no
+  // button, so a second chat cannot be started from the row.
+  if (work && item.source === "community") {
+    text.append(workingNode(p, work, text, item));
+    return row;
+  }
   const waiting = !work || work.status === "waiting";
   // The table says "waiting on you" by being in the list; only a chat at work gets a chip there.
   if (!p.table || !waiting) actions.appendChild(statusChip(waiting ? "waiting" : "working"));
-  if (work) text.append(workingNode(p, work, text, item.id));
+  if (work) text.append(workingNode(p, work, text, item));
+  // Dismiss never depends on a chat: the icon shows whether or not one holds the row, so it cannot come and go as chats start and finish.
+  const dismissIcon = () =>
+    iconButton(
+      `Dismiss ${item.title}`,
+      "Hide this until it gets worse or the dismissal runs out",
+      eyeOffIcon(),
+      `${item.id}:dismiss`,
+      (self) => openDismiss(p, item, self),
+    );
+  const canDismiss = item.dismissible && item.actions.includes("dismiss");
   // A chat still working keeps the row; one that finished hands it back with every action.
-  if (!waiting) return row;
+  if (!waiting) {
+    if (canDismiss) actions.appendChild(dismissIcon());
+    return row;
+  }
+  // Draft reply (2026-12-11): only the owner gets it (`can_draft`). It starts at once, with no confirm: drafting posts
+  // nothing, and the chat asks before any post.
+  if (item.can_draft && actionsOf(item).includes("draft")) {
+    actions.appendChild(
+      iconButton(
+        `Draft reply to ${item.title}`,
+        "Open a chat that drafts a reply. Nothing is posted until you approve it in the chat.",
+        pencilIcon(16),
+        `${item.id}:draft`,
+        (self) => startChat(p, item, "draft", self, text),
+      ),
+    );
+  }
+  // Take it on (2026-12-11): a community issue goes into the Parking Lot as a feature note with the issue linked; the
+  // server answers `can_take` only for an admin, an issue (not a pull request) and a configured task-store. One click
+  // sends one request; the answer shows in the opened row's result line (issueReader.ts).
+  if (item.source === "community" && item.can_take) {
+    const take = iconButton(
+      `Take it on: ${item.title}`,
+      "File this request in the Parking Lot with the issue linked. It takes no slot and replies to nobody.",
+      inboxIcon(16),
+      `${item.id}:take`,
+      () =>
+        takeOn(
+          p.context,
+          item.id,
+          // An empty message takes the waiting line away.
+          (message, kind) => (message ? sayInRow(p, item.id, message, kind, text) : unsayStarting(p, item.id, p.root)),
+          () => panel === p,
+        ),
+    );
+    if (isTaking(item.id)) {
+      take.disabled = true;
+      take.setAttribute("aria-busy", "true");
+    }
+    actions.appendChild(take);
+  }
   const offer = item.offer;
   if (offer && offer.can_run) {
     const clean = el(
@@ -762,7 +980,6 @@ function rowNodeBuilt(p: Panel, item: AttentionItem, data: AttentionOverview): H
       {
         type: "button",
         class: "btn btn-quiet bh-act attn-clean",
-        "aria-haspopup": "dialog",
         title: offer.hint || offer.label,
         "data-hint": offer.hint || offer.label,
         "data-focus": `${item.id}:cleanup`,
@@ -770,13 +987,15 @@ function rowNodeBuilt(p: Panel, item: AttentionItem, data: AttentionOverview): H
       offer.label,
     );
     clean.addEventListener("click", () => {
-      if (!openCleanup(offer, clean)) {
+      if (!openCleanup(offer, clean, focusBack(p, clean))) {
         sayInRow(p, item.id, "Box health has not listed that cleanup now. Read again and try once more.", "error", text);
       }
     });
     actions.appendChild(clean);
   }
-  if (data.can_chat && actionsOf(item).includes("review")) {
+  // A GitHub issue row keeps its own button (2026-12-12): issues are reviewed from the group line's Review N and Review
+  // all, in a confined chat of their own; no per-row Review, closed or opened.
+  if (data.can_chat && item.source !== "issues" && actionsOf(item).includes("review")) {
     const investigate = item.source === "home";
     actions.appendChild(
       iconButton(
@@ -788,11 +1007,14 @@ function rowNodeBuilt(p: Panel, item: AttentionItem, data: AttentionOverview): H
       ),
     );
   }
-  if (data.can_chat && actionsOf(item).includes("fix")) {
+  // A pull request that is only behind is updated from here, in the Merge slot, with no chat (2026-12-30).
+  const direct = data.can_chat && actionsOf(item).includes("fix") && fixWord(item) === "Update" ? pullOf(item) : null;
+  if (data.can_chat && actionsOf(item).includes("fix") && !direct) {
     const command = item.fix_mode === "command";
     actions.appendChild(
       iconButton(
-        `Fix ${item.title}`,
+        // "Update #21 ..." already names the action.
+        fixWord(item) === "Update" ? item.title : `Fix ${item.title}`,
         item.fix_note || "Open a chat that fixes this item",
         command ? terminalIcon() : toolIcon(),
         `${item.id}:fix`,
@@ -800,32 +1022,26 @@ function rowNodeBuilt(p: Panel, item: AttentionItem, data: AttentionOverview): H
       ),
     );
   }
+  for (const node of actions.querySelectorAll<HTMLButtonElement>("button[data-focus]")) {
+    if (/:(review|fix|draft)$/.test(node.dataset.focus ?? "")) holdWhileStarting(node, item.id);
+  }
   const pull = data.can_chat && actionsOf(item).includes("merge") ? pullOf(item) : null;
   if (pull) keepMerge = mergeControls(p, item, data, row, text, actions, pull);
-  if (item.dismissible && item.actions.includes("dismiss")) {
-    actions.appendChild(
-      iconButton(
-        `Dismiss ${item.title}`,
-        "Hide this until it gets worse or the dismissal runs out",
-        eyeOffIcon(),
-        `${item.id}:dismiss`,
-        (self) => openDismiss(p, item, self),
-      ),
-    );
-  }
+  if (direct) updateControl(p, item, text, actions, direct);
+  if (canDismiss) actions.appendChild(dismissIcon());
   if ((item.source === "git" || isPersonal(item)) && item.url.startsWith("https://github.com/")) {
-    actions.appendChild(
-      rowMenu(
-        { title: item.title },
-        [button("Open on GitHub", { onClick: () => openOrShow(p.context, item.url, row, rowSink(p, row)) })],
-        {
-          icon: dotsIcon(),
-          label: `More actions for ${item.title}`,
-          title: "More actions: Open on GitHub",
-          className: "btn-icon attn-btn",
-        },
-      ),
+    const more = rowMenu(
+      { title: item.title },
+      [button("Open on GitHub", { onClick: () => openOrShow(p.context, item.url, row, rowSink(p, row)) })],
+      {
+        icon: dotsIcon(),
+        label: `More actions for ${item.title}`,
+        title: "More actions: Open on GitHub",
+        className: "btn-icon attn-btn",
+      },
     );
+    more.querySelector<HTMLElement>(".btn-menu")!.dataset.menuKey = `${item.id}:overflow`;
+    actions.appendChild(more);
   }
   if (keepMerge) keepMerge();
   return row;
@@ -839,17 +1055,61 @@ const CARD_TTL_MS = 60_000;
 /** What the review record read says; shown under a Merge row, never a gate. */
 export type Record_ = { report: ComplianceReport | null } | { error: string };
 
-/** Pull request cards read by a Merge click, with their review record, until they age out. */
-const readCards = new Map<string, { card: PrCard; at: number; record: Record_ }>();
+/** A pull request card read by a Merge click, with its review record and what the lists said when the read began. */
+interface ReadCard {
+  card: PrCard;
+  at: number;
+  /** Absent when only the card was read. */
+  record?: Record_;
+  of: string;
+}
+/** Pull request cards read by a Merge click, until they age out or the lists say something else. */
+const readCards = new Map<string, ReadCard>();
+/** What the lists say about *item*'s pull request now. */
+export const listedNow = (item: Pick<AttentionItem, "id" | "url">): string =>
+  `${getAttention().data?.items.find(({ id }) => id === item.id)?.fingerprint ?? ""} ${listedPull(item.url)}`;
+/** Merge presses still reading their card, by the place that pressed: leaving it drops the press. */
+const pressing = new Map<string, Panel>();
 /** Cards being read again behind an open confirm, so a redraw starts only one read. */
 const rereading = new Set<string>();
 /** Rows merged from this panel: the note that replaces the row until the list drops it. */
 const mergedRows = new Map<string, string>();
 
+/** The place that asked each merge question (the list, or an opened repo): the other one does not draw it too. */
+const askedIn = new Map<string, Panel>();
+/** Say that *p* asks about *url*, on *card* it has just read, so the question goes on if its row becomes an item. */
+export function askIn(p: Panel, url: string, card: PrCard, of: string): void {
+  askedIn.set(urlKey(url), p);
+  readCards.set(urlKey(url), { card, at: Date.now(), of });
+}
+/** What a row merged from the list or from an opened repo says. */
+export const mergedNoteOf = (url: string): string | undefined => mergedRows.get(urlKey(url));
+/** Whether *place* is a place of the page other than *p*. */
+const elsewhere = (p: Panel, place: Panel | undefined): boolean => place !== p && onPage(place);
+
+/** Forget the merge question of *url* when *p* asked it (its row closed, or its repo). */
+export function dropAsked(p: Panel, url: string): void {
+  if (pressing.get(urlKey(url)) === p) pressing.delete(urlKey(url));
+  if (askedIn.get(urlKey(url)) !== p || mergingNode(url)) return;
+  askedIn.delete(urlKey(url));
+  dropConfirm(url, "needs-you");
+}
+/** Whether *p* shows the merge question of *url*, or another place of the page does. */
+export const askedHere = (p: Panel, url: string): boolean => confirmIsOpen(url, "needs-you") && !elsewhere(p, askedIn.get(urlKey(url)));
+export const askedElsewhere = (p: Panel, url: string): boolean => confirmIsOpen(url, "needs-you") && elsewhere(p, askedIn.get(urlKey(url)));
+
+/** A newer card of *url* was read outside a Merge press: a question standing on an older one is held against it. */
+export function noteCard(p: Panel, url: string, card: PrCard, of: string): void {
+  const kept = readCards.get(urlKey(url));
+  if (!kept) return;
+  readCards.set(urlKey(url), { ...kept, card, at: Date.now(), of });
+  if (confirmIsOpen(url, "needs-you")) draw(p, true);
+}
+
 /** The pull request card a Merge click last read for *item*, while it is fresh enough to show. */
-export function readCardOf(item: AttentionItem): { card: PrCard; record: Record_ } | null {
+export function readCardOf(item: AttentionItem): ReadCard | null {
   const read = item.url ? readCards.get(urlKey(item.url)) : undefined;
-  return read && Date.now() - read.at < CARD_TTL_MS ? { card: read.card, record: read.record } : null;
+  return read && Date.now() - read.at < CARD_TTL_MS && read.of === listedNow(item) ? read : null;
 }
 
 /** The repo and number of a pull request item's GitHub link, or null. */
@@ -862,10 +1122,9 @@ const plural_ = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** What the merge gate rests on, as words under the row. Display only: the server decides. */
 export function mergeFacts(card: PrCard): string {
-  const parts = [
-    `${card.ci.passing} of ${card.ci.total} checks passing`,
-    plural_(card.review.approvals, "approval"),
-  ];
+  const { approvals, state } = card.review;
+  const none = card.merge.allowed ? "No approvals, and it can merge without" : state === "review_required" ? "It needs an approval first" : "No approvals";
+  const parts = [`${card.ci.passing} of ${card.ci.total} checks passing`, approvals ? plural_(approvals, "approval") : none];
   if (card.review.changes_requested) {
     parts.push(`${plural_(card.review.changes_requested, "review")} asking for changes`);
   }
@@ -876,9 +1135,11 @@ export function mergeFacts(card: PrCard): string {
 /** Reads the fresh card and its review record; the record's failure never blocks the card. */
 async function readPull(
   p: Panel,
-  key: string,
+  item: AttentionItem,
   pull: { repo: string; number: number },
 ): Promise<PrCard> {
+  // Stamped with what the lists said when the read began: a change while it ran makes the answer old.
+  const of = listedNow(item);
   const [card, record] = await Promise.all([
     fetchPrCard(p.context, pull),
     fetchCompliance(p.context, pull).then(
@@ -886,15 +1147,16 @@ async function readPull(
       (error: unknown): Record_ => ({ error: describeError(error) }),
     ),
   ]);
-  readCards.set(key, { card, at: Date.now(), record });
+  readCards.set(urlKey(item.url), { card, at: Date.now(), record, of });
   return card;
 }
 
-/** The review record as one line: its verdict and whether it covers the current head. */
-export function recordText(record: Record_): string {
-  if ("error" in record) return `Review record not read (${record.error})`;
+/** The review record as one line: its verdict and whether it covers the newest commit. It never stands in the way. */
+export function recordText(record: Record_, can = true): string {
+  const still = can ? " It can still be merged." : "";
+  if ("error" in record) return `Review record not read (${record.error}).${still}`;
   const report = record.report;
-  if (!report) return "No review record on this PR";
+  if (!report) return `No review record.${still}`;
   const covers =
     report.revision === "current"
       ? "current with the head commit"
@@ -908,6 +1170,56 @@ function mergedRowNode(p: Panel, item: AttentionItem, note: string): HTMLElement
   const { row, text } = rowShell(p, item, note);
   text.append(el("span", { class: "attn-meta", role: "status" }, note));
   return row;
+}
+
+/**
+ * The Update button of a behind pull request, in the Merge slot. One press reads the fresh card, and when the
+ * server's gate is open asks GitHub to merge the base into the branch at that head, as the Update branch button
+ * on the GitHub page does. No chat opens. The gate and the head pin are the server's (`update-branch`).
+ */
+function updateControl(p: Panel, item: AttentionItem, text: HTMLElement, actions: HTMLElement, pull: { repo: string; number: number }): void {
+  const update = iconButton(
+    /^update\b/i.test(item.title) ? item.title : `Update ${item.title}`,
+    "Update branch: merge the base into this branch on GitHub, no chat",
+    refreshIcon(),
+    `${item.id}:update`,
+    async (self) => {
+      if (!claimUpdate(item.url)) return;
+      let sent = false;
+      let say: (() => void) | null = null;
+      self.disabled = true;
+      self.setAttribute("aria-busy", "true");
+      try {
+        const card = await fetchPrCard(p.context, pull, true);
+        if (!card.update_branch?.allowed) {
+          const why = card.update_branch?.reason ?? "GitHub will not update this branch from here.";
+          say = () => sayInRow(p, item.id, why, "error", text);
+          return;
+        }
+        await updateBranchPr(p.context, card);
+        announce(`Branch update for ${card.repo}#${card.number} is waiting for GitHub.`);
+        sayInRow(p, item.id, "Update sent to GitHub. The row clears once the branch is current.", "ok", text);
+        // GitHub finishes the update on its own time (202): the button stays off until the row leaves the list.
+        sent = true;
+        await refresh(p, true).catch(() => undefined);
+      } catch (error) {
+        const why = `Branch not updated (${describeError(error)}).`;
+        say = () => sayInRow(p, item.id, why, "error", text);
+      } finally {
+        // After a send the key stays for 60 s so a redraw cannot offer a second press for the same head.
+        if (sent) setTimeout(() => (releaseUpdate(item.url), draw(p, true)), 60_000);
+        else releaseUpdate(item.url);
+        // Still on the page: turn it back on. A redraw meanwhile drew a disabled copy of it: draw again from the guard's state.
+        if (!sent && self.isConnected) {
+          self.disabled = false;
+          self.removeAttribute("aria-busy");
+        } else if (!sent) draw(p, true);
+        say?.();
+      }
+    },
+  );
+  update.disabled = isUpdating(item.url);
+  actions.appendChild(update);
 }
 
 /**
@@ -930,24 +1242,31 @@ function mergeControls(
   const read = readCards.get(key);
   // A card ages out after 60 s, except while its confirm is open: that one is read again (once)
   // and kept, so a redraw never closes a confirm the owner is looking at.
-  const confirmOpen = confirmIsOpen(item.url);
-  const aged = read !== undefined && Date.now() - read.at >= CARD_TTL_MS;
+  const theirs = elsewhere(p, askedIn.get(key));
+  const confirmOpen = askedHere(p, item.url);
+  // The same when the lists changed since: until the new read ends, nothing is merged on the old card.
+  const changed = read !== undefined && read.of !== listedNow(item);
+  const aged = read !== undefined && (changed || Date.now() - read.at >= CARD_TTL_MS);
   const card = read && (!aged || confirmOpen) ? read.card : null;
   if (read && aged && confirmOpen && !rereading.has(key)) {
     rereading.add(key);
-    void readPull(p, key, pull)
-      .catch(() => undefined)
+    void readPull(p, item, pull)
+      .catch((error: unknown) => {
+        // The question stands on what is no longer known, so it goes, and says why.
+        dropConfirm(item.url, "needs-you");
+        readCards.delete(key);
+        draw(p, true);
+        sayInRow(p, item.id, `The pull request could not be read again (${describeError(error)}), so the merge question closed. Press Merge again.`, "error", text);
+      })
       .finally(() => {
         rereading.delete(key);
         draw(p, true);
       });
-  } else if (read && aged && !confirmOpen) {
+  } else if (read && aged && !confirmIsOpen(item.url, "needs-you")) {
     readCards.delete(key);
   }
-  // Only a confirm this panel opened (it holds a read card) is this panel's to drop: Your move
-  // shares prs.ts's confirm map, and its confirm for the same pull request is left alone.
-  const lostConfirm = confirmOpen && read !== undefined && (card === null || !card.merge.allowed);
-  if (lostConfirm) dropConfirm(item.url);
+  /** Why the question closed by itself (another commit, a draft, a closed pull request, a shut gate). */
+  let lost: string | null = null;
   const deps = {
     context: p.context,
     // Fresh: this runs after a merge, and the held Git list still has the merged pull request.
@@ -955,75 +1274,145 @@ function mergeControls(
       await refresh(p, true);
     },
   };
+  // The place that asked, or the one mounted in its stead: a merge can outlast a visit to another page.
+  const now = (): Panel => (onPage(p) ? p : p.guest ? ([...guests].at(-1) ?? panel ?? p) : (panel ?? p));
   const hooks: MergeHooks = {
     origin: "needs-you",
+    place: () => [...now().root.querySelectorAll<HTMLElement>(".attn-row")].find((node) => node.dataset.id === item.id) ?? null,
     rebuild: (fresh) => {
       const kept = readCards.get(key);
-      readCards.set(key, { card: fresh, at: Date.now(), record: kept?.record ?? { report: null } });
-      return rowNode(p, item, data);
+      readCards.set(key, { card: fresh, at: Date.now(), record: kept?.record, of: kept?.of ?? listedNow(item) });
+      return rowNode(now(), item, data);
     },
+    started: () => queueMicrotask(() => drawOthers(p)),
+    again: () => {
+      const here = now();
+      here.guest?.();
+      // The other place turned its Merge off when this one began.
+      queueMicrotask(() => drawOthers(here));
+    },
+    closed: (words) => void (lost = words),
+    waiting: changed,
     merged: (done, result) => {
       readCards.delete(key);
       const how = result.method === "squash" ? "squashed" : "merge commit";
       const note = `Merged #${done.number} (${how})${result.sha ? ` ${result.sha.slice(0, 7)}` : ""}`;
       mergedRows.set(key, note);
-      return mergedRowNode(p, item, note);
+      askedIn.delete(key);
+      // The page's other place stops offering Merge now, not with the next answer.
+      queueMicrotask(() => drawOthers(p));
+      // A card list shows the merged item in its card's shape at once, not only after the refresh.
+      return p.guest || p.root.classList.contains("nt-cards") ? rowNode(p, item, data) : mergedRowNode(p, item, note);
     },
   };
   const shut = card !== null && !card.merge.allowed;
   const merge = iconButton(
-    `Merge ${item.title}`,
+    // A ready pull request's title already begins "Merge".
+    /^merge\b/i.test(item.title) ? item.title : `Merge ${item.title}`,
     shut ? (card.merge.reason ?? "Merge is off") : "Merge (asks to confirm first)",
     gitMergeIcon(),
     `${item.id}:merge`,
     async (self) => {
+      if (pressing.has(key)) return;
+      pressing.set(key, p);
       self.disabled = true;
+      // The place was left, or the row went, while the card was read: nothing is asked any more.
+      const stands = (): boolean => {
+        const still = pressing.get(key) === p;
+        if (still) pressing.delete(key);
+        return still && onPage(p);
+      };
       try {
-        const fresh = await readPull(p, key, pull);
-        if (fresh.merge.allowed) openConfirm(fresh);
+        const fresh = await readPull(p, item, pull);
+        if (!stands()) return;
+        if (fresh.merge.allowed) {
+          askedIn.set(key, p);
+          openConfirm(fresh, "needs-you");
+        }
       } catch (error) {
-        self.disabled = false;
+        if (!stands()) return;
+        // A redraw meanwhile drew the button off again.
+        if (self.isConnected) self.disabled = false;
+        else draw(p, true);
         sayInRow(p, item.id, `Could not check whether it can merge (${describeError(error)}).`, "error", text);
         return;
       }
       draw(p, true);
     },
   );
-  merge.disabled = shut;
+  merge.disabled = shut || pressing.has(key) || mergingNode(item.url) !== undefined;
   actions.appendChild(merge);
   if (card && read) {
     text.append(el("span", { class: "attn-meta attn-merge-facts" }, mergeFacts(card)));
-    text.append(el("span", { class: "attn-meta attn-merge-record" }, recordText(read.record)));
+    if (read.record) text.append(el("span", { class: "attn-meta attn-merge-record" }, recordText(read.record, card.merge.allowed)));
     if (shut && card.merge.reason) text.append(el("span", { class: "pr-why" }, card.merge.reason));
   }
   return () => {
-    if (card) keepConfirm(deps, card, row, actions, hooks);
-    if (lostConfirm) sayInRow(p, item.id, "The merge confirm closed; press Merge again.", "info", text);
+    if (card && !theirs) keepConfirm(deps, card, row, actions, hooks);
+    if (confirmOpen && !confirmIsOpen(item.url, "needs-you")) sayInRow(p, item.id, lost ?? "The merge confirm closed; press Merge again.", "info", text);
   };
 }
 
+/**
+ * A card's dialog closed after a redraw replaced the button that opened it: the focus goes to the button in its place
+ * (for an action inside a closed More, the More button takes it, needsCardNodes.ts).
+ */
+const focusBack = (p: Panel, opener: HTMLElement) => (): void => {
+  const key = opener.dataset.focus;
+  if (opener.isConnected || !key) return;
+  [...p.root.querySelectorAll<HTMLElement>(p.guest ? "[data-focus]" : ".nc [data-focus]")].find((node) => node.dataset.focus === key)?.focus();
+};
+
 // ── Fix ─────────────────────────────────────────────────────────────────────
 
-/** One line on what a Fix chat does, per kind (the approval note comes from the server). */
+/** What a Fix chat does, per kind, with the approval it will meet (2026-12-23: the server's note said the same again). */
 export const FIX_JOBS: Record<string, string> = {
-  "pr-failing": "Works on a fresh copy of the PR branch, fixes the failing checks and pushes the fix.",
-  "pr-update": "Merges the base branch into the PR branch, or names who has to approve it.",
-  "alerts-fix": "Bumps the fixed versions on a new branch and opens a draft PR.",
+  "pr-failing": "Works on a fresh copy of the pull request's branch, fixes what stops it (failing checks or conflicts) and pushes the fix. It does not merge.",
+  "pr-update": "Brings the pull request up to date with the branch it merges into, or names who has to approve it. It does not merge.",
+  "alerts-fix": "Raises these packages to their fixed versions on a new branch and opens a draft pull request.",
   "alerts-stuck": "Finds the commit that fixed each alert, then asks you before dismissing it.",
   branch: "Lists the branch's own commits, then asks you before deleting it.",
-  sweep: "Finds the root cause in the latest run's log and fixes it on a branch with a draft PR.",
+  sweep: "Finds the root cause in the latest run's log and fixes it on a branch with a draft pull request. It asks you before it runs the workflow again.",
   account: "Names the token and the Key Vault secret behind it, and writes you the prompt that rotates it.",
   "repo-error": "Names the token and the Key Vault secret behind it, and writes you the prompt that rotates it.",
   mount: "Lists the biggest folders under the mount and asks before deleting anything.",
   units: "Reads the unit's journal and ends with one command for you to run in PowerShell.",
 };
 
-/** The confirm before a Fix chat: what it does, the approval it will meet, then Start or Cancel. */
+/** A pr-update that is blocked, not behind: the chat's brief changes nothing when a review is all it waits on. */
+const FIX_BLOCKED = "If it waits on a review, names who has to give it and changes nothing; otherwise brings the pull request up to date. It does not merge.";
+
+/** What the button of *item*'s Fix chat is called: a pull request that is only behind is updated. */
+export const fixWord = (item: Pick<AttentionItem, "kind" | "title">): "Fix" | "Update" =>
+  item.kind === "pr-update" && /^update\b/i.test(item.title) ? "Update" : "Fix";
+
+/** How many alerts an alerts-fix item is about, from its title; 0 when it does not say. */
+export const alertsOf = (item: AttentionItem | null): number => Number(/^(\d+) Dependabot alert/.exec(item?.title ?? "")?.[1] ?? 0);
+
+/** The packages an alerts-fix chat takes on, each with its alerts; the shortened list may hold fewer than the item counts. */
+function alertList(item: AttentionItem): HTMLElement | null {
+  const repo = item.kind === "alerts-fix" ? getGit().data?.repos.find((found) => found.repo.toLowerCase() === repoOfUrl(item.url)) : undefined;
+  if (!repo) return null;
+  const counts = new Map<string, number>();
+  for (const alert of repo.alerts) if (alert.bucket === "fix") counts.set(alert.package, (counts.get(alert.package) ?? 0) + 1);
+  if (!counts.size) return null;
+  const known = [...counts.values()].reduce((sum, n) => sum + n, 0);
+  const rest = alertsOf(item) - fixedCount(repo, item) - known;
+  return el(
+    "ul",
+    { class: "attn-fix-list" },
+    ...[...counts].map(([name, n]) => el("li", {}, `${name}, ${plural_(n, "alert")}`)),
+    rest > 0 ? el("li", {}, `${plural_(rest, "more alert")} the shortened list does not name`) : null,
+  );
+}
+
+/** The confirm before a Fix chat: what it does and what it takes on, then Start or Cancel. */
 function openFix(p: Panel, item: AttentionItem, opener: HTMLElement, text: HTMLElement): void {
   let close: () => void = () => undefined;
-  const start = button("Start Fix chat", {
+  const word = fixWord(item);
+  const start = button(`Start ${word} chat`, {
     kind: "primary",
-    title: "Open the Fix chat now. It still asks you before every write that needs approval.",
+    title: "Open the chat now. It still asks you before every write that needs approval.",
     onClick: () => {
       close();
       void startChat(p, item, "fix", opener, text);
@@ -1034,45 +1423,81 @@ function openFix(p: Panel, item: AttentionItem, opener: HTMLElement, text: HTMLE
     "div",
     { class: "attn-dlg" },
     el("p", { class: "attn-dlg-item" }, item.title),
-    el("p", { class: "attn-fix-job" }, FIX_JOBS[item.kind] ?? "Opens a chat that fixes this item."),
-    el(
-      "p",
-      { class: "attn-fix-note" },
-      el("strong", {}, "Approval: "),
-      item.fix_note ?? "The chat asks you before any write that needs approval.",
-    ),
+    alertList(item),
+    el("p", { class: "attn-fix-job" }, (item.kind === "pr-update" && word === "Fix" ? FIX_BLOCKED : FIX_JOBS[item.kind]) ?? item.fix_note ?? "Opens a chat that fixes this item. It asks you before any write that needs approval."),
     el("div", { class: "attn-dlg-actions" }, start, cancel),
   );
   const dialog = openDialog({
-    title: "Start a Fix chat",
+    title: word === "Update" ? "Start an Update chat" : "Start a Fix chat",
     body,
     opener,
     id: "attn-fix",
     closeLabel: "Close",
     className: "attn-dialog-card",
+    onClose: focusBack(p, opener),
   });
   close = dialog.close;
 }
 
 // ── Review ──────────────────────────────────────────────────────────────────
 
-/** Starts a chat (the argument says to ride over the slot limit) or throws; marks what it took. */
-type Starter = (rideUnparked: boolean) => Promise<string | void>;
+/** Starts a chat (the argument says to ride over the slot limit) or throws; marks what it took. *waiting* is told when the answer is late. */
+type Starter = (rideUnparked: boolean, waiting: () => void) => Promise<string | void>;
+
+/**
+ * Whether a wait *p* asked for goes on. An opened repo is mounted again when the window changes width: its start
+ * is still waited for while the page is there, or a second press would open a second chat (2026-12-23).
+ */
+const stillWaits = (p: Panel): boolean => onPage(p) || Boolean(p.guest && panel);
+
+/**
+ * Post a start on *ids*; null when the answer was lost and the list then showed it: one working chat that
+ * was not on any of them before the post holds every one of them. An item still on the chat it was on before
+ * says nothing either way: the server leaves an item of a blocked chat out of a batch.
+ */
+function startOr<T>(p: Panel, ids: string[], post: () => Promise<T>, waiting: () => void): Promise<{ made: T } | null> {
+  const listed = getAttention().data?.items ?? [];
+  const before = new Set<string>();
+  for (const id of ids) {
+    for (const holder of [listed.find((entry) => entry.id === id)?.working, p.worked.get(id)]) if (holder) before.add(holder.session_id);
+  }
+  const check = async (): Promise<boolean> => {
+    const { answer, newest } = readList(p);
+    const data = await answer;
+    const holders = new Set<string | null>();
+    for (const id of ids) {
+      const found = data.items.find((entry) => entry.id === id);
+      const chat = found?.working?.session_id;
+      if (chat && before.has(chat)) continue;
+      holders.add(chat && heldByWorkingChat(found) ? chat : null);
+    }
+    if (holders.size !== 1 || holders.has(null)) return false;
+    if (stillWaits(p) && newest()) setAttention(data);
+    return true;
+  };
+  return confirmStart({ ids, post, check, waiting, alive: () => stillWaits(p) });
+}
+
+const CHAT_NAMES: Record<AttentionChatAction, string> = { review: "A Review", fix: "A Fix", draft: "A Draft reply" };
+const CHAT_WORDS: Record<AttentionChatAction, string> = { review: "Review", fix: "Fix", draft: "Draft reply" };
 
 function chatStarter(p: Panel, item: AttentionItem, action: AttentionChatAction): Starter {
-  return async (rideUnparked) => {
-    const made = await startAttentionChat(p.context, item.id, action, rideUnparked);
+  return async (rideUnparked, waiting) => {
+    const got = await startOr(p, [item.id], () => startAttentionChat(p.context, item.id, action, rideUnparked), waiting);
+    if (!got) return undefined;
+    const made = got.made;
     p.worked.set(item.id, {
       session_id: made.session_id,
       title: item.title,
       path: made.path,
       started: !made.existing,
     });
-    // The item was already held by the other kind of chat: say so, never show a started Fix.
+    attentionChanged();
+    // The item was already held by another kind of chat: say so, never show a started Fix.
     const holder = made.holder_action;
     if (made.existing && holder && holder !== action) {
-      const [has, want] = holder === "review" ? ["A Review", "Fix"] : ["A Fix", "Review"];
-      return `${has} chat already holds this item; open it, or wait for it to finish before ${want}.`;
+      // An action name this page does not know reads as "Another", never "undefined".
+      return `${CHAT_NAMES[holder] ?? "Another"} chat already holds this item; open it, or wait for it to finish before ${CHAT_WORDS[action]}.`;
     }
     return undefined;
   };
@@ -1084,13 +1509,11 @@ function batchStarter(
   name: string,
   items: AttentionItem[],
 ): Starter {
-  return async (rideUnparked) => {
-    const made = await startAttentionBatch(
-      p.context,
-      target,
-      items.map((item) => item.id),
-      rideUnparked,
-    );
+  return async (rideUnparked, waiting) => {
+    const ids = items.map((item) => item.id);
+    const got = await startOr(p, ids, () => startAttentionBatch(p.context, target, ids, rideUnparked), waiting);
+    if (!got) return;
+    const made = got.made;
     // The server leaves out items another chat holds; those show as held on the refresh.
     const took = made.item_ids ?? items.map((item) => item.id);
     for (const item of items) {
@@ -1102,16 +1525,16 @@ function batchStarter(
         started: !made.existing,
       });
     }
+    attentionChanged();
   };
 }
 
 /** Post one Review N and mark the items it took as worked; returns what the server left out. */
-async function postMany(p: Panel, items: AttentionItem[], rideUnparked: boolean) {
-  const made = await startAttentionReviewMany(
-    p.context,
-    items.map((item) => item.id),
-    rideUnparked,
-  );
+async function postMany(p: Panel, items: AttentionItem[], rideUnparked: boolean, waiting: () => void) {
+  const ids = items.map((item) => item.id);
+  const got = await startOr(p, ids, () => startAttentionReviewMany(p.context, ids, rideUnparked), waiting);
+  if (!got) return [];
+  const made = got.made;
   const took = made.item_ids ?? items.map((item) => item.id);
   for (const item of items) {
     if (!took.includes(item.id)) continue;
@@ -1122,6 +1545,7 @@ async function postMany(p: Panel, items: AttentionItem[], rideUnparked: boolean)
       started: !made.existing,
     });
   }
+  attentionChanged();
   return made.skipped ?? [];
 }
 
@@ -1131,8 +1555,8 @@ async function postMany(p: Panel, items: AttentionItem[], rideUnparked: boolean)
  * says how many.
  */
 function manyStarter(p: Panel, items: AttentionItem[]): Starter {
-  return async (rideUnparked) => {
-    const skipped = await postMany(p, items, rideUnparked);
+  return async (rideUnparked, waiting) => {
+    const skipped = await postMany(p, items, rideUnparked, waiting);
     if (!skipped.length) return undefined;
     // Say which were left out and why (a home item or a failed unit is kept apart on purpose).
     const titles = new Map(items.map((item) => [item.id, item.title]));
@@ -1176,7 +1600,9 @@ const carriesOutsideText = (item: AttentionItem): boolean =>
  */
 export function reviewGroups(items: AttentionItem[]): AttentionItem[][] {
   const home = items.filter((item) => item.source === "home");
-  const left = items.filter((item) => item.source !== "home");
+  // GitHub issue text goes only to the confined reviewer (2026-12-12): never in a group with other sources.
+  const issues = items.filter((item) => item.source === "issues");
+  const left = items.filter((item) => item.source !== "home" && item.source !== "issues");
   const units = left.filter((item) => item.kind === "units");
   const others = left.filter((item) => item.kind !== "units");
   const unitsAlone = units.length > 0 && others.some(carriesOutsideText);
@@ -1188,6 +1614,7 @@ export function reviewGroups(items: AttentionItem[]): AttentionItem[][] {
   add(together);
   if (unitsAlone) add(units);
   add(home);
+  add(issues);
   return groups.filter((group) => group.length);
 }
 
@@ -1209,7 +1636,7 @@ export async function reviewEverything(
   everythingBusy = true;
   // Ids of every group that started in this run (the server may have left some out; those are not worked).
   const startedIds = new Set<string>();
-  const start: Starter = async (rideUnparked) => {
+  const start: Starter = async (rideUnparked, waiting) => {
     let started = 0;
     let left = 0;
     let failed = "";
@@ -1217,22 +1644,31 @@ export async function reviewEverything(
       const todo = group.filter((item) => !p.worked.has(item.id) && !startedIds.has(item.id));
       if (!todo.length) continue;
       try {
-        left += (await postMany(p, todo, rideUnparked)).length;
+        left += (await postMany(p, todo, rideUnparked, waiting)).length;
         for (const item of todo) startedIds.add(item.id);
         started += 1;
       } catch (error) {
-        if (!started) throw error;
+        if (!started || error instanceof StartAbandoned) throw error;
         // Chats exist already: show them. Slots-full still opens its dialog, and its retry resumes here.
         if (slotsFullOf(error)) {
           draw(p, true);
           throw error;
         }
-        failed = `group ${at + 1} of ${groups.length} (${plural(todo.length, "item")}) failed (${describeError(error)})`;
+        const group_ = `group ${at + 1} of ${groups.length} (${plural(todo.length, "item")})`;
+        // A lost answer is not a failure.
+        failed =
+          error instanceof StartUnconfirmed || error instanceof StartPending
+            ? `${group_} is not confirmed; look for its chat in the list on the left`
+            : startVerdict(error) === "made"
+              ? `${group_}: ${describeError(error).replace(/\.$/, "")}`
+              : `${group_} failed (${describeError(error)})`;
         break;
       }
     }
     const parts: string[] = [];
     if (failed) parts.push(`${plural(started, "chat")} started; ${failed}.`);
+    else if (started > 1 && groups.some((group) => group[0]?.source === "issues"))
+      parts.push(`${started} chats started: GitHub issues are reviewed in a chat of their own that can only read.`);
     if (left) parts.push(`${left} left out of the review.`);
     return parts.join(" ") || undefined;
   };
@@ -1243,7 +1679,13 @@ export async function reviewEverything(
 }
 
 /** Read the list again and draw it (the table's actions call this after a change). */
-export const reloadPanel = (p: Panel): Promise<void> => refresh(p);
+export const reloadPanel = (p: Panel, fresh = false): Promise<void> => refresh(p, fresh);
+
+/** Take the "Still starting" line away, from the row's message line and from *scope*. */
+function unsayStarting(p: Panel, rowId: string | null, scope: HTMLElement): void {
+  if (rowId) p.table?.message(p, rowId, null);
+  for (const node of scope.querySelectorAll(".flash")) if (node.textContent === STILL_STARTING) node.remove();
+}
 
 async function runStart(
   p: Panel,
@@ -1255,23 +1697,69 @@ async function runStart(
   onSettled?: () => void,
 ): Promise<void> {
   let dialogOpen = false;
-  try {
-    const note = await start(false);
-    draw(p, true);
-    void refresh(p);
-    if (note) {
-      const row = [...p.root.querySelectorAll<HTMLElement>(".attn-row")].find(
-        (r) => r.dataset.id === (rowId ?? host.closest<HTMLElement>(".attn-row")?.dataset.id),
-      );
-      const into = row?.querySelector<HTMLElement>(".attn-text") ?? p.root;
-      if (rowId) sayInRow(p, rowId, note, "info", into);
-      else flash(into, note, "info");
+  // A start from outside the list (the Overview board's Review all, 2026-12-11) gets its note beside its button. Read
+  // before the start: the redraw that follows replaces the list's own buttons.
+  const outside = !p.root.contains(opener);
+  // An item can show twice (the Overview's urgent block and its list row, 2026-12-09): the note goes to the copy the
+  // user acted on, read before the redraw replaces it, and to the list row when that is unknown.
+  const fromUrgent = !!(opener.closest(".nt-urgent") ?? host.closest(".nt-urgent"));
+  const actedId = rowId ?? host.closest<HTMLElement>(".attn-row")?.dataset.id;
+  // The place that asked, or the one mounted in its stead.
+  const at = (): Panel => (onPage(p) || !p.guest ? p : ([...guests].at(-1) ?? panel ?? p));
+  // Where a note goes now: a redraw replaces the row the click came from.
+  const spot = (): HTMLElement => {
+    const rows = [...at().root.querySelectorAll<HTMLElement>(".attn-row")].filter((r) => r.dataset.id === actedId);
+    const row = rows.find((r) => !!r.closest(".nt-urgent") === fromUrgent) ?? rows.find((r) => !r.closest(".nt-urgent")) ?? rows[0];
+    return row?.querySelector<HTMLElement>(".attn-text") ?? (outside && host.isConnected ? host : at().root);
+  };
+  const say = (words: string, kind: "info" | "error"): void => {
+    if (rowId) sayInRow(at(), rowId, words, kind, spot());
+    else flash(spot(), words, kind);
+  };
+  let held: HTMLButtonElement | null = null;
+  let late = false;
+  const waiting = (): void => {
+    late = true;
+    if (opener instanceof HTMLButtonElement) {
+      held = opener;
+      held.disabled = true;
     }
+    if (!(outside ? host : at().root).textContent?.includes(STILL_STARTING)) say(STILL_STARTING, "info");
+  };
+  // The waiting line leaves and the button comes back.
+  const settle = (): void => {
+    if (!late) return;
+    if (held) held.disabled = false;
+    unsayStarting(at(), rowId, outside ? host : at().root);
+  };
+  try {
+    const note = await start(false, waiting);
+    settle();
+    draw(at(), true);
+    void refresh(at());
+    if (note) say(note, "info");
   } catch (error) {
     const full = slotsFullOf(error);
+    if (error instanceof StartAbandoned) return;
+    if (error instanceof StartPending) {
+      say(STILL_STARTING, "info");
+      return;
+    }
+    // A wait that ends here, in slots full too, takes its line and its button's hold with it.
+    settle();
     if (full) {
       dialogOpen = true;
       openSlotsFull(p, full, opener, start, what, onSettled);
+    } else if (error instanceof StartUnconfirmed) {
+      draw(at(), true);
+      say(NOT_CONFIRMED, "info");
+    } else if (startVerdict(error) === "made") {
+      // The chat is there without its brief: the server's own sentence says what to do about it.
+      draw(at(), true);
+      say(describeError(error), "error");
+      // The read shows the chat on its row; without the table that redraws the line away, so it is said again.
+      await refresh(at());
+      say(describeError(error), "error");
     } else if (rowId) sayInRow(p, rowId, `Could not start the ${what} (${describeError(error)}).`, "error", host);
     else flash(host, `Could not start the ${what} (${describeError(error)}).`, "error");
   } finally {
@@ -1287,14 +1775,15 @@ function startChat(
   opener: HTMLElement,
   text: HTMLElement,
 ) {
-  return runStart(p, chatStarter(p, item, action), opener, text, action === "fix" ? "Fix chat" : "review", item.id);
+  const what = action === "fix" ? `${fixWord(item)} chat` : action === "draft" ? "draft chat" : "review";
+  return runStart(p, chatStarter(p, item, action), opener, text, what, item.id);
 }
 
-/** The items a line's Review all would take: Review offered, not held, not just started. */
+/** The items a line's Review all would take: Review offered, not held, not assigned elsewhere, not another person's issue, not just started. */
 export function reviewable(p: { worked: Map<string, unknown> }, items: AttentionItem[]): AttentionItem[] {
   return items.filter(
     (item) =>
-      actionsOf(item).includes("review") && !held(item) && !assignedElsewhere(item, viewerLogin()) && !p.worked.has(item.id),
+      actionsOf(item).includes("review") && !held(item) && !assignedElsewhere(item, viewerLogin()) && !notForYou(item) && !p.worked.has(item.id),
   );
 }
 
@@ -1339,6 +1828,71 @@ export function reviewAllNode(
   return node;
 }
 
+/** Start one source's own Review (what its line's Review N does), from the Review all menu of a card list (2026-12-22). */
+export async function reviewSource(p: Panel, block: Block, opener: HTMLElement, host: HTMLElement): Promise<void> {
+  if (sourcesBusy.has(block.source)) return;
+  // Out until its answer, or until its slots-full dialog closes. The menu may be redrawn meanwhile, so its line is found again.
+  const busy = (on: boolean): void => {
+    if (on) sourcesBusy.add(block.source);
+    else sourcesBusy.delete(block.source);
+    p.root.querySelector(`[data-focus="tool:review-source:${block.source}"]`)?.setAttribute("aria-disabled", String(on));
+  };
+  busy(true);
+  const start = batchStarter(p, { source: block.source }, block.name, sourceReviewable(p, block).slice(0, BATCH_MAX));
+  await runStart(p, start, opener, host, "review", null, () => busy(false));
+}
+
+const sourcesBusy = new Set<AttentionSource>();
+
+/** Whether *source*'s Review from the menu is on its way. */
+export const reviewingSource = (source: AttentionSource): boolean => sourcesBusy.has(source);
+
+/** The items of *block* its Review may take: reviewable, and of a kind this page knows. */
+export const sourceReviewable = (p: Panel, block: Block): AttentionItem[] =>
+  reviewable(p, block.groups.filter((group) => group.key !== "other").flatMap((group) => group.items));
+
+/**
+ * The Overview's Home security button (2026-12-10): Investigate starts the same chat as the Home security
+ * source's Review in this panel (the source batch, `{source: "home"}`), on every open home alert it may take;
+ * once a chat holds them the button opens it. Same rules as the panel's own button: only a viewer who can
+ * start chats, never an item held, assigned elsewhere or just started.
+ */
+export function homeInvestigatorFor(p: Panel): HomeInvestigator {
+  const look = (): { take: AttentionItem[]; work: Worked | null } => {
+    const data = getAttention().data;
+    if (!data?.can_chat) return { take: [], work: null };
+    const items = data.items.filter((item) => item.source === "home");
+    const take = reviewable(p, items).slice(0, BATCH_MAX);
+    const work = take.length ? null : (items.map((item) => workingOf(p, item)).find((w) => w !== null) ?? null);
+    return { take, work };
+  };
+  return {
+    action: () => {
+      const { take, work } = look();
+      return take.length ? "investigate" : work ? "chat" : "open";
+    },
+    run: async (opener, host) => {
+      const { take, work } = look();
+      if (take.length) {
+        // aria-disabled, not disabled: a disabled button drops keyboard focus to the page (review round 1).
+        if (opener.getAttribute("aria-disabled") === "true") return;
+        opener.setAttribute("aria-disabled", "true");
+        try {
+          await runStart(p, batchStarter(p, { source: "home" }, SOURCE_NAMES.home, take), opener, host, "investigation");
+        } finally {
+          opener.removeAttribute("aria-disabled");
+        }
+      } else if (work) {
+        try {
+          await p.context.navigation.openSession(work.session_id);
+        } catch (error) {
+          flash(host, `Could not open the chat (${describeError(error)}). It is at ${work.path}.`, "error");
+        }
+      }
+    },
+  };
+}
+
 function openSlotsFull(
   p: Panel,
   full: SlotsFull,
@@ -1368,13 +1922,23 @@ function openSlotsFull(
     title: "Start the chat now, over the slot limit. Nothing is started until you press this.",
     onClick: async () => {
       replaceChildren(status, []);
+      const waiting = (): void => {
+        if (!status.textContent) replaceChildren(status, [notice(STILL_STARTING, "info")]);
+      };
       try {
-        await start(true);
+        await start(true, waiting);
         close();
         draw(p, true);
         void refresh(p);
       } catch (error) {
-        replaceChildren(status, [notice(`Could not start the ${what} (${describeError(error)}).`, "error")]);
+        if (error instanceof StartAbandoned) return;
+        const late = error instanceof StartUnconfirmed || error instanceof StartPending;
+        const made = startVerdict(error) === "made";
+        if (made) void refresh(p);
+        const words = late ? (error as Error).message : made ? describeError(error) : `Could not start the ${what} (${describeError(error)}).`;
+        // The dialog may have been closed during the wait: then the page says it.
+        if (status.isConnected) replaceChildren(status, [notice(words, late ? "info" : "error")]);
+        else flash(p.root, words, late ? "info" : "error");
       }
     },
   });
@@ -1391,17 +1955,21 @@ function openSlotsFull(
     ),
     holders.length ? el("p", { class: "meta" }, "Chats holding them:") : null,
     holders.length ? el("ul", { class: "attn-holders" }, ...holders) : null,
-    el("div", { class: "attn-dlg-actions" }, copy, anyway),
+    // A draft's 409 carries no brief (2026-12-11), so there is nothing to copy.
+    el("div", { class: "attn-dlg-actions" }, full.brief ? copy : null, anyway),
     status,
   );
   const dialog = openDialog({
-    title: `No free slot for a ${what === "review" ? "review" : "Fix"} chat`,
+    title: `No free slot for a ${what === "review" ? "review" : what === "draft chat" ? "draft" : "Fix"} chat`,
     body,
     opener,
     id: "attn-slots",
     closeLabel: "Close",
     className: "attn-dialog-card",
-    onClose: onClosed,
+    onClose: () => {
+      focusBack(p, opener)();
+      onClosed?.();
+    },
   });
   close = dialog.close;
 }
@@ -1468,6 +2036,7 @@ function openDismiss(p: Panel, item: AttentionItem, opener: HTMLElement): void {
     id: "attn-dismiss",
     closeLabel: "Close",
     className: "attn-dialog-card",
+    onClose: focusBack(p, opener),
   });
   close = dialog.close;
 }
@@ -1516,7 +2085,14 @@ function skipFromFold(p: Panel, item: AttentionItem): HTMLButtonElement {
 }
 
 /** The dismissed items as a list with their Restore actions (the old fold and the Needs you table share it). */
-export function dismissedList(p: Panel, items: AttentionItem[], listId: string, hidden: boolean): HTMLElement {
+export function dismissedList(
+  p: Panel,
+  items: AttentionItem[],
+  listId: string,
+  hidden: boolean,
+  /** The Dismissed bar's rows (2026-12-15): title over origin, then this "dismissed ..." time, Restore, the reason. */
+  dismissedWhen?: (item: AttentionItem) => string,
+): HTMLElement {
   return el(
     "ul",
     { class: "attn-dismissed-list", id: listId, hidden },
@@ -1526,9 +2102,11 @@ export function dismissedList(p: Panel, items: AttentionItem[], listId: string, 
       // Quiet rows (2026-11-08): no "Dismissed" pill (the fold says it), a compact Restore styled
       // like Review all and level with the title, one detail line, and the reason on one line that
       // opens to its full text on a click or tap.
+      let row: HTMLElement;
       const restore = el("button", {
         type: "button",
         class: "attn-review-all attn-restore",
+        "data-focus": `${item.id}:restore`,
         title: "Put this item back in Needs you",
         "aria-label": `Restore ${item.title}`,
       });
@@ -1551,7 +2129,7 @@ export function dismissedList(p: Panel, items: AttentionItem[], listId: string, 
       const why: HTMLElement | null = reason
         ? el(
             "button",
-            { type: "button", class: "attn-dismissed-reason", title: reason, "aria-expanded": "false" },
+            { type: "button", class: "attn-dismissed-reason", title: reason, "aria-expanded": "false", "data-focus": `${item.id}:reason` },
             reason,
           )
         : null;
@@ -1559,7 +2137,23 @@ export function dismissedList(p: Panel, items: AttentionItem[], listId: string, 
         const open = why.getAttribute("aria-expanded") !== "true";
         why.setAttribute("aria-expanded", String(open));
       });
-      const row: HTMLElement = el(
+      if (dismissedWhen) {
+        const when = dismissedWhen(item);
+        const barRow: HTMLElement = el(
+          "li",
+          { "data-id": item.id },
+          el("div", { class: "nt-fbar-ft" }, el("b", {}, item.title), el("span", {}, originOf(item))),
+          when ? el("span", { class: "nt-fbar-back is-muted" }, when) : null,
+          skip,
+          restore,
+          why,
+        );
+        restore.classList.replace("attn-review-all", "btn");
+        restore.classList.add("btn-quiet", "nt-fbar-btn");
+        row = barRow;
+        return row;
+      }
+      row = el(
         "li",
         { class: "attn-dismissed-row", "data-id": item.id },
         el("span", { class: "attn-title" }, item.title),
@@ -1848,34 +2442,59 @@ function restoreMark(p: Panel, mark: string | null): void {
     kind === "focus"
       ? [...p.root.querySelectorAll<HTMLElement>("[data-focus]")].find((n) => n.dataset.focus === value)
       : [...p.root.querySelectorAll<HTMLElement>("[data-key]")].find((n) => n.dataset.key === value);
-  target?.focus({ preventScroll: true });
+  // The split button's arrow and menu leave when nothing is left to choose: the focus lands on Review all.
+  const survivor = !target && value.startsWith("tool:review-") ? p.root.querySelector<HTMLElement>('[data-focus="tool:review-all"]') : null;
+  (target ?? survivor)?.focus({ preventScroll: true });
 }
 
 /** A confirm for a pull request the list no longer has must not wait for Your move to open it. */
 function forgetUnlisted(data: AttentionOverview): void {
-  const listed = new Set(data.items.map((entry) => urlKey(entry.url)));
+  const listed = new Set([...data.items, ...(data.snoozed ?? [])].map((entry) => urlKey(entry.url)));
+  // A question asked in an opened repo goes with its row there (repoRows.ts), not with this list.
+  const guestHolds = (key: string): boolean => elsewhere(panel!, askedIn.get(key) ?? pressing.get(key));
+  for (const key of [...pressing.keys()]) if (!listed.has(key) && !guestHolds(key)) pressing.delete(key);
   for (const key of [...readCards.keys()]) {
-    if (!listed.has(key) && !mergingNode(key) && !mergedRows.has(key)) {
-      dropConfirm(key);
+    if (!listed.has(key) && !mergingNode(key) && !mergedRows.has(key) && !guestHolds(key)) {
+      dropConfirm(key, "needs-you");
       readCards.delete(key);
     }
   }
 }
 
-/** Draw the whole panel from the store; *force* redraws even when the data is unchanged. */
+/**
+ * Draw *p* again; *force* redraws even when the data is unchanged. An action's redraw also draws the page's other
+ * places, so a started chat or an open merge question shows the same in both.
+ */
 export function draw(p: Panel, force = false): void {
+  if (p.guest) p.guest();
+  else drawPanel(p, force);
+  if (force) drawOthers(p);
+}
+
+/** Draw the page's places other than *p*. */
+function drawOthers(p: Panel): void {
+  if (panel && panel !== p) drawPanel(panel, true);
+  for (const guest of guests) if (guest !== p) guest.guest?.();
+}
+
+/** Draw the whole panel from the store. */
+function drawPanel(p: Panel, force: boolean): void {
   const { data, error } = getAttention();
   const filter = getFilter();
   const phone = isPhone();
-  const signature = JSON.stringify([data, error ? describeError(error) : null, filter, phone]);
+  const signature = JSON.stringify([data, error ? describeError(error) : null, filter, phone, p.stopReread !== null]);
   if (!force && signature === p.drawn) return;
+  // A rebuild between a menu press and its click would lose the click.
+  if (p.table && deferForMenuPress(() => void (panel === p && draw(p, true)))) return;
   p.drawn = signature;
   const mark = focusMark(p);
   if (p.table) {
     // A confirm for a pull request the list no longer has must not wait for Your move to open it.
     if (data) forgetUnlisted(data);
+    const reopenMenu = holdRowMenu();
     p.table.draw(p, { data, error, filter, phone });
     restoreMark(p, mark);
+    reopenMenu();
     return;
   }
   const counts = part(p, ".attn-counts");
@@ -1901,6 +2520,7 @@ export function draw(p: Panel, force = false): void {
     replaceChildren(body, [error ? null : el("p", { class: "meta" }, "Reading...")]);
     return;
   }
+  if (p.stopReread) notesList.push(el("p", { class: "attn-rereading meta" }, REREADING_WORDS));
   for (const words of data.unknown) notesList.push(el("p", { class: "attn-unknown meta" }, words));
   if (filter) {
     const listed = attentionView(data).items;
@@ -1987,6 +2607,9 @@ export function draw(p: Panel, force = false): void {
 // ── activate ────────────────────────────────────────────────────────────────
 
 function stopListening(): void {
+  panel?.stopReread?.();
+  // A new page starts with every start button on; a wait left behind ends by itself.
+  resetStarts();
   stopStore?.();
   stopStore = null;
   stopCards?.();
@@ -2024,6 +2647,7 @@ export function activateAttention(
     drawn: "",
     lastFilter: getFilter(),
     waitSeq: 0,
+    stopReread: null,
   };
   panel = p;
   stopStore = onAttention(() => {
@@ -2036,16 +2660,19 @@ export function activateAttention(
     // A chat started from here stays marked until the server lists the item as held or gone.
     const items = getAttention().data?.items;
     if (items) {
+      let dropped = false;
       for (const id of [...p.worked.keys()]) {
         const found = items.find((item) => item.id === id);
-        if (!found || found.working) p.worked.delete(id);
+        if (!found || found.working) dropped = p.worked.delete(id) || dropped;
       }
+      if (dropped) attentionChanged();
     }
     draw(p, filtered);
   });
   stopCards = onCardState(() => {
     if (panel === p) draw(p, true);
   });
+  setHomeInvestigator(homeInvestigatorFor(p));
   draw(p, true);
   void refresh(p);
   if (waiting) void readWaiting(p);
@@ -2073,11 +2700,47 @@ export function activateAttention(
   }
 }
 
+/**
+ * A second place on the page that draws rows of this list (an opened repo's pull requests and alerts, 2026-12-23).
+ * Its rows come from `rowNode`, so the buttons, the questions before a merge or a fix, the double press guards and
+ * the error sentences are the list's own; *table* gives the frame and *redraw* draws the place again.
+ */
+export function guestPanel(
+  context: ExtensionContext,
+  root: HTMLElement,
+  table: Omit<TableHooks, "draw">,
+  redraw: () => void,
+): { panel: Panel; stop: () => void } {
+  const alone = new Map<string, Worked>();
+  const p: Panel = {
+    context,
+    root,
+    table: { ...table, draw: redraw },
+    openRow: null,
+    more: new Set(),
+    // The chats started from the list and from here are one record.
+    get worked() {
+      return panel?.worked ?? alone;
+    },
+    dismissedOpen: false,
+    current: null,
+    undo: null,
+    drawn: "",
+    lastFilter: null,
+    waitSeq: 0,
+    stopReread: null,
+    guest: redraw,
+  };
+  guests.add(p);
+  return { panel: p, stop: () => void guests.delete(p) };
+}
+
 export function deactivateAttention(): void {
   generation++;
   setRereader(null);
   stopListening();
   if (panel?.undo) clearTimeout(panel.undo);
+  endPress(false);
   panel = null;
   resetAttention();
   // A Social row's loaded posts and picture URLs go with the page.

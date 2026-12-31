@@ -2,6 +2,7 @@
 // row, the card's own actions in the toolbar, Skip post in place of Dismiss, the bulk bar and the
 // Dismissed fold. Every server call and every shared card action is mocked; socialActions.ts and
 // socialVisual.ts have their own tests.
+import { CLOSING_LINE } from "../src/socialCollab";
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionOverview } from "../src/api";
@@ -16,6 +17,7 @@ import { createNeedsTable } from "../src/needsTable";
 import { resetTiles } from "../src/tiles";
 import css from "../src/style.css?raw";
 import { item, overview } from "./attentionFixtures";
+import { resetBars } from "../src/footBars";
 
 vi.mock("../src/boxHealth", () => ({ openCleanup: vi.fn(() => true) }));
 const actions = vi.hoisted(() => ({
@@ -53,6 +55,9 @@ const visual = vi.hoisted(() => ({
 vi.mock("../src/socialVisual", () => ({
   visualState: (slot: { visual?: unknown } | undefined) => (visual.state === "none" ? "none" : slot?.visual ? visual.state : "none"),
   loadedVisual: () => visual.blob,
+  motionOn: () => false,
+  sharedVisual: () => visual.blob,
+  dropMotion: () => undefined,
   visualUrl: () => (visual.blob ? "blob:picture-1" : null),
   showPictureUrl: () => (visual.blob ? "blob:picture-1" : null),
   revokePictureUrls: () => undefined,
@@ -89,12 +94,14 @@ const DETAIL = (text: string | null) => ({
 const VIEW = { channel_ids: {}, slots: [] };
 
 let slotAnswer: Reply | (() => Reply) = ok(DETAIL("Hello\nsecond line"));
+let dbxAnswer: Reply = ok({ ok: true });
 let currentList: AttentionOverview;
 function stub() {
   const request = vi.fn(async ({ method, path }: { method: string; path: string; body?: unknown }) => {
     const key = `${method} ${path}`;
     if (key === "GET /v1/ae/attention") return ok(currentList);
     if (key === "POST /v1/ae/social/reopen") return ok({ ok: true });
+    if (key === "POST /v1/ae/social/dbx") return dbxAnswer;
     if (key === "POST /v1/ae/social/slot") return typeof slotAnswer === "function" ? slotAnswer() : slotAnswer;
     if (key === "GET /v1/ae/social") return ok(VIEW);
     if (path.startsWith("/v1/ae/attention/history")) return ok({ id: "x", first_seen: null, events: [] });
@@ -129,11 +136,11 @@ const settle = async () => {
   for (let i = 0; i < 6; i += 1) await flush();
 };
 const open = async (node: HTMLElement, id = "social:li-1") => {
-  q(node, `[data-id="${id}"] .nt-toggle`)!.click();
+  q(node, `.nt-rows [data-id="${id}"] .nt-toggle`)!.click();
   await flush();
   await flush();
   await flush();
-  return q(node, `[data-id="${id}"]`)!;
+  return q(node, `.nt-rows [data-id="${id}"]`)!;
 };
 const button = (row: HTMLElement, focus: string) => q(row, `button[data-focus="social:li-1:${focus}"]`)!;
 const names = (bar: HTMLElement) =>
@@ -142,6 +149,7 @@ const names = (bar: HTMLElement) =>
     .map((n) => (n.classList.contains("nt-assign") ? "assign" : n.classList.contains("nt-snooze-drop") ? "snooze" : n.dataset.focus?.split(":").pop() ?? n.className));
 
 beforeEach(() => {
+  resetBars();
   resetTiles();
   resetAttention();
   resetFolds();
@@ -152,6 +160,7 @@ beforeEach(() => {
   resetAssignedView();
   resetPosts();
   slotAnswer = ok(DETAIL("Hello\nsecond line"));
+  dbxAnswer = ok({ ok: true });
   visual.load.mockClear();
   visual.state = "ready";
   visual.pending = null;
@@ -242,7 +251,7 @@ describe("the post in the row", () => {
       if (`${method} ${path}` === "GET /v1/ae/attention") return ok(overview([POST()], ME));
       return ok({ id: "x", first_seen: null, events: [], channel_ids: {}, slots: [], admins: [] });
     });
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await flush();
     expect(q(node, ".nt-post-note")!.textContent).toBe("Loading the post...");
     release();
@@ -437,7 +446,7 @@ describe("the toolbar", () => {
 
   it("a closed Social row shows Copy text and Snooze, never Skip post, Posted or Dismiss", async () => {
     const { node } = await mount(overview([POST()], ME));
-    const row = q(node, '[data-id="social:li-1"]')!;
+    const row = q(node, '.nt-rows [data-id="social:li-1"]')!;
     expect(q(row, "[data-focus$=':skip']")).toBeNull();
     expect(q(row, "[data-focus$=':posted']")).toBeNull();
     expect(q(row, "[data-focus$=':dismiss']")).toBeNull();
@@ -448,7 +457,7 @@ describe("the toolbar", () => {
 
   it("the closed row's Copy text reads the draft and copies it", async () => {
     const { node } = await mount(overview([POST()], ME));
-    const row = q(node, '[data-id="social:li-1"]')!;
+    const row = q(node, '.nt-rows [data-id="social:li-1"]')!;
     q(row, ".attn-actions [data-focus$=':copy']")!.click();
     await settle();
     expect(actions.copyDraft).toHaveBeenCalledWith("Hello\nsecond line");
@@ -460,6 +469,47 @@ describe("the toolbar", () => {
     expect(q(await open(both.node), ".nt-panel")!.classList.contains("nt-panel-social")).toBe(true);
     const git = await open(both.node, "git:pr-failing:a/b#1");
     expect(q(git, ".nt-panel")!.classList.contains("nt-panel-social")).toBe(false);
+  });
+});
+
+describe("a LinkedIn Short with no collaborator match", () => {
+  it("shows the Before you post strip under the draft and keeps both picture buttons", async () => {
+    slotAnswer = ok({
+      ...DETAIL("A new Short"),
+      collab_steps: {
+        page: null,
+        word: null,
+        video: { name: "short.mp4", url: "https://example-my.sharepoint.com/short.mp4" },
+        first_comment: { text: "Short: https://www.youtube.com/shorts/ccccccccccc\nFull video: https://youtu.be/bbbbbbbbbbb", full: true },
+        draft_has_link: false,
+      },
+    });
+    const { node } = await mount(overview([POST()], ME));
+    const row = await open(node);
+    expect(all(row, ".cx-steps .cx-k").map((n) => n.textContent)).toEqual(["Video", "First comment"]);
+    expect(button(row, "copy-picture").hidden).toBe(false);
+    expect(button(row, "download-picture").hidden).toBe(false);
+  });
+});
+
+describe("a post whose chosen picture has a diagram link", () => {
+  const url = "https://analyticendeavors.com/diagram-tool?d=0123456789abcdef";
+
+  it("shows the two rows, and Add to post saves the newest draft with the line", async () => {
+    slotAnswer = ok({ ...DETAIL("Hello"), diagram_steps: { url } });
+    const { node, request } = await mount(overview([POST()], ME));
+    const row = await open(node);
+    expect(all(row, ".cx-steps .cx-k").map((n) => n.textContent)).toEqual(["First comment", "Closing line"]);
+    slotAnswer = ok({ ...DETAIL("Hello, edited since"), diagram_steps: { url } });
+    (q(row, ".cx-add") as HTMLButtonElement).click();
+    await settle();
+    const saved = request.mock.calls.map(([c]) => c).filter((c) => c.path === "/v1/ae/social/draft");
+    expect(saved.map((c) => c.body)).toEqual([{ id: "li-1", text: `Hello, edited since\n\n${CLOSING_LINE}` }]);
+  });
+
+  it("shows no strip when the chosen picture has no link", async () => {
+    const { node } = await mount(overview([POST()], ME));
+    expect(q(await open(node), ".cx-steps")).toBeNull();
   });
 });
 
@@ -547,7 +597,7 @@ describe("the picture buttons", () => {
   });
 });
 
-describe("the bulk bar and the Dismissed fold", () => {
+describe("the bulk bar and the Dismissed bar", () => {
   const GIT = () => item("git:pr-failing:a/b#1", { title: "Fix #1", actions: ["review", "dismiss"] });
   const pick = async (node: HTMLElement, id: string) => {
     q(node, `input[data-pick="${id}"]`)!.click();
@@ -618,12 +668,14 @@ describe("the bulk bar and the Dismissed fold", () => {
     expect(all(q(node, ".nt-bulk")!, "button").some((b) => /^Snooze/.test(b.textContent ?? ""))).toBe(true);
   });
 
-  it("a Social row in the Dismissed fold offers Skip post beside Restore, and it skips", async () => {
+  const DISMISSED = '.nt-fbars > .nt-fbar[data-bar="dismissed"]';
+
+  it("a Social row in the Dismissed bar offers Skip post beside Restore, and it skips", async () => {
     const hidden = POST({ dismissed: { reason: "", at: "2026-11-10T00:00:00Z", expires_at: "2026-11-20T00:00:00Z", by: "owner@example.com" } as never });
     const { node } = await mount(overview([], { ...ME, dismissed: [hidden] }));
-    q(node, ".nt-dlink")!.click();
+    q(node, `${DISMISSED} .nt-fbar-h`)!.click();
     await flush();
-    const row = q(node, '.attn-dismissed-row[data-id="social:li-1"]')!;
+    const row = q(node, `${DISMISSED} .nt-fbar-row[data-id="social:li-1"]`)!;
     expect(q(row, ".attn-restore:not(.attn-skip)")!.textContent).toBe("Restore");
     const skip = q(row, ".attn-skip")!;
     expect(skip.textContent).toBe("Skip post");
@@ -633,67 +685,66 @@ describe("the bulk bar and the Dismissed fold", () => {
     expect(q(node, ".attn-toast")!.textContent).toContain("Skipped this post");
   });
 
-  it("shows a quiet N dismissed link after the counts, closed at first, and no old Dismissed box (2026-11-19)", async () => {
+  it("shows a Dismissed bar under the lines, closed at first, and no dismissed link anywhere (2026-12-15)", async () => {
     const hidden = POST({ dismissed: { reason: "", at: "2026-11-10T00:00:00Z", expires_at: "2026-11-20T00:00:00Z", by: "owner@example.com" } as never });
-    const { node } = await mount(overview([GIT()], { ...ME, dismissed: [hidden] }));
-    const link = q(node, ".attn-top > .attn-counts + .nt-dlink")!;
-    expect(link.tagName).toBe("BUTTON");
-    expect(link.textContent).toBe("1 dismissed");
-    expect(link.getAttribute("aria-label")).toBe("Show 1 dismissed item");
-    expect(link.getAttribute("aria-expanded")).toBe("false");
+    const { node } = await mount(overview([GIT()], { ...ME, dismissed: [hidden], dismissed_total: 1 }));
+    expect(node.querySelector(".nt-dlink, .nt-dismissed, .attn-dismissed")).toBeNull();
     expect(q(node, ".attn-counts")!.textContent).not.toContain("dismissed");
-    expect(q(node, ".attn-dismissed")).toBeNull();
-    expect(q(node, ".nt-dismissed")!.hidden).toBe(true);
-    link.click();
+    const head = q(node, `.attn-body > .nt-fbars ${DISMISSED.replace(".nt-fbars > ", "")} .nt-fbar-h`)!;
+    expect(head.tagName).toBe("BUTTON");
+    expect(q(head, ".nt-fbar-name")!.textContent).toBe("Dismissed");
+    expect(q(head, ".nt-fbar-cnt")!.textContent).toBe("1");
+    expect(q(head, ".nt-fbar-sum")!.textContent).toMatch(/^last one /);
+    expect(head.getAttribute("aria-label")).toMatch(/^Show 1 dismissed item, last one /);
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    expect(q(node, `${DISMISSED} .nt-fbar-row`)).toBeNull();
+    head.click();
     await flush();
-    expect(link.getAttribute("aria-expanded")).toBe("true");
-    expect(link.getAttribute("aria-label")).toBe("Hide 1 dismissed item");
-    expect(q(node, ".nt-dismissed")!.hidden).toBe(false);
-    expect(q(node, ".nt-dismissed .attn-restore")).not.toBeNull();
-    // Hide closes it and hands the focus back to the link.
-    q(node, ".nt-dhide")!.click();
+    const open = q(node, `${DISMISSED} .nt-fbar-h`)!;
+    expect(open.getAttribute("aria-expanded")).toBe("true");
+    expect(open.getAttribute("aria-label")).toMatch(/^Hide 1 dismissed item/);
+    expect(q(node, `${DISMISSED} .nt-fbar-row .attn-restore`)).not.toBeNull();
+    expect(q(node, `${DISMISSED} .nt-fbar-back`)!.textContent).toMatch(/^dismissed /);
+    // Hide closes it; the focus stays on the head.
+    open.focus();
+    open.click();
     await flush();
-    expect(q(node, ".nt-dismissed")!.hidden).toBe(true);
-    expect(link.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(link);
+    expect(q(node, `${DISMISSED} .nt-fbar-row`)).toBeNull();
+    expect(document.activeElement).toBe(q(node, `${DISMISSED} .nt-fbar-h`));
   });
 
-  it("restoring the last dismissed item with the list open resets the open state and focuses the card heading", async () => {
+  it("restoring the last dismissed item with the bar open resets the open state and focuses the card heading", async () => {
     const hidden = POST({ dismissed: { reason: "", at: "2026-11-10T00:00:00Z", expires_at: "2026-11-20T00:00:00Z", by: "owner@example.com" } as never });
     const { node, request } = await mount(overview([GIT()], { ...ME, dismissed: [hidden] }));
-    q(node, ".nt-dlink")!.click();
+    q(node, `${DISMISSED} .nt-fbar-h`)!.click();
     await flush();
     request.mockImplementation(async ({ method, path }: { method: string; path: string }) => {
       if (`${method} ${path}` === "POST /v1/ae/attention/restore") return ok({ id: "social:li-1", restored: true });
       return ok(overview([GIT()], ME));
     });
-    const restore = q(node, ".nt-dismissed .attn-restore")!;
+    const restore = q(node, `${DISMISSED} .attn-restore:not(.attn-skip)`)!;
     restore.focus();
     restore.click();
     await flush();
     await flush();
-    expect(q(node, ".nt-dlink")).toBeNull();
-    expect(q(node, ".nt-dismissed")).toBeNull();
+    expect(q(node, DISMISSED)).toBeNull();
     expect(document.activeElement).toBe(q(node, ".attn-h"));
   });
 
-  it("builds the link's name in one helper and scopes the list's id to its own table", async () => {
+  it("scopes the bar's list id to its own table", async () => {
     const hidden = POST({ dismissed: { reason: "", at: "2026-11-10T00:00:00Z", expires_at: "2026-11-20T00:00:00Z", by: "owner@example.com" } as never });
     const one = await mount(overview([GIT()], { ...ME, dismissed: [hidden] }));
+    q(one.node, `${DISMISSED} .nt-fbar-h`)!.click();
+    await flush();
     const two = await mount(overview([GIT()], { ...ME, dismissed: [hidden] }));
-    const a = q(one.node, ".nt-dismissed")!.id;
-    const b = q(two.node, ".nt-dismissed")!.id;
-    expect(a).toMatch(/^nt-dismissed-\d+$/);
+    const a = q(one.node, `${DISMISSED} .nt-fbar-h`)!.getAttribute("aria-controls");
+    const b = q(two.node, `${DISMISSED} .nt-fbar-h`)!.getAttribute("aria-controls");
+    expect(a).toMatch(/^nt-fbar-dismissed-\d+$/);
     expect(a).not.toBe(b);
-    expect(q(one.node, ".nt-dlink")!.getAttribute("aria-controls")).toBe(a);
-    expect(q(one.node, ".nt-dhide")!.getAttribute("aria-label")).toBe("Hide 1 dismissed item");
-    expect(css).toMatch(/\.nt-dlink \{\s*flex: none;/);
+    expect(q(one.node, `#${a}`)).not.toBeNull();
   });
 
-  it("styles a selected area line like a source line (the right-edge accent only) and sets the bar's button height in one rule", () => {
-    const rule = css.match(/\.nt-area\.is-selected > \.nt-grp-head\.has-opens \{([^}]*)\}/)![1]!;
-    expect(rule).toContain("inset -3px 0 0 var(--accent)");
-    expect(rule).not.toContain("inset 3px 0 0");
+  it("sets the bar's button height in one rule", () => {
     expect(css.match(/\.attn \.nt-bulk \.nt-bulk-btn,\s*\.attn \.nt-bulk \.nt-bulk-choice \{[^}]*height: 28px/g)).toHaveLength(1);
     expect(css).not.toContain("whatever the shared button rule says");
   });
@@ -704,10 +755,11 @@ describe("the bulk bar and the Dismissed fold", () => {
     expect(q(node, ".nt-dismissed")).toBeNull();
   });
 
-  it("a Git row in the Dismissed fold has no Skip post", async () => {
+  it("a Git row in the Dismissed bar has no Skip post", async () => {
     const { node } = await mount(overview([], { ...ME, dismissed: [GIT()] }));
-    q(node, ".nt-dlink")!.click();
+    q(node, `${DISMISSED} .nt-fbar-h`)!.click();
     await flush();
+    expect(q(node, `${DISMISSED} .nt-fbar-row`)).not.toBeNull();
     expect(q(node, ".attn-skip")).toBeNull();
   });
 });
@@ -806,7 +858,7 @@ describe("Skip post and Posted are guarded", () => {
     currentList = overview([], ME);
     button(row, "skip").click();
     await settle();
-    expect(q(node, '[data-id="social:li-1"]')).toBeNull();
+    expect(q(node, '.nt-rows [data-id="social:li-1"]')).toBeNull();
     const line = q(node, ".attn-toast .attn-undo")!;
     expect(line.textContent).toContain("Skipped this post: Diagram tool");
     await vi.advanceTimersByTimeAsync(9_900);
@@ -817,7 +869,7 @@ describe("Skip post and Posted are guarded", () => {
     const reopened = request.mock.calls.filter(([c]) => c.path === "/v1/ae/social/reopen");
     expect(reopened).toHaveLength(1);
     expect((reopened[0]![0] as { body: unknown }).body).toEqual({ id: "li-1" });
-    expect(q(node, '[data-id="social:li-1"]')).not.toBeNull();
+    expect(q(node, '.nt-rows [data-id="social:li-1"]')).not.toBeNull();
   });
 
   it("the Undo line goes after ten seconds", async () => {
@@ -851,7 +903,7 @@ describe("the post is read again", () => {
     expect(actions.written.at(-1)).toBe("Hello\nsecond line");
     // The draft is changed in the card (a new revision), then the row is closed and opened.
     slotAnswer = ok({ ...DETAIL("A new draft from the card"), draft_rev: "r2" });
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await settle();
     row = await open(node);
     button(row, "copy").click();
@@ -863,7 +915,7 @@ describe("the post is read again", () => {
     const { node, request } = await mount(overview([POST()], ME));
     let row = await open(node);
     expect(q(row, ".nt-post-text")!.textContent).toBe("Hello\nsecond line");
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await settle();
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => (release = resolve));
@@ -875,9 +927,9 @@ describe("the post is read again", () => {
       if (`${method} ${path}` === "GET /v1/ae/attention") return ok(currentList);
       return ok({ id: "x", first_seen: null, events: [], channel_ids: {}, slots: [], admins: [] });
     });
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await flush();
-    row = q(node, '[data-id="social:li-1"]')!;
+    row = q(node, '.nt-rows [data-id="social:li-1"]')!;
     expect(q(row, ".nt-post-text")!.textContent).toBe("Hello\nsecond line");
     release();
     await settle();
@@ -965,7 +1017,7 @@ describe("how often the row reads its post", () => {
   it("reads again each time the row opens (a closed row marks its read old)", async () => {
     const { node, request } = await mount(overview([POST()], ME));
     await open(node);
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await settle();
     await open(node);
     expect(slotReads(request)).toBe(2);
@@ -1013,7 +1065,7 @@ describe("a stale post's line goes to the page's message area", () => {
     currentList = overview([], ME);
     button(row, "posted").click();
     await settle();
-    expect(q(node, '[data-id="social:li-1"]')).toBeNull();
+    expect(q(node, '.nt-rows [data-id="social:li-1"]')).toBeNull();
     expect(q(node, ".attn-toast")!.textContent).toMatch(/This post changed \(it is now skipped\)/);
     expect(actions.postPosted).not.toHaveBeenCalled();
   });
@@ -1033,7 +1085,7 @@ describe("a forced read waits for no older one", () => {
   it("starts a new read even while an older one is in flight, and the newer result wins when both land", async () => {
     const { node, request } = await mount(overview([POST()], ME));
     await open(node);
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await settle();
     const gates: Array<() => void> = [];
     let reads = 0;
@@ -1047,9 +1099,9 @@ describe("a forced read waits for no older one", () => {
       if (`${method} ${path}` === "GET /v1/ae/attention") return ok(currentList);
       return ok({ id: "x", first_seen: null, events: [], channel_ids: {}, slots: [], admins: [] });
     });
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await flush();
-    const row = q(node, '[data-id="social:li-1"]')!;
+    const row = q(node, '.nt-rows [data-id="social:li-1"]')!;
     expect(reads).toBe(1);
     // Copy text is clicked while the opening read is still out: it must not reuse it.
     await flush();
@@ -1069,7 +1121,7 @@ describe("a failed newer read still outranks an older one", () => {
   it("drops an older read that lands after a newer forced read failed, keeping the held text and the stale note", async () => {
     const { node, request } = await mount(overview([POST()], ME));
     await open(node);
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await settle();
     const gates: Array<(answer: Reply) => void> = [];
     let reads = 0;
@@ -1082,9 +1134,9 @@ describe("a failed newer read still outranks an older one", () => {
       return ok({ id: "x", first_seen: null, events: [], channel_ids: {}, slots: [], admins: [] });
     });
     // The row reopens (read 1 is out), then Copy text starts a newer forced read (read 2).
-    q(node, '[data-id="social:li-1"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="social:li-1"] .nt-toggle')!.click();
     await flush();
-    const row = q(node, '[data-id="social:li-1"]')!;
+    const row = q(node, '.nt-rows [data-id="social:li-1"]')!;
     button(row, "copy").click();
     expect(reads).toBe(2);
     // The newer read fails first; the older one, which may predate the edit, lands afterwards.
@@ -1095,5 +1147,132 @@ describe("a failed newer read still outranks an older one", () => {
     await settle();
     expect(q(row, ".nt-post-text")!.textContent).toBe("Hello\nsecond line");
     expect(q(row, ".nt-post-stale")).not.toBeNull();
+  });
+});
+
+describe("an aired Databricks video (DBX Tracker, 2026-12-05)", () => {
+  const DBX = (fields = {}) =>
+    item("social:dbx:aaaaaaaaaaa", {
+      source: "social",
+      kind: "dbx-live",
+      tone: "review",
+      title: "Databricks for analysts",
+      url: "https://youtu.be/aaaaaaaaaaa",
+      dbx_slot: "li-video-ae-aaaaaaaaaaa",
+      dbx: { link: "https://www.linkedin.com/feed/update/urn:li:activity:1/", error: null },
+      actions: ["dismiss"],
+      ...fields,
+    });
+  const dbxButton = (row: HTMLElement, focus: string) => q(row, `button[data-focus="social:dbx:aaaaaaaaaaa:${focus}"]`) as HTMLButtonElement;
+
+  it("shows the title and the link it sends, with DBX Tracker as the primary button and Open video", async () => {
+    const { node, context } = await mount(overview([DBX()], ME));
+    const row = await open(node, "social:dbx:aaaaaaaaaaa");
+    expect(q(row, ".nt-dbx .nt-sec-h")!.textContent).toBe("Databricks for analysts");
+    expect(q(row, ".nt-dbx-link")!.textContent).toBe("Sends: https://www.linkedin.com/feed/update/urn:li:activity:1/");
+    expect(q(row, ".nt-dbx .nt-post-bad")).toBeNull();
+    const send = dbxButton(row, "dbx");
+    expect(send.textContent).toBe("DBX Tracker");
+    expect(send.className).toContain("btn-primary");
+    expect(send.hasAttribute("data-primary")).toBe(true);
+    expect(send.classList.contains("nt-primary")).toBe(true);
+    // The toolbar's primary rule (style.css) covers it, so it is not restyled as a quiet button.
+    expect(css).toMatch(/\.attn \.btn\.nt-primary,/);
+    // No post to write: none of the post row's buttons, and no picture.
+    expect(q(row, '[data-social="1"]')).toBeNull();
+    dbxButton(row, "video").click();
+    expect(context.navigation.openExternal).toHaveBeenCalledWith("https://youtu.be/aaaaaaaaaaa");
+  });
+
+  it("queues through the card's route from the video's LinkedIn post, then reads the list again", async () => {
+    const { node, request } = await mount(overview([DBX()], ME));
+    const row = await open(node, "social:dbx:aaaaaaaaaaa");
+    currentList = overview([], ME);
+    dbxButton(row, "dbx").click();
+    await settle();
+    expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/dbx", body: { id: "li-video-ae-aaaaaaaaaaa" } });
+    expect(q(node, '.nt-rows [data-id="social:dbx:aaaaaaaaaaa"]')).toBeNull();
+    expect(q(node, ".attn-toast")!.textContent).toContain("Queued for the DBX Tracker");
+  });
+
+  it("names a failed send, and a refused tap says nothing changed", async () => {
+    dbxAnswer = { ok: false, status: 409, body: { error: { code: "conflict", message: "not aired" } } };
+    const { node } = await mount(overview([DBX({ dbx: { link: "https://youtu.be/aaaaaaaaaaa", error: "form closed" } })], ME));
+    const row = await open(node, "social:dbx:aaaaaaaaaaa");
+    expect(q(row, ".nt-dbx .nt-post-bad")!.textContent).toBe("The last send failed: form closed");
+    dbxButton(row, "dbx").click();
+    await settle();
+    expect(q(row, ".nt-panel-main")!.textContent).toContain("Could not queue it for the DBX Tracker");
+    expect(dbxButton(row, "dbx").disabled).toBe(false);
+  });
+
+  it("stays off after a queued tap until the reload replaces the row", async () => {
+    const { node, request } = await mount(overview([DBX()], ME));
+    const row = await open(node, "social:dbx:aaaaaaaaaaa");
+    const send = dbxButton(row, "dbx");
+    send.click();
+    send.click();
+    await settle();
+    expect(request.mock.calls.filter(([c]) => c.path === "/v1/ae/social/dbx")).toHaveLength(1);
+    expect(send.disabled).toBe(true);
+  });
+
+  it("on a phone, a refused tap and a refused link show inside the sheet", async () => {
+    window.matchMedia = vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })) as unknown as typeof window.matchMedia;
+    dbxAnswer = { ok: false, status: 409, body: { error: { code: "conflict", message: "not aired" } } };
+    try {
+      const { node, context } = await mount(overview([DBX()], ME));
+      q(node, '.nt-rows [data-id="social:dbx:aaaaaaaaaaa"] .nt-toggle')!.click();
+      await settle();
+      const sheet = q(document.body, ".nt-sheet")!;
+      q(sheet, 'button[data-focus="social:dbx:aaaaaaaaaaa:dbx"]')!.click();
+      await settle();
+      expect(q(sheet, ".nt-sheet-msg")!.textContent).toContain("Could not queue it for the DBX Tracker");
+      vi.mocked(context.navigation.openExternal).mockRejectedValueOnce(new Error("blocked"));
+      q(sheet, 'button[data-focus="social:dbx:aaaaaaaaaaa:video"]')!.click();
+      await settle();
+      expect(q(sheet, ".nt-sheet-msg")!.textContent).toContain("Could not open the video from here");
+    } finally {
+      for (const sheet of all(document, ".nt-sheet")) sheet.remove();
+    }
+  });
+});
+
+describe("YouTube comments (2026-12-09)", () => {
+  const COMMENTS = (fields = {}) =>
+    item("social:yt-comments", {
+      source: "social",
+      kind: "yt-comments",
+      tone: "review",
+      title: "YouTube comments: 3 to reply",
+      meta: "1 question, 2 thanks and remarks",
+      url: "",
+      comments: { total: 3, questions: 1 },
+      actions: ["dismiss"],
+      ...fields,
+    });
+
+  it("opens the Social card and its Comments tile from the row's primary button", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { node, openCard } = await mount(overview([COMMENTS()], ME));
+    const row = await open(node, "social:yt-comments");
+    const go = q(row, 'button[data-focus="social:yt-comments:comments"]') as HTMLButtonElement;
+    expect(go.textContent).toBe("Open comments");
+    expect(go.title).toBe("Open the Social view on its Comments tab");
+    expect(go.classList.contains("nt-primary")).toBe(true);
+    // Not a post: no post buttons and no Open the post.
+    expect(q(row, '[data-social="1"]')).toBeNull();
+    expect(q(row, '[data-extra="post"]')).toBeNull();
+    const tile = document.createElement("button");
+    tile.className = "social-stat social-stat-comments";
+    const clicked = vi.fn();
+    tile.addEventListener("click", clicked);
+    go.click();
+    expect(openCard).toHaveBeenCalledWith("social", expect.anything());
+    // The card draws after the tap: the tile is clicked once it exists.
+    document.body.appendChild(tile);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });

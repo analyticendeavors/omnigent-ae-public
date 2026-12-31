@@ -1,0 +1,644 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:26:29 -0800
+Subject: [PATCH] [ae-patch] Answer a pause prompt in the open list, and never
+ redraw an answered step
+
+The open Waiting on you list covers the chat's approval card, so its paused
+band showed the prompt as one long line and a Jump. The band now draws the
+same card, answered in place; a prompt with no block in the store keeps its
+line and Jump.
+
+A step that names a question card shows only as that card. With a timeline
+read from before the answer, the step came back as a Task row with Done and
+Paste results. An answer, a dismissal and an Undo also read the timeline
+again, so its on-you count follows.
+---
+ .../components/aeProgress/AePausedBand.tsx    | 51 +++++++---
+ .../aeProgress/AeQuestionCards.test.tsx       | 96 +++++++++++++++++++
+ .../aeProgress/AeQuestionPane.stories.tsx     | 60 ++++++++++--
+ web/src/components/blocks/ApprovalCard.tsx    |  3 +
+ .../components/blocks/AskUserQuestionForm.tsx | 15 +--
+ web/src/hooks/useAeProgress.ts                |  5 +-
+ web/src/lib/aeOneList.test.ts                 | 19 +++-
+ web/src/lib/aeServerQueue.ts                  | 12 ++-
+ web/src/lib/aeWaitingCards.test.ts            | 24 +++--
+ web/src/lib/aeWaitingCards.ts                 | 10 +-
+ web/src/lib/aeWaitingInbox.ts                 |  4 +-
+ web/src/lib/aeWaitingKey.ts                   |  3 +
+ 12 files changed, 255 insertions(+), 47 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AePausedBand.tsx b/web/src/components/aeProgress/AePausedBand.tsx
+index 7bcbc38ba0e513d6e8c38b4bae91bb73e1b7d9dc..d95814851dfe07227f3577827b298908a2528c25 100644
+--- a/web/src/components/aeProgress/AePausedBand.tsx
++++ b/web/src/components/aeProgress/AePausedBand.tsx
+@@ -1,13 +1,18 @@
+ // The paused band (omnigent-ae, needs-levels vote 3A, 2026-12-10): a pop-up in this chat holds
+-// it until answered, so the tray's Waiting on you list opens with a pink band naming each
+-// pop-up, above the cards the chat keeps working past. The pop-up's own card stays in the chat
+-// just above the dock; the band's Jump brings it into view.
++// it until answered, so the tray's Waiting on you list opens with a pink band holding each
++// pop-up, above the cards the chat keeps working past. The open tray covers the pop-up's card in
++// the chat, so the band draws the same card, answered in place (2026-12-16). Both copies read one
++// store block: answering either answers both. A prompt with no block in the store (a Codex
++// question) keeps its one line and Jump.
+ 
+ import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
++import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AE_AWAITING_PINK_TEXT, AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
+ import { aeJumpToQuestion } from "@/lib/aeJumpToCard";
++import type { ElicitationBlock } from "@/lib/blocks";
+ import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
+ 
+ /** The tray list's caption type: 11px capitals, the mockup's `.cap`. */
+ export const AE_TRAY_CAPTION = "text-[11px] font-normal tracking-[0.08em] uppercase";
+@@ -18,6 +23,35 @@ const BAND =
+ const JUMP =
+   "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:min-w-11 max-md:items-center max-md:justify-center";
+ 
++function PausedPopup({ popup }: { popup: AeDockQuestion }) {
++  const block = useChatStore((s) =>
++    s.blocks.find(
++      (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === popup.anchor,
++    ),
++  );
++  if (block) {
++    return (
++      <li className="mt-1.5" data-testid="ae-paused-popup">
++        <ElicitationCard
++          item={{ ...block, kind: "elicitation", itemId: block.ctx.itemId }}
++          className="border-0 bg-transparent p-0 data-[risk=destructive]:border data-[risk=destructive]:px-3 data-[risk=destructive]:py-2"
++        />
++      </li>
++    );
++  }
++  return (
++    <li
++      className="mt-1.5 flex items-baseline gap-3 text-[13.5px] leading-snug text-foreground"
++      data-testid="ae-paused-popup"
++    >
++      <span className="min-w-0 flex-1 wrap-anywhere">{popup.text}</span>
++      <button type="button" className={JUMP} onClick={() => aeJumpToQuestion(popup.anchor)}>
++        Jump to it ›
++      </button>
++    </li>
++  );
++}
++
+ export function AePausedBand({ popups }: { popups: readonly AeDockQuestion[] }) {
+   if (popups.length === 0) return null;
+   return (
+@@ -34,16 +68,7 @@ export function AePausedBand({ popups }: { popups: readonly AeDockQuestion[] })
+       </h3>
+       <ul>
+         {popups.map((popup) => (
+-          <li
+-            key={popup.key}
+-            className="mt-1.5 flex items-baseline gap-3 text-[13.5px] leading-snug text-foreground"
+-            data-testid="ae-paused-popup"
+-          >
+-            <span className="min-w-0 flex-1 wrap-anywhere">{popup.text}</span>
+-            <button type="button" className={JUMP} onClick={() => aeJumpToQuestion(popup.anchor)}>
+-              Jump to it ›
+-            </button>
+-          </li>
++          <PausedPopup key={popup.key} popup={popup} />
+         ))}
+       </ul>
+     </div>
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 89a550364bdf12c46cd1beb6d1277eccc18d548f..08e2f6a1f397ab11773f590ee9eb75fc44bb0f84 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -30,9 +30,13 @@ vi.mock("@/store/chatStore", async () => {
+   let seq = 0;
+   const useChatStore = create<{
+     queuedMessages: Queued[];
++    blocks: unknown[];
++    submitApproval: (...args: unknown[]) => Promise<void>;
+     enqueueFor: (conversationId: string, text: string, aeAction?: unknown, files?: File[]) => void;
+   }>()((set) => ({
+     queuedMessages: [],
++    blocks: [],
++    submitApproval: async () => {},
+     enqueueFor: (conversationId, text, aeAction, files) =>
+       set((st) => ({
+         queuedMessages: [
+@@ -60,6 +64,7 @@ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
++import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ 
+@@ -765,6 +770,97 @@ describe("AeQuestionCards paused band", () => {
+     expect(band.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+   });
+ 
++  // 2026-12-16: the open tray covers the card in the chat, so the band answers it in place.
++  describe("with the pop-up's own card in the store", () => {
++    const SLOTS = {
++      type: "elicitation",
++      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r", itemId: null },
++      elicitationId: "elic_1",
++      message:
++        "ae_slot_cap: Slots full: 2 of 2 taken. Run this as the 3rd? 1. Sample chat one (elapsed 2h) 2. Sample chat two (elapsed 11m) To park one instead, the longest running: Sample chat one. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.",
++      phase: "request",
++      policyName: "ae_slot_cap",
++      contentPreview: "",
++      requestedSchema: {},
++      status: "pending",
++      response: null,
++    };
++    const submit = vi.fn(async () => {});
++    const seed = (blocks: unknown[]) =>
++      useChatStore.setState({ blocks, submitApproval: submit } as never);
++    beforeEach(() => {
++      submit.mockClear();
++      seed([SLOTS]);
++    });
++    afterEach(() => seed([]));
++
++    it("shows the slots prompt with its buttons, the slot list folded and no Jump", () => {
++      renderPaused([{ ...POPUP, text: SLOTS.message }]);
++      const band = within(screen.getByTestId("ae-paused-band"));
++      expect(band.getByText(/Run this as the 3rd\?$/)).toBeTruthy();
++      expect(band.getByRole("button", { name: /Run as overflow/ })).toBeTruthy();
++      expect(band.getByRole("button", { name: /Decline/ })).toBeTruthy();
++      expect(band.getByTestId("ae-slots-full-toggle").getAttribute("aria-expanded")).toBe("false");
++      expect(band.queryByRole("button", { name: /Jump to it/ })).toBeNull();
++    });
++
++    it.each([
++      ["Run as overflow", "accept"],
++      ["Decline", "decline"],
++    ])("%s answers the pop-up once, from the band", async (name, action) => {
++      renderPaused([POPUP]);
++      const band = within(screen.getByTestId("ae-paused-band"));
++      await userEvent.click(band.getByRole("button", { name: new RegExp(name) }));
++      expect(submit).toHaveBeenCalledTimes(1);
++      expect((submit.mock.calls[0] as unknown[]).slice(0, 2)).toEqual(["elic_1", action]);
++    });
++
++    it("ticks its own copy of a question, never the chat's copy behind it", async () => {
++      const ASK = {
++        ...SLOTS,
++        phase: "pre_tool_use",
++        policyName: "claude_native_permission",
++        message: "Claude wants to call **AskUserQuestion**",
++        askUserQuestion: {
++          questions: [
++            {
++              question: "Which checks?",
++              header: "Checks",
++              multiSelect: true,
++              options: [{ label: "Lint" }, { label: "Types" }],
++            },
++          ],
++        },
++      };
++      seed([ASK]);
++      render(
++        <QueryClientProvider client={new QueryClient()}>
++          <div data-testid="chat-copy">
++            <ElicitationCard item={{ ...ASK, kind: "elicitation" } as never} />
++          </div>
++          <AeQuestionCards items={[]} sessionId={SID} popups={[POPUP]} />
++        </QueryClientProvider>,
++      );
++      const ids = [...document.querySelectorAll("input[id]")].map((el) => el.id);
++      expect(ids).toHaveLength(6);
++      expect(new Set(ids).size).toBe(6);
++      const band = within(screen.getByTestId("ae-paused-band"));
++      await userEvent.click(band.getByText("Lint"));
++      const lint = (scope: { getByRole: typeof screen.getByRole }) =>
++        (scope.getByRole("checkbox", { name: /Lint/ }) as HTMLInputElement).checked;
++      expect(lint(band)).toBe(true);
++      expect(lint(within(screen.getByTestId("chat-copy")))).toBe(false);
++    });
++
++    it("keeps the line and Jump for a prompt the store has no card for", () => {
++      seed([{ ...SLOTS, elicitationId: "elic_other" }]);
++      renderPaused([POPUP]);
++      const band = within(screen.getByTestId("ae-paused-band"));
++      expect(band.getByText(POPUP.text)).toBeTruthy();
++      expect(band.getByRole("button", { name: /Jump to it/ })).toBeTruthy();
++    });
++  });
++
+   it("shows the band alone for a pop-up with no cards, and keeps it when the last card goes", () => {
+     const qc = new QueryClient();
+     const view = render(
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index 7b3f44aa683565fbcdbed0e709e20a1a05dd1f2c..2482b5042b5b362866cc3b29ff48b8e934916694 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -4,7 +4,9 @@ import { useEffect, useState } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { AeActionDock } from "@/components/AeActionDock";
+ import { ComposerWorkspaceBar } from "@/components/composer/ComposerControls";
++import { useAePublishDockQuestions } from "@/hooks/useAeActionDockItems";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import type { ElicitationBlock } from "@/lib/blocks";
+ import { useChatStore } from "@/store/chatStore";
+ import {
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -180,6 +182,42 @@ const PLAN_WITH_CARD = {
+   unplaced: AE_PROGRESS_SAMPLE.unplaced,
+ };
+ 
++const POPUP: ElicitationBlock = {
++  type: "elicitation",
++  ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r", itemId: null },
++  elicitationId: "elic_slots",
++  message:
++    "ae_slot_cap: Slots full: 4 of 4 taken. Run this as the 5th? 1. Sample chat one (next: sort the results by date) 2. Sample chat two (elapsed 5h 10m) 3. Sample chat three (elapsed 1h 20m) 4. Sample chat four (elapsed 15m) To park one instead, the longest running: Sample chat one or Sample chat two. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.",
++  phase: "request",
++  policyName: "ae_slot_cap",
++  contentPreview: "",
++  requestedSchema: {},
++  status: "pending",
++  response: null,
++};
++const QUESTION_POPUP: ElicitationBlock = {
++  ...POPUP,
++  elicitationId: "elic_question",
++  message: "Claude wants to call **AskUserQuestion**",
++  phase: "pre_tool_use",
++  policyName: "claude_native_permission",
++  askUserQuestion: {
++    questions: [
++      {
++        question: "Merge the calendar fix now?",
++        header: "Merge",
++        multiSelect: false,
++        options: [
++          { label: "Merge it", description: "Goes live with the next release" },
++          { label: "Hold", description: "Stays open until you say" },
++        ],
++      },
++    ],
++  },
++};
++const NO_POPUPS: ElicitationBlock[] = [];
++const NO_CODEX: { itemId: string; questions: { title: string }[] }[] = [];
++
+ interface FrameProps {
+   /** What the progress route answers; none is a chat with no record. */
+   answer: object | null;
+@@ -187,9 +225,11 @@ interface FrameProps {
+   open: boolean;
+   /** Drawn as the chat page draws it: header on top, the dock and message box in a form. */
+   page?: boolean;
++  /** Prompts that pause the chat. */
++  popups?: ElicitationBlock[];
+ }
+ 
+-function Frame({ answer, questions, open, page = false }: FrameProps) {
++function Frame({ answer, questions, open, page = false, popups = NO_POPUPS }: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+     Date.now = () => AE_PROGRESS_PLAN_NOW_MS;
+@@ -212,7 +252,7 @@ function Frame({ answer, questions, open, page = false }: FrameProps) {
+       }
+       return url.includes("/v1/") ? new Response("{}", { status: 404 }) : saved.fetch(input, init);
+     };
+-    useChatStore.setState({ conversationId: SESSION, blocks: [] });
++    useChatStore.setState({ conversationId: SESSION, blocks: popups });
+     return saved;
+   });
+   useEffect(
+@@ -223,6 +263,7 @@ function Frame({ answer, questions, open, page = false }: FrameProps) {
+     },
+     [real],
+   );
++  useAePublishDockQuestions(SESSION, popups, NO_CODEX);
+   const [client] = useState(() => {
+     const made = new QueryClient();
+     made.setQueryData(AE_WAITING_QUERY_KEY, {
+@@ -267,10 +308,7 @@ function Frame({ answer, questions, open, page = false }: FrameProps) {
+             <p>Checked the queue: three builds are on their final test runs.</p>
+             <p>The holiday template and the event dates build both have commits in.</p>
+           </div>
+-          <form
+-            className="relative px-6 pb-5"
+-            onSubmit={(event) => event.preventDefault()}
+-          >
++          <form className="relative px-6 pb-5" onSubmit={(event) => event.preventDefault()}>
+             <div className="mx-auto w-full max-w-[44rem]">{bar}</div>
+             <div
+               data-composer-card=""
+@@ -375,3 +413,13 @@ export const TwoTilesPage: Story = {
+   },
+   parameters: { layout: "fullscreen" },
+ };
++/** A pause prompt is answered in the open list: the slots ask with its buttons, the list folded. */
++export const PausedSlotsFull: Story = {
++  args: { questions: [BUDGET], popups: [POPUP], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** A question that pauses the chat, answered in the open list. */
++export const PausedQuestion: Story = {
++  args: { questions: [BUDGET], popups: [QUESTION_POPUP], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index d1f45ee461c4e46570c3e0b1ce07691917106471..55137ab52956c38b9ebc0c49f713f3e6c6186978 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -1151,9 +1151,11 @@ export function ApprovalCard({
+ export function ElicitationCard({
+   item,
+   onSubmit,
++  className,
+ }: {
+   item: Extract<RenderItem, { kind: "elicitation" }>;
+   onSubmit?: SubmitApprovalFn;
++  className?: string;
+ }) {
+   // A sub-agent's prompt is mirrored into its ancestors' streams with
+   // ``targetSessionId`` naming the sub-agent that asked.
+@@ -1185,6 +1187,7 @@ export function ElicitationCard({
+       onSubmit={onSubmit}
+       requester={requester}
+       conversationId={conversationId}
++      className={className}
+     />
+   );
+ }
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 1da34860cb77489a0901a82bb60752f2179ee3b0..a2a5f26183829826956476f84ee8a6f2714eee17 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -33,7 +33,7 @@
+ // passed to ``onSubmit``.
+ 
+ import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+-import { type ChangeEvent, useEffect, useRef, useState } from "react";
++import { type ChangeEvent, useEffect, useId, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import { cn } from "@/lib/utils";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+@@ -116,6 +116,9 @@ export function AskUserQuestionForm({
+   // resets when the form remounts (ApprovalCard: a failed send puts the card back to pending) or
+   // when the host that keeps the form mounted (the Codex card) changes `resetSignal`.
+   const rootRef = useRef<HTMLDivElement>(null);
++  // The paused band draws a second copy of this form while the chat's own is mounted: without a
++  // scope per copy, a label here would tick the other copy's input.
++  const fieldScope = useId();
+   const isArmed = useAeArmed(rootRef);
+   const sentRef = useRef(false);
+   // True once the latest key action ran `onSubmit` (a pick sets `sentRef`; a multi-select, several-question or Other answer does not).
+@@ -342,7 +345,7 @@ export function AskUserQuestionForm({
+   );
+   const previewFor = `${currentKey}\u0000${selectedLabels.join("\u0000")}`;
+   const previewOpen = previewOpenFor === previewFor;
+-  const previewPanelId = `${currentKey}__preview`;
++  const previewPanelId = `${fieldScope}${currentKey}__preview`;
+ 
+   const split = current.options.map((opt) => aeSplitDescription(opt.description ?? ""));
+   const hasDetails = split.some((part) => part.details);
+@@ -352,7 +355,7 @@ export function AskUserQuestionForm({
+   const tapSends = oneQuestion && !hasDetails && !current.options.some((opt) => opt.preview);
+   const sent = sentLabel !== null;
+ 
+-  const customRowId = `${currentKey}__custom`;
++  const customRowId = `${fieldScope}${currentKey}__custom`;
+   const customRowChecked = customSelected[currentKey] ?? false;
+   const customRowValue = customInputs[currentKey] ?? "";
+ 
+@@ -399,7 +402,7 @@ export function AskUserQuestionForm({
+           <div key={`${currentKey}:grid`} className={aeTileGridClass(current.options.length)}>
+             {current.options.map((opt, at) => {
+               const { summary, details } = split[at]!;
+-              const inputId = `${currentKey}-${opt.label}`;
++              const inputId = `${fieldScope}${currentKey}-${opt.label}`;
+               if (current.multiSelect) {
+                 const sel = selections[currentKey];
+                 return (
+@@ -440,7 +443,7 @@ export function AskUserQuestionForm({
+                   id={inputId}
+                   data-ae-choice-index={at + 1}
+                   keyHint={at < 4 ? at + 1 : undefined}
+-                  name={currentKey}
++                  name={`${fieldScope}${currentKey}`}
+                   checked={selections[currentKey] === opt.label && !customSelected[currentKey]}
+                   onChange={() => handleSingleSelect(currentKey, opt.label)}
+                   label={opt.label}
+@@ -504,7 +507,7 @@ export function AskUserQuestionForm({
+               <input
+                 type={current.multiSelect ? "checkbox" : "radio"}
+                 id={customRowId}
+-                name={current.multiSelect ? undefined : currentKey}
++                name={current.multiSelect ? undefined : `${fieldScope}${currentKey}`}
+                 checked={customRowChecked}
+                 onChange={() =>
+                   current.multiSelect
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index a49f6ba474bd30ab9e1ddde394b2d5b9a0ded684..0059af9399468a6b56ecba3989e5d404570967af 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -5,7 +5,7 @@ import { useEffect, useRef } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
+ import { aeCardSettled, aeFirstToAct, aeHealthyIds } from "@/lib/aeSettledCards";
+-import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { AE_PROGRESS_QUERY_ROOT, AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { isTempConvId } from "@/lib/tempConversationId";
+@@ -16,7 +16,8 @@ const IDLE_POLL_MS = 60_000;
+ const INVALIDATE_THROTTLE_MS = 2_000;
+ const DENIED_POLL_MS = 300_000;
+ 
+-export const aeProgressQueryKey = (sessionId: string | null) => ["ae-progress", sessionId] as const;
++export const aeProgressQueryKey = (sessionId: string | null) =>
++  [AE_PROGRESS_QUERY_ROOT, sessionId] as const;
+ 
+ /**
+  * One read. "denied" (401, 403) and null (404: a server without the route) both
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+index 6cd02983ad3fde06e7e0c9d44f6f6acc85479a1e..ae8303fc8f2fe52daf2af97522bb7eedc9853a4f 100644
+--- a/web/src/lib/aeOneList.test.ts
++++ b/web/src/lib/aeOneList.test.ts
+@@ -18,8 +18,8 @@ import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
+ import { useChatStore } from "@/store/chatStore";
+ import { getSessionState } from "@/hooks/useSessionState";
+ import { aePromptsOf } from "@/lib/aeOpenCounts";
+-import { aeBindWaitingClient, aeMoveToQueued, aeQueueAct } from "@/lib/aeServerQueue";
+-import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeBindWaitingClient, aeMoveToQueued, aeQueueAct, aeUndoQueued } from "@/lib/aeServerQueue";
++import { AE_PROGRESS_QUERY_ROOT, AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { QueryClient } from "@tanstack/react-query";
+ 
+ const fetched = vi.mocked(authenticatedFetch);
+@@ -233,6 +233,21 @@ describe("G4 and G5: one post per act, and every count moves with it", () => {
+     expect(fetched.mock.calls.filter(([path]) => String(path).endsWith("/answer"))).toHaveLength(1);
+   });
+ 
++  it("an answer and its Undo read the timeline again, so its on-you count follows", async () => {
++    const qc = new QueryClient();
++    const stale = () => qc.getQueryState([AE_PROGRESS_QUERY_ROOT, "s1"])!.isInvalidated;
++    qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++    qc.setQueryData([AE_PROGRESS_QUERY_ROOT, "s1"], { counts: { on_you: 1 } });
++    aeBindWaitingClient(qc);
++    fetched.mockImplementation(() => Promise.resolve(Response.json({ ok: true, queue_id: "q1" })));
++    await aeQueueAct(list().items[0]!, { kind: "answer", answer: "$10" }, "line");
++    expect(stale()).toBe(true);
++    qc.setQueryData([AE_PROGRESS_QUERY_ROOT, "s1"], { counts: { on_you: 0 } });
++    expect(stale()).toBe(false);
++    await aeUndoQueued("q1");
++    expect(stale()).toBe(true);
++  });
++
+   it("G5: an item moved to queued leaves its family's count too", () => {
+     const moved = aeMoveToQueued(list(), "card_a", "line", "answer");
+     expect(moved.counts_by_session).toEqual({ s1: 0 });
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 6f31a8b66edea30028072d74679a5a41aee13596..f7e55d5f1caaa8220b8c2465f520ecde0d165597 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -6,7 +6,7 @@
+ 
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+-import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { AE_PROGRESS_QUERY_ROOT, AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { aeActsInFlight } from "@/lib/aeWaitingMemo";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+@@ -189,6 +189,12 @@ export function aeActInFlight(itemId: string): boolean {
+   return inFlight.has(itemId);
+ }
+ 
++/** Read again what an act changes: the list, and the timeline's own count of what is on you. */
++function readAgain(qc: QueryClient | null): void {
++  void qc?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  void qc?.invalidateQueries({ queryKey: [AE_PROGRESS_QUERY_ROOT] });
++}
++
+ /**
+  * Record an act on the server. The item shows as queued at once; a refused act puts it back
+  * (the list is read again) and throws with the server's reason.
+@@ -227,7 +233,7 @@ export async function aeQueueAct(
+     throw failure;
+   } finally {
+     inFlight.delete(item.id);
+-    void qc?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    readAgain(qc);
+   }
+ }
+ 
+@@ -236,6 +242,6 @@ export async function aeUndoQueued(queueId: string): Promise<void> {
+   try {
+     await post(`/v1/ae/queue/${encodeURIComponent(queueId)}/undo`, {});
+   } finally {
+-    void client?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    readAgain(client);
+   }
+ }
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index ce5c91ad6e887a74117adf0b011f0a31d6bd2e53..c6892508bf907b48c199590e89da540e948a9d1c 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -191,28 +191,34 @@ describe("what is on the user in one chat", () => {
+     expect(names(aeMovesWithoutCard(view({ s11: "card_budget" }), [budget], "s1"))).toEqual([
+       "Send the Find the Others reply",
+     ]);
+-    // A card that is not open any more covers nothing.
+-    expect(names(aeMovesWithoutCard(view({ s11: "card_gone" }), [budget], "s1"))).toHaveLength(2);
++    // A card that is not listed any more was answered: an older view never rebuilds its step.
++    expect(names(aeMovesWithoutCard(view({ s11: "card_gone" }), [budget], "s1"))).toEqual([
++      "Send the Find the Others reply",
++    ]);
+   });
+ 
+-  it("keeps a step hidden while its card's answer is queued, but only for this chat or its family", () => {
++  it("never rebuilds a step that names a card, listed, queued or gone; only a step with none", () => {
+     const withCard = view({ s11: "card_budget" });
+     const stepIds = (rows: { id: string }[]) => rows.map((i) => i.id);
+     const queuedCard = item({ id: "card_budget", asked_at: 200 });
+     expect(stepIds(aeInboxItems([], withCard, "s1", undefined, [queuedCard]))).not.toContain(
+       "step:s1:s11",
+     );
+-    expect(stepIds(aeInboxItems([], withCard, "s1"))).toContain("step:s1:s11");
++    // The card is answered and sent while the view is still the one from before (2026-12-16).
++    expect(stepIds(aeInboxItems([], withCard, "s1"))).toEqual(["step:s1:s17"]);
++    expect(stepIds(aeInboxItems([], view(), "s1"))).toContain("step:s1:s11");
+     const kid = item({ id: "card_budget", session_id: "kid", asked_at: 200 });
+     expect(stepIds(aeInboxItems([], withCard, "s1", new Set(["kid"]), [kid]))).not.toContain(
+       "step:s1:s11",
+     );
+-    const stranger = item({ id: "card_budget", session_id: "s2", asked_at: 200 });
+-    expect(stepIds(aeInboxItems([], withCard, "s1", undefined, [stranger]))).toContain(
+-      "step:s1:s11",
+-    );
+     const other = item({ id: "card_other", asked_at: 200 });
+-    expect(stepIds(aeInboxItems([], withCard, "s1", undefined, [other]))).toContain("step:s1:s11");
++    expect(stepIds(aeInboxItems([], view(), "s1", undefined, [other]))).toContain("step:s1:s11");
++  });
++
++  it("still lists a step whose card is closed when the server's own list has it", () => {
++    const open = item({ id: "step:s1:s11", kind: "task", session_id: "s1" });
++    const rows = aeInboxItems([open], view({ s11: "card_gone" }), "s1").map((i) => i.id);
++    expect(rows).toContain("step:s1:s11");
+   });
+ 
+   it("jumps a step to the message that set its ask, when the record names one", () => {
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 94a1279c7ba959680039dae50bb8abef5b18a2b8..2eb66cb17483492fb4330328f3d27bbd2aaf7ae4 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -267,9 +267,11 @@ export function aeChatQuestions(
+ }
+ 
+ /**
+- * The waits on the user that can be answered now and that no open question card covers: a
+- * step whose card is listed shows as that card, so it is left out here. So is a wait on a
+- * pull request's merge: the merge ends it, never a Done.
++ * The waits on the user that can be answered now and that belong to no question card: a step
++ * that names a card shows only as that card, so it is left out here whether or not the card is
++ * listed. A named card that is not listed was answered or closed, and the progress view is only
++ * older than the list; drawing its step would ask for the answer again (2026-12-16). So is a
++ * wait on a pull request's merge: the merge ends it, never a Done.
+  */
+ export function aeMovesWithoutCard(
+   view: AeProgressView | null | undefined,
+@@ -279,7 +281,7 @@ export function aeMovesWithoutCard(
+ ): AeProgressCheckpoint[] {
+   if (!view?.plan) return [];
+   return aeYourMoves(view).filter(
+-    (step) => !onMerge(step) && !coveredBy(questions, sessionId, step, family),
++    (step) => !onMerge(step) && !step.cardId && !coveredBy(questions, sessionId, step, family),
+   );
+ }
+ 
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index f461c028b524f112753a7a6e2ee69a51b6718383..16dd56d732a0c7f6066e7f9321df4a8f11777e54 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -57,8 +57,8 @@ export function aeStepAsItem(
+  * What the inbox lists: every waiting item but this chat's and its family's question cards
+  * (drawn in full above), this chat's merges (the dock has its own line for them) and its steps
+  * that wait on a merge, any chat's merge wait whose yes is in (it merges on its own), plus this chat's steps on the user that the list has not read yet and
+- * the owner has not acted on (`queued`, the list's queued part); a queued card still covers its
+- * step, so an answered question whose answer waits in the queue leaves no Done row.
++ * the owner has not acted on (`queued`, the list's queued part). A step that names a question card
++ * is never one of them: it shows as its card, and leaves with it.
+  */
+ export function aeInboxItems(
+   items: readonly AeWaitingItem[] | undefined,
+diff --git a/web/src/lib/aeWaitingKey.ts b/web/src/lib/aeWaitingKey.ts
+index 675504f8a797463b8e4e44f0556a9c12aeb9e1e7..541eeb4137b1ec0efb74257f16207cbb8f73f480 100644
+--- a/web/src/lib/aeWaitingKey.ts
++++ b/web/src/lib/aeWaitingKey.ts
+@@ -2,3 +2,6 @@
+ // the list without importing the card module (omnigent-ae, 2026-12-10).
+ 
+ export const AE_WAITING_QUERY_KEY = ["ae", "cards-waiting"] as const;
++
++/** The first part of every chat's progress query key: what an act on a card may have settled. */
++export const AE_PROGRESS_QUERY_ROOT = "ae-progress";

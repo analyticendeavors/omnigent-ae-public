@@ -1,10 +1,13 @@
 // The card state module (2026-11-07, card setup): no DOM, shared by the board and the panel.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  askCards,
   type CardsAnswer,
   cardGone,
   cardHidden,
   cardOff,
+  getCards,
+  goodCards,
   onCardState,
   resetCardState,
   setCards,
@@ -62,6 +65,30 @@ describe("card state", () => {
     stop();
     setHidden([]);
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("which answer is the newest", () => {
+  it("takes an answer whose state_ok differs whatever its revision, both ways", () => {
+    setCards({ ...answer(), revision: 7 });
+    // The server restarted with an unreadable state file: revision 0 and the defaults.
+    setCards({ ...answer(), revision: 0, state_ok: false });
+    expect(getCards()).toMatchObject({ revision: 0, state_ok: false });
+    setCards({ ...answer(), revision: 7 });
+    expect(getCards()!.state_ok).toBe(true);
+  });
+
+  it("ignores a slow read from before the break, and the older revision as before", () => {
+    setCards({ ...answer(), revision: 7 });
+    const slow = askCards();
+    const next = askCards();
+    setCards({ ...answer(), revision: 0, state_ok: false }, next);
+    setCards({ ...answer(), revision: 7 }, slow);
+    expect(getCards()!.state_ok).toBe(false);
+    expect(goodCards()).toBe(next);
+    setCards({ ...answer(), revision: 9 });
+    setCards({ ...answer(), revision: 8 });
+    expect(getCards()!.revision).toBe(9);
   });
 });
 

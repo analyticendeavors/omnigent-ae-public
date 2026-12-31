@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:52:12 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the master chat card's
+ reply box
+
+The card drew its 2,000 character reply box for a typed field with other
+rules, such as a shorter cap or a pattern. The field must now be exactly
+what the tool declares; anything else falls back to the plain pop-up.
+
+The answered line named the pick when a pick came with typed words, though
+the tool refuses such an answer. It now reads "Closed elsewhere". It also
+names the recommended choice when the answer was its bare label, which the
+tool accepts.
+---
+ web/src/lib/aeAskCard.test.ts | 26 ++++++++++++++++++++++++++
+ web/src/lib/aeMasterCard.ts   | 20 +++++++++++++-------
+ 2 files changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/web/src/lib/aeAskCard.test.ts b/web/src/lib/aeAskCard.test.ts
+index 58c854e0292bd818b1ef666c49413eb23b02da6c..fa673a04631be5422b8bc4e4fa67f4a0d6f3b97f 100644
+--- a/web/src/lib/aeAskCard.test.ts
++++ b/web/src/lib/aeAskCard.test.ts
+@@ -181,6 +181,11 @@ describe("aeAskCardOf typed answer (2026-12-21)", () => {
+ 
+   it.each<[string, (schema: Fields) => void]>([
+     ["listed values", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, enum: ["a"] })],
++    ["a shorter cap", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, maxLength: 2 })],
++    ["a longer cap", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, maxLength: 9000 })],
++    ["no cap", (s) => void (s.properties.typed_answer = { type: "string", title: "Or type" })],
++    ["a oneOf", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, oneOf: [] })],
++    ["a pattern", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, pattern: "^a$" })],
+     ["a default", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, default: "yes" })],
+     ["another type", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, type: "number" })],
+     ["no object", (s) => void (s.properties.typed_answer = "words")],
+@@ -211,4 +216,25 @@ describe("aeAskCardOf typed answer (2026-12-21)", () => {
+     const both = { action: "accept", content: { choice: "Other", typed_answer: "Friday" } };
+     expect(aeAskAnsweredLine(aeAskCardOf(typed())!, both).text).toBe("Closed elsewhere");
+   });
++
++  it("names neither when an offered pick came with words, as the tool refuses both", () => {
++    const card = aeAskCardOf(typed())!;
++    for (const choice of ["Upload now", card.stop!.value]) {
++      const both = { action: "accept", content: { choice, typed_answer: "Wait" } };
++      expect(aeAskAnsweredLine(card, both).text).toBe("Closed elsewhere");
++    }
++    const blank = { action: "accept", content: { choice: "Upload now", typed_answer: " " } };
++    expect(aeAskAnsweredLine(card, blank).text).toBe('You picked "Upload now"');
++  });
++
++  it("names the recommended choice from its bare label, which the tool accepts", () => {
++    const card = aeAskCardOf(typed())!;
++    const first = card.choices.find((c) => c.recommended)!;
++    expect(first.value).toBe(`${first.label} (Recommended)`);
++    const bare = { action: "accept", content: { choice: first.label } };
++    expect(aeAskAnsweredLine(card, bare)).toEqual({
++      text: `You picked "${first.label}"`,
++      kind: "pick",
++    });
++  });
+ });
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index e545e68ffb8e25457708d4640ed349a8eab41139..908093e0874cb6a9ce61d6f5006f14a32e8dea84 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -13,7 +13,7 @@ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { AE_MCP_TOOL_NAME } from "@/lib/aeChoiceCard";
+ import { aeSafeReading } from "@/lib/aeSafeReading";
+-import { AE_TYPED_FIELD, aeIsTypedProp, aeTypedAnswered } from "@/lib/aeTypedAnswer";
++import { AE_TYPED_FIELD, AE_TYPED_MAX, aeIsTypedProp, aeTypedAnswered } from "@/lib/aeTypedAnswer";
+ 
+ /** The key of the card's data inside the pop-up's `requestedSchema`. */
+ export const AE_CARD_KEY = "x-ae-card";
+@@ -493,13 +493,15 @@ export interface AeAskCardData {
+ 
+ /**
+  * Whether the pop-up's fields are the choice alone (false) or the choice beside the tool's typed
+- * field, neither required (true). Null for any other set of fields: the plain pop-up draws those.
++ * field, neither required (true). The typed field must be exactly what the tool declares, since the
++ * reply box holds words to its own cap and to no other rule. Null for anything else: the plain
++ * pop-up draws those.
+  */
+ function askTakesWords(schema: Record<string, unknown>, props: Obj): boolean | null {
+   const others = Object.keys(props).filter((name) => name !== AE_CARD_FIELD);
+   if (others.length === 0) return false;
+-  const typed = props[AE_TYPED_FIELD];
+-  if (others.length !== 1 || !isObj(typed) || "default" in typed) return null;
++  const typed = exact(props[AE_TYPED_FIELD], ["type", "title", "maxLength"]);
++  if (others.length !== 1 || !typed || typed.maxLength !== AE_TYPED_MAX) return null;
+   if (Array.isArray(schema.required) ? schema.required.length > 0 : schema.required) return null;
+   return aeIsTypedProp(AE_TYPED_FIELD, typed, false) ? true : null;
+ }
+@@ -600,14 +602,18 @@ export function aeAskAnsweredLine(
+     return response.reason === "unanswered"
+       ? { text: "Expired, not answered", kind: "expired" }
+       : { text: "Closed elsewhere", kind: "elsewhere" };
+-  const picked = response.content?.[AE_CARD_FIELD];
++  const picked = response.content?.[AE_CARD_FIELD] ?? "";
++  // The tool refuses a pick sent with words, so the line names neither.
++  if (picked !== "" && aeTypedAnswered("", response, "answer"))
++    return { text: "Closed elsewhere", kind: "elsewhere" };
+   if (card.skip && picked === card.skip.value) return { text: "Skipped", kind: "skip" };
+   if (card.stop && picked === card.stop.value) return { text: "Stopped here", kind: "stop" };
+   if (card.notNow && picked === card.notNow.value) return { text: "Not now", kind: "dismissed" };
+-  const choice = card.choices.find((c) => c.value === picked);
++  // The tool also takes the recommended choice's bare label.
++  const choice = card.choices.find((c) => c.value === picked || c.label === picked);
+   if (choice) return { text: `You picked "${choice.label}"`, kind: "pick" };
+   // No id: it only finds the words of a decline, and those returned above.
+-  const said = picked ? null : aeTypedAnswered("", response, card.typed ? "answer" : undefined);
++  const said = aeTypedAnswered("", response, card.typed ? "answer" : undefined);
+   return said ? { text: said, kind: "pick" } : { text: "Closed elsewhere", kind: "elsewhere" };
+ }
+ 

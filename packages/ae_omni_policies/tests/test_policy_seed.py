@@ -1,6 +1,6 @@
 """The Global Policies page owns the AE policies; config/server.yaml only seeds them.
 
-Since 2026-10-18 the seven AE policies sit under ``ae_seed_policies:`` and
+Since 2026-10-18 the eight AE policies sit under ``ae_seed_policies:`` and
 ``ae_omni_policies.policy_seed`` inserts them into the policy store when it
 holds none of them, matched by name or handler (the container runs it through
 ``docker_entrypoint``). These tests pin the real config's seed, that rule, the
@@ -44,6 +44,11 @@ EXPECTED = [
     SeedPolicy("ae_rabbit_hole", RABBIT_HOLE, {"hours": 4, "turns": 60}),
     SeedPolicy("ae_observer_fallback", "ae_omni_policies.observer.observe", None),
     SeedPolicy("ae_deploy_wrapup", "ae_omni_policies.deploy_wrapup.wrapup_note", None),
+    SeedPolicy(
+        "ae_spawn_watch",
+        "ae_omni_policies.spawn_watch.spawn_watch",
+        {"per_hour": 15, "opus_check": True, "fix_rounds": 2},
+    ),
     SeedPolicy("ae_voice_style", "ae_omni_policies.voice.voice_style", None),
 ]
 
@@ -73,7 +78,8 @@ def test_the_server_config_seeds_the_six_ae_policies_in_order() -> None:
     cfg = _server_config()
     assert parse_seed(cfg) == EXPECTED
     # Under `policies:` as well they would run twice: once from the image, once from the store.
-    assert "policies" not in cfg
+    # What stays under `policies:` is only what the page must not switch off.
+    assert list(cfg["policies"]) == ["ae_card_markers", "ae_card_note"]
 
 
 def test_the_server_config_seed_passes_the_create_checks() -> None:
@@ -83,7 +89,7 @@ def test_the_server_config_seed_passes_the_create_checks() -> None:
 
 def test_an_empty_store_gets_the_seed_in_config_order(store: SqlAlchemyPolicyStore) -> None:
     ids = seed_policies(store, _server_config(), MODULES)
-    assert len(ids) == 7
+    assert len(ids) == 8
     assert _rows(store) == EXPECTED
     assert [p.id for p in store.list_defaults()] == ids
     assert all(p.enabled and p.type == "python" for p in store.list_defaults())
@@ -99,7 +105,7 @@ def test_a_global_policy_with_another_handler_does_not_block_the_seed(
     store: SqlAlchemyPolicyStore,
 ) -> None:
     _add(store, "made_on_the_page", "omnigent.policies.builtins.safety.ask_on_os_tools", "a")
-    assert len(seed_policies(store, _server_config(), MODULES)) == 7
+    assert len(seed_policies(store, _server_config(), MODULES)) == 8
     rows = _rows(store)
     assert (
         SeedPolicy("made_on_the_page", "omnigent.policies.builtins.safety.ask_on_os_tools", None)
@@ -139,7 +145,7 @@ def test_deleting_every_seeded_policy_brings_the_seed_back(store: SqlAlchemyPoli
     seed_policies(store, _server_config(), MODULES)
     for policy in store.list_defaults():
         store.delete_default(policy.id)
-    assert len(seed_policies(store, _server_config(), MODULES)) == 7
+    assert len(seed_policies(store, _server_config(), MODULES)) == 8
     assert _rows(store) == EXPECTED
 
 
@@ -175,14 +181,14 @@ def test_a_value_the_factory_rejects_fails_and_writes_nothing(
 def test_a_failed_insert_leaves_no_partial_seed(
     store: SqlAlchemyPolicyStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The inserts share one transaction, so the next boot still seeds all seven."""
-    clash = ["c" * 32, "d" * 32, "c" * 32, "e" * 32, "f" * 32, "1" * 32, "2" * 32]
+    """The inserts share one transaction, so the next boot still seeds all eight."""
+    clash = ["c" * 32, "d" * 32, "c" * 32, "e" * 32, "f" * 32, "1" * 32, "2" * 32, "3" * 32]
     monkeypatch.setattr(policy_seed, "seed_ids", lambda count: clash[:count])
     with pytest.raises(Exception, match=r"(?i)unique|identity|conflict"):
         seed_policies(store, _server_config(), MODULES)
     assert store.list_defaults() == []
     monkeypatch.undo()
-    assert len(seed_policies(store, _server_config(), MODULES)) == 7
+    assert len(seed_policies(store, _server_config(), MODULES)) == 8
 
 
 @pytest.mark.parametrize(

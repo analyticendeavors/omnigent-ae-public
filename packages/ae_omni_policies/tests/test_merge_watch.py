@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
-from ae_omni_policies import auth, github, merge_watch
+from ae_omni_policies import auth, cards, github, merge_watch, prs
 from ae_omni_policies.continuation import is_system_continuation
 from ae_omni_policies.merge_watch import MergeWatcher, Scan, StateFile, Watched
 
@@ -54,7 +55,9 @@ class FakeGitHub:
         return self.answers[0]
 
     def ok(self, state: str, etag: str, headers: dict[str, str] | None = None) -> httpx.Response:
-        return httpx.Response(200, json=_pull(state), headers={"etag": etag, **(headers or {})})
+        # An open pull request as GitHub answers once it has worked out its mergeable.
+        pull = _pull(state, mergeable=True) if state == "open" else _pull(state)
+        return httpx.Response(200, json=pull, headers={"etag": etag, **(headers or {})})
 
 
 class Harness:
@@ -110,8 +113,14 @@ def gh() -> FakeGitHub:
 
 
 @pytest.fixture()
-async def harness(tmp_path: Path, gh: FakeGitHub):
+async def harness(tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch):
     made = Harness(tmp_path / "ae-merge-watch.json", gh)
+    # The GitHub client's shared wait after a failed read runs on the watcher's clock too.
+    monkeypatch.setattr(
+        github,
+        "time",
+        SimpleNamespace(monotonic=lambda: made.clock[0], time=lambda: made.clock[0]),
+    )
     yield made
     await made.watcher.aclose()
 
@@ -151,6 +160,127 @@ async def test_a_close_without_merging_says_so(harness: Harness, gh: FakeGitHub)
     )
     assert "merged at" not in text
     assert is_system_continuation(text)
+
+
+def _look_card() -> str:
+    return cards.file_card(
+        cards.shared_state(),
+        "conv_a",
+        kind="look",
+        text="Look at the new page?",
+        merge_pr={"repo": REPO, "number": 196, "sha": "a" * 40},
+    )["id"]
+
+
+@pytest.fixture()
+def cards_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(cards.STATE_FILE_ENV, str(tmp_path / "cards.json"))
+    cards.reset_shared()
+    yield
+    cards.reset_shared()
+
+
+async def test_a_merge_settles_the_look_card(
+    harness: Harness, gh: FakeGitHub, cards_file: None
+) -> None:
+    card_id = _look_card()
+    gh.answers = [gh.ok("open", '"e1"'), gh.ok("merged", '"e2"')]
+    await harness.tick()
+    assert cards.get_card(cards.shared_state(), card_id)["answered_at"] is None
+    await harness.tick()
+    card = cards.get_card(cards.shared_state(), card_id)
+    assert card["answer"] == "Merged on GitHub at 08:00Z, outside this card; nothing to approve."
+
+
+async def test_a_close_settles_the_look_card(
+    harness: Harness, gh: FakeGitHub, cards_file: None
+) -> None:
+    card_id = _look_card()
+    gh.answers = [gh.ok("open", '"e1"'), gh.ok("closed", '"e2"')]
+    await harness.tick()
+    await harness.tick()
+    card = cards.get_card(cards.shared_state(), card_id)
+    assert card["answer"] == "Closed without merging at 08:00Z; nothing to approve."
+
+
+async def test_a_pull_request_first_seen_merged_long_ago_still_settles_its_look_card(
+    harness: Harness, gh: FakeGitHub, cards_file: None
+) -> None:
+    card_id = _look_card()
+    old = _pull("merged", merged_at="2027-01-15T07:00:00Z", closed_at="2027-01-15T07:00:00Z")
+    gh.answers = [httpx.Response(200, json=old, headers={"etag": '"e1"'})]
+    await harness.tick()
+    card = cards.get_card(cards.shared_state(), card_id)
+    assert card["answer"] == "Merged on GitHub at 07:00Z, outside this card; nothing to approve."
+    assert harness.posted == []
+
+
+async def test_a_new_head_feeds_the_held_card_and_moves_the_look_card(
+    harness: Harness, gh: FakeGitHub, cards_file: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-17: a look card kept the head it was filed at and the held card was up to a
+    minute old, so a press after a push was refused. The 10 s read now feeds both."""
+    monkeypatch.setattr(prs, "_refresh_card_later", lambda *_a: None)
+    monkeypatch.setattr(prs, "_noted", {})
+    card_id = _look_card()
+    new = "b" * 40
+    first = _pull(head={"sha": "a" * 40, "ref": "topic"}, mergeable=True)
+    moved = _pull(head={"sha": new, "ref": "topic"}, mergeable=True)
+    gh.answers = [
+        httpx.Response(200, json=first, headers={"etag": '"e1"'}),
+        httpx.Response(200, json=moved, headers={"etag": '"e2"'}),
+    ]
+    await harness.tick()
+    settings = github.GitHubSettings(token="test-token")
+    assert prs.held_card(settings, REPO, 196)["head_sha"] == "a" * 40
+    assert cards.get_card(cards.shared_state(), card_id)["merge_pr"]["sha"] == "a" * 40
+    await harness.tick()
+    assert prs.held_card(settings, REPO, 196)["head_sha"] == new
+    bound = cards.get_card(cards.shared_state(), card_id)["merge_pr"]
+    assert (bound["sha"], bound["filed_sha"]) == (new, "a" * 40)
+
+
+async def test_an_unknown_mergeable_keeps_no_etag_and_the_conflict_keeps_its_start(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    """Fix round 1, F5: a new head GitHub has not worked out is read in full until it has, so a
+    304 cannot hide the conflict it then finds, and that conflict keeps the earlier start."""
+    new = "b" * 40
+    gh.answers = [
+        httpx.Response(
+            200, json=_pull(head={"sha": "a" * 40}, mergeable=False), headers={"etag": '"e1"'}
+        ),
+        httpx.Response(
+            200, json=_pull(head={"sha": new}, mergeable=None), headers={"etag": '"e2"'}
+        ),
+        httpx.Response(
+            200, json=_pull(head={"sha": new}, mergeable=False), headers={"etag": '"e3"'}
+        ),
+    ]
+    await harness.tick()
+    (key,) = harness.watcher.conflicts
+    since = harness.watcher.conflicts[key]["since"]
+    assert since is not None
+    await harness.tick()
+    assert harness.watcher.conflicts[key]["conflict"] is None
+    await harness.tick()
+    assert gh.seen[1].headers.get("if-none-match") == '"e1"'
+    assert "if-none-match" not in gh.seen[2].headers
+    held = harness.watcher.conflicts[key]
+    assert held["conflict"] is True and held["since"] == since
+
+
+async def test_a_cards_store_error_does_not_break_the_poll(
+    harness: Harness, gh: FakeGitHub, cards_file: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: Any, **kwargs: Any) -> list[str]:
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(cards, "settle_look_cards_for", boom)
+    gh.answers = [gh.ok("open", '"e1"'), gh.ok("merged", '"e2"')]
+    await harness.tick()
+    await harness.tick()
+    assert len(harness.posted) == 1
 
 
 async def test_the_304_path_sends_the_etag_and_changes_nothing(
@@ -245,7 +375,7 @@ async def test_a_rate_limit_pauses_every_poll(
 ) -> None:
     gh.answers = [answer, gh.ok("open", '"e1"')]
     await harness.tick(advance=0)
-    assert harness.watcher.paused_until == NOW + wait
+    assert max(harness.watcher.paused.values()) == NOW + wait
     calls = len(gh.seen)
     harness.clock[0] = NOW + wait - 1
     await harness.tick(advance=0)
@@ -261,10 +391,10 @@ async def test_repeated_rate_limits_without_headers_double_the_pause(
 ) -> None:
     gh.answers = [httpx.Response(429)]
     await harness.tick(advance=0)
-    first = harness.watcher.paused_until - harness.clock[0]
-    harness.clock[0] = harness.watcher.paused_until
+    first = max(harness.watcher.paused.values()) - harness.clock[0]
+    harness.clock[0] = max(harness.watcher.paused.values())
     await harness.tick(advance=0)
-    assert harness.watcher.paused_until - harness.clock[0] == 2 * first
+    assert max(harness.watcher.paused.values()) - harness.clock[0] == 2 * first
 
 
 async def test_an_ordinary_failure_backs_off_that_pull_request_only(
@@ -274,12 +404,62 @@ async def test_an_ordinary_failure_backs_off_that_pull_request_only(
     await harness.tick(advance=0)
     record = harness.watcher.records[f"{REPO}#196"]
     assert record.errors == 1 and record.next_poll == NOW + 20
-    assert harness.watcher.paused_until == 0.0
+    assert harness.watcher.paused == {}
     await harness.tick(advance=0)
     assert len(gh.seen) == 1
+    # The watcher is due again, but the client asks no reader's failed read again for a minute.
     harness.clock[0] = NOW + 20
     await harness.tick(advance=0)
+    assert len(gh.seen) == 1 and record.next_poll == NOW + 60
+    harness.clock[0] = NOW + 60
+    await harness.tick(advance=0)
+    assert len(gh.seen) == 2
     assert record.state == "open" and record.errors == 0
+
+
+async def test_a_renamed_repository_is_watched_under_its_new_name(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The merge is still announced, and nothing read under the new name reaches Git mode's
+    gate for the old one, before or after a restart with the old name in the file."""
+    asked: list[str] = []
+    state = ["open"]
+
+    def moved(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.url.path == f"/repos/{REPO}/pulls/196":
+            there = "https://api.github.com/repositories/77/pulls/196"
+            return httpx.Response(301, headers={"location": there}, json={"message": "Moved"})
+        if request.url.path == "/repositories/77":
+            return httpx.Response(200, json={"full_name": "octo/renamed"})
+        assert request.url.path == "/repos/octo/renamed/pulls/196"
+        return harness.gh.ok(state[0], f'"{state[0]}"')
+
+    gated: list[Any] = []
+
+    async def observed(*args: Any) -> None:
+        gated.append(args)
+
+    monkeypatch.setattr(harness.gh, "handler", moved)
+    monkeypatch.setattr(merge_watch, "_observe_git_mode", observed)
+    await harness.restart()
+    for _ in range(5):
+        await harness.tick()
+    assert harness.watcher.records[f"{REPO}#196"].state == "open"
+    assert asked.count(f"/repos/{REPO}/pulls/196") == 1
+    assert asked.count("/repositories/77") == 1
+    github.reset_read_memory()
+    await harness.restart()
+    asked.clear()
+    state[0] = "merged"
+    await harness.tick()
+    assert asked == [
+        f"/repos/{REPO}/pulls/196",
+        "/repositories/77",
+        "/repos/octo/renamed/pulls/196",
+    ]
+    assert [session for session, _ in harness.posted] == ["conv_a"]
+    assert gated == [] and prs.noted_head(REPO, 196) is None
 
 
 async def test_every_session_that_tracks_it_is_told(harness: Harness, gh: FakeGitHub) -> None:
@@ -374,6 +554,36 @@ async def test_the_owner_identity_per_auth_mode(monkeypatch: pytest.MonkeyPatch)
     assert await identity.headers("conv_none") == {}
     provider.source = "custom"
     assert await identity.headers("conv_a") is None
+
+
+async def test_headers_for_user_takes_the_given_user_per_auth_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.server.auth as upstream_auth
+
+    identity = merge_watch.OwnerIdentity()
+
+    def no_owner_lookup(_session_id: str) -> str:
+        raise AssertionError("headers_for_user must not look up an owner")
+
+    monkeypatch.setattr(identity, "owner", no_owner_lookup)
+    provider = _Provider("oidc", lambda user, ttl: f"jwt-for-{user}-{ttl}")
+    monkeypatch.setattr(auth, "provider", lambda: provider)
+    monkeypatch.setattr(upstream_auth, "auth_mode", lambda p: p.source)
+    assert await identity.headers_for_user("row@example.com") == {
+        "authorization": f"Bearer jwt-for-row@example.com-{merge_watch.TOKEN_TTL_S}"
+    }
+    assert await identity.headers_for_user(None) is None  # never a token for a default user
+    provider.source = "header"
+    monkeypatch.setattr(upstream_auth, "resolve_auth_header", lambda: "X-Forwarded-Email")
+    monkeypatch.setattr(upstream_auth, "authentication_requires_identity", lambda p: False)
+    assert await identity.headers_for_user("row@example.com") == {
+        "X-Forwarded-Email": "row@example.com"
+    }
+    assert await identity.headers_for_user(None) == {}
+    provider.source = "none"
+    assert await identity.headers_for_user("row@example.com") == {}
+    assert await identity.headers_for_user(None) == {}
 
 
 async def test_the_note_reaches_the_events_route_as_the_owner(
@@ -524,9 +734,26 @@ async def _post() -> str:
     return await merge_watch.post_live(None, _FixedIdentity(), "conv_a", "note")  # type: ignore[arg-type]
 
 
+@pytest.fixture(autouse=True)
+def no_master_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """post_live asks the master chat store; an empty in-memory one keeps it off disk."""
+    from ae_omni_policies import master_chat
+
+    empty = master_chat.MasterChatStore(None)
+    monkeypatch.setattr(master_chat, "store", lambda: empty)
+
+
 @pytest.fixture
 def outside_container(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(merge_watch, "_in_container", lambda: False)
+
+
+async def test_a_note_a_policy_refused_is_dropped_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    denied = httpx.Response(200, json={"queued": False, "denied": True, "reason": "Slots full"})
+    _fake_call(monkeypatch, get=httpx.Response(200, json={}), post=denied)
+    assert await _post() == "drop"
 
 
 async def test_a_deleted_worktree_is_dropped_outside_a_container(
@@ -690,3 +917,21 @@ async def test_an_unreadable_session_still_gets_the_note(
     calls = _fake_call(monkeypatch, get=httpx.Response(500))
     assert await _post() == "posted"
     assert calls == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("mode", ["off", "ask"])
+async def test_a_master_chat_set_to_off_is_never_posted_to(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Merge notes, child prompt wakes and child reports all post through post_live."""
+    from ae_omni_policies import master_chat
+
+    mine = master_chat.MasterChatStore(None)
+    mine.set(master_chat.SINGLE_USER_KEY, "conv_a")
+    mine.set_mode(master_chat.SINGLE_USER_KEY, mode)
+    monkeypatch.setattr(master_chat, "store", lambda: mine)
+    calls = _fake_call(monkeypatch, get=httpx.Response(200, json={}))
+    if mode == "off":
+        assert await _post() == "drop" and calls == []
+    else:
+        assert await _post() == "posted" and "POST" in calls

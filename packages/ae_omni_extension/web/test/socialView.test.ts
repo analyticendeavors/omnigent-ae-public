@@ -1,15 +1,16 @@
-// The Social card's full view (socialView.ts, calendar.ts, socialEditor.ts, socialScore.ts,
+// The Social card's full view (socialView.ts, calendar.ts, social/post.ts, socialScore.ts,
 // socialSettings.ts; 2026-11-06, part 2): the calendar's date arithmetic and keys, the queue,
 // the editor's buttons and limits, the Scorecard's numbers and chart, the Settings fold.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AUTOSAVE_MS, resetSavers } from "../src/social/postSave";
 import type { SocialScore, SocialSlot, SocialView } from "../src/api";
 import { addDays, addMonths, dayKeyOf, mondayOf, monthWeeks, moveFocus, slotsByDay, weekKeys, weekRange } from "../src/calendar";
-import { countChars, LIMIT, localInput, moveDefault, postUrlProblem, rescheduleRange, resetEditorStash } from "../src/socialEditor";
+import { countChars, LIMIT, localInput, moveDefault, postUrlProblem, rescheduleRange } from "../src/social/postText";
 import { chart, kpis } from "../src/socialScore";
 import { BOOL_FIELDS, NUMBER_FIELDS, rulesPatch, toolsFrom } from "../src/socialSettings";
-import { queueRows, openSocialView, closeSocialView, pushSocialView } from "../src/socialView";
+import { openSocialView, closeSocialView, pushSocialView } from "../src/socialView";
 import { drawSettings } from "../src/socialSettings";
 import { resetTiles } from "../src/tiles";
 
@@ -86,6 +87,7 @@ function view(fields: Partial<SocialView> = {}): SocialView {
       expert_per_week: 1,
       expert_weekday: 2,
       li_weekly_target: 3,
+      max_per_day: 2,
       gap_days: 7,
       alarm_hhmm: "09:00",
       tz: TZ,
@@ -130,9 +132,10 @@ const flush = () => vi.advanceTimersByTimeAsync(0);
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
 const all = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
 const btn = (label: string) => all("button").find((b) => b.textContent === label) as HTMLButtonElement;
+const k = (key: string) => q(`[data-k="${key}"]`) as HTMLButtonElement;
 
 beforeEach(() => {
-  resetEditorStash();
+  resetSavers();
   resetTiles();
   copied.copyText.mockClear();
   copied.copyText.mockResolvedValue(true);
@@ -186,14 +189,6 @@ describe("calendar dates", () => {
   });
 });
 
-describe("the queue", () => {
-  it("lists open posts, overdue first", () => {
-    const slots = [slot("late2", -2), slot("soon", 1), slot("late1", -9), slot("done", -3, { state: "posted" })];
-    expect(queueRows(slots, NOW, "all").map((s) => s.id)).toEqual(["late1", "late2", "soon"]);
-    expect(queueRows([slot("c", 1, { platform: "yt_community" }), slot("l", 2)], NOW, "linkedin").map((s) => s.id)).toEqual(["l"]);
-  });
-});
-
 describe("the full view", () => {
   const open = (v: SocialView, handler: (call: Call) => unknown = () => v) => {
     const s = stub(handler);
@@ -202,18 +197,36 @@ describe("the full view", () => {
     return { ...s, refresh };
   };
 
-  it("draws the week with each post's kind, title, time, draft state and channel", () => {
+  it("draws the week as three panes: the list grouped by day with its strip, no lists under it", () => {
     open(view());
-    const chips = all(".sv-chip");
-    const community = chips.find((c) => c.dataset.slot === "yc-video-ae-aaaaaaaaaaa");
+    expect(q(".sv-layout")?.classList.contains("is-three")).toBe(true);
+    const rows = all(".sv-lrow");
+    const community = rows.find((c) => c.dataset.slot === "yc-video-ae-aaaaaaaaaaa");
     expect(community?.textContent).toContain("Community");
     expect(community?.textContent).toContain("Tour video");
-    expect(community?.textContent).toContain("draft");
     expect(community?.textContent).toContain("AE");
     expect(community?.textContent).toMatch(/\d:\d\d/);
-    expect(all(".sv-day")).toHaveLength(7);
-    expect(q(".sv-day.is-today")?.dataset.day).toBe("2026-11-11");
+    expect(all(".sv-strip-day")).toHaveLength(7);
+    expect(all(".sv-dh")).toHaveLength(7);
+    expect(q(".sv-strip-day.is-today")?.dataset.day).toBe("2026-11-11");
+    expect(q(".sv-dh.is-today")?.textContent).toContain("today");
     expect(q(".sv-range")?.textContent).toBe("Nov 9 to 15, 2026");
+    // The old repeated lists and the disabled API button are gone.
+    expect(document.body.textContent).not.toContain("Not posted yet");
+    expect(document.body.textContent).not.toContain("Post via API");
+    expect(q(".sv-pane-empty")?.hidden).toBe(false);
+  });
+
+  it("filters the list to late posts from the bar's overdue pill, from any week", () => {
+    open(view({ slots: [...view().slots, slot("very-late", -24 * 10)] }));
+    const pill = q(".sv-overdue") as HTMLButtonElement;
+    expect(pill.textContent).toBe("1 overdue");
+    pill.click();
+    expect(q(".sv-overdue")?.getAttribute("aria-pressed")).toBe("true");
+    expect(all(".sv-lrow").map((r) => r.dataset.slot)).toEqual(["very-late"]);
+    expect(q(".sv-strip")).toBeNull();
+    (q(".sv-overdue") as HTMLButtonElement).click();
+    expect(all(".sv-lrow").length).toBe(4);
   });
 
   it("switches to the month and steps the range", () => {
@@ -225,20 +238,76 @@ describe("the full view", () => {
     expect(q(".sv-range")?.textContent).toBe("December 2026");
   });
 
-  it("moves between days with the arrow keys and opens the day on Enter", async () => {
+  it("disables the week arrows and says All overdue while the overdue filter is on", () => {
+    open(view({ slots: [...view().slots, slot("very-late", -24 * 10)] }));
+    (q(".sv-overdue") as HTMLElement).click();
+    expect(q(".sv-range")?.textContent).toBe("All overdue");
+    expect((q('[aria-label="Previous week"]') as HTMLButtonElement).disabled).toBe(true);
+    expect((q('[aria-label="Next week"]') as HTMLButtonElement).disabled).toBe(true);
+    (q(".sv-overdue") as HTMLElement).click();
+    expect((q('[aria-label="Next week"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("folds a day's skipped posts, opens them in place, and keeps the focus on the fold and the strip", () => {
+    open(view({ slots: [...view().slots, slot("skipped-1", 2, { state: "skipped" }), slot("skipped-2", 5, { state: "skipped" })] }));
+    expect(q('.sv-lrow[data-slot="skipped-1"]')).toBeNull();
+    const fold = q(".sv-fold") as HTMLButtonElement;
+    expect(fold.textContent).toBe("2 skipped ›");
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    fold.focus();
+    fold.click();
+    const again = document.activeElement as HTMLElement;
+    expect(again.classList.contains("sv-fold")).toBe(true);
+    expect(again.getAttribute("aria-expanded")).toBe("true");
+    expect(all(".sv-lrow.st-skipped").map((r) => r.dataset.slot)).toEqual(["skipped-1", "skipped-2"]);
+    (q(".sv-fold") as HTMLElement).click();
+    expect(q('.sv-lrow[data-slot="skipped-1"]')).toBeNull();
+    const day = q('.sv-strip-day[data-day="2026-11-12"]') as HTMLElement;
+    day.focus();
+    pushSocialView(view(), null);
+    expect(document.activeElement).not.toBe(day);
+    expect((document.activeElement as HTMLElement).dataset.day).toBe("2026-11-12");
+    expect(document.activeElement?.classList.contains("sv-strip-day")).toBe(true);
+  });
+
+  it("steps the week with a post open, keeping the post open, and hides it under Month and Scorecard", async () => {
+    open(view(), ({ path }) =>
+      path === "/v1/ae/social/slot" ? { ...slot("li-expert-2026w46-1", 3), draft: { text: "Body", topic: null, by: "auto", edited: false } } : view(),
+    );
+    (q('[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
+    await flush();
+    (q('[aria-label="Next week"]') as HTMLElement).click();
+    expect(q(".sv-range")?.textContent).toBe("Nov 16 to 22, 2026");
+    expect(all(".sv-lrow")).toHaveLength(0);
+    expect((q(".sv-editor") as HTMLElement).hidden).toBe(false);
+    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Body");
+    (q('[aria-label="Previous week"]') as HTMLElement).click();
+    expect(q('.sv-lrow[data-slot="li-expert-2026w46-1"]')?.classList.contains("is-open")).toBe(true);
+    btn("Month").click();
+    expect((q(".sv-editor") as HTMLElement).hidden).toBe(true);
+    btn("Scorecard").click();
+    expect((q(".sv-editor") as HTMLElement).hidden).toBe(true);
+    btn("Week").click();
+    expect((q(".sv-editor") as HTMLElement).hidden).toBe(false);
+  });
+
+  it("moves between the Month's days with the arrow keys and opens the day's week on Enter", async () => {
     const { request } = open(view(), ({ path }) =>
       path === "/v1/ae/social/slot" ? { ...slot("li-expert-2026w46-1", 3), draft: { text: "Body", topic: null, by: "auto", edited: false } } : view(),
     );
+    btn("Month").click();
     const today = q('.sv-day[data-day="2026-11-11"]') as HTMLElement;
     today.focus();
     today.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     expect(document.activeElement?.getAttribute("data-day")).toBe("2026-11-12");
-    // Enter on a day with two posts lists them; it does not guess one.
+    // Enter on a day with two posts opens its week; it does not guess one.
     today.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await flush();
-    expect(q(".sv-daylist")?.textContent).toContain("Posts on Wed Nov 11 (2)");
+    expect(q(".sv-seg.is-on")?.textContent).toBe("Week");
+    expect(q(".sv-dh.is-today")).not.toBeNull();
     expect(request).not.toHaveBeenCalled();
     // A day with one post goes straight to the editor.
+    btn("Month").click();
     const next = q('.sv-day[data-day="2026-11-13"]') as HTMLElement;
     expect(next).not.toBeNull();
     const tue = view({ slots: [slot("only", 24 * 2)] });
@@ -258,7 +327,7 @@ describe("the full view", () => {
     area.dispatchEvent(new Event("input"));
     pushSocialView(view({ slots: [slot("li-expert-2026w46-1", 3), slot("new-one", 5)] }), null);
     expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Body, edited");
-    expect(q(".sv-qlist")?.children.length).toBe(2);
+    expect(all(".sv-lrow").length).toBe(2);
   });
 
   it("shows the scorecard: five numbers, the chart, the lists and Post late", async () => {
@@ -341,15 +410,15 @@ describe("the editor", () => {
   it("counts characters against the 3,000 limit and blocks Copy over it", async () => {
     await run();
     const area = q(".sv-ed-text") as HTMLTextAreaElement;
-    expect(q(".sv-ed-count")?.textContent).toBe("13 / 3,000");
+    expect(q(".sv-ed-count")?.textContent).toBe("13 of 3,000.");
     area.value = "a".repeat(LIMIT + 1);
     area.dispatchEvent(new Event("input"));
-    expect(q(".sv-ed-count")?.textContent).toBe("3,001 / 3,000");
+    expect(q(".sv-ed-count")?.textContent).toBe("3,001 of 3,000.");
     expect(q(".sv-ed-count")?.className).toContain("is-over");
-    expect(btn("Copy").disabled).toBe(true);
-    expect(btn("Save and copy").disabled).toBe(true);
-    expect(btn("Post on LinkedIn").disabled).toBe(true);
-    expect(q(".sv-ed-limit")?.textContent).toContain("Over 3,000 characters");
+    expect(k("copy-text").disabled).toBe(true);
+    expect(q(".sv-ed-dirty")?.textContent).toContain("shorten it first");
+    expect(k("step-open").disabled).toBe(true);
+    expect(q('[data-step="open"] small')?.textContent).toContain("Over 3,000 characters");
     expect(countChars("\u{1F680}".repeat(3))).toBe(3);
   });
 
@@ -358,26 +427,28 @@ describe("the editor", () => {
     const area = q(".sv-ed-text") as HTMLTextAreaElement;
     area.value = "Edited text";
     area.dispatchEvent(new Event("input"));
-    expect(q(".sv-ed-meta")?.textContent).toContain("Unsaved edits");
-    btn("Copy").click();
+    expect(q(".sv-ed-dirty")?.textContent).toBe("Not saved yet.");
+    k("copy-text").click();
     await flush();
-    expect(copied.copyText).toHaveBeenCalledWith("Edited text");
+    expect(copied.copyText).toHaveBeenCalledWith("Edited text", expect.any(String));
   });
 
-  it("Save and copy saves first, then copies, then reads the card again", async () => {
+  it("a pause in typing saves, then the card is read again when the post is left", async () => {
     const { request, refresh } = await run();
     const area = q(".sv-ed-text") as HTMLTextAreaElement;
     area.value = "New words";
     area.dispatchEvent(new Event("input"));
-    btn("Save and copy").click();
-    await flush();
-    await flush();
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS);
     expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/draft", body: { id: "li-expert-2026w46-1", text: "New words" } });
-    expect(copied.copyText).toHaveBeenCalledWith("New words");
-    expect(refresh).toHaveBeenCalled();
+    expect(copied.copyText).not.toHaveBeenCalled();
+    expect(q(".sv-ed-dirty")?.textContent).toBe("Saved.");
+    expect(refresh).not.toHaveBeenCalled();
+    closeSocialView();
+    await flush();
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
-  it("says the text is still there when the save fails, and does not copy", async () => {
+  it("says the text is still there when the save fails", async () => {
     const s = stub(({ path }) => (path === "/v1/ae/social/draft" ? undefined : draftFor("Body")));
     s.request.mockImplementation(async (call: Call) =>
       call.path === "/v1/ae/social/draft"
@@ -387,20 +458,20 @@ describe("the editor", () => {
     openSocialView(s.context, view(), null, vi.fn(async () => undefined));
     (q('[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
-    btn("Save and copy").click();
-    await flush();
-    await flush();
-    expect(q(".sv-ed-status")?.textContent).toContain("did not save");
-    expect(q(".sv-ed-status")?.textContent).toContain("still here");
-    // The copy starts in the tap, before the save (iOS), so it is on the clipboard either way.
-    expect(q(".sv-ed-status")?.textContent).toContain("was copied");
+    const area = q(".sv-ed-text") as HTMLTextAreaElement;
+    area.value = "Body, edited";
+    area.dispatchEvent(new Event("input"));
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS);
+    expect(q(".st-post-trouble")?.textContent).toContain("did not save");
+    expect(q(".st-post-trouble")?.textContent).toContain("still here");
+    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Body, edited");
   });
 
   it("Post on LinkedIn copies, then opens the composer with the text (apostrophe as %27)", async () => {
     const { openExternal } = await run();
-    btn("Post on LinkedIn").click();
+    k("step-open").click();
     await flush();
-    expect(copied.copyText).toHaveBeenCalledWith("Hello 'world'");
+    expect(copied.copyText).toHaveBeenCalledWith("Hello 'world'", expect.any(String));
     expect(openExternal).toHaveBeenCalledWith("https://www.linkedin.com/feed/?shareActive=true&text=Hello%20%27world%27");
   });
 
@@ -410,7 +481,7 @@ describe("the editor", () => {
     openSocialView(s.context, view(), null, vi.fn(async () => undefined));
     (q('[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
-    btn("Post on LinkedIn").click();
+    k("step-open").click();
     await flush();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toContain("Draft copied");
@@ -422,7 +493,7 @@ describe("the editor", () => {
     openSocialView(s.context, view(), null, vi.fn(async () => undefined));
     (q('[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement).click();
     await flush();
-    btn("Post on YouTube").click();
+    k("step-open").click();
     await flush();
     expect(s.openExternal).toHaveBeenCalledWith("https://www.youtube.com/channel/UCexampleChannelOne/posts");
     expect(q(".sv-ed-text")).not.toBeNull();
@@ -430,13 +501,15 @@ describe("the editor", () => {
 
   it("marks posted with an optional link, and refuses a link that is not https", async () => {
     const { request, refresh } = await run();
+    k("add-link").click(); // the optional link opens in the step
+    expect(document.activeElement).toBe(q(".sv-ed-url"));
     (q(".sv-ed-url") as HTMLInputElement).value = "http://linkedin.com/x";
-    btn("Mark posted").click();
+    k("step-posted").click();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toContain("must start with https://");
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ path: "/v1/ae/social/posted" }));
     (q(".sv-ed-url") as HTMLInputElement).value = "https://www.linkedin.com/posts/abc";
-    btn("Mark posted").click();
+    k("step-posted").click();
     await flush();
     await flush();
     expect(request).toHaveBeenCalledWith({
@@ -452,48 +525,57 @@ describe("the editor", () => {
 
   it("skips, and shows the server's range in the reschedule picker", async () => {
     const { request } = await run();
+    k("move").click();
     const when = q(".sv-ed-when") as HTMLInputElement;
     const range = rescheduleRange(NOW);
     expect(when.min).toBe(range.min);
     expect(when.max).toBe(range.max);
     expect(Date.parse(range.max) - Date.parse(range.min)).toBeGreaterThanOrEqual(121 * 24 * HOUR - HOUR);
     expect(localInput(NOW)).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d$/);
-    btn("Skip").click();
+    k("skip").click(); // its panel asks first
+    await flush();
+    expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ path: "/v1/ae/social/skip" }));
+    expect(q(".st-post-panel")?.textContent).toContain("Skip this post?");
+    btn("Skip post").click();
     await flush();
     expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/skip", body: { id: "li-expert-2026w46-1" } });
   });
 
   it("Move sends an ISO time and refuses one outside the range", async () => {
     const { request } = await run();
+    k("move").click();
     const when = q(".sv-ed-when") as HTMLInputElement;
     when.value = localInput(NOW + 200 * 24 * HOUR);
-    btn("Move").click();
+    const move = k("move-now");
+    move.click();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toContain("a day ago to 120 days ahead");
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ path: "/v1/ae/social/reschedule" }));
     when.value = localInput(NOW + 5 * 24 * HOUR);
-    btn("Move").click();
+    move.click();
     await flush();
     const call = request.mock.calls.map((c) => c[0] as Call).find((c) => c.path === "/v1/ae/social/reschedule");
     expect((call?.body as { due: string }).due).toMatch(/Z$/);
   });
 
-  it("keeps Post via API disabled with its hint", async () => {
-    await run();
-    const api = btn("Post via API");
-    expect(api.disabled).toBe(true);
-    expect(api.title).toBe("Needs a LinkedIn app; later phase");
-    expect(q(".sv-ed-api")?.textContent).toContain("Needs a LinkedIn app; later phase.");
+  it("says what to do when a post will not load", async () => {
+    const s = stub(() => ({}));
+    s.request.mockImplementation(async () => ({ ok: false, status: 500, body: { error: { code: "internal", message: "no slot" } } }) as never);
+    openSocialView(s.context, view(), null, vi.fn(async () => undefined));
+    (q('[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
+    await flush();
+    expect(q(".sv-editor")?.textContent).toContain("This post could not be read (no slot)");
+    expect(btn("Retry")).toBeDefined();
+    expect(btn("Close")).toBeDefined();
   });
 
-  it("says what to do when a post will not load", async () => {
+  it("says so in the pop-up when the post was deleted, and goes back to the list", async () => {
     const s = stub(() => ({}));
     s.request.mockImplementation(async () => ({ ok: false, status: 404, body: { error: { code: "not_found", message: "no slot" } } }) as never);
     openSocialView(s.context, view(), null, vi.fn(async () => undefined));
     (q('[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
-    expect(q(".sv-editor")?.textContent).toContain("Could not load that post");
-    expect(q(".sv-editor")?.textContent).toContain("open it again");
+    expect([(q(".sv-editor") as HTMLElement).hidden, q(".sv-warns .notice")?.textContent, q('[data-slot="li-expert-2026w46-1"]')]).toEqual([true, "This post was deleted.", null]);
   });
 });
 
@@ -513,7 +595,7 @@ describe("the settings fold", () => {
   it("gives every rule and every tool a hint", () => {
     const { host, v } = draw();
     const rows = [...host.querySelectorAll(".sv-set-row")];
-    const rules = BOOL_FIELDS.length + NUMBER_FIELDS.length + 3; // the weekday, the time and the zone
+    const rules = BOOL_FIELDS.length + NUMBER_FIELDS.length + 5; // the weekday, the time, the zone, the page and the words
     expect(rows).toHaveLength(rules + v.tools.length * 3); // switch, framing line, image link
     for (const row of rows) {
       const tip = row.querySelector<HTMLElement>(".ae-hint-btn");
@@ -537,6 +619,25 @@ describe("the settings fold", () => {
     expect(changed).toHaveBeenCalled();
   });
 
+  it("says Not saved yet beside Save while a value differs, until it is saved or put back", async () => {
+    const { host } = draw();
+    const target = host.querySelector('[data-rule="li_weekly_target"]') as HTMLInputElement;
+    const save = [...host.querySelectorAll("button")].find((b) => b.textContent === "Save rules")!;
+    const note = save.nextElementSibling as HTMLElement;
+    const set = (value: string) => { target.value = value; target.dispatchEvent(new Event("input", { bubbles: true })); };
+    const was = target.value;
+    expect([note.textContent, note.hidden]).toEqual(["Not saved yet", true]);
+    set("4");
+    expect(note.hidden).toBe(false);
+    set(was);
+    expect(note.hidden).toBe(true);
+    set("4");
+    save.click();
+    await flush();
+    await flush();
+    expect(note.hidden).toBe(true);
+  });
+
   it("refuses a value outside the server's range with what to enter", async () => {
     const { host, request } = draw();
     (host.querySelector('[data-rule="gap_days"]') as HTMLInputElement).value = "99";
@@ -545,6 +646,23 @@ describe("the settings fold", () => {
     expect(host.querySelector(".sv-set-status")?.textContent).toContain("whole number from 1 to 60");
     expect(request).not.toHaveBeenCalled();
     expect(() => rulesPatch(host, view().rules)).toThrow(/whole number from 1 to 60/);
+  });
+
+  it("saves the most posts a day, 0 for no limit, and leaves the field out for an older server", async () => {
+    const { host, request } = draw();
+    const most = host.querySelector('[data-rule="max_per_day"]') as HTMLInputElement;
+    expect([most.value, most.min, most.max]).toEqual(["2", "0", "10"]);
+    expect(host.querySelector(`label[for="${most.id}"]`)?.textContent).toBe("Most posts a day");
+    most.value = "0";
+    [...host.querySelectorAll("button")].find((b) => b.textContent === "Save rules")?.click();
+    await flush();
+    await flush();
+    expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/rules", body: { max_per_day: 0 } });
+    const old = view();
+    delete old.rules.max_per_day;
+    drawSettings(host, old, { context: stub(() => ({})).context, changed: async () => undefined });
+    expect(host.querySelector('[data-rule="max_per_day"]')).toBeNull();
+    expect(rulesPatch(host, old.rules)).toBeNull();
   });
 
   it("saves the tool switches and framing lines as a whole list", async () => {
@@ -599,7 +717,7 @@ describe("review round 1 fixes", () => {
     const s = stub(({ path, body }) => (path === "/v1/ae/social/slot" ? two((body as { id: string }).id) : view()));
     const refresh = vi.fn(async () => undefined);
     openSocialView(s.context, view(), null, refresh);
-    (q('.sv-qrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
+    (q('.sv-lrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
     return { ...s, refresh };
   };
@@ -612,51 +730,42 @@ describe("review round 1 fixes", () => {
   it("keeps the text when the open post is clicked again", async () => {
     const { request } = await setup();
     type("My unsaved words");
-    (q('.sv-qrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
+    (q('.sv-lrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
     expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("My unsaved words");
     expect(request).toHaveBeenCalledTimes(1);
     expect(q(".sv-ed-guard")).toBeNull();
   });
 
-  it("asks before switching posts with unsaved edits, and Keep editing stays", async () => {
-    await setup();
-    type("My unsaved words");
-    (q('.sv-qrow[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement).click();
+  it("switching posts saves the text; empty text asks, and Keep editing stays", async () => {
+    const { request } = await setup();
+    const other = () => (q('.sv-lrow[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement).click();
+    type(" ");
+    other();
     await flush();
-    expect(q(".sv-ed-guard")?.textContent).toContain("Discard unsaved edits?");
+    expect(q(".sv-ed-guard")?.textContent).toContain("This text is not saved.");
     btn("Keep editing").click();
-    expect(q(".sv-ed-guard")).toBeNull();
-    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("My unsaved words");
-    (q('.sv-qrow[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement).click();
-    btn("Discard").click();
+    expect([q(".sv-ed-guard"), (q(".sv-ed-text") as HTMLTextAreaElement).value]).toEqual([null, " "]);
+    type("My words");
+    other();
     await flush();
+    expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/draft", body: { id: "li-expert-2026w46-1", text: "My words" } });
     expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Saved yc-video-ae-aaaaaaaaaaa");
   });
 
-  it("asks before Close, Mark posted and Skip, and a clean editor does not ask", async () => {
+  it("asks before Skip throws away text that cannot be saved", async () => {
     const { request } = await setup();
-    btn("Close").click();
-    expect(q(".sv-editor")?.textContent).toBe("");
-    (q('.sv-qrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
+    type(" ");
+    k("skip").click();
+    btn("Skip post").click();
     await flush();
-    type("edited");
-    btn("Close").click();
-    expect(q(".sv-ed-guard")).not.toBeNull();
-    btn("Keep editing").click();
-    btn("Skip").click();
     expect(q(".sv-ed-guard")).not.toBeNull();
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ path: "/v1/ae/social/skip" }));
     btn("Discard").click();
     await flush();
     await flush();
     expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/skip", body: { id: "li-expert-2026w46-1" } });
-    // After the confirmed Skip nothing says "Unsaved edits" on the post.
-    expect(q(".sv-ed-meta")?.textContent).not.toContain("Unsaved edits");
     expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Saved li-expert-2026w46-1");
-    type("edited again");
-    btn("Mark posted").click();
-    expect(q(".sv-ed-guard")).not.toBeNull();
   });
 
   it("starts the Move picker at the next whole hour for an overdue post", async () => {
@@ -666,16 +775,19 @@ describe("review round 1 fixes", () => {
     expect(moveDefault(NOW + 300 * 24 * HOUR, NOW)).toBe(NOW + 120 * 24 * HOUR);
     const s = stub(() => ({ ...slot("old", -24 * 20), draft: null }));
     openSocialView(s.context, view({ slots: [slot("old", -24 * 20)] }), null, vi.fn(async () => undefined));
-    (q('.sv-qrow[data-slot="old"]') as HTMLElement).click();
+    (q(".sv-overdue") as HTMLElement).click(); // the late posts, from any week
+    (q('.sv-lrow[data-slot="old"]') as HTMLElement).click();
     await flush();
+    k("move").click();
     expect((q(".sv-ed-when") as HTMLInputElement).value).toBe(localInput(next));
-    btn("Move").click();
+    k("move-now").click();
     await flush();
     expect(s.request.mock.calls.some((c) => (c[0] as Call).path === "/v1/ae/social/reschedule")).toBe(true);
   });
 
   it("moves the roving tab stop with the arrow keys", () => {
     openSocialView(stub(() => view()).context, view(), null, vi.fn(async () => undefined));
+    btn("Month").click();
     const today = q('.sv-day[data-day="2026-11-11"]') as HTMLElement;
     today.focus();
     today.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
@@ -683,14 +795,15 @@ describe("review round 1 fixes", () => {
     expect(stops.map((d) => d.dataset.day)).toEqual(["2026-11-12"]);
   });
 
-  it("gives focus back to a chip, by its post, after a live read", () => {
+  it("gives focus back to a list row, by its post, after a live read", () => {
     openSocialView(stub(() => view()).context, view(), null, vi.fn(async () => undefined));
-    const chip = q('.sv-chip[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement;
-    chip.focus();
-    expect(document.activeElement).toBe(chip);
+    const row = q('.sv-lrow[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement;
+    row.focus();
+    expect(document.activeElement).toBe(row);
     pushSocialView(view(), null);
     const again = document.activeElement as HTMLElement;
-    expect(again.classList.contains("sv-chip")).toBe(true);
+    expect(again).not.toBe(row);
+    expect(again.classList.contains("sv-lrow")).toBe(true);
     expect(again.dataset.slot).toBe("yc-video-ae-aaaaaaaaaaa");
   });
 
@@ -759,52 +872,16 @@ describe("review round 1 fixes", () => {
     expect(select.closest(".sv-set-row")?.querySelector(".ae-hint-btn")).not.toBeNull();
   });
 
-  it("keeps the dirty flag and the text when the call after a confirmed Discard fails", async () => {
+  it("the dialog's X saves what was typed and closes the post: a later paste goes nowhere", async () => {
     const { request } = await setup();
-    request.mockImplementation(async (call: Call) =>
-      call.path === "/v1/ae/social/skip"
-        ? ({ ok: false, status: 500, body: { error: { code: "x", message: "boom" } } } as never)
-        : ({ ok: true, status: 200, body: two((call.body as { id: string }).id) } as never),
-    );
-    type("precious words");
-    btn("Skip").click();
-    btn("Discard").click();
-    await flush();
-    await flush();
-    expect(q(".sv-ed-status")?.textContent).toContain("Could not skip it");
-    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("precious words");
-    expect(q(".sv-editor")?.dataset.dirty).toBe("1");
-    expect(q(".sv-ed-meta")?.textContent).toContain("Unsaved edits");
-    // Close still asks, because the text is still unsaved.
-    btn("Close").click();
-    expect(q(".sv-ed-guard")).not.toBeNull();
-  });
-
-  it("restores unsaved text, with a note, after the dialog's X closed the view", async () => {
-    await setup();
     type("kept through the X");
+    const editor = q(".sv-editor") as HTMLElement;
     (q(".ae-dialog-close") as HTMLElement).click();
-    expect(q(".sv-dialog-card")).toBeNull();
-    const s = stub(({ path, body }) => (path === "/v1/ae/social/slot" ? two((body as { id: string }).id) : view()));
-    openSocialView(s.context, view(), null, vi.fn(async () => undefined));
-    (q('.sv-qrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
     await flush();
-    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("kept through the X");
-    expect(q(".sv-ed-status")?.textContent).toContain("Unsaved edits restored");
-    expect(q(".sv-ed-meta")?.textContent).toContain("Unsaved edits");
+    expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/draft", body: { id: "li-expert-2026w46-1", text: "kept through the X" } });
+    expect([q(".sv-dialog-card"), editor.dataset.slot, editor.childElementCount]).toEqual([null, undefined, 0]);
   });
 
-  it("forgets the text when the user confirmed Discard", async () => {
-    await setup();
-    type("thrown away");
-    (q('.sv-qrow[data-slot="yc-video-ae-aaaaaaaaaaa"]') as HTMLElement).click();
-    btn("Discard").click();
-    await flush();
-    (q('.sv-qrow[data-slot="li-expert-2026w46-1"]') as HTMLElement).click();
-    await flush();
-    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe("Saved li-expert-2026w46-1");
-    expect(q(".sv-ed-status")?.textContent).not.toContain("restored");
-  });
 });
 
 describe("settings refresh failures", () => {
@@ -842,9 +919,11 @@ describe("settings refresh failures", () => {
       }),
     });
     (host.querySelector('[data-tool="diagram"][data-field="active"]') as HTMLInputElement).checked = false;
-    [...host.querySelectorAll("button")].find((b) => b.textContent === "Save tools")?.click();
+    const save = [...host.querySelectorAll("button")].find((b) => b.textContent === "Save tools")!;
+    save.click();
     await flush();
     await flush();
-    expect(host.querySelector(".sv-set-status")?.textContent).toContain("Saved; the card could not refresh");
+    // Under the button that was pressed.
+    expect(save.closest(".sv-set-group")!.querySelector(".sv-set-status")?.textContent).toContain("Saved; the card could not refresh");
   });
 });

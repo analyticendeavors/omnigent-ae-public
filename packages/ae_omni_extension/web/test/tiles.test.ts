@@ -1,6 +1,8 @@
 // The Admin Center dashboard (2026-10-20): the status tile strip (tiles.ts),
 // each section's tile builder, and the cards' columns and phone folds
 // (board.ts). The builders are pure; the strip and the board are plain DOM.
+import { setHidden } from "../src/cardState";
+import { footerNote } from "../src/board";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { accountsTile } from "../src/accounts";
 import type {
@@ -18,11 +20,13 @@ import {
   columnsFor,
   cardNotSetUp,
   groupOf,
+  lanePlan,
+  mountBoard,
   openByDefault,
 } from "../src/board";
 import { mountRail } from "../src/rail";
 import { creditHealth, creditTile, databricksTile } from "../src/databricks";
-import { holdTile, releaseTile } from "../src/deploys";
+import { deploysSection, holdTile, releaseTile } from "../src/deploys";
 import { fabricTile } from "../src/fabric";
 import type { Release } from "../src/header";
 import { hostTile } from "../src/host";
@@ -204,7 +208,7 @@ describe("the words", () => {
     expect(held.bar).toBe(61);
     expect(held.brief).toBe("Held 1 h 50 m");
     expect(holdTile(hold({ held: false }), null, NOW, NOW)).toMatchObject({
-      value: "Off",
+      value: "No hold",
       health: "idle",
     });
   });
@@ -229,13 +233,13 @@ describe("the words", () => {
       accountsTile([account("A", 10, 20), account("B", 72, 5)], NOW),
     ).toMatchObject({
       value: "2",
-      note: "fullest 72% \u00b7 Manage in Settings",
-      health: "attention",
-      summary: "B 72% 5-hour",
+      note: "Manage in Settings",
+      health: "ok",
+      summary: "Room on every account",
     });
     expect(accountsTile([account("A", 10, 91)], NOW)).toMatchObject({
       health: "problem",
-      summary: "A 91% weekly",
+      summary: "A almost used up",
     });
     expect(accountsTile([account("A", 10, 20)], NOW).health).toBe("ok");
     expect(accountsTile([], NOW)).toMatchObject({
@@ -330,15 +334,17 @@ describe("the tile store, the header time and the rail", () => {
   it("holds the four groups the owner approved", () => {
     expect(DOMAINS.map((d) => [d.id, d.label])).toEqual([
       ["ship", "Ship"],
+      ["social", "Social"],
       ["box", "Box"],
       ["cloud", "Cloud"],
-      ["money", "Accounts"],
+      ["money", "Spend"],
     ]);
     expect(Object.fromEntries(DOMAINS.map((d) => [d.id, d.members]))).toEqual({
-      ship: ["release", "hold", "git", "social"],
+      ship: ["release", "hold", "git"],
+      social: ["livestreams", "shorts", "social"],
       box: ["boxhealth", "host", "secrets", "homesecurity"],
-      cloud: ["fabric", "databricks", "azure", "vault", "decision"],
-      money: ["accounts", "presets", "family"],
+      cloud: ["fabric", "databricks", "vault", "decision"],
+      money: ["accounts", "presets", "family", "azure"],
     });
   });
 
@@ -413,7 +419,7 @@ describe("the board", () => {
   const cards = () =>
     Object.fromEntries(
       (
-        ["deploys", "accounts", "compute", "credit", "azure", "box", "home-security", "vault", "decision", "git", "presets", "social"] as CardId[]
+        ["deploys", "accounts", "compute", "credit", "azure", "box", "home-security", "vault", "decision", "git", "presets", "social", "livestreams", "shorts_related"] as CardId[]
       ).map((id) => [
         id,
         adminCard(
@@ -451,7 +457,7 @@ describe("the board", () => {
     expect(board.querySelector(".admin-grip")).toBeNull();
     expect(board.dataset.packed).toBeUndefined();
     // Card headings are still h3s.
-    expect(board.querySelectorAll("h3.admin-card-h")).toHaveLength(12);
+    expect(board.querySelectorAll("h3.admin-card-h")).toHaveLength(14);
     // The width only tells a phone from the rest: the same order at any column count.
     arrange(board, all, 2);
     expect(shownIds(board)).toEqual(order);
@@ -501,6 +507,117 @@ describe("the board", () => {
     expect(plain.dataset.lanes).toBe("1");
   });
 
+  it("gives every area tab one lane at every width, and any other board 620 px lanes", () => {
+    const lanes = (width: number, area: Parameters<typeof lanePlan>[1], ids: CardId[]) => lanePlan(width, area, ids).lanes;
+    for (const width of [390, 1000, 1253, 1254, 1528, 1887, 1888, 2600]) {
+      const expected = width >= 1888 ? 3 : width >= 1254 ? 2 : 1;
+      expect(lanes(width, "money", ["accounts", "presets", "azure", "credit"])).toBe(1);
+      expect(lanes(width, "cloud", ["compute", "vault", "decision"])).toBe(1);
+      expect(lanes(width, "ship", ["deploys", "git", "social"])).toBe(1);
+      expect(lanes(width, "box", ["box", "home-security"])).toBe(1);
+      expect(lanes(width, undefined, ["deploys", "git", "social"])).toBe(expected);
+    }
+  });
+
+  it("draws one band for two cards until both are gone, and names each in the footer line", () => {
+    const board = document.createElement("div");
+    board.className = "admin-board as-board";
+    document.body.appendChild(board);
+    const all = cards();
+    all.credit = all.azure;
+    arrange(board, all, 3, true, undefined, 1600, "money");
+    expect(shownIds(board).filter((id) => id === "azure")).toHaveLength(1);
+    setHidden(["azure"]);
+    arrange(board, all, 3, true, undefined, 1600, "money");
+    expect(shownIds(board)).toContain("azure");
+    expect(footerNote(all).textContent).toContain("Hidden for you: Azure spend.");
+    setHidden(["azure", "credit"]);
+    arrange(board, all, 3, true, undefined, 1600, "money");
+    expect(shownIds(board)).not.toContain("azure");
+    setHidden([]);
+  });
+
+  /** A page 48 px wider than its content (24 px padding a side), as the Admin Center's page is. */
+  const pageOf = (width: number) => {
+    const page = document.createElement("main");
+    page.style.padding = "0 24px";
+    let w = width;
+    Object.defineProperty(page, "clientWidth", { get: () => w, configurable: true });
+    document.body.appendChild(page);
+    return { page, resize: (next: number) => (w = next) };
+  };
+  /** An area board inside *page*; hidden, it measures 0 like a tab that is not showing. */
+  const boardIn = (page: HTMLElement, hidden = false) => {
+    const board = document.createElement("div");
+    board.className = "admin-board as-board";
+    Object.defineProperty(board, "clientWidth", {
+      get: () => (board.hidden ? 0 : Math.max(0, page.clientWidth - 48)),
+      configurable: true,
+    });
+    board.hidden = hidden;
+    page.appendChild(board);
+    return board;
+  };
+  describe("a mounted board follows the page's ResizeObserver", () => {
+    type Fake = { callback: ResizeObserverCallback; targets: Element[]; disconnected: boolean };
+    let made: Fake[] = [];
+    beforeEach(() => {
+      made = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          fake: Fake;
+          constructor(callback: ResizeObserverCallback) {
+            this.fake = { callback, targets: [], disconnected: false };
+            made.push(this.fake);
+          }
+          observe(target: Element) {
+            this.fake.targets.push(target);
+          }
+          unobserve() {}
+          disconnect() {
+            this.fake.disconnected = true;
+          }
+        },
+      );
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    /** Resize the page to *pageWidth* and fire the page observer as the browser would. */
+    it("walks Cloud, Ship and Box on one lane", () => {
+      const { page, resize } = pageOf(1729);
+      const all = cards();
+      const cloud = boardIn(page);
+      const ship = boardIn(page);
+      const box = boardIn(page);
+      const mounts = [
+        mountBoard(page, cloud, { compute: all.compute, vault: all.vault, decision: all.decision }, undefined, "cloud"),
+        mountBoard(page, ship, { deploys: all.deploys, git: all.git, social: all.social }, undefined, "ship"),
+        mountBoard(page, box, { box: all.box, "home-security": all["home-security"] }, undefined, "box"),
+      ];
+      const walk = [
+        [1729, "1", "1", "1"],
+        [1300, "1", "1", "1"],
+        [1000, "1", "1", "1"],
+        [1400, "1", "1", "1"],
+        [1729, "1", "1", "1"],
+      ] as const;
+      for (const [pageWidth, c, s, b] of walk) {
+        for (const fake of made.filter((one) => one.targets.includes(page))) {
+          resize(pageWidth);
+          fake.callback(
+            [{ target: page, contentRect: { width: pageWidth - 48 } } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+        expect([cloud.dataset.lanes, ship.dataset.lanes, box.dataset.lanes]).toEqual([c, s, b]);
+        for (const board of [cloud, ship, box]) expect(board.dataset.spans).toBeUndefined();
+      }
+      for (const mounted of mounts) mounted.stop();
+      page.remove();
+    });
+  });
+
   it("drops a card only when every tile behind it reported not set up", () => {
     setTile({ id: "fabric", value: "Not set up", note: "", health: "idle", notSetUp: true });
     expect(cardNotSetUp("compute")).toBe(false);
@@ -531,11 +648,14 @@ describe("the board", () => {
     }
   });
 
-  it("folds on a phone: Deploys open, the rest folded unless they need attention", () => {
+  it("folds on a phone unless a card needs attention, and never folds Deploys, which has no toggle", () => {
     const board = document.createElement("div");
     board.className = "admin-board";
     document.body.appendChild(board);
     const all = cards();
+    all.deploys = deploysSection();
+    // A fold saved while the card still had a toggle (before 2026-12-22) must not hide it.
+    setOpen("admin-deploys", false);
     setTile(hostTile(host("connected"), null));
     arrange(board, all, 1);
     expect(all.deploys.classList.contains("is-folded")).toBe(false);
@@ -572,7 +692,7 @@ describe("the board", () => {
     expect(all.compute.classList.contains("is-folded")).toBe(false);
   });
 
-  it("folds Accounts to its fullest account, and opens it near a limit", () => {
+  it("folds Accounts to its state, and opens it near a limit", () => {
     const board = document.createElement("div");
     board.className = "admin-board";
     document.body.appendChild(board);
@@ -586,7 +706,7 @@ describe("the board", () => {
     arrange(board, all, 1);
     expect(all.accounts.classList.contains("is-folded")).toBe(true);
     expect(all.accounts.querySelector(".admin-card-sum")?.textContent).toBe(
-      "AE Default 40% 5-hour",
+      "Room on every account",
     );
     setTile(accountsTile([account("AE Default", 40, 93)], NOW));
     arrange(board, all, 1);

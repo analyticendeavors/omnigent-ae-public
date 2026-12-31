@@ -978,6 +978,7 @@ async def test_the_loop_looks_again_soon_after_an_unread_fabric_pass(
     monkeypatch.setattr(cost_targets, "STARTUP_DELAY_S", 0.0)
     monkeypatch.setattr(cost_targets, "POLL_S", 0.01)
     monkeypatch.setattr(cost_targets, "FABRIC_RETRY_S", 0.03)
+    monkeypatch.setattr(cost_targets, "FABRIC_QUICK_RETRY_S", 0.03)
     monkeypatch.setattr(cost_targets, "FABRIC_EVERY_S", 3600.0)
     task = asyncio.get_running_loop().create_task(cost_targets._loop())
     deadline = asyncio.get_running_loop().time() + 5.0
@@ -988,6 +989,52 @@ async def test_the_loop_looks_again_soon_after_an_unread_fabric_pass(
     # A pass that raised and a pass that left a capacity unread are each retried soon; the
     # clean third pass goes back to the hourly wait, so no fourth pass follows.
     assert passes == ["raise", "unread", "clean"]
+
+
+def test_fabric_wait_retries_quickly_twice_then_slowly_and_resets() -> None:
+    wait = cost_targets._fabric_wait
+    assert wait(True, 0) == (cost_targets.FABRIC_QUICK_RETRY_S, 1)
+    assert wait(True, 1) == (cost_targets.FABRIC_QUICK_RETRY_S, 2)
+    assert wait(True, 2) == (cost_targets.FABRIC_RETRY_S, 3)
+    assert wait(True, 3) == (cost_targets.FABRIC_RETRY_S, 4)
+    assert wait(False, 4) == (cost_targets.FABRIC_EVERY_S, 0)
+    assert wait(True, 0)[0] == cost_targets.FABRIC_QUICK_RETRY_S  # quick again after a success
+
+
+async def test_the_loop_waits_quick_quick_slow_slow_then_resets_after_a_read_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import itertools
+
+    stamps: list[float] = []
+    # Unread x4, a read pass, then unread again (quick again), then stop looking.
+    outcomes = ["unread", "unread", "unread", "unread", "clean", "unread", "unread"]
+    clock = asyncio.get_running_loop().time
+
+    async def fake_tick(*, fabric_due: bool) -> None:
+        if fabric_due and len(stamps) < len(outcomes):
+            stamps.append(clock())
+
+    monkeypatch.setattr(cost_targets, "tick", fake_tick)
+    monkeypatch.setattr(
+        cost_targets, "_fabric_unread", lambda: outcomes[len(stamps) - 1] == "unread"
+    )
+    monkeypatch.setattr(cost_targets, "STARTUP_DELAY_S", 0.0)
+    monkeypatch.setattr(cost_targets, "POLL_S", 0.01)
+    monkeypatch.setattr(cost_targets, "FABRIC_QUICK_RETRY_S", 0.1)
+    monkeypatch.setattr(cost_targets, "FABRIC_RETRY_S", 0.5)
+    monkeypatch.setattr(cost_targets, "FABRIC_EVERY_S", 0.25)
+    task = asyncio.get_running_loop().create_task(cost_targets._loop())
+    deadline = clock() + 8.0
+    while len(stamps) < len(outcomes) and clock() < deadline:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    gaps = [b - a for a, b in itertools.pairwise(stamps)]
+    # quick, quick, slow, slow, the read pass, then quick again after the reset.
+    for gap, want in zip(gaps, [0.1, 0.1, 0.5, 0.5, 0.25, 0.1], strict=True):
+        assert want <= gap < want + 0.2
+    assert len(stamps) == len(outcomes)
 
 
 # ── routes ──────────────────────────────────────────────────────────────────

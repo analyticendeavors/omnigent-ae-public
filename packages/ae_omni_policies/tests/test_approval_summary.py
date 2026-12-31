@@ -23,9 +23,13 @@ def raw(**over: Any) -> bytes:
     return json.dumps({**REQ, **over}).encode()
 
 
+def result_line(**fields: Any) -> str:
+    return json.dumps({"type": "result", **fields})
+
+
 class FakeProc:
     def __init__(self, result: str, delay: float, code: int) -> None:
-        self.reply = json.dumps({"result": result, "is_error": False}).encode()
+        self.reply = result_line(result=result, is_error=False).encode()
         self.delay = delay
         self.returncode = code
         self.stdin: list[bytes] = []
@@ -108,7 +112,7 @@ def test_child_env_is_exactly_the_allowlist_plus_the_memory_switches() -> None:
 
 def test_reply_is_first_line_stripped_collapsed_and_capped() -> None:
     def reply(text: str) -> str:
-        return json.dumps({"result": text})
+        return result_line(result=text)
 
     assert bridge.clean_reply(reply('\n"**Shows**   the `status`."\nsecond line')) == (
         "Shows the status."
@@ -120,7 +124,7 @@ def test_reply_is_first_line_stripped_collapsed_and_capped() -> None:
         "Writes ls to out.txt via ls > out.txt in ~/x"
     )
     assert len(bridge.clean_reply(reply("a" * 500))) == bridge.MAX_TEXT
-    unusable = (reply("  \n "), "not json", json.dumps({"result": 5}), json.dumps({"is_error": 1}))
+    unusable = (reply("  \n "), "not json", result_line(result=5), result_line(is_error=1))
     for bad in unusable:
         with pytest.raises(bridge.ModelFailed):
             bridge.clean_reply(bad)
@@ -133,9 +137,9 @@ def test_summarize_runs_haiku_with_no_tools_and_caches(model: dict[str, Any]) ->
     assert len(model["calls"]) == 1  # the second answer came from the cache
     argv, kwargs, proc = model["calls"][0]
     assert argv[1:] == (
-        "-p", "--model", "claude-haiku-5-5", "--output-format", "json", "--tools", "",
-        "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-        "--safe-mode",
+        "-p", "--model", "claude-haiku-5-5", "--input-format", "stream-json",
+        "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config",
+        "--setting-sources", "", "--no-session-persistence", "--safe-mode",
     )  # fmt: skip
     assert "--safe-mode" in argv
     assert kwargs["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
@@ -226,9 +230,43 @@ def test_unicode_and_control_characters_fit_the_body_cap(model: dict[str, Any]) 
 
 
 def test_model_error_replies_are_failures(model: dict[str, Any]) -> None:
-    for bad in (json.dumps({"result": "x", "is_error": True}), "{not json"):
+    for bad in (result_line(result="x", is_error=True), "{not json"):
         with pytest.raises(bridge.ModelFailed):
             bridge.clean_reply(bad)
+
+
+def test_outside_text_is_never_the_last_block_of_the_model_call(model: dict[str, Any]) -> None:
+    bridge.Summarizer().summarize(raw(args="cat @/tmp/dummy.txt"))
+    stdin = model["calls"][0][2].stdin[0].decode()
+    assert stdin.endswith("\n") and stdin.count("\n") == 1
+    sent = json.loads(stdin)
+    assert sent["type"] == "user" and sent["message"]["role"] == "user"
+    first, last = sent["message"]["content"]
+    assert first["type"] == last["type"] == "text"
+    assert "cat @/tmp/dummy.txt" in first["text"]
+    assert last["text"] == bridge.CLOSING
+    assert "@" not in bridge.CLOSING
+
+
+def test_the_reply_is_the_last_result_line_of_the_stream() -> None:
+    stream = "\n".join(
+        (
+            json.dumps({"type": "system", "subtype": "init"}),
+            "a warning that is not JSON",
+            result_line(result="An earlier sentence."),
+            json.dumps({"type": "assistant", "message": {"content": []}}),
+            result_line(result="Shows the repo\u2028status.", is_error=False),
+            "[1]",
+            "",
+        )
+    )
+    assert bridge.clean_reply(stream) == "Shows the repo"
+    raw_separator = json.dumps(
+        {"type": "result", "result": "Shows the repo\u2028status."}, ensure_ascii=False
+    )
+    assert bridge.clean_reply(raw_separator) == "Shows the repo"
+    with pytest.raises(bridge.ModelFailed, match="result"):
+        bridge.clean_reply(json.dumps({"type": "system", "result": "no"}))
 
 
 def test_socket_dir_must_be_a_private_directory(tmp_path: Path) -> None:

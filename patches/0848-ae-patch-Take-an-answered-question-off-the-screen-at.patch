@@ -1,0 +1,841 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:25:08 -0800
+Subject: [PATCH] [ae-patch] Take an answered question off the screen at once
+
+A waiting list read from before the answer put the card back. Acts are now applied again to such a read, an answered card is one line (Reading your answer), a pasted message that carries one open card's marker answers it, and a conflict its chat has first turn at shows its Fix button without counting as the owner's.
+---
+ web/src/components/AeActionDock.tsx           |   6 +-
+ web/src/components/AePrCards.tsx              |   4 +-
+ .../aeProgress/AeQuestionCards.test.tsx       |  24 +++-
+ .../components/aeProgress/AeQuestionCards.tsx |  53 ++++---
+ .../components/aeProgress/AeReadingAnswer.tsx |  47 +++++++
+ .../aeProgress/AeWaitingInbox.test.tsx        |   2 +-
+ .../components/aeProgress/AeWaitingInbox.tsx  |   3 +-
+ web/src/lib/aeComposerAnswer.ts               |   6 +-
+ web/src/lib/aeReadingAnswer.ts                |  25 ++++
+ web/src/lib/aeServerQueue.ts                  |  30 +++-
+ web/src/lib/aeWaitingActions.ts               |  12 +-
+ web/src/lib/aeWaitingCards.ts                 |  20 ++-
+ web/src/lib/aeWaitingHold.test.ts             | 131 ++++++++++++++++++
+ web/src/lib/aeWaitingInbox.ts                 |  17 ++-
+ web/src/lib/aeWaitingMemo.ts                  |  15 ++
+ web/src/lib/aeWaitingRound3.test.ts           |  20 +++
+ web/src/lib/aeWaitsOnOwner.ts                 |   8 +-
+ web/src/pages/ChatPage.tsx                    |   2 +-
+ 18 files changed, 378 insertions(+), 47 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeReadingAnswer.tsx
+ create mode 100644 web/src/lib/aeReadingAnswer.ts
+ create mode 100644 web/src/lib/aeWaitingHold.test.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 2d5af7ff2e7ad203ce9a1ee00d3bee13daae9df2..ca10af6b73a949865cbdb079cd9bcce0145ca24e 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -632,8 +632,8 @@ function MarkReadyButton({ item }: { item: AeDockDraft }) {
+ }
+ 
+ /**
+- * Fix conflicts on a pull request row, once the conflict is on the user: the waiting list names
+- * it after the chat had 10 minutes, and only for a branch a chat may push to (no fork, ours).
++ * Fix conflicts on a pull request row, from the moment it conflicts and with its chat busy or
++ * not: the waiting list names it, for a branch a chat may push to (no fork, ours).
+  */
+ function DockFix({ url, fallback }: { url: string; fallback: ReactElement | null }) {
+   const conflict = aeConflictItemFor(useAeWaitingShown(), url);
+@@ -975,7 +975,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   );
+   // The first thing on the owner, named on the track when no finish can be told. A merge with
+   // the owner's yes in is not on them: it merges on its own. Nor is one that is not ready yet, or
+-  // a conflict whose fix is sent.
++  // a conflict that is still its chat's to fix.
+   const firstOwn = aeWaitingOrder(waiting ?? []).find(
+     (i) => aeWaitsOnOwner(i) && aeWaitingIsOwn(i, sessionId, family),
+   );
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 413baa9ea60dcc600c31a87d04a6d4a71187aa5a..9145784200688e0157fa6c3d58589ad203f31295 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -264,8 +264,8 @@ function Chips({ card }: { card: AePrCard }) {
+ }
+ 
+ /**
+- * A pull request that conflicts with its base, in red; Fix conflicts once the server lists it as
+- * a waiting conflict its chat may be asked to fix (an idle chat, after a grace period).
++ * A pull request that conflicts with its base, in red, with Fix conflicts beside it at once when
++ * the server lists the conflict as one its chat may be asked to fix.
+  */
+ function ConflictLine({ card }: { card: AePrCard }) {
+   const item = aeConflictItemFor(useAeWaitingShown(), card.url);
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index ec903caad437cd7f435a226eb784bc903a4d79ef..10ee79583e76cbc91ded88a712aa53434d85a72d 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -302,8 +302,23 @@ describe("AeQuestionCards", () => {
+ 
+   it("shows a delivered answer from the server's answered_pending", () => {
+     renderCards([item({ answered_pending: true })]);
+-    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, the chat reads it next");
+-    expect(screen.getAllByTestId("ae-q-choice")[0]).toBeDisabled();
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Reading your answer");
++    // One line in place of the card, and nothing said to be waiting.
++    expect(screen.queryByTestId("ae-q-card")).toBeNull();
++    expect(screen.queryByTestId("ae-q-choice")).toBeNull();
++    expect(screen.queryByText(/Waiting on you/)).toBeNull();
++    fireEvent.click(screen.getByTestId("ae-q-reading-jump"));
++    expect(navigateMock).toHaveBeenLastCalledWith(`/c/${SID}?message=resp_1`);
++  });
++
++  it("moves on to the next question while the chat reads an answer", () => {
++    const view = renderCards([item({}), OWNERS]);
++    expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
++    view.rerender([item({ answered_pending: true }), OWNERS]);
++    expect(screen.getByTestId("ae-q-reading").dataset.item).toBe("card_budget");
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++    expect(screen.getByText("Waiting on you · 1")).toBeTruthy();
++    expect(screen.queryByTestId("ae-q-row")).toBeNull();
+   });
+ 
+   it("jumps to the card's message, and a row's Jump to its own", () => {
+@@ -1150,8 +1165,9 @@ describe("AeQuestionCards round 3", () => {
+ 
+       act(() => useChatStore.setState({ queuedMessages: [] }));
+       expect(screen.queryByTestId("ae-q-note")).toBeNull();
+-      fireEvent.change(reply, { target: { value: "Keep $5" } });
+-      fireEvent.keyDown(reply, { key: "Enter" });
++      const again = screen.getByTestId("ae-q-reply");
++      fireEvent.change(again, { target: { value: "Keep $5" } });
++      fireEvent.keyDown(again, { key: "Enter" });
+       await act(async () => {});
+       expect(posts()).toEqual([answerPost("Keep $5")]);
+     });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 54e7dbcaca0c7551e3fd5894d837b8caeaef693c..127095576e3fd46cebc9bba4d2e012db37b06728 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -2,7 +2,8 @@
+ // question as a full card (kind, time, words, choice tiles with their pictures, one reply box,
+ // Explain more, Jump), every other item as an "Also waiting" row whose Answer opens it as the
+ // full card. An answer is queued in the chat as its line; the server records it
+-// when the line sends, and the waiting list then refetches.
++// when the line sends, and the waiting list then refetches. An answered question is one line,
++// counted nowhere, until the list drops it (AeReadingAnswer).
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+@@ -49,11 +50,14 @@ import {
+ } from "@/lib/aeButtonLook";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
++  type AeQueuedLike,
+   aeOrdinal,
+   aeQueuedExplain,
+   aeQueuedPosition,
+   aeQueuedRetry,
+ } from "@/lib/aeWaitingActions";
++import { AE_READING_ANSWER, aeReadingNote } from "@/lib/aeReadingAnswer";
++import { AeReadingAnswer } from "@/components/aeProgress/AeReadingAnswer";
+ import { aeAnswerItem, aeExplainItem, aeRestoreCard } from "@/lib/aeWaitingInbox";
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+ import { useChatStore } from "@/store/chatStore";
+@@ -124,6 +128,12 @@ function KindTag({ kind }: { kind: string }) {
+   );
+ }
+ 
++/** The words an answered card shrinks to; a look card bound to a merge keeps its merge facts. */
++function readingNote(item: AeWaitingItem, queued: readonly AeQueuedLike[]): string | null {
++  if (item.kind === "look" && aeLookBinding(item.merge_pr)) return null;
++  return aeReadingNote(item, queued);
++}
++
+ /** A card's choices: its own, or Done for a task that offers none. */
+ function choicesOf(item: AeWaitingItem): string[] {
+   return item.choices.length === 0 && item.kind === "task" ? [TASK_DONE] : item.choices;
+@@ -191,7 +201,11 @@ function Section({
+ }) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+-  const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
++  const queued = useChatStore((st) => st.queuedMessages);
++  useAeActionsInFlight();
++  // Answered questions leave the cards and the count at once, each for its one line.
++  const all = items.filter((item) => readingNote(item, queued) === null);
++  const [selected, setSelected] = useState<string | null>(all[0]?.id ?? null);
+   // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
+   // Files pasted into a card's reply by card id, kept across card switches like the drafts.
+@@ -203,14 +217,20 @@ function Section({
+   const sectionRef = useRef<HTMLElement>(null);
+ 
+   // Questions, newest first; the steps follow as mini cards and are acted on in place.
+-  const all = items;
+   const steps = allSteps.filter((step) => !items.some((item) => item.id === step.id));
+   const live = all.find((c) => c.id === selected) ?? null;
+   const stale = lastShown.current;
+   const replyHeld = (id: string) => Boolean(drafts[id]?.trim() || attached[id]?.length);
+   const gone = !live && selected !== null && stale?.id === selected && replyHeld(selected);
+-  const full = live ?? (gone ? stale : (items[0] ?? null));
++  const full = live ?? (gone ? stale : (all[0] ?? null));
+   const rest = all.filter((item) => item.id !== full?.id);
++  const reading = items.flatMap((item) => {
++    const note = item.id === full?.id ? null : readingNote(item, queued);
++    return note ? [{ item, note }] : [];
++  });
++  const readingLines = reading.map(({ item, note }) => (
++    <AeReadingAnswer key={item.id} item={item} note={note} onJump={() => navigate(item.url)} />
++  ));
+   const holding = Boolean(full && (gone || replyHeld(full.id)));
+   useEffect(() => {
+     if (live) lastShown.current = live;
+@@ -227,10 +247,11 @@ function Section({
+ 
+   // A pop-up pauses the chat with or without cards: the band shows on its own (review round 1).
+   if (!full) {
+-    if (popups.length === 0) return null;
++    if (popups.length === 0 && reading.length === 0) return null;
+     return (
+       <section aria-label="Waiting on you" className="mt-0.5 mb-2.5" data-testid="ae-questions">
+         <AePausedBand popups={popups} />
++        {readingLines}
+         {steps.length > 0 && (
+           <>
+             <h3 className={cn(CAPTION, "mt-2 mb-0.5", AMBER_TEXT)}>
+@@ -260,7 +281,7 @@ function Section({
+     setDraft(id, "");
+     setFiles(id, []);
+     lastShown.current = null;
+-    setSelected(items[0]?.id ?? null);
++    setSelected(all[0]?.id ?? null);
+   };
+ 
+   return (
+@@ -271,6 +292,7 @@ function Section({
+       data-testid="ae-questions"
+     >
+       <AePausedBand popups={popups} />
++      {readingLines}
+       {popups.length > 0 ? (
+         // Beside a pop-up, the cards say the chat keeps working past them (vote 3A).
+         <h3 className={cn(CAPTION, "mt-2 mb-0.5 flex items-center gap-1.5", AMBER_TEXT)}>
+@@ -413,6 +435,8 @@ export function QuestionCard({
+       showToast(error instanceof Error ? error.message : "Could not queue the answer; try again.");
+     }
+   };
++  const note = gone ? null : readingNote(item, queued);
++  if (note) return <AeReadingAnswer item={item} note={note} onJump={onJump} />;
+   const busy = gone || done;
+   const when = aeWaitingWhen(item.asked_at);
+   const words = aeQuestionParts(item.text);
+@@ -829,11 +853,11 @@ export function QuestionCard({
+         >
+           {gone
+             ? "Answered elsewhere"
+-            : queuedAt
+-              ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
+-              : retry
+-                ? "Not sent, in your queue (Retry)"
+-                : "Answered, the chat reads it next"}
++            : retry
++              ? "Not sent, in your queue (Retry)"
++              : queuedAt
++                ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
++                : AE_READING_ANSWER}
+         </p>
+       )}
+       {viewer && (
+@@ -925,12 +949,7 @@ export function AlsoWaitingRow({
+   const queued = useChatStore((st) => st.queuedMessages);
+   useAeActionsInFlight();
+   const when = aeWaitingWhen(item.asked_at);
+-  const queuedAt = aeQueuedPosition(item, queued);
+-  const tick = queuedAt
+-    ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
+-    : item.answered_pending || aeActionInFlight(item.id)?.kind === "answer"
+-      ? "Answered, the chat reads it next"
+-      : null;
++  const tick = aeReadingNote(item, queued);
+   const doneNow = item.kind === "task" && item.choices.length === 0;
+   const openPage = item.kind === "vote" && item.page && item.session_id;
+   const action = doneNow ? "Done" : item.kind === "look" && !openPage ? "Open" : "Answer";
+diff --git a/web/src/components/aeProgress/AeReadingAnswer.tsx b/web/src/components/aeProgress/AeReadingAnswer.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..22ed0d498cf6d19a198cd7091134f7c9cdf3347e
+--- /dev/null
++++ b/web/src/components/aeProgress/AeReadingAnswer.tsx
+@@ -0,0 +1,47 @@
++// An answered question as one quiet line (omnigent-ae, 2026-12-23). The full card stayed on screen
++// with its buttons greyed until the chat settled it, and read as not answered.
++
++import { LoaderCircleIcon } from "lucide-react";
++import { type AeWaitingItem, aeQuestionParts } from "@/lib/aeWaitingCards";
++
++export function AeReadingAnswer({
++  item,
++  note,
++  onJump,
++}: {
++  item: AeWaitingItem;
++  /** The words for its state (`aeReadingNote`). */
++  note: string;
++  onJump: () => void;
++}) {
++  return (
++    <div
++      className="mt-1.5 flex min-w-0 items-center gap-2 rounded-lg bg-muted/70 px-2.5 py-1.5 text-[13px]"
++      data-testid="ae-q-reading"
++      data-item={item.id}
++    >
++      <LoaderCircleIcon
++        aria-hidden="true"
++        className="size-3.5 shrink-0 text-muted-foreground motion-safe:animate-spin"
++      />
++      <span
++        role="status"
++        className="shrink-0 font-medium whitespace-nowrap text-foreground"
++        data-testid="ae-q-note"
++      >
++        {note}
++      </span>
++      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={item.text}>
++        {aeQuestionParts(item.text).question}
++      </span>
++      <button
++        type="button"
++        className="shrink-0 cursor-pointer whitespace-nowrap text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:min-w-11 max-md:items-center max-md:justify-center"
++        onClick={onJump}
++        data-testid="ae-q-reading-jump"
++      >
++        Jump ›
++      </button>
++    </div>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 653c0718a3afecae89f1f6f3d238f96d63e7f2c9..8c6d384a1751e4f7536955413787963e64790cee 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -345,7 +345,7 @@ describe("the inbox", () => {
+   it("keeps a delivered answer ticked from the server's answered_pending", () => {
+     renderInbox([{ ...VOTE, answered_pending: true }]);
+     expect(within(row("card_vote")).getByTestId("ae-row-tick")).toHaveTextContent(
+-      "Answered, the chat reads it next",
++      "Reading your answer",
+     );
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 61e108e9860cb024e33485d8e8f186d39f0d41a2..b2acd6f2246cb718b02eb1a41d4a72f9c1dd294d 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -19,6 +19,7 @@ import {
+ import { showToast } from "@/components/ui/toast";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
++import { AE_READING_ANSWER } from "@/lib/aeReadingAnswer";
+ import {
+   AE_DISMISS_REASONS,
+   AE_UNDO_MS,
+@@ -477,7 +478,7 @@ export function AeWaitingRow({
+   const tick = queuedAt
+     ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
+     : item.answered_pending || sending
+-      ? "Answered, the chat reads it next"
++      ? AE_READING_ANSWER
+       : null;
+   const answer = (text: string) => {
+     try {
+diff --git a/web/src/lib/aeComposerAnswer.ts b/web/src/lib/aeComposerAnswer.ts
+index da352210e2d7ce3a576addf068214c334830ebbe..5697388689010def0d9738ff7084d17fa4f79abd 100644
+--- a/web/src/lib/aeComposerAnswer.ts
++++ b/web/src/lib/aeComposerAnswer.ts
+@@ -1,4 +1,5 @@
+-// Composer text that is one open card's choice answers that card (omnigent-ae, 2026-12-10).
++// Composer text that is one open card's choice, or that carries one open card's marker, answers
++// that card (omnigent-ae, 2026-12-10, 2026-12-23).
+ import { useQueryClient } from "@tanstack/react-query";
+ import { useCallback } from "react";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingList } from "@/lib/aeWaitingCards";
+@@ -8,7 +9,8 @@ import { aeComposerInsert } from "@/lib/aeComposerInsert";
+ 
+ /**
+  * Returns a send hook: true when `text` (no files) equals, trimmed and case-insensitive, one
+- * choice of exactly one open card in `sessionId`'s chat, in which case that card is answered
++ * choice of exactly one open card in `sessionId`'s chat, or carries one card's marker (a pasted
++ * vote line), in which case that card is answered
+  * (recorded on the server, queued in the list) and the plain send must not run.
+  */
+ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+diff --git a/web/src/lib/aeReadingAnswer.ts b/web/src/lib/aeReadingAnswer.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1666c0d5f1ecb4ecf61902be943134d677778f2a
+--- /dev/null
++++ b/web/src/lib/aeReadingAnswer.ts
+@@ -0,0 +1,25 @@
++// What an answered question says until the list drops it (omnigent-ae, 2026-12-23).
++
++import { aeActionInFlight } from "@/lib/aeQueuedActions";
++import {
++  type AeQueuedLike,
++  aeOrdinal,
++  aeQueuedPosition,
++  aeQueuedRetry,
++} from "@/lib/aeWaitingActions";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++export const AE_READING_ANSWER = "Reading your answer";
++
++/**
++ * The words for an item whose answer is given: waiting in the chat's own queue, or on its way to
++ * the chat. Null while it is open, and for an answer that did not send (its line shows Retry).
++ */
++export function aeReadingNote(item: AeWaitingItem, queued: readonly AeQueuedLike[]): string | null {
++  const at = aeQueuedPosition(item, queued);
++  if (at) return `Answered, in your queue (${aeOrdinal(at)})`;
++  if (aeQueuedRetry(item, queued)) return null;
++  return item.answered_pending || aeActionInFlight(item.id)?.kind === "answer"
++    ? AE_READING_ANSWER
++    : null;
++}
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 84e8f721bde4f99f87227c2ead89cd8ced27beae..24a9ca05734a4d76d45a37a35a9291b536a63bbb 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -7,7 +7,7 @@
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_PROGRESS_QUERY_ROOT, AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+-import { aeActsInFlight } from "@/lib/aeWaitingMemo";
++import { aeActsInFlight, aeHeldActs } from "@/lib/aeWaitingMemo";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ /** What the owner did: answered a card, cleared it, or marked a step done or dropped. */
+@@ -227,6 +227,26 @@ function reopened(list: AeWaitingList, queueId: string): AeWaitingList {
+   return aeTakeBackQueued({ ...list, queued }, item);
+ }
+ 
++/**
++ * A list whose read began at *startedMs*, with the acts it can be older than applied again: a read
++ * on its way when the owner answers still says the card is open, and it takes seconds on a busy
++ * box. A read begun after the server took the act says it better, so it ends the hold.
++ */
++export function aeHoldActs(list: AeWaitingList, startedMs: number): AeWaitingList {
++  let held = list;
++  for (const [itemId, one] of aeHeldActs) {
++    if (one.endedMs !== null && startedMs > one.endedMs) {
++      aeHeldActs.delete(itemId);
++      continue;
++    }
++    if (!held.items.some((item) => item.id === itemId)) continue;
++    held = one.settled
++      ? aeDropSettled(held, itemId)
++      : aeMoveToQueued(held, itemId, one.line, one.act, one.queueId);
++  }
++  return held;
++}
++
+ const inFlight = aeActsInFlight;
+ /** The press each in-flight item belongs to; an Undo that beats the post's reply ends it. */
+ const presses = new Map<string, symbol>();
+@@ -260,6 +280,7 @@ export async function aeQueueAct(
+   inFlight.add(item.id);
+   const press = Symbol(item.id);
+   presses.set(item.id, press);
++  aeHeldActs.set(item.id, { line, act: word, endedMs: null });
+   // Not ours any more: taken back, and a new act on the item may be on its way by now.
+   const takenBack = () => presses.get(item.id) !== press;
+   let listed = true;
+@@ -275,6 +296,7 @@ export async function aeQueueAct(
+     // A list read can name the act before this answer comes, and its Undo may already be through.
+     if (takenBack()) return;
+     inFlight.delete(item.id);
++    aeHeldActs.set(item.id, { line, act: word, queueId, endedMs: Date.now() });
+     qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+       list ? aeMoveToQueued(list, item.id, line, word, queueId) : list,
+     );
+@@ -283,6 +305,11 @@ export async function aeQueueAct(
+     // Refused: the item is open again here at once, not only after the next read.
+     const settled = failure instanceof AeActRefused && failure.settled;
+     inFlight.delete(item.id);
++    if (settled) {
++      aeHeldActs.set(item.id, { line, act: word, settled, endedMs: Date.now() });
++    } else {
++      aeHeldActs.delete(item.id);
++    }
+     qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
+       if (!list) return list;
+       return settled ? aeDropSettled(list, item.id) : aeTakeBackQueued(list, item, listed);
+@@ -313,6 +340,7 @@ export async function aeUndoQueued(queueId: string): Promise<void> {
+     await post(`/v1/ae/queue/${encodeURIComponent(queueId)}/undo`, {});
+     const held = client?.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)?.queued ?? [];
+     const itemId = held.find((one) => one.queue_id === queueId)?.id;
++    if (itemId) aeHeldActs.delete(itemId);
+     if (itemId && inFlight.delete(itemId)) presses.delete(itemId);
+     write((list) => reopened(list, queueId));
+   } catch (failure) {
+diff --git a/web/src/lib/aeWaitingActions.ts b/web/src/lib/aeWaitingActions.ts
+index 4e0b2ec9ebe1173402781661a6387ba9f20d3672..4e86ad6edf67923b3a2ad724a3e412c218b2f2e6 100644
+--- a/web/src/lib/aeWaitingActions.ts
++++ b/web/src/lib/aeWaitingActions.ts
+@@ -111,6 +111,7 @@ export interface AeQueuedLike {
+ }
+ 
+ /** How the lines that carry a marker but are not an answer start, as the server reads them. */
++const ANSWER_LEAD = "Answer to your question ";
+ const EXPLAIN_LEAD = "Explain more about your question ";
+ const CLEARED_LEAD = "The user cleared ";
+ const NOTE_LEAD = "Still needed? ";
+@@ -132,6 +133,15 @@ function carries(item: AeWaitingItem, text: string): boolean {
+   );
+ }
+ 
++/**
++ * Whether *text* is the owner's own words carrying this item's marker, as a pasted vote line is. A
++ * line the cards write (an answer, an explain ask, a clear) already says what it does, so it is not.
++ */
++export function aeNamesItem(item: AeWaitingItem, text: string): boolean {
++  const said = text.trimStart();
++  return !said.startsWith(ANSWER_LEAD) && lineKind(said) === "answer" && carries(item, text);
++}
++
+ /** The chat's queued messages that can still go: same chat, not waiting on a Retry. */
+ function eligible(item: AeWaitingItem, queued: readonly AeQueuedLike[]): AeQueuedLike[] {
+   return queued.filter((m) => m.conversationId === item.session_id && !m.requiresRetry);
+@@ -246,7 +256,7 @@ const REASON_WORDS: Record<AeDismissReason, string> = {
+  */
+ export function aeAnswerLine(item: AeWaitingItem, answer: string): string {
+   const gap = answer.includes("\n") ? "\n" : " ";
+-  return `Answer to your question ${aeQuoted(item.text)}: ${answer}${gap}[card ${item.id}]`;
++  return `${ANSWER_LEAD}${aeQuoted(item.text)}: ${answer}${gap}[card ${item.id}]`;
+ }
+ 
+ /** The Explain more line, which asks the chat to file the question again with more words. */
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index a4afc8b3c5802de225e6c60f77dac187c862b308..5ff03da044e9003eb8a43f70697aabf9e8b0bf26 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -6,7 +6,7 @@
+ // step, a merge or a stopped chat carries a prefixed id; only the rest are question cards.
+ 
+ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+-import { aeBindWaitingClient, aeHoldLineAnswers } from "@/lib/aeServerQueue";
++import { aeBindWaitingClient, aeHoldActs, aeHoldLineAnswers } from "@/lib/aeServerQueue";
+ import { aeHoldFixes, aeListedChats } from "@/lib/aeConflictFix";
+ import { AeOpenCounts, aePromptsOf } from "@/lib/aeOpenCounts";
+ import { aeResetWaitingMemo, aeWaitingMemo } from "@/lib/aeWaitingMemo";
+@@ -66,7 +66,7 @@ export interface AeWaitingItem {
+   tag?: string | null;
+   /** The user asked the chat to explain this card. */
+   explain_asked?: boolean;
+-  /** A delivered user message carried this item's marker; the chat has not settled it yet. */
++  /** A delivered user message answered this item; the chat has not settled it yet, so no one's move. */
+   answered_pending?: boolean;
+   /** The item's chat is stopped. */
+   session_stopped?: boolean;
+@@ -86,6 +86,8 @@ export interface AeWaitingItem {
+   can_fix?: boolean;
+   /** A `conflict` item: when Fix conflicts was last sent for this head (epoch seconds). */
+   fix_sent_at?: number | null;
++  /** A `conflict` item its chat has first turn at (new, or a busy chat): listed, never counted. */
++  with_chat?: boolean;
+   /** A `conflict` item whose fix is sent and still the chat's: listed, never counted. */
+   fixing?: boolean;
+   /** A fixing conflict: the chat the line went to, its title when the caller may see it. */
+@@ -499,17 +501,21 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   const memo = aeWaitingMemo;
+   if (memo.tag && memo.list) headers["If-None-Match"] = memo.tag;
+   const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
+-  // Items a line in this tab's queue answers stay queued until it sends (aeHoldLineAnswers).
+-  if (res.status === 304 && memo.list) {
+-    return aeWithoutRunning(aeHoldFixes(aeHoldLineAnswers(memo.list), startedMs), startedMs);
+-  }
++  // What this tab did since the read began is applied to it again: items a waiting line answers
++  // (until it sends), posted acts, sent fixes and chats seen running.
++  const held = (list: AeWaitingList) =>
++    aeWithoutRunning(
++      aeHoldFixes(aeHoldActs(aeHoldLineAnswers(list), startedMs), startedMs),
++      startedMs,
++    );
++  if (res.status === 304 && memo.list) return held(memo.list);
+   if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+   memo.tag = res.headers?.get?.("ETag") ?? null;
+   memo.list = list;
+   // A stopped chat that left the list starts clean when it stops again.
+   aeStoppedPrune(list);
+-  return aeWithoutRunning(aeHoldFixes(aeHoldLineAnswers(list), startedMs), startedMs);
++  return held(list);
+ }
+ 
+ /** Test seam: forget the last tag. */
+diff --git a/web/src/lib/aeWaitingHold.test.ts b/web/src/lib/aeWaitingHold.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d23543e8365e94ad51327e119135d1505093c9a1
+--- /dev/null
++++ b/web/src/lib/aeWaitingHold.test.ts
+@@ -0,0 +1,131 @@
++// A list read that began before the owner answered must not put the answered card back.
++import { QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++import { aeBindWaitingClient, aeQueueAct, aeUndoQueued } from "@/lib/aeServerQueue";
++import {
++  type AeWaitingItem,
++  type AeWaitingList,
++  aeCountsBySession,
++  fetchAeWaiting,
++} from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeWaitsOnOwner } from "@/lib/aeWaitsOnOwner";
++
++const card = {
++  id: "card_1",
++  kind: "decide",
++  text: "Ship it?",
++  choices: ["Yes"],
++  pictures: [],
++  session_id: "c1",
++  asked_at: 1,
++  url: "/c/c1",
++} as unknown as AeWaitingItem;
++const open = () =>
++  ({
++    items: [card],
++    queued: [],
++    counts: { decide: 1 },
++    counts_by_session: { c1: 1 },
++    counts_by_family: { c1: 1 },
++    total: 1,
++    degraded: [],
++  }) as unknown as AeWaitingList;
++
++/** The server: list reads answer when the test lets them, posts by *reply*. */
++let release: ((body: unknown) => void)[];
++let reply: { ok: boolean; status: number; json: () => Promise<unknown> };
++let qc: QueryClient;
++let clock: number;
++
++beforeEach(() => {
++  clock = 1_000;
++  vi.spyOn(Date, "now").mockImplementation(() => clock);
++  release = [];
++  reply = { ok: true, status: 200, json: async () => ({ queue_id: "qa_1" }) };
++  fetchMock.mockReset().mockImplementation((_path: string, init?: RequestInit) => {
++    if (init?.method === "POST") return Promise.resolve(reply);
++    return new Promise((done) => {
++      release.push((body) =>
++        done({ ok: true, status: 200, headers: new Headers(), json: async () => body }),
++      );
++    });
++  });
++  qc = new QueryClient();
++  qc.setQueryData(AE_WAITING_QUERY_KEY, open());
++  aeBindWaitingClient(qc);
++});
++const answer = () => aeQueueAct(card, { kind: "answer", answer: "Yes" }, "Yes");
++
++describe("a list read from before the answer", () => {
++  it("shows the card as queued, whether it lands before or after the server took the answer", async () => {
++    const early = fetchAeWaiting();
++    clock += 10;
++    const posting = answer();
++    release[0](open());
++    expect((await early).items).toEqual([]);
++
++    const during = fetchAeWaiting();
++    await posting;
++    release[1](open());
++    const list = await during;
++    expect(list.items).toEqual([]);
++    expect(list.queued[0]).toMatchObject({ id: "card_1", state: "queued" });
++    expect(list.total).toBe(0);
++    expect(list.counts_by_session.c1).toBe(0);
++  });
++
++  it("believes a read that began after the server took it", async () => {
++    clock += 10;
++    await answer();
++    clock += 10;
++    const later = fetchAeWaiting();
++    release[0](open()); // the queue gave it back: it is open again
++    expect((await later).items.map((i) => i.id)).toEqual(["card_1"]);
++  });
++
++  it("does not hold a refused or undone answer", async () => {
++    const before = fetchAeWaiting();
++    clock += 10;
++    reply = { ok: false, status: 500, json: async () => ({}) };
++    await expect(answer()).rejects.toThrow();
++    release[0](open());
++    expect((await before).items).toHaveLength(1);
++
++    reply = { ok: true, status: 200, json: async () => ({ queue_id: "qa_1" }) };
++    const across = fetchAeWaiting();
++    clock += 10;
++    await answer();
++    await aeUndoQueued("qa_1");
++    release.at(-1)!(open());
++    expect((await across).items).toHaveLength(1);
++  });
++
++  it("drops a card the server had already settled", async () => {
++    const before = fetchAeWaiting();
++    clock += 10;
++    reply = {
++      ok: false,
++      status: 409,
++      json: async () => ({ error: { message: "answered", settled: true } }),
++    };
++    await expect(answer()).rejects.toThrow("answered");
++    release[0](open());
++    const list = await before;
++    expect(list.items).toEqual([]);
++    expect(list.queued).toEqual([]);
++  });
++});
++
++describe("what waits on the owner", () => {
++  it("leaves out an answered item and a conflict its chat has first turn at", () => {
++    expect(aeWaitsOnOwner(card)).toBe(true);
++    expect(aeWaitsOnOwner({ ...card, answered_pending: true })).toBe(false);
++    expect(aeWaitsOnOwner({ ...card, with_chat: true })).toBe(false);
++    expect(aeCountsBySession({ items: [{ ...card, with_chat: true }] })).toEqual({});
++  });
++});
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index df9b65430c5af13376b90821d59a3701b0e2db73..170cb70811013d07d3d61e8bb5410af3168dc52d 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -24,6 +24,7 @@ import {
+   aeCanClear,
+   aeCardClearedLine,
+   aeExplainLine,
++  aeNamesItem,
+   aeStepClearedLine,
+   aeStepDoneLine,
+   aeStepIdOf,
+@@ -355,8 +356,10 @@ export function aeClearItem(item: AeWaitingItem, reason: AeDismissReason): void
+ }
+ 
+ /**
+- * The open card a line typed in the composer answers: its text equals one choice of exactly one
+- * open card of this chat (trimmed, any case). Two cards sharing that choice answer nothing.
++ * The open card a line typed in the composer answers, and the answer to record: its text equals
++ * one choice of exactly one open card of this chat (trimmed, any case), or it carries exactly one
++ * open card's marker, as a pasted vote line does. Two cards that fit answer nothing. A card's own
++ * answer line goes as typed: it already names its question.
+  */
+ export function aeComposerAnswer(
+   text: string,
+@@ -365,10 +368,14 @@ export function aeComposerAnswer(
+ ): { item: AeWaitingItem; choice: string } | null {
+   const said = text.trim().toLowerCase();
+   if (!said || !items || !sessionId) return null;
++  // A card whose answer the server already has is not answered twice.
++  const open = items.filter(
++    (item) => item.session_id === sessionId && aeWaitingIsCard(item) && !item.answered_pending,
++  );
++  const named = open.filter((item) => aeNamesItem(item, text));
++  if (named.length > 0) return named.length === 1 ? { item: named[0], choice: text.trim() } : null;
+   const hits: { item: AeWaitingItem; choice: string }[] = [];
+-  for (const item of items) {
+-    // A card whose answer the server already has is not answered twice.
+-    if (item.session_id !== sessionId || !aeWaitingIsCard(item) || item.answered_pending) continue;
++  for (const item of open) {
+     const choice = item.choices.find((c) => c.trim().toLowerCase() === said);
+     if (choice !== undefined) hits.push({ item, choice });
+   }
+diff --git a/web/src/lib/aeWaitingMemo.ts b/web/src/lib/aeWaitingMemo.ts
+index 12e458b0f67af19597bc327e5bf4100ab1f96383..8e7d9b2c95af9418c6b50c03eec00a6fb12da55b 100644
+--- a/web/src/lib/aeWaitingMemo.ts
++++ b/web/src/lib/aeWaitingMemo.ts
+@@ -11,6 +11,20 @@ export const aeWaitingMemo: { tag: string | null; list: AeWaitingList | null } =
+ /** The acts posted and not yet answered, by item id: the item is queued, but not settled. */
+ export const aeActsInFlight = new Set<string>();
+ 
++/** An act of the owner's a list read must not undo: posted, or refused as already settled. */
++export interface AeHeldAct {
++  line: string;
++  act: string;
++  queueId?: string;
++  /** The server had settled the item already: it leaves the list instead of showing queued. */
++  settled?: boolean;
++  /** When the server answered the post; null while it is on its way. */
++  endedMs: number | null;
++}
++
++/** The held acts by item id: a list read begun before `endedMs` may still show the item open. */
++export const aeHeldActs = new Map<string, AeHeldAct>();
++
+ /** When each chat was last seen running, by id: a list read begun before that may still call it stopped. */
+ export const aeSeenRunning = new Map<string, number>();
+ 
+@@ -19,5 +33,6 @@ export function aeResetWaitingMemo(): void {
+   aeWaitingMemo.tag = null;
+   aeWaitingMemo.list = null;
+   aeActsInFlight.clear();
++  aeHeldActs.clear();
+   aeSeenRunning.clear();
+ }
+diff --git a/web/src/lib/aeWaitingRound3.test.ts b/web/src/lib/aeWaitingRound3.test.ts
+index 45331a8062746454e4b4cd2f368be2cc8c39254c..d35de4d9784fbb912ea7cf6fcfc602b63db09054 100644
+--- a/web/src/lib/aeWaitingRound3.test.ts
++++ b/web/src/lib/aeWaitingRound3.test.ts
+@@ -65,6 +65,26 @@ describe("composer text as a card's answer", () => {
+     expect(aeComposerAnswer("Build as drawn", [item()], null)).toBeNull();
+   });
+ 
++  it("takes a pasted line that carries one open card's marker, notes and all", () => {
++    const vote = item({ id: "card_v", kind: "vote", tag: "nav-r2", choices: [] });
++    const pasted = "Two rows (2B). [vote nav-r2]\n\nKeep the icons small";
++    expect(aeComposerAnswer(` ${pasted}\n`, [item(), vote], "s1")).toEqual({
++      item: vote,
++      choice: pasted,
++    });
++    expect(aeComposerAnswer("Yes. [card card_a]", [item(), vote], "s1")?.item.id).toBe("card_a");
++    // Quoted, another chat's, two at once, or a line the cards wrote: it goes as typed.
++    for (const text of [
++      "> Two rows (2B). [vote nav-r2]",
++      "Two rows. [vote other]",
++      "A. [vote nav-r2]\nB. [card card_a]",
++      'Answer to your question "Look?": yes [card card_a]',
++      'Explain more about your question "Look?": the user asked. [card card_a]',
++    ])
++      expect(aeComposerAnswer(text, [item(), vote], "s1"), text).toBeNull();
++    expect(aeComposerAnswer(pasted, [{ ...vote, session_id: "s2" }], "s1")).toBeNull();
++  });
++
+   it("answering records it on the server and shows the card as queued at once", () => {
+     fetchMock.mockResolvedValue(respond(200, { queue_id: "q1" }));
+     const qc = new QueryClient();
+diff --git a/web/src/lib/aeWaitsOnOwner.ts b/web/src/lib/aeWaitsOnOwner.ts
+index dab0a18212c6a3936662f147622e41f850ae70be..83ca34d3a9deaf88bc3ca4b2def83b839d198d8b 100644
+--- a/web/src/lib/aeWaitsOnOwner.ts
++++ b/web/src/lib/aeWaitsOnOwner.ts
+@@ -5,5 +5,9 @@ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ 
+ /** Whether a listed item waits on the owner; no count or "your move" surface holds the others. */
+ export const aeWaitsOnOwner = (
+-  item: Pick<AeWaitingItem, "merging" | "getting_ready" | "fixing">,
+-): boolean => !item.merging && !item.getting_ready && !item.fixing;
++  item: Pick<
++    AeWaitingItem,
++    "merging" | "getting_ready" | "fixing" | "with_chat" | "answered_pending"
++  >,
++): boolean =>
++  !item.merging && !item.getting_ready && !item.fixing && !item.with_chat && !item.answered_pending;
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 83f1860d97caa5a31ca92da4592a629bce6c0aa1..7ee30914e7c90ecba30b8df1fc05e07e0d01a7d0 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -964,7 +964,7 @@ export function ChatPage() {
+       if (!agentId) return;
+       // No server session yet (still creating) — nothing to POST to.
+       if (isTempConvId(urlConvId)) return;
+-      // [ae] Text equal to one open card's choice answers that card.
++      // [ae] Text equal to one open card's choice, or carrying its marker, answers that card.
+       if (!replyDraft && aeComposerAnswer(text, files)) return;
+       // An unbound coding clone (fork-source label) needs a directory before
+       // it can run: open the picker and stash this message to replay after

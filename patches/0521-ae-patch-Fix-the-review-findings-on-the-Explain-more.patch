@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:17:48 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the Explain more
+ button.
+
+---
+ .../components/blocks/ApprovalCard.test.tsx   | 22 ++++++++
+ web/src/components/blocks/ApprovalCard.tsx    | 12 +++--
+ .../components/blocks/AskUserQuestionForm.tsx | 50 +++++++++++--------
+ 3 files changed, 58 insertions(+), 26 deletions(-)
+
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 0cfde9f50c025ceb668f563942c4ca80982a5ad5..cbd426386fd209ce8d87699f88580f48f9045d48 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -2489,4 +2489,26 @@ describe("ApprovalCard explain more", () => {
+     expect(screen.getByText("Asked for more detail")).toBeDefined();
+     expect(screen.queryByText("Rejected")).toBeNull();
+   });
++
++  it.each([
++    [
++      "a plan card",
++      "claude_native_permission",
++      { askUserQuestion: undefined, exitPlanMode: { plan: "# Plan" } },
++      "Plan rejected",
++    ],
++    ["a Cursor question card", "cursor_native_permission", {}, "Rejected"],
++  ])("keeps the rejected label on %s", (_name, policyName, over, label) => {
++    render(
++      <ApprovalCard
++        {...question}
++        {...over}
++        policyName={policyName}
++        status="responded"
++        response={{ action: "decline", content: { feedback: AE_EXPLAIN_MORE_FEEDBACK } }}
++      />,
++    );
++    expect(screen.getByText(label)).toBeDefined();
++    expect(screen.queryByText("Asked for more detail")).toBeNull();
++  });
+ });
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 13d255d23abcbe310f1d4d9a7d051b64872defe5..4e8e501bcb45aee5f3c6fb84b3330fc28968153f 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -372,6 +372,10 @@ export function ApprovalCard({
+   const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema) : [];
+   const shortOptionLabels = aeShortChoiceLabels(optionLabels);
+   const isAskUserQuestion = askPayload !== null;
++  // Claude's own question card, the one whose decline feedback reaches the model: it alone
++  // offers "Explain more" and reads as having asked for it.
++  const aeCanExplainMore =
++    !isExitPlanMode && isAskUserQuestion && policyName === "claude_native_permission";
+   const isMultiChoice = optionLabels.length > 0;
+   // Any other schema that names fields: a free-form string, several
+   // properties, an enum under a name other than ``answer``. These used to
+@@ -594,7 +598,7 @@ export function ApprovalCard({
+     // (flat ``{[question]: answer}``) — matches MCP's
+     // ElicitResult.content shape.
+     const submittedAnswers =
+-      isAskUserQuestion && response.content && Object.keys(response.content).length > 0
++      accepted && isAskUserQuestion && response.content && Object.keys(response.content).length > 0
+         ? response.content
+         : null;
+     const selectedAnswer =
+@@ -640,7 +644,7 @@ export function ApprovalCard({
+       // Dismissed without deciding — neither approved nor rejected.
+       icon = <InfoIcon className="size-4 text-muted-foreground" />;
+       label = "Cancelled";
+-    } else if (aeIsExplainMore(response)) {
++    } else if (aeCanExplainMore && aeIsExplainMore(response)) {
+       icon = <InfoIcon className="size-4 text-muted-foreground" />;
+       label = "Asked for more detail";
+     } else if (submittedAnswers !== null) {
+@@ -859,10 +863,8 @@ export function ApprovalCard({
+             questions={askPayload.questions}
+             onSubmit={submitAnswers}
+             onReject={() => submitBinary("decline")}
+-            // Claude's hook hands the model a decline's feedback; other harnesses' cards
+-            // drawn here (Cursor, Antigravity) drop it.
+             onExplainMore={
+-              policyName === "claude_native_permission"
++              aeCanExplainMore
+                 ? () => submit(elicitationId, "decline", { feedback: AE_EXPLAIN_MORE_FEEDBACK })
+                 : undefined
+             }
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 829e3a7c420c872b731bfef93f04ce9406e2eaea..bae8a1c29fb1a8bda66dc078c8f2f9ab3ce75c63 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -233,6 +233,19 @@ export function AskUserQuestionForm({
+   const customRowChecked = customSelected[currentKey] ?? false;
+   const customRowValue = customInputs[currentKey] ?? "";
+ 
++  const cancelButton = (
++    <Button
++      size="sm"
++      variant="outline"
++      onClick={onReject}
++      className={onExplainMore ? undefined : "ml-auto"}
++      componentId="question.cancel"
++    >
++      <XIcon className="mr-1 size-3.5" />
++      Cancel
++    </Button>
++  );
++
+   return (
+     <div
+       className="@container/askq flex min-w-0 flex-col gap-2 text-foreground"
+@@ -377,28 +390,23 @@ export function AskUserQuestionForm({
+             Submit
+           </Button>
+         )}
+-        {onExplainMore && (
+-          <Button
+-            size="sm"
+-            variant="ghost"
+-            onClick={onExplainMore}
+-            className="ml-auto"
+-            data-testid="ask-user-question-explain-more"
+-            componentId="question.explain_more"
+-          >
+-            Explain more
+-          </Button>
++        {onExplainMore ? (
++          // One group, so a narrow card wraps both buttons together and keeps them right.
++          <div className="ml-auto flex gap-2">
++            <Button
++              size="sm"
++              variant="ghost"
++              onClick={onExplainMore}
++              data-testid="ask-user-question-explain-more"
++              componentId="question.explain_more"
++            >
++              Explain more
++            </Button>
++            {cancelButton}
++          </div>
++        ) : (
++          cancelButton
+         )}
+-        <Button
+-          size="sm"
+-          variant="outline"
+-          onClick={onReject}
+-          className={onExplainMore ? undefined : "ml-auto"}
+-          componentId="question.cancel"
+-        >
+-          <XIcon className="mr-1 size-3.5" />
+-          Cancel
+-        </Button>
+       </div>
+     </div>
+   );

@@ -50,6 +50,58 @@ def test_take_for_another_tag_drops_the_request(tmp_path: Path) -> None:
     assert store.take(TAG, now=NOW + 6) == "none"
 
 
+# ── the host rule a request carries (review fix 2026-12-04) ─────────────
+
+
+@pytest.mark.parametrize(
+    ("approved", "pass_rule", "answer"),
+    [
+        ("stays", "restart", "narrower"),
+        ("stays", "stays", "deploy"),
+        ("restart", "stays", "deploy"),
+        ("restart", "restart", "deploy"),
+    ],
+)
+def test_a_stays_request_is_not_taken_by_a_pass_that_restarts_the_host(
+    tmp_path: Path, approved: str, pass_rule: str, answer: str
+) -> None:
+    store = _files(tmp_path)
+    store.write(TAG, "owner", now=NOW, host=approved)
+    assert store.read().host == approved  # type: ignore[union-attr]
+    assert store.take(TAG, now=NOW + 5, host=pass_rule) == answer
+    assert store.take(TAG, now=NOW + 6, host="stays") == "none", "a narrower one is dropped"
+
+
+def test_an_old_request_file_without_the_rule_counts_as_restart(tmp_path: Path) -> None:
+    store = _files(tmp_path)
+    old = {"version": 1, "id": "abc", "tag": TAG, "at": NOW, "by": "owner"}
+    (tmp_path / "request.json").write_text(json.dumps(old))
+    assert store.read().host == "restart"  # type: ignore[union-attr]
+    assert store.take(TAG, now=NOW + 5, host="restart") == "deploy"
+
+
+def test_a_request_with_an_unknown_rule_is_no_request(tmp_path: Path) -> None:
+    store = _files(tmp_path)
+    bad = {"version": 1, "id": "abc", "tag": TAG, "at": NOW, "by": "owner", "host": "maybe"}
+    (tmp_path / "request.json").write_text(json.dumps(bad))
+    assert store.read() is None
+    with pytest.raises(ValueError):
+        store.write(TAG, "owner", now=NOW, host="maybe")
+
+
+def test_the_cli_passes_the_pass_rule_and_defaults_to_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(deploy_request.REQUEST_FILE_ENV, str(tmp_path / "r.json"))
+    monkeypatch.setenv(deploy_request.TAKEN_FILE_ENV, str(tmp_path / "t.json"))
+    outputs = []
+    for argv in (["take", TAG], ["take", TAG, "stays"], ["take", TAG, "bogus"]):
+        deploy_request.store().write(TAG, "owner", host="stays")
+        assert deploy_request.main(argv) == 0
+        outputs.append(capsys.readouterr().out.strip())
+    assert outputs == ["narrower", "deploy", "none"]
+
+
 def test_a_request_older_than_fifteen_minutes_is_not_acted_on(tmp_path: Path) -> None:
     store = _files(tmp_path)
     store.write(TAG, "owner", now=NOW)

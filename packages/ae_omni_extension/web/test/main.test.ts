@@ -647,7 +647,9 @@ describe("the Dashboard's first paint", () => {
     expect(context.server.request).toHaveBeenCalledWith({
       method: "PATCH",
       path: "/v1/sessions/conv_ask",
-      body: { labels: { "ae.status": "working" } },
+      body: {
+        labels: { "ae.status": "working", "ae.started": expect.any(String) },
+      },
     });
   });
 

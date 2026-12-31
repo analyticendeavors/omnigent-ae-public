@@ -1,28 +1,132 @@
 #!/usr/bin/env bash
-# Install the CI box runners: five GitHub Actions self-hosted runners for
-# analyticendeavors/omnigent-ae under their own unprivileged user, as systemd units.
+# Install the CI box runners: five GitHub Actions self-hosted runners for one
+# repository under their own unprivileged user, as systemd units.
 #
-# Run once as root: sudo bash install.sh <token-file>
+# Run once as root: sudo bash install.sh --repo <owner>/<name> <token-file>
+# --repo names the repository the runners register with. It is needed whenever a runner
+# still has to be registered (an option, because sudo drops the environment).
 # <token-file> holds a registration token (README.md has the command that writes
 # one); this script reads it and deletes it. It may be left out when every runner
 # is already registered. Safe to run again: it only fills in what is missing or
 # out of date, and restarts only the units it changed (a unit running a job
 # unchanged is left alone).
+#
+# sudo bash install.sh --limits sets only the CPU and memory limits of ghrunner.slice.
+# They apply at once; no runner restarts and running jobs go on.
 set -euo pipefail
 
 RUNNER_VERSION="2.338.2"
 RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
-REPO_URL="https://github.com/analyticendeavors/omnigent-ae"
 RUNNER_USER="ghrunner"
 RUNNER_HOME="/home/${RUNNER_USER}"
 COUNT=5
+# Tests point this at a folder of their own; sudo drops it from the environment.
+SYSTEMD_DIR="${AE_SYSTEMD_DIR:-/etc/systemd}"
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "error: run as root (sudo bash $0 <token-file>)" >&2
+  echo "error: run as root (sudo bash $0 --repo <owner>/<name> <token-file>)" >&2
   exit 1
 fi
 
-TOKEN_FILE="${1:-}"
+# CI's share of the box. The kernel scales it: CPUWeight is CI's part when others want the
+# CPU too (user.slice and system.slice weigh 100 each), CPUQuota is how far it may burst
+# into idle time, on average three quarters of the box. It was 1200% until 2026-12-16: CI
+# sat at exactly 12 cores, stopped in every time slice, while about 6 of the 32 were idle,
+# and web tests timed out.
+write_limits() {
+  local slice="${SYSTEMD_DIR}/system/ghrunner.slice" new
+  # Next to the target, so the move below is atomic; systemd ignores the odd suffix.
+  new="$(mktemp "${slice}.XXXXXX")"
+  cat >"$new" <<UNIT
+[Unit]
+Description=CI box runners (omnigent-ae)
+
+[Slice]
+MemoryMax=32G
+CPUWeight=30
+CPUQuota=$(($(nproc --all) * 75))%
+UNIT
+  chmod 0644 "$new"
+  mv -f "$new" "$slice"
+  # A value set by hand with `systemctl set-property` would win over this file. Only now:
+  # removed before a failed write, it would leave CI at the default weight of 100.
+  rm -rf "${SYSTEMD_DIR}/system.control/ghrunner.slice.d"
+  systemctl daemon-reload
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = "--limits" ]; then
+  write_limits
+  systemctl show ghrunner.slice -p CPUWeight -p CPUQuotaPerSecUSec -p MemoryMax
+  exit 0
+fi
+
+TOKEN_FILE=""
+REPO_URL=""
+# Argument errors are reported only after the cleanup trap is set (2026-12-29). A run whose
+# arguments all parse deletes its one token file, as before. After a parse error the script
+# cannot tell which word was meant as the token, so it deletes only plain arguments whose
+# contents look like a registration token (one short alphanumeric word), never another file.
+PARSE_ERROR=""
+PLAIN=()
+fail_later() { [ -n "$PARSE_ERROR" ] || PARSE_ERROR="$1"; }
+looks_like_token() {
+  local content
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %s -- "$1")" -le 200 ] || return 1
+  content="$(<"$1")" || return 1
+  [[ "$content" =~ ^[[:space:]]*[A-Za-z0-9]{20,100}[[:space:]]*$ ]]
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      # A value that is an existing file is the token given without a repo (./token).
+      if [[ "${2:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [ ! -f "$2" ]; then
+        REPO_URL="https://github.com/$2"
+        shift 2
+      else
+        # Only the option is dropped: a following word is read as a plain argument.
+        fail_later "error: --repo needs <owner>/<name>, got '${2:-}'; add --repo <owner>/<name>"
+        shift
+      fi
+      ;;
+    --limits)
+      fail_later "error: --limits goes alone: sudo bash $0 --limits"
+      shift
+      ;;
+    -*)
+      fail_later "error: unknown option $1; the options are --repo <owner>/<name> and --limits (alone)"
+      shift
+      ;;
+    *)
+      PLAIN+=("$1")
+      shift
+      ;;
+  esac
+done
+if [ "${#PLAIN[@]}" -gt 1 ]; then
+  fail_later "error: more than one token file given (${PLAIN[*]}); give one"
+fi
+
+work=""
+cleanup() {
+  [ -z "$work" ] || rm -rf "$work"
+  if [ -n "$PARSE_ERROR" ]; then
+    local f
+    for f in "${PLAIN[@]}"; do
+      if looks_like_token "$f"; then rm -f -- "$f"; fi
+    done
+  elif [ -n "$TOKEN_FILE" ]; then
+    rm -f -- "$TOKEN_FILE"
+  fi
+}
+trap cleanup EXIT
+
+if [ -n "$PARSE_ERROR" ]; then
+  echo "$PARSE_ERROR" >&2
+  echo "(a token file among the arguments is deleted; write a new one)" >&2
+  exit 1
+fi
+TOKEN_FILE="${PLAIN[0]:-}"
+
 RUNNER_TOKEN=""
 if [ -n "$TOKEN_FILE" ]; then
   [ -f "$TOKEN_FILE" ] || { echo "error: token file ${TOKEN_FILE} not found" >&2; exit 1; }
@@ -30,11 +134,12 @@ if [ -n "$TOKEN_FILE" ]; then
 fi
 
 work="$(mktemp -d)"
-cleanup() {
-  rm -rf "$work"
-  [ -z "$TOKEN_FILE" ] || rm -f "$TOKEN_FILE"
-}
-trap cleanup EXIT
+
+# Before anything on the box changes: a token is only used to register, which needs the repo.
+if [ -n "$TOKEN_FILE" ] && [ -z "$REPO_URL" ]; then
+  echo "error: a token file was given but no repository to register with; add --repo <owner>/<name> and write a new token file (this one is deleted)" >&2
+  exit 1
+fi
 
 # 1. The user: no sudo, not in docker, not in the owner's group.
 if ! id "$RUNNER_USER" >/dev/null 2>&1; then
@@ -94,15 +199,9 @@ HOOK
 chmod 0755 "${hooks}/job-started.sh"
 chown -R "${RUNNER_USER}:${RUNNER_USER}" "$hooks"
 
-# 5. The units first (so a changed unit marks every runner as changed).
-cat >"${work}/ghrunner.slice" <<'UNIT'
-[Unit]
-Description=CI box runners (omnigent-ae)
-
-[Slice]
-MemoryMax=32G
-CPUQuota=1200%
-UNIT
+# 5. The units first (a changed service unit marks every runner as changed; the slice's
+# limits apply live, so they restart nothing).
+write_limits
 
 # ProtectHome=tmpfs hides every home directory; BindPaths puts the runner user's
 # back. A job can reach the runner home, /usr, /opt and a private /tmp, nothing else.
@@ -134,12 +233,10 @@ WantedBy=multi-user.target
 UNIT
 
 units_changed=0
-for u in ghrunner.slice ghrunner@.service; do
-  if ! cmp -s "${work}/${u}" "/etc/systemd/system/${u}"; then
-    install -m 0644 "${work}/${u}" "/etc/systemd/system/${u}"
-    units_changed=1
-  fi
-done
+if ! cmp -s "${work}/ghrunner@.service" "${SYSTEMD_DIR}/system/ghrunner@.service"; then
+  install -m 0644 "${work}/ghrunner@.service" "${SYSTEMD_DIR}/system/ghrunner@.service"
+  units_changed=1
+fi
 [ "$units_changed" -eq 0 ] || systemctl daemon-reload
 
 # 6. Five runner instances. changed[i]=1 means "restart this unit at the end".
@@ -182,7 +279,7 @@ for i in $(seq 1 "$COUNT"); do
   # Registered means both files exist; anything less is configured again.
   if [ ! -f "${dir}/.runner" ] || [ ! -f "${dir}/.credentials" ]; then
     if [ -z "$RUNNER_TOKEN" ]; then
-      echo "error: runner-${i} is not registered and no token file was given" >&2
+      echo "error: runner-${i} is not registered and no token file was given; add --repo <owner>/<name> <token-file>" >&2
       exit 1
     fi
     systemctl stop "ghrunner@${i}.service" 2>/dev/null || true

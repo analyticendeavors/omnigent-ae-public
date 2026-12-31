@@ -1,0 +1,3125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:19:07 -0800
+Subject: [PATCH] [ae-patch] Show what each choice does, add Explain more, and
+ let every waiting item be marked done, given results or cleared
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Question cards draw their choices as tiles with the detail line the asker gave under each,
+and an outline Explain more after them: stored words open at once in a More block with
+"Still unclear? Ask the chat", and with none it asks the chat and shows that it did. Vote
+cards get Open page and a box for the vote line; desktop run cards get Copy prompt and
+Paste results, with Done for nothing to paste.
+
+One row draws every waiting item in the tray's Your move box: a kind tag, buttons that fit
+the kind, and an x that asks why (Already done, Not needed, Ask was wrong, Keep). A clear
+hides the row behind an 8 second Undo toast, then sends; closing the box or hiding the page
+sends it at once. The box lists every chat's items, grouped by chat, stopped chats first,
+leaving out this chat's own question cards. A chat with nothing of its own shows only a
+"Your move · N" pill in the dock that opens the tray at the inbox.
+
+Every line a chat must read goes through its message queue (chatStore.enqueueFor): write
+routes return the line and answers ask for deliver client. The background flush also
+drains chats whose status is waiting or failed, and reads the status of a chat missing
+from the sidebar cache. A queued line carrying an open item's marker shows "answers:
+<name>" and ticks the item's row with its place in the queue; a failed send never ticks,
+and after delivery the server's answered_pending keeps the row ticked.
+---
+ web/src/components/AeActionDock.test.tsx      |  23 +-
+ web/src/components/AeActionDock.tsx           |  25 +-
+ .../components/aeProgress/AeProgressSheet.tsx |  81 +--
+ .../aeProgress/AeProgressTrack.test.tsx       |   6 +-
+ .../aeProgress/AeQuestionCards.test.tsx       | 115 +++-
+ .../components/aeProgress/AeQuestionCards.tsx | 295 +++++++-
+ .../aeProgress/AeQuestionPane.stories.tsx     |  75 +-
+ .../aeProgress/AeQueuedAnswerChip.stories.tsx |  52 ++
+ .../aeProgress/AeQueuedAnswerChip.test.tsx    |  66 ++
+ .../aeProgress/AeQueuedAnswerChip.tsx         |  55 ++
+ .../aeProgress/AeWaitingInbox.test.tsx        | 279 ++++++++
+ .../components/aeProgress/AeWaitingInbox.tsx  | 646 ++++++++++++++++++
+ .../components/aeProgress/AeYourMovePill.tsx  |  38 ++
+ web/src/lib/aeQueueFlushStatus.test.ts        |  42 ++
+ web/src/lib/aeQueueFlushStatus.ts             |  52 ++
+ web/src/lib/aeWaitingActions.test.ts          | 143 ++++
+ web/src/lib/aeWaitingActions.ts               | 229 +++++++
+ web/src/lib/aeWaitingCards.ts                 |  40 +-
+ web/src/lib/aeWaitingInbox.ts                 | 191 ++++++
+ web/src/lib/aeWaitingKindTone.ts              |  15 +
+ web/src/pages/QueuedMessagesStrip.tsx         |   7 +-
+ web/src/store/chatStore.test.ts               |  59 ++
+ web/src/store/chatStore.ts                    |  37 +-
+ 23 files changed, 2443 insertions(+), 128 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeQueuedAnswerChip.stories.tsx
+ create mode 100644 web/src/components/aeProgress/AeQueuedAnswerChip.test.tsx
+ create mode 100644 web/src/components/aeProgress/AeQueuedAnswerChip.tsx
+ create mode 100644 web/src/components/aeProgress/AeWaitingInbox.test.tsx
+ create mode 100644 web/src/components/aeProgress/AeWaitingInbox.tsx
+ create mode 100644 web/src/components/aeProgress/AeYourMovePill.tsx
+ create mode 100644 web/src/lib/aeQueueFlushStatus.test.ts
+ create mode 100644 web/src/lib/aeQueueFlushStatus.ts
+ create mode 100644 web/src/lib/aeWaitingActions.test.ts
+ create mode 100644 web/src/lib/aeWaitingActions.ts
+ create mode 100644 web/src/lib/aeWaitingInbox.ts
+ create mode 100644 web/src/lib/aeWaitingKindTone.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 223d9a031d946ea3561028a5fced14572cea760a..b866d17146b8ebde7130f7d534c33d590288ba77 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2075,7 +2075,7 @@ describe("the dock with this chat's open questions", () => {
+     // The budget step shows as its card only; the step with no card stays in Your move.
+     const moves = within(tray.getByTestId("ae-progress-your-move")).getAllByRole("listitem");
+     expect(moves.map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^Send the Find the Others reply/),
++      expect.stringMatching(/^TASKSend the Find the Others reply/),
+     ]);
+     expect(within(tray.getByTestId("ae-progress-your-move")).queryByText(/Vote on Follow/)).toBe(
+       null,
+@@ -2153,10 +2153,25 @@ describe("the dock with this chat's open questions", () => {
+     expect(screen.queryByTestId("ae-progress-track")).toBeNull();
+   });
+ 
+-  it("draws nothing for another chat's questions", async () => {
+-    renderWithQuestions(null, [ask({ session_id: "s2" })]);
+-    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
++  it("shows only the Your move pill for another chat's questions, opening the inbox", async () => {
++    renderWithQuestions(null, [ask({ session_id: "s2", session_title: "Drizzle collector" })]);
++    const pill = await screen.findByTestId("ae-your-move-pill");
++    expect(pill).toHaveTextContent(/^Your move · 1$/);
+     expect(screen.queryByTestId("ae-progress-track")).toBeNull();
++    expect(screen.queryByTestId("ae-dock-row")).toBeNull();
++    expect(screen.queryByTestId("ae-timeline-caret")).toBeNull();
++    pressQuietly(pill);
++    const tray = within(screen.getByTestId("ae-dock-tray"));
++    const inbox = tray.getByTestId("ae-progress-your-move");
++    expect(within(inbox).getByTestId("ae-progress-move")).toHaveAttribute("data-item", "card_budget");
++    expect(within(inbox).queryByTestId("ae-questions")).toBeNull();
++    expect(pill).toHaveAttribute("aria-expanded", "true");
++  });
++
++  it("draws nothing when nothing waits anywhere", async () => {
++    renderWithQuestions(null, []);
++    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
+     expect(screen.queryByTestId("ae-action-dock")).toBeNull();
+   });
+ });
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 2b965308f57b2b689b45939be2f18b83e1ab03a3..26eddb8e5941570163b51bcf66e0a60b80d4ea85 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -25,6 +25,7 @@ import { ConfirmMerge, MERGED_TEXT } from "@/components/AePrCards";
+ import { AeDockChildPrompt } from "@/components/AeDockChildPrompt";
+ import { AeProgressSheet } from "@/components/aeProgress/AeProgressSheet";
+ import { AeProgressTrack, useAeProgressNow } from "@/components/aeProgress/AeProgressTrack";
++import { AeYourMovePill } from "@/components/aeProgress/AeYourMovePill";
+ import { useAeDockReveal } from "@/lib/aeDockReveal";
+ import { AePrLinkHoverCard } from "@/components/AePrLinkHoverCard";
+ import { COMPOSER_CONTENT_INSET_CLASS } from "@/components/composer/ChatComposer";
+@@ -91,6 +92,7 @@ import {
+   useAeCardHold,
+   useAeWaitingList,
+ } from "@/lib/aeWaitingCards";
++import { aeInboxItems } from "@/lib/aeWaitingInbox";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+@@ -853,6 +855,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // a refusal) keeps the pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+   const pane = progress !== null || questions.length > 0 || hold !== null;
++  // A chat with nothing of its own shows only a "Your move · N" pill for the other chats' waits,
++  // which opens the same tray at the inbox; no strip.
++  const othersWaiting = pane ? 0 : aeInboxItems(waiting, null, sessionId).length;
++  const sheet = pane || othersWaiting > 0;
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+   const [tray, setTray] = useState<HTMLDivElement | null>(null);
+@@ -871,7 +877,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   });
+   const now = Date.now();
+   const summary = aeDockSummary(items);
+-  const timelineOpen = openTray === "timeline" && pane;
++  const timelineOpen = openTray === "timeline" && sheet;
+   // A phone's viewport, never a split pane: each pane is a frame that can be narrower
+   // than the phone breakpoint on a desktop, and keeps the desktop tray.
+   const full = useIsMobileViewport() && !isAeSplitPane() && timelineOpen;
+@@ -954,8 +960,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   }, [listEmptied, openTray]);
+   // A timeline left open must not come back by itself with a later record or question.
+   useEffect(() => {
+-    if (!pane) setOpenTray((was) => (was === "timeline" ? null : was));
+-  }, [pane]);
++    if (!sheet) setOpenTray((was) => (was === "timeline" ? null : was));
++  }, [sheet]);
+   useAeBadgeCompaction(
+     leadRef,
+     badgesRef,
+@@ -965,7 +971,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+       ? `${listOpen}|${summary.lead.key}|${summary.badges.map((b) => b.label).join("|")}`
+       : "",
+   );
+-  if (!summary && !pane) return null;
++  if (!summary && !sheet) return null;
+   const toggle = (
+     next: "timeline" | "list" | null,
+     opener: HTMLElement | null = null,
+@@ -1044,6 +1050,15 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+         />
+       )}
++      {!pane && othersWaiting > 0 && (
++        <AeYourMovePill
++          ref={trackRef}
++          count={othersWaiting}
++          open={timelineOpen}
++          controls={timelineOpen ? trayId : undefined}
++          onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
++        />
++      )}
+       {summary && lead && (
+         <div
+           data-ae-dock-row=""
+@@ -1119,7 +1134,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           )}
+         </div>
+       )}
+-      {pane || !liveNotice || open || total > 1 ? (
++      {(pane || !liveNotice || open || total > 1) && (pane || summary) ? (
+         <span className="order-last flex shrink-0 items-center">
+           <Caret
+             ref={caretRef}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index e3ae2eba05a05b401b5f10681bb42554f0665fc8..21ae11fd33e9bd7693474ddb2987907ac1a6596a 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -35,7 +35,6 @@ import {
+   aeStepTime,
+   aeUnknownFinishText,
+   aeUnplacedText,
+-  aeYourMoveTitle,
+   type AeDoneStep,
+   type AeProgressAsk,
+   type AeProgressCheckpoint,
+@@ -44,16 +43,13 @@ import {
+   type AeProgressUnplaced,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+-import {
+-  type AeWaitingItem,
+-  aeMovesWithoutCard,
+-  aeStepMessageUrl,
+-  useAeCardHold,
+-} from "@/lib/aeWaitingCards";
++import { type AeWaitingItem, useAeCardHold, useAeWaitingList } from "@/lib/aeWaitingCards";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
++import { aeInboxItems } from "@/lib/aeWaitingInbox";
+ import { AeQuestionCards } from "./AeQuestionCards";
++import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+ // A step's small line sits beside its name where both fit, and wraps under it otherwise.
+ const SMALL = "flex min-w-0 max-w-full gap-1 text-xs whitespace-nowrap";
+@@ -439,68 +435,6 @@ function MachineFinish({
+   );
+ }
+ 
+-/**
+- * The amber strip: the waits on the user that can be answered now and that no question card
+- * above covers. A step with no card cannot be answered here: its Jump goes to the message that
+- * set its ask, when the record names one.
+- */
+-function YourMove({
+-  view,
+-  nowMs,
+-  questions,
+-  sessionId,
+-}: {
+-  view: AeProgressView;
+-  nowMs: number;
+-  questions: readonly AeWaitingItem[];
+-  sessionId?: string | null;
+-}) {
+-  const moves = aeMovesWithoutCard(view, questions, sessionId);
+-  if (moves.length === 0) return null;
+-  return (
+-    <section
+-      aria-label="Your move"
+-      data-testid="ae-progress-your-move"
+-      className="mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[7px]"
+-    >
+-      <h3 className={cn(LABEL, "mb-0.5 font-normal", AE_PROGRESS_WARN_TEXT)}>
+-        {aeYourMoveTitle(moves.length)}
+-      </h3>
+-      <ul>
+-        {moves.map((step, index) => {
+-          const jump = aeStepMessageUrl(view, sessionId, step);
+-          return (
+-            <li
+-              key={step.id || `move-${index}`}
+-              className="flex items-baseline gap-2 py-0.5 text-[13px]"
+-              data-testid="ae-progress-move"
+-            >
+-              <span title={step.name} className="min-w-0 flex-1 truncate">
+-                {step.name}
+-              </span>
+-              {step.waitingSince !== null && (
+-                <span className={cn("shrink-0 whitespace-nowrap", AE_PROGRESS_WARN_TEXT)}>
+-                  since {aeClock(step.waitingSince, undefined, nowMs)}
+-                </span>
+-              )}
+-              {jump && (
+-                <Link
+-                  to={jump}
+-                  aria-label={`Jump: ${step.name}`}
+-                  className="shrink-0 text-[13px] whitespace-nowrap text-link hover:underline focus-visible:underline focus-visible:outline-none"
+-                  data-testid="ae-progress-move-jump"
+-                >
+-                  Jump ›
+-                </Link>
+-              )}
+-            </li>
+-          );
+-        })}
+-      </ul>
+-    </section>
+-  );
+-}
+-
+ /** "starts when" with short step names, and the whole clause for its title. */
+ function startsAfterLine(step: AeProgressCheckpoint, steps: AeProgressCheckpoint[]) {
+   const title = aeStartsAfter(step, steps);
+@@ -724,6 +658,12 @@ export function AeProgressSheet({
+   const seen = useAeProgressSeen(view?.plan ? sessionId : null);
+   // A card the list dropped while held (a typed reply, a kept refusal) keeps the section open.
+   const hold = useAeCardHold(sessionId);
++  // Everything else waiting on the user, every chat's, in the Your move box.
++  const waiting = useAeWaitingList().data?.items;
++  const inbox = aeInboxItems(waiting, view, sessionId);
++  const inboxBox = inbox.length > 0 && (
++    <AeWaitingInbox items={inbox} sessionId={sessionId} nowMs={nowMs} />
++  );
+   return (
+     <div
+       role="region"
+@@ -741,11 +681,12 @@ export function AeProgressSheet({
+           <>
+             <PlanHeader view={view} nowMs={nowMs} />
+             <MachineFinish view={view} seen={seen} nowMs={nowMs} />
+-            <YourMove view={view} nowMs={nowMs} questions={questions} sessionId={sessionId} />
++            {inboxBox}
+           </>
+         ) : (
+           <OldHeader view={view} nowMs={nowMs} />
+         ))}
++      {!view?.plan && inboxBox}
+       {view && <Asks view={view} nowMs={nowMs} />}
+       {view && <Unplaced messages={view.unplaced} />}
+     </div>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index da003eb1a848251d081dfacf930e9dacd2649521..9adc0e9b14cb69e5dce389849534918612fb0b86 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -476,8 +476,8 @@ describe("progress sheet from a newer server", () => {
+     expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 2$/);
+     const moves = strip.getAllByRole("listitem");
+     expect(moves.map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^Vote on Follow, On-sale, Accesssince 8:59/),
+-      expect.stringMatching(/^Send the Find the Others replysince 9:41/),
++      expect.stringMatching(/^TASKVote on Follow, On-sale, Access.*since 8:59/),
++      expect.stringMatching(/^TASKSend the Find the Others reply.*since 9:41/),
+     ]);
+   });
+ 
+@@ -754,7 +754,7 @@ describe("questions first in the open pane", () => {
+     const strip = within(screen.getByTestId("ae-progress-your-move"));
+     expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 1$/);
+     expect(strip.getAllByRole("listitem").map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^Send the Find the Others reply/),
++      expect.stringMatching(/^TASKSend the Find the Others reply/),
+     ]);
+   });
+ 
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index d9eb6729b468b6f0b2473a9df97444c9fdbb4a47..eb66170b9e078bb2c5d2c2956290c71c9379e1cc 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -13,6 +13,20 @@ vi.mock("@/lib/aeWaitingCards", async (importOriginal) => {
+   const real = await importOriginal<typeof waitingCards>();
+   return { ...real, answerAeCardOnce: vi.fn(real.answerAeCardOnce) };
+ });
++// The chat's queue: every line the card hands the chat lands here.
++const enqueued = vi.hoisted(() => [] as { sessionId: string; text: string }[]);
++vi.mock("@/store/chatStore", () => {
++  const state = {
++    queuedMessages: [],
++    enqueueFor: (sessionId: string, text: string) => enqueued.push({ sessionId, text }),
++  };
++  const useChatStore = Object.assign((select: (s: typeof state) => unknown) => select(state), {
++    getState: () => state,
++  });
++  return { useChatStore };
++});
++const copyMock = vi.hoisted(() => vi.fn(async () => {}));
++vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
+ vi.mock("@/hooks/useFileContent", () => ({
+   fetchFileContent: fileReads,
+   fileContentToBlob: vi.fn(),
+@@ -59,6 +73,7 @@ beforeEach(() => {
+   answerMessage = "that question was already answered or closed";
+   answerGate = null;
+   answers.length = 0;
++  enqueued.length = 0;
+   vi.mocked(waitingCards.answerAeCardOnce).mockClear();
+   navigateMock.mockReset();
+   fileReads.mockReset();
+@@ -69,10 +84,16 @@ beforeEach(() => {
+       answers.push({ url, body: String(init?.body) });
+       if (answerGate) await answerGate;
+       return respond(
+-        answerStatus === 200 ? { ok: true } : { error: { message: answerMessage } },
++        answerStatus === 200
++          ? { ok: true, message: `Answer to your question: ${JSON.parse(String(init?.body)).answer} [card x]` }
++          : { error: { message: answerMessage } },
+         answerStatus,
+       );
+     }
++    if (url.endsWith("/explain")) {
++      answers.push({ url, body: String(init?.body) });
++      return respond({ ok: true, message: "Explain your question more. [card x]" });
++    }
+     return respond({ items: [], counts: {}, total: 0, degraded: [] });
+   });
+ });
+@@ -117,7 +138,7 @@ describe("AeQuestionCards", () => {
+     fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+     await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
+     expect(answers).toEqual([
+-      { url: "/v1/ae/cards/card_budget/answer", body: JSON.stringify({ answer: "$10 a month" }) },
++      { url: "/v1/ae/cards/card_budget/answer", body: JSON.stringify({ answer: "$10 a month", deliver: "client" }) },
+     ]);
+     for (const choice of screen.getAllByTestId("ae-q-choice")) {
+       expect((choice as HTMLButtonElement).disabled).toBe(true);
+@@ -143,7 +164,7 @@ describe("AeQuestionCards", () => {
+     fireEvent.change(reply, { target: { value: "  Keep $5 until January  " } });
+     fireEvent.keyDown(reply, { key: "Enter" });
+     await waitFor(() => expect(answers).toHaveLength(1));
+-    expect(answers[0].body).toBe(JSON.stringify({ answer: "Keep $5 until January" }));
++    expect(answers[0].body).toBe(JSON.stringify({ answer: "Keep $5 until January", deliver: "client" }));
+     await waitFor(() => expect((reply as HTMLInputElement).value).toBe(""));
+   });
+ 
+@@ -345,3 +366,91 @@ describe("AeQuestionCards", () => {
+     expect(answers).toHaveLength(1);
+   });
+ });
++
++describe("AeQuestionCards: what each choice does, and Explain more", () => {
++  const DETAILED = item({
++    choices: ["$10 a month", "$20 a month"],
++    choice_details: ["Covers the 247 waiting events", ""],
++  });
++
++  it("draws choice tiles with each detail line, then an outline Explain more", async () => {
++    renderCards([DETAILED]);
++    const tiles = screen.getByTestId("ae-q-tiles");
++    const choices = within(tiles).getAllByTestId("ae-q-choice");
++    expect(choices.map((c) => c.textContent)).toEqual([
++      "$10 a monthCovers the 247 waiting events",
++      "$20 a month",
++    ]);
++    expect(within(choices[0]!).getByTestId("ae-q-choice-detail")).toHaveTextContent(
++      "Covers the 247 waiting events",
++    );
++    const explain = screen.getByTestId("ae-q-explain");
++    expect(tiles.compareDocumentPosition(explain) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    fireEvent.click(choices[0]!);
++    await waitFor(() => expect(answers).toHaveLength(1));
++    expect(enqueued).toEqual([{ sessionId: SID, text: "Answer to your question: $10 a month [card x]" }]);
++  });
++
++  it("opens the stored words at once, with Still unclear asking the chat", async () => {
++    renderCards([item({ more: "First reason.\n\nSecond reason." })]);
++    fireEvent.click(screen.getByTestId("ae-q-explain"));
++    const more = screen.getByTestId("ae-q-more");
++    expect(more).toHaveTextContent("More from the chat");
++    expect(within(more).getByText("Second reason.")).toBeTruthy();
++    expect(answers).toEqual([]);
++    expect(screen.getByTestId("ae-q-explain")).toHaveTextContent("Show less");
++    fireEvent.click(within(more).getByTestId("ae-q-ask-chat"));
++    await waitFor(() =>
++      expect(within(screen.getByTestId("ae-q-more")).getByText("Asked the chat to explain")).toBeTruthy(),
++    );
++    expect(answers).toEqual([{ url: "/v1/ae/cards/card_budget/explain", body: "{}" }]);
++    expect(enqueued).toEqual([{ sessionId: SID, text: "Explain your question more. [card x]" }]);
++  });
++
++  it("with no stored words asks the chat, then shows the status", async () => {
++    renderCards([item({})]);
++    fireEvent.click(screen.getByTestId("ae-q-explain"));
++    expect(await screen.findByTestId("ae-q-explain-status")).toHaveTextContent(
++      "Asked the chat to explain",
++    );
++    expect(enqueued).toHaveLength(1);
++  });
++
++  it("keeps the status when the server says the chat was already asked", () => {
++    renderCards([item({ explain_asked: true })]);
++    expect(screen.getByTestId("ae-q-explain-status")).toHaveTextContent("Asked the chat to explain");
++    expect(screen.queryByTestId("ae-q-explain")).toBeNull();
++  });
++
++  it("gives a vote card Open page and a box for the vote line", async () => {
++    renderCards([
++      item({ id: "card_vote", kind: "vote", choices: [], page: "/srv/pages/nav.html", tag: "nav" }),
++    ]);
++    expect(screen.getByTestId("ae-q-kind")).toHaveTextContent("VOTE");
++    fireEvent.click(screen.getByTestId("ae-q-open-page"));
++    expect(navigateMock).toHaveBeenCalledWith(
++      `/c/${SID}?file=${encodeURIComponent("/srv/pages/nav.html")}`,
++    );
++    fireEvent.click(screen.getByTestId("ae-q-paste-vote"));
++    fireEvent.change(screen.getByLabelText("Vote line"), { target: { value: "1B 2A" } });
++    fireEvent.click(screen.getByText("Send vote"));
++    await waitFor(() => expect(answers).toHaveLength(1));
++    expect(JSON.parse(answers[0]!.body)).toEqual({ answer: "1B 2A", deliver: "client" });
++  });
++
++  it("gives a desktop run card Copy prompt and Paste results, with Done for nothing to paste", async () => {
++    renderCards([
++      item({ id: "card_run", kind: "run", choices: [], more: "Open EverOut and list Jan 16" }),
++    ]);
++    expect(screen.getByTestId("ae-q-kind")).toHaveTextContent("DESKTOP");
++    // A run card's words are its prompt, so no Explain more opens them.
++    expect(screen.queryByTestId("ae-q-more")).toBeNull();
++    fireEvent.click(screen.getByTestId("ae-q-copy-prompt"));
++    expect(copyMock).toHaveBeenCalledWith("Open EverOut and list Jan 16");
++    expect(await screen.findByText("Copied")).toBeTruthy();
++    fireEvent.click(screen.getByTestId("ae-q-paste-results"));
++    fireEvent.click(screen.getByText("Done, nothing to paste"));
++    await waitFor(() => expect(answers).toHaveLength(1));
++    expect(JSON.parse(answers[0]!.body).answer).toMatch(/^Done/);
++  });
++});
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 85064425c2c25515d8bb716d9bf032e149c40fbb..d8b22e6401462ee2220f34cfcb0988837af9a4b2 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -23,6 +23,12 @@ import {
+   answerAeCardOnce,
+   useAeCardOutcome,
+ } from "@/lib/aeWaitingCards";
++import { showToast } from "@/components/ui/toast";
++import { AePasteBox, type Box } from "@/components/aeProgress/AeWaitingInbox";
++import { explainAeCard } from "@/lib/aeWaitingActions";
++import { aeAnswerItem, aeDeliver } from "@/lib/aeWaitingInbox";
++import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
++import { copyText } from "@/lib/clipboard";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ 
+@@ -35,21 +41,28 @@ const BTN =
+   "inline-flex max-w-full cursor-pointer items-center rounded-lg border border-border bg-foreground/5 px-[11px] py-1 text-left text-[13px] font-semibold wrap-anywhere text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+ const PRIMARY =
+   "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
++const TILE =
++  "cursor-pointer rounded-lg border border-border bg-foreground/5 px-[11px] py-1.5 text-left text-foreground wrap-anywhere hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++const TILE_PRIMARY =
++  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
++// One column on a phone-wide card; side by side once the card has room.
++const TILE_COLS: Record<number, string> = {
++  1: "",
++  2: "@min-[440px]/card:grid-cols-2",
++  3: "@min-[440px]/card:grid-cols-3",
++};
++const tileCols = (n: number) => (n === 2 || n === 4 ? 2 : Math.min(n, 3));
++const EXPLAIN =
++  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[13px] font-medium text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:opacity-50 dark:border-[#4a4d57] dark:text-[#c9ccd4]";
+ /** The choice a `task` card offers when its asker gave none. */
+ const TASK_DONE = "Done";
+ 
+-const KIND_TONE: Record<string, string> = {
+-  decide: "border-amber-600 text-amber-700 dark:border-[#e8a23a] dark:text-[#e8a23a]",
+-  task: "border-amber-600 text-amber-700 dark:border-[#e8a23a] dark:text-[#e8a23a]",
+-  look: "border-blue-500 text-blue-600 dark:text-blue-400",
+-};
+-
+ function KindTag({ kind }: { kind: string }) {
+   return (
+     <span
+       className={cn(
+         "inline-block shrink-0 rounded-[4px] border px-[5px] text-[10.5px] leading-4 font-bold tracking-[0.06em]",
+-        KIND_TONE[kind] ?? "border-border text-muted-foreground",
++        AE_KIND_TONE[kind] ?? AE_KIND_TONE_AMBER,
+       )}
+       data-testid="ae-q-kind"
+     >
+@@ -219,6 +232,18 @@ export function QuestionCard({
+   // Written to the cache, not to this card, which may be gone when the answer settles.
+   const onOutcome = (next: AeCardOutcome | null) => aeSetCardOutcome(queryClient, item.id, next);
+   const replyRef = useRef<HTMLInputElement>(null);
++  const [moreOpen, setMoreOpen] = useState(false);
++  // Explain more with no words on file asks the chat: the server stamps it and hands back the line.
++  const explain = useMutation({
++    mutationKey: ["ae-card-explain", item.id],
++    mutationFn: async () => {
++      const line = await explainAeCard(item.id);
++      if (item.session_id) aeDeliver(item.session_id, line);
++    },
++    onSuccess: () => void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY }),
++    onError: (error) =>
++      showToast(error instanceof Error ? error.message : "Could not ask the chat; try again."),
++  });
+   // Set on the tap itself: a second tap before the next render must not start a second post.
+   const sending = useRef(false);
+   useEffect(() => {
+@@ -229,7 +254,8 @@ export function QuestionCard({
+   const answer = useMutation({
+     mutationKey: ["ae-card-answer", item.id],
+     mutationFn: async (text: string) => {
+-      const post = answerAeCardOnce(item.id, text);
++      // The answer route hands back the chat's line, sent through the chat's own queue.
++      const post = answerAeCardOnce(item.id, text, () => aeAnswerItem(item, text));
+       if (!post) return "skipped" as const;
+       await post;
+       return "posted" as const;
+@@ -275,9 +301,49 @@ export function QuestionCard({
+   const words = aeQuestionParts(item.text);
+   const choices = choicesOf(item);
+   const choiceKeys = repeatKeys(choices);
++  const details = choices.map((_, index) => item.choice_details?.[index]?.trim() ?? "");
++  const tiles = details.some(Boolean);
++  // A run card's `more` is its desktop prompt (Copy prompt), never the More block.
++  const hasMore = Boolean(item.more?.trim()) && item.kind !== "run";
++  const explained = Boolean(item.explain_asked || explain.isSuccess);
++  const askChat = () => {
++    if (!explain.isPending && !explained) explain.mutate();
++  };
++  const explainControl = gone || done ? null : hasMore ? (
++    <button
++      type="button"
++      className={EXPLAIN}
++      aria-expanded={moreOpen}
++      onClick={() => setMoreOpen((was) => !was)}
++      data-testid="ae-q-explain"
++    >
++      <ExplainMark />
++      {moreOpen ? "Show less" : "Explain more"}
++    </button>
++  ) : explained ? (
++    <span
++      role="status"
++      className={cn("inline-flex items-center gap-1.5 px-1.5 text-[12.5px]", AMBER_TEXT)}
++      data-testid="ae-q-explain-status"
++    >
++      <span aria-hidden="true" className="inline-block size-[7px] rounded-full bg-current" />
++      Asked the chat to explain
++    </span>
++  ) : (
++    <button
++      type="button"
++      className={EXPLAIN}
++      disabled={explain.isPending}
++      onClick={askChat}
++      data-testid="ae-q-explain"
++    >
++      <ExplainMark />
++      Explain more
++    </button>
++  );
+   return (
+     <article
+-      className="mt-1.5 rounded-xl border border-amber-500/60 bg-amber-500/[0.07] px-3 py-2.5 dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]"
++      className="@container/card mt-1.5 rounded-xl border border-amber-500/60 bg-amber-500/[0.07] px-3 py-2.5 dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]"
+       aria-label={`Question: ${item.text}`}
+       data-testid="ae-q-card"
+       data-item={item.id}
+@@ -308,22 +374,62 @@ export function QuestionCard({
+           ))}
+         </div>
+       )}
+-      {choices.length > 0 && (
+-        <div className="mt-1.5 mb-2 flex flex-wrap gap-1.5">
+-          {choices.map((choice, index) => (
+-            <button
+-              key={choiceKeys[index]}
+-              type="button"
+-              disabled={busy}
+-              className={cn(BTN, index === 0 && PRIMARY)}
+-              onClick={() => send(choice)}
+-              data-testid="ae-q-choice"
+-            >
+-              {choice}
+-            </button>
+-          ))}
+-        </div>
++      {moreOpen && item.more && (
++        <MoreBlock text={item.more} asked={explained} onAsk={askChat} />
++      )}
++      {tiles ? (
++        <>
++          <div
++            className={cn("mt-1.5 mb-2 grid grid-cols-1 gap-1.5", TILE_COLS[tileCols(choices.length)])}
++            data-testid="ae-q-tiles"
++          >
++            {choices.map((choice, index) => (
++              <button
++                key={choiceKeys[index]}
++                type="button"
++                disabled={busy}
++                className={cn(TILE, index === 0 && TILE_PRIMARY)}
++                onClick={() => send(choice)}
++                data-testid="ae-q-choice"
++              >
++                <b className="block text-[13px] font-semibold">{choice}</b>
++                {details[index] && (
++                  <span
++                    className={cn(
++                      "mt-px block text-xs leading-[1.3] font-normal",
++                      index === 0 ? "text-white/90" : "text-muted-foreground dark:text-[#b3b8c1]",
++                    )}
++                    data-testid="ae-q-choice-detail"
++                  >
++                    {details[index]}
++                  </span>
++                )}
++              </button>
++            ))}
++          </div>
++          {explainControl && <div className="mb-2 flex flex-wrap gap-1.5">{explainControl}</div>}
++        </>
++      ) : (
++        (choices.length > 0 || explainControl) && (
++          <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5">
++            {choices.map((choice, index) => (
++              <button
++                key={choiceKeys[index]}
++                type="button"
++                disabled={busy}
++                className={cn(BTN, index === 0 && PRIMARY)}
++                onClick={() => send(choice)}
++                data-testid="ae-q-choice"
++              >
++                {choice}
++              </button>
++            ))}
++            {explainControl}
++          </div>
++        )
+       )}
++      {item.kind === "vote" && <VoteExtras item={item} busy={busy} onSend={send} />}
++      {item.kind === "run" && <RunExtras item={item} busy={busy} onSend={send} />}
+       <div className="mt-1.5 flex items-center gap-2">
+         <input
+           ref={replyRef}
+@@ -427,6 +533,147 @@ export function AlsoWaitingRow({
+   );
+ }
+ 
++function ExplainMark() {
++  return (
++    <i
++      aria-hidden="true"
++      className="inline-flex size-[15px] items-center justify-center rounded-full border-[1.5px] border-current text-[10px] font-bold not-italic"
++    >
++      ?
++    </i>
++  );
++}
++
++/** The card's stored extra words, shown at once, with a way to ask the chat for more. */
++function MoreBlock({ text, asked, onAsk }: { text: string; asked: boolean; onAsk: () => void }) {
++  const paragraphs = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
++  return (
++    <div
++      className="mb-2 rounded-r-lg border-l-[3px] border-amber-500 bg-black/[0.04] px-2.5 py-[7px] text-[13px] text-foreground/90 dark:border-[#e8a23a] dark:bg-black/[0.16] dark:text-[#d6d8de]"
++      data-testid="ae-q-more"
++    >
++      <h4 className={cn("mb-[3px] text-[11px] font-semibold tracking-[0.08em] uppercase", AMBER_TEXT)}>
++        More from the chat
++      </h4>
++      {paragraphs.map((paragraph, index) => (
++        // oxlint-disable-next-line no-array-index-key -- stored words, never reordered
++        <p key={index} className="mb-1 whitespace-pre-line wrap-anywhere">
++          {paragraph}
++        </p>
++      ))}
++      <p className="mb-0">
++        {asked ? (
++          <span role="status" className={cn("text-[12.5px]", AMBER_TEXT)}>
++            Asked the chat to explain
++          </span>
++        ) : (
++          <button
++            type="button"
++            className="cursor-pointer text-[12.5px] text-link hover:underline focus-visible:underline focus-visible:outline-none"
++            onClick={onAsk}
++            data-testid="ae-q-ask-chat"
++          >
++            Still unclear? Ask the chat ›
++          </button>
++        )}
++      </p>
++    </div>
++  );
++}
++
++const EXTRA_BTN = cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap");
++
++/** A vote card: open its page, then paste the line the page copied. */
++function VoteExtras({
++  item,
++  busy,
++  onSend,
++}: {
++  item: AeWaitingItem;
++  busy: boolean;
++  onSend: (text: string) => void;
++}) {
++  const navigate = useNavigate();
++  const [box, setBox] = useState<Box>(null);
++  return (
++    <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-vote">
++      {item.page && item.session_id && (
++        <button
++          type="button"
++          className={EXTRA_BTN}
++          onClick={() =>
++            navigate(
++              `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
++            )
++          }
++          data-testid="ae-q-open-page"
++        >
++          Open page
++        </button>
++      )}
++      {box ? (
++        <AePasteBox box="vote" busy={busy} onSend={onSend} onClose={() => setBox(null)} />
++      ) : (
++        <button
++          type="button"
++          className={EXTRA_BTN}
++          disabled={busy}
++          onClick={() => setBox("vote")}
++          data-testid="ae-q-paste-vote"
++        >
++          Paste vote line
++        </button>
++      )}
++    </div>
++  );
++}
++
++/** A desktop run card: copy its prompt, then paste what the run gave back. */
++function RunExtras({
++  item,
++  busy,
++  onSend,
++}: {
++  item: AeWaitingItem;
++  busy: boolean;
++  onSend: (text: string) => void;
++}) {
++  const [box, setBox] = useState<Box>(null);
++  const [copied, setCopied] = useState(false);
++  return (
++    <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
++      {item.more && (
++        <button
++          type="button"
++          className={EXTRA_BTN}
++          onClick={() =>
++            void copyText(item.more!).then(
++              () => setCopied(true),
++              () => showToast("Could not copy the prompt; open the chat and copy it there."),
++            )
++          }
++          data-testid="ae-q-copy-prompt"
++        >
++          {copied ? "Copied" : "Copy prompt"}
++        </button>
++      )}
++      {box ? (
++        <AePasteBox box="results" busy={busy} onSend={onSend} onClose={() => setBox(null)} />
++      ) : (
++        <button
++          type="button"
++          className={EXTRA_BTN}
++          disabled={busy}
++          onClick={() => setBox("results")}
++          data-testid="ae-q-paste-results"
++        >
++          Paste results
++        </button>
++      )}
++    </div>
++  );
++}
++
+ /** A key per value that stays unique when the same value comes twice. */
+ function repeatKeys(values: readonly string[]): string[] {
+   const seen = new Map<string, number>();
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index b4785937055bce4c43acf8cf51b8c123fe085417..3ea5ccda814ada452fcd7e3b8ebd43e23fd428b6 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -41,6 +41,63 @@ const OWNERS: AeWaitingItem = {
+   url: `/c/${SESSION}?message=resp_2`,
+ };
+ 
++/** The budget card with what each choice does, and words on file for Explain more. */
++const BUDGET_DETAILED: AeWaitingItem = {
++  ...BUDGET,
++  choice_details: [
++    "Covers the 247 waiting events in about 25 days",
++    "Clears the backlog in about 12 days",
++    "Keeps the 62 day wait",
++  ],
++  more: "Pictures cost about $0.04 each. At $5 the backlog drains at 4 a day.\n\nThe calendar shows a grey tile until an event has its picture.",
++};
++const VOTE_HERE: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_nav_vote",
++  kind: "vote",
++  text: "Vote on holiday navigation: two layouts on the page",
++  choices: [],
++  page: "/srv/pages/holiday-nav.html",
++  tag: "holiday-nav",
++  asked_at: at(35),
++};
++const RUN_HERE: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_everout_run",
++  kind: "run",
++  text: "Run the EverOut list on desktop and paste what it finds",
++  choices: [],
++  more: "Open EverOut, filter to Jan 16 to 18, and list every event with its venue.",
++  asked_at: at(50),
++};
++/** Other chats' items: the quiet chat's pill counts them and the inbox groups them. */
++const ELSEWHERE: AeWaitingItem[] = [
++  {
++    ...VOTE_HERE,
++    id: "card_other_vote",
++    session_id: "conv_search",
++    session_title: "Drizzle search build",
++    session_stopped: true,
++    asked_at: at(12),
++  },
++  {
++    ...RUN_HERE,
++    id: "card_other_run",
++    session_id: "conv_collector",
++    session_title: "Drizzle collector",
++    asked_at: at(40),
++  },
++  {
++    ...OWNERS,
++    id: "step:conv_collector:s4",
++    text: "Answer the coverage cards",
++    session_id: "conv_collector",
++    session_title: "Drizzle collector",
++    step_id: "s4",
++    asked_at: at(90),
++  },
++];
++
+ /** The evening plan, its first reachable user step waiting on the budget card, plus notes. */
+ const PLAN_WITH_CARD = {
+   ...AE_PROGRESS_PLAN_SAMPLE,
+@@ -98,7 +155,12 @@ function Frame({ answer, questions, open, page = false }: FrameProps) {
+   useEffect(() => {
+     if (!open) return;
+     const timer = setTimeout(
+-      () => document.querySelector<HTMLElement>('[data-testid="ae-progress-track"]')?.click(),
++      () =>
++        document
++          .querySelector<HTMLElement>(
++            '[data-testid="ae-progress-track"], [data-testid="ae-your-move-pill"]',
++          )
++          ?.click(),
+       1200,
+     );
+     return () => clearTimeout(timer);
+@@ -175,3 +237,14 @@ export const PageOpen: Story = {
+   args: { page: true, open: true },
+   parameters: { layout: "fullscreen" },
+ };
++/** Choice tiles with what each does, the vote and desktop run cards below. */
++export const ChoiceTilesOpen: Story = {
++  args: { answer: null, questions: [BUDGET_DETAILED, VOTE_HERE, RUN_HERE], open: true },
++};
++/** A chat with nothing of its own: only the Your move pill for the other chats. */
++export const QuietChatPill: Story = { args: { answer: null, questions: ELSEWHERE } };
++/** The pill opens the tray at the inbox, grouped by chat, the stopped chat first. */
++export const QuietChatInbox: Story = {
++  args: { answer: null, questions: ELSEWHERE, open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
+diff --git a/web/src/components/aeProgress/AeQueuedAnswerChip.stories.tsx b/web/src/components/aeProgress/AeQueuedAnswerChip.stories.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..69937b2c7213c3a90c45c82b07f1f6850ccb5b00
+--- /dev/null
++++ b/web/src/components/aeProgress/AeQueuedAnswerChip.stories.tsx
+@@ -0,0 +1,52 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import type { Meta, StoryObj } from "@storybook/react-vite";
++import { useState } from "react";
++import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
++
++// The message queue with an answer waiting in it: the row names what it answers.
++
++const SESSION = "conv_chip_story";
++const VOTE: AeWaitingItem = {
++  id: "card_nav_vote",
++  kind: "vote",
++  text: "Holiday navigation? Two layouts on the page.",
++  choices: [],
++  pictures: [],
++  session_id: SESSION,
++  session_title: "Drizzle search build",
++  asked_at: 1,
++  url: `/c/${SESSION}`,
++  tag: "holiday-nav",
++};
++
++function Frame() {
++  const [client] = useState(() => {
++    const made = new QueryClient();
++    made.setQueryData(AE_WAITING_QUERY_KEY, { items: [VOTE], counts: {}, total: 1, degraded: [] });
++    return made;
++  });
++  return (
++    <QueryClientProvider client={client}>
++      <div className="flex min-h-48 w-[min(680px,100vw-2rem)] items-end rounded-2xl bg-muted/30 px-4 pb-8">
++        <QueuedMessagesStrip
++          messages={[
++            { queueId: "q_1", conversationId: SESSION, text: "Run the focused frontend test." },
++            {
++              queueId: "q_2",
++              conversationId: SESSION,
++              text: "Two rows (1B), keep the search on top (2A). [vote holiday-nav]",
++            },
++          ]}
++          onDelete={() => undefined}
++          onEdit={() => undefined}
++          widthClassName="max-w-[620px]"
++        />
++      </div>
++    </QueryClientProvider>
++  );
++}
++
++const meta = { title: "AE/Queued answer chip", component: Frame } satisfies Meta<typeof Frame>;
++export default meta;
++export const AnswerInQueue: StoryObj<typeof meta> = {};
+diff --git a/web/src/components/aeProgress/AeQueuedAnswerChip.test.tsx b/web/src/components/aeProgress/AeQueuedAnswerChip.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5e6e563a9ba0f71d9f8c3817e768e2bb58b8f60
+--- /dev/null
++++ b/web/src/components/aeProgress/AeQueuedAnswerChip.test.tsx
+@@ -0,0 +1,66 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { AeQueuedText } from "./AeQueuedAnswerChip";
++import { AeYourMovePill } from "./AeYourMovePill";
++
++const VOTE: AeWaitingItem = {
++  id: "card_nav",
++  kind: "vote",
++  text: "Holiday navigation? Two layouts.",
++  choices: [],
++  pictures: [],
++  session_id: "conv_a",
++  session_title: "Drizzle search build",
++  asked_at: 1,
++  url: "/c/conv_a",
++  tag: "holiday-nav",
++};
++
++function renderText(text: string, requiresRetry = false) {
++  const client = new QueryClient();
++  client.setQueryData(AE_WAITING_QUERY_KEY, { items: [VOTE], counts: {}, total: 1, degraded: [] });
++  return render(
++    <QueryClientProvider client={client}>
++      <AeQueuedText message={{ queueId: "q_1", conversationId: "conv_a", text, requiresRetry }} />
++    </QueryClientProvider>,
++  );
++}
++
++afterEach(cleanup);
++
++describe("the queue's answer chip", () => {
++  it("names the item a queued line answers and hides its marker", () => {
++    renderText("Two rows (1B). [vote holiday-nav]");
++    expect(screen.getByTestId("queued-message-answers")).toHaveTextContent(
++      "answers: Holiday navigation vote",
++    );
++    expect(screen.getByText("Two rows (1B).")).toBeTruthy();
++  });
++
++  it("shows no chip for a plain line or a failed send", () => {
++    renderText("just a note");
++    expect(screen.queryByTestId("queued-message-answers")).toBeNull();
++    cleanup();
++    renderText("Two rows. [vote holiday-nav]", true);
++    expect(screen.queryByTestId("queued-message-answers")).toBeNull();
++  });
++});
++
++describe("the Your move pill", () => {
++  it("counts the waiting items and hides at zero", () => {
++    const onClick = vi.fn();
++    const { rerender } = render(<AeYourMovePill count={3} open={false} onClick={onClick} />);
++    const pill = screen.getByTestId("ae-your-move-pill");
++    expect(pill).toHaveTextContent(/^Your move · 3$/);
++    expect(pill).toHaveAttribute("aria-expanded", "false");
++    fireEvent.click(pill);
++    expect(onClick).toHaveBeenCalledTimes(1);
++    rerender(<AeYourMovePill count={0} open={false} onClick={onClick} />);
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeQueuedAnswerChip.tsx b/web/src/components/aeProgress/AeQueuedAnswerChip.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..441e63212beadfd368edeea900b0c95d9f51b72e
+--- /dev/null
++++ b/web/src/components/aeProgress/AeQueuedAnswerChip.tsx
+@@ -0,0 +1,55 @@
++// A queued message that carries an open item's marker answers it: the queue row shows
++// "answers: <name>" and the marker itself is left out of the preview (omnigent-ae, 2026-12-10).
++// A failed send (`requiresRetry`) never counts.
++
++import { QueryClientContext } from "@tanstack/react-query";
++import { useContext } from "react";
++import { aeAnswerName, aeQueuedAnswers, aeStripMarkers } from "@/lib/aeWaitingActions";
++import { useAeWaitingList } from "@/lib/aeWaitingCards";
++import type { QueuedMessage } from "@/store/chatStore";
++
++/** The item a queued message answers, from the shared waiting list; null when none. */
++export function useAeQueuedAnswer(message: QueuedMessage) {
++  return aeQueuedAnswers(message, useAeWaitingList().data?.items);
++}
++
++const TEXT = "min-w-0 max-w-full truncate";
++
++/** A queued message's words and, when it answers an open item, its chip. */
++export function AeQueuedText({ message }: { message: QueuedMessage }) {
++  // The strip also renders where no query client is mounted (its own tests and stories).
++  if (!useContext(QueryClientContext)) {
++    return message.text.trim() ? (
++      <span className={TEXT} title={message.text}>
++        {message.text}
++      </span>
++    ) : null;
++  }
++  return <WithAnswer message={message} />;
++}
++
++function WithAnswer({ message }: { message: QueuedMessage }) {
++  const item = useAeQueuedAnswer(message);
++  const words = item ? aeStripMarkers(message.text) : message.text;
++  return (
++    <>
++      {words.trim() && (
++        <span className={TEXT} title={message.text}>
++          {words}
++        </span>
++      )}
++      {item && <AnswerChip name={aeAnswerName(item)} />}
++    </>
++  );
++}
++
++function AnswerChip({ name }: { name: string }) {
++  return (
++    <span
++      className="shrink-0 rounded-full border border-blue-500 px-2 text-[11.5px] whitespace-nowrap text-blue-600 dark:border-[#60a5fa] dark:text-[#93c5fd]"
++      data-testid="queued-message-answers"
++    >
++      answers: {name}
++    </span>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..199a3aaee666b7f90b1f455c79ad4ea24c8134e9
+--- /dev/null
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -0,0 +1,279 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++const navigateMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/routing", () => ({
++  useNavigate: () => navigateMock,
++  Link: ({ to, children, ...rest }: { to: string; children: React.ReactNode }) => (
++    <a href={to} {...rest}>
++      {children}
++    </a>
++  ),
++}));
++const copyMock = vi.hoisted(() => vi.fn(async () => {}));
++vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
++// The chat's queue: every line the inbox hands a chat lands here.
++const chat = vi.hoisted(() => ({
++  queuedMessages: [] as { conversationId: string; text: string; requiresRetry?: boolean }[],
++  enqueued: [] as { sessionId: string; text: string }[],
++}));
++vi.mock("@/store/chatStore", () => {
++  const state = {
++    get queuedMessages() {
++      return chat.queuedMessages;
++    },
++    enqueueFor: (sessionId: string, text: string) => chat.enqueued.push({ sessionId, text }),
++  };
++  const useChatStore = Object.assign((select: (s: typeof state) => unknown) => select(state), {
++    getState: () => state,
++  });
++  return { useChatStore };
++});
++
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { aeInboxGroups, aeInboxItems, aeResetRowMarks } from "@/lib/aeWaitingInbox";
++import { AeWaitingInbox } from "./AeWaitingInbox";
++
++const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
++  id: "card_x",
++  kind: "decide",
++  text: "Add the top 6 missing venues?",
++  choices: ["Add top 6", "Hold"],
++  choice_details: ["Reads these 6 tonight", ""],
++  pictures: [],
++  session_id: "conv_a",
++  session_title: "Drizzle search build",
++  asked_at: 0,
++  url: "/c/conv_a?message=m1",
++  ...over,
++});
++const VOTE = item({
++  id: "card_vote",
++  kind: "vote",
++  text: "Reid votes on holiday navigation",
++  choices: [],
++  page: "/home/u/pages/nav.html",
++  tag: "holiday-nav",
++  session_stopped: true,
++});
++const RUN = item({
++  id: "card_run",
++  kind: "run",
++  text: "Run the desktop prompt and paste the EverOut list",
++  choices: [],
++  more: "Open EverOut and list Jan 16",
++  session_id: "conv_b",
++  session_title: "Drizzle collector",
++});
++const STEP = item({
++  id: "step:conv_b:s4",
++  kind: "task",
++  text: "Reid answers coverage cards",
++  choices: [],
++  session_id: "conv_b",
++  session_title: "Drizzle collector",
++  step_id: "s4",
++});
++
++function respond(body: unknown, status = 200) {
++  return { ok: status < 300, status, json: async () => body } as Response;
++}
++
++const posts = () =>
++  fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body ?? "{}"))]);
++
++function renderInbox(items: AeWaitingItem[], sessionId: string | null = "conv_x") {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={client}>
++      <AeWaitingInbox items={items} sessionId={sessionId} nowMs={0} />
++    </QueryClientProvider>,
++  );
++}
++const row = (id: string) =>
++  screen.getAllByTestId("ae-progress-move").find((el) => el.dataset.item === id)!;
++
++beforeEach(() => {
++  aeResetRowMarks();
++  chat.queuedMessages = [];
++  chat.enqueued.length = 0;
++  navigateMock.mockReset();
++  copyMock.mockClear();
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async (url: string) =>
++    respond({ ok: true, message: `line for ${url}` }),
++  );
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++});
++
++describe("the inbox", () => {
++  it("groups by chat, stopped chats first with a red mark, under one count", () => {
++    renderInbox([RUN, STEP, VOTE, item({})]);
++    expect(screen.getByRole("heading")).toHaveTextContent("Your move · 4 across 2 chats");
++    const groups = screen.getAllByTestId("ae-inbox-group");
++    expect(groups[0]).toHaveAttribute("data-stopped");
++    expect(groups[0]).toHaveTextContent(/Drizzle search build\s*stopped on you/);
++    expect(groups[1]).toHaveTextContent("Drizzle collector");
++    expect(groups[1]).not.toHaveAttribute("data-stopped");
++  });
++
++  it("gives each kind its own buttons", () => {
++    renderInbox([VOTE, RUN, STEP, item({})]);
++    const vote = within(row("card_vote"));
++    expect(vote.getByTestId("ae-kind-tag")).toHaveTextContent("VOTE");
++    expect(vote.getByText("Open page")).toBeTruthy();
++    expect(vote.getByText("Paste vote line")).toBeTruthy();
++    const run = within(row("card_run"));
++    expect(run.getByTestId("ae-kind-tag")).toHaveTextContent("DESKTOP");
++    fireEvent.click(run.getByText("Copy prompt"));
++    expect(copyMock).toHaveBeenCalledWith("Open EverOut and list Jan 16");
++    expect(within(row("step:conv_b:s4")).getByText("Done")).toBeTruthy();
++    const decide = within(row("card_x")).getByTestId("ae-row-choice");
++    expect(decide).toHaveTextContent("Add top 6");
++    expect(decide).toHaveAttribute("title", "Reads these 6 tonight");
++    fireEvent.click(vote.getByText("Open page"));
++    expect(navigateMock).toHaveBeenCalledWith(
++      `/c/conv_a?file=${encodeURIComponent("/home/u/pages/nav.html")}`,
++    );
++  });
++
++  it("sends a desktop run's results through the answer route and the chat's queue", async () => {
++    renderInbox([RUN]);
++    fireEvent.click(within(row("card_run")).getByText("Paste results"));
++    fireEvent.change(screen.getByLabelText("Results"), { target: { value: "31 missing" } });
++    fireEvent.click(screen.getByText("Send results"));
++    await waitFor(() =>
++      expect(within(row("card_run")).getByTestId("ae-row-tick")).toHaveTextContent(
++        "Results sent, chat reads them next",
++      ),
++    );
++    expect(posts()).toEqual([
++      ["/v1/ae/cards/card_run/answer", { answer: "31 missing", deliver: "client" }],
++    ]);
++    expect(chat.enqueued).toEqual([
++      { sessionId: "conv_b", text: "line for /v1/ae/cards/card_run/answer" },
++    ]);
++  });
++
++  it("marks a plain step done with no route: its line goes to the queue", async () => {
++    renderInbox([STEP]);
++    fireEvent.click(within(row("step:conv_b:s4")).getByText("Paste results"));
++    fireEvent.click(screen.getByText("Done, nothing to paste"));
++    await waitFor(() =>
++      expect(chat.enqueued).toEqual([
++        { sessionId: "conv_b", text: "Done: Reid answers coverage cards. [step s4]" },
++      ]),
++    );
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("ticks a row whose answer waits in the queue, but never for a failed send", () => {
++    chat.queuedMessages = [
++      { conversationId: "conv_a", text: "hi" },
++      { conversationId: "conv_a", text: "Two rows. [vote holiday-nav]" },
++    ];
++    const { unmount } = renderInbox([VOTE]);
++    expect(within(row("card_vote")).getByTestId("ae-row-tick")).toHaveTextContent(
++      "✓ Answered, in your queue (2nd)",
++    );
++    unmount();
++    chat.queuedMessages = [
++      { conversationId: "conv_a", text: "Two rows. [vote holiday-nav]", requiresRetry: true },
++    ];
++    renderInbox([VOTE]);
++    expect(within(row("card_vote")).queryByTestId("ae-row-tick")).toBeNull();
++  });
++
++  it("keeps a delivered answer ticked from the server's answered_pending", () => {
++    renderInbox([{ ...VOTE, answered_pending: true }]);
++    expect(within(row("card_vote")).getByTestId("ae-row-tick")).toHaveTextContent(
++      "Answered, the chat reads it next",
++    );
++  });
++});
++
++describe("clearing a row", () => {
++  it("opens the reason chips as a labelled group, and Keep closes them", () => {
++    renderInbox([STEP]);
++    fireEvent.click(screen.getByRole("button", { name: "Clear: Reid answers coverage cards" }));
++    const group = screen.getByRole("group", { name: /Why clear it\?/ });
++    expect(
++      within(group)
++        .getAllByRole("button")
++        .map((b) => b.textContent),
++    ).toEqual(["Already done", "Not needed", "Ask was wrong", "Keep"]);
++    fireEvent.click(within(group).getByText("Keep"));
++    expect(screen.queryByRole("group")).toBeNull();
++  });
++
++  it("hides the row with an Undo toast, and sends the clear after 8 seconds", async () => {
++    vi.useFakeTimers();
++    renderInbox([STEP, VOTE]);
++    fireEvent.click(within(row("step:conv_b:s4")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Already done"));
++    expect(screen.queryByText("Reid answers coverage cards")).toBeNull();
++    expect(screen.getByRole("status")).toHaveTextContent(
++      "Cleared as already done; the chat is told",
++    );
++    await act(async () => vi.advanceTimersByTimeAsync(7_900));
++    expect(fetchMock).not.toHaveBeenCalled();
++    await act(async () => vi.advanceTimersByTimeAsync(200));
++    expect(posts()).toEqual([
++      ["/v1/ae/steps/dismiss", { session_id: "conv_b", step_id: "s4", reason: "already_done" }],
++    ]);
++    await act(async () => {});
++    expect(chat.enqueued).toEqual([{ sessionId: "conv_b", text: "line for /v1/ae/steps/dismiss" }]);
++    expect(screen.queryByRole("status")).toBeNull();
++  });
++
++  it("Undo brings the row back and sends nothing", async () => {
++    vi.useFakeTimers();
++    renderInbox([VOTE]);
++    fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Not needed"));
++    fireEvent.click(screen.getByText("Undo"));
++    expect(row("card_vote")).toBeTruthy();
++    await act(async () => vi.advanceTimersByTimeAsync(10_000));
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("sends a clear at once when the box closes or the page hides", async () => {
++    const first = renderInbox([VOTE]);
++    fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Ask was wrong"));
++    first.unmount();
++    expect(posts()).toEqual([["/v1/ae/cards/card_vote/dismiss", { reason: "wrong_ask" }]]);
++    fetchMock.mockClear();
++    aeResetRowMarks();
++    renderInbox([RUN]);
++    fireEvent.click(within(row("card_run")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Not needed"));
++    window.dispatchEvent(new Event("pagehide"));
++    expect(posts()).toEqual([["/v1/ae/cards/card_run/dismiss", { reason: "not_needed" }]]);
++  });
++});
++
++describe("what the inbox lists", () => {
++  it("leaves out this chat's question cards and merges, and keeps every other chat's", () => {
++    const own = item({ id: "card_own", session_id: "conv_x" });
++    const merge = item({ id: "merge:o/r#3", kind: "merge", session_id: "conv_x" });
++    const listed = aeInboxItems([own, merge, VOTE, RUN], null, "conv_x").map((i) => i.id);
++    expect(listed).toEqual(["card_vote", "card_run"]);
++  });
++
++  it("puts this chat right after the stopped ones", () => {
++    const mine = item({ id: "step:conv_x:s1", session_id: "conv_x", kind: "task" });
++    const groups = aeInboxGroups([RUN, mine, VOTE], "conv_x");
++    expect(groups.map((g) => [g.title, g.stopped])).toEqual([
++      ["Drizzle search build", true],
++      ["This chat", false],
++      ["Drizzle collector", false],
++    ]);
++  });
++});
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..79cd1e45ed06fb73167cf11d2a9508e5537521bd
+--- /dev/null
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -0,0 +1,646 @@
++// Everything waiting on the user, as one list of rows (omnigent-ae, 2026-12-10). The same row
++// draws in the tray's Your move box for every chat: a kind tag, the buttons that fit its kind
++// (Open page and Paste vote line on a vote, Copy prompt and Paste results on a desktop run, the
++// first choice on a decision, Done on a task), x to clear it with a reason, and Jump. Every line
++// the chat must read goes through the chat's own queue (`aeDeliver`).
++
++import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
++import { useQueryClient } from "@tanstack/react-query";
++import { useEffect, useId, useRef, useState } from "react";
++import { showToast } from "@/components/ui/toast";
++import { aeClock } from "@/lib/aeProgress";
++import {
++  AE_DISMISS_REASONS,
++  AE_UNDO_MS,
++  type AeDismissReason,
++  aeClearedText,
++  aeOrdinal,
++  aeQueuedPosition,
++  dismissAeItem,
++} from "@/lib/aeWaitingActions";
++import {
++  AE_WAITING_QUERY_KEY,
++  AeCardAnswerError,
++  type AeWaitingItem,
++  aeWaitingKindLabel,
++} from "@/lib/aeWaitingCards";
++import {
++  type AeInboxGroup,
++  aeAnswerItem,
++  aeDeliver,
++  aeForgetGoneRows,
++  aeInboxGroups,
++  aeInboxTitle,
++  aeMarkRow,
++  aeRowMark,
++  useAeRowMarks,
++} from "@/lib/aeWaitingInbox";
++import { copyText } from "@/lib/clipboard";
++import { Link, useNavigate } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
++
++const AMBER = "text-amber-700 dark:text-[#e8a23a]";
++const SMALL_BTN =
++  "inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[7px] border border-border bg-foreground/5 px-[9px] py-px text-[12.5px] font-semibold text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++const PRIMARY_BTN =
++  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
++const QUIET_BTN =
++  "bg-transparent font-medium text-muted-foreground dark:bg-transparent dark:text-[#c9ccd4]";
++const JUMP =
++  "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none";
++
++
++export function AeKindTag({ kind, className }: { kind: string; className?: string }) {
++  return (
++    <span
++      className={cn(
++        "inline-block shrink-0 rounded-[4px] border px-[5px] text-[10px] leading-[15px] font-bold tracking-[0.06em]",
++        AE_KIND_TONE[kind] ?? AE_KIND_TONE_AMBER,
++        className,
++      )}
++      data-testid="ae-kind-tag"
++    >
++      {aeWaitingKindLabel(kind)}
++    </span>
++  );
++}
++
++export type Box = "vote" | "results" | null;
++
++/** The buttons a row's kind takes, before its x and Jump. */
++function KindButtons({
++  item,
++  busy,
++  onAnswer,
++  onBox,
++}: {
++  item: AeWaitingItem;
++  busy: boolean;
++  onAnswer: (text: string) => void;
++  onBox: (box: Box) => void;
++}) {
++  const navigate = useNavigate();
++  const [copied, setCopied] = useState(false);
++  const isStep = item.id.startsWith("step:");
++  if (item.kind === "merge" || item.kind === "stopped") return null;
++  if (item.kind === "vote") {
++    return (
++      <span className="inline-flex flex-wrap gap-[5px]">
++        {item.page && item.session_id && (
++          <button
++            type="button"
++            className={SMALL_BTN}
++            onClick={() =>
++              navigate(
++                `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
++              )
++            }
++            data-testid="ae-row-open-page"
++          >
++            Open page
++          </button>
++        )}
++        <button
++          type="button"
++          className={SMALL_BTN}
++          disabled={busy}
++          onClick={() => onBox("vote")}
++          data-testid="ae-row-paste-vote"
++        >
++          Paste vote line
++        </button>
++      </span>
++    );
++  }
++  if (item.kind === "run") {
++    return (
++      <span className="inline-flex flex-wrap gap-[5px]">
++        {item.more && (
++          <button
++            type="button"
++            className={SMALL_BTN}
++            onClick={() =>
++              void copyText(item.more!).then(
++                () => setCopied(true),
++                () => showToast("Could not copy the prompt; open the chat and copy it there."),
++              )
++            }
++            data-testid="ae-row-copy-prompt"
++          >
++            {copied ? "Copied" : "Copy prompt"}
++          </button>
++        )}
++        <button
++          type="button"
++          className={SMALL_BTN}
++          disabled={busy}
++          onClick={() => onBox("results")}
++          data-testid="ae-row-paste-results"
++        >
++          Paste results
++        </button>
++      </span>
++    );
++  }
++  if (isStep) {
++    return (
++      <span className="inline-flex flex-wrap gap-[5px]">
++        <button
++          type="button"
++          className={SMALL_BTN}
++          disabled={busy}
++          onClick={() => onAnswer("Done")}
++          data-testid="ae-row-done"
++        >
++          Done
++        </button>
++        <button
++          type="button"
++          className={SMALL_BTN}
++          disabled={busy}
++          onClick={() => onBox("results")}
++          data-testid="ae-row-paste-results"
++        >
++          Paste results
++        </button>
++      </span>
++    );
++  }
++  if (item.kind === "look" || item.choices.length === 0) {
++    if (item.kind === "task") {
++      return (
++        <button
++          type="button"
++          className={SMALL_BTN}
++          disabled={busy}
++          onClick={() => onAnswer("Done")}
++          data-testid="ae-row-done"
++        >
++          Done
++        </button>
++      );
++    }
++    return (
++      <button
++        type="button"
++        className={SMALL_BTN}
++        onClick={() => navigate(item.url)}
++        data-testid="ae-row-open"
++      >
++        {item.kind === "look" ? "Open" : "Answer"}
++      </button>
++    );
++  }
++  const first = item.choices[0];
++  return (
++    <button
++      type="button"
++      className={cn(SMALL_BTN, PRIMARY_BTN, "max-w-[14rem] truncate")}
++      disabled={busy}
++      title={item.choice_details?.[0] || first}
++      onClick={() => onAnswer(first)}
++      data-testid="ae-row-choice"
++    >
++      {first}
++    </button>
++  );
++}
++
++/** The paste box under a row or a card: a vote line, or a desktop run's results. */
++export function AePasteBox({
++  box,
++  busy,
++  onSend,
++  onClose,
++}: {
++  box: Exclude<Box, null>;
++  busy: boolean;
++  onSend: (text: string) => void;
++  onClose: () => void;
++}) {
++  const [text, setText] = useState("");
++  const ref = useRef<HTMLTextAreaElement>(null);
++  useEffect(() => ref.current?.focus(), []);
++  const vote = box === "vote";
++  return (
++    <div className="grid basis-full gap-1.5 pt-1" data-testid="ae-row-box">
++      <textarea
++        ref={ref}
++        value={text}
++        rows={vote ? 2 : 4}
++        aria-label={vote ? "Vote line" : "Results"}
++        placeholder={vote ? "Paste the line the vote page copied…" : "Paste the results…"}
++        className="w-full resize-y rounded-lg border border-input bg-black/[0.04] px-2.5 py-1.5 font-mono text-[12.5px] leading-snug text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#6b6f7a] dark:bg-black/[0.22]"
++        onChange={(event) => setText(event.target.value)}
++        onKeyDown={(event) => {
++          if (event.key === "Escape") onClose();
++        }}
++      />
++      <div className="flex items-center justify-end gap-1.5">
++        {vote ? (
++          <button type="button" className={cn(SMALL_BTN, QUIET_BTN)} onClick={onClose}>
++            Cancel
++          </button>
++        ) : (
++          <button
++            type="button"
++            className={cn(SMALL_BTN, QUIET_BTN)}
++            disabled={busy}
++            onClick={() => onSend("Done")}
++            data-testid="ae-row-nothing"
++          >
++            Done, nothing to paste
++          </button>
++        )}
++        <button
++          type="button"
++          className={cn(SMALL_BTN, PRIMARY_BTN)}
++          disabled={busy || !text.trim()}
++          onClick={() => onSend(text.trim())}
++          data-testid="ae-row-send"
++        >
++          {vote ? "Send vote" : "Send results"}
++        </button>
++      </div>
++    </div>
++  );
++}
++
++/** The x's reason chips: picking one is the confirm. */
++function ReasonChips({
++  item,
++  onPick,
++  onKeep,
++}: {
++  item: AeWaitingItem;
++  onPick: (reason: AeDismissReason) => void;
++  onKeep: () => void;
++}) {
++  const labelId = useId();
++  const first = useRef<HTMLButtonElement>(null);
++  useEffect(() => first.current?.focus(), []);
++  return (
++    <div
++      role="group"
++      aria-labelledby={labelId}
++      className="flex basis-full flex-wrap items-center gap-1.5 rounded-lg bg-black/[0.05] px-[9px] py-1 text-[13px] dark:bg-black/[0.18]"
++      data-testid="ae-row-reasons"
++      onKeyDown={(event) => {
++        if (event.key === "Escape") onKeep();
++      }}
++    >
++      <span id={labelId} className="min-w-[8rem] flex-1 text-foreground/80">
++        Why clear it?<span className="sr-only"> {item.text}</span>
++      </span>
++      {AE_DISMISS_REASONS.map(({ reason, label }, index) => (
++        <button
++          key={reason}
++          ref={index === 0 ? first : undefined}
++          type="button"
++          className="cursor-pointer rounded-full border border-border px-2.5 py-px text-[12.5px] whitespace-nowrap text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:border-[#6b6f7a]"
++          onClick={() => onPick(reason)}
++          data-testid="ae-row-reason"
++        >
++          {label}
++        </button>
++      ))}
++      <button
++        type="button"
++        className={cn(SMALL_BTN, QUIET_BTN)}
++        onClick={onKeep}
++        data-testid="ae-row-keep"
++      >
++        Keep
++      </button>
++    </div>
++  );
++}
++
++/** One waiting item: tag, words, kind buttons, x, time and Jump; tight, about 4 px a side. */
++export function AeWaitingRow({
++  item,
++  queuedAt,
++  nowMs,
++  onClear,
++}: {
++  item: AeWaitingItem;
++  /** Where its answer sits in the chat's queue, 1-based; null when none waits there. */
++  queuedAt: number | null;
++  nowMs: number;
++  /** Clear it with a reason (the inbox holds it for Undo). */
++  onClear: (reason: AeDismissReason) => void;
++}) {
++  const queryClient = useQueryClient();
++  useAeRowMarks();
++  const mark = aeRowMark(item.id);
++  const [box, setBox] = useState<Box>(null);
++  const [asking, setAsking] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const clearable = item.kind !== "merge" && item.kind !== "stopped";
++  const sent = mark && "sent" in mark ? mark.sent : null;
++  const tick = queuedAt
++    ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
++    : sent
++      ? sent
++      : item.answered_pending
++        ? "Answered, the chat reads it next"
++        : null;
++  const answer = (text: string) => {
++    if (busy) return;
++    setBusy(true);
++    aeAnswerItem(item, text)
++      .then(() => {
++        setBox(null);
++        aeMarkRow(
++          item.id,
++          { sent: item.kind === "run" || text.length > 40 ? "Results sent, chat reads them next" : "Sent, the chat reads it next" },
++        );
++        void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++      })
++      .catch((error: unknown) => {
++        if (error instanceof AeCardAnswerError && error.answered) {
++          void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++          return;
++        }
++        showToast(error instanceof Error ? error.message : "Could not send it; try again.");
++      })
++      .finally(() => setBusy(false));
++  };
++  const when = item.asked_at ? aeClock(item.asked_at, undefined, nowMs) : "";
++  return (
++    <li
++      className={cn(
++        "flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/60 py-1 text-[13px] first:border-t-0 dark:border-white/[0.07]",
++        tick && "opacity-60",
++      )}
++      data-testid="ae-progress-move"
++      data-item={item.id}
++      data-kind={item.kind}
++    >
++      <span
++        className={cn(
++          "min-w-[8rem] flex-1 truncate text-foreground dark:text-[#ecebef]",
++          tick && "line-through decoration-foreground/35",
++        )}
++        title={item.text}
++      >
++        <AeKindTag kind={item.kind} className="mr-1.5 align-[1px]" />
++        {item.text}
++      </span>
++      {tick ? (
++        <span
++          className={cn("text-[12.5px] whitespace-nowrap", sent && !queuedAt ? "text-emerald-600 dark:text-emerald-400" : AMBER)}
++          data-testid="ae-row-tick"
++        >
++          ✓ {tick}
++        </span>
++      ) : (
++        <>
++          {!asking && (
++            <KindButtons item={item} busy={busy} onAnswer={answer} onBox={setBox} />
++          )}
++          {clearable && !asking && (
++            <button
++              type="button"
++              aria-label={`Clear: ${item.text}`}
++              aria-expanded={false}
++              className="shrink-0 cursor-pointer rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
++              onClick={() => {
++                setBox(null);
++                setAsking(true);
++              }}
++              data-testid="ae-row-x"
++            >
++              ×
++            </button>
++          )}
++          {when && (
++            <span className={cn("text-[13px] whitespace-nowrap", AMBER)}>since {when}</span>
++          )}
++          {!asking && item.url && <RowJump item={item} />}
++          {asking && (
++            <ReasonChips
++              item={item}
++              onPick={(reason) => {
++                setAsking(false);
++                onClear(reason);
++              }}
++              onKeep={() => setAsking(false)}
++            />
++          )}
++          {box && !asking && (
++            <AePasteBox box={box} busy={busy} onSend={answer} onClose={() => setBox(null)} />
++          )}
++        </>
++      )}
++    </li>
++  );
++}
++
++/** Jump: a chat link in the app, a pull request in a new tab. */
++function RowJump({ item }: { item: AeWaitingItem }) {
++  const external = /^https?:/.test(item.url);
++  return (
++    <Link
++      to={item.url}
++      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
++      aria-label={`Jump: ${item.text}`}
++      className={JUMP}
++      data-testid="ae-progress-move-jump"
++    >
++      Jump ›
++    </Link>
++  );
++}
++
++interface PendingClear {
++  item: AeWaitingItem;
++  reason: AeDismissReason;
++  timer: number;
++}
++
++/** Send a clear now: the server records it and hands back the line for the chat. */
++function sendClear({ item, reason }: { item: AeWaitingItem; reason: AeDismissReason }) {
++  const post = dismissAeItem(item, reason);
++  if (!post || !item.session_id) return;
++  const sessionId = item.session_id;
++  void post.then(
++    (line) => aeDeliver(sessionId, line),
++    (error: unknown) => {
++      if (error instanceof AeCardAnswerError && error.answered) return;
++      aeMarkRow(item.id, null);
++      showToast(error instanceof Error ? error.message : "Could not clear it; try again.");
++    },
++  );
++}
++
++/**
++ * The inbox: every waiting item by chat, stopped chats first with a red mark. A clear hides its
++ * row and shows a toast with Undo for 8 seconds, then is sent; leaving the page or closing the
++ * box sends it at once.
++ */
++export function AeWaitingInbox({
++  items,
++  sessionId,
++  nowMs,
++}: {
++  items: readonly AeWaitingItem[];
++  sessionId?: string | null;
++  nowMs: number;
++}) {
++  const queryClient = useQueryClient();
++  const queued = useChatStore((s) => s.queuedMessages);
++  useAeRowMarks();
++  const [pending, setPending] = useState<PendingClear | null>(null);
++  const pendingRef = useRef<PendingClear | null>(null);
++  pendingRef.current = pending;
++  const ids = new Set(items.map((item) => item.id));
++  const idsKey = [...ids].join("\n");
++  useEffect(() => {
++    aeForgetGoneRows(new Set(idsKey ? idsKey.split("\n") : []));
++  }, [idsKey]);
++  const commit = (clear: PendingClear | null) => {
++    if (!clear) return;
++    window.clearTimeout(clear.timer);
++    sendClear(clear);
++    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  };
++  const commitRef = useRef(commit);
++  commitRef.current = commit;
++  // Leaving the page or closing the box sends a clear still waiting on Undo.
++  useEffect(() => {
++    const flush = () => {
++      commitRef.current(pendingRef.current);
++      pendingRef.current = null;
++    };
++    window.addEventListener("pagehide", flush);
++    return () => {
++      window.removeEventListener("pagehide", flush);
++      flush();
++    };
++  }, []);
++  const visible = items.filter((item) => {
++    const mark = aeRowMark(item.id);
++    return !(mark && "cleared" in mark);
++  });
++  const groups = aeInboxGroups(visible, sessionId);
++  const clear = (item: AeWaitingItem, reason: AeDismissReason) => {
++    commit(pendingRef.current);
++    aeMarkRow(item.id, { cleared: true });
++    const next: PendingClear = {
++      item,
++      reason,
++      timer: window.setTimeout(() => {
++        if (pendingRef.current !== next) return;
++        commit(next);
++        pendingRef.current = null;
++        setPending(null);
++      }, AE_UNDO_MS),
++    };
++    pendingRef.current = next;
++    setPending(next);
++  };
++  const undo = () => {
++    const was = pendingRef.current;
++    if (!was) return;
++    window.clearTimeout(was.timer);
++    aeMarkRow(was.item.id, null);
++    pendingRef.current = null;
++    setPending(null);
++  };
++  if (visible.length === 0 && !pending) return null;
++  const many = groups.length > 1 || groups.some((g) => !g.current);
++  return (
++    <section
++      aria-label="Your move"
++      data-testid="ae-progress-your-move"
++      className="mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[6px] dark:border-[#e8a23a]/50 dark:bg-[#e8a23a]/[0.07]"
++    >
++      {visible.length > 0 && (
++        <h3
++          className={cn(
++            "mb-0.5 text-[11.5px] font-normal tracking-wider uppercase",
++            AMBER,
++          )}
++        >
++          {aeInboxTitle(visible.length, groups.length)}
++        </h3>
++      )}
++      {groups.map((group) => (
++        <Group
++          key={group.sessionId}
++          group={group}
++          heading={many}
++          queued={queued}
++          nowMs={nowMs}
++          onClear={clear}
++        />
++      ))}
++      {pending && (
++        <div
++          role="status"
++          className="mt-1.5 flex items-center gap-3 rounded-[9px] border border-border bg-background px-3 py-1.5 text-[13px] dark:border-[#4a4d57] dark:bg-[#1f2026]"
++          data-testid="ae-inbox-toast"
++        >
++          <span className="flex-1">{aeClearedText(pending.reason)}</span>
++          <button
++            type="button"
++            className="cursor-pointer font-semibold text-link hover:underline focus-visible:underline focus-visible:outline-none"
++            onClick={undo}
++            data-testid="ae-inbox-undo"
++          >
++            Undo
++          </button>
++        </div>
++      )}
++    </section>
++  );
++}
++
++function Group({
++  group,
++  heading,
++  queued,
++  nowMs,
++  onClear,
++}: {
++  group: AeInboxGroup;
++  heading: boolean;
++  queued: Parameters<typeof aeQueuedPosition>[1];
++  nowMs: number;
++  onClear: (item: AeWaitingItem, reason: AeDismissReason) => void;
++}) {
++  return (
++    <div data-testid="ae-inbox-group" data-stopped={group.stopped ? "" : undefined}>
++      {heading && (
++        <div className="mt-1.5 mb-px flex items-center gap-2 text-xs text-foreground/80 first:mt-0 dark:text-[#c9ccd4]">
++          <span
++            aria-hidden="true"
++            className={cn(
++              "inline-block size-2 shrink-0 rounded-full",
++              group.stopped ? "bg-red-500" : "bg-amber-500 dark:bg-[#e8a23a]",
++            )}
++          />
++          <b className="truncate font-semibold">{group.title}</b>
++          {group.stopped && (
++            <span className="text-[11.5px] whitespace-nowrap text-red-600 dark:text-red-400">
++              stopped on you
++            </span>
++          )}
++        </div>
++      )}
++      <ul>
++        {group.items.map((item) => (
++          <AeWaitingRow
++            key={item.id}
++            item={item}
++            queuedAt={aeQueuedPosition(item, queued)}
++            nowMs={nowMs}
++            onClear={(reason) => onClear(item, reason)}
++          />
++        ))}
++      </ul>
++    </div>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeYourMovePill.tsx b/web/src/components/aeProgress/AeYourMovePill.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..06b6912e4768335e2665c943649cd070d90afa86
+--- /dev/null
++++ b/web/src/components/aeProgress/AeYourMovePill.tsx
+@@ -0,0 +1,38 @@
++// A chat with nothing waiting of its own shows only this pill when other chats wait on the user
++// (omnigent-ae, 2026-12-10): "Your move · N" with a chevron, opening the tray at the inbox.
++
++import { forwardRef } from "react";
++import { AE_ICON_CHEVRON_DOWN } from "@/lib/aeAgentsIcons";
++import { AE_ICON_CHEVRON_UP } from "@/lib/aeActionDockIcons";
++import { AE_PROGRESS_WARN_TEXT, aeYourMoveTitle } from "@/lib/aeProgress";
++import { AeTablerSvg } from "@/lib/aeTablerIcon";
++import { cn } from "@/lib/utils";
++
++export const AeYourMovePill = forwardRef<
++  HTMLButtonElement,
++  { count: number; open: boolean; controls?: string; onClick: () => void }
++>(function AeYourMovePill({ count, open, controls, onClick }, ref) {
++  if (count <= 0) return null;
++  return (
++    <span className="order-first flex min-w-0 flex-1 items-center">
++      <button
++        ref={ref}
++        type="button"
++        aria-expanded={open}
++        aria-controls={controls}
++        onClick={onClick}
++        className={cn(
++          "inline-flex h-6 min-w-0 shrink cursor-pointer items-center gap-1 rounded-full border border-warning pr-1 pl-2 text-[13px] leading-none font-semibold whitespace-nowrap outline-hidden hover:bg-warning/10 focus-visible:ring-2 focus-visible:ring-ring",
++          AE_PROGRESS_WARN_TEXT,
++        )}
++        data-testid="ae-your-move-pill"
++      >
++        <span className="truncate">{aeYourMoveTitle(count)}</span>
++        <AeTablerSvg
++          node={open ? AE_ICON_CHEVRON_DOWN : AE_ICON_CHEVRON_UP}
++          className="size-3.5 shrink-0"
++        />
++      </button>
++    </span>
++  );
++});
+diff --git a/web/src/lib/aeQueueFlushStatus.test.ts b/web/src/lib/aeQueueFlushStatus.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b20b7204b3a62cd6b4aef2be2e320c569037bf2
+--- /dev/null
++++ b/web/src/lib/aeQueueFlushStatus.test.ts
+@@ -0,0 +1,42 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  AE_FLUSHABLE_STATUSES,
++  AE_STATUS_FRESH_MS,
++  aeFetchedStatus,
++  aeReadMissingStatuses,
++  aeResetFetchedStatuses,
++} from "@/lib/aeQueueFlushStatus";
++
++beforeEach(() => aeResetFetchedStatuses());
++
++describe("status reads for chats missing from the sidebar", () => {
++  it("takes a turn when idle, waiting or failed, never while running", () => {
++    expect([...AE_FLUSHABLE_STATUSES].sort()).toEqual(["failed", "idle", "waiting"]);
++    expect(AE_FLUSHABLE_STATUSES.has("running")).toBe(false);
++  });
++
++  it("reads each chat once, keeps it a few seconds, then flushes again", async () => {
++    const fetchStatus = vi.fn(async () => "idle");
++    const onRead = vi.fn();
++    aeReadMissingStatuses(["a", "a"], fetchStatus, onRead);
++    aeReadMissingStatuses(["a"], fetchStatus, onRead);
++    await vi.waitFor(() => expect(onRead).toHaveBeenCalledTimes(1));
++    expect(fetchStatus).toHaveBeenCalledTimes(1);
++    expect(aeFetchedStatus("a")).toBe("idle");
++    expect(aeFetchedStatus("a", Date.now() + AE_STATUS_FRESH_MS + 1)).toBeUndefined();
++  });
++
++  it("remembers a failed read as unknown, without flushing", async () => {
++    const fetchStatus = vi.fn(async () => {
++      throw new Error("gone");
++    });
++    const onRead = vi.fn();
++    aeReadMissingStatuses(["b"], fetchStatus, onRead);
++    await vi.waitFor(() => expect(fetchStatus).toHaveBeenCalledTimes(1));
++    await Promise.resolve();
++    aeReadMissingStatuses(["b"], fetchStatus, onRead);
++    expect(fetchStatus).toHaveBeenCalledTimes(1);
++    expect(onRead).not.toHaveBeenCalled();
++    expect(aeFetchedStatus("b")).toBeUndefined();
++  });
++});
+diff --git a/web/src/lib/aeQueueFlushStatus.ts b/web/src/lib/aeQueueFlushStatus.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f186d62971f5eef73bc37653656454d20ee13a97
+--- /dev/null
++++ b/web/src/lib/aeQueueFlushStatus.ts
+@@ -0,0 +1,52 @@
++// The background queue flush reads each chat's status from the sidebar's cache. A chat the user
++// left that has scrolled out of the loaded pages has no row there, so a line queued for it from
++// the inbox would wait until the user opened it again (omnigent-ae, 2026-12-10). Such a chat's
++// status is read once here and kept a few seconds, then the flush runs again.
++
++/** Statuses the server takes a new turn in: a turn that ended or failed is not busy. */
++export const AE_FLUSHABLE_STATUSES: ReadonlySet<string> = new Set(["idle", "waiting", "failed"]);
++
++/** How long a status read here is trusted, and how long a failed read waits to retry. */
++export const AE_STATUS_FRESH_MS = 5_000;
++
++const read = new Map<string, { status: string | undefined; at: number }>();
++const reading = new Set<string>();
++
++/** A status read here within the last few seconds; undefined when none. */
++export function aeFetchedStatus(sessionId: string, now = Date.now()): string | undefined {
++  const hit = read.get(sessionId);
++  return hit && now - hit.at < AE_STATUS_FRESH_MS ? hit.status : undefined;
++}
++
++/**
++ * Read the status of each chat not read lately, at most one read per chat at a time; `onRead`
++ * runs after each successful read so the caller can flush again. A failed read is remembered
++ * as unknown for the same few seconds, so a dead chat cannot spin the flush.
++ */
++export function aeReadMissingStatuses(
++  sessionIds: Iterable<string>,
++  fetchStatus: (sessionId: string) => Promise<string>,
++  onRead: () => void,
++  now = Date.now(),
++): void {
++  for (const id of sessionIds) {
++    const hit = read.get(id);
++    if (reading.has(id) || (hit && now - hit.at < AE_STATUS_FRESH_MS)) continue;
++    reading.add(id);
++    void fetchStatus(id)
++      .then((status) => {
++        read.set(id, { status, at: Date.now() });
++        onRead();
++      })
++      .catch(() => {
++        read.set(id, { status: undefined, at: Date.now() });
++      })
++      .finally(() => reading.delete(id));
++  }
++}
++
++/** Test seam: forget every read. */
++export function aeResetFetchedStatuses(): void {
++  read.clear();
++  reading.clear();
++}
+diff --git a/web/src/lib/aeWaitingActions.test.ts b/web/src/lib/aeWaitingActions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f26fe46587850ad8b44239aef83ef88129a5fe4d
+--- /dev/null
++++ b/web/src/lib/aeWaitingActions.test.ts
+@@ -0,0 +1,143 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++import {
++  aeAnswerName,
++  aeClearedText,
++  aeItemMarkers,
++  aeMarkersIn,
++  aeOrdinal,
++  aeQueuedAnswers,
++  aeQueuedPosition,
++  aeStepDoneLine,
++  aeStripMarkers,
++  aeWithMarker,
++  answerAeCardForClient,
++  dismissAeItem,
++  explainAeCard,
++} from "@/lib/aeWaitingActions";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
++  id: "card_nav",
++  kind: "vote",
++  text: "Holiday navigation? Two layouts.",
++  choices: [],
++  pictures: [],
++  session_id: "conv_a",
++  session_title: "Drizzle search build",
++  asked_at: 1,
++  url: "/c/conv_a",
++  tag: "holiday-nav",
++  ...over,
++});
++const STEP = item({ id: "step:conv_a:s7", kind: "task", text: "Run the tests", tag: null });
++
++function respond(body: unknown, status = 200) {
++  return { ok: status < 300, status, json: async () => body } as Response;
++}
++
++beforeEach(() => fetchMock.mockReset());
++
++describe("markers", () => {
++  it("names a card by id, a vote also by tag, and a step by its own id", () => {
++    expect(aeItemMarkers(item({}))).toEqual([
++      { type: "card", value: "card_nav" },
++      { type: "vote", value: "holiday-nav" },
++    ]);
++    expect(aeItemMarkers(STEP)).toEqual([{ type: "step", value: "s7" }]);
++    expect(aeItemMarkers(item({ id: "merge:o/r#3", kind: "merge" }))).toEqual([]);
++  });
++
++  it("adds a marker once, finds and strips them", () => {
++    const line = aeWithMarker("Done: x.", { type: "step", value: "s7" });
++    expect(line).toBe("Done: x. [step s7]");
++    expect(aeWithMarker(line, { type: "step", value: "s7" })).toBe(line);
++    expect(aeMarkersIn("a [vote holiday-nav] b [card c1]")).toEqual([
++      { type: "vote", value: "holiday-nav" },
++      { type: "card", value: "c1" },
++    ]);
++    expect(aeStripMarkers("Two rows (1B). [vote holiday-nav]")).toBe("Two rows (1B).");
++  });
++
++  it("writes a step's Done line with what was pasted", () => {
++    expect(aeStepDoneLine(STEP)).toBe("Done: Run the tests. [step s7]");
++    expect(aeStepDoneLine(STEP, " 3 failed ")).toBe("Done: Run the tests. 3 failed [step s7]");
++  });
++});
++
++describe("the queue match", () => {
++  const queued = [
++    { conversationId: "conv_b", text: "other [vote holiday-nav]" },
++    { conversationId: "conv_a", text: "first" },
++    { conversationId: "conv_a", text: "Two rows (1B). [vote holiday-nav]" },
++  ];
++
++  it("places an item's answer in its own chat's queue", () => {
++    expect(aeQueuedPosition(item({}), queued)).toBe(2);
++    expect(aeQueuedAnswers(queued[2]!, [item({})])?.id).toBe("card_nav");
++    // Another chat's line with the same tag answers nothing here.
++    expect(aeQueuedAnswers(queued[0]!, [item({})])).toBeNull();
++  });
++
++  it("never ticks on a failed send", () => {
++    const failed = [{ conversationId: "conv_a", text: "x [card card_nav]", requiresRetry: true }];
++    expect(aeQueuedPosition(item({}), failed)).toBeNull();
++    expect(aeQueuedAnswers(failed[0]!, [item({})])).toBeNull();
++  });
++
++  it("names the item for the chip, and counts in words", () => {
++    expect(aeAnswerName(item({}))).toBe("Holiday navigation vote");
++    expect([1, 2, 3, 4, 11, 12, 13, 21, 22].map(aeOrdinal)).toEqual([
++      "1st",
++      "2nd",
++      "3rd",
++      "4th",
++      "11th",
++      "12th",
++      "13th",
++      "21st",
++      "22nd",
++    ]);
++    expect(aeClearedText("already_done")).toBe("Cleared as already done; the chat is told");
++  });
++});
++
++describe("the write routes", () => {
++  it("answers with deliver client and returns the line", async () => {
++    fetchMock.mockResolvedValue(respond({ ok: true, message: "Answer ... [card card_nav]" }));
++    await expect(answerAeCardForClient("card_nav", "1B")).resolves.toBe(
++      "Answer ... [card card_nav]",
++    );
++    const [url, init] = fetchMock.mock.calls[0]!;
++    expect(url).toBe("/v1/ae/cards/card_nav/answer");
++    expect(init.headers).toEqual({ "Content-Type": "application/json" });
++    expect(JSON.parse(init.body)).toEqual({ answer: "1B", deliver: "client" });
++  });
++
++  it("posts explain, card dismiss and step dismiss with their bodies", async () => {
++    fetchMock.mockResolvedValue(respond({ ok: true, message: "line" }));
++    await explainAeCard("card_nav");
++    await dismissAeItem(item({}), "not_needed");
++    await dismissAeItem(STEP, "wrong_ask");
++    expect(fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
++      ["/v1/ae/cards/card_nav/explain", {}],
++      ["/v1/ae/cards/card_nav/dismiss", { reason: "not_needed" }],
++      ["/v1/ae/steps/dismiss", { session_id: "conv_a", step_id: "s7", reason: "wrong_ask" }],
++    ]);
++    expect(dismissAeItem(item({ id: "stopped:conv_a", kind: "stopped" }), "not_needed")).toBeNull();
++  });
++
++  it("says a settled item is already answered, and a gone one is gone", async () => {
++    fetchMock.mockResolvedValueOnce(
++      respond({ error: { message: "that question was already answered or closed" } }, 409),
++    );
++    await expect(explainAeCard("c")).rejects.toMatchObject({ status: 409, answered: true });
++    fetchMock.mockResolvedValueOnce(respond({}, 404));
++    await expect(explainAeCard("c")).rejects.toMatchObject({ message: "This question is gone" });
++    fetchMock.mockResolvedValueOnce(respond({ ok: true }));
++    await expect(explainAeCard("c")).rejects.toThrow(/no line for the chat/);
++  });
++});
+diff --git a/web/src/lib/aeWaitingActions.ts b/web/src/lib/aeWaitingActions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..696e306cb9cacc9a786158419d9f4528fc1746af
+--- /dev/null
++++ b/web/src/lib/aeWaitingActions.ts
+@@ -0,0 +1,229 @@
++// What the user does to a waiting item from the inbox or a card (omnigent-ae, 2026-12-10): the
++// server only records it (explain, dismiss, an answer with `deliver: "client"`) and answers with
++// the line the chat must read; that line goes into the chat through its own queue, so it keeps
++// its place behind messages already waiting there. Every line ends with the item's marker, which
++// lets the server tick the item once the chat has it and the client tick it while it is queued.
++
++import { AeCardAnswerError, type AeWaitingItem, aeWaitingIsCard } from "@/lib/aeWaitingCards";
++import { authenticatedFetch } from "@/lib/identity";
++
++export type AeDismissReason = "already_done" | "not_needed" | "wrong_ask";
++
++/** The reason chips, in the order the row shows them. */
++export const AE_DISMISS_REASONS: readonly { reason: AeDismissReason; label: string }[] = [
++  { reason: "already_done", label: "Already done" },
++  { reason: "not_needed", label: "Not needed" },
++  { reason: "wrong_ask", label: "Ask was wrong" },
++];
++
++/** How long a cleared row can be brought back before its clear is sent. */
++export const AE_UNDO_MS = 8_000;
++
++/** The toast after a clear: "Cleared as already done; the chat is told". */
++export function aeClearedText(reason: AeDismissReason): string {
++  const label = AE_DISMISS_REASONS.find((r) => r.reason === reason)?.label ?? reason;
++  return `Cleared as ${label.toLowerCase()}; the chat is told`;
++}
++
++export interface AeMarker {
++  type: "card" | "vote" | "step";
++  value: string;
++}
++
++const MARKER_RE = /\[(card|vote|step) ([^\]\s]+)\]/g;
++
++export function aeMarkerText(marker: AeMarker): string {
++  return `[${marker.type} ${marker.value}]`;
++}
++
++/** A step's own id: `step_id`, else the tail of `step:<session>:<step id>`. */
++export function aeStepIdOf(item: Pick<AeWaitingItem, "id" | "step_id" | "session_id">): string {
++  if (item.step_id) return item.step_id;
++  const prefix = `step:${item.session_id ?? ""}:`;
++  return item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id.slice(5);
++}
++
++/** The marker a line about this item ends with; null for a merge or a stopped chat. */
++export function aeItemMarker(item: AeWaitingItem): AeMarker | null {
++  if (item.id.startsWith("step:")) return { type: "step", value: aeStepIdOf(item) };
++  if (!aeWaitingIsCard(item)) return null;
++  return { type: "card", value: item.id };
++}
++
++/** Every marker an item can be answered by: a vote card also takes its tag's. */
++export function aeItemMarkers(item: AeWaitingItem): AeMarker[] {
++  const own = aeItemMarker(item);
++  if (!own) return [];
++  return item.kind === "vote" && item.tag ? [own, { type: "vote", value: item.tag }] : [own];
++}
++
++/** The markers a message carries. */
++export function aeMarkersIn(text: string): AeMarker[] {
++  return [...text.matchAll(MARKER_RE)].map((m) => ({
++    type: m[1] as AeMarker["type"],
++    value: m[2],
++  }));
++}
++
++/** The text with its marker at the end, added once. */
++export function aeWithMarker(text: string, marker: AeMarker | null): string {
++  if (!marker) return text;
++  const tail = aeMarkerText(marker);
++  const clean = text.trimEnd();
++  return clean.includes(tail) ? clean : `${clean} ${tail}`;
++}
++
++/** The text without its markers, for a queued message's preview. */
++export function aeStripMarkers(text: string): string {
++  return text.replace(MARKER_RE, "").replace(/\s+$/, "");
++}
++
++/** What a queue tick needs of a queued message. */
++export interface AeQueuedLike {
++  conversationId: string;
++  text: string;
++  requiresRetry?: boolean;
++}
++
++/**
++ * Where an item's answer sits in its chat's queue, 1-based; null when no queued message carries
++ * one of its markers. A failed send (`requiresRetry`) never counts: it may never go.
++ */
++export function aeQueuedPosition(
++  item: AeWaitingItem,
++  queued: readonly AeQueuedLike[],
++): number | null {
++  if (!item.session_id) return null;
++  const markers = aeItemMarkers(item);
++  if (markers.length === 0) return null;
++  const own = queued.filter((m) => m.conversationId === item.session_id);
++  const at = own.findIndex(
++    (m) =>
++      !m.requiresRetry &&
++      aeMarkersIn(m.text).some((k) => markers.some((x) => x.type === k.type && x.value === k.value)),
++  );
++  return at === -1 ? null : at + 1;
++}
++
++/** The item a queued message answers, among the waiting items of its chat. */
++export function aeQueuedAnswers(
++  message: AeQueuedLike,
++  items: readonly AeWaitingItem[] | undefined,
++): AeWaitingItem | null {
++  if (!items || message.requiresRetry) return null;
++  const found = aeMarkersIn(message.text);
++  if (found.length === 0) return null;
++  return (
++    items.find(
++      (item) =>
++        item.session_id === message.conversationId &&
++        aeItemMarkers(item).some((x) => found.some((k) => k.type === x.type && k.value === x.value)),
++    ) ?? null
++  );
++}
++
++/** "1st", "2nd", "3rd", "11th". */
++export function aeOrdinal(n: number): string {
++  const tens = n % 100;
++  if (tens >= 11 && tens <= 13) return `${n}th`;
++  return `${n}${["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
++}
++
++/** The short name a queued message's chip shows: "answers: <name>". */
++export function aeAnswerName(item: AeWaitingItem): string {
++  const words = item.text.split("? ")[0].replace(/\?$/, "").trim();
++  const name = words.length > 40 ? `${words.slice(0, 39)}…` : words;
++  return item.kind === "vote" ? `${name} vote` : name;
++}
++
++/** The line a Done or a results paste on a plain step sends. */
++export function aeStepDoneLine(item: AeWaitingItem, pasted = ""): string {
++  const body = pasted.trim();
++  const line = `Done: ${item.text}.${body ? ` ${body}` : ""}`;
++  return aeWithMarker(line, aeItemMarker(item));
++}
++
++// ── the write routes ─────────────────────────────────────────────────────
++
++async function readJson(res: Response): Promise<unknown> {
++  try {
++    return await res.json();
++  } catch {
++    return null;
++  }
++}
++
++const SETTLED_409 = "already answered or closed";
++const AGENT_TAIL = / Tell the user\b.*$/s;
++
++/** POST a write route and return the line the chat must read. */
++async function postForLine(path: string, body: unknown, what: string): Promise<string> {
++  const res = await authenticatedFetch(path, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  const json = (await readJson(res)) as {
++    message?: unknown;
++    error?: { message?: string };
++    detail?: unknown;
++  } | null;
++  if (res.ok) {
++    if (typeof json?.message === "string" && json.message.trim()) return json.message;
++    throw new AeCardAnswerError(res.status, `The server sent no line for the chat; ${what} again.`);
++  }
++  const said = json?.error?.message ?? (typeof json?.detail === "string" ? json.detail : null);
++  if (res.status === 409 && (!said || said.includes(SETTLED_409))) {
++    throw new AeCardAnswerError(409, "Already answered", true);
++  }
++  throw new AeCardAnswerError(
++    res.status,
++    res.status === 404
++      ? "This question is gone"
++      : (said?.replace(AGENT_TAIL, "") ?? `Could not ${what} (${res.status}); try again.`),
++  );
++}
++
++const cardPath = (cardId: string, action: string) =>
++  `/v1/ae/cards/${encodeURIComponent(cardId)}/${action}`;
++
++/** Answer a card and get its line back; the server posts nothing itself. */
++export function answerAeCardForClient(cardId: string, answer: string): Promise<string> {
++  return postForLine(cardPath(cardId, "answer"), { answer, deliver: "client" }, "send the answer");
++}
++
++/** Stamp the card's explain ask and get the line that asks the chat. */
++export function explainAeCard(cardId: string): Promise<string> {
++  return postForLine(cardPath(cardId, "explain"), {}, "ask the chat");
++}
++
++/** Settle a card as cleared by the user, with the reason. */
++export function dismissAeCard(cardId: string, reason: AeDismissReason): Promise<string> {
++  return postForLine(cardPath(cardId, "dismiss"), { reason }, "clear it");
++}
++
++/** Keep a step out of the list until its id or name changes. */
++export function dismissAeStep(
++  sessionId: string,
++  stepId: string,
++  reason: AeDismissReason,
++): Promise<string> {
++  return postForLine(
++    "/v1/ae/steps/dismiss",
++    { session_id: sessionId, step_id: stepId, reason },
++    "clear it",
++  );
++}
++
++/** Clear any waiting item; null for one that cannot be cleared (a merge, a stopped chat). */
++export function dismissAeItem(
++  item: AeWaitingItem,
++  reason: AeDismissReason,
++): Promise<string> | null {
++  if (item.id.startsWith("step:")) {
++    if (!item.session_id) return null;
++    return dismissAeStep(item.session_id, aeStepIdOf(item), reason);
++  }
++  if (!aeWaitingIsCard(item)) return null;
++  return dismissAeCard(item.id, reason);
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 1931fad7fb35c550b18e3c51643731f3292b754e..cdb294c690e65fedf2613bc6059f2e4d06fc6430 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -11,7 +11,7 @@ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import { aeYourMoves, type AeProgressCheckpoint, type AeProgressView } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+-export type AeWaitingKind = "decide" | "task" | "look" | "merge" | "stopped";
++export type AeWaitingKind = "decide" | "task" | "look" | "vote" | "run" | "merge" | "stopped";
+ 
+ export interface AeWaitingPicture {
+   path: string;
+@@ -30,6 +30,22 @@ export interface AeWaitingItem {
+   asked_at: number;
+   /** `/c/<sid>`, `/c/<sid>?message=<id>`, or a pull request's GitHub URL. */
+   url: string;
++  /** A line per choice, same length as `choices`; "" where a choice has none. */
++  choice_details?: string[];
++  /** A card's extra words; for a `run` card, the paste-ready desktop prompt. */
++  more?: string | null;
++  /** A vote card's page: its absolute path on the box. */
++  page?: string | null;
++  /** A vote card's short tag ([a-z0-9-]{3,40}). */
++  tag?: string | null;
++  /** The user asked the chat to explain this card. */
++  explain_asked?: boolean;
++  /** A delivered user message carried this item's marker; the chat has not settled it yet. */
++  answered_pending?: boolean;
++  /** The item's chat is stopped. */
++  session_stopped?: boolean;
++  /** A step's own id and chat, apart from the prefixed `id`. */
++  step_id?: string;
+ }
+ 
+ export interface AeWaitingList {
+@@ -57,6 +73,8 @@ export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
+   decide: "DECIDE",
+   task: "TASK",
+   look: "LOOK",
++  vote: "VOTE",
++  run: "DESKTOP",
+   merge: "MERGE",
+   stopped: "STOPPED",
+ };
+@@ -65,8 +83,8 @@ export function aeWaitingKindLabel(kind: string): string {
+   return AE_WAITING_KIND_LABEL[kind as AeWaitingKind] ?? kind.toUpperCase();
+ }
+ 
+-const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look"]);
+-const CARD_ORDER: Record<string, number> = { decide: 0, task: 1, look: 2 };
++const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look", "vote", "run"]);
++const CARD_ORDER: Record<string, number> = { decide: 0, vote: 1, run: 2, task: 3, look: 4 };
+ const PREFIXES = ["step:", "merge:", "stopped:"];
+ 
+ /** A question card, not a step, a merge or a stopped chat. */
+@@ -75,7 +93,7 @@ export function aeWaitingIsCard(item: Pick<AeWaitingItem, "id">): boolean {
+ }
+ 
+ /**
+- * Question cards first, `decide` then `task` then `look`, oldest first
++ * Question cards first, `decide`, `vote`, `run`, `task` then `look`, oldest first
+  * inside a kind; every other item keeps the server's order after them.
+  */
+ export function aeWaitingOrder(items: readonly AeWaitingItem[]): AeWaitingItem[] {
+@@ -83,7 +101,7 @@ export function aeWaitingOrder(items: readonly AeWaitingItem[]): AeWaitingItem[]
+     .filter(aeWaitingIsCard)
+     .sort(
+       (a, b) =>
+-        (CARD_ORDER[a.kind] ?? 3) - (CARD_ORDER[b.kind] ?? 3) ||
++        (CARD_ORDER[a.kind] ?? 5) - (CARD_ORDER[b.kind] ?? 5) ||
+         (a.asked_at || Infinity) - (b.asked_at || Infinity),
+     );
+   return [...cards, ...items.filter((item) => !aeWaitingIsCard(item))];
+@@ -127,8 +145,8 @@ export function aeWaitingForStep(
+ }
+ 
+ /**
+- * One chat's open question cards (`decide`, `task`, `look`; never a step, a merge or a stopped
+- * chat), newest first: the newest is the card shown in full.
++ * One chat's open question cards (`decide`, `task`, `look`, `vote`, `run`; never a step, a
++ * merge or a stopped chat), newest first: the newest is the card shown in full.
+  */
+ export function aeChatQuestions(
+   items: readonly AeWaitingItem[] | undefined,
+@@ -447,10 +465,14 @@ export function aeCardAnswerPending(cardId: string): boolean {
+  * Post an answer unless one to the same card is already out; null when skipped. The guard is
+  * module wide, so closing and reopening the pane or switching cards cannot post twice.
+  */
+-export function answerAeCardOnce(cardId: string, answer: string): Promise<void> | null {
++export function answerAeCardOnce(
++  cardId: string,
++  answer: string,
++  post: (cardId: string, answer: string) => Promise<void> = answerAeCard,
++): Promise<void> | null {
+   if (answering.has(cardId)) return null;
+   answering.add(cardId);
+-  return answerAeCard(cardId, answer).finally(() => answering.delete(cardId));
++  return post(cardId, answer).finally(() => answering.delete(cardId));
+ }
+ 
+ /**
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2e1c0700120fefda5e2ff85a6303c8912637218
+--- /dev/null
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -0,0 +1,191 @@
++// The inbox of everything waiting on the user, across chats (omnigent-ae, 2026-12-10): built
++// from the shared waiting list, grouped by chat with stopped chats first. A chat's own question
++// cards show in full above it, so they are left out; this chat's steps the list has not read yet
++// come from its progress record. What the user just did to a row (a clear waiting on Undo, a
++// line sent) is kept here by item id, so a remount or a poll does not bring the row back early.
++
++import { useSyncExternalStore } from "react";
++import type { AeProgressCheckpoint, AeProgressView } from "@/lib/aeProgress";
++import {
++  AE_CARD_ANSWER_MAX,
++  type AeWaitingItem,
++  aeChatQuestions,
++  aeMovesWithoutCard,
++  aeStepMessageUrl,
++  aeWaitingIsCard,
++} from "@/lib/aeWaitingCards";
++import {
++  aeItemMarker,
++  aeStepDoneLine,
++  aeWithMarker,
++  answerAeCardForClient,
++} from "@/lib/aeWaitingActions";
++import { useChatStore } from "@/store/chatStore";
++
++/** A step from this chat's progress record, in the waiting list's shape. */
++export function aeStepAsItem(
++  view: AeProgressView,
++  sessionId: string,
++  step: AeProgressCheckpoint,
++): AeWaitingItem {
++  return {
++    id: `step:${sessionId}:${step.id}`,
++    kind: "task",
++    text: step.name,
++    choices: [],
++    pictures: [],
++    session_id: sessionId,
++    session_title: null,
++    asked_at: step.waitingSince ?? 0,
++    // No Jump when the record names no message for the step.
++    url: aeStepMessageUrl(view, sessionId, step) ?? "",
++    step_id: step.id,
++  };
++}
++
++/**
++ * What the inbox lists: every waiting item but this chat's question cards (drawn in full above)
++ * and this chat's merges (the dock has its own line for them), plus this chat's steps on the
++ * user that the list has not read yet.
++ */
++export function aeInboxItems(
++  items: readonly AeWaitingItem[] | undefined,
++  view: AeProgressView | null | undefined,
++  sessionId: string | null | undefined,
++): AeWaitingItem[] {
++  const all = items ?? [];
++  const questions = aeChatQuestions(all, sessionId);
++  const own = new Set(questions.map((q) => q.id));
++  const listed = all.filter(
++    (item) =>
++      !own.has(item.id) &&
++      !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")),
++  );
++  if (!sessionId || !view) return listed;
++  const ids = new Set(listed.map((item) => item.id));
++  const steps = aeMovesWithoutCard(view, questions, sessionId)
++    .map((step) => aeStepAsItem(view, sessionId, step))
++    .filter((item) => !ids.has(item.id));
++  return [...listed, ...steps];
++}
++
++export interface AeInboxGroup {
++  sessionId: string;
++  title: string;
++  stopped: boolean;
++  current: boolean;
++  items: AeWaitingItem[];
++}
++
++/** By chat: stopped chats first, then this chat, then the rest in the list's order. */
++export function aeInboxGroups(
++  items: readonly AeWaitingItem[],
++  sessionId: string | null | undefined,
++): AeInboxGroup[] {
++  const groups = new Map<string, AeInboxGroup>();
++  for (const item of items) {
++    const key = item.session_id ?? "";
++    let group = groups.get(key);
++    if (!group) {
++      group = {
++        sessionId: key,
++        title: key === sessionId ? "This chat" : item.session_title?.trim() || "A chat",
++        stopped: false,
++        current: Boolean(sessionId) && key === sessionId,
++        items: [],
++      };
++      groups.set(key, group);
++    }
++    if (item.session_stopped || item.kind === "stopped") group.stopped = true;
++    group.items.push(item);
++  }
++  const rank = (g: AeInboxGroup) => (g.stopped ? 0 : g.current ? 1 : 2);
++  return [...groups.values()].sort((a, b) => rank(a) - rank(b));
++}
++
++/** "Your move · 4 across 2 chats", or "Your move · 3" for one chat. */
++export function aeInboxTitle(count: number, chats: number): string {
++  return chats > 1 ? `Your move · ${count} across ${chats} chats` : `Your move · ${count}`;
++}
++
++// ── what the user did to a row, by item id ─────────────────────────────
++
++/** A row's own state: hidden while its clear waits on Undo, or the line it sent. */
++export type AeRowMark = { cleared: true } | { sent: string };
++
++const marks = new Map<string, AeRowMark>();
++const listeners = new Set<() => void>();
++let version = 0;
++
++function changed() {
++  version += 1;
++  for (const listener of listeners) listener();
++}
++
++export function aeMarkRow(id: string, mark: AeRowMark | null): void {
++  if (mark) marks.set(id, mark);
++  else marks.delete(id);
++  changed();
++}
++
++export function aeRowMark(id: string): AeRowMark | null {
++  return marks.get(id) ?? null;
++}
++
++/** Drop marks for rows the list no longer has: the server settled them. */
++export function aeForgetGoneRows(ids: ReadonlySet<string>): void {
++  let any = false;
++  for (const id of marks.keys()) {
++    if (!ids.has(id)) {
++      marks.delete(id);
++      any = true;
++    }
++  }
++  if (any) changed();
++}
++
++/** Test seam. */
++export function aeResetRowMarks(): void {
++  marks.clear();
++  changed();
++}
++
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++/** Re-renders on any row mark; returns the version so callers read marks fresh. */
++export function useAeRowMarks(): number {
++  return useSyncExternalStore(subscribe, () => version);
++}
++
++/** Send a line into a chat through its own queue, behind what already waits there. */
++export function aeDeliver(sessionId: string, line: string): void {
++  useChatStore.getState().enqueueFor(sessionId, line);
++}
++
++/** A card's question, the part before its first "? ". */
++function questionOf(item: AeWaitingItem): string {
++  const at = item.text.indexOf("? ");
++  return at < 0 ? item.text : item.text.slice(0, at + 1);
++}
++
++/**
++ * Answer a card or report on a step, and queue the chat's line. A card's answer goes through
++ * the answer route (`deliver: "client"`), which settles it and hands back the line; results too
++ * long for that route go to the chat as they are, with the card's marker.
++ */
++export async function aeAnswerItem(item: AeWaitingItem, text: string): Promise<void> {
++  if (!item.session_id) throw new Error("This item names no chat.");
++  if (!aeWaitingIsCard(item)) {
++    aeDeliver(item.session_id, aeStepDoneLine(item, text === "Done" ? "" : text));
++    return;
++  }
++  if (text.length > AE_CARD_ANSWER_MAX) {
++    const line = `Results for your question "${questionOf(item)}": ${text}`;
++    aeDeliver(item.session_id, aeWithMarker(line, aeItemMarker(item)));
++    return;
++  }
++  aeDeliver(item.session_id, await answerAeCardForClient(item.id, text));
++}
+diff --git a/web/src/lib/aeWaitingKindTone.ts b/web/src/lib/aeWaitingKindTone.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c546e1b372c7ae20efa83f2b572302e68368820d
+--- /dev/null
++++ b/web/src/lib/aeWaitingKindTone.ts
+@@ -0,0 +1,15 @@
++// The kind tag's colours, shared by the question card and the Your move inbox (omnigent-ae,
++// 2026-12-10): votes blue, desktop runs violet, decide and task amber.
++
++/** Border and text classes per waiting kind; kinds not listed take the amber tone. */
++export const AE_KIND_TONE: Readonly<Record<string, string>> = {
++  vote: "border-blue-500 text-blue-600 dark:border-[#60a5fa] dark:text-[#93c5fd]",
++  run: "border-violet-500 text-violet-600 dark:border-[#a78bfa] dark:text-[#c4b5fd]",
++  look: "border-blue-500 text-blue-600 dark:text-blue-400",
++  merge: "border-emerald-600 text-emerald-700 dark:border-emerald-400 dark:text-emerald-400",
++  stopped: "border-red-500 text-red-600 dark:border-red-400 dark:text-red-400",
++};
++
++/** The tone of decide, task and any kind not listed. */
++export const AE_KIND_TONE_AMBER =
++  "border-amber-600 text-amber-700 dark:border-[#e8a23a] dark:text-[#e8a23a]";
+diff --git a/web/src/pages/QueuedMessagesStrip.tsx b/web/src/pages/QueuedMessagesStrip.tsx
+index a7e851963362640f627b238106bfcb02428420ea..3cacd3a36e3ad1722171c1a732686c00d022e43b 100644
+--- a/web/src/pages/QueuedMessagesStrip.tsx
++++ b/web/src/pages/QueuedMessagesStrip.tsx
+@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
+ import { Button } from "@/components/ui/button";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import type { QueuedMessage } from "@/store/chatStore";
++import { AeQueuedText } from "@/components/aeProgress/AeQueuedAnswerChip";
+ import { attachmentFilename } from "@/lib/attachments";
+ import { cn } from "@/lib/utils";
+ 
+@@ -131,11 +132,7 @@ function QueuedRow({
+         />
+       )}
+       <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0.5">
+-        {hasText && (
+-          <span className="min-w-0 max-w-full truncate" title={message.text}>
+-            {message.text}
+-          </span>
+-        )}
++        <AeQueuedText message={message} />
+         {attachmentNames.length > 0 && (
+           <Badge
+             variant="outline"
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index 29801036b5bc243e86d2f509b4d10f44efd004a2..048df9a053d975297315028a6b7ab6e480a86f57 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -20,6 +20,7 @@ import type * as IdentityModule from "@/lib/identity";
+ 
+ import { type InfiniteData, QueryClient } from "@tanstack/react-query";
+ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
++import { aeResetFetchedStatuses } from "@/lib/aeQueueFlushStatus";
+ import { AE_BACKGROUND_COMPACTION_STALE_MS } from "@/lib/aeTokenDefrag";
+ import { toast } from "sonner";
+ import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+@@ -18040,6 +18041,64 @@ describe("chatStore — background cross-session flush", () => {
+       vi.useRealTimers();
+     }
+   });
++
++  it("also flushes a chat whose turn ended with background work or failed", async () => {
++    seedConversationsCache([
++      conv("conv_active", "running"),
++      // The list wire carries the session status, waiting included, though the row type names three.
++      conv("conv_wait", "waiting" as string as Conversation["status"]),
++      conv("conv_fail", "failed"),
++    ]);
++    useChatStore.setState({
++      conversationId: "conv_active",
++      queuedMessages: [
++        { queueId: "q_1", text: "to waiting", conversationId: "conv_wait" },
++        { queueId: "q_2", text: "to failed", conversationId: "conv_fail" },
++      ],
++    });
++    useChatStore.getState().flushBackgroundQueues();
++    await tick();
++    expect(eventPosts()).toEqual([
++      { id: "conv_wait", text: "to waiting" },
++      { id: "conv_fail", text: "to failed" },
++    ]);
++  });
++
++  it("reads the status of a chat missing from the sidebar cache, then flushes it", async () => {
++    aeResetFetchedStatuses();
++    seedConversationsCache([conv("conv_active", "running")]);
++    useChatStore.setState({
++      conversationId: "conv_active",
++      queuedMessages: [{ queueId: "q_1", text: "far away", conversationId: "conv_far" }],
++    });
++    useChatStore.getState().flushBackgroundQueues();
++    await tick();
++    await tick();
++    const reads = fetchMock.mock.calls.filter(
++      ([u, init]) =>
++        typeof u === "string" &&
++        u.split("?")[0] === "/v1/sessions/conv_far" &&
++        ((init as RequestInit | undefined)?.method ?? "GET") === "GET",
++    );
++    expect(reads).toHaveLength(1);
++    await vi.waitFor(() => expect(eventPosts()).toEqual([{ id: "conv_far", text: "far away" }]));
++  });
++
++  it("enqueueFor queues a line for another chat and leaves the composer alone", async () => {
++    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "running")]);
++    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [] });
++    useChatStore.getState().enqueueFor("conv_bg", "Done: Run the tests. [step s3]");
++    const queued = useChatStore.getState().queuedMessages;
++    expect(queued).toHaveLength(1);
++    expect(queued[0]).toMatchObject({
++      conversationId: "conv_bg",
++      text: "Done: Run the tests. [step s3]",
++    });
++    expect(queued[0]!.stableId).toMatch(/^[0-9a-f]{32}$/);
++    await tick();
++    // Busy chat: the line waits its turn.
++    expect(eventPosts()).toEqual([]);
++  });
+ });
+ 
+ describe("chatStore — attributing pre-turn blocks to the turn", () => {
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 4c3900252624754aa512e41ccd97b730859cc1d8..6126bc0519827a38a90fc426b105db3da8d640c4 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -60,6 +60,11 @@ import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/
+ import { BlockStream } from "@/lib/blockStream";
+ import { AE_BACKGROUND_COMPACTION_STALE_MS } from "@/lib/aeTokenDefrag";
+ import { aeFetchBindSnapshot } from "@/lib/aeBindSnapshot";
++import {
++  AE_FLUSHABLE_STATUSES,
++  aeFetchedStatus,
++  aeReadMissingStatuses,
++} from "@/lib/aeQueueFlushStatus";
+ import { itemsToBlocks } from "@/lib/itemsToBlocks";
+ import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+ import { buildBubbles } from "@/lib/renderItems";
+@@ -1166,6 +1171,8 @@ export interface ChatActions {
+    * turn) when the session next goes idle — see the `session_status` handler.
+    */
+   enqueueMessage: (text: string, files?: File[], replyDraft?: StoredReplyDraft) => void;
++  /** Queue a line for any chat (the inbox's answers and clears); the composer is untouched. */
++  enqueueFor: (conversationId: string, text: string) => void;
+   /** Remove a queued message by id (the strip's per-row delete). */
+   dequeueMessage: (queueId: string) => void;
+   /**
+@@ -1978,6 +1985,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     get().maybeFlushQueuedHead();
+   },
+ 
++  enqueueFor: (conversationId, text) => {
++    queueSeq += 1;
++    const message: QueuedMessage = {
++      queueId: `q_${queueSeq}`,
++      text,
++      stableId: randomUUID().replace(/-/g, ""),
++      conversationId,
++    };
++    setActive((s) => ({ queuedMessages: [...s.queuedMessages, message] }));
++    if (conversationId === get().conversationId) get().maybeFlushQueuedHead();
++    else get().flushBackgroundQueues();
++  },
++
+   dequeueMessage: (queueId) => {
+     setActive((s) => ({
+       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
+@@ -2113,8 +2133,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     // Per-conversation status from the sidebar cache (kept live by the WS
+     // /v1/sessions/updates overlay + poll), so we can tell whether a
+     // navigated-away conversation is idle without its SSE stream. A conversation
+-    // scrolled past the loaded pages has no row here → treated as not-idle and
+-    // left for the foreground flush when the user navigates back to it.
++    // scrolled past the loaded pages has no row here: its status is read once
++    // (aeReadMissingStatuses) and this flush runs again.
+     const statusById = new Map<string, string | undefined>();
+     for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+       queryKey: ["conversations"],
+@@ -2128,11 +2148,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       }
+     }
+ 
+-    // One message per idle conversation per call: POSTing makes it busy, so the
++    const missing = [...candidateIds].filter((id) => !statusById.has(id));
++    for (const id of missing) statusById.set(id, aeFetchedStatus(id));
++    aeReadMissingStatuses(
++      missing.filter((id) => statusById.get(id) === undefined),
++      async (id) => (await getSessionSlim(id)).status,
++      () => get().flushBackgroundQueues(),
++    );
++
++    // One message per free conversation per call: POSTing makes it busy, so the
+     // next idle (via WS/poll) triggers this again for the next message (FIFO).
++    // A turn that ended with background work (`waiting`) or failed takes a new one.
+     const now = Date.now();
+     for (const conversationId of candidateIds) {
+-      if (statusById.get(conversationId) !== "idle") continue;
++      if (!AE_FLUSHABLE_STATUSES.has(statusById.get(conversationId) ?? "")) continue;
+       // The sidebar can still say idle while a compact control starts.
+       const local = setterForState(conversationId);
+       if (

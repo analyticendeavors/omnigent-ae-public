@@ -3,13 +3,17 @@
 // Why: the page was one board of every card with Needs you as its first tile. Reid picked D2: a
 // header (title, verdict, refresh), tabs, and on the Overview one grouped Needs you table with a
 // health rail beside it. Each area (Ship, Box, Cloud, Accounts) that has a connected card gets a tab
-// with that area's Needs you rows on top and its cards in a grid below; Services is the Cards panel
-// as a page. A server with four or fewer connected cards gets no area tabs, and its cards sit on
+// with that area's Needs you rows on top and its cards in a grid below; Services lists
+// every card with its switch and Setup (cardsPanel.ts). A server with four or fewer connected cards gets no area tabs, and its cards sit on
 // the Overview under the table.
+//
+// 2026-12-11: on a server with area tabs the Overview is a summary board (overviewBoard.ts) that says which tab
+// to open; the list, the Done list, the quiet tiles, the card wall, the pane and the width bands left it.
 //
 // The Needs you table is one element (attention.ts keeps loading and acting, needsTable.ts draws).
 // It moves into the tab that is showing and limits itself to that tab's area, so there is one
-// read, one set of counts and one open row. The tabs follow the WAI-ARIA Tabs pattern: a tablist,
+// read, one set of counts and one open row. While the board's Overview shows, it rests in a hidden
+// holder on that panel, drawn for the whole list, so the board's Review all is the list's own. The tabs follow the WAI-ARIA Tabs pattern: a tablist,
 // tabs with aria-selected and a roving tabindex, arrow keys, Home and End.
 //
 // The open tab is remembered per viewer in the SDK's `storage.user` (key `admin.tab`), in memory
@@ -17,21 +21,27 @@
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { loadActivity, getActivity, onActivity } from "./activityStore";
-import { mountActivity, mountDoneList } from "./activityPanel";
+import { mountActivity } from "./activityPanel";
 import { attentionSection } from "./attention";
 import { attentionView } from "./attentionView";
 import { getAttention, onAttention, setFilter } from "./attentionStore";
-import { CARD_SETTINGS_EVENT, type CardId, type CardSet, groupOf, mountBoard, summaryText, WALL_OPEN_EVENT } from "./board";
-import { REVEAL_CARD_EVENT, goToCard } from "./cardNav";
+import { leaveDeploys } from "./deploys";
+import { openPlainLinks } from "./openLink";
+import { CARD_SETTINGS_EVENT, type CardId, type CardSet, doingText, groupOf, mountBoard } from "./board";
+import type { AttentionSource } from "./api";
+import { OPEN_SOURCE_EVENT, REVEAL_CARD_EVENT, goToCard } from "./cardNav";
 import { CARD_TILES, cardGone, getHidden, onCardState } from "./cardState";
 import { openCardsPanel, type OpenCardsPanel } from "./cardsPanel";
 import { button, el, replaceChildren } from "./dom";
 import { refreshIcon } from "./icons";
 import { areaCounts, currentConnected, tabsFor, type TabSpec, unreadSources, sourcesOfArea } from "./needsModel";
-import { mountPane, type Pane } from "./needsPane";
 import { createNeedsTable, type NeedsTable } from "./needsTable";
+import { openOnSocial } from "./overviewBand";
+import { mountOverviewBoard } from "./overviewBoard";
 import { mountChips, mountRail } from "./rail";
-import { mountWall, type Wall } from "./wall";
+import { mountShortsHost } from "./shortsReview/host";
+import { mountShipTab, type ShipTab } from "./ship/tab";
+import { mountSocialTab } from "./social/tab";
 import { DOMAINS, getTile, mountUpdated, onTiles, refreshAll, type DomainId } from "./tiles";
 import { mountVerdict } from "./verdict";
 import { cardNotSetUp } from "./board";
@@ -67,27 +77,6 @@ export interface ShellOptions {
   settleMs?: number;
 }
 
-/** The Overview's three width bands (2026-11-17): the wall beside the list, the wall below it, no wall. */
-export type WallBand = "wide" | "stack" | "off";
-export const WIDE_PX = 1400;
-export const STACK_PX = 760;
-/** A boundary is crossed only by this many px past it, so a width resting on one cannot flicker. */
-export const BAND_HYSTERESIS = 8;
-/** The workspace is at least this tall; a shorter window scrolls the page as it does today. */
-export const WORKSPACE_MIN_PX = 560;
-
-/**
- * The band for the admin container's width. The first measurement (*prev* null) is classified at the
- * exact thresholds; later ones keep *prev* while the width is within the hysteresis of a boundary.
- */
-export function bandFor(width: number, prev: WallBand | null = null): WallBand {
-  if (prev === null) return width >= WIDE_PX ? "wide" : width >= STACK_PX ? "stack" : "off";
-  const wide = prev === "wide" ? width >= WIDE_PX - BAND_HYSTERESIS : width >= WIDE_PX + BAND_HYSTERESIS;
-  if (wide) return "wide";
-  const stack = prev === "off" ? width >= STACK_PX + BAND_HYSTERESIS : width >= STACK_PX - BAND_HYSTERESIS;
-  return stack ? "stack" : "off";
-}
-
 const PANEL = (id: string): string => `as-panel-${id}`;
 const TAB = (id: string): string => `as-tab-${id}`;
 
@@ -113,6 +102,7 @@ export function createShell(options: ShellOptions): Shell {
     tabList,
     body,
   );
+  openPlainLinks(context, main);
 
   let active: TabSpec["id"] = "overview";
   let tabs: TabSpec[] = [];
@@ -120,18 +110,13 @@ export function createShell(options: ShellOptions): Shell {
   let slots = new Map<string, HTMLElement>();
   let stopBoards: Array<() => void> = [];
   let stopRail: Array<() => void> = [];
-  // Each board's `layout` hands its cards back; the wall holds them while the Overview shows (wall.ts).
-  let boardLayouts: Array<(force?: boolean) => void> = [];
-  let wall: Wall | null = null;
-  // The pane that takes the wall's place when a line is opened at the wide band (needsPane.ts).
-  let pane: Pane | null = null;
-  let done: ReturnType<typeof mountDoneList> | null = null;
-  // Null until the admin container has been measured (a hidden or unattached page reads 0 wide).
-  let band: WallBand | null = null;
-  let stopBand: Array<() => void> = [];
   let services: OpenCardsPanel | null = null;
+  /** The Ship tab's page (ship/tab.ts); null on a server with no such tab. */
+  let ship: ShipTab | null = null;
+  /** The Activity tab's page (activityPanel.ts); null on a server with no such tab. */
+  let activity: { shown: () => void } | null = null;
   // The Services panel does not depend on the tab list: one node for the page's life, so a token being
-  // typed, open setup folds and focus survive a rebuild of the tabs (it is never detached).
+  // typed, the open row and focus survive a rebuild of the tabs (it is never detached).
   const servicesPanel = el(
     "section",
     { class: "as-panel as-panel-services", role: "tabpanel", id: PANEL("services"), "aria-labelledby": TAB("services"), hidden: true },
@@ -148,16 +133,12 @@ export function createShell(options: ShellOptions): Shell {
   const table = createNeedsTable({
     openTab: (area) => show(area),
     hasTab: (area) => tabs.some((tab) => tab.id === area),
-    openCard: (card, area) => {
+    openCard: (card, area, url) => {
+      // A phone's opened item would lie over the card. (Social opens its post over the sheet and comes back to it.)
+      if (area !== "social") table.closeSheet();
       if (!show(area)) show("overview");
+      else if (card === "git" && url && ship?.openRepo(url)) return;
       goToCard(card);
-    },
-    // A line fills the pane only while the Overview shows at the wide band; anywhere else it opens in place.
-    paneWide: () => active === "overview" && band === "wide",
-    // The source's own card, when the wall would show it (on, visible, set up): the pane borrows the real one.
-    cardNode: (id) => {
-      const card = cards[id as CardId];
-      return card && !cardGone(id) && !cardNotSetUp(id as CardId) ? card : null;
     },
   });
 
@@ -251,12 +232,15 @@ export function createShell(options: ShellOptions): Shell {
   };
 
   const select = (id: TabSpec["id"], focus = false, save = true): void => {
-    // A source filter belongs to the tab it was set on; another tab starts from the whole list.
+    // A source filter belongs to the tab it was set on; another tab starts from the whole list. So does a phone's sheet.
     if (id !== active) {
+      table.closeSheet();
       setFilter(null);
-      // A tab change closes the pane (the focus stays where the tab change put it).
-      pane?.clear(false);
+      // The Deploys card is on Ship, or on the Overview of a small server.
+      if (body.querySelector(`#${PANEL(active)} .admin-card-deploys`)) leaveDeploys();
+      if (active === "services") services?.leave();
     }
+    const back = id === "services" && active !== "services";
     active = id;
     for (const tab of tabs) {
       const node = tabList.querySelector<HTMLElement>(`#${TAB(tab.id)}`);
@@ -273,64 +257,18 @@ export function createShell(options: ShellOptions): Shell {
       if (attention.parentElement !== slot) slot.prepend(attention);
       table.setArea(id === "overview" || id === "services" || id === "activity" ? null : id);
     }
-    if (id === "services" && !services) {
+    if (id === "services" && services) {
+      if (back) services.enter();
+    } else if (id === "services") {
       const host = servicesPanel.querySelector<HTMLElement>(".as-services");
       if (host) services = openCardsPanel(context, {
           into: host,
           notSetUp: (card) => cardNotSetUp(card as CardId),
-          doing: (card) => summaryText(card as CardId),
+          doing: (card) => doingText(card as CardId),
         });
     }
-    if (id === "overview") {
-      takeWall();
-      if (band === "wide") sizeWorkspace();
-    } else giveBack();
+    if (id === "activity") activity?.shown();
     if (save) remember(TAB_KEY, id);
-  };
-
-  // ── the wall: the real cards, on the Overview while it is showing ─────────
-
-  const takeWall = (): void => {
-    if (stopped || !wall) return;
-    if (active === "overview" && band && band !== "off") {
-      wall.take();
-      // A board's rebuild may have pulled the card the pane holds; it goes back to the pane's foot.
-      pane?.retake();
-    } else giveBack();
-  };
-  const giveBack = (): void => {
-    // Only when the wall held cards: a board's own rebuild raises admin-arranged, which calls takeWall.
-    if (!wall?.release()) return;
-    for (const layoutBoard of boardLayouts) layoutBoard(true);
-  };
-  const ovNode = (): HTMLElement | null => body.querySelector<HTMLElement>(".as-ov[data-wall]");
-  /** The workspace is as tall as the window below the tabs (at least 560 px). */
-  const sizeWorkspace = (): void => {
-    const ov = ovNode();
-    // A hidden panel reports a top of 0: size it only while the Overview is the open tab.
-    if (!ov || active !== "overview") return;
-    const top = ov.getBoundingClientRect().top + window.scrollY;
-    ov.style.setProperty("--as-ov-h", `${Math.max(WORKSPACE_MIN_PX, Math.round(window.innerHeight - top - 28))}px`);
-  };
-  const applyBand = (): void => {
-    const ov = ovNode();
-    if (!ov) return;
-    const width = main.clientWidth || 0;
-    if (!width) return;
-    const next = bandFor(width, band);
-    const changed = next !== band;
-    band = next;
-    ov.dataset.wall = band;
-    // Under the wide band there is no pane: it closes and nothing opens in place in its stead.
-    if (band !== "wide") pane?.clear(false);
-    if (changed) {
-      done?.setRows(band === "wide" ? "fit" : 6);
-      takeWall();
-      // A source's line draws closed at the wide band and as saved below it: the list draws again.
-      table.redraw();
-    }
-    if (band === "wide") sizeWorkspace();
-    done?.fit();
   };
 
   const show = (id: TabSpec["id"]): boolean => {
@@ -354,44 +292,31 @@ export function createShell(options: ShellOptions): Shell {
 
   // ── the panels ────────────────────────────────────────────────────────────
 
-  const board = (ids: CardId[], single = false): { node: HTMLElement; stop: () => void } => {
+  // *area* is the area tab the board is on: its lane width (board.ts lanePlan).
+  const board = (ids: CardId[], single = false, area?: DomainId): { node: HTMLElement; stop: () => void } => {
     const subset: CardSet = {};
     for (const id of ids) if (cards[id]) subset[id] = cards[id];
     const node = el("div", { class: "admin-board as-board" });
     // One card and no panel to open: the gear stays out (style.css).
     if (single) node.dataset.single = "";
-    const mounted = mountBoard(main, node, subset);
+    // The Social tab shows its cards one at a time in the stage, never folded (board.ts folds).
+    if (area === "social") node.dataset.unfolded = "";
+    const mounted = mountBoard(main, node, subset, undefined, area);
     mounted.refold();
-    boardLayouts.push(mounted.layout);
-    // A board that rebuilds pulls its cards back from the wall; the wall takes them again.
-    node.addEventListener("admin-arranged", () => takeWall());
     return { node, stop: mounted.stop };
   };
 
   const rebuild = (): void => {
-    // The wall's cards go back to their boards before the boards are replaced.
-    // The pane's target and open row survive a rebuild of the tabs (shown again below); no redraw of the table here,
-    // which is about to be rebuilt.
-    const kept = pane?.current() ?? null;
-    pane?.stop();
-    wall?.release();
     for (const stop of stopBoards) stop();
     for (const stop of stopRail) stop();
-    for (const stop of stopBand) stop();
-    wall?.stop();
-    table.attachPane(null);
-    pane = null;
-    done?.stop();
     stopBoards = [];
     stopRail = [];
-    stopBand = [];
-    boardLayouts = [];
-    wall = null;
-    done = null;
-    band = null;
+    ship = null;
+    activity = null;
     slots = new Map();
     const panels: HTMLElement[] = [];
     const tabNodes: HTMLElement[] = [];
+    let mountLater: (() => () => void) | null = null;
     const cardIds = (area: DomainId): CardId[] =>
       (Object.keys(cards) as CardId[]).filter((id) => groupOf(id) === area);
     // Area tabs are the four area tabs only: the Activity tab does not make a four-card server an area server.
@@ -421,7 +346,7 @@ export function createShell(options: ShellOptions): Shell {
       );
       if (tab.id === "services") continue;
       if (tab.id === "activity") {
-        const host = el("div", { class: "as-activity" });
+        const host = el("div", {});
         panels.push(
           el(
             "section",
@@ -429,62 +354,81 @@ export function createShell(options: ShellOptions): Shell {
             host,
           ),
         );
-        stopRail.push(mountActivity(host));
+        const mounted = mountActivity(host, { context, openTab: tabsHooks.openTab, hasTab: tabsHooks.tabs });
+        activity = mounted;
+        stopRail.push(mounted.stop);
         continue;
       }
       const panel = el("section", { class: `as-panel as-panel-${tab.id}`, role: "tabpanel", id: PANEL(tab.id), "aria-labelledby": TAB(tab.id), hidden: true });
-      if (tab.id === "overview") {
+      if (tab.id === "overview" && areaTabs) {
+        // The summary board (2026-12-11). The list rests in a hidden holder here while the Overview shows, so it keeps
+        // drawing the whole list and its Review all, and moves into an area tab's slot when one opens.
+        const holder = el("div", { class: "as-slot as-holder", hidden: true });
+        slots.set("overview", holder);
+        const host = el("div", { class: "as-ob" });
+        panel.append(host, holder);
+        // Mounted once every tab node exists: its first draw marks their tabs.
+        mountLater = () => mountOverviewBoard(host, {
+            openTab: (area) => {
+              // The board counts what needs the owner, so its Ship band opens that place.
+              if (show(area) && area === "ship") ship?.openNeeds();
+            },
+            hasTab: tabsHooks.tabs,
+            openSource: (area, source, item) => {
+              if (!show(area)) return;
+              if (area === "social") openOnSocial(body.querySelector(`#${PANEL(area)}`) ?? body, source, item);
+              else if (area === "ship" && ship) ship.openSource(source, item?.id);
+              else table.openSource(source, item?.id);
+            },
+            review: () => table.reviewAll(),
+            onReview: (listener) => table.onDraw(listener),
+          });
+      } else if (tab.id === "overview") {
+        // Four or fewer connected cards: no area tabs, and the cards sit under the table beside the health rail.
         const slot = el("div", { class: "as-slot" });
         slots.set("overview", slot);
-        const main_ = el("div", { class: "as-ov-main" }, el("div", { class: "as-chips" }), slot);
-        // Four or fewer connected cards: no area tabs, and the cards sit under the table.
-        if (!areaTabs) {
-          const all = board((Object.keys(cards) as CardId[]));
-          stopBoards.push(all.stop);
-          main_.append(all.node);
-        }
+        const chips = el("div", { class: "as-chips" });
+        const main_ = el("div", { class: "as-ov-main" }, chips, slot);
+        const all = board((Object.keys(cards) as CardId[]));
+        stopBoards.push(all.stop);
+        main_.append(all.node);
         const rail = el("aside", { class: "as-rail", "aria-label": "Health by area" });
-        // The Done list and the wall (2026-11-17) take the rail's place on a server with area tabs.
         // A quiet day (nothing needs you, every source read): the same blocks as large tiles under the line.
         const tiles = el("div", { class: "as-tiles", "aria-label": "Health by area", role: "group" });
-        let ov: HTMLElement;
-        if (areaTabs) {
-          const doneHost = el("section", { class: "as-done", "aria-label": "Done", hidden: true });
-          done = mountDoneList(doneHost, { openActivity: tabsHooks.activity, rows: 6 });
-          const wallHost = el("div", { class: "as-wall", "aria-label": "Every card, by area" });
-          wall = mountWall(wallHost, cards);
-          main_.append(doneHost, tiles);
-          // The pane takes the wall's grid area while a source or an area is open (style.css, data-pane).
-          const paneHost = el("section", { class: "as-pane" });
-          ov = el("div", { class: "as-ov", "data-wall": "off" }, main_, wallHost, paneHost);
-          pane = mountPane(paneHost, {
-            ...table.paneDeps,
-            lend: (card) => wall?.lend(card),
-            onChange: (open) => {
-              if (open) ov.dataset.pane = "1";
-              else delete ov.dataset.pane;
-            },
-          });
-          table.attachPane(pane);
-        } else {
-          main_.append(tiles);
-          ov = el("div", { class: "as-ov" }, main_, rail);
-          stopRail.push(mountRail(rail, tabsHooks));
-        }
-        panel.append(ov);
-        stopRail.push(mountRail(tiles, tabsHooks));
-        const chips = main_.querySelector<HTMLElement>(".as-chips")!;
-        stopRail.push(mountChips(chips, tabsHooks));
+        main_.append(tiles);
+        panel.append(el("div", { class: "as-ov" }, main_, rail));
+        stopRail.push(mountRail(rail, tabsHooks), mountRail(tiles, tabsHooks), mountChips(chips, tabsHooks));
       } else {
         const slot = el("div", { class: "as-slot" });
         slots.set(tab.id, slot);
-        const area = board(cardIds(tab.id));
+        const area = board(cardIds(tab.id), false, tab.id);
         stopBoards.push(area.stop);
-        panel.append(slot, area.node);
+        // The Social tab's top level (social/tab.ts, 2026-12-21): a left list of places beside one
+        // stage. The Needs you table and the cards stay mounted inside it, so they keep reading while hidden.
+        if (tab.id === "social") {
+          const host = el("div", { class: "st-host" });
+          panel.append(host);
+          stopRail.push(mountSocialTab(host, { context, needs: slot, board: area.node }));
+          // The Shorts review opens in place of this panel's body (shortsReview/host.ts, 2026-12-19); the rail's
+          // Review Shorts and the Needs you row both reach it through shortsReview/nav.ts.
+          stopRail.push(mountShortsHost({ context, panel, showTab: () => show("social") }));
+        } else if (tab.id === "ship") {
+          // The Ship tab (ship/tab.ts, 2026-12-22): the deploy line over a side list beside one stage.
+          const host = el("div", {});
+          panel.append(host);
+          ship = mountShipTab(host, { needs: slot, board: area.node, cards, table });
+          stopRail.push(ship.stop);
+        } else panel.append(slot, area.node);
       }
       panels.push(panel);
     }
+    if (mountLater) stopRail.push(mountLater());
     replaceChildren(tabList, tabNodes);
+    // How style.css lays them out on a narrow page ("Every tab in sight").
+    const count = tabNodes.length;
+    tabList.dataset.grid = count >= 6 ? "many" : count >= 4 ? "few" : "";
+    if (!tabList.dataset.grid) delete tabList.dataset.grid;
+    tabList.style.setProperty("--as-cols", count === 5 || count === 6 ? "3" : "4");
     // Every panel but Services is replaced; Services stays where it is, last.
     if (servicesPanel.parentElement !== body) body.append(servicesPanel);
     for (const child of [...body.children]) if (child !== servicesPanel) child.remove();
@@ -493,26 +437,6 @@ export function createShell(options: ShellOptions): Shell {
       node.addEventListener("click", () => select(node.id.replace("as-tab-", "") as TabSpec["id"]));
       node.addEventListener("keydown", onTabKey);
     }
-    if (wall) {
-      // The Overview's band follows the admin container's width (a ResizeObserver, the window's resize
-      // where there is none); the workspace height follows the window.
-      applyBand();
-      const onWindow = (): void => {
-        if (band === "wide") sizeWorkspace();
-      };
-      window.addEventListener("resize", onWindow);
-      stopBand.push(() => window.removeEventListener("resize", onWindow));
-      if (typeof ResizeObserver !== "undefined") {
-        const observer = new ResizeObserver(() => applyBand());
-        observer.observe(main);
-        stopBand.push(() => observer.disconnect());
-      } else {
-        window.addEventListener("resize", applyBand);
-        stopBand.push(() => window.removeEventListener("resize", applyBand));
-      }
-    }
-    // The pane the rebuild closed opens again on the same target when it can (the Overview at the wide band).
-    if (kept && pane && band === "wide" && active === "overview") pane.show(kept, false);
   };
 
   let ready = false;
@@ -617,24 +541,26 @@ export function createShell(options: ShellOptions): Shell {
     if (!show("services")) return;
     if (detail) services?.show(detail);
   });
-  main.addEventListener(WALL_OPEN_EVENT, (event) => {
-    const id = (event as CustomEvent<CardId>).detail;
-    // The card's title on the wall: show the card's own tab (the cards go back to their boards), then go to it.
-    if (!show(groupOf(id))) return;
-    goToCard(id);
+  main.addEventListener(OPEN_SOURCE_EVENT, (event) => {
+    const { source, id } = (event as CustomEvent<{ source: AttentionSource; id: string }>).detail;
+    // Without a Box tab (few cards, all on the Overview) the card filters the list itself.
+    if (!show("box")) return;
+    table.openSource(source, id);
+    event.preventDefault();
   });
   main.addEventListener(REVEAL_CARD_EVENT, (event) => {
     const id = (event as CustomEvent<CardId>).detail;
     const area = groupOf(id);
+    // A phone's opened item would lie over the band a Clean up or a Renew leads to.
+    if (area === "box") table.closeSheet();
     if (!show(area)) show("overview");
+    // The Ship tab shows one place at a time: the card's comes first, now that its width can be read.
+    else if (area === "ship") ship?.reveal(id);
   });
   if (full) {
     stops.push(onTiles(follow), onCardState(follow));
   }
   stops.push(onAttention(drawBadges));
-  // A card turned on, off or hidden changes what the open pane's foot may hold: it draws again, keeping its target,
-  // its open row, the focus and the scroll.
-  stops.push(onCardState(() => pane?.refresh()));
   // The log is read again (at most every 30 s) whenever Needs you is, and the tabs follow when the
   // route first answers or stops answering.
   stops.push(
@@ -660,9 +586,6 @@ export function createShell(options: ShellOptions): Shell {
       for (const stop of stops) stop();
       for (const stop of stopBoards) stop();
       for (const stop of stopRail) stop();
-      for (const stop of stopBand) stop();
-      wall?.stop();
-      done?.stop();
       services?.close();
       services = null;
     },

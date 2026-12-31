@@ -3,7 +3,8 @@
 // spend strip (two bars against the credit, the headline per cadence, "as of"
 // the billing data, and its no access, never read and reading states). A GET
 // never wakes a warehouse: only Refresh posts a reading.
-import { getTile } from "../src/tiles";
+import { getTile, resetTiles } from "../src/tiles";
+import { doingText, timeWords } from "../src/board";
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DatabricksOverview, DatabricksSpend, DatabricksWarehouse } from "../src/api";
@@ -24,7 +25,7 @@ import {
   deactivateDatabricks,
   dollars,
   freshOverview,
-  metaItems,
+  tileLine,
   nextDelay,
   POLL_BUSY_MS,
   POLL_IDLE_MS,
@@ -40,8 +41,6 @@ import {
 } from "../src/databricks";
 import { activateFabric, deactivateFabric } from "../src/fabric";
 import css from "../src/style.css?raw";
-import { resetAttention, setAttention } from "../src/attentionStore";
-import { item as needItem, overview as needOverview } from "./attentionFixtures";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
 vi.mock("@omnigent/extension-sdk", () => sdk);
@@ -148,8 +147,10 @@ function frame(): HTMLElement {
 /** Mount the bare section and its spend strip and start them, as activateFabric does. */
 async function mount(context: ExtensionContext): Promise<HTMLElement> {
   const node = frame();
+  const more = document.createElement("div");
+  node.appendChild(more);
   document.getElementById("root")?.appendChild(node);
-  activateDatabricks(context, node);
+  activateDatabricks(context, node, undefined, more);
   await flush();
   return node;
 }
@@ -207,16 +208,12 @@ describe("the pieces", () => {
     expect(toneOf("SOMETHING_NEW")).toBe("unknown");
   });
 
-  it("says size, auto stop and serverless on the meta line, or the busy note", () => {
-    expect(metaItems(warehouse())).toEqual(["2X-Small", "auto stop 5 min", "serverless"]);
-    expect(metaItems(warehouse({ autoStopMins: 0, serverless: false }))).toEqual([
-      "2X-Small",
-      "no auto stop",
-    ]);
-    expect(metaItems(warehouse({ autoStopMins: null }))).toEqual(["2X-Small", "serverless"]);
-    expect(metaItems(warehouse({ state: "STARTING" }))).toEqual([
-      "Starting. Checking every 15 s.",
-    ]);
+  it("says when it stops by itself, or the busy note", () => {
+    expect(tileLine(warehouse())).toBe("Stops by itself after 5 idle minutes.");
+    expect(tileLine(warehouse({ autoStopMins: 1 }))).toBe("Stops by itself after 1 idle minute.");
+    expect(tileLine(warehouse({ autoStopMins: 0 }))).toContain("no auto stop");
+    expect(tileLine(warehouse({ autoStopMins: null }))).toBe("Billed while it runs.");
+    expect(tileLine(warehouse({ state: "STARTING" }))).toBe("Starting. Checking every 15 s.");
   });
 
   it("says what Start bills until, and what Stop cuts off", () => {
@@ -357,12 +354,8 @@ describe("the pieces", () => {
   });
 
   it("keeps the strip inside a 390 px card and touch targets at 44 px", () => {
-    const top = css.indexOf(".dbx-spend-top {");
-    expect(css.slice(top, css.indexOf("}", top))).toContain("flex-wrap: wrap");
     const bar = css.indexOf(".dbx-bar-top {");
     expect(css.slice(bar, css.indexOf("}", bar))).toContain("flex-wrap: wrap");
-    const asOf = css.indexOf(".dbx-asof {");
-    expect(css.slice(asOf, css.indexOf("}", asOf))).toContain("overflow-wrap: anywhere");
     // The rows and the strip are Fabric cards, so Fabric's 44 px rule covers them.
     expect(css).toMatch(/\.card-fabric \.btn \{\s*min-height: 44px;\s*min-width: 44px;\s*\}/);
     expect(css).toMatch(/\.dbx-host \.btn\.btn-icon \{\s*width: 44px;\s*min-height: 44px;\s*\}/);
@@ -381,13 +374,13 @@ describe("the section on the page", () => {
     const compute = document.querySelector('.admin-card[data-card="compute"]');
     expect(cardOf(ID).closest(".admin-card")).toBe(compute);
     expect(compute?.querySelector(".admin-databricks")).not.toBeNull();
-    // The workspace link sits under the Databricks heading, not in the Compute header.
-    expect(compute?.querySelector(".admin-databricks .dbx-head .dbx-host button")).not.toBeNull();
+    // The workspace link is in the warehouse's links menu, not in the Compute header.
+    expect(buttonNames(cardOf(ID))).toContain("Links for Serverless Starter Warehouse");
     expect(compute?.querySelector(".admin-card-top .dbx-host")).toBeNull();
-    const credit = document.querySelector('.admin-card[data-card="credit"]');
-    expect(document.getElementById("admin-credit-h")?.textContent).toBe("Databricks credit");
-    expect(credit?.querySelector(".dbx-spend")).not.toBeNull();
-    expect(credit?.querySelector(".ring")?.getAttribute("aria-label")).toMatch(/credit left$/);
+    const bill = document.querySelector('.admin-card[data-card="azure"]');
+    expect(document.getElementById("admin-azure-h")?.textContent).toBe("Cloud bill");
+    expect(bill?.querySelector('[data-band="credit"] .dbx-strip')?.textContent).toContain("Databricks credit");
+    expect(bill?.querySelector(".cb-credit")?.getAttribute("role")).toBe("meter");
   });
 
   it("shows the server's how-to sentence when Databricks is not configured", async () => {
@@ -400,7 +393,7 @@ describe("the section on the page", () => {
     const section = await mount(context);
     expect(section.querySelector(".empty")?.textContent).toBe(note);
     expect(section.querySelectorAll("article")).toHaveLength(0);
-    expect(section.querySelector(".dbx-spend")).toBeNull();
+    expect(section.querySelector(".dbx-strip .sp-big")).toBeNull();
     expect(section.querySelector(".dbx-host button")).toBeNull();
   });
 
@@ -417,10 +410,14 @@ describe("the section on the page", () => {
       ],
     });
     await mount(context);
-    expect(buttonNames(cardOf(ID))).toEqual(["Open Serverless Starter Warehouse in Databricks"]);
-    expect(buttonNames(cardOf(stopped))).toEqual([]);
-    expect(document.querySelector(".dbx-spend")).not.toBeNull();
-    expect(document.querySelector(".dbx-spend button")).toBeNull();
+    expect(buttonNames(cardOf(ID))).toEqual([
+      "Links for Serverless Starter Warehouse",
+      "Open Serverless Starter Warehouse in Databricks",
+      "Open the workspace in Databricks",
+    ]);
+    expect(buttonNames(cardOf(stopped))).toEqual(["Open the workspace of Reporting in Databricks"]);
+    expect(document.querySelector(".dbx-strip .sp-big")).not.toBeNull();
+    expect(document.querySelector(".dbx-strip button")).toBeNull();
   });
 
   it("draws each warehouse with its state, meta line and only the button its state allows", async () => {
@@ -440,20 +437,27 @@ describe("the section on the page", () => {
     await mount(context);
     const running = cardOf(ID);
     expect(running.classList.contains("fabric-on")).toBe(true);
-    expect(running.querySelector(".fabric-state")?.textContent).toBe("Running");
+    expect(running.querySelector(".fabric-state")?.textContent).toBe("On");
     expect(running.querySelector(".fabric-dot")?.getAttribute("aria-hidden")).toBe("true");
-    expect(
-      [...running.querySelectorAll(".fabric-meta-item")].map((node) => node.textContent),
-    ).toEqual(["2X-Small", "auto stop 5 min", "serverless"]);
+    expect(running.querySelector(".ct-size")?.textContent).toBe("2X-Smallno price given");
+    expect(running.querySelector(".ct-line")?.textContent).toBe("Stops by itself after 5 idle minutes.");
+    expect(running.title).toContain("Serverless");
     expect(buttonNames(running)).toEqual([
-      "Open Serverless Starter Warehouse in Databricks",
       "Stop Serverless Starter Warehouse",
+      "Links for Serverless Starter Warehouse",
+      "Open Serverless Starter Warehouse in Databricks",
+      "Open the workspace in Databricks",
     ]);
-    expect(buttonNames(cardOf(stopped))).toEqual(["Open Reporting in Databricks", "Start"]);
+    expect(buttonNames(cardOf(stopped))).toEqual([
+      "Start Reporting",
+      "Links for Reporting",
+      "Open Reporting in Databricks",
+      "Open the workspace in Databricks",
+    ]);
     expect(cardOf(stopped).classList.contains("fabric-off")).toBe(true);
-    expect(buttonNames(cardOf(starting))).toEqual([]);
+    expect(buttonNames(cardOf(starting))).toEqual(["Open the workspace of Loads in Databricks"]);
     expect(cardOf(starting).classList.contains("fabric-busy")).toBe(true);
-    expect(cardOf(starting).querySelector(".fabric-meta")?.textContent).toBe(
+    expect(cardOf(starting).querySelector(".ct-line")?.textContent).toBe(
       "Starting. Checking every 15 s.",
     );
     // Tabler icons only (svg), no emoji anywhere.
@@ -470,7 +474,7 @@ describe("the section on the page", () => {
       [`${PATH}/warehouses/${ID}/start`]: [ok(warehouse({ state: "STARTING" }))],
     });
     await mount(context);
-    const start = buttonNamed(cardOf(ID), "Start");
+    const start = buttonNamed(cardOf(ID), "Start Serverless Starter Warehouse");
     expect(start.getAttribute("aria-expanded")).toBe("false");
     start.click();
     await flush();
@@ -483,7 +487,7 @@ describe("the section on the page", () => {
     await flush();
     expect(cardOf(ID).querySelector(".fabric-confirm")).toBeNull();
     expect(posts(request)).toEqual([]);
-    buttonNamed(cardOf(ID), "Start").click();
+    buttonNamed(cardOf(ID), "Start Serverless Starter Warehouse").click();
     await flush();
     buttonNamed(cardOf(ID), "Start now").click();
     await flush();
@@ -551,7 +555,7 @@ describe("the section on the page", () => {
       "Warehouses could not be read: Databricks did not answer in 10 s.",
     );
     expect(section.querySelector(".empty")).toBeNull();
-    expect(section.querySelector(".dbx-spend")).not.toBeNull();
+    expect(section.querySelector(".dbx-strip .sp-big")).not.toBeNull();
   });
 });
 
@@ -574,9 +578,7 @@ describe("the spend strip", () => {
     expect(meter?.getAttribute("aria-valuenow")).toBe("12.4");
     expect(meter?.getAttribute("aria-valuemax")).toBe("500");
     expect(bars[1].querySelector<HTMLElement>(".dbx-fill")?.style.width).toBe("2.48%");
-    expect(section.querySelector(".dbx-asof")?.textContent).toMatch(
-      /^as of .+ \(billing data lags a few hours\)$/,
-    );
+    expect(section.querySelector(".dbx-strip")?.textContent).toMatch(/Read .+ days ago/);
     const refresh = buttonNamed(section, REFRESH_LABEL);
     expect(refresh.querySelector("svg")).not.toBeNull();
     expect(refresh.disabled).toBe(false);
@@ -588,10 +590,8 @@ describe("the spend strip", () => {
     const { context } = stubContext({ [PATH]: [ok(data)] });
     const section = await mount(context);
     expect(section.querySelector(".dbx-bar")).toBeNull();
-    expect(section.querySelector(".ring")).toBeNull();
+    expect(section.querySelector(".cb-credit")).toBeNull();
     expect(section.textContent).toContain("This month: $12.40");
-    expect(section.textContent).not.toContain("credit");
-    expect(section.querySelector(".dbx-spend")?.getAttribute("title")).toBeNull();
     expect(databricksTile(data, null).note).toMatch(/^\$12\.40 this month/);
     const folded = creditTile(data);
     expect(folded.value).toBe("");
@@ -634,9 +634,9 @@ describe("the spend strip", () => {
       ],
     });
     const section = await mount(context);
-    expect(section.querySelector(".dbx-spend .notice-info")?.textContent).toBe(message);
+    expect(section.querySelector(".dbx-strip .notice-info")?.textContent).toBe(message);
     expect(section.querySelector(".dbx-bar")).toBeNull();
-    expect(section.querySelector(".dbx-asof")).toBeNull();
+    expect(section.querySelector(".dbx-strip")?.textContent).toContain("Not known");
   });
 
   it("says spend has not been read yet and that Refresh wakes the warehouse", async () => {
@@ -656,8 +656,8 @@ describe("the spend strip", () => {
       ],
     });
     const section = await mount(context);
-    expect(section.querySelector(".dbx-spend .dbx-asof")?.textContent).toBe(
-      "Spend has not been read yet. Refresh wakes the warehouse to read it.",
+    expect(section.querySelector(".dbx-strip .dbx-reading")?.textContent).toBe(
+      "Spend has not been read yet. Read again wakes the warehouse to read it.",
     );
     expect(section.querySelector(".dbx-bar")).toBeNull();
     expect(buttonNamed(section, REFRESH_LABEL).disabled).toBe(false);
@@ -692,7 +692,22 @@ describe("the spend strip", () => {
     document.getElementById("root")?.appendChild(node);
     activateDatabricks(context, node);
     await vi.advanceTimersByTimeAsync(0);
+    // One press only asks: a reading wakes a paid warehouse.
     buttonNamed(node, REFRESH_LABEL).click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts(request)).toEqual([]);
+    expect(node.querySelector(".cb-again")?.textContent).toContain("Wakes a warehouse, about a minute of cost.");
+    const now = buttonNamed(node, "Read now");
+    expect(document.activeElement).toBe(now);
+    now.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(document.activeElement).toBe(buttonNamed(node, REFRESH_LABEL));
+    buttonNamed(node, REFRESH_LABEL).click();
+    buttonNamed(node, "Cancel").click();
+    expect(posts(request)).toEqual([]);
+    buttonNamed(node, REFRESH_LABEL).click();
+    const go = buttonNamed(node, "Read now");
+    go.click();
+    go.click();
     await vi.advanceTimersByTimeAsync(0);
     expect(posts(request)).toEqual([REFRESH_PATH]);
     expect(node.querySelector(".dbx-reading")?.textContent).toBe("Reading spend...");
@@ -855,19 +870,11 @@ describe("the spend breakdown (2026-10-22)", () => {
       [PATH]: [ok(overview([warehouse()], { spend: spend({ products, days: daily }) }))],
     });
     const section = await mount(context);
-    const block = section.querySelector(".dbx-spend .dbx-breakdown");
-    expect(block).not.toBeNull();
-    // Under the ring and the bars, not beside them.
-    expect(block?.previousElementSibling?.classList.contains("dbx-spend-main")).toBe(true);
-    const spark = block?.querySelector("svg.azure-spark");
-    expect(spark?.getAttribute("aria-label")).toBe("Daily spend for the last 21 days, highest $3");
-    const points = spark?.querySelector("polyline")?.getAttribute("points")?.split(" ") ?? [];
-    expect(points).toHaveLength(21);
-    expect(points[20]).toBe("300.0,4.0");
-    expect(block?.querySelector(".azure-caption")?.textContent).toBe(
-      "Daily spend, last 21 days. Billing data lags a few hours.",
-    );
-    const rows = [...(block?.querySelectorAll(".dbx-products li") ?? [])].map((li) =>
+    const bars = section.querySelector(".cb-days");
+    expect(bars?.getAttribute("aria-label")).toBe("Daily spend for the last 21 days, highest $3");
+    expect(bars?.children).toHaveLength(21);
+    expect(section.querySelector(".dbx-strip")?.textContent).toContain("mostly SQL");
+    const rows = [...(section.querySelectorAll(".dbx-products li"))].map((li) =>
       [...li.children].map((child) => child.textContent),
     );
     expect(rows).toEqual([
@@ -890,9 +897,9 @@ describe("the spend breakdown (2026-10-22)", () => {
         [PATH]: [ok(overview([warehouse()], { spend: spend(extra) }))],
       });
       const section = await mount(context);
-      expect(section.querySelector(".dbx-spend-main")).not.toBeNull();
-      expect(section.querySelector(".dbx-breakdown")).toBeNull();
-      expect(section.querySelector(".azure-spark")).toBeNull();
+      expect(section.querySelector(".dbx-strip .sp-big")).not.toBeNull();
+      expect(section.querySelector(".cb-days")).toBeNull();
+      expect(section.querySelector(".dbx-products")).toBeNull();
       expect(section.querySelector(".dbx-note")).toBeNull();
       deactivateDatabricks();
       section.remove();
@@ -909,7 +916,7 @@ describe("the spend breakdown (2026-10-22)", () => {
     expect(section.querySelector(".dbx-note")?.textContent).toBe(note);
     expect(section.querySelector(".notice-error")).toBeNull();
     expect(section.querySelectorAll(".dbx-bar")).toHaveLength(2);
-    expect(section.querySelector(".dbx-breakdown")).toBeNull();
+    expect(section.querySelector(".cb-days")).toBeNull();
   });
 });
 
@@ -952,19 +959,86 @@ describe("a false admin_only answer (2026-10-28)", () => {
   });
 });
 
+describe("honest after a failed call (review, 2026-12-23)", () => {
+  const tile = () => cardOf(ID);
+  const word = () => tile().querySelector(".fabric-state")?.textContent;
+  const poll = async () => {
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+  };
 
-describe("the Needs you link (2026-11-06)", () => {
-  afterEach(() => resetAttention());
+  it("does not call a dropped start Did not start, nor offer it again before a new read", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const off = () => ok(overview([warehouse({ state: "STOPPED" })]));
+    const { context } = stubContext({
+      [PATH]: [off(), off(), off()],
+      [`${PATH}/warehouses/${ID}/start`]: [{ ok: false, status: 504, body: { error: { code: "x", message: "slow." } } }],
+    });
+    await mount(context);
+    buttonNamed(tile(), "Start Serverless Starter Warehouse").click();
+    await flush();
+    buttonNamed(tile(), "Start now").click();
+    await flush();
+    expect(word()).toBe("Start not confirmed");
+    expect(buttonNames(tile())).not.toContain("Start Serverless Starter Warehouse");
+    expect(tile().querySelector(".ct-line")).not.toBeNull();
+    // A read begun inside the minute may be the server's held answer: nothing changes.
+    now += 59_000;
+    await poll();
+    expect(word()).toBe("Start not confirmed");
+    expect(buttonNames(tile())).not.toContain("Start Serverless Starter Warehouse");
+    now += 2_000;
+    await poll();
+    expect(word()).toBe("Off");
+    expect(tile().querySelector(".notice-error")?.textContent).toBe("Start not confirmed: slow.");
+    expect(buttonNames(tile())).toContain("Start Serverless Starter Warehouse");
+  });
 
-  it("shows its source's count and follows the panel's reads", async () => {
-    resetAttention();
-    const { context } = stubContext({ [PATH]: [ok(overview([warehouse()]))] });
-    const node = await mount(context);
-    const link = () => node.querySelector(".needs-link");
-    expect(link()?.textContent).toBe("Reading Needs you...");
-    setAttention(needOverview([needItem("databricks-1", { source: "databricks", kind: "credit-over" })]));
-    expect(link()?.textContent).toBe("1 in Needs you");
-    setAttention(needOverview([]));
-    expect(link()?.textContent).toBe("Nothing needs you.");
+  it("keeps an open links menu and its focus over a poll that changes the tile", async () => {
+    const { context } = stubContext({
+      [PATH]: [ok(overview([warehouse()])), ok(overview([warehouse({ state: "STOPPING" })]))],
+    });
+    await mount(context);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    buttonNamed(tile(), "Links for Serverless Starter Warehouse").click();
+    await flush();
+    const item = document.activeElement?.textContent;
+    expect(document.activeElement?.closest(".menu-wrap")).not.toBeNull();
+    await poll();
+    expect(word()).toBe("Stopping");
+    expect(document.activeElement?.closest("[data-warehouse]")).toBe(tile());
+    expect(document.activeElement?.textContent).toBe(item);
+  });
+});
+
+describe("the credit's row on the Services tab (2026-12-23)", () => {
+  it("says since when the balance is old after a failed read, and a redraw does not move that time", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    resetTiles();
+    const { context } = stubContext({ [PATH]: [ok(overview([warehouse()], { spend: spend({ readAt: new Date().toISOString() }) }))] });
+    const node = frame();
+    document.getElementById("root")?.appendChild(node);
+    activateDatabricks(context, node);
+    await vi.advanceTimersByTimeAsync(0);
+    const good = timeWords(Date.now());
+    expect(doingText("credit")).toBe("$438.75 left");
+    // Every later read fails (nothing is queued), and each draws again.
+    await vi.advanceTimersByTimeAsync(POLL_IDLE_MS * 3 + 1000);
+    expect(timeWords(Date.now())).not.toBe(good);
+    expect(doingText("credit")).toBe(`$438.75 left. Not refreshed since ${good}`);
+  });
+
+  it("says what is missing when Databricks was read but has no balance", () => {
+    const of = (extra: Partial<DatabricksSpend>) => creditTile(overview([], { spend: spend(extra) })).summary;
+    expect(of({ creditUsd: null })).toBe("No credit amount set");
+    expect(of({ creditStart: null })).toBe("No credit dates set");
+    expect(of({ status: "never", totalUsd: null })).toBe("Spend not read yet");
+    expect(of({ status: "no_access", totalUsd: null })).toBe("Spend could not be read");
+    expect(creditTile(overview([], { spend: null })).summary).toBe("Spend not read yet");
+    expect(creditTile(null, new Error("down")).summary).toBe("Databricks could not be read");
+    expect(creditTile(null).summary).toBeUndefined();
+    // A balance from an old spend reading carries its age.
+    expect(creditTile(overview([], { spend: spend() })).also).toMatch(/^as of \d+ d ago$/);
   });
 });

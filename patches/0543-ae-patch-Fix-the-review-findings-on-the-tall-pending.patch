@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:48:35 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the tall pending card
+ reveal: one anchoring timer, skip layout reads when not following the bottom,
+ stop when the top cannot move, hook tests
+
+---
+ web/src/hooks/useAeRevealTop.test.tsx | 128 ++++++++++++++++++++++++++
+ web/src/hooks/useAeRevealTop.ts       |  26 +++++-
+ web/src/lib/aeRevealTop.test.ts       |   7 ++
+ 3 files changed, 156 insertions(+), 5 deletions(-)
+ create mode 100644 web/src/hooks/useAeRevealTop.test.tsx
+
+diff --git a/web/src/hooks/useAeRevealTop.test.tsx b/web/src/hooks/useAeRevealTop.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..09c95794b2825bbed9460ddec435fa5762d71dd5
+--- /dev/null
++++ b/web/src/hooks/useAeRevealTop.test.tsx
+@@ -0,0 +1,128 @@
++import { act, fireEvent, render } from "@testing-library/react";
++import { useRef } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  ConversationScrollLockContext,
++  type ConversationScrollLock,
++} from "@/components/ai-elements/conversation";
++import { useAeRevealTop } from "./useAeRevealTop";
++
++const HAND = ["wheel", "touchmove", "keydown", "pointerdown"];
++let frames: Map<number, FrameRequestCallback>;
++let nextFrame: number;
++let disconnect: ReturnType<typeof vi.fn>;
++let scrollIntoView: ReturnType<typeof vi.fn>;
++let idCounter = 0;
++
++function Card({ id }: { id: string }) {
++  const ref = useRef<HTMLSpanElement>(null);
++  useAeRevealTop(ref, true, id);
++  return (
++    <div data-testid="scroller" style={{ overflowY: "visible" }}>
++      <div>
++        <div data-testid="card">
++          <span ref={ref} />
++        </div>
++      </div>
++    </div>
++  );
++}
++
++function setup() {
++  const lock: ConversationScrollLock = {
++    stopScroll: vi.fn(),
++    state: { isAtBottom: true, escapedFromLock: false },
++  };
++  const view = render(
++    <ConversationScrollLockContext.Provider value={lock}>
++      <Card id={`reveal-test-${idCounter++}`} />
++    </ConversationScrollLockContext.Provider>,
++  );
++  const scroller = view.getByTestId("scroller");
++  const card = view.getByTestId("card");
++  // A 700 px card in a 600 px view.
++  card.getBoundingClientRect = () => ({ top: 0, bottom: 700, height: 700 }) as DOMRect;
++  Object.defineProperty(scroller, "clientHeight", { value: 600 });
++  const listeners = (el: HTMLElement) => {
++    const add = vi.spyOn(el, "addEventListener");
++    const remove = vi.spyOn(el, "removeEventListener");
++    return { add, remove };
++  };
++  return { view, scroller, card, scrollerSpy: listeners(scroller), cardSpy: listeners(card) };
++}
++const runFrame = () =>
++  act(() => {
++    const due = [...frames.entries()];
++    frames.clear();
++    for (const [, cb] of due) cb(0);
++  });
++const countHand = (spy: ReturnType<typeof vi.spyOn>) =>
++  spy.mock.calls.filter(([type]) => HAND.includes(type as string)).length;
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  frames = new Map();
++  nextFrame = 1;
++  disconnect = vi.fn();
++  scrollIntoView = vi.fn();
++  HTMLElement.prototype.scrollIntoView = scrollIntoView as never;
++  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
++    frames.set(nextFrame, cb);
++    return nextFrame++;
++  });
++  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
++  vi.stubGlobal(
++    "ResizeObserver",
++    class {
++      observe() {}
++      unobserve() {}
++      disconnect = disconnect;
++    },
++  );
++});
++afterEach(() => {
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++});
++
++describe("useAeRevealTop", () => {
++  it("leaves no frame, observer, listener or timer behind after the window or an unmount", () => {
++    for (const how of ["window", "unmount"] as const) {
++      const s = setup();
++      s.scroller.style.overflowY = "auto";
++      runFrame();
++      expect(scrollIntoView).toHaveBeenCalled();
++      if (how === "window") act(() => void vi.advanceTimersByTime(1600));
++      else s.view.unmount();
++      expect(frames.size).toBe(0);
++      expect(disconnect).toHaveBeenCalled();
++      expect(countHand(s.cardSpy.remove)).toBe(4);
++      expect(countHand(s.scrollerSpy.remove)).toBe(4);
++      expect(vi.getTimerCount()).toBe(0);
++      if (how === "window") s.view.unmount();
++    }
++  });
++
++  it("attaches each hand listener to a late scroller once", () => {
++    const s = setup();
++    runFrame();
++    expect(countHand(s.scrollerSpy.add)).toBe(0);
++    s.scroller.style.overflowY = "auto";
++    runFrame();
++    runFrame();
++    runFrame();
++    expect(countHand(s.scrollerSpy.add)).toBe(4);
++    s.view.unmount();
++  });
++
++  it("stops on a pointer press on the card and scrolls nothing afterwards", () => {
++    const s = setup();
++    fireEvent.pointerDown(s.card);
++    s.scroller.style.overflowY = "auto";
++    runFrame();
++    runFrame();
++    expect(scrollIntoView).not.toHaveBeenCalled();
++    expect(frames.size).toBe(0);
++    s.view.unmount();
++  });
++});
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 7530794efde7fce1990f523eb324aae80e7b1a71..dec0e797ec314a0f82b4dc8b4575adfe7c6eb52b 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -1,7 +1,7 @@
+ // A pending card taller than the chat view opens at its top, not its bottom (omnigent-ae,
+-// 2026-12-01). Measured on mount, on the next frame and when the card first resizes, because
+-// the chat has not scrolled to a new card when it mounts. Once per elicitation id; stops at
+-// the first reveal or the first scroll by hand. Does nothing outside a conversation.
++// 2026-12-01). Looks for the scroller each frame (it can be missing at mount), reveals once per
++// elicitation id, then for 1.5 s re-applies when a resize lets the chat's bottom pin move the card.
++// A scroll by hand, an unmount or the end of the window stops everything. Does nothing outside a conversation.
+ 
+ import { useContext, useLayoutEffect, type RefObject } from "react";
+ import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+@@ -42,7 +42,14 @@ export function useAeRevealTop(
+     let held = false;
+     let userScrolled = false;
+     let frame = 0;
++    let stopped = false;
++    let settled = false;
++    let anchorTimer = 0;
++    let anchorSet = false;
+     const stop = () => {
++      stopped = true;
++      window.clearTimeout(anchorTimer);
++      if (anchorSet && scroller) scroller.style.overflowAnchor = "";
+       cancelAnimationFrame(frame);
+       window.clearTimeout(watchTimer);
+       observer?.disconnect();
+@@ -64,6 +71,9 @@ export function useAeRevealTop(
+       return true;
+     };
+     const attempt = () => {
++      if (stopped || settled) return;
++      // Not held and not following the bottom: skip every layout read (the frame loop checks again).
++      if (!held && !lock.state.isAtBottom) return;
+       if (!scroller && !findScroller()) return;
+       if (!scroller) return;
+       const size = {
+@@ -85,10 +95,16 @@ export function useAeRevealTop(
+       lock.state.isAtBottom = false;
+       lock.state.escapedFromLock = true;
+       scroller.style.overflowAnchor = "none";
+-      window.setTimeout(() => {
++      anchorSet = true;
++      window.clearTimeout(anchorTimer);
++      anchorTimer = window.setTimeout(() => {
+         if (scroller) scroller.style.overflowAnchor = "";
++        anchorSet = false;
+       }, HOLD_MS);
++      const before = scroller.scrollTop;
+       card.scrollIntoView?.({ block: "start" });
++      // The top cannot get any closer (nothing left to scroll): stop writing for the rest of the window.
++      if (scroller.scrollTop === before) settled = true;
+     };
+     for (const type of HAND_EVENTS) card.addEventListener(type, onHand, { passive: true });
+     const watchTimer = window.setTimeout(stop, WATCH_MS);
+@@ -98,7 +114,7 @@ export function useAeRevealTop(
+     attempt();
+     frame = requestAnimationFrame(function again() {
+       attempt();
+-      frame = requestAnimationFrame(again);
++      if (!stopped) frame = requestAnimationFrame(again);
+     });
+     return stop;
+   }, [ref, pending, elicitationId, lock]);
+diff --git a/web/src/lib/aeRevealTop.test.ts b/web/src/lib/aeRevealTop.test.ts
+index ca46d50e5e5be8eadc33a1ec2a8e7c19b98bf064..f485e65a88458094db5c41a5b782856476619e8a 100644
+--- a/web/src/lib/aeRevealTop.test.ts
++++ b/web/src/lib/aeRevealTop.test.ts
+@@ -47,6 +47,13 @@ describe("aeShouldHoldTop", () => {
+     expect(aeShouldHoldTop({ ...held, viewHeight: 700 })).toBe(false);
+     expect(aeShouldHoldTop({ ...held, viewHeight: 640, spaceBelow: 40 })).toBe(false);
+   });
++  it("leaves a view with no height", () => {
++    expect(aeShouldHoldTop({ ...held, viewHeight: 0 })).toBe(false);
++  });
++  it("ignores a drift of one pixel and acts from two", () => {
++    for (const topOffset of [1, -1]) expect(aeShouldHoldTop({ ...held, topOffset })).toBe(false);
++    for (const topOffset of [2, -2]) expect(aeShouldHoldTop({ ...held, topOffset })).toBe(true);
++  });
+   it("leaves a view the person scrolled by hand", () => {
+     expect(aeShouldHoldTop({ ...held, userScrolled: true })).toBe(false);
+   });

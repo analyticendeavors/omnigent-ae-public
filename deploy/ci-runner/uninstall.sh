@@ -40,5 +40,6 @@ for i in $(seq 1 "$COUNT"); do
 done
 
 rm -f /etc/systemd/system/ghrunner@.service /etc/systemd/system/ghrunner.slice
+rm -rf /etc/systemd/system.control/ghrunner.slice.d
 systemctl daemon-reload
 echo "removed: units, slice and registrations. The ${RUNNER_USER} user and the packages stay."

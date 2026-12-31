@@ -5,6 +5,8 @@ import type { SocialSlot, SocialView } from "./api";
 
 export const HOUR = 3_600_000;
 export const DAY = 86_400_000;
+/** A read failed while the last answer is still here; Retry stands beside it. */
+export const HELD_WORDS = "Could not refresh. Showing the last answer.";
 /** The rows under "Up next". */
 export const UP_NEXT = 3;
 export const CHANNEL_NAMES: Record<string, string> = { ae: "AE", hc: "HC" };
@@ -20,8 +22,14 @@ export const PHONE_QUERY = `(max-width: ${PHONE_MAX}px)`;
 /** The server cuts a draft's preview here; a shorter preview is the whole text. */
 export const PREVIEW_CHARS = 160;
 
-/** Whether the page is phone-wide now (false where `matchMedia` is missing). */
-export function isPhone(): boolean {
+/** The full view drawn in the Social tab's stage (socialView.ts): "phone" or "desk", from the stage's own width. */
+const STAGE = "[data-sv-stage]";
+export const STAGE_EVENT = "sv-stage-width";
+
+/** Whether the page is phone-wide now (false where `matchMedia` is missing). *within* the Social tab's stage, whether the stage is. */
+export function isPhone(within?: Element): boolean {
+  const stage = within?.closest<HTMLElement>(STAGE);
+  if (stage) return stage.dataset.svStage === "phone";
   try {
     return typeof window.matchMedia === "function" && window.matchMedia(PHONE_QUERY).matches;
   } catch {
@@ -38,8 +46,14 @@ export function isTouch(): boolean {
   }
 }
 
-/** Call *onChange* whenever the page crosses the phone breakpoint; returns the stop function. */
-export function watchPhone(onChange: (phone: boolean) => void): () => void {
+/** Call *onChange* whenever the page (or the stage *within* sits in) crosses the phone breakpoint; returns the stop function. */
+export function watchPhone(onChange: (phone: boolean) => void, within?: Element): () => void {
+  const stage = within?.closest<HTMLElement>(STAGE);
+  if (stage) {
+    const moved = () => onChange(isPhone(stage));
+    stage.addEventListener(STAGE_EVENT, moved);
+    return () => stage.removeEventListener(STAGE_EVENT, moved);
+  }
   if (typeof window.matchMedia !== "function") return () => undefined;
   const query = window.matchMedia(PHONE_QUERY);
   const listener = (event: { matches: boolean }) => onChange(event.matches);
@@ -50,8 +64,10 @@ export function watchPhone(onChange: (phone: boolean) => void): () => void {
 // ── words and numbers ───────────────────────────────────────────────────────
 
 
-/** The wall-clock parts of *ms* in *tz*; the browser's zone when *tz* is not a zone name. */
+/** The wall-clock parts of *ms* in *tz*; the browser's zone when *tz* is not a zone name. All empty when *ms* is no
+ *  time: formatting that throws, and one odd record would blank the page. */
 export function zonedParts(ms: number, tz: string): { day: string; weekday: string; time: string; date: string } {
+  if (Number.isNaN(new Date(ms).getTime())) return { day: "", weekday: "", time: "", date: "" };
   const at = (options: Intl.DateTimeFormatOptions) => {
     try {
       return new Intl.DateTimeFormat("en-US", { timeZone: tz, ...options }).format(ms);
@@ -82,14 +98,32 @@ export function dueLabel(due: string, now: number, tz: string): string {
   return ms - now < 6 * DAY ? `${then.weekday} ${then.time}` : `${then.date} ${then.time}`;
 }
 
+/** The idea of the post's last request, as it was typed. */
+export const askedIdea = (slot: SocialSlot, topic: string): string => slot.draft_request?.note?.trim() || topic;
+
+/** What an own post was asked with, shown while it has no text; "" for another post, or when nothing was asked. */
+export const ideaOf = (slot: SocialSlot): string => (slot.kind === "own" ? askedIdea(slot, slot.draft_request?.topic || slot.topic || slot.asked?.topic || "") : "");
+
+/** The first line of *text*, cut at a word with dots when it is longer than *max*. */
+export function shortLine(text: string, max: number): string {
+  const line = [...text.trim().split("\n")[0].trim()];
+  if (line.length <= max) return line.join("");
+  const head = line.slice(0, max - 3).join("");
+  // A cut inside a word goes back to the word before it; one long word stays cut.
+  const whole = line[max - 3] === " " ? head : head.replace(/\s+\S*$/, "");
+  return `${whole.trimEnd()}...`;
+}
+
 /** The row's title: "Video: ...", "Short: ...", "Livestream: ...", "Community post: ...", "Tool: ...". */
 export function slotTitle(slot: SocialSlot): string {
   const name = slot.title ?? "";
   const join = (lead: string, rest: string) => (rest ? `${lead}: ${rest}` : lead);
   if (slot.kind === "tool") return join("Tool", slot.tool ?? "");
   if (slot.kind === "expert") return join("Expert post", slot.topic ?? "");
+  if (slot.kind === "own") return join("Your post", shortLine(slot.draft_preview || ideaOf(slot), 60));
   if (slot.platform === "yt_community") return join("Community post", name);
-  if (slot.kind === "short") return join("Short", name);
+  // Before its video has a name, the text says which Short it is.
+  if (slot.kind === "short") return join("Short", name || shortLine(slot.draft_preview ?? "", 60));
   if (slot.kind === "live") return join("Livestream", name);
   return join("Video", name);
 }
@@ -104,8 +138,20 @@ export function upNext(slots: SocialSlot[], now: number, n = UP_NEXT): SocialSlo
   return [...late, ...rows.filter((slot) => Date.parse(slot.due) >= now)].slice(0, n);
 }
 
-export const overdueCount = (view: SocialView, now: number) =>
-  view.slots.filter((slot) => open(slot) && Date.parse(slot.due) < now).length;
+/** The one late number (2026-12-21). With the whole list here it counts the listed posts, so it always agrees
+ *  with the late rows on screen, also when a post turns late between two reads. When the server cut the list to
+ *  size, its own count (taken before the cut) stands. A post with no channel counts under every filter, as it lists (the server's total less its two channels). */
+export const overdueCount = (view: SocialView, now: number, channel: "all" | "ae" | "hc" = "all"): number =>
+  view.truncated && view.late
+    ? channel === "all"
+      ? view.late.total
+      : view.late.total - view.late[channel === "ae" ? "hc" : "ae"]
+    : view.slots.filter(
+        (slot) =>
+          open(slot) &&
+          Date.parse(slot.due) < now &&
+          (channel === "all" || (slot.channel !== "ae" && slot.channel !== "hc") || slot.channel === channel),
+      ).length;
 
 /** Open posts due later today (in the rules' time zone) that are not yet overdue. */
 export function dueTodayCount(view: SocialView, now: number): number {
@@ -182,8 +228,6 @@ export function openUrl(slot: SocialSlot, view: Pick<SocialView, "channel_ids"> 
 }
 
 
-/** "Post on LinkedIn" or, for a Community post, "Post on YouTube". */
-export const postLabel = (slot: SocialSlot): string => (slot.platform === "linkedin" ? "Post on LinkedIn" : "Post on YouTube");
 
 /** The site's name for the "Back from ..." banner. */
 export const siteName = (platform: SocialSlot["platform"]): string => (platform === "linkedin" ? "LinkedIn" : "YouTube");
@@ -276,4 +320,17 @@ export function isFirstLineBold(text: string): boolean {
     return part;
   });
   return bold && !plain;
+}
+
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+/**
+ * A draft as the clipboard's text/html: one paragraph per line, an empty line as an empty paragraph.
+ * LinkedIn's composer turns each bare line break of a plain-text paste into a space (2026-11-30).
+ */
+export function draftHtml(text: string): string {
+  return text
+    .split(/\r\n|\r|\n/)
+    .map((row) => `<p>${row ? row.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]) : "<br>"}</p>`)
+    .join("");
 }

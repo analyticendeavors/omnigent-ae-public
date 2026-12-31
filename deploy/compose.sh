@@ -44,6 +44,24 @@ fi
 # The overlay's env_file reads these (compose interpolates ${AE_SERVER_SETTINGS}
 # from the process environment), so it follows this checkout or the override.
 export AE_SERVER_SETTINGS="$SERVER_SETTINGS" AE_SERVER_SECRETS="$SERVER_SECRETS"
+# The overlay mounts the deploy state from ${AE_AUTO_UPDATE_HOST_DIR:-${HOME}/...}.
+# The boot-time system unit runs this with no HOME, so after a reboot that became
+# /.omnigent-ae-auto-update and the server would not start (2026-12-11). With no
+# HOME, and no folder named by the caller or by either env file, use the checkout
+# owner's home: auto-update.sh runs as that user and keeps its state there. The
+# files are checked first (any form compose reads: export, spaces, quotes; an
+# empty value counts as unset, as in the overlay) because an exported value beats
+# --env-file in compose. A caller with HOME keeps the overlay's default.
+host_dir_re="^[[:space:]]*(export[[:space:]]+)?AE_AUTO_UPDATE_HOST_DIR[[:space:]]*=[[:space:]]*[\"']?[^[:space:]#\"']"
+if [ -z "${HOME:-}" ] && [ -z "${AE_AUTO_UPDATE_HOST_DIR:-}" ] \
+  && ! grep -Eqs "$host_dir_re" "$SERVER_SETTINGS" "$SERVER_SECRETS"; then
+  owner_home="$(getent passwd "$(stat -c %u "$ROOT" 2>/dev/null)" 2>/dev/null | cut -d: -f6)" || owner_home=""
+  if [ -n "$owner_home" ]; then
+    export AE_AUTO_UPDATE_HOST_DIR="$owner_home/.omnigent-ae-auto-update"
+  else
+    warn "compose.sh: no HOME and no home folder for the owner of $ROOT, so the deploy state mounts from /.omnigent-ae-auto-update; set AE_AUTO_UPDATE_HOST_DIR in $SERVER_SETTINGS"
+  fi
+fi
 UPSTREAM_COMPOSE="$UPSTREAM_DIR/deploy/docker/docker-compose.yaml"
 OVERRIDE="$ROOT/deploy/docker-compose.override.yml"
 LOCAL_COMPOSE="$ROOT/config/compose.local.yml"

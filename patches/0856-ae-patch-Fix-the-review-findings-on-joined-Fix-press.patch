@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:24:51 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on joined Fix presses
+
+A line that was tried before is never joined, the wait covers a slow lookup of another press, and a line still waiting is not called sent.
+---
+ .../aeProgress/AeFixConflicts.test.tsx        | 15 ++++++-
+ .../components/aeProgress/AeFixConflicts.tsx  | 18 +++++---
+ web/src/components/aeProgress/AeFixingRow.tsx | 13 ++++--
+ web/src/lib/aeFixJoin.test.ts                 | 44 +++++++++++++++++--
+ web/src/lib/aeFixJoin.ts                      | 33 +++++++++++---
+ web/src/lib/aeWaitingInbox.ts                 | 20 +++++++--
+ web/src/store/chatStore.ts                    |  2 +-
+ 7 files changed, 124 insertions(+), 21 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeFixConflicts.test.tsx b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+index a778b289b27ad0d784777134ce83288d85560dd8..e55f58f308a29e1c650949e97977306020132104 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.test.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+@@ -101,10 +101,23 @@ describe("Fix conflicts in the chat it goes to", () => {
+     const text = `Fix conflicts: PR #5 (o/r) conflicts with main. ${URL} Merge main into its branch.`;
+     const line = { queueId: "q", text, conversationId: "conv_b" };
+     useChatStore.setState({ queuedMessages: [line] });
+-    render(withClient(<AeFixConflicts {...sent} sentTo="conv_b" sentToTitle="Builder" />));
++    const item = { ...CONFLICT, fixing: true, fix_sent_at: NOW / 1000, fix_sent_to: "conv_b" };
++    render(
++      withClient(
++        <>
++          <AeFixConflicts {...sent} sentTo="conv_b" sentToTitle="Builder" />
++          <AeFixingRow item={item} nowMs={NOW} />
++        </>,
++      ),
++    );
+     expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sending$/);
++    const row = screen.getByTestId("ae-fixing-row");
++    expect(row).toHaveTextContent(/^PR #5 conflict: fix goes once the chat is free$/);
++    act(() => useChatStore.setState({ queuedMessages: [{ ...line, requiresRetry: true }] }));
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Not sent$/);
+     act(() => useChatStore.setState({ queuedMessages: [] }));
+     expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent to Builder/);
++    expect(row).toHaveTextContent(/fix sent .*, working$/);
+   });
+ });
+ 
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+index f78a6b11d5ddc80d2412e4ecaf3ae8e49a27d732..de7b05c2222800cfcf247c21ca8bbdb5b95abcc6 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -9,7 +9,7 @@ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+ import { AE_FIX_HOLD_MS, aeMarkFixing } from "@/lib/aeConflictFix";
+ import { aeClock } from "@/lib/aeProgress";
+-import { aeFixWaits } from "@/lib/aeFixJoin";
++import { aeFixQueued } from "@/lib/aeFixJoin";
+ import { aeFixConflicts } from "@/lib/aeWaitingInbox";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { Link } from "@/lib/routing";
+@@ -22,6 +22,14 @@ interface Sent {
+   title: string | null;
+ }
+ 
++const QUEUED = {
++  waits: {
++    label: "Sending",
++    title: "Goes once the chat is free; another Fix joins the same message",
++  },
++  retry: { label: "Not sent", title: "Press Retry on its line in that chat" },
++};
++
+ export function AeFixConflicts({
+   sessionId,
+   prUrl,
+@@ -80,7 +88,7 @@ export function AeFixConflicts({
+   };
+   // In the chat it went to, its name says nothing.
+   const here = useChatStore((s) => s.conversationId !== null && s.conversationId === sent?.to);
+-  const waits = useChatStore((s) => aeFixWaits(s.queuedMessages, prUrl));
++  const queued = useChatStore((s) => aeFixQueued(s.queuedMessages, prUrl));
+   const chip = cn(
+     AE_BTN,
+     AE_BTN_MAIN,
+@@ -94,11 +102,11 @@ export function AeFixConflicts({
+       <span
+         className={cn(chip, "cursor-default opacity-60")}
+         aria-disabled="true"
+-        title={waits ? "Goes once the chat is free; another Fix joins the same message" : undefined}
++        title={queued ? QUEUED[queued].title : undefined}
+         data-testid="ae-fix-conflicts"
+       >
+-        {waits ? (
+-          "Sending"
++        {queued ? (
++          QUEUED[queued].label
+         ) : sent.title && !here ? (
+           <>
+             Sent to&nbsp;
+diff --git a/web/src/components/aeProgress/AeFixingRow.tsx b/web/src/components/aeProgress/AeFixingRow.tsx
+index 47e20727b01dae129d7751cd21245d1e5c6ac9ba..aec592893e93d989b270f1fd065008754ab33b3f 100644
+--- a/web/src/components/aeProgress/AeFixingRow.tsx
++++ b/web/src/components/aeProgress/AeFixingRow.tsx
+@@ -1,6 +1,7 @@
+ // A conflict whose fix is sent (omnigent-ae, 2026-12-17): one quiet Timeline line outside Your
+ // move that names the chat the line went to, when that is another one, and whether it is on it.
+ 
++import { aeFixQueued } from "@/lib/aeFixJoin";
+ import { aeClock } from "@/lib/aeProgress";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { Link } from "@/lib/routing";
+@@ -11,12 +12,18 @@ function prNumber(url: string | null | undefined): string | null {
+   return /\/pull\/(\d+)/.exec(url ?? "")?.[1] ?? null;
+ }
+ 
++const QUEUED = {
++  waits: "fix goes once the chat is free",
++  retry: "fix not sent, press Retry on its line in that chat",
++};
++
+ export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: number }) {
+   const number = prNumber(item.url);
+   const when = item.fix_sent_at ? ` ${aeClock(item.fix_sent_at, undefined, nowMs)}` : "";
+   const state = item.fix_chat_busy === false ? "idle, waiting for its push" : "working";
+   const to = item.fix_sent_to;
+   // In the chat it went to, its name says nothing.
++  const queued = useChatStore((s) => aeFixQueued(s.queuedMessages, item.url ?? ""));
+   const here = useChatStore((s) => s.conversationId !== null && s.conversationId === to);
+   return (
+     <div
+@@ -25,8 +32,8 @@ export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: numbe
+     >
+       <span aria-hidden className="size-2 shrink-0 rounded-full bg-amber-500" />
+       <span className="min-w-0 flex-1">
+-        {`${number ? `PR #${number}` : "PR"} conflict: fix sent${when}`}
+-        {to && !here && item.fix_sent_to_title ? (
++        {`${number ? `PR #${number}` : "PR"} conflict: ${queued ? QUEUED[queued] : `fix sent${when}`}`}
++        {!queued && to && !here && item.fix_sent_to_title ? (
+           <>
+             {" to "}
+             <Link to={`/c/${to}`} className="font-semibold text-link hover:underline">
+@@ -34,7 +41,7 @@ export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: numbe
+             </Link>
+           </>
+         ) : null}
+-        {`, ${state}`}
++        {queued ? null : `, ${state}`}
+       </span>
+     </div>
+   );
+diff --git a/web/src/lib/aeFixJoin.test.ts b/web/src/lib/aeFixJoin.test.ts
+index 9a62b8fd5000fac17842c350c5b8a36b3c47624c..c201eb29d8ca548f5d820c055562de77a084f0ee 100644
+--- a/web/src/lib/aeFixJoin.test.ts
++++ b/web/src/lib/aeFixJoin.test.ts
+@@ -8,7 +8,8 @@ vi.mock("@/lib/identity", async (original) => ({
+ }));
+ 
+ import { initChatStore, useChatStore } from "@/store/chatStore";
+-import { AE_FIX_JOIN_MS, aeFixWaits, aeJoinFix, aeNextToSend } from "./aeFixJoin";
++import { aeFixConflicts } from "./aeWaitingInbox";
++import { AE_FIX_JOIN_MS, aeFixQueued, aeJoinFix, aeNextToSend } from "./aeFixJoin";
+ 
+ const url = (n: number) => `https://github.com/o/r/pull/${n}`;
+ const line = (n: number) =>
+@@ -57,8 +58,8 @@ describe("Fix conflicts lines for one chat", () => {
+     fix(6);
+     await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS - 500);
+     expect(sent()).toEqual([]);
+-    expect(aeFixWaits(queue(), `${url(6)}/`)).toBe(true);
+-    expect(aeFixWaits(queue(), url(66))).toBe(false);
++    expect(aeFixQueued(queue(), `${url(6)}/`)).toBe("waits");
++    expect(aeFixQueued(queue(), url(66))).toBeNull();
+     await vi.advanceTimersByTimeAsync(1_000);
+     expect(sent()).toEqual([both]);
+     expect(queue()).toEqual([]);
+@@ -87,6 +88,43 @@ describe("Fix conflicts lines for one chat", () => {
+     expect(queue().map((m) => m.text)).toEqual([own.text, line(5), line(6), line(7)]);
+   });
+ 
++  it("waits for a press the server is slow to look up, and goes alone when it is refused", async () => {
++    setStatus("idle");
++    const fixes: ((answer: Response) => void)[] = [];
++    fetchMock.mockImplementation((path: string) =>
++      path === "/v1/ae/prs/fix-conflicts"
++        ? new Promise((answer) => void fixes.push(answer))
++        : Promise.resolve(new Response(JSON.stringify({ queued: true }), { status: 202 })),
++    );
++    const answer = (n: number) => new Response(JSON.stringify({ message: line(n) }));
++    const first = aeFixConflicts("far", url(5));
++    const second = aeFixConflicts("far", url(6));
++    const third = aeFixConflicts("far", url(7)).catch(() => "refused");
++    fixes[0]!(answer(5));
++    await first;
++    await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS * 2);
++    expect(sent()).toEqual([]);
++    fixes[1]!(answer(6));
++    await second;
++    await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS * 2);
++    expect(sent()).toEqual([]);
++    fixes[2]!(new Response("{}", { status: 409 }));
++    expect(await third).toBe("refused");
++    await vi.advanceTimersByTimeAsync(10);
++    expect(sent()).toEqual([both]);
++  });
++
++  it("joins nothing to a line that was tried: the server may have it under its id", async () => {
++    setStatus("idle");
++    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
++    fix(5);
++    const id = queue()[0]!.stableId;
++    await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS + 100);
++    fix(6);
++    expect(queue().map((m) => m.text)).toEqual([line(5), line(6)]);
++    expect(queue()[0]!.stableId).toBe(id);
++  });
++
+   it("lets a message typed meanwhile go first", () => {
+     fix(5);
+     const typed = { queueId: "q", text: "And the docs?", conversationId: "far" };
+diff --git a/web/src/lib/aeFixJoin.ts b/web/src/lib/aeFixJoin.ts
+index 9a7097832b4e61d49af07c6e5ae4b6701ae9536b..24ea2b962d2443de146da06e485772f9c39de1a2 100644
+--- a/web/src/lib/aeFixJoin.ts
++++ b/web/src/lib/aeFixJoin.ts
+@@ -11,9 +11,13 @@ export const AE_FIX_JOIN_MS = 5_000;
+ const TOGETHER = "Do these in one go, then report once.";
+ const isFix = (line: string) => /^Fix conflicts: PR #\d+ \(/.test(line);
+ 
+-/** Whether a queued message is fix lines only, so another may join it. */
++/**
++ * Whether a queued message is fix lines only, so another may join it. One without a hold was tried
++ * before (or came back with a reload): the server may have it, and only its own id tells.
++ */
+ const takesFix = (m: QueuedMessage) =>
+   isFix(m.text) &&
++  m.aeHoldUntil !== undefined &&
+   !m.requiresRetry &&
+   !m.files?.length &&
+   m.text.split("\n").every((line) => isFix(line) || line === TOGETHER);
+@@ -39,16 +43,35 @@ export function aeQueueFix(
+   return queue.map((m) => (m === waits ? { ...m, text: aeJoinFix(m.text, line), ...fresh } : m));
+ }
+ 
++// Presses the server is still looking up, per chat: a slow answer must not end the wait early.
++const lookups = new Map<string, number>();
++
++/** A press for a chat went to the server; call the result once it answered. */
++export function aeFixLookup(conversationId: string): () => void {
++  lookups.set(conversationId, (lookups.get(conversationId) ?? 0) + 1);
++  return () => void lookups.set(conversationId, (lookups.get(conversationId) ?? 1) - 1);
++}
++
+ /** The chat's next message to send: one that still waits for company lets the others by. */
+ export const aeNextToSend = (
+   queue: readonly QueuedMessage[],
+   conversationId: string,
+   now = Date.now(),
+ ): QueuedMessage | undefined =>
+-  queue.find((m) => m.conversationId === conversationId && !(m.aeHoldUntil && m.aeHoldUntil > now));
++  queue.find(
++    (m) =>
++      m.conversationId === conversationId &&
++      !(m.aeHoldUntil && (m.aeHoldUntil > now || lookups.get(conversationId))),
++  );
+ 
+-/** Whether the fix of `prUrl` still waits in this page's queue. */
+-export const aeFixWaits = (queue: readonly QueuedMessage[], prUrl: string): boolean => {
++/** The fix of `prUrl` in this page's queue: on its way, or waiting for the user's Retry. */
++export const aeFixQueued = (
++  queue: readonly QueuedMessage[],
++  prUrl: string,
++): "waits" | "retry" | null => {
+   const url = prUrl.trim().replace(/\/+$/, "").toLowerCase();
+-  return queue.some((m) => isFix(m.text) && m.text.toLowerCase().split(/\s+/).includes(url));
++  const line = queue.findLast(
++    (m) => isFix(m.text) && m.text.toLowerCase().split(/\s+/).includes(url),
++  );
++  return line ? (line.requiresRetry ? "retry" : "waits") : null;
+ };
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 138b38c21033f0c89d5d184ed3c7fc9c22a5733f..8cc5a768f965f0cad3e3f3fbc502a07a3eea4622 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -3,6 +3,7 @@
+ // cards show in full above it, so they are left out; this chat's steps the list has not read yet
+ // come from its progress record. What the user does to a row is queued as the chat's line.
+ 
++import { aeFixLookup } from "@/lib/aeFixJoin";
+ import type { AeProgressCheckpoint, AeProgressView } from "@/lib/aeProgress";
+ import { type AeMergePr, aeMergePr } from "@/lib/aeMergeForMe";
+ import {
+@@ -423,9 +424,22 @@ export async function aeFixConflicts(
+   sessionId: string,
+   prUrl: string,
+ ): Promise<{ sentAt: number; sessionId: string; title: string | null }> {
+-  const data = await postJson("/v1/ae/prs/fix-conflicts", { session_id: sessionId, pr: prUrl });
+-  if (typeof data.message !== "string") throw new Error("the server sent no line to send");
+-  useChatStore.getState().aeEnqueueFix(sessionId, data.message);
++  const answered = aeFixLookup(sessionId);
++  let data: Awaited<ReturnType<typeof postJson>>;
++  try {
++    data = await postJson("/v1/ae/prs/fix-conflicts", { session_id: sessionId, pr: prUrl });
++    if (typeof data.message !== "string") throw new Error("the server sent no line to send");
++    useChatStore.getState().aeEnqueueFix(sessionId, data.message);
++  } catch (error) {
++    // An earlier press may have waited for this one only.
++    setTimeout(() => {
++      useChatStore.getState().maybeFlushQueuedHead();
++      useChatStore.getState().flushBackgroundQueues();
++    });
++    throw error;
++  } finally {
++    answered();
++  }
+   return {
+     sentAt: typeof data.sent_at === "number" ? data.sent_at : Date.now() / 1000,
+     sessionId: typeof data.session_id === "string" ? data.session_id : sessionId,
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index a9ef8bd7001a3ebbab49cddb7ec760983ccaae12..249e434652aedd1037d7f6488444520df0693027 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -2322,7 +2322,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+             return {
+               queuedMessages: [
+                 ...st.queuedMessages.slice(0, at),
+-                head,
++                { ...head, aeHoldUntil: undefined },
+                 ...st.queuedMessages.slice(at),
+               ],
+             };

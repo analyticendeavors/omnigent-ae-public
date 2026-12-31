@@ -284,6 +284,10 @@ def test_agents_cost_and_review_are_collected(rig: Rig) -> None:
                 "personas": None,
                 "findings_returned": 5,
                 "findings_fixed": 4,
+                "pr": None,
+                "head_sha": None,
+                "reviewer_detail": [],
+                "reviewer_mismatch": False,
             },
             {
                 "round": 2,
@@ -291,6 +295,10 @@ def test_agents_cost_and_review_are_collected(rig: Rig) -> None:
                 "personas": None,
                 "findings_returned": 1,
                 "findings_fixed": 1,
+                "pr": None,
+                "head_sha": None,
+                "reviewer_detail": [],
+                "reviewer_mismatch": False,
             },
         ],
     }
@@ -1022,3 +1030,81 @@ def test_persona_matches_a_hyphenated_word_and_drops_duplicate_slugs() -> None:
         preset_runs.reviewer_persona("subagent", "reviewer", "security-focused pass") == "security"
     )
     assert preset_runs._clean_personas(["a", "b", "a"]) == ["a", "b"]
+
+
+def test_reviewer_entry_reads_session_tokens_and_leaves_native_unknown() -> None:
+    conv = SimpleNamespace(
+        session_usage={
+            "total_cost_usd": 0.4,
+            "by_model": {"m": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 9000}},
+        },
+        model_override="m",
+        reasoning_effort="high",
+    )
+    item = {"kind": "codex", "findings": 3, "findings_fixed": 2}
+    got = preset_runs.reviewer_entry(item, conv)
+    assert (got["tokens"], got["tokens_source"], got["cost_usd"]) == (150.0, "session", 0.4)
+    assert (got["model"], got["effort"], got["persona"]) == ("m", "high", "codex")
+    native = preset_runs.reviewer_entry({"kind": "native", "description": "security pass"}, None)
+    assert native["tokens"] is None and native["tokens_source"] == "unknown"
+    assert native["persona"] == "security" and native["findings_fixed"] == 0
+
+
+def test_round_keeps_pr_head_and_reviewers_and_old_calls_still_work(tmp_path: Path) -> None:
+    state = preset_runs.StateFile(tmp_path / "s.json")
+    sha = "a" * 40
+    rev = [preset_runs.reviewer_entry({"kind": "native"}, None)]
+    preset_runs.record_review(
+        state, "lead", 1, 2, 1, call_id="r1", pr="u", head_sha=sha, reviewers=rev
+    )
+    preset_runs.record_review(state, "lead", 1, 0, 0, call_id="r2")
+    with state.locked() as data:
+        rounds = data["reports"]["lead"]["rounds"]
+    assert rounds[0]["pr"] == "u" and rounds[0]["head_sha"] == sha
+    assert rounds[0]["reviewer_detail"] == rev
+    assert rounds[1]["reviewer_detail"] == [] and rounds[1]["pr"] is None
+
+
+def _child(tokens: int, usd: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="child1",
+        session_usage={"total_cost_usd": usd, "by_model": {"m": {"input_tokens": tokens}}},
+        model_override="m",
+        reasoning_effort=None,
+    )
+
+
+def test_a_reused_reviewer_child_counts_only_the_change_each_round(tmp_path: Path) -> None:
+    from ae_omni_policies import preset_review, preset_stats
+
+    state = preset_runs.StateFile(tmp_path / "s.json")
+    item = {"kind": "claude", "findings": 1, "findings_fixed": 1}
+    for rid, tokens, usd in (("r1", 1000, 1.0), ("r2", 1500, 1.5)):
+        entry = preset_runs.reviewer_entry(item, _child(tokens, usd))
+        preset_runs.record_review(state, "lead", 1, 1, 1, call_id=rid, reviewers=[entry])
+    with state.locked() as data:
+        rounds = data["reports"]["lead"]["rounds"]
+    assert [r["reviewer_detail"][0]["tokens"] for r in rounds] == [1000, 500]
+    assert [r["reviewer_detail"][0]["cost_usd"] for r in rounds] == [1.0, 0.5]
+    run = preset_stats.run_from_line({"review": {"reported": True, "rounds": rounds}})
+    kind = preset_review._by_reviewer_kind([run])[2]["claude"]
+    assert (kind["fixed"], kind["tokens_per_fixed"], kind["usd_per_fixed"]) == (2, 750, 0.75)
+
+
+def test_a_round_whose_reviewers_claim_more_fixes_than_the_round_is_flagged() -> None:
+    entry = preset_runs.reviewer_entry(
+        {"kind": "claude", "findings": 3, "findings_fixed": 3}, None
+    )
+    (rnd,) = preset_runs._add_round([], 1, 3, 1, None, reviewers=[entry])
+    assert rnd["reviewer_mismatch"] is True
+
+
+def test_a_reviewer_total_below_its_last_snapshot_counts_whole() -> None:
+    first = preset_runs.reviewer_entry({"kind": "claude"}, _child(1000, 1.0))
+    (r1,) = preset_runs._add_round([], 1, 1, 1, None, reviewers=[first])
+    restarted = preset_runs.reviewer_entry({"kind": "claude"}, _child(200, 0.2))
+    rounds = preset_runs._add_round([r1], 1, 1, 1, None, reviewers=[restarted])
+    assert (
+        rounds[1]["reviewer_detail"][0]["tokens"],
+        rounds[1]["reviewer_detail"][0]["cost_usd"],
+    ) == (200, 0.2)

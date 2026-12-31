@@ -98,10 +98,12 @@ export function chart(score: SocialScore): SVGElement {
   const W = 640;
   const H = 240;
   const left = 30;
+  /** The target's name stands beside its line, where no bar or number is. */
+  const right = 62;
   const bottom = 28;
   const topPad = 14;
   const plot = H - bottom - topPad;
-  const step = (W - left - 8) / Math.max(1, weeks.length);
+  const step = (W - left - right) / Math.max(1, weeks.length);
   const barW = step * 0.62;
   const y = (n: number) => topPad + plot - (plot * n) / ceiling;
   const root = svg("svg", {
@@ -111,7 +113,7 @@ export function chart(score: SocialScore): SVGElement {
     "aria-label": `LinkedIn posts per week, last ${weeks.length} weeks; target ${score.week_target} a week`,
   });
   for (let n = 0; n <= ceiling; n += ceiling > 6 ? 2 : 1) {
-    root.appendChild(svg("line", { x1: left, x2: W - 4, y1: y(n), y2: y(n), class: "sv-grid" }));
+    root.appendChild(svg("line", { x1: left, x2: W - right, y1: y(n), y2: y(n), class: "sv-grid" }));
     root.appendChild(svg("text", { x: left - 6, y: y(n) + 4, class: "sv-axis", "text-anchor": "end" }, String(n)));
   }
   weeks.forEach((week, at) => {
@@ -138,8 +140,8 @@ export function chart(score: SocialScore): SVGElement {
     }
     root.appendChild(svg("text", { x: x + barW / 2, y: H - 8, class: "sv-axis", "text-anchor": "middle" }, weekLabel(week.start)));
   });
-  root.appendChild(svg("line", { x1: left, x2: W - 4, y1: y(score.week_target), y2: y(score.week_target), class: "sv-target" }));
-  root.appendChild(svg("text", { x: W - 6, y: y(score.week_target) - 5, class: "sv-target-l", "text-anchor": "end" }, `Target ${score.week_target}`));
+  root.appendChild(svg("line", { x1: left, x2: W - right, y1: y(score.week_target), y2: y(score.week_target), class: "sv-target" }));
+  root.appendChild(svg("text", { x: W - right + 6, y: y(score.week_target) + 4, class: "sv-target-l" }, `Target ${score.week_target}`));
   return root;
 }
 

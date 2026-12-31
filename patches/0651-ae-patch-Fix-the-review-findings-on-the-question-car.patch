@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:58:49 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the question cards
+
+A card answered elsewhere, or kept with a refusal, gets Dismiss, which drops its typed reply. Answer outcomes and replies are held per card by the section, so leaving a card while its answer is out keeps the result, and the section starts over when the chat changes. A settled 409 keeps the card's controls off. A long picture name wraps inside the card, duplicate choices get distinct keys, the reply field takes the focus after a row's Answer, and the row's buttons are named after their question.
+---
+ .../aeProgress/AeQuestionCards.test.tsx       | 131 +++++++++++++++-
+ .../components/aeProgress/AeQuestionCards.tsx | 148 ++++++++++++++----
+ 2 files changed, 243 insertions(+), 36 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 86475c35993972b7cbd3799ece789e6ef679a360..a208d97c4a97e3fb80cb946f7a5ec4e927a7a252 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+@@ -8,12 +8,18 @@ const navigateMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/routing", () => ({ useNavigate: () => navigateMock }));
+ // A picture read that never settles: the card shows its caption while it loads.
+ const fileReads = vi.hoisted(() => vi.fn());
++// Counts the card's own calls; the module's guard would hide a second one from the route.
++vi.mock("@/lib/aeWaitingCards", async (importOriginal) => {
++  const real = await importOriginal<typeof waitingCards>();
++  return { ...real, answerAeCardOnce: vi.fn(real.answerAeCardOnce) };
++});
+ vi.mock("@/hooks/useFileContent", () => ({
+   fetchFileContent: fileReads,
+   fileContentToBlob: vi.fn(),
+ }));
+ 
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import * as waitingCards from "@/lib/aeWaitingCards";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ 
+ const SID = "conv_q";
+@@ -40,6 +46,8 @@ const TASK = item({
+ 
+ let answerStatus = 200;
+ let answerMessage = "that question was already answered or closed";
++// A gate the answer route waits on, for an answer still in flight.
++let answerGate: Promise<void> | null = null;
+ const answers: { url: string; body: string }[] = [];
+ 
+ function respond(body: unknown, status = 200) {
+@@ -49,7 +57,9 @@ function respond(body: unknown, status = 200) {
+ beforeEach(() => {
+   answerStatus = 200;
+   answerMessage = "that question was already answered or closed";
++  answerGate = null;
+   answers.length = 0;
++  vi.mocked(waitingCards.answerAeCardOnce).mockClear();
+   navigateMock.mockReset();
+   fileReads.mockReset();
+   fileReads.mockReturnValue(new Promise(() => {}));
+@@ -57,6 +67,7 @@ beforeEach(() => {
+   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+     if (url.endsWith("/answer")) {
+       answers.push({ url, body: String(init?.body) });
++      if (answerGate) await answerGate;
+       return respond(
+         answerStatus === 200 ? { ok: true } : { error: { message: answerMessage } },
+         answerStatus,
+@@ -67,19 +78,19 @@ beforeEach(() => {
+ });
+ afterEach(cleanup);
+ 
+-function renderCards(items: AeWaitingItem[]) {
++function renderCards(items: AeWaitingItem[], sessionId = SID) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   const view = render(
+     <QueryClientProvider client={client}>
+-      <AeQuestionCards items={items} />
++      <AeQuestionCards items={items} sessionId={sessionId} />
+     </QueryClientProvider>,
+   );
+   return {
+     ...view,
+-    rerender: (next: AeWaitingItem[]) =>
++    rerender: (next: AeWaitingItem[], nextSession = sessionId) =>
+       view.rerender(
+         <QueryClientProvider client={client}>
+-          <AeQuestionCards items={next} />
++          <AeQuestionCards items={next} sessionId={nextSession} />
+         </QueryClientProvider>,
+       ),
+   };
+@@ -100,9 +111,7 @@ describe("AeQuestionCards", () => {
+ 
+   it("posts a choice once and disables the card", async () => {
+     renderCards([item({})]);
+-    const [first] = screen.getAllByTestId("ae-q-choice");
+-    fireEvent.click(first);
+-    fireEvent.click(first);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+     await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
+     expect(answers).toEqual([
+       { url: "/v1/ae/cards/card_budget/answer", body: JSON.stringify({ answer: "$10 a month" }) },
+@@ -112,6 +121,19 @@ describe("AeQuestionCards", () => {
+     }
+   });
+ 
++  it("posts once for two Enters in the same tick", async () => {
++    renderCards([item({})]);
++    const reply = screen.getByTestId("ae-q-reply");
++    fireEvent.change(reply, { target: { value: "Keep $5" } });
++    act(() => {
++      fireEvent.keyDown(reply, { key: "Enter" });
++      fireEvent.keyDown(reply, { key: "Enter" });
++    });
++    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
++    expect(waitingCards.answerAeCardOnce).toHaveBeenCalledTimes(1);
++    expect(answers).toHaveLength(1);
++  });
++
+   it("posts the reply box's text on Enter", async () => {
+     renderCards([item({})]);
+     const reply = screen.getByTestId("ae-q-reply");
+@@ -176,4 +198,97 @@ describe("AeQuestionCards", () => {
+     expect(within(figure).getByText("…")).toBeTruthy();
+     expect(fileReads).toHaveBeenCalledWith(SID, "/home/u/out/happy.png");
+   });
++  it("keeps a card answered elsewhere under a typed reply until Dismiss", () => {
++    const view = renderCards([item({}), TASK]);
++    fireEvent.change(screen.getByTestId("ae-q-reply"), { target: { value: "half typed" } });
++    view.rerender([TASK]);
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered elsewhere");
++    expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
++    fireEvent.click(screen.getByTestId("ae-q-dismiss"));
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++    expect(screen.getByText("Waiting on you · 1")).toBeTruthy();
++    expect(screen.queryByTestId("ae-q-dismiss")).toBeNull();
++  });
++
++  it("drops a kept refusal on Dismiss once the list no longer has it", async () => {
++    answerStatus = 404;
++    const view = renderCards([item({})]);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-note").textContent).toBe("This question is gone"),
++    );
++    view.rerender([]);
++    fireEvent.click(screen.getByTestId("ae-q-dismiss"));
++    expect(screen.queryByTestId("ae-questions")).toBeNull();
++  });
++
++  it("keeps a settled card's controls off after Already answered", async () => {
++    answerStatus = 409;
++    renderCards([item({})]);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-note").textContent).toBe("Already answered"),
++    );
++    for (const choice of screen.getAllByTestId("ae-q-choice")) {
++      expect((choice as HTMLButtonElement).disabled).toBe(true);
++    }
++    expect((screen.getByTestId("ae-q-reply") as HTMLInputElement).disabled).toBe(true);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
++    expect(answers).toHaveLength(1);
++  });
++
++  it("keeps an answer's result when the reader leaves the card while it is out", async () => {
++    let open!: () => void;
++    answerGate = new Promise<void>((resolve) => {
++      open = resolve;
++    });
++    renderCards([item({}), TASK]);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() => expect(answers).toHaveLength(1));
++    fireEvent.click(screen.getByTestId("ae-q-answer"));
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++    await act(async () => open());
++    fireEvent.click(screen.getByTestId("ae-q-answer"));
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
++    expect(answers).toHaveLength(1);
++  });
++
++  it("starts over when the chat changes", () => {
++    const view = renderCards([item({}), TASK]);
++    fireEvent.click(screen.getByTestId("ae-q-answer"));
++    fireEvent.change(screen.getByTestId("ae-q-reply"), { target: { value: "draft" } });
++    const other = (over: Partial<AeWaitingItem>) => ({ ...over, session_id: "conv_other" });
++    view.rerender([item(other({})), { ...TASK, ...other({}) }], "conv_other");
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    view.rerender([item({}), TASK], SID);
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    expect((screen.getByTestId("ae-q-reply") as HTMLInputElement).value).toBe("");
++  });
++
++  it("focuses the reply field of a card opened from a row, and names the row's buttons", () => {
++    renderCards([item({}), TASK]);
++    expect(screen.getByLabelText(`Jump: ${TASK.text}`)).toBeTruthy();
++    fireEvent.click(screen.getByLabelText(`Answer: ${TASK.text}`));
++    expect(document.activeElement).toBe(screen.getByTestId("ae-q-reply"));
++  });
++
++  it("wraps a long picture name inside the card", () => {
++    const path = `/out/${"a".repeat(80)}.png`;
++    renderCards([item({ pictures: [{ path, session_id: SID }] })]);
++    const figure = screen.getByTitle(path);
++    expect(figure.className).toContain("min-w-0");
++    expect(figure.className).toContain("max-w-full");
++    expect(within(figure).getByText(`A${"a".repeat(79)}`).className).toContain("wrap-anywhere");
++  });
++
++  it("keys duplicate choices apart", () => {
++    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
++    renderCards([item({ choices: ["Yes", "Yes"] })]);
++    expect(screen.getAllByTestId("ae-q-choice")).toHaveLength(2);
++    expect(errors.mock.calls.some((call) => String(call[0]).includes("same key"))).toBe(false);
++    errors.mockRestore();
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 96ad05cda4d5b83ce9fc968dfb70134c2e92f758..c490a0f5e464cea4dc1eac466d6531d63185030b 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -59,21 +59,49 @@ function choicesOf(item: AeWaitingItem): string[] {
+   return item.choices.length === 0 && item.kind === "task" ? [TASK_DONE] : item.choices;
+ }
+ 
++/** What became of a card's answer; held by the section, so a card remount keeps it. */
++export interface AeCardOutcome {
++  /** The answer posted from here. */
++  sent?: boolean;
++  /** The note under the card: a refusal or an error. */
++  note?: string;
++  /** The server says the card was already answered or closed: nothing more can post. */
++  answered?: boolean;
++}
++
++/**
++ * The "Waiting on you" section: `items` are one chat's open questions, newest first
++ * (`aeChatQuestions`). Every per-card state belongs to `sessionId`'s chat and starts over when
++ * the chat changes.
++ */
++export function AeQuestionCards({
++  items,
++  sessionId,
++}: {
++  items: readonly AeWaitingItem[];
++  sessionId: string;
++}) {
++  return <Section key={sessionId} items={items} />;
++}
++
+ /**
+- * The "Waiting on you" section: `items` are this chat's open questions, newest first
+- * (`aeChatQuestions`). The card opened in full is pinned, so a poll never swaps it under the
+- * reader; a card answered elsewhere stays, read-only, while a reply is typed for it.
++ * The card opened in full is pinned, so a poll never swaps it under the reader; a card answered
++ * elsewhere stays, read-only, while a reply is typed for it, until Dismiss.
+  */
+-export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] }) {
++function Section({ items }: { items: readonly AeWaitingItem[] }) {
+   const navigate = useNavigate();
+   const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
+-  // Typed replies by card id, kept while the section is mounted, across polls.
++  // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
++  // Answer outcomes by card id, so leaving a card while its answer is out keeps the result.
++  const [outcomes, setOutcomes] = useState<Record<string, AeCardOutcome>>({});
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+   const lastShown = useRef<AeWaitingItem | null>(null);
+   // A card kept on screen after the server refused its answer (a parked or archived chat), so
+   // the refusal stays readable once the refetch drops the card.
+   const [kept, setKept] = useState<string | null>(null);
++  // The card opened from a row's Answer: its reply field takes the focus.
++  const [focusId, setFocusId] = useState<string | null>(null);
+   const sectionRef = useRef<HTMLElement>(null);
+ 
+   const live = items.find((c) => c.id === selected) ?? null;
+@@ -99,6 +127,19 @@ export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] })
+       const { [id]: _dropped, ...others } = was;
+       return others;
+     });
++  const setOutcome = (id: string, outcome: AeCardOutcome | null) =>
++    setOutcomes((was) => {
++      if (outcome) return { ...was, [id]: outcome };
++      const { [id]: _dropped, ...others } = was;
++      return others;
++    });
++  const dismiss = (id: string) => {
++    setDraft(id, "");
++    setOutcome(id, null);
++    setKept(null);
++    lastShown.current = null;
++    setSelected(items[0]?.id ?? null);
++  };
+ 
+   return (
+     <section
+@@ -112,9 +153,13 @@ export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] })
+         key={full.id}
+         item={full}
+         gone={gone}
++        focus={focusId === full.id}
+         reply={drafts[full.id] ?? ""}
+         onReply={(text) => setDraft(full.id, text)}
++        outcome={outcomes[full.id] ?? null}
++        onOutcome={(outcome) => setOutcome(full.id, outcome)}
+         onKeep={() => setKept(full.id)}
++        onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
+       />
+       {rest.length > 0 && (
+@@ -128,6 +173,7 @@ export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] })
+                 onAnswer={() => {
+                   setSelected(item.id);
+                   setKept(null);
++                  setFocusId(item.id);
+                   sectionRef.current?.scrollIntoView?.({ block: "nearest" });
+                 }}
+                 onJump={() => navigate(item.url)}
+@@ -144,25 +190,39 @@ export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] })
+ export function QuestionCard({
+   item,
+   gone = false,
++  focus = false,
+   reply,
+   onReply,
++  outcome,
++  onOutcome,
+   onKeep,
++  onDismiss,
+   onJump,
+ }: {
+   item: AeWaitingItem;
+   /** Answered elsewhere: shown read-only under the reply typed for it. */
+   gone?: boolean;
++  /** Focus the reply field on mount (the card was opened from a row's Answer). */
++  focus?: boolean;
+   reply: string;
+   onReply: (text: string) => void;
++  outcome: AeCardOutcome | null;
++  onOutcome: (outcome: AeCardOutcome | null) => void;
+   /** Keep this card on screen with its refusal after the list drops it. */
+   onKeep: () => void;
++  /** Drop a gone card and its typed reply. */
++  onDismiss: () => void;
+   onJump: () => void;
+ }) {
+   const queryClient = useQueryClient();
+-  const [note, setNote] = useState<string | null>(null);
++  const replyRef = useRef<HTMLInputElement>(null);
+   // Set on the tap itself: a second tap before the next render must not start a second post.
+   const sending = useRef(false);
+-  // Skipped posts resolve as "skipped" so they neither clear the reply nor show an error.
++  useEffect(() => {
++    if (focus) replyRef.current?.focus();
++  }, [focus]);
++  // Skipped posts resolve as "skipped" so they neither clear the reply nor show an error. The
++  // callbacks write to the section, which outlives this card if the reader moves to another.
+   const answer = useMutation({
+     mutationKey: ["ae-card-answer", item.id],
+     mutationFn: async (text: string) => {
+@@ -174,16 +234,19 @@ export function QuestionCard({
+     onSuccess: (result) => {
+       if (result !== "posted") return;
+       onReply("");
++      onOutcome({ sent: true });
+       void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+     },
+     onError: (error) => {
+       const refused =
+         error instanceof AeCardAnswerError && (error.status === 409 || error.status === 404);
+-      setNote(
+-        error instanceof AeCardAnswerError
+-          ? error.message
+-          : "Could not post the answer; try again.",
+-      );
++      onOutcome({
++        note:
++          error instanceof AeCardAnswerError
++            ? error.message
++            : "Could not post the answer; try again.",
++        answered: error instanceof AeCardAnswerError && error.answered,
++      });
+       // Keep the card only for a refusal that stands (a parked or archived chat, a removed
+       // card); a server or network error may be retried and must not pin it.
+       if (refused && !error.answered) onKeep();
+@@ -195,18 +258,20 @@ export function QuestionCard({
+   });
+   // An answer to this card still out from an earlier mount keeps this one busy too.
+   const elsewhere = useIsMutating({ mutationKey: ["ae-card-answer", item.id] }) > 0;
++  const done = Boolean(outcome?.sent || outcome?.answered);
+   const send = (text: string) => {
+     const clean = text.trim();
+-    if (!clean || gone || sending.current || aeCardAnswerPending(item.id)) return;
+-    if (answer.data === "posted") return;
++    if (!clean || gone || done || sending.current || aeCardAnswerPending(item.id)) return;
+     sending.current = true;
+-    setNote(null);
++    onOutcome(null);
+     answer.mutate(clean);
+   };
+-  const busy = gone || elsewhere || answer.isPending || answer.data === "posted";
++  const busy = gone || done || elsewhere || answer.isPending;
++  const note = outcome?.note ?? null;
+   const when = aeWaitingWhen(item.asked_at);
+   const words = aeQuestionParts(item.text);
+   const choices = choicesOf(item);
++  const choiceKeys = repeatKeys(choices);
+   return (
+     <article
+       className="mt-1.5 rounded-xl border border-amber-500/60 bg-amber-500/[0.07] px-3 py-2.5 dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]"
+@@ -244,7 +309,7 @@ export function QuestionCard({
+         <div className="mt-1.5 mb-2 flex flex-wrap gap-1.5">
+           {choices.map((choice, index) => (
+             <button
+-              key={choice}
++              key={choiceKeys[index]}
+               type="button"
+               disabled={busy}
+               className={cn(BTN, index === 0 && PRIMARY)}
+@@ -258,6 +323,7 @@ export function QuestionCard({
+       )}
+       <div className="mt-1.5 flex items-center gap-2">
+         <input
++          ref={replyRef}
+           type="text"
+           value={reply}
+           disabled={busy && !gone}
+@@ -276,6 +342,16 @@ export function QuestionCard({
+           }}
+           data-testid="ae-q-reply"
+         />
++        {gone && (
++          <button
++            type="button"
++            className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
++            onClick={onDismiss}
++            data-testid="ae-q-dismiss"
++          >
++            Dismiss
++          </button>
++        )}
+         <button type="button" className={JUMP} onClick={onJump} data-testid="ae-q-jump">
+           Jump ›
+         </button>
+@@ -286,7 +362,7 @@ export function QuestionCard({
+           className={cn("mt-1.5 text-xs", gone || note ? AMBER_TEXT : "text-muted-foreground")}
+           data-testid="ae-q-note"
+         >
+-          {note ?? (gone ? "Answered elsewhere" : answer.data === "posted" ? "Sent" : "Sending…")}
++          {note ?? (gone ? "Answered elsewhere" : outcome?.sent ? "Sent" : "Sending…")}
+         </p>
+       )}
+     </article>
+@@ -327,11 +403,18 @@ export function AlsoWaitingRow({
+             type="button"
+             className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
+             onClick={onAnswer}
++            aria-label={`Answer: ${item.text}`}
+             data-testid="ae-q-answer"
+           >
+             {item.kind === "look" ? "Open" : "Answer"}
+           </button>
+-          <button type="button" className={JUMP} onClick={onJump} data-testid="ae-q-row-jump">
++          <button
++            type="button"
++            className={JUMP}
++            onClick={onJump}
++            aria-label={`Jump: ${item.text}`}
++            data-testid="ae-q-row-jump"
++          >
+             Jump ›
+           </button>
+         </div>
+@@ -340,16 +423,22 @@ export function AlsoWaitingRow({
+   );
+ }
+ 
+-/** A key per picture that stays unique when a card names the same file twice. */
+-function pictureKeys(pictures: readonly AeWaitingPicture[]): [string, AeWaitingPicture][] {
++/** A key per value that stays unique when the same value comes twice. */
++function repeatKeys(values: readonly string[]): string[] {
+   const seen = new Map<string, number>();
+-  return pictures.map((picture) => {
+-    const n = seen.get(picture.path) ?? 0;
+-    seen.set(picture.path, n + 1);
+-    return [`${n}:${picture.path}`, picture];
++  return values.map((value) => {
++    const n = seen.get(value) ?? 0;
++    seen.set(value, n + 1);
++    return `${n}:${value}`;
+   });
+ }
+ 
++/** A key per picture that stays unique when a card names the same file twice. */
++function pictureKeys(pictures: readonly AeWaitingPicture[]): [string, AeWaitingPicture][] {
++  const keys = repeatKeys(pictures.map((picture) => picture.path));
++  return pictures.map((picture, index) => [keys[index], picture]);
++}
++
+ /** A picture read through the chat's image cache; its entry is released on unmount. */
+ function Picture({ picture }: { picture: AeWaitingPicture }) {
+   const [state, setState] = useState<ChatImageResult | null>(null);
+@@ -368,19 +457,22 @@ function Picture({ picture }: { picture: AeWaitingPicture }) {
+   }, [sessionId, path]);
+   const name = aeWaitingPictureName(picture.path);
+   return (
+-    <figure className="m-0 text-center text-[11px] text-muted-foreground" title={picture.path}>
++    <figure
++      className="m-0 max-w-full min-w-0 text-center text-[11px] text-muted-foreground"
++      title={picture.path}
++    >
+       {state?.kind === "ready" ? (
+         <img
+           src={state.src}
+           alt={name}
+-          className="block h-16 rounded-md border border-border md:h-[84px]"
++          className="block h-16 max-w-full rounded-md border border-border object-contain md:h-[84px]"
+         />
+       ) : (
+         <span className="flex h-16 min-w-12 items-center justify-center rounded-md border border-border bg-muted/40 px-1.5 md:h-[84px]">
+           {state === null ? "…" : "No preview"}
+         </span>
+       )}
+-      <figcaption>{name}</figcaption>
++      <figcaption className="wrap-anywhere">{name}</figcaption>
+     </figure>
+   );
+ }

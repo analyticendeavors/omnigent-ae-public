@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:31:53 -0800
+Subject: [PATCH] [ae-patch] Keep a sent message in its place among the waiting
+ ones
+
+A line sent after a later one, or while another chat's line was on its way,
+could be stored behind a line still waiting, which then went first after a
+reload. Its place now counts the lines already on their way too.
+---
+ web/src/lib/aeQueuePersist.test.ts | 27 +++++++++++++++++++++++----
+ web/src/lib/aeQueueSending.ts      |  7 +++----
+ 2 files changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/web/src/lib/aeQueuePersist.test.ts b/web/src/lib/aeQueuePersist.test.ts
+index 5d0d659cce7e6325364372a28ca1c1331f360dc3..ccb78329dac3bba2467ef52242ff6e2f41bff1c7 100644
+--- a/web/src/lib/aeQueuePersist.test.ts
++++ b/web/src/lib/aeQueuePersist.test.ts
+@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type * as Identity from "@/lib/identity";
+ import { AE_SPLIT_PANE_NAME_PREFIX } from "@/lib/aeSplitLayout";
+ import { serializeReplyDraft } from "@/lib/replyDraft";
++import { aeQueueSendStarts } from "@/lib/aeQueueSending";
+ import { useChatStore, type QueuedMessage } from "@/store/chatStore";
+ import {
+   AE_QUEUE_AUTO_SEND_MAX_AGE_MS,
+@@ -498,15 +499,33 @@ describe("a note being sent", () => {
+     expect(stored()).toEqual([]);
+   });
+ 
+-  it("keeps the order of two lines sent one by one, before either is answered", async () => {
++  it.each([
++    [["q_1", "q_2"], "note 3"],
++    [["q_2", "q_1"], "note 3"],
++    [["q_3", "q_1"], "note 2"],
++    [["q_3", "q_2"], "note 1"],
++  ])("keeps the order of lines sent one by one: %s", async (ids, left) => {
+     const end = hangingSend();
+     await install();
+     setChat({ sessionStatus: "idle", queuedMessages: [line(1), line(2), line(3)] });
+-    useChatStore.getState().steerMessage("q_1");
+-    useChatStore.getState().steerMessage("q_2");
++    for (const id of ids) useChatStore.getState().steerMessage(id);
++    expect(stored().map((e) => e.text)).toEqual(["note 1", "note 2", "note 3"]);
++    await end();
++    expect(stored().map((e) => e.text)).toEqual([left]);
++  });
++
++  it("keeps a line ahead of a waiting one while another chat's line is on its way", async () => {
++    const end = hangingSend();
++    await install();
++    const other = { ...line(3), conversationId: "conv_other" };
++    setChat({ sessionStatus: "idle", queuedMessages: [line(1), line(2), other] });
++    const otherEnds = aeQueueSendStarts(other, queue());
++    useChatStore.setState({ queuedMessages: [line(1), line(2)] });
++    useChatStore.getState().maybeFlushQueuedHead();
+     expect(stored().map((e) => e.text)).toEqual(["note 1", "note 2", "note 3"]);
+     await end();
+-    expect(stored().map((e) => e.text)).toEqual(["note 3"]);
++    otherEnds();
++    expect(stored().map((e) => e.text)).toEqual(["note 2"]);
+   });
+ 
+   it("comes back after a reload as a Retry that says it may have arrived", async () => {
+diff --git a/web/src/lib/aeQueueSending.ts b/web/src/lib/aeQueueSending.ts
+index 8ced9e59555ea74f9878460f5f16458955460580..34ceeb0751fd34e13226fd349431031871a1bd6a 100644
+--- a/web/src/lib/aeQueueSending.ts
++++ b/web/src/lib/aeQueueSending.ts
+@@ -42,10 +42,9 @@ export function aeQueueSendStarts(
+   message: QueuedMessage,
+   queue: readonly QueuedMessage[],
+ ): () => void {
+-  const place = queue.findIndex((m) => m.queueId === message.queueId);
+-  // A line already on its way left the queue, and still comes first.
+-  const ahead = [...sending.keys(), ...queue.slice(0, Math.max(place, 0))];
+-  sending.set(message, new Set(ahead.map((m) => m.queueId)));
++  // Lines already on their way left the queue, and still count in their places.
++  const ids = aeQueueWithSending(queue).map((line) => line.message.queueId);
++  sending.set(message, new Set(ids.slice(0, Math.max(ids.indexOf(message.queueId), 0))));
+   return () => {
+     if (sending.delete(message)) onChange?.();
+   };

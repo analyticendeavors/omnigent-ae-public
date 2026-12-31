@@ -173,7 +173,7 @@ async function tapMerge(deps: Deps, pull: WaitingPull): Promise<void> {
     await readCard(deps, pull);
   }
   const card = held.get(key)?.card;
-  if (card?.merge.allowed) openConfirm(card);
+  if (card?.merge.allowed) openConfirm(card, "your-move");
   redraw(key);
 }
 
@@ -304,7 +304,9 @@ function pullCard(deps: Deps, pull: WaitingPull): HTMLElement {
       ciIcon(pull.ci),
     ),
   );
-  const why = pull.why.includes("review_requested")
+  const why = pull.why.includes("tracked")
+    ? `tracked by a session, by ${pull.author ?? "someone"}`
+    : pull.why.includes("review_requested")
     ? pull.why.includes("author")
       ? "yours, review requested"
       : `review requested by ${pull.author ?? "someone"}`

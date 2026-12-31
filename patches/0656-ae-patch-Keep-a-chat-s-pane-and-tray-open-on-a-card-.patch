@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:03:08 -0800
+Subject: [PATCH] [ae-patch] Keep a chat's pane and tray open on a card the
+ list dropped while its reply was typed or its refusal kept
+
+---
+ web/src/components/AeActionDock.test.tsx      | 27 +++++++++++++
+ web/src/components/AeActionDock.tsx           | 12 +++++-
+ .../components/aeProgress/AeProgressSheet.tsx | 11 ++++-
+ .../aeProgress/AeProgressTrack.test.tsx       | 33 ++++++++++++++-
+ .../components/aeProgress/AeQuestionCards.tsx | 40 ++++++++++++++++---
+ web/src/lib/aeWaitingCards.ts                 | 40 +++++++++++++++++++
+ 6 files changed, 151 insertions(+), 12 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 74fe6a075c6af544ead55d9de0785c8ce5ac7a85..2c9c286249793078f9682e34fd15fd901744809e 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1945,6 +1945,33 @@ describe("the dock with this chat's open questions", () => {
+     expect(within(sheet).queryAllByTestId("ae-progress-ask")).toEqual([]);
+   });
+ 
++  it("with no progress record, keeps the tray open on a refused card until Dismiss", async () => {
++    // Every route the dock does not know, the answer route included, says 404 (card removed).
++    const view = renderWithQuestions(null, [ask()]);
++    pressQuietly(await screen.findByTestId("ae-progress-track"));
++    const tray = within(screen.getByTestId("ae-dock-tray"));
++    pressQuietly(tray.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(tray.getByTestId("ae-q-note")).toHaveTextContent("This question is gone"),
++    );
++    // The refetch drops the card: the refusal stays readable in the open tray.
++    act(() => {
++      view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: [],
++        counts: {},
++        total: 0,
++        degraded: [],
++      });
++    });
++    // Dismiss shows only once the list has dropped the card.
++    const dismiss = await screen.findByTestId("ae-q-dismiss");
++    const still = within(screen.getByTestId("ae-dock-tray"));
++    expect(still.getByTestId("ae-q-note")).toHaveTextContent("This question is gone");
++    expect(still.getByText("Waiting on you · 1")).toBeTruthy();
++    pressQuietly(dismiss);
++    await waitFor(() => expect(screen.queryByTestId("ae-action-dock")).toBeNull());
++  });
++
+   it("draws nothing for another chat's questions", async () => {
+     renderWithQuestions(null, [ask({ session_id: "s2" })]);
+     await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 4f80ed0be826ed1c41bb5ed7bec664be6884cc16..51871d1d8ccdde320d0180fa6e062b95d64639c9 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -82,7 +82,12 @@ import {
+ } from "@/lib/aeCompactSuggestion";
+ import { aeLimitGateShort, aeLimitGateText } from "@/lib/aeLimitGate";
+ import { aeProgressShows } from "@/lib/aeProgress";
+-import { aeChatQuestions, aeOnYouCount, useAeWaitingList } from "@/lib/aeWaitingCards";
++import {
++  aeChatQuestions,
++  aeOnYouCount,
++  useAeCardHold,
++  useAeWaitingList,
++} from "@/lib/aeWaitingCards";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+@@ -828,7 +833,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const waiting = useAeWaitingList().data?.items;
+   const questions = aeChatQuestions(waiting, sessionId);
+   const onYou = aeOnYouCount(progress, waiting, sessionId);
+-  const pane = progress !== null || questions.length > 0;
++  // A card held after the list dropped it (answered elsewhere under a typed reply, or kept with
++  // a refusal) keeps the pane, and the tray, open on it until Dismiss.
++  const hold = useAeCardHold(sessionId);
++  const pane = progress !== null || questions.length > 0 || hold !== null;
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+   const [tray, setTray] = useState<HTMLDivElement | null>(null);
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index def2cd032587095fcca691c033d7c5ffa58afb43..e3ae2eba05a05b401b5f10681bb42554f0665fc8 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -44,7 +44,12 @@ import {
+   type AeProgressUnplaced,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+-import { type AeWaitingItem, aeMovesWithoutCard, aeStepMessageUrl } from "@/lib/aeWaitingCards";
++import {
++  type AeWaitingItem,
++  aeMovesWithoutCard,
++  aeStepMessageUrl,
++  useAeCardHold,
++} from "@/lib/aeWaitingCards";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+@@ -717,6 +722,8 @@ export function AeProgressSheet({
+   questions?: readonly AeWaitingItem[];
+ }) {
+   const seen = useAeProgressSeen(view?.plan ? sessionId : null);
++  // A card the list dropped while held (a typed reply, a kept refusal) keeps the section open.
++  const hold = useAeCardHold(sessionId);
+   return (
+     <div
+       role="region"
+@@ -724,7 +731,7 @@ export function AeProgressSheet({
+       data-testid="ae-progress-sheet"
+       className="pb-2 text-sm"
+     >
+-      {sessionId && questions.length > 0 && (
++      {sessionId && (questions.length > 0 || hold !== null) && (
+         <AeQuestionCards items={questions} sessionId={sessionId} />
+       )}
+       {view?.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 6e6cee2efe0281296b5f7205138963ff2c8647aa..1d14e839a75869353cb3658848a6b2bf8e9c478e 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -1,5 +1,13 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import {
++  act,
++  cleanup,
++  fireEvent,
++  render,
++  screen,
++  waitFor,
++  within,
++} from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -48,13 +56,14 @@ function setup(
+       degraded: [],
+     });
+   }
+-  return render(
++  const view = render(
+     <QueryClientProvider client={client}>
+       <MemoryRouter>
+         <AeActionDock sessionId="conv_progress_track" />
+       </MemoryRouter>
+     </QueryClientProvider>,
+   );
++  return { ...view, client };
+ }
+ 
+ const track = () => screen.findByTestId("ae-progress-track");
+@@ -677,6 +686,26 @@ describe("questions first in the open pane", () => {
+     vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
+   });
+ 
++  it("keeps a card answered elsewhere under a typed reply after the list's last card leaves", async () => {
++    const { client } = setup(plan({}), null, [question()]);
++    await screen.findByTestId("ae-progress-left");
++    const sheet = await openSheet();
++    fireEvent.change(within(sheet).getByTestId("ae-q-reply"), { target: { value: "half typed" } });
++    // Another tab answers it; the poll drops the chat's only card.
++    act(() => {
++      client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], counts: {}, total: 0, degraded: [] });
++    });
++    const questions = within(sheet).getByTestId("ae-questions");
++    await waitFor(() =>
++      expect(within(questions).getByTestId("ae-q-note")).toHaveTextContent("Answered elsewhere"),
++    );
++    expect(within(questions).getByTestId("ae-q-reply")).toHaveValue("half typed");
++    fireEvent.click(within(questions).getByTestId("ae-q-dismiss"));
++    expect(within(sheet).queryByTestId("ae-questions")).toBeNull();
++    // The timeline itself stays open.
++    expect(screen.getByRole("region", { name: "Progress timeline" })).toBeTruthy();
++  });
++
+   it("counts a card plus a step no card covers, and a covered step once", async () => {
+     // Two reachable steps on the user (s11, s17); s11 waits on the listed card.
+     setup(plan({ cards: { s11: "card_budget" } }), null, [question()]);
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 8e409ae37293223cd57dd0b8f9087b7db81723c2..219aa467b8326a1f52f87b0026ab47e17dabd41c 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -15,6 +15,8 @@ import {
+   aeAcquireWaitingPicture,
+   aeCardAnswerPending,
+   aeQuestionParts,
++  aeCardHoldOf,
++  aeSetCardHold,
+   aeSetCardOutcome,
+   aeWaitingKindLabel,
+   aeWaitingPictureName,
+@@ -66,7 +68,9 @@ function choicesOf(item: AeWaitingItem): string[] {
+  * The "Waiting on you" section: `items` are one chat's open questions, newest first
+  * (`aeChatQuestions`). The open card, typed replies and kept refusals belong to `sessionId`'s
+  * chat and start over when the chat changes; an answer's outcome is kept by card id
+- * (`useAeCardOutcome`), so it outlives the pane and a chat switch.
++ * (`useAeCardOutcome`), so it outlives the pane and a chat switch. A card answered elsewhere
++ * under a typed reply, or kept with a refusal, is held for the chat (`useAeCardHold`), so the
++ * pane stays open on it after the list drops it.
+  */
+ export function AeQuestionCards({
+   items,
+@@ -75,24 +79,29 @@ export function AeQuestionCards({
+   items: readonly AeWaitingItem[];
+   sessionId: string;
+ }) {
+-  return <Section key={sessionId} items={items} />;
++  return <Section key={sessionId} items={items} sessionId={sessionId} />;
+ }
+ 
+ /**
+  * The card opened in full is pinned, so a poll never swaps it under the reader; a card answered
+  * elsewhere stays, read-only, while a reply is typed for it, until Dismiss.
+  */
+-function Section({ items }: { items: readonly AeWaitingItem[] }) {
++function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessionId: string }) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+-  const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
++  // Read once: a section opened again over a held card starts on it.
++  const [held] = useState(() => aeCardHoldOf(queryClient, sessionId));
++  // Only a kept refusal comes back: a typed reply does not outlive the section.
++  const [selected, setSelected] = useState<string | null>(
++    (held?.kept ? held.item.id : null) ?? items[0]?.id ?? null,
++  );
+   // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+-  const lastShown = useRef<AeWaitingItem | null>(null);
++  const lastShown = useRef<AeWaitingItem | null>(held?.kept ? held.item : null);
+   // A card kept on screen after the server refused its answer (a parked or archived chat), so
+   // the refusal stays readable once the refetch drops the card.
+-  const [kept, setKept] = useState<string | null>(null);
++  const [kept, setKept] = useState<string | null>(held?.kept ? held.item.id : null);
+   // The card opened from a row's Answer: its reply field takes the focus.
+   const [focusId, setFocusId] = useState<string | null>(null);
+   const sectionRef = useRef<HTMLElement>(null);
+@@ -106,11 +115,30 @@ function Section({ items }: { items: readonly AeWaitingItem[] }) {
+     (Boolean(drafts[selected]?.trim()) || kept === selected);
+   const full = live ?? (gone ? stale : (items[0] ?? null));
+   const rest = items.filter((item) => item.id !== full?.id);
++  const holding = Boolean(full && (gone || drafts[full.id]?.trim() || kept === full.id));
+   useEffect(() => {
+     if (live) lastShown.current = live;
+     // Pin the card the section moved to, so the next poll keeps it.
+     if (full && !gone && full.id !== selected) setSelected(full.id);
+   }, [live, full, gone, selected]);
++  // Hold the full card for the chat while a reply is typed for it or it is kept, before the
++  // list can drop it: the pane and the dock's tray then stay open on it until Dismiss.
++  useEffect(() => {
++    aeSetCardHold(
++      queryClient,
++      sessionId,
++      holding && full ? { item: full, kept: kept === full.id } : null,
++    );
++  }, [queryClient, sessionId, holding, full, kept]);
++  // A typed reply goes with the section (a closed tray, another chat), so its hold goes too.
++  useEffect(
++    () => () => {
++      if (aeCardHoldOf(queryClient, sessionId)?.kept === false) {
++        aeSetCardHold(queryClient, sessionId, null);
++      }
++    },
++    [queryClient, sessionId],
++  );
+ 
+   if (!full) return null;
+   const count = items.length + (gone ? 1 : 0);
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index e904fb763b85e895ef0b1734969629a061458416..1931fad7fb35c550b18e3c51643731f3292b754e 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -398,6 +398,46 @@ export function aeSetCardOutcome(
+   queryClient.setQueryData(outcomeKey(cardId), outcome);
+ }
+ 
++/**
++ * A chat's question card kept on screen after it left the waiting list: its reply was being
++ * typed when it was answered elsewhere, or the server refused its answer (`kept`). The pane
++ * and the dock's tray stay open on it until Dismiss clears it.
++ */
++export interface AeCardHold {
++  item: AeWaitingItem;
++  kept: boolean;
++}
++
++const holdKey = (sessionId: string) => ["ae", "card-hold", sessionId] as const;
++
++/** This chat's held card, kept in the query cache so the pane and the dock both see it. */
++export function useAeCardHold(sessionId: string | null | undefined): AeCardHold | null {
++  return (
++    useQuery({
++      queryKey: holdKey(sessionId ?? ""),
++      queryFn: () => null as AeCardHold | null,
++      enabled: false,
++      staleTime: Infinity,
++    }).data ?? null
++  );
++}
++
++/** This chat's held card as the cache has it now, read once without following it. */
++export function aeCardHoldOf(queryClient: QueryClient, sessionId: string): AeCardHold | null {
++  return queryClient.getQueryData<AeCardHold | null>(holdKey(sessionId)) ?? null;
++}
++
++export function aeSetCardHold(
++  queryClient: QueryClient,
++  sessionId: string,
++  hold: AeCardHold | null,
++): void {
++  const was = aeCardHoldOf(queryClient, sessionId);
++  // A keystroke rewrites the same hold: skip it, so the dock does not render again for it.
++  if (was?.item === hold?.item && was?.kept === hold?.kept) return;
++  queryClient.setQueryData(holdKey(sessionId), hold);
++}
++
+ /** True while an answer to this card is out. */
+ export function aeCardAnswerPending(cardId: string): boolean {
+   return answering.has(cardId);

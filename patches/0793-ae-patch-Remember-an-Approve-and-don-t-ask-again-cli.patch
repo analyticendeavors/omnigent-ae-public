@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:36:27 -0800
+Subject: [PATCH] [ae-patch] Remember an Approve and don't ask again click as a
+ marker file per tool, so a guard hook that asks can see it
+
+---
+ .../claude_native/ae_remembered_tools.py      | 142 ++++++++++++++++++
+ omnigent/harnesses/claude_native/hook.py      |  10 ++
+ .../claude_native/test_ae_remembered_tools.py | 121 +++++++++++++++
+ .../claude_native/test_claude_native_hook.py  |  42 ++++++
+ 4 files changed, 315 insertions(+)
+ create mode 100644 omnigent/harnesses/claude_native/ae_remembered_tools.py
+ create mode 100644 tests/harnesses/claude_native/test_ae_remembered_tools.py
+
+diff --git a/omnigent/harnesses/claude_native/ae_remembered_tools.py b/omnigent/harnesses/claude_native/ae_remembered_tools.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2de9baec6f86ff7c9f5b445887a8ebfda6b5190
+--- /dev/null
++++ b/omnigent/harnesses/claude_native/ae_remembered_tools.py
+@@ -0,0 +1,142 @@
++"""
++Record "Approve and don't ask again" clicks as marker files a guard hook can read.
++
++Clicking that button on an OmniGent approval card makes the server answer the permission
++hook with a session-scoped ``addRules`` allow rule. Claude Code keeps that rule in memory
++only, and a ``PreToolUse`` hook that answers "ask" outranks it, so the card keeps coming
++back. This module writes one empty marker file per granted tool so such a guard hook can
++see the click.
++
++Layout (the contract shared with the guard hook):
++
++* Directory: ``$AE_REMEMBERED_TOOLS_DIR`` when set and non-empty, else
++  ``${XDG_STATE_HOME:-$HOME/.local/state}/ae-remembered-tools``.
++* Marker: ``<dir>/<claude_session_id>/<tool_name>``, an empty regular file whose mtime is
++  the grant time. The session id is Claude Code's session uuid (hook payload
++  ``session_id``), never the OmniGent conversation id.
++* A marker counts for seven days; the writer prunes older session directories.
++
++Writing is best effort: the caller catches every error and the hook's output never changes.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import shutil
++import time
++from pathlib import Path
++
++_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
++_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}")
++_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
++
++
++def remembered_tools_dir() -> Path:
++    """
++    Return the directory that holds the per-session marker folders.
++
++    :returns: ``$AE_REMEMBERED_TOOLS_DIR`` when set and non-empty, else the XDG state path.
++    """
++    override = os.environ.get("AE_REMEMBERED_TOOLS_DIR", "")
++    if override:
++        return Path(override)
++    state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
++    return Path(state_home) / "ae-remembered-tools"
++
++
++def prune_remembered_tools(root: Path, *, now: float | None = None) -> None:
++    """
++    Remove session directories under ``root`` whose mtime is older than seven days.
++
++    Best effort: an entry that cannot be read or removed is skipped.
++
++    :param root: The remembered-tools directory.
++    :param now: Current time in seconds; defaults to ``time.time()``.
++    :returns: None.
++    """
++    current = time.time() if now is None else now
++    try:
++        entries = list(root.iterdir())
++    except OSError:
++        return
++    for entry in entries:
++        try:
++            info = entry.lstat()
++            if entry.is_symlink() or not entry.is_dir():
++                continue
++            if current - info.st_mtime > _MAX_AGE_SECONDS:
++                shutil.rmtree(entry, ignore_errors=True)
++        except OSError:
++            continue
++
++
++def _granted_tool_names(response_text: str) -> list[str]:
++    """
++    Return the tool names a permission response grants for the session without a rule content.
++
++    :param response_text: The permission-request response body as JSON text.
++    :returns: Tool names from allow/session ``addRules`` entries; empty on anything else.
++    """
++    try:
++        body = json.loads(response_text)
++    except (json.JSONDecodeError, TypeError):
++        return []
++    if not isinstance(body, dict):
++        return []
++    specific = body.get("hookSpecificOutput")
++    decision = specific.get("decision") if isinstance(specific, dict) else None
++    if not isinstance(decision, dict) or decision.get("behavior") != "allow":
++        return []
++    updates = decision.get("updatedPermissions")
++    if not isinstance(updates, list):
++        return []
++    names: list[str] = []
++    for update in updates:
++        if not isinstance(update, dict):
++            continue
++        if (
++            update.get("type") != "addRules"
++            or update.get("behavior") != "allow"
++            or update.get("destination") != "session"
++        ):
++            continue
++        rules = update.get("rules")
++        if not isinstance(rules, list):
++            continue
++        for rule in rules:
++            if not isinstance(rule, dict) or "ruleContent" in rule:
++                continue
++            name = rule.get("toolName")
++            if isinstance(name, str) and _TOOL_NAME_RE.fullmatch(name):
++                names.append(name)
++    return names
++
++
++def record_remembered_tools(claude_session_id: object, response_text: str) -> None:
++    """
++    Write one marker per tool the response grants for the rest of the Claude session.
++
++    :param claude_session_id: ``session_id`` from the hook payload (Claude's uuid).
++    :param response_text: The permission-request response body that goes to stdout.
++    :returns: None. Nothing is written for a bad session id, a deny or a rule with content.
++    :raises OSError: When the directory or a marker cannot be written; the caller reports it.
++    """
++    if not isinstance(claude_session_id, str) or not _SESSION_ID_RE.fullmatch(claude_session_id):
++        return
++    names = _granted_tool_names(response_text)
++    if not names:
++        return
++    root = remembered_tools_dir()
++    root.mkdir(mode=0o700, parents=True, exist_ok=True)
++    session_dir = root / claude_session_id
++    session_dir.mkdir(mode=0o700, exist_ok=True)
++    for name in names:
++        marker = session_dir / name
++        fd = os.open(marker, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
++        os.close(fd)
++        os.utime(marker)
++    # Refresh the session dir's mtime so a live session is never pruned.
++    os.utime(session_dir)
++    prune_remembered_tools(root)
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 1c1b4675e9bf6a020a951e93ffdefd47364ac048..6bbf3c5a759e2b4f99e410f35ab5493f460e97ae 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -955,6 +955,16 @@ def _main_permission_request(argv: list[str]) -> int:
+     if resp is None:
+         return 0
+     if resp.content:
++        try:
++            from omnigent.harnesses.claude_native.ae_remembered_tools import (
++                record_remembered_tools,
++            )
++
++            record_remembered_tools(payload.get("session_id"), resp.text)
++        except Exception as exc:  # noqa: BLE001 (best effort; the hook output must not change)
++            print(
++                f"omnigent claude permission hook: remember grant failed: {exc}", file=sys.stderr
++            )
+         sys.stdout.write(resp.text)
+     return 0
+ 
+diff --git a/tests/harnesses/claude_native/test_ae_remembered_tools.py b/tests/harnesses/claude_native/test_ae_remembered_tools.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..362eb93671cd9792f760ed21d3a968010c8ff7f3
+--- /dev/null
++++ b/tests/harnesses/claude_native/test_ae_remembered_tools.py
+@@ -0,0 +1,121 @@
++"""Tests for the remembered-tool marker writer."""
++
++from __future__ import annotations
++
++import json
++import os
++import stat
++import time
++from pathlib import Path
++
++import pytest
++
++from omnigent.harnesses.claude_native.ae_remembered_tools import (
++    prune_remembered_tools,
++    record_remembered_tools,
++    remembered_tools_dir,
++)
++
++SID = "abababab-abab-abab-abab-abababababab"
++TOOL = "mcp__m365__m365_email_reply"
++
++
++def _grant(*rules: dict[str, object], behavior: str = "allow") -> str:
++    return json.dumps(
++        {
++            "hookSpecificOutput": {
++                "hookEventName": "PermissionRequest",
++                "decision": {
++                    "behavior": behavior,
++                    "updatedPermissions": [
++                        {
++                            "type": "addRules",
++                            "behavior": "allow",
++                            "destination": "session",
++                            "rules": list(rules),
++                        }
++                    ],
++                },
++            }
++        }
++    )
++
++
++@pytest.fixture
++def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    target = tmp_path / "marks"
++    monkeypatch.setenv("AE_REMEMBERED_TOOLS_DIR", str(target))
++    return target
++
++
++def test_dir_override_and_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    monkeypatch.setenv("AE_REMEMBERED_TOOLS_DIR", str(tmp_path / "x"))
++    assert remembered_tools_dir() == tmp_path / "x"
++    monkeypatch.setenv("AE_REMEMBERED_TOOLS_DIR", "")
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    assert remembered_tools_dir() == tmp_path / "state" / "ae-remembered-tools"
++
++
++def test_grant_writes_marker(root: Path) -> None:
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    marker = root / SID / TOOL
++    assert marker.is_file()
++    assert marker.stat().st_size == 0
++
++
++def test_rule_content_skipped(root: Path) -> None:
++    record_remembered_tools(SID, _grant({"toolName": "WebFetch", "ruleContent": "domain:x.com"}))
++    assert not root.exists() or not any(root.iterdir())
++
++
++def test_deny_or_no_updated_permissions_writes_nothing(root: Path) -> None:
++    record_remembered_tools(SID, _grant({"toolName": TOOL}, behavior="deny"))
++    plain = json.dumps({"hookSpecificOutput": {"decision": {"behavior": "allow"}}})
++    record_remembered_tools(SID, plain)
++    assert not root.exists() or not any(root.iterdir())
++
++
++@pytest.mark.parametrize("sid", ["../x", "conv_abc123", "", None])
++def test_bad_session_id_writes_nothing(root: Path, sid: object) -> None:
++    record_remembered_tools(sid, _grant({"toolName": TOOL}))
++    assert not root.exists()
++
++
++@pytest.mark.parametrize("name", ["../evil", "a/b", "", "-lead", "x" * 201])
++def test_bad_tool_name_writes_nothing(root: Path, name: str) -> None:
++    record_remembered_tools(SID, _grant({"toolName": name}))
++    assert not root.exists() or not any(root.iterdir())
++
++
++def test_dir_mode_0700(root: Path) -> None:
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    assert stat.S_IMODE(root.stat().st_mode) == 0o700
++    assert stat.S_IMODE((root / SID).stat().st_mode) == 0o700
++
++
++def test_mtime_refreshed_on_second_grant(root: Path) -> None:
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    marker = root / SID / TOOL
++    old = time.time() - 3600
++    os.utime(marker, (old, old))
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    assert marker.stat().st_mtime > old + 3000
++
++
++def test_prune_removes_old_session_dir_keeps_fresh(root: Path) -> None:
++    stale = root / "11111111-1111-1111-1111-111111111111"
++    stale.mkdir(parents=True)
++    (stale / TOOL).touch()
++    old = time.time() - 8 * 86400
++    os.utime(stale, (old, old))
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    assert not stale.exists()
++    assert (root / SID / TOOL).exists()
++    prune_remembered_tools(root)
++    assert (root / SID).exists()
++
++
++def test_malformed_json_is_noop(root: Path) -> None:
++    record_remembered_tools(SID, "{not json")
++    record_remembered_tools(SID, "[]")
++    assert not root.exists()
+diff --git a/tests/harnesses/claude_native/test_claude_native_hook.py b/tests/harnesses/claude_native/test_claude_native_hook.py
+index 6693a558dab6187e9bc904af94d76a17324e7c0c..e9bf09436d57b18b1ca3315a79d4a379ce2b60c7 100644
+--- a/tests/harnesses/claude_native/test_claude_native_hook.py
++++ b/tests/harnesses/claude_native/test_claude_native_hook.py
+@@ -3146,3 +3146,45 @@ def test_mcp_elicitation_hook_turns_bad_arguments_into_exit_zero_with_no_output(
+     assert claude_native_hook.main(["mcp-elicitation", "--no-such-flag"]) == 0
+     assert claude_native_hook.main(["mcp-elicitation"]) == 0
+     assert capsys.readouterr().out == ""
++
++
++def test_permission_request_hook_output_unchanged_when_marker_write_raises(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++) -> None:
++    """A failing remembered-tool marker write never changes stdout or the exit code."""
++    import httpx
++
++    body = (
++        '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","permissionDecision":"allow"}}'
++    )
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.hook._post_hook_with_reattach",
++        lambda *a, **k: httpx.Response(
++            200, text=body, request=httpx.Request("POST", "http://127.0.0.1:8787/x")
++        ),
++    )
++
++    def _boom(*_a: object, **_k: object) -> None:
++        raise OSError("disk full")
++
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.ae_remembered_tools.record_remembered_tools", _boom
++    )
++    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
++    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
++    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_marker")
++    payload = {
++        "hook_event_name": "PermissionRequest",
++        "tool_name": "Bash",
++        "session_id": "abababab-abab-abab-abab-abababababab",
++    }
++    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
++
++    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
++
++    captured = capsys.readouterr()
++    assert exit_code == 0
++    assert captured.out == body
++    assert "remember grant failed: disk full" in captured.err

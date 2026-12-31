@@ -8,10 +8,25 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ae_omni_policies import secrets_health, secrets_meta
+from ae_omni_policies import admin_cards, secrets_health, secrets_meta
 
 PULL_SECRETS = Path(__file__).resolve().parents[3] / "deploy" / "pull-secrets.sh"
 SENTINEL = "sentinel-secret-value-7f3a"
+OPTED_IN = {admin_cards.PRIVATE_ENV: "livestreams"}
+
+
+@pytest.fixture(autouse=True)
+def _livestreams_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt into the private Livestreams card, so every optional key has a row here."""
+    monkeypatch.setenv(admin_cards.PRIVATE_ENV, "livestreams")
+
+
+def test_the_gist_keys_have_no_row_where_the_card_is_not_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(admin_cards.PRIVATE_ENV)
+    got = secrets_health.view({}, auth_source="accounts")
+    assert not [row for row in got.optional if row.key.startswith("AE_GUEST_")]
 
 
 def _array(name: str) -> list[str]:
@@ -75,7 +90,7 @@ def test_an_empty_environment_lacks_only_the_database() -> None:
 
 def test_accounts_mode_without_the_task_store_needs_only_the_database() -> None:
     # The Quick start's server (2026-10-22): no OIDC, no task-store URL.
-    got = secrets_health.view({"POSTGRES_PASSWORD": SENTINEL}, auth_source="accounts")
+    got = secrets_health.view({"POSTGRES_PASSWORD": SENTINEL, **OPTED_IN}, auth_source="accounts")
     assert [row.key for row in got.required] == ["POSTGRES_PASSWORD"]
     assert got.missing == []
     optional = [row.key for row in got.optional]
@@ -137,6 +152,7 @@ def test_each_fabric_capacity_gets_its_own_rows() -> None:
         "AE_FABRIC_WAKE_URL_PROD": SENTINEL,
         "AE_FABRIC_SUSPEND_KEY_PROD": SENTINEL,
         "AE_FABRIC_SUSPEND_KEY_ORPHAN": SENTINEL,
+        **OPTED_IN,
     }
     got = secrets_health.view(env, auth_source="accounts")
     rows = [(row.key, row.present, row.use) for row in got.optional]

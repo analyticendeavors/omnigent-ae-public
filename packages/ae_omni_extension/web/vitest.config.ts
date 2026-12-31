@@ -4,6 +4,12 @@
 // hello-page example uses.
 import { resolve } from "node:path";
 
+// The tests run in the box's zone wherever they run (2026-12-04). Some expect a
+// browser in America/Los_Angeles (the Social composer's datetime-local values),
+// and CI's hosted runners, used for Dependabot branches, are on UTC. Set here,
+// before vitest starts its workers, so they inherit it.
+process.env.TZ = "America/Los_Angeles";
+
 export default {
   resolve: {
     alias: {
@@ -20,6 +26,8 @@ export default {
     include: ["test/**/*.test.ts"],
     // Vitest blanks CSS by default; layout.test.ts reads the stylesheet's
     // rules as text (2026-09-25).
-    css: { include: [/style\.css/] },
+    css: { include: [/\.css/] },
+    // A busy CI runner took 5.3 s against the 5 s default (2026-12-16).
+    testTimeout: 15000,
   },
 };

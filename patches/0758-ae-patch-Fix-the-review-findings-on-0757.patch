@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:32:06 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0757
+
+Remember the last capture error per chat and for 10 minutes, so another chat's capture cannot clear it. A re-attach capture that hangs or is rejected is reported as that, not as a blank image. A hang after a tab switch no longer carries the agent tab hint. The desktop app's own timeout texts count as a hang by their wording instead of by the clock. The fork shell's capture limit is 4.5 s, under the page's 5 s, so a hung capture has left its queue before the next request.
+---
+ web/electron/src/aeBrowserCapture.js        |  7 +-
+ web/electron/test/aeBrowserCapture.test.js  | 14 +++-
+ web/src/lib/aeBrowserRevealAgentTab.test.ts | 72 +++++++++++++++++++--
+ web/src/lib/aeBrowserRevealAgentTab.ts      | 63 ++++++++++++------
+ 4 files changed, 130 insertions(+), 26 deletions(-)
+
+diff --git a/web/electron/src/aeBrowserCapture.js b/web/electron/src/aeBrowserCapture.js
+index 24e88c484b60155a7e6fe43d647a83e32861673e..d2eeae5697f62891adf6614923f23c8b84a80bea 100644
+--- a/web/electron/src/aeBrowserCapture.js
++++ b/web/electron/src/aeBrowserCapture.js
+@@ -146,6 +146,11 @@ async function captureOnce({ registry, conversationId, entry, win, timeoutMs, re
+  * Capture a conversation's browser view as a PNG data URL, even when the view
+  * is detached because another chat is active. Never throws.
+  *
++ * `timeoutMs` stays under the page's own 5 s limit for one capture
++ * (AE_CAPTURE_ATTEMPT_MS in web/src/lib/aeBrowserRevealAgentTab.ts): captures
++ * queue per view, so one that outlived the page's limit would use up the time of
++ * the next request.
++ *
+  * @returns {Promise<{ ok: true, dataUrl: string } | { ok: false, error: string }>}
+  */
+ function captureBrowserView({
+@@ -153,7 +158,7 @@ function captureBrowserView({
+   conversationId,
+   entry,
+   win,
+-  timeoutMs = 10000,
++  timeoutMs = 4500,
+   retryMs = 50,
+   maxWaitMs = 1000,
+   wait = defaultWait,
+diff --git a/web/electron/test/aeBrowserCapture.test.js b/web/electron/test/aeBrowserCapture.test.js
+index 8c258a7246bf6fcafbdc780042e7fab312a77cfd..abc137a1b98b7a582c05f8f91b29d31bef481f1c 100644
+--- a/web/electron/test/aeBrowserCapture.test.js
++++ b/web/electron/test/aeBrowserCapture.test.js
+@@ -185,12 +185,24 @@ describe("captureBrowserView", () => {
+     assert.deepEqual(s.state().bounds, { x: 5, y: 6, width: 300, height: 200 });
+   });
+ 
+-  it("reports a 10 s timeout message by default seconds", async () => {
++  it("names the timeout in seconds", async () => {
+     const s = setup({ attached: true, active: "c1", captures: ["hang"] });
+     const r = await run(s, { timeoutMs: 1000 });
+     assert.match(r.error, /timed out after 1 s: the browser view did not paint/);
+   });
+ 
++  it("ends a hang before the page's own 5 s limit, so the next capture is not queued", async (t) => {
++    t.mock.timers.enable({ apis: ["setTimeout"] });
++    const s = setup({ attached: true, active: "c1", captures: ["hang", "full"] });
++    const first = run(s);
++    await new Promise((resolve) => {
++      setImmediate(resolve);
++    });
++    t.mock.timers.tick(4999);
++    assert.match((await first).error, /^screenshot timed out after 5 s/);
++    assert.equal((await run(s)).ok, true);
++  });
++
+   it("returns the rejection message and cleans up", async () => {
+     const s = setup({ active: "other", captures: [new Error("UnknownVizError")] });
+     const r = await run(s);
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+index 452569fd6dfc4dbd6788a728dfe4e608c89f2b7d..3042caa1af4577ae962e13bd3a9a277de5546b28 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.test.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -3,6 +3,7 @@ import {
+   AE_AGENT_TAB_HIDDEN_HINT,
+   AE_CAPTURE_ATTEMPT_MS,
+   AE_CAPTURE_BUDGET_MS,
++  AE_CAPTURE_ERROR_KEEP_MS,
+   AE_FRAME_WAIT_MS,
+   aeCaptureAgentTab,
+   aeResetBrowserHostActive,
+@@ -164,9 +165,12 @@ describe("aeCaptureAgentTab", () => {
+     beforeEach(() => void vi.useFakeTimers());
+     afterEach(() => void vi.useRealTimers());
+     /** Run one call to its end on the fake clock; returns the result and the time it took. */
+-    const timed = async (capture: () => Promise<{ ok: boolean; dataUrl?: string }>) => {
++    const timed = async (
++      capture: () => Promise<{ ok: boolean; dataUrl?: string; error?: string }>,
++      id = "c1",
++    ) => {
+       const start = Date.now();
+-      const p = aeCaptureAgentTab(capture, "c1", viewing(), AGENT).then((r) => ({
++      const p = aeCaptureAgentTab(capture, id, viewing(id), AGENT).then((r) => ({
+         r,
+         ms: Date.now() - start,
+       }));
+@@ -208,21 +212,79 @@ describe("aeCaptureAgentTab", () => {
+       const { r } = await timed(capture);
+       expect(r.error).toContain("did not finish the screenshot");
+       expect(r.error).not.toContain("An earlier capture");
++      expect(r.error).not.toContain(AE_AGENT_TAB_HIDDEN_HINT);
+       expect(capture).toHaveBeenCalledTimes(1);
+     });
+ 
+-    it("replaces the shell's own deadline text with the hang error", async () => {
++    it.each([
++      ["the 0.25 shell", "the page didn't respond before the action's time ran out.", 1],
++      ["aeBrowserCapture.js", "screenshot timed out after 5 s: the view did not paint.", 500],
++    ])("reads the timeout text of %s as a hang, with no retry", async (_label, error, early) => {
++      showOther();
+       const capture = vi.fn(
+         (opts?: { deadlineAt?: number }) =>
+           new Promise<{ ok: boolean; error: string }>((resolve) => {
+             setTimeout(
+-              () => resolve({ ok: false, error: "the page didn't respond" }),
+-              (opts?.deadlineAt ?? 0) - Date.now(),
++              () => resolve({ ok: false, error }),
++              (opts?.deadlineAt ?? 0) - Date.now() - early,
+             );
+           }),
+       );
+       const { r } = await timed(capture);
+       expect(r.error).toContain("did not finish the screenshot");
++      expect(capture).toHaveBeenCalledTimes(1);
++      // The timeout text is not an error worth naming later.
++      expect((await timed(vi.fn(hang))).r.error).not.toContain("An earlier capture");
++    });
++
++    it("keeps each chat's error when another chat captures or fails", async () => {
++      const viz = vi.fn().mockResolvedValue({ ok: false, error: "UnknownVizError" });
++      const other = vi.fn().mockResolvedValue({ ok: false, error: "OtherError" });
++      await timed(viz);
++      await timed(other, "c2");
++      const first = (await timed(vi.fn(hang))).r.error;
++      expect(first).toContain("UnknownVizError");
++      expect(first).not.toContain("OtherError");
++      await timed(vi.fn().mockResolvedValue(ok), "c2");
++      expect((await timed(vi.fn(hang))).r.error).toContain("UnknownVizError");
++      expect((await timed(vi.fn(hang), "c2")).r.error).not.toContain("An earlier capture");
++    });
++
++    it("stops naming an old error", async () => {
++      await timed(vi.fn().mockResolvedValue({ ok: false, error: "UnknownVizError" }));
++      await vi.advanceTimersByTimeAsync(AE_CAPTURE_ERROR_KEEP_MS);
++      expect((await timed(vi.fn(hang))).r.error).not.toContain("UnknownVizError");
++    });
++
++    it("ignores the late answer of a capture it gave up on", async () => {
++      const late = () =>
++        new Promise<{ ok: boolean; error: string }>((resolve) => {
++          setTimeout(() => resolve({ ok: false, error: "LateError" }), AE_CAPTURE_ATTEMPT_MS * 2);
++        });
++      await timed(late);
++      expect((await timed(vi.fn(hang))).r.error).not.toContain("LateError");
++    });
++
++    it.each([
++      ["hung", "did not finish the screenshot", hang],
++      ["error", "UnknownVizError", () => Promise.reject(new Error("UnknownVizError"))],
++    ])("reports reattach=%s, not a blank image", async (label, text, recovery) => {
++      mountPane();
++      const capture = vi
++        .fn()
++        .mockResolvedValueOnce(blank)
++        .mockResolvedValueOnce(blank)
++        .mockResolvedValueOnce(blank)
++        .mockImplementation(recovery);
++      const p = aeCaptureAgentTab(capture, "c1", viewing(), AGENT, {
++        browserSetActive: vi.fn().mockResolvedValue({ ok: true }),
++      });
++      await vi.advanceTimersByTimeAsync(SERVER_ACTION_TIMEOUT_MS);
++      const r = await p;
++      expect(capture).toHaveBeenCalledTimes(4);
++      expect(r.error).toContain(text);
++      expect(r.error).toContain(`reattach=${label}`);
++      expect(r.error).not.toContain(AE_BLANK_CAPTURE_ERROR);
+     });
+ 
+     it("forgets the earlier error after a good capture", async () => {
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+index c5ad6470d75c104afb2ad8d550a198c8d7a23d87..128a80e94baf3c8de41f68d141ef3385e3db4dac 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -93,20 +93,39 @@ const usable = (r: AeCaptureResult | undefined): boolean =>
+ const isBlankOk = (r: AeCaptureResult): boolean =>
+   r.ok && !!r.dataUrl && aeIsBlankCapture(r.dataUrl);
+ 
+-/** The last error a capture itself gave, so a later hang can name it. */
+-let lastCaptureError: { id: string; error: string } | undefined;
++/** How long a capture error is worth naming; each hang that names it renews it. */
++export const AE_CAPTURE_ERROR_KEEP_MS = 10 * 60_000;
+ 
+-/** Test helper: forget the remembered capture error. */
++/** The last error a capture itself gave, per chat, so a later hang there can name it. */
++const lastCaptureErrors = new Map<string, { error: string; at: number }>();
++
++/** Test helper: forget the remembered capture errors. */
+ export function aeResetCaptureError(): void {
+-  lastCaptureError = undefined;
++  lastCaptureErrors.clear();
+ }
+ 
+-const hungError = (id: string): string =>
+-  `The desktop app did not finish the screenshot within ${AE_CAPTURE_ATTEMPT_MS / 1000} s.` +
+-  (lastCaptureError?.id === id
+-    ? ` An earlier capture in this chat failed with: ${lastCaptureError.error}.`
+-    : "") +
+-  " browser_snapshot still reads the page.";
++const rememberCaptureError = (id: string, error: string): void => {
++  const now = Date.now();
++  for (const [key, seen] of lastCaptureErrors) {
++    if (now - seen.at >= AE_CAPTURE_ERROR_KEEP_MS) lastCaptureErrors.delete(key);
++  }
++  lastCaptureErrors.set(id, { error, at: now });
++};
++
++const hungError = (id: string): string => {
++  const seen = lastCaptureErrors.get(id);
++  const known = seen && Date.now() - seen.at < AE_CAPTURE_ERROR_KEEP_MS ? seen.error : undefined;
++  if (known) rememberCaptureError(id, known);
++  return (
++    `The desktop app did not finish the screenshot within ${AE_CAPTURE_ATTEMPT_MS / 1000} s.` +
++    (known ? ` An earlier capture in this chat failed with: ${known}.` : "") +
++    " browser_snapshot still reads the page."
++  );
++};
++
++/** The desktop app's own timeout texts (the 0.25 shell's deadline, and aeBrowserCapture.js).
++ *  They mean the capture hung, also when they arrive just ahead of the timer here. */
++const SHELL_TIMEOUT = /^(the page didn't respond before|screenshot timed out after)/;
+ 
+ /** One capture call, ended at its own limit here too, because a shell older than the
+  *  `deadlineAt` option ignores it. `hung` marks a call that gave no answer. Never throws. */
+@@ -129,12 +148,11 @@ async function aeCaptureOnce(
+   };
+   const result = await Promise.race([call(), limit]);
+   clearTimeout(timer);
+-  // The shell's own deadline answer can arrive just ahead of this timer.
+-  if (!result || (!result.ok && Date.now() >= until)) {
++  if (!result || (!result.ok && SHELL_TIMEOUT.test(result.error ?? ""))) {
+     return { result: { ok: false, error: hungError(id) }, hung: true };
+   }
+-  if (usable(result)) lastCaptureError = undefined;
+-  else if (!result.ok && result.error) lastCaptureError = { id, error: result.error };
++  if (usable(result)) lastCaptureErrors.delete(id);
++  else if (!result.ok && result.error) rememberCaptureError(id, result.error);
+   return { result, hung: false };
+ }
+ 
+@@ -303,7 +321,8 @@ export async function aeCaptureAgentTab(
+     result = await attempt();
+     if (usable(result)) return result;
+   }
+-  if (!revealed && !isBlankOk(result)) return result;
++  // A hang says nothing about the tab, so it goes back without the agent tab hint.
++  if (hung || (!revealed && !isBlankOk(result))) return result;
+   let diag = "";
+   if (isBlankOk(result)) {
+     const outcome = await aeDiagnoseBlank(
+@@ -321,6 +340,7 @@ export async function aeCaptureAgentTab(
+     if (outcome.good) return outcome.good;
+     diag = ` ${outcome.diag}`;
+     if (!view.alive()) return stopped;
++    if (outcome.failed) return { ok: false, error: `${outcome.failed}${diag}` };
+   }
+   const why = result.ok ? AE_BLANK_CAPTURE_ERROR : (result.error ?? "No browser open");
+   if (!revealed) return { ok: false, error: `${why}${diag}` };
+@@ -331,7 +351,8 @@ export async function aeCaptureAgentTab(
+  *  screen with its view attached, detach, re-attach and capture once more. Ownership
+  *  (relay alive, chat on screen, agent tab selected, budget left, attach state) is
+  *  re-read right before each bridge call, so a switch during an await never attaches
+- *  the wrong view. */
++ *  the wrong view. `failed` is the error of a re-attach capture that hung or was
++ *  rejected, which is not a blank image. */
+ async function aeDiagnoseBlank(
+   capture: (opts?: AeCaptureOpts) => Promise<AeCaptureResult>,
+   id: string,
+@@ -343,7 +364,7 @@ async function aeDiagnoseBlank(
+   deadlineAt: number,
+   ctx: { set: string; mounted: AeRel },
+   recover: boolean,
+-): Promise<{ good?: AeCaptureResult; diag: string }> {
++): Promise<{ good?: AeCaptureResult; failed?: string; diag: string }> {
+   let hasView = "n/a";
+   let url = "n/a";
+   if (typeof bridge?.browserHasView === "function") {
+@@ -386,6 +407,7 @@ async function aeDiagnoseBlank(
+   let len = last.dataUrl?.length ?? 0;
+   let reattach = "skipped";
+   let good: AeCaptureResult | undefined;
++  let failedCapture: string | undefined;
+   const attachAndCapture = async () => {
+     let attachedOk = await tryAttach();
+     if (!attachedOk && canAttach()) attachedOk = await tryAttach();
+@@ -397,10 +419,13 @@ async function aeDiagnoseBlank(
+     await nextFrame();
+     await nextFrame();
+     if (view.alive() && Date.now() < deadlineAt) {
+-      const { result: r } = await aeCaptureOnce(capture, id, deadlineAt);
++      const { result: r, hung } = await aeCaptureOnce(capture, id, deadlineAt);
+       if (usable(r)) {
+         good = r;
+         reattach = "good";
++      } else if (!r.ok) {
++        reattach = hung ? "hung" : "error";
++        failedCapture = r.error;
+       } else {
+         reattach = "blank";
+         len = r.dataUrl?.length ?? len;
+@@ -433,5 +458,5 @@ async function aeDiagnoseBlank(
+   const focus = typeof document !== "undefined" && document.hasFocus() ? "yes" : "no";
+   const diag = `[diag attempts=${attempts} len=${len} attached=${attached} hasView=${hasView} url=${url} vis=${vis} focus=${focus} reattach=${reattach} pane=${aePaneRel(id)} set=${ctx.set} mounted=${ctx.mounted}]`;
+   if (good) console.info("browser screenshot recovered after re-attach", diag);
+-  return { good, diag };
++  return { good, failed: failedCapture, diag };
+ }

@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:23:00 -0800
+Subject: [PATCH] [ae-patch] Keep a card only for a standing refusal, forget it
+ when the panel closes, and keep a few letters of each strip name
+
+---
+ .../aeAttention/AeAttentionStrip.test.tsx     | 31 +++++++++++++++
+ .../aeAttention/AeAttentionStrip.tsx          | 39 ++++++++++++++-----
+ 2 files changed, 60 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/components/aeAttention/AeAttentionStrip.test.tsx b/web/src/components/aeAttention/AeAttentionStrip.test.tsx
+index de4e075daa87f8d84adfd8d1b2e40b53e54e5a25..7a7f4c0d998efefebee93a48a2f4da331ca9207b 100644
+--- a/web/src/components/aeAttention/AeAttentionStrip.test.tsx
++++ b/web/src/components/aeAttention/AeAttentionStrip.test.tsx
+@@ -352,6 +352,37 @@ describe("AeAttentionStrip", () => {
+     ).toBeInTheDocument();
+   });
+ 
++  it("does not keep a card after a server error once it is answered elsewhere", async () => {
++    answerStatus = 500;
++    answerMessage = "boom";
++    renderStrip();
++    const panel = await openPanel();
++    fireEvent.click(within(panel).getByRole("button", { name: "Ship all" }));
++    expect(await within(panel).findByText("boom")).toBeInTheDocument();
++    await refetchWith(SAMPLE.filter((one) => one.id !== "card_1"));
++    await waitFor(() =>
++      expect(within(panel).getByTestId("ae-wait-card")).toHaveAttribute("data-item", "card_late"),
++    );
++  });
++
++  it("forgets a refused card once the panel closes, so a timeline row opens fresh", async () => {
++    answerStatus = 409;
++    answerMessage = "Drizzle List is parked, so it takes no new messages from you; nothing was posted.";
++    renderStrip();
++    const panel = await openPanel();
++    list = { items: SAMPLE.filter((one) => one.id !== "card_1"), degraded: [] };
++    const before = waitingReads().length;
++    fireEvent.click(within(panel).getByRole("button", { name: "Ship all" }));
++    await waitFor(() => expect(waitingReads().length).toBeGreaterThan(before));
++    await act(async () => {});
++    expect(within(panel).getByTestId("ae-wait-card")).toHaveAttribute("data-item", "card_1");
++    fireEvent.keyDown(within(panel).getByTestId("ae-wait-reply"), { key: "Escape" });
++    expect(screen.queryByRole("region", { name: "Waiting on you" })).toBeNull();
++    act(() => aeOpenWaitingItem(`step:${SID}:tvote`));
++    const again = await screen.findByRole("region", { name: "Waiting on you" });
++    expect(within(again).getByTestId("ae-wait-card")).toHaveAttribute("data-item", "card_late");
++  });
++
+   it("leaves the rescued reply selectable, not disabled, once its card is gone", async () => {
+     renderStrip();
+     const panel = await openPanel();
+diff --git a/web/src/components/aeAttention/AeAttentionStrip.tsx b/web/src/components/aeAttention/AeAttentionStrip.tsx
+index 762260d7ba1111c90759fa6bd38c6fa373b44862..2aba2a449d6d85270b9d421093b84d07fc9d4ef3 100644
+--- a/web/src/components/aeAttention/AeAttentionStrip.tsx
++++ b/web/src/components/aeAttention/AeAttentionStrip.tsx
+@@ -113,12 +113,19 @@ function Strip() {
+     const item = itemId === null ? undefined : items.find((i) => i.id === itemId);
+     if (!item) return;
+     setOpen(true);
++    setKept(null);
+     if (aeWaitingIsCard(item)) {
+       setSelected(item.id);
+       setMarked(null);
+     } else setMarked(item.id);
+   });
+ 
++  // However the panel closes (toggle, outside click, Escape, Jump, an emptied list), a refused
++  // card is forgotten, so the next open starts fresh.
++  useEffect(() => {
++    if (!open) setKept(null);
++  }, [open]);
++
+   // A click outside the strip and its panel closes the panel.
+   useEffect(() => {
+     if (!open) return;
+@@ -189,17 +196,21 @@ function Strip() {
+         </span>
+         {/* Each name cut by CSS alone (no hand-cut "…"), so a name never shows two ellipses. */}
+         <span
+-          className="flex min-w-0 flex-1 overflow-hidden whitespace-nowrap text-foreground/85"
++          className="flex min-w-0 flex-1 whitespace-nowrap text-foreground/85"
+           data-testid="ae-wait-names"
+         >
+-          {strip.names.map((name, index) => (
+-            <Fragment key={name.id}>
+-              {index > 0 && <span className="shrink-0 whitespace-pre">{" · "}</span>}
+-              <span className="max-w-[28ch] min-w-0 truncate" data-testid="ae-wait-name">
+-                {name.text}
+-              </span>
+-            </Fragment>
+-          ))}
++          {/* Names clip in their own box, so "+K" always shows on the narrowest phone. */}
++          <span className="flex min-w-0 overflow-hidden">
++            {strip.names.map((name, index) => (
++              <Fragment key={name.id}>
++                {index > 0 && <span className="shrink-0 whitespace-pre">{" · "}</span>}
++                {/* min-w keeps a few letters of each name on a phone, never a lone "P…". */}
++                <span className="max-w-[28ch] min-w-[5ch] truncate" data-testid="ae-wait-name">
++                  {name.text}
++                </span>
++              </Fragment>
++            ))}
++          </span>
+           {strip.more > 0 && <span className="shrink-0 whitespace-pre">{` · +${strip.more}`}</span>}
+         </span>
+         <button
+@@ -322,7 +333,15 @@ function FullCard({
+           ? error.message
+           : "Could not post the answer; try again.",
+       );
+-      if (!(error instanceof AeCardAnswerError && error.answered)) onKeep();
++      // Keep the card only for a refusal that stands (a parked or archived chat, a removed
++      // card); a server or network error may be retried and must not pin it.
++      if (
++        error instanceof AeCardAnswerError &&
++        (error.status === 409 || error.status === 404) &&
++        !error.answered
++      ) {
++        onKeep();
++      }
+       if (error instanceof AeCardAnswerError && (error.status === 409 || error.status === 404)) {
+         void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+       }

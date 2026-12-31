@@ -17,6 +17,13 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 
+# The number of patches in patches/, which is the count: the lock no longer pins it.
+count_patches() {
+  local n=0 f
+  for f in "$PATCH_DIR"/*.patch; do [ -e "$f" ] && n=$((n + 1)); done
+  printf '%s\n' "$n"
+}
+
 # Read upstream.lock into the environment and refuse a malformed one early,
 # so a typo in the lock fails here with the field named, not three commands
 # later inside git.
@@ -25,12 +32,15 @@ load_lock() {
   # shellcheck disable=SC1090
   . "$LOCK"
   local k
-  for k in UPSTREAM_REPO UPSTREAM_TAG UPSTREAM_SHA AE_FORK AE_BRANCH AE_BRANCH_SHA PATCH_COUNT; do
+  for k in UPSTREAM_REPO UPSTREAM_TAG UPSTREAM_SHA AE_FORK AE_BRANCH AE_BRANCH_SHA; do
     [ -n "${!k:-}" ] || die "$LOCK: $k is empty"
   done
   [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]] || die "$LOCK: UPSTREAM_SHA is not a 40-character sha"
   [[ "$AE_BRANCH_SHA" =~ ^[0-9a-f]{40}$ ]] || die "$LOCK: AE_BRANCH_SHA is not a 40-character sha"
-  [[ "$PATCH_COUNT" =~ ^[0-9]+$ ]] || die "$LOCK: PATCH_COUNT is not a number"
+  # The patch count is derived, never pinned: upstream.lock no longer carries
+  # PATCH_COUNT (2026-12-15), because every patch PR bumped it and collided.
+  # An older lock that still has the line is overridden by the file count.
+  PATCH_COUNT="$(count_patches)"
   [ -e "$UPSTREAM_DIR/.git" ] || die "upstream/ is not checked out; run: git submodule update --init"
 }
 

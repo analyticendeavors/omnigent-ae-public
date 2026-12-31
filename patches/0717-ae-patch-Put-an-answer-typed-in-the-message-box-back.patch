@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:43:01 -0800
+Subject: [PATCH] [ae-patch] Put an answer typed in the message box back in the
+ box when the server refuses it
+
+---
+ web/src/lib/aeComposerAnswer.test.tsx | 21 +++++++++++++++++++++
+ web/src/lib/aeComposerAnswer.ts       |  4 +++-
+ web/src/lib/aeComposerInsert.ts       | 11 +++++++++++
+ web/src/lib/aeVoiceLog.ts             |  6 +++---
+ web/src/lib/aeWaitingInbox.ts         | 12 ++++++++++--
+ 5 files changed, 48 insertions(+), 6 deletions(-)
+ create mode 100644 web/src/lib/aeComposerInsert.ts
+
+diff --git a/web/src/lib/aeComposerAnswer.test.tsx b/web/src/lib/aeComposerAnswer.test.tsx
+index a607ea56e486d742798ccd5fe8bbd4e2c88cbe97..4d12cfb6cb7a742fe6b23688681fc603b11a1c35 100644
+--- a/web/src/lib/aeComposerAnswer.test.tsx
++++ b/web/src/lib/aeComposerAnswer.test.tsx
+@@ -7,6 +7,7 @@ const fetchMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ 
+ import { useAeComposerAnswer } from "@/lib/aeComposerAnswer";
++import { AE_COMPOSER_INSERT_EVENT } from "@/lib/aeComposerInsert";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { useChatStore } from "@/store/chatStore";
+@@ -77,3 +78,23 @@ describe("composer text equal to a choice", () => {
+     expect(send("Change it")).toBe(false);
+   });
+ });
++
++// Review round 1, G7: a refused answer cleared what the owner typed and only toasted.
++describe("G7: a refused answer from the composer", () => {
++  it("puts the typed words back in the message box", async () => {
++    fetchMock.mockResolvedValue({
++      ok: false,
++      status: 409,
++      json: async () => ({ detail: "This card was closed" }),
++    });
++    const inserted: string[] = [];
++    const onInsert = (e: Event) => inserted.push((e as CustomEvent<{ text: string }>).detail.text);
++    window.addEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
++    try {
++      expect(hook([look()])("build as drawn ")).toBe(true);
++      await vi.waitFor(() => expect(inserted).toEqual(["build as drawn "]));
++    } finally {
++      window.removeEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
++    }
++  });
++});
+diff --git a/web/src/lib/aeComposerAnswer.ts b/web/src/lib/aeComposerAnswer.ts
+index a79404459c886c7963c768950f3ddb82f0266718..da352210e2d7ce3a576addf068214c334830ebbe 100644
+--- a/web/src/lib/aeComposerAnswer.ts
++++ b/web/src/lib/aeComposerAnswer.ts
+@@ -4,6 +4,7 @@ import { useCallback } from "react";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingList } from "@/lib/aeWaitingCards";
+ import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
+ import { aeBindWaitingClient } from "@/lib/aeServerQueue";
++import { aeComposerInsert } from "@/lib/aeComposerInsert";
+ 
+ /**
+  * Returns a send hook: true when `text` (no files) equals, trimmed and case-insensitive, one
+@@ -21,7 +22,8 @@ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+       const hit = aeComposerAnswer(text, shown, sessionId);
+       if (!hit) return false;
+       try {
+-        aeAnswerItem(hit.item, hit.choice);
++        // Refused: the typed words go back in the box, not lost behind a toast.
++        aeAnswerItem(hit.item, hit.choice, () => aeComposerInsert(text));
+         return true;
+       } catch {
+         return false;
+diff --git a/web/src/lib/aeComposerInsert.ts b/web/src/lib/aeComposerInsert.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..da5661267e2b520ddfc6dd168d9f291469e1c36e
+--- /dev/null
++++ b/web/src/lib/aeComposerInsert.ts
+@@ -0,0 +1,11 @@
++// Text for the open chat's message box, added to what is already typed: the voice log, and an
++// answer the server refused, which goes back where the owner typed it.
++
++// Named for its first user, the voice log; the message box listens for it.
++export const AE_COMPOSER_INSERT_EVENT = "ae-voice-log-insert";
++
++/** Hand `text` to the message box (useVoiceLogInsert adds it to what is there). */
++export function aeComposerInsert(text: string): void {
++  if (typeof window === "undefined" || !text) return;
++  window.dispatchEvent(new CustomEvent(AE_COMPOSER_INSERT_EVENT, { detail: { text } }));
++}
+diff --git a/web/src/lib/aeVoiceLog.ts b/web/src/lib/aeVoiceLog.ts
+index 091aaf16258f87c0beacffae3228bdfe684f643f..114b89c6a541106620d4214be54383f5edd0b2ce 100644
+--- a/web/src/lib/aeVoiceLog.ts
++++ b/web/src/lib/aeVoiceLog.ts
+@@ -3,6 +3,7 @@
+ // last two minutes into the message box. The log goes to the server only when Voice mode
+ // hits trouble or ends, or when the user taps "Send voice log" (uploadVoiceLog, below).
+ 
++import { AE_COMPOSER_INSERT_EVENT, aeComposerInsert } from "@/lib/aeComposerInsert";
+ import { useEffect, useRef } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { authenticatedFetch } from "./identity";
+@@ -16,7 +17,7 @@ interface VoiceLogEntry {
+ 
+ const MAX_ENTRIES = 300;
+ const MAX_DETAIL = 80;
+-const INSERT_EVENT = "ae-voice-log-insert";
++const INSERT_EVENT = AE_COMPOSER_INSERT_EVENT;
+ 
+ let entries: VoiceLogEntry[] = [];
+ 
+@@ -216,8 +217,7 @@ export function formatVoiceLog(windowMs = VOICE_LOG_WINDOW_MS): string {
+ }
+ 
+ export function requestVoiceLogInsert(): void {
+-  if (typeof window === "undefined") return;
+-  window.dispatchEvent(new CustomEvent(INSERT_EVENT, { detail: { text: formatVoiceLog() } }));
++  aeComposerInsert(formatVoiceLog());
+ }
+ 
+ /** Appends the voice log to the message box when the speaker menu asks for it. */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index e1ba02f6397054a9e39242655ea8e9a0f847aab3..2a0268fc34e8947f19679ce2918a791099c9e073 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -188,7 +188,12 @@ function refused(error: unknown) {
+  * other queued acts when the chat is free. A step's pasted results, and an answer too long for
+  * the route, go as the chat's line; the list shows the item queued until that line sends.
+  */
+-export function aeAnswerItem(item: AeWaitingItem, text: string): void {
++export function aeAnswerItem(
++  item: AeWaitingItem,
++  text: string,
++  // A refused answer: what to do besides the toast (the composer takes its words back).
++  onRefused?: () => void,
++): void {
+   const sessionId = item.session_id;
+   if (!sessionId) throw new Error("This item names no chat.");
+   const done = text === "Done";
+@@ -203,7 +208,10 @@ export function aeAnswerItem(item: AeWaitingItem, text: string): void {
+     return;
+   }
+   if (aeWaitingIsCard(item) && text.length <= AE_CARD_ANSWER_MAX) {
+-    aeQueueAct(item, { kind: "answer", answer: text }, aeAnswerLine(item, text)).catch(refused);
++    aeQueueAct(item, { kind: "answer", answer: text }, aeAnswerLine(item, text)).catch((error) => {
++      refused(error);
++      onRefused?.();
++    });
+     return;
+   }
+   const line = aeWaitingIsCard(item)

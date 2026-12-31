@@ -1,11 +1,18 @@
 # ============================================================
 # omnigent-ae CI
 #
-# Eight jobs, each proving one thing about the thin fork:
+# Seven jobs, each proving one thing about the thin fork:
 #
 #   patches         the committed patches/ match a fresh export from the
 #                   submodule (no drift), and the series applies onto the
-#                   pristine upstream tag and reproduces the fork branch tree
+#                   pristine upstream tag and reproduces the fork branch tree.
+#                   Its first check (private repository only) is the
+#                   branch-discipline block in CLAUDE.md: present, intact and
+#                   identical to its source in ae-claude-skills. Without the
+#                   RULES_SOURCE_TOKEN secret it can only check the markers, so
+#                   it warns and passes (decided 2026-09-11). It was a job of
+#                   its own, `rules`, until 2026-12-23: 7 s of work billed as a
+#                   whole minute, about 710 minutes from December 1 to 23
 #   upstream-smoke  upstream's policy and extension suites pass inside our
 #                   pinned tree (the seams the AE layer leans on), plus the
 #                   item-observers suite patch P3 adds (Phase 4, 2026-09-23)
@@ -26,13 +33,6 @@
 #                   prints the pinned version; the extension catalog lists the
 #                   Parking Lot page with its bundle resolved; the AE packages
 #                   import
-#   rules           the branch-discipline block in CLAUDE.md is present,
-#                   intact and identical to its source in ae-claude-skills;
-#                   without the RULES_SOURCE_TOKEN secret it can only check
-#                   the markers, so it warns and passes instead of failing
-#                   (decided 2026-09-11: a required check that cannot pass
-#                   until an unrelated manual step blocks every merge)
-#
 #   leaks           nothing internal rides along: on a push to main,
 #                   scripts/leak-scan.py checks the pushed commits (each on its
 #                   own, messages included) and then the whole tree for IPs,
@@ -45,10 +45,21 @@
 #                   scan re-runs when its approval label changes. docs/LEAK-SCAN.md
 #
 # Box routing (2026-11-01, off until the repository variable CI_BOX_RUNNER is "on"):
-# the five jobs above except image and leaks can run on the owner's box, plus one
+# upstream-smoke, python and web can run on the owner's box, plus one
 # job that exists only while routing is on ("Box watchdog"); the docker-marked
 # tests run as extra steps of the image job. ci-box-fallback.yml reruns a lost run
-# on GitHub. All of it is in deploy/ci-runner/README.md.
+# on GitHub. A rerun started by a login in CI_BOX_AUTHORS goes to the box too (2026-12-24:
+# hosted reruns took 35 to 55 minutes); a rerun by the workflow token goes to GitHub.
+# The pull request's author must be in that list either way. All of it is in
+# deploy/ci-runner/README.md.
+#
+# Pushes to main (2026-12-23): `leaks` runs first and asks scripts/tree-match-release.sh
+# whether the merged tree is exactly the one the pull request's CI tested and passed. When
+# it is, and that run could also compare the managed rules block with its source (a
+# Dependabot run has no token for it), the other jobs are skipped: they could only repeat that result, and the release has
+# relied on the same answer since 2026-11-10. It fails closed: every job runs unless `leaks`
+# succeeded AND said proven=true. The image job still runs when the patch series or the
+# upstream pin moved, because its build on main fills the layer cache pull requests read.
 #
 # Why an EMPTY patch series gets all of this (2026-09-11): upstream ships a
 # minor release weekly, so the sync machinery has to be proven before the first
@@ -87,24 +98,24 @@ env:
 jobs:
   patches:
     name: Patch series matches and applies
-    runs-on: &box_runs_on ${{ github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) && fromJSON('["self-hosted","ae-box"]') || 'ubuntu-latest' }}
+    # On a pull request `leaks` is skipped, so this is true and nothing waits (header,
+    # "Pushes to main").
+    needs: leaks
+    if: &unless_proven ${{ !cancelled() && !(needs.leaks.result == 'success' && needs.leaks.outputs.proven == 'true') }}
+    # Always GitHub-hosted since 2026-12-11: it runs in about 40 s there, but on the box it
+    # waited behind the 10-minute suites (36 runs on 2026-12-10..11: 7 minutes queued on
+    # average, 23 at worst), and a job still queued after 30 minutes made the watchdog
+    # send the whole run to GitHub.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # A job killed mid-fetch leaves a stale *.lock (shallow.lock, index.lock) in the
-      # persistent box workspace, and the next checkout fails on it (2026-11-11..25: most of
-      # the red box runs). Nothing else runs in this workspace while the job starts.
-      - name: Clear stale git locks left by a killed job
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -print -delete || true
-          fi
       - name: Checkout with the upstream submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          # Depth 2 keeps both parents of a pull request's merge commit, which the
+          # changelog fragment check below diffs (2026-12-15).
+          fetch-depth: 2
 
       # release.yml's fast path (scripts/tree-match-release.sh, 2026-11-10)
       # reads this annotation to learn exactly which tree a pull request's run
@@ -116,13 +127,44 @@ jobs:
           tree="$(git rev-parse 'HEAD^{tree}')"
           echo "::notice title=tested-tree::${tree}"
 
+      # Before any step that runs the pull request's code: this one holds a token, and its
+      # clone is deleted when the step ends.
+      - name: Branch-discipline block matches its source in ae-claude-skills
+        if: github.repository == 'analyticendeavors/omnigent-ae'
+        env:
+          RULES_SOURCE_TOKEN: ${{ secrets.RULES_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RULES_SOURCE_TOKEN:-}" ]; then
+            echo "::warning::RULES_SOURCE_TOKEN is not set, so the rules block was NOT compared with its source. Create a fine-grained PAT with Contents (read) on analyticendeavors/ae-claude-skills and add it to this repository as a secret named RULES_SOURCE_TOKEN. Until then this job only checks that the managed markers are present."
+            start='<!-- AE-BRANCH-DISCIPLINE-RULES:START (managed by scripts/setup-branch-discipline-local.sh) -->'
+            end='<!-- AE-BRANCH-DISCIPLINE-RULES:END -->'
+            n_start="$(grep -cF "$start" CLAUDE.md || true)"
+            n_end="$(grep -cF "$end" CLAUDE.md || true)"
+            if [ "$n_start" -ne 1 ] || [ "$n_end" -ne 1 ]; then
+              echo "::error::CLAUDE.md must carry exactly one START and one END marker of the managed rules block (found $n_start and $n_end). Re-stamp it with ae-claude-skills' scripts/setup-branch-discipline-local.sh --repo ."
+              exit 1
+            fi
+            echo "managed markers present; source comparison skipped"
+            exit 0
+          fi
+          src="$RUNNER_TEMP/ae-claude-skills"
+          trap 'rm -rf "$src"' EXIT
+          # The token rides in the clone URL; Actions masks registered secrets
+          # in the log, so a clone failure still prints a readable reason.
+          git clone -q --depth 1 "https://x-access-token:${RULES_SOURCE_TOKEN}@github.com/analyticendeavors/ae-claude-skills.git" "$src"
+          "$src/scripts/setup-branch-discipline-local.sh" --repo "$GITHUB_WORKSPACE" --check
+          # Says the comparison ran. A push to main is only skipped when the pull request's
+          # run has this; a run without the token (Dependabot) does not.
+          echo "::notice title=rules-compared::matches ae-claude-skills"
+
       - name: Install just
         uses: ./.github/actions/install-just
       - name: Read upstream.lock into the job environment
         run: |
           set -euo pipefail
           # Later steps read the pin from env, never from a workflow expression.
-          grep -E '^(UPSTREAM_TAG|UPSTREAM_SHA|AE_BRANCH_SHA|PATCH_COUNT)=' upstream.lock >> "$GITHUB_ENV"
+          grep -E '^(UPSTREAM_TAG|UPSTREAM_SHA|AE_BRANCH_SHA)=' upstream.lock >> "$GITHUB_ENV"
 
       - name: Lock, pointer and patches agree
         run: just lock-check
@@ -158,14 +200,32 @@ jobs:
             echo "::error::applying patches/ onto ${UPSTREAM_TAG} does not reproduce the tree at ${AE_BRANCH_SHA}. Run 'just patches-export' and commit patches/, upstream.lock and the submodule pointer together."
             exit 1
           fi
-          echo "patches/ reproduce ${AE_BRANCH_SHA} from ${UPSTREAM_TAG} (${PATCH_COUNT} patch(es))"
+          echo "patches/ reproduce ${AE_BRANCH_SHA} from ${UPSTREAM_TAG}"
+
+      # Added 2026-12-15 (docs/changelog.d/README.md). Pull requests only, and only here: the
+      # public repository's Release PR changes everything at once and would always fail.
+      # The checkout is GitHub's merge commit, so HEAD^1 is the base and the diff is exactly
+      # what the pull request changes.
+      - name: Changelog fragment is present and well formed
+        if: github.event_name == 'pull_request' && github.repository == 'analyticendeavors/omnigent-ae'
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          python3 scripts/changelog.py check --base 'HEAD^1' --head HEAD \
+            --author "$PR_AUTHOR" --branch "$PR_BRANCH"
 
   upstream-smoke:
     name: Upstream policy and extension suites
-    runs-on: *box_runs_on
+    needs: leaks
+    if: *unless_proven
+    runs-on: &box_runs_on ${{ (github.run_attempt == '1' || contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.triggering_actor))) && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) && fromJSON('["self-hosted","ae-box"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
-      # Stale git lock from a killed job, as in the patches job (2026-11-25).
+      # A job killed mid-fetch leaves a stale *.lock (shallow.lock, index.lock) in the
+      # persistent box workspace, and the next checkout fails on it (2026-11-11..25: most of
+      # the red box runs). Nothing else runs in this workspace while the job starts.
       - name: Clear stale git locks left by a killed job
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -174,6 +234,18 @@ jobs:
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -print -delete || true
           fi
+      # 2026-12-24: /tmp on the box is memory, and test files piled up in it until the runners
+      # hit their limit. Each runner unit has PrivateTmp and runs one job at a time, so
+      # anything here at job start is a leftover.
+      - &clear_tmp
+        name: Clear test files left in /tmp by earlier jobs
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          du -sh /tmp 2>/dev/null || true
+          find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" \( -name 'pytest-of-*' -o -name 'omnigent-*' \) -exec rm -rf {} + || true
+          du -sh /tmp 2>/dev/null || true
       - name: Checkout with the upstream submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,7 +257,7 @@ jobs:
           python-version-file: upstream/.python-version
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: upstream/uv.lock
@@ -200,10 +272,15 @@ jobs:
 
   python:
     name: AE package lint and tests
+    needs: leaks
+    if: *unless_proven
     runs-on: *box_runs_on
-    timeout-minutes: 30
+    # 60, not 30 (2026-12-11): a hosted run of the package suites (about 10,900
+    # tests, 2026-12-24) often takes 35 to 55 minutes serially, so every rerun
+    # was cancelled at 30. Box runs take 7 to 11 minutes.
+    timeout-minutes: 60
     steps:
-      # Stale git lock from a killed job, as in the patches job (2026-11-25).
+      # Stale git lock from a killed job, as in the upstream-smoke job (2026-11-25).
       - name: Clear stale git locks left by a killed job
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -212,6 +289,7 @@ jobs:
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -print -delete || true
           fi
+      - *clear_tmp
       - name: Checkout with the upstream submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,7 +301,7 @@ jobs:
           python-version-file: upstream/.python-version
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: upstream/uv.lock
@@ -267,20 +345,42 @@ jobs:
       # user has no docker access, on purpose); steps of the image job run them on
       # a GitHub-hosted runner instead. DEPLOY_MARKER is empty on
       # GitHub-hosted runners, so the same step runs everything there.
+      # Every output line is cut at 4,000 characters (2026-12-11): a 2 MB test id
+      # (https://github.com/analyticendeavors/omnigent-ae/pull/845) kept the box
+      # runner's Runner.Worker busy on that one line for 30 to 60 minutes after
+      # pytest had exited, and a timeout does not stop that: a run cancelled at
+      # 18:39 UTC still had its worker spinning, with no child left, 8 minutes later
+      # (3 of the 5 stuck runs). Healthy lines are under 400 characters. The step timeout covers a hung test instead: 55 minutes.
+      # A hosted runner took 42 with 2 workers (2026-12-24). The box had 30 until 2026-12-29: with about
+      # 190 jobs on 32 threads the first suite alone took 28:33 with every test passing, and four runs of
+      # three pull requests were cut off. The worker counts are in the justfile.
       - name: Run the AE package suites
+        timeout-minutes: 55
         env:
-          DEPLOY_MARKER: ${{ github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) && 'not docker' || '' }}
-        run: just test
+          DEPLOY_MARKER: ${{ (github.run_attempt == '1' || contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.triggering_actor))) && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) && 'not docker' || '' }}
+        run: |
+          set -euo pipefail
+          just test 2>&1 | stdbuf -oL cut -c1-4000
+
+      # Access broker (2026-12-24): its own venv and hashed lock from PyPI (binary wheels only).
+      # Local tests on fakes; the step deploys nothing.
+      - name: Run the access broker suite
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          just access-broker-test
 
       - name: The Parking Lot extension is installed and its bundle resolves
         run: just ext-doctor
 
   web:
     name: Web workspace lint, type-check, extension bundle
+    needs: leaks
+    if: *unless_proven
     runs-on: *box_runs_on
     timeout-minutes: 30
     steps:
-      # Stale git lock from a killed job, as in the patches job (2026-11-25).
+      # Stale git lock from a killed job, as in the upstream-smoke job (2026-11-25).
       - name: Clear stale git locks left by a killed job
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -289,6 +389,7 @@ jobs:
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -print -delete || true
           fi
+      - *clear_tmp
       - name: Checkout with the upstream submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -305,7 +406,7 @@ jobs:
           package_json_file: upstream/package.json
 
       - name: Set up Node (upstream's Dockerfile and CI pin node 22)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: pnpm
@@ -332,6 +433,10 @@ jobs:
 
   image:
     name: Two-stage image runs the pinned version
+    needs: leaks
+    # A proven push still builds when the series or the pin moved: the build on main fills
+    # the layer cache that pull requests read.
+    if: ${{ !cancelled() && !(needs.leaks.result == 'success' && needs.leaks.outputs.proven == 'true' && needs.leaks.outputs.base_changed == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -399,85 +504,85 @@ jobs:
 
       # Box routing only (see deploy/ci-runner/README.md): the python job deselects the
       # docker-marked tests on a box runner, so they run here, in a job the merge gate
-      # already requires. With routing off these steps are skipped.
+      # already requires. They run for every listed author's run except dependabot/* branches,
+      # with no attempt, CI_BOX_RUNNER or runner-input clause (2026-12-24): a later rerun can
+      # move only the python job back to the box while this job's result is kept, and the
+      # variable can change between attempts. With routing off the docker tests therefore run
+      # twice (a few minutes).
       - name: Set up Python for the docker-backed deploy tests
-        if: ${{ !cancelled() && github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
+        if: ${{ !cancelled() && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && !startsWith(github.head_ref, 'dependabot/') }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: upstream/.python-version
 
       - name: Set up uv for the docker-backed deploy tests
-        if: ${{ !cancelled() && github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: ${{ !cancelled() && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && !startsWith(github.head_ref, 'dependabot/') }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: upstream/uv.lock
 
       - name: Install just for the docker-backed deploy tests
-        if: ${{ !cancelled() && github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
+        if: ${{ !cancelled() && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && !startsWith(github.head_ref, 'dependabot/') }}
         uses: ./.github/actions/install-just
       - name: Install upstream's locked test environment for the docker-backed deploy tests
-        if: ${{ !cancelled() && github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
+        if: ${{ !cancelled() && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && !startsWith(github.head_ref, 'dependabot/') }}
         run: just setup
 
       - name: Docker-backed deploy tests (only the tests marked docker)
-        if: ${{ !cancelled() && github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
+        if: ${{ !cancelled() && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && !startsWith(github.head_ref, 'dependabot/') }}
         run: cd upstream && uv run --no-sync pytest ../tests/deploy -q -p no:cacheprovider -m docker
-
-  rules:
-    name: Branch-discipline block matches its source
-    if: github.repository == 'analyticendeavors/omnigent-ae'
-    runs-on: *box_runs_on
-    timeout-minutes: 5
-    steps:
-      # Stale git lock from a killed job, as in the patches job (2026-11-25).
-      - name: Clear stale git locks left by a killed job
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -print -delete || true
-          fi
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check the managed block against ae-claude-skills
-        env:
-          RULES_SOURCE_TOKEN: ${{ secrets.RULES_SOURCE_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RULES_SOURCE_TOKEN:-}" ]; then
-            echo "::warning::RULES_SOURCE_TOKEN is not set, so the rules block was NOT compared with its source. Create a fine-grained PAT with Contents (read) on analyticendeavors/ae-claude-skills and add it to this repository as a secret named RULES_SOURCE_TOKEN. Until then this job only checks that the managed markers are present."
-            start='<!-- AE-BRANCH-DISCIPLINE-RULES:START (managed by scripts/setup-branch-discipline-local.sh) -->'
-            end='<!-- AE-BRANCH-DISCIPLINE-RULES:END -->'
-            n_start="$(grep -cF "$start" CLAUDE.md || true)"
-            n_end="$(grep -cF "$end" CLAUDE.md || true)"
-            if [ "$n_start" -ne 1 ] || [ "$n_end" -ne 1 ]; then
-              echo "::error::CLAUDE.md must carry exactly one START and one END marker of the managed rules block (found $n_start and $n_end). Re-stamp it with ae-claude-skills' scripts/setup-branch-discipline-local.sh --repo ."
-              exit 1
-            fi
-            echo "managed markers present; source comparison skipped"
-            exit 0
-          fi
-          src="$RUNNER_TEMP/ae-claude-skills"
-          # The token rides in the clone URL; Actions masks registered secrets
-          # in the log, so a clone failure still prints a readable reason.
-          git clone -q --depth 1 "https://x-access-token:${RULES_SOURCE_TOKEN}@github.com/analyticendeavors/ae-claude-skills.git" "$src"
-          "$src/scripts/setup-branch-discipline-local.sh" --repo "$GITHUB_WORKSPACE" --check
 
   leaks:
     # A pull request is scanned by leak-pr.yml (the job named "leaks", which a ruleset can
     # require and which re-runs when the approval label changes, 2026-10-28). This job keeps
     # the scan of what lands on main: the pushed commits, then the whole tree.
     name: No internal identifiers in the pushed commits
+    #
+    # It also tells the other jobs whether the pull request already proved this exact tree
+    # (header, "Pushes to main"). Any doubt or error answers false, which runs everything.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read        # the pull request's CI run
+      checks: read         # its tested-tree annotation and its leaks check
+      pull-requests: read  # the pull request this commit merged
+    outputs:
+      proven: ${{ steps.proven.outputs.proven }}
+      base_changed: ${{ steps.proven.outputs.base_changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Did the pull request's CI already pass on this exact tree
+        id: proven
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BEFORE_SHA: ${{ github.event.before }}
+          TREE_MATCH_FIRST_ATTEMPT: "1"   # an older workflow file skips the docker tests on a rerun
+          # Only the private repository compares the rules block (the patches job).
+          TREE_MATCH_RULES_COMPARED: ${{ github.repository == 'analyticendeavors/omnigent-ae' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          answer="$(scripts/tree-match-release.sh "$GITHUB_SHA")" || answer="fast=false"
+          echo "$answer"
+          proven=false
+          if grep -qx 'fast=true' <<<"$answer"; then proven=true; fi
+          # Only a diff that was read and is clean of these paths says the image base is unchanged.
+          base_changed=true
+          if changed="$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" 2>/dev/null)" \
+            && ! grep -qE '^(patches/|upstream$|upstream\.lock$)' <<<"$changed"; then
+            base_changed=false
+          fi
+          {
+            echo "proven=$proven"
+            echo "base_changed=$base_changed"
+          } >> "$GITHUB_OUTPUT"
+          echo "proven=$proven base_changed=$base_changed" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Scan for internal identifiers
         env:
           BEFORE_SHA: ${{ github.event.before }}
@@ -511,17 +616,25 @@ jobs:
   # skipped and bills nothing.
   #
   # A job queued for a runner that is not there waits 24 hours. This one watches the
-  # five box-eligible jobs of THIS attempt. Every 30 s: if they are still queued and no
+  # three box-eligible jobs of THIS attempt. Every 30 s: if they are still queued and no
   # job anywhere in the repository is running on an ae-box-* runner (the box looks off),
-  # it cancels the run once they have been queued 2 minutes. If the box is alive but busy
+  # it cancels the run once they have been queued 2 minutes. As soon as one box job of this
+  # run has started, the box is alive and the job ends: it used to stay until all three had
+  # started, on a paid runner, and was the largest single Actions cost (7,015 minutes from
+  # December 1 to 23, 2026). If the box is busy with other runs and none of ours has started
   # it keeps waiting, up to 30 minutes. If every listed box job started but fewer than
-  # five exist after 2 minutes (GitHub left jobs out of the attempt), it cancels too.
-  # ci-box-fallback.yml then reruns on GitHub.
+  # three exist after 2 minutes (GitHub left jobs out of the attempt), it cancels too.
+  # "Alive" counts only jobs that ran in this attempt: a partial rerun also lists the jobs it
+  # kept from earlier ones, with their old runner names and start times.
+  # A box that dies after the first start leaves the other jobs queued: the hourly
+  # fork-backstop.yml restarts such a run on GitHub (scripts/ci-stuck-sweep.sh).
+  # After a cancel here, ci-box-fallback.yml reruns the jobs that did not pass on GitHub.
   # An API error is retried and, if it persists, counts as "unknown" and is polled again;
   # unknown for 2 minutes cancels too. It never fails the job.
   box-watchdog:
     name: Box watchdog
-    if: ${{ github.run_attempt == '1' && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
+    needs: leaks
+    if: ${{ !cancelled() && !(needs.leaks.result == 'success' && needs.leaks.outputs.proven == 'true') && (github.run_attempt == '1' || contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.triggering_actor))) && contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.pull_request.user.login || github.actor)) && (inputs.runner == 'box' || (vars.CI_BOX_RUNNER == 'on' && inputs.runner != 'hosted' && !startsWith(github.head_ref, 'dependabot/'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -537,7 +650,7 @@ jobs:
         run: |
           set -uo pipefail
           # Display names of the jobs that run on the box; keep in step with ci.yml.
-          names='["Patch series matches and applies","Upstream policy and extension suites","AE package lint and tests","Web workspace lint, type-check, extension bundle","Branch-discipline block matches its source"]'
+          names='["Upstream policy and extension suites","AE package lint and tests","Web workspace lint, type-check, extension bundle"]'
           api() { # gh api with 3 tries and backoff; prints the body, returns 1 if all fail
             local n out
             for n in 1 2 3; do
@@ -546,6 +659,8 @@ jobs:
             done
             return 1
           }
+          # When this attempt started. Empty if unreadable: then only running jobs say "alive".
+          since="$(api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at // ""')" || since=""
           start=$SECONDS
           last_ok=$SECONDS
           queued_since=""
@@ -556,26 +671,32 @@ jobs:
               last_ok=$SECONDS
               waiting="$(jq -r --argjson names "$names" '[.[] | select(.name as $n | $names | index($n)) | select(.status != "in_progress" and .status != "completed") | .name] | join("; ")' <<<"$jobs_json")"
               seen="$(jq -r --argjson names "$names" '[.[] | select(.name as $n | $names | index($n))] | length' <<<"$jobs_json")"
-              if [ "$seen" -ge 5 ] && [ -z "$waiting" ]; then
+              if [ "$seen" -ge 3 ] && [ -z "$waiting" ]; then
                 echo "all box jobs started"
                 echo "stuck=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
-              # Every box job listed has started, but fewer than five are listed: GitHub left
+              # Every box job listed has started, but fewer than three are listed: GitHub left
               # jobs out of this attempt. On 2026-11-09 (run 42674421982, the merge of
               # https://github.com/analyticendeavors/omnigent-ae/pull/526) the patch series and
               # upstream suites jobs never appeared in 30 minutes while this loop waited out its
               # 30-minute cap. All jobs are created when the run starts, so after 2 minutes
-              # cancel and let the fallback rerun the whole run, missing jobs included.
-              if [ -z "$waiting" ] && [ "$seen" -lt 5 ] && [ $((SECONDS - start)) -ge 120 ]; then
-                echo "::warning::only ${seen} of the 5 box jobs exist in this attempt after 2 minutes; GitHub left the others out, so cancelling for the fallback to rerun them"
+              # cancel; the fallback sees a box job missing and reruns the whole run, missing jobs
+              # included (a rerun of only the failed jobs cannot create a job that never existed).
+              if [ -z "$waiting" ] && [ "$seen" -lt 3 ] && [ $((SECONDS - start)) -ge 120 ]; then
+                echo "::warning::only ${seen} of the 3 box jobs exist in this attempt after 2 minutes; GitHub left the others out, so cancelling for the fallback to rerun them"
                 echo "stuck=true" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
               [ -n "$queued_since" ] || queued_since=$SECONDS
-              # Box alive? A box job of this run already running on an ae-box-* runner says yes.
-              if jq -e '[.[] | select(.runner_name | type == "string" and startswith("ae-box-"))] | length > 0' >/dev/null <<<"$jobs_json"; then
+              # Box alive? A job that ran on an ae-box-* runner in this attempt says yes.
+              if jq -e --arg since "$since" '[.[] | select(.runner_name | type == "string" and startswith("ae-box-")) | select(if $since == "" then .status == "in_progress" else .started_at != null and .started_at >= $since end)] | length > 0' >/dev/null <<<"$jobs_json"; then
                 alive=1
+                if [ "$seen" -ge 3 ]; then
+                  echo "the box has started a job of this run, so it is alive; not waiting for: ${waiting}"
+                  echo "stuck=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
               elif [ "$SECONDS" -ge "$next_check" ] && [ $((SECONDS - queued_since)) -ge 60 ]; then
                 # One list of in-progress runs per check (at most 5 runs' jobs read), every 2.5 minutes.
                 next_check=$((SECONDS + 150))
@@ -628,5 +749,5 @@ jobs:
             if gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel"; then exit 0; fi
             sleep $((n * 3))
           done
-          echo "::error::Could not cancel this run after 3 tries. Cancel it by hand, or use Re-run all jobs: attempt 2 always runs on GitHub-hosted runners."
+          echo "::error::Could not cancel this run after 3 tries. Cancel it by hand. A rerun you start yourself may go to the box again; if the box is down, dispatch the workflow with runner=hosted instead."
           exit 1

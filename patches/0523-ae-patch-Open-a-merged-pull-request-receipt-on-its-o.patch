@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:57:35 -0800
+Subject: [PATCH] [ae-patch] Open a merged pull request receipt on its own only
+ when it offers Mark session done, and only the lowest one.
+
+A finished session ended on two open Merged receipts that offered nothing
+("5 more open pull requests in this session"), and every receipt merged from
+the page opened again when the chat was revisited. A merged inline receipt now
+opens itself only when it shows Mark session done; when several do (stacked
+under one message, or the same pull request named in two messages), only the
+lowest mounted one opens (lib/aeLastOpenReceipt.ts). A tap still opens or
+closes any receipt, and a tap from before the offer appeared does not hide it.
+---
+ web/src/components/AeInlinePrCards.test.tsx | 131 ++++++++++++++++++--
+ web/src/components/AePrCards.tsx            |  28 +++--
+ web/src/lib/aeLastOpenReceipt.ts            |  49 ++++++++
+ web/src/lib/aeReviewOffer.ts                |   5 +-
+ 4 files changed, 195 insertions(+), 18 deletions(-)
+ create mode 100644 web/src/lib/aeLastOpenReceipt.ts
+
+diff --git a/web/src/components/AeInlinePrCards.test.tsx b/web/src/components/AeInlinePrCards.test.tsx
+index 71d53e1e35c2778e9252b1b487384d25663cd88a..149be22c0a8bf8cf6bc897cd5e1b300b14ef4ae1 100644
+--- a/web/src/components/AeInlinePrCards.test.tsx
++++ b/web/src/components/AeInlinePrCards.test.tsx
+@@ -40,7 +40,12 @@ const json = (body: unknown, status = 200) =>
+  * `dock` stands in for the action dock's confirm step, the one place left to
+  * merge from: it shares the card's merge mutation key.
+  */
+-function renderText(text: string, tracked?: string[], dock?: AePrCard) {
++function renderText(
++  text: string | string[],
++  tracked?: string[],
++  dock?: AePrCard | AePrCard[],
++) {
++  const docks = dock === undefined ? [] : Array.isArray(dock) ? dock : [dock];
+   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   if (tracked) {
+     qc.setQueryData(["github-info", "s1"], {
+@@ -48,7 +53,8 @@ function renderText(text: string, tracked?: string[], dock?: AePrCard) {
+       prs: tracked.map((u) => ({ url: u })),
+     });
+   }
+-  return render(
++  // One AeInlinePrCards per message, as the transcript renders them.
++  const tree = (texts: string[]) => (
+     <QueryClientProvider client={qc}>
+       <MemoryRouter initialEntries={["/c/s1"]}>
+         <Routes>
+@@ -56,23 +62,30 @@ function renderText(text: string, tracked?: string[], dock?: AePrCard) {
+             path="/c/:conversationId"
+             element={
+               <>
+-                <AeInlinePrCards text={text} />
+-                {dock && (
++                {texts.map((each) => (
++                  <div key={each} data-testid="message">
++                    <AeInlinePrCards text={each} />
++                  </div>
++                ))}
++                {docks.map((each) => (
+                   <ConfirmMerge
+-                    card={dock}
++                    key={each.number}
++                    card={each}
+                     updateWaiting={false}
+                     sessionId="s1"
+                     onCancel={() => {}}
+                     onMerged={() => {}}
+                   />
+-                )}
++                ))}
+               </>
+             }
+           />
+         </Routes>
+       </MemoryRouter>
+-    </QueryClientProvider>,
++    </QueryClientProvider>
+   );
++  const result = render(tree(Array.isArray(text) ? text : [text]));
++  return { ...result, showMessages: (texts: string[]) => result.rerender(tree(texts)) };
+ }
+ 
+ beforeEach(() => {
+@@ -227,11 +240,109 @@ describe("AeInlinePrCards", () => {
+       await vi.waitFor(() =>
+         expect(screen.getByTestId("ae-pr-receipt-word").textContent).toBe("merged"),
+       );
++      // Nothing to act on, so the receipt stays one row (2026-12-01).
++      const row = screen.getByTestId("ae-pr-receipt");
++      expect(row).toHaveAttribute("aria-expanded", "false");
++      fireEvent.click(row);
+       expect((await screen.findByTestId("ae-pr-more-open")).textContent).toBe(
+         "1 more open pull request in this session.",
+       );
+       expect(screen.queryByTestId("ae-pr-set-review")).toBeNull();
+     });
++
++    it("opens only the lowest of two merged receipts that offer Mark session done (2026-12-01)", async () => {
++      const merged = new Set<number>();
++      vi.mocked(authenticatedFetch).mockImplementation((input) => {
++        const path = String(input);
++        if (path.endsWith("/merge")) {
++          const number = Number(path.split("/").at(-2));
++          merged.add(number);
++          return json({
++            merged: true,
++            repo: REPO,
++            number,
++            method: "squash",
++            sha: "abcdef1234",
++            message: "Pull Request successfully merged",
++            session: { id: "s1", status: "working", offer_review: true },
++          });
++        }
++        if (path.endsWith("/deploy")) return json({ state: "waiting" });
++        const number = Number(path.split("/").pop());
++        return json({ ...card(number), state: merged.has(number) ? "merged" : "open" });
++      });
++      renderText(`Opened ${url(41)} and ${url(42)}`, [url(41), url(42)], [card(41), card(42)]);
++      await vi.waitFor(() => expect(screen.getAllByTestId("ae-pr-receipt")).toHaveLength(2));
++      const [first, second] = screen.getAllByRole("button", { name: "Squash into main" });
++      fireEvent.click(first!);
++      await vi.waitFor(() =>
++        expect(screen.getAllByTestId("ae-pr-receipt-word")[0]!.textContent).toBe("merged"),
++      );
++      // #42 is still open, so #41 offers nothing and stays one row.
++      expect(screen.getAllByTestId("ae-pr-receipt")[0]).toHaveAttribute("aria-expanded", "false");
++      fireEvent.click(second!);
++      await vi.waitFor(() =>
++        expect(screen.getAllByTestId("ae-pr-receipt")[1]).toHaveAttribute("aria-expanded", "true"),
++      );
++      // Both now offer it, but only the lower one opens.
++      await new Promise((resolve) => {
++        setTimeout(resolve, 50);
++      });
++      const [top, bottom] = screen.getAllByTestId("ae-pr-receipt");
++      expect(top).toHaveAttribute("aria-expanded", "false");
++      expect(bottom).toHaveAttribute("aria-expanded", "true");
++      expect(screen.getAllByTestId("ae-pr-set-review")).toHaveLength(1);
++      // A tap still opens the upper one.
++      fireEvent.click(top!);
++      expect(top).toHaveAttribute("aria-expanded", "true");
++    });
++
++    it("opens only the lower of two messages naming the same merged pull request (2026-12-01)", async () => {
++      vi.mocked(authenticatedFetch).mockImplementation((input) => {
++        const path = String(input);
++        if (path.endsWith("/merge")) {
++          return json({
++            merged: true,
++            repo: REPO,
++            number: 41,
++            method: "squash",
++            sha: "abcdef1234",
++            message: "Pull Request successfully merged",
++            session: { id: "s1", status: "working", offer_review: true },
++          });
++        }
++        if (path.endsWith("/deploy")) return json({ state: "waiting" });
++        return json(card(41));
++      });
++      const first = `Opened ${url(41)}`;
++      const second = `Done: ${url(41)}`;
++      const receipts = () => screen.getAllByTestId("ae-pr-receipt");
++      const settle = () =>
++        new Promise((resolve) => {
++          setTimeout(resolve, 50);
++        });
++      const { showMessages } = renderText(first, [url(41)], card(41));
++      await screen.findByTestId("ae-pr-receipt");
++      fireEvent.click(screen.getByRole("button", { name: "Squash into main" }));
++      await vi.waitFor(() => expect(receipts()[0]).toHaveAttribute("aria-expanded", "true"));
++      // A later message naming it mounts below: that one opens, the upper one closes.
++      showMessages([first, second]);
++      await vi.waitFor(() => expect(receipts()[1]).toHaveAttribute("aria-expanded", "true"));
++      expect(receipts()[0]).toHaveAttribute("aria-expanded", "false");
++      expect(screen.getAllByTestId("ae-pr-set-review")).toHaveLength(1);
++      // With the lower message gone, the upper receipt is the lowest and opens.
++      showMessages([first]);
++      await vi.waitFor(() => expect(receipts()[0]).toHaveAttribute("aria-expanded", "true"));
++      // A receipt closed by hand stays closed when the others change.
++      showMessages([first, second]);
++      await vi.waitFor(() => expect(receipts()[1]).toHaveAttribute("aria-expanded", "true"));
++      fireEvent.click(receipts()[1]!);
++      expect(receipts()[1]).toHaveAttribute("aria-expanded", "false");
++      showMessages([second]);
++      await settle();
++      expect(receipts()).toHaveLength(1);
++      expect(receipts()[0]).toHaveAttribute("aria-expanded", "false");
++    });
+   });
+ 
+   it("ignores a merge another session made of the same pull request", async () => {
+@@ -378,6 +489,12 @@ describe("AeInlinePrCards", () => {
+       renderText(`Opened ${url(41)}`, [url(41)], card(41));
+       await screen.findByTestId("ae-pr-receipt");
+       fireEvent.click(screen.getByRole("button", { name: "Squash into main" }));
++      await vi.waitFor(() =>
++        expect(screen.getByTestId("ae-pr-receipt-word").textContent).toBe("merged"),
++      );
++      // No done offer, so it stays one row until tapped (2026-12-01).
++      expect(screen.getByTestId("ae-pr-receipt")).toHaveAttribute("aria-expanded", "false");
++      fireEvent.click(screen.getByTestId("ae-pr-receipt"));
+       expect((await screen.findByRole("status")).textContent).toContain("Merged (squashed)");
+       await vi.waitFor(() =>
+         expect(
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 4787b10b417497573a8b99d6b399ae93c12d602e..ed6c9665463e20ccafa644c3e88045c3c3e5675f 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -110,6 +110,7 @@ import {
+   aeReceiptHint,
+ } from "@/lib/aePrReceipt";
+ import { cn } from "@/lib/utils";
++import { useAeLowestOpenReceipt } from "@/lib/aeLastOpenReceipt";
+ import { aeMoreOpenText, useAeReviewOffer } from "@/lib/aeReviewOffer";
+ import { aeSessionDoneText, markAeSessionDone } from "@/lib/aeSessionDone";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+@@ -702,7 +703,7 @@ export function AePrCardView({
+   variant?: "panel" | "inline" | "fold";
+ }) {
+   const panel = variant === "panel";
+-  const [open, setOpen] = useState(false);
++  const [toggled, setToggled] = useState<boolean | null>(null);
+   const [confirming, setConfirming] = useState(false);
+   const [mergedByCard, setMergedByCard] = useState<AeMergeResult | null>(null);
+   const [updateDelayed, setUpdateDelayed] = useState(false);
+@@ -717,14 +718,22 @@ export function AePrCardView({
+     select: (mutation) => mutation.state.data as AeMergeResult,
+   }).filter((done) => !done.session || done.session.id === sessionId);
+   const result = panel ? mergedByCard : (mergedElsewhere.at(-1) ?? null);
+-  // The receipt opens when a merge lands, so the note and its offer show. Set
+-  // while rendering, not in an effect, so the frame that first says "merged" is
+-  // already open (an effect left one collapsed frame, which flaked CI, 2026-11-09).
+-  const [openedFor, setOpenedFor] = useState<AeMergeResult | null>(null);
+-  if (variant === "inline" && result && result !== openedFor) {
+-    setOpenedFor(result);
+-    setOpen(true);
++  // A merged receipt opens on its own only when it offers Mark session done,
++  // and only the lowest such receipt on the page (lib/aeLastOpenReceipt.ts).
++  // Derived while rendering, so the frame that first says "merged" is already
++  // open (an effect left one collapsed frame, which flaked CI, 2026-11-09).
++  const inlineMerge = variant === "inline" && result?.session?.offer_review ? result : null;
++  const offer = useAeReviewOffer(inlineMerge ? sessionId : undefined, inlineMerge, tracked);
++  const offersDone = !!sessionId && !!inlineMerge && offer.kind === "offer";
++  const [receiptEl, setReceiptEl] = useState<HTMLElement | null>(null);
++  const autoOpen = useAeLowestOpenReceipt(receiptEl, offersDone);
++  // A tap from before the offer appeared must not hide it.
++  const [offeredBefore, setOfferedBefore] = useState(offersDone);
++  if (offersDone !== offeredBefore) {
++    setOfferedBefore(offersDone);
++    if (offersDone) setToggled(null);
+   }
++  const open = toggled ?? autoOpen;
+   // Inline and panel cards share the operation, including when one mounts mid-update.
+   const { data: branchUpdate } = useQuery<{ sha: string; started: number } | null>({
+     queryKey: updateKey,
+@@ -948,6 +957,7 @@ export function AePrCardView({
+     });
+     return (
+       <article
++        ref={setReceiptEl}
+         data-testid="ae-pr-inline"
+         data-pr={url}
+         // A set width, not max-w only: the container ignores its content, so
+@@ -957,7 +967,7 @@ export function AePrCardView({
+         <button
+           type="button"
+           aria-expanded={open}
+-          onClick={() => setOpen((value) => !value)}
++          onClick={() => setToggled(!open)}
+           data-testid="ae-pr-receipt"
+           data-tone={receipt.tone}
+           className="flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+diff --git a/web/src/lib/aeLastOpenReceipt.ts b/web/src/lib/aeLastOpenReceipt.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..818f55f26ec4e7a93151530e21ace4d82aa339a8
+--- /dev/null
++++ b/web/src/lib/aeLastOpenReceipt.ts
+@@ -0,0 +1,49 @@
++// Which merged pull request receipt in the chat opens on its own. Only a receipt
++// that offers "Mark session done" opens, and when several do (two stacked under
++// one message, or the same pull request named in two messages), only the one
++// lowest on the page opens; the others stay one row. 2026-12-01: a finished
++// session ended on two open Merged receipts that offered nothing.
++// The chat is virtualized, so "on the page" means mounted: a lower receipt
++// scrolled far out of view does not hold an upper one shut.
++
++import { useLayoutEffect, useState } from "react";
++
++const candidates = new Set<HTMLElement>();
++const listeners = new Set<() => void>();
++
++function notify() {
++  for (const listener of listeners) listener();
++}
++
++/** Whether no other candidate sits below `el` in the document. */
++function isLowest(el: HTMLElement): boolean {
++  for (const other of candidates) {
++    if (other !== el && el.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING) {
++      return false;
++    }
++  }
++  return true;
++}
++
++/**
++ * True while `el` wants to open on its own (`active`) and no other such
++ * receipt is lower on the page. Starts true, so a lone receipt is open from
++ * its first frame.
++ */
++export function useAeLowestOpenReceipt(el: HTMLElement | null, active: boolean): boolean {
++  const [lowest, setLowest] = useState(true);
++  useLayoutEffect(() => {
++    if (!active || !el) return;
++    const check = () => setLowest(isLowest(el));
++    candidates.add(el);
++    listeners.add(check);
++    notify();
++    return () => {
++      candidates.delete(el);
++      listeners.delete(check);
++      setLowest(true);
++      notify();
++    };
++  }, [el, active]);
++  return active && lowest;
++}
+diff --git a/web/src/lib/aeReviewOffer.ts b/web/src/lib/aeReviewOffer.ts
+index fc11d5ef23cf616e40164db9c4e1ca0e1052e366..1c8481d3697d284267a4eff4471d1d3303182ce7 100644
+--- a/web/src/lib/aeReviewOffer.ts
++++ b/web/src/lib/aeReviewOffer.ts
+@@ -72,15 +72,16 @@ export function aeMoreOpenText(count: number): string {
+  */
+ export function useAeReviewOffer(
+   sessionId: string | undefined,
+-  merged: PrRef,
++  merged: PrRef | null,
+   tracked: readonly { url: string }[] | undefined,
+ ): AeReviewOffer {
+   const info = useQuery({
+     queryKey: ["github-info", sessionId],
+     queryFn: () => fetchPullRequestInfo(sessionId!),
+-    enabled: !!sessionId && !tracked,
++    enabled: !!sessionId && !!merged && !tracked,
+   });
+   const others = useMemo(() => {
++    if (!merged) return undefined;
+     const list = tracked ?? (info.data ? (info.data.prs ?? []) : undefined);
+     return list ? aeOtherTrackedPrs(list, merged) : undefined;
+   }, [tracked, info.data, merged]);

@@ -81,8 +81,12 @@ async def test_a_merge_the_running_tag_lacks_is_waiting_with_the_busy_sessions()
         "mid_turn": 2,
         "hold_until": None,
         "hold_by": None,
+        "hold_kind": None,
+        "hold_session_id": None,
+        "hold_title": None,
         "merged_at": MERGED_AT,
         "error": None,
+        "release": True,
     }
     assert compare.calls[0].request.headers["Authorization"] == "Bearer test-token"
 
@@ -134,6 +138,7 @@ async def test_a_github_failure_is_unknown_not_an_error() -> None:
         answer = await pr_deploy.status(REPO, 179)
     assert answer["state"] == "unknown"
     assert "compare" in answer["error"]
+    assert answer["release"] is True
 
 
 async def test_no_token_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,6 +146,17 @@ async def test_no_token_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     answer = await pr_deploy.status(REPO, 179)
     assert answer["state"] == "unknown"
     assert "AE_GITHUB_TOKEN" in answer["error"]
+    assert answer["release"] is True
+
+
+async def test_no_release_repository_configured_is_not_a_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AE_RELEASE_REPO")
+    monkeypatch.setattr(pr_deploy, "release_repo", lambda: "")
+    answer = await pr_deploy.status(REPO, 179)
+    assert answer["state"] == "unknown"
+    assert answer["release"] is False
 
 
 async def test_an_unmerged_pull_request_is_unknown_and_not_kept() -> None:
@@ -160,6 +176,7 @@ async def test_another_repo_gets_no_deploy_state() -> None:
         answer = await pr_deploy.status("analyticendeavors/agents-and-automation", 5)
     assert answer["state"] == "unknown"
     assert "release repository" in answer["error"]
+    assert answer["release"] is False
 
 
 async def test_the_route_answers_the_state(client: httpx.AsyncClient) -> None:

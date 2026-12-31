@@ -1,0 +1,1447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:18:42 -0800
+Subject: [PATCH] [ae-patch] Share pull request titles between processes and
+ stop asking GitHub after a rate limit
+
+---
+ omnigent/runner/_ae_pr_cache.py           | 557 ++++++++++++++++++++
+ omnigent/runner/git_providers/github.py   |   3 +-
+ omnigent/runner/github_resource.py        |  37 +-
+ omnigent/runner/pr_resource.py            |   4 +-
+ tests/conftest.py                         |   1 +
+ tests/runner/test_ae_pr_cache.py          | 603 ++++++++++++++++++++++
+ tests/runner/test_github_resource.py      |   2 +
+ tests/runner/test_session_pr_resources.py |  24 +-
+ 8 files changed, 1212 insertions(+), 19 deletions(-)
+ create mode 100644 omnigent/runner/_ae_pr_cache.py
+ create mode 100644 tests/runner/test_ae_pr_cache.py
+
+diff --git a/omnigent/runner/_ae_pr_cache.py b/omnigent/runner/_ae_pr_cache.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dbf1287e12fee7d7eac0d221d99a17be7c4d441
+--- /dev/null
++++ b/omnigent/runner/_ae_pr_cache.py
+@@ -0,0 +1,557 @@
++"""Pull request titles and GitHub rate limit stops, shared by every process.
++
++- **Titles** with their state: merged kept 7 days, closed 24 hours, open 15
++  minutes. A failed title lookup waits 1 minute, doubling to 1 hour, per pull
++  request; a success or an attach clears it. Lost access drops the title.
++- **The stop**, per login and host: a rate limit refusal stops title lookups, the
++  full view, attach and the branch lookup (with its discovery) for 5 minutes,
++  doubling to 15. Then one caller tests while the rest wait: any answer that is
++  not a limit ends the stop, no answer adds a minute.
++
++The full view and the branch lookup are never remembered; the changed files and
++diff reads, which a person opened, are not held back. A lookup that could not ask
++says so in ``warnings``, so it cannot pass for "no pull request". Nothing that
++decides a merge may read the file, ``gh-pr-memory.json`` (mode 0600) in the
++omnigent cache dir: titles, states and times under login hashes, never a token or
++``gh`` error text. A file that is corrupt, unwritable, a link or not this user's
++means no memory. ``OMNIGENT_GH_PR_CACHE=0`` turns the titles and the stop off.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import functools
++import hashlib
++import json
++import logging
++import os
++import re
++import stat
++import tempfile
++import time
++import zlib
++from collections.abc import Callable, Iterator
++from contextvars import ContextVar
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++import yaml
++
++from omnigent import config
++from omnigent.runner import _ae_gh_auth_cache as _auth
++from omnigent.runner.session_prs import PullRequestRef
++
++_logger = logging.getLogger(__name__)
++
++_TITLE_SECONDS = {"MERGED": 7 * 86400.0, "CLOSED": 86400.0}
++_OPEN_TITLE_SECONDS = 900.0
++_FAIL_SECONDS = (60.0, 3600.0)
++_STOP_SECONDS = (300.0, 900.0)
++_PROBE_SECONDS = 30.0
++_SILENT_SECONDS = 60.0
++_KEEP_SECONDS = 7 * 86400.0
++_LOCK_STRIPES = 64
++
++# GitHub's own sentences. Each has spaces, so no branch or repository name matches.
++_LIMIT = re.compile(
++    r"API rate limit (already )?exceeded|You have exceeded a secondary rate limit"
++    r"|abuse detection mechanism",
++    re.IGNORECASE,
++)
++_QUOTED = re.compile(r"""(?<!\w)(["'])[^"'\n]*\1(?!\w)""")
++# GitHub was not reached, or did not answer (quoted URLs are already taken out).
++_SILENT = re.compile(
++    r"error connecting to|could not resolve host|dial tcp|i/o timeout|TLS handshake"
++    r"|connection (refused|reset)|network is unreachable|HTTP 5\d\d"
++    r"|: EOF\b|context deadline exceeded|x509: |please run\W+gh auth login",
++    re.IGNORECASE,
++)
++# This login may not see it.
++_GONE = re.compile(
++    r"HTTP 40[134]|Bad credentials|SAML|Resource not accessible"
++    r"|Could not resolve to a (Repository|PullRequest)",
++    re.IGNORECASE,
++)
++# gh's ways of saying there is nothing to find; anything else is "could not look".
++_NO_PR = re.compile(
++    r"no pull requests found|none of the git remotes|could not determine current branch"
++)
++_USED_UP = "GitHub's hourly limit is used up."
++_NOT_ASKED = "GitHub could not be asked about this branch's pull request. Refresh to retry."
++
++Data = dict[str, Any]
++Lookup = Callable[["str | None"], "Data | None"]
++
++_now = time.time
++
++
++@dataclass
++class _Look:
++    """What the ``gh`` calls of one lookup said."""
++
++    refused: bool = False
++    asked: bool = False
++    answered: bool = False
++    gone: bool = False
++    view_failed: bool = False
++
++
++_look: ContextVar[_Look | None] = ContextVar("ae_pr_look", default=None)
++
++
++def enabled() -> bool:
++    """Whether titles and stops are on (``OMNIGENT_GH_PR_CACHE`` is not ``0``)."""
++    return os.environ.get("OMNIGENT_GH_PR_CACHE", "").strip() != "0"
++
++
++def blocked(argv: list[str]) -> tuple[int, str, str] | None:
++    """The answer instead of running ``gh``, once this lookup met a rate limit."""
++    look = _look.get()
++    if look and look.refused and argv[:2] != ["auth", "token"]:
++        return 1, "", "held back by a rate limit"
++    return None
++
++
++def note_result(argv: list[str], result: tuple[int | None, str, str]) -> None:
++    """Record what one ``gh`` call said, for the lookup that made it."""
++    look = _look.get()
++    if look is None or argv[0] == "auth" or argv[:2] == ["repo", "set-default"]:
++        return
++    code, _, error = result
++    look.asked = True
++    error = _QUOTED.sub(" ", error or "")
++    if code != 0 and _LIMIT.search(error):
++        look.refused = True
++        return
++    look.answered |= code == 0 or (code is not None and not _SILENT.search(error))
++    if code != 0:
++        look.gone |= bool(_GONE.search(error))
++        look.view_failed |= argv[:2] == ["pr", "view"] and not _NO_PR.search(result[2] or "")
++
++
++@contextlib.contextmanager
++def _looking(*, refused: bool = False) -> Iterator[_Look]:
++    look = _Look(refused=refused)
++    token = _look.set(look)
++    try:
++        yield look
++    finally:
++        _look.reset(token)
++
++
++def _gh_hosts() -> dict[str, Any]:
++    """``hosts.yml``, the hosts ``gh`` is logged in to; empty when unreadable."""
++    try:
++        data = yaml.safe_load((Path(_auth._gh_config_dir()) / "hosts.yml").read_text("utf-8"))
++    except (OSError, ValueError, yaml.YAMLError):
++        return {}
++    return data if isinstance(data, dict) else {}
++
++
++def _login(host: str, preferred: str | None) -> str:
++    """Hash naming whose answers these are (see the module docstring)."""
++    name = f"login:{preferred}" if preferred else ""
++    if not name and (os.environ.get("IS_SANDBOX") or "").strip() != "1":
++        github = host == "github.com" or host.endswith(".ghe.com")
++        variables = _auth._TOKEN_VARS[:2] if github else _auth._TOKEN_VARS[2:]
++        value = next((os.environ[v] for v in variables if os.environ.get(v)), None)
++        name = f"env:{value}" if value else ""
++    if not name:
++        try:
++            name = f"login:{_gh_hosts()[host]['user']}"
++        except (KeyError, TypeError):
++            name = f"auth:{_auth._key()}"
++    return hashlib.sha256(f"{host}:{name}".encode(errors="replace")).hexdigest()[:24]
++
++
++def _resolve(root: str, host: str, preference_key: str | None) -> tuple[str | None, str | None]:
++    """``(login, token)`` to use for one lookup; no login means store nothing."""
++    from omnigent.runner import github_resource
++
++    preferred = None
++    if preference_key and not github_resource._in_sandbox():
++        preferred = config.github_account_preference(preference_key)
++    if not preferred:
++        return _login(host, None), None
++    token = github_resource._gh_auth_token(root, preferred, host)
++    return (_login(host, preferred), token) if token else (None, None)
++
++
++def _path() -> Path:
++    return _auth._cache_dir() / "gh-pr-memory.json"
++
++
++def _moment(value: object, ahead: float) -> float:
++    """A stored time, or ``0`` (not set) unless between the epoch and *ahead* from now."""
++    if isinstance(value, (int, float)) and 0 <= value <= _now() + ahead:
++        return value
++    return 0.0
++
++
++def _load(path: Path) -> Data | None:
++    """The file's contents; ``None`` when it is not a regular file of this user."""
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++    try:
++        with os.fdopen(os.open(path, flags), "rb") as handle:
++            info = os.fstat(handle.fileno())
++            mine = not hasattr(os, "geteuid") or info.st_uid == os.geteuid()
++            if not stat.S_ISREG(info.st_mode) or not mine:
++                return None
++            raw = handle.read()
++    except FileNotFoundError:
++        return {"entries": {}, "stops": {}}
++    except OSError:
++        return None
++    try:
++        data = json.loads(raw)
++    except (ValueError, RecursionError):
++        data = None
++    data = data if isinstance(data, dict) else {}
++    for name in ("entries", "stops"):
++        section = data.get(name)
++        section = section if isinstance(section, dict) else {}
++        data[name] = {k: v for k, v in section.items() if isinstance(v, dict)}
++    return data
++
++
++def _state(section: str, key: str) -> Data:
++    data = _load(_path())
++    return data[section].get(key, {}) if data else {}
++
++
++@contextlib.contextmanager
++def _update(deadline: float | None) -> Iterator[Data | None]:
++    """Change and atomically replace the file; yields ``None`` without its lock."""
++    path = _path()
++    with _auth._locked(path, deadline) as locked:
++        data = _load(path) if locked else None
++        yield data
++        if data is None:
++            return
++        for section in data.values():
++            for key, item in list(section.items()):
++                # A time ahead of now counts as not set, so as old.
++                if _now() - _moment(item.get("at"), 0) > _KEEP_SECONDS:
++                    del section[key]
++        try:
++            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".gh-pr-", suffix=".json")
++            try:
++                with os.fdopen(fd, "w", encoding="utf-8") as handle:
++                    json.dump(data, handle, separators=(",", ":"))
++                os.replace(tmp, path)
++            except BaseException:
++                with contextlib.suppress(OSError):
++                    os.unlink(tmp)
++                raise
++        except OSError as exc:
++            _logger.debug("gh PR memory: could not write %s: %s", path, exc)
++
++
++def _item(data: Data, section: str, key: str) -> Data:
++    item = data[section].setdefault(key, {})
++    item["at"] = _now()
++    return item
++
++
++def _never_lockable(path: Path) -> bool:
++    """Whether the lock beside *path* can never be had, as opposed to being held."""
++    if _auth.fcntl is None:
++        return True
++    try:
++        with open(path.with_suffix(".lock"), "a+b") as handle:  # closing unlocks
++            _auth.fcntl.flock(handle.fileno(), _auth.fcntl.LOCK_EX | _auth.fcntl.LOCK_NB)
++    except BlockingIOError:
++        return False
++    except OSError:
++        return True
++    return False
++
++
++def _claim(login: str, deadline: float | None) -> tuple[float | None, bool]:
++    """``(stopped until, tester)``: ``None`` when this caller may ask GitHub."""
++
++    def read(stop: Data) -> tuple[float, float]:
++        until = _moment(stop.get("until"), _STOP_SECONDS[1])
++        return until, max(until, _moment(stop.get("probe_until"), _PROBE_SECONDS))
++
++    until, wait = read(_state("stops", login))
++    if not until:
++        return None, False
++    if _now() < wait:
++        return wait, False
++    with _update(deadline) as data:
++        if data is None:  # never claim the test without the lock
++            if _never_lockable(_path()):  # nobody could ever test: ignore the stop
++                return None, False
++            return _now() + _PROBE_SECONDS, False
++        stop = _item(data, "stops", login)
++        until, wait = read(stop)
++        if not until:
++            return None, False
++        if _now() < wait:
++            return wait, False
++        stop["probe_until"] = _now() + _PROBE_SECONDS
++    return None, True
++
++
++def _settle(login: str, look: _Look, tester: bool, deadline: float | None) -> float | None:
++    """Record what a lookup says about the stop; returns its end after a refusal."""
++    if not look.refused and not tester:
++        return None
++    with _update(deadline) as data:
++        if data is None:
++            return _now() + _STOP_SECONDS[0] if look.refused else None
++        stop = _item(data, "stops", login)
++        until = _moment(stop.get("until"), _STOP_SECONDS[1])
++        if look.refused:
++            delay = _moment(stop.get("delay"), 0)
++            if not until:
++                delay = _STOP_SECONDS[0]
++            elif tester or _now() >= until:
++                delay = max(min(delay * 2, _STOP_SECONDS[1]), _STOP_SECONDS[0])
++            else:  # a call that was already in flight
++                return until
++            stop.update(until=_now() + delay, delay=delay, probe_until=0)
++            return stop["until"]
++        if look.answered:
++            stop.update(until=0, delay=0, probe_until=0)
++        elif look.asked:
++            stop.update(until=_now() + _SILENT_SECONDS, probe_until=0)
++        else:  # nothing was asked: leave the test to the next caller
++            stop["probe_until"] = 0
++    return None
++
++
++def _clock(instant: float | None) -> str:
++    return f"after {time.strftime('%H:%M', time.localtime(instant))}" if instant else "later"
++
++
++def _warn(info: Data, text: str) -> None:
++    info.setdefault("warnings", []).append(text)
++
++
++def _reference(root: str, ref: PullRequestRef) -> tuple[str | None, str | None, str]:
++    """``(login, token, entry key)`` for one pull request."""
++    from omnigent.runner import github_resource
++
++    login, token = _resolve(root, ref.host.lower(), github_resource._repo_argument(ref))
++    return login, token, f"{login} {ref.host}/{ref.repository}#{ref.number}".lower()
++
++
++def _fresh_title(entry: Data) -> Data | None:
++    kept = _TITLE_SECONDS.get(str(entry.get("state")).upper(), _OPEN_TITLE_SECONDS)
++    stored = _moment(entry.get("title_at"), 0)
++    if isinstance(entry.get("title"), str) and _now() - stored < kept:
++        return {"title": entry["title"]}
++    return None
++
++
++def _remember(
++    key: str, look: _Look, data: Data | None, deadline: float | None, *, backoff: bool = False
++) -> None:
++    """Keep a title and end its backoff, or drop one this login may no longer see.
++
++    :param backoff: Whether a failure makes this pull request's title wait.
++    """
++    if data is None and not (look.gone or backoff):
++        return
++    held = _state("entries", key)
++    if (  # an open panel polls every 5 s: do not rewrite what was just written
++        data is not None
++        and not held.get("retry_at")
++        and (held.get("title"), held.get("state")) == (data.get("title"), data.get("state"))
++        and _now() - _moment(held.get("title_at"), 0) < 60
++    ):
++        return
++    with _update(deadline) as state:
++        if state is None:
++            return
++        entry = _item(state, "entries", key)
++        if data is not None:
++            entry.pop("fails", None)
++            entry.pop("retry_at", None)
++            if isinstance(data.get("title"), str):
++                entry.update(title=data["title"], state=data.get("state"), title_at=_now())
++            return
++        if look.gone:
++            for name in ("title", "state", "title_at"):
++                entry.pop(name, None)
++        if backoff:
++            fails = int(_moment(entry.get("fails"), 0)) + 1
++            delay = min(_FAIL_SECONDS[0] * 2 ** min(fails - 1, 16), _FAIL_SECONDS[1])
++            entry.update(fails=fails, retry_at=_now() + delay)
++
++
++def _ask(
++    login: str | None, token: str | None, lookup: Lookup, deadline: float | None = None
++) -> tuple[Data | None, _Look, float | None]:
++    """Run *lookup* unless the login is stopped: ``(data, what gh said, stopped until)``."""
++    until, tester = _claim(login, deadline) if login else (None, False)
++    with _looking(refused=bool(until)) as look:
++        data = None if until else lookup(token)
++    if login and not until:
++        until = _settle(login, look, tester, deadline)
++    return data, look, until
++
++
++def title(
++    root: str,
++    ref: PullRequestRef,
++    lookup: Lookup,
++    *,
++    timed_out: Callable[[], bool],
++    deadline: float,
++) -> Data | None:
++    """A ``{"title": ...}`` answer from memory, else from *lookup*.
++
++    :param lookup: Runs ``gh pr view`` for ``title,state`` with the given token.
++    :param timed_out: Whether the caller's deadline ended *lookup*; not a failure.
++    :param deadline: A ``time.monotonic()`` instant capping every lock wait.
++    """
++    if not enabled():
++        return lookup(None)
++    login, token, key = _reference(root, ref)
++    if login is None:
++        return lookup(token)
++    if hit := _fresh_title(_state("entries", key)):
++        return hit
++    stripe = zlib.crc32(key.encode()) % _LOCK_STRIPES
++    with _auth._locked(_path().with_name(f"gh-pr-fetch-{stripe}"), deadline):
++        entry = _state("entries", key)
++        if hit := _fresh_title(entry):
++            return hit
++        old = {"title": entry["title"]} if isinstance(entry.get("title"), str) else None
++        if _now() < _moment(entry.get("retry_at"), _FAIL_SECONDS[1]):
++            return old
++        data, look, _ = _ask(login, token, lookup, deadline)
++        if look.refused or (data is None and timed_out()):
++            return old
++        _remember(key, look, data, deadline, backoff=data is None)
++        return data if data is not None or look.gone else old
++
++
++def view(root: str, ref: PullRequestRef, info: Data, lookup: Lookup) -> Data | None:
++    """The full ``gh pr view`` answer of *lookup*, unless the login is stopped.
++
++    :param info: The panel payload; a stop adds its warning and takes out
++        ``authenticated``, which is then not known.
++    """
++    if not enabled():
++        return lookup(None)
++    login, token, key = _reference(root, ref)
++    data, look, until = _ask(login, token, lookup)
++    if login:
++        _remember(key, look, data, None)
++    if look.refused:
++        info.pop("authenticated", None)
++        _warn(info, f"{_USED_UP} Try again {_clock(until)}.")
++    return data
++
++
++def attach(root: str, ref: PullRequestRef, lookup: Lookup) -> Data | None:
++    """Run *lookup*, unless the login is stopped; a success ends a title's backoff.
++
++    :raises ValueError: While stopped, or when GitHub refuses with a rate limit.
++    """
++    if not enabled():
++        return lookup(None)
++    login, token, key = _reference(root, ref)
++    data, look, until = _ask(login, token, lookup)
++    if look.refused:
++        raise ValueError(f"{_USED_UP} Try again {_clock(until)}.")
++    if login:
++        _remember(key, look, data, None)
++    return data
++
++
++def _workspace_host(root: str) -> str:
++    """The host of the remote the branch pushes to (``github.com`` when unclear)."""
++    from omnigent.runner import github_resource
++
++    def git(*argv: str) -> str:
++        code, out, _ = github_resource._git(list(argv), cwd=root)
++        return out.strip() if code == 0 else ""
++
++    branch = git("rev-parse", "--abbrev-ref", "HEAD")
++    remote = git("config", f"branch.{branch}.remote") if branch else ""
++    url = git("remote", "get-url", remote if remote not in ("", ".") else "origin")
++    match = re.match(r"^(?:([\w+]+)://(?:[^@/]+@)?|[\w.\-]+@)([\w.\-]+)[:/]", url)
++    if not match:
++        return "github.com"
++    scheme, host = match.group(1), match.group(2).lower()
++    # Over ssh the name may be an alias (``github.com-work``, ``ssh.github.com``);
++    # one ``gh`` does not know counts as github.com, which is what ``gh`` will ask.
++    if (scheme or "ssh").endswith("ssh") and not (
++        host.endswith(".ghe.com")
++        or host == os.environ.get("GH_HOST", "").lower()
++        or host in _gh_hosts()
++    ):
++        return "github.com"
++    # A name without a dot is an ssh alias.
++    return host if "." in host else "github.com"
++
++
++def _without_remote(root: str) -> Data | None:
++    """The answer for a git workspace with no remote at all, which asks GitHub nothing."""
++    from omnigent.runner import github_resource
++
++    code, out, _ = github_resource._git(["remote"], cwd=root)
++    if code != 0 or out.strip():
++        return None
++    head, name, _ = github_resource._git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
++    if head != 0:
++        return None
++    return {
++        "object": "session.github.info",
++        "available": True,
++        "branch": name.strip(),
++        "base_ref": None,
++        "repo": None,
++        "pr": None,
++        "gh_available": github_resource._gh_installed(),
++        "no_remote": True,
++    }
++
++
++def branch(info_of: Callable[..., Data]) -> Callable[..., Data]:
++    """Hold the workspace branch lookup to the stop, and say when it could not look.
++
++    :param info_of: ``_workspace_github_info``; it takes the resolved ``token``.
++    """
++
++    @functools.wraps(info_of)
++    def wrapped(root: str, *, gated: bool = True) -> Data:
++        from omnigent.runner import github_resource
++
++        if not gated:
++            return info_of(root)
++        if bare := _without_remote(root):
++            return bare
++        login = token = until = None
++        tester = False
++        if enabled():
++            key = github_resource._workspace_key(root)
++            login, token = _resolve(root, _workspace_host(root), key)
++            until, tester = _claim(login, None) if login else (None, False)
++        with _looking(refused=bool(until)) as look:
++            info = info_of(root, token=token)
++        if login and not until:
++            until = _settle(login, look, tester, None)
++        if not info.get("gh_available"):
++            return info
++        if look.refused:
++            # Not known, so not "signed out"; the repository comes from the remote.
++            for name in ("authenticated", "accounts", "selected_account"):
++                info.pop(name, None)
++            if not info.get("repo") and (name := github_resource._commit_lookup_repo(root)):
++                info["repo"] = {"name_with_owner": name}
++            if not info.get("repo"):
++                # The panel reads a missing repository as a sign-in problem.
++                info["available"] = False
++            _warn(info, f"{_USED_UP} Try again {_clock(until)}.")
++        elif look.view_failed and info.get("pr") is None:
++            _warn(info, _NOT_ASKED)
++        return info
++
++    return wrapped
+diff --git a/omnigent/runner/git_providers/github.py b/omnigent/runner/git_providers/github.py
+index 6814e4697ad89ece2aeb9955d1b7c307b56778a9..2738603a1adad4b8bc952fa21de60c17396f9a16 100644
+--- a/omnigent/runner/git_providers/github.py
++++ b/omnigent/runner/git_providers/github.py
+@@ -35,7 +35,8 @@ def _auth(info: Mapping[str, Any]) -> PullRequestAuth:
+     """Build ``auth`` from the legacy top-level fields, which the payload keeps."""
+     return {
+         # @deprecated, remove in 0.19.0: the top-level ``authenticated`` field.
+-        "authenticated": bool(info.get("authenticated")),
++        # Left unset while a rate limit stop holds: not known, so no sign-in advice.
++        "authenticated": bool(info.get("authenticated", info.get("gh_available"))),
+         # The panel shows GitHub's own sign-in guidance.
+         "hint": None,
+         # @deprecated, remove in 0.19.0: the top-level ``gh_available`` field.
+diff --git a/omnigent/runner/github_resource.py b/omnigent/runner/github_resource.py
+index bad45b71e7cd76608f62c252a6c101ef4b7157cc..6a4112635781772589199fa50de1b9534a798e7d 100644
+--- a/omnigent/runner/github_resource.py
++++ b/omnigent/runner/github_resource.py
+@@ -67,7 +67,7 @@ from typing import Any
+ from urllib.parse import quote
+ 
+ from omnigent import config as _config
+-from omnigent.runner import _ae_gh_auth_cache, pr_resource
++from omnigent.runner import _ae_gh_auth_cache, _ae_pr_cache, pr_resource
+ from omnigent.runner.git_providers import local_git
+ from omnigent.runner.session_prs import PullRequestRef
+ from omnigent.runtime.filesystem_registry import _git_timeout_seconds
+@@ -193,6 +193,8 @@ def _gh(argv: list[str], *, cwd: str, token: str | None = None) -> tuple[int | N
+         env["GH_ENTERPRISE_TOKEN"] = token
+         env.pop("GITHUB_TOKEN", None)
+         env.pop("GITHUB_ENTERPRISE_TOKEN", None)
++    if held := _ae_pr_cache.blocked(argv):
++        return held
+     result = _run(["gh", *argv], cwd=cwd, timeout=timeout, env=env)
+     if (
+         deadline is not None
+@@ -202,6 +204,7 @@ def _gh(argv: list[str], *, cwd: str, token: str | None = None) -> tuple[int | N
+     ):
+         _pr_title_timed_out.set(True)
+     _ae_gh_auth_cache.note_gh_result(result, token=token)
++    _ae_pr_cache.note_result(argv, result)
+     return result
+ 
+ 
+@@ -616,7 +619,8 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
+     return _gh_pr_view([str(number), "-R", base_repo], fields, cwd=root, token=token)
+ 
+ 
+-def _workspace_github_info(root: str) -> dict[str, Any]:
++@_ae_pr_cache.branch
++def _workspace_github_info(root: str, *, token: str | None = None) -> dict[str, Any]:
+     """Resolve GitHub context for the workspace: repo, branch, base, and PR.
+ 
+     Git-first: a git checkout is the fundamental requirement, so ``available``
+@@ -664,7 +668,7 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
+ 
+     # Run the API-touching calls as the workspace's preferred account (local dev);
+     # resolving the token is local (config read + keyring), so it's always cheap.
+-    token = _account_token_for(root)
++    token = token or _account_token_for(root)
+ 
+     # Resolve the PR first. A hit tells us the repo (from the PR URL) and that
+     # we're authenticated, so we skip the separate `gh repo view` and the account
+@@ -736,7 +740,9 @@ def _pr_token(root: str, reference: PullRequestRef) -> str | None:
+     return None
+ 
+ 
+-def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any] | None:
++def _pr_json(
++    root: str, reference: PullRequestRef, fields: str, *, token: str | None = None
++) -> dict[str, Any] | None:
+     if reference.host != "github.com":
+         _, accounts = _list_accounts(root)
+         if reference.host not in {account.get("host") for account in accounts}:
+@@ -745,7 +751,7 @@ def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any
+         [str(reference.number), "-R", _repo_argument(reference)],
+         fields,
+         cwd=root,
+-        token=_pr_token(root, reference),
++        token=token or _pr_token(root, reference),
+     )
+ 
+ 
+@@ -767,7 +773,10 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
+     info["selected_account"] = preferred or next(
+         (a["login"] for a in info["accounts"] if a.get("active")), None
+     )
+-    data = _pr_json(root, reference, _PR_VIEW_FIELDS + ",headRefOid,baseRefOid")
++    fields = _PR_VIEW_FIELDS + ",headRefOid,baseRefOid"
++    data = _ae_pr_cache.view(
++        root, reference, info, lambda token: _pr_json(root, reference, fields, token=token)
++    )
+     if data is None:
+         return info
+     author = data.get("author")
+@@ -816,7 +825,13 @@ def _pr_title_before(
+     token = _pr_title_deadline.set(deadline)
+     timeout_token = _pr_title_timed_out.set(False)
+     try:
+-        data = _pr_json(root, reference, "title")
++        data = _ae_pr_cache.title(
++            root,
++            reference,
++            lambda token: _pr_json(root, reference, "title,state", token=token),
++            timed_out=_pr_title_timed_out.get,
++            deadline=deadline,
++        )
+         return _pr_title(data), data is None and _pr_title_timed_out.get()
+     finally:
+         _pr_title_timed_out.reset(timeout_token)
+@@ -828,7 +843,10 @@ def _verify_pr_access(root: str, reference: PullRequestRef) -> None:
+ 
+     :raises ValueError: When ``gh`` cannot read it.
+     """
+-    if _pr_json(root, reference, "number,url") is None:
++    found = _ae_pr_cache.attach(
++        root, reference, lambda token: _pr_json(root, reference, "number,url", token=token)
++    )
++    if found is None:
+         raise ValueError("Cannot access this pull request using gh on the host")
+ 
+ 
+@@ -908,7 +926,8 @@ def resolve_base_ref(root: str, base: str | None) -> str | None:
+     """
+     if base:
+         return base
+-    return _workspace_github_info(root).get("base_ref")
++    # Part of a diff a person opened, so not held back by a rate limit stop.
++    return _workspace_github_info(root, gated=False).get("base_ref")
+ 
+ 
+ def _git_run(root: str) -> local_git.TextRun:
+diff --git a/omnigent/runner/pr_resource.py b/omnigent/runner/pr_resource.py
+index 824354e313d8382cd46585d06fdc5aef388518fc..0b240350510906bf2a3dbd787065684356cf3fb1 100644
+--- a/omnigent/runner/pr_resource.py
++++ b/omnigent/runner/pr_resource.py
+@@ -216,7 +216,9 @@ def _workspace_info(root: str, resolution: ProviderResolution | None = None) ->
+     if facet is None:
+         return unsupported_remote_info(resolution.remote_host or "")
+     info = facet.workspace_info(root)
+-    if resolution.unclaimed and _cannot_serve(info, facet.capabilities):
++    # A lookup that could not ask GitHub does not show that the host is another forge.
++    unsure = info.get("warnings")
++    if resolution.unclaimed and not unsure and _cannot_serve(info, facet.capabilities):
+         return unsupported_remote_info(resolution.remote_host or "")
+     return info
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index dd9d17f537f74c9937516473ca0ecbf50d76776c..6cf0f875ff5eafce60f87168d5305bd92390208a 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -319,6 +319,7 @@ def _reset_runner_catalog_cache() -> Generator[None, None, None]:
+ def _no_gh_auth_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+     """Turn off the host-wide ``gh auth status`` cache, which outlives a test's stubs."""
+     monkeypatch.setenv("OMNIGENT_GH_AUTH_CACHE_SECONDS", "0")
++    monkeypatch.setenv("OMNIGENT_GH_PR_CACHE", "0")
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/tests/runner/test_ae_pr_cache.py b/tests/runner/test_ae_pr_cache.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..481b62cceee59d8cd7325dd0d58564620f40ebb3
+--- /dev/null
++++ b/tests/runner/test_ae_pr_cache.py
+@@ -0,0 +1,603 @@
++"""Shared titles and rate limit stops in :mod:`omnigent.runner._ae_pr_cache`."""
++
++from __future__ import annotations
++
++import errno
++import json
++import multiprocessing
++import os
++import stat
++import subprocess
++import time
++from collections.abc import Sequence
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from omnigent.runner import _ae_gh_auth_cache as auth
++from omnigent.runner import _ae_pr_cache as cache
++from omnigent.runner import github_resource, pr_resource
++from omnigent.runner.git_providers.github import _with_provider_fields
++from omnigent.runner.session_prs import PullRequestRef
++
++_PRIMARY = "GraphQL: API rate limit already exceeded for user ID 1. token ghp_secret0000"
++_SECONDARY = "You have exceeded a secondary rate limit. Please wait."
++_STOPPED = "GitHub's hourly limit is used up. Try again after "
++
++
++class _Clock:
++    now = 1_700_000_000.0
++
++    def __call__(self) -> float:
++        return self.now
++
++
++class _Gh:
++    """A counting fake of the ``gh`` subprocess, under :func:`github_resource._gh`."""
++
++    def __init__(self) -> None:
++        self.calls: list[list[str]] = []
++        self.states: dict[str, str] = {}
++        self.error = ""
++        self.code: int | None = 1
++        self.delay = 0.0
++        self.log: Path | None = None
++
++    def __call__(self, argv: Sequence[str], **_: Any) -> tuple[int | None, str, str]:
++        args = list(argv[1:])
++        self.calls.append(args)
++        if args[0] == "auth":
++            return 1, "", ""
++        if self.log:
++            with self.log.open("a") as handle:
++                handle.write(f"{args[:3]}\n")
++        time.sleep(self.delay)
++        if self.error:
++            return self.code, "", self.error
++        number = args[2] if args[:2] == ["pr", "view"] else ""
++        state = self.states.get(number, "OPEN")
++        return 0, json.dumps({"title": f"PR {number}", "state": state}), ""
++
++
++@pytest.fixture
++def hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    """The memory on, in a private cache and gh dir, logged in as ``alice``."""
++    monkeypatch.setenv("OMNIGENT_GH_PR_CACHE", "1")
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
++    for name in (*auth._TOKEN_VARS, "IS_SANDBOX", "GH_HOST"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setattr("omnigent.config.github_account_preference", lambda _key: None)
++    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
++    monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (True, []))
++    path = tmp_path / "hosts.yml"
++    path.write_text("github.com:\n    user: alice\n")
++    return path
++
++
++@pytest.fixture
++def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
++    clock = _Clock()
++    monkeypatch.setattr(cache, "_now", clock)
++    return clock
++
++
++@pytest.fixture
++def gh(hosts: Path, monkeypatch: pytest.MonkeyPatch) -> _Gh:
++    fake = _Gh()
++    real = github_resource._run
++
++    def run(argv: list[str], **kwargs: Any) -> tuple[int | None, str, str]:
++        return fake(argv, **kwargs) if argv[0] == "gh" else real(argv, **kwargs)
++
++    monkeypatch.setattr(github_resource, "_run", run)
++    return fake
++
++
++def _ref(number: int) -> PullRequestRef:
++    return PullRequestRef.from_url(f"https://github.com/acme/repo/pull/{number}")
++
++
++def _title(number: int) -> str | None:
++    return github_resource._pr_title_before(".", _ref(number), time.monotonic() + 30)[0]
++
++
++def _view(number: int) -> dict[str, Any]:
++    return github_resource._reference_info(".", _ref(number))
++
++
++def _login() -> str:
++    return cache._reference(".", _ref(1))[0]
++
++
++def _stop() -> dict[str, Any]:
++    return cache._state("stops", _login())
++
++
++@pytest.mark.parametrize(
++    ("state", "kept"), [("MERGED", 7 * 86400), ("CLOSED", 86400), ("OPEN", 900)]
++)
++def test_title_lifetimes(gh: _Gh, clock: _Clock, state: str, kept: int) -> None:
++    gh.states["1"] = state
++    assert _title(1) == "PR 1"
++    clock.now += kept - 1
++    assert _title(1) == "PR 1"
++    assert len(gh.calls) == 1
++    clock.now += 2
++    _title(1)
++    assert len(gh.calls) == 2
++
++
++def test_the_full_view_always_asks_and_keeps_no_text(gh: _Gh) -> None:
++    for _ in range(2):
++        assert _view(1)["pr"]["title"] == "PR 1"
++    assert len(gh.calls) == 2
++    assert _title(1) == "PR 1"  # from the view
++    assert len(gh.calls) == 2
++    assert "view" not in cache._path().read_text()
++
++
++def test_failed_titles_wait_double_and_attach_clears(gh: _Gh, clock: _Clock) -> None:
++    gh.error = "something broke"
++    for wait in (60, 120, 240, 480, 960, 1920, 3600, 3600):
++        before = len(gh.calls)
++        assert _title(1) is None
++        clock.now += wait - 1
++        assert _title(1) is None
++        assert len(gh.calls) == before + 1
++        clock.now += 1
++    _title(1)
++    gh.error = ""
++    github_resource._verify_pr_access(".", _ref(1))
++    assert _title(1) == "PR 1"
++
++
++@pytest.mark.parametrize(
++    "error",
++    [
++        _PRIMARY,
++        _SECONDARY,
++        "HTTP 403: API rate limit exceeded for 192.0.2.1.",
++        "You have triggered an abuse detection mechanism.",
++    ],
++)
++def test_github_limit_sentences_stop(gh: _Gh, clock: _Clock, error: str) -> None:
++    gh.error = error
++    info = _view(1)
++    assert info["pr"] is None and "authenticated" not in info
++    assert info["warnings"][0].startswith(_STOPPED)
++    assert _with_provider_fields(info)["auth"]["authenticated"] is True  # no sign-in advice
++    calls = len(gh.calls)
++    assert _view(2)["warnings"][0].startswith(_STOPPED)
++    assert _title(3) is None
++    with pytest.raises(ValueError, match="limit is used up"):
++        github_resource._verify_pr_access(".", _ref(4))
++    assert len(gh.calls) == calls
++
++
++@pytest.mark.parametrize(
++    "error",
++    [
++        'no pull requests found for branch "fix/rate_limited"',
++        'no pull requests found for branch "api-rate-limit-exceeded"',
++        "Could not resolve to a Repository with the name 'x/rate_limited'.",
++    ],
++)
++def test_names_are_not_limits(gh: _Gh, error: str) -> None:
++    gh.error = error
++    assert "warnings" not in _view(1)
++    assert _title(1) is None
++    assert not _stop().get("until")
++
++
++def test_stop_doubles_and_the_test_settles_it(gh: _Gh, clock: _Clock) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    for delay in (300, 600, 900, 900):
++        clock.now += delay - 1
++        calls = len(gh.calls)
++        _view(1)
++        assert len(gh.calls) == calls
++        clock.now += 1
++        _view(1)  # the one test, refused again
++        _view(2)
++        assert len(gh.calls) == calls + 1
++    for code, error in ((None, "timed out"), (1, "error connecting to api.github.com")):
++        clock.now = _stop()["until"]
++        gh.code, gh.error = code, error
++        _view(1)
++        assert _stop()["until"] == clock.now + 60
++    clock.now += 60
++    gh.code, gh.error = 1, "HTTP 404: Not Found"
++    assert "warnings" not in _view(1)
++    assert not _stop()["until"]
++
++
++def test_a_dead_tester_is_replaced(gh: _Gh, clock: _Clock) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    clock.now += 300
++    assert cache._claim(_login(), None) == (None, True)  # claims, then dies
++    assert cache._claim(_login(), None)[0] == clock.now + 30
++    clock.now += 30
++    assert cache._claim(_login(), None) == (None, True)
++
++
++@pytest.mark.parametrize("bad", [1e18, float("inf"), float("nan"), -5, "soon", True, 10**400])
++def test_impossible_times_are_not_set(gh: _Gh, clock: _Clock, bad: object) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    data = json.loads(cache._path().read_text())
++    data["stops"][_login()].update(until=bad, probe_until=bad, delay=bad)
++    cache._path().write_text(json.dumps(data))
++    gh.error = ""
++    assert "warnings" not in _view(1)
++
++
++def test_clock_set_back_never_stops_longer(gh: _Gh, clock: _Clock) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    gh.error = ""
++    clock.now -= 3600
++    assert "warnings" not in _view(1)
++
++
++def test_without_the_lock_nothing_is_written_or_claimed(
++    gh: _Gh, clock: _Clock, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    clock.now += 300
++    before = cache._path().read_bytes()
++    monkeypatch.setattr(auth, "_LOCK_WAIT_SECONDS", 0.2)
++    with auth._locked(cache._path(), None) as held:
++        assert held
++        started = time.monotonic()
++        assert cache._claim(_login(), None)[0] is not None
++        assert _title(2) is None
++        assert time.monotonic() - started < 2
++    assert cache._path().read_bytes() == before
++
++
++def test_title_deadline_caps_the_lock_wait(gh: _Gh) -> None:
++    with auth._locked(cache._path(), None):
++        started = time.monotonic()
++        github_resource._pr_title_before(".", _ref(1), time.monotonic() + 0.3)
++        assert time.monotonic() - started < 2
++
++
++def _child(kind: str, start: Any) -> None:
++    start.wait()
++    if kind == "title":
++        assert _title(1) == "PR 1"
++    else:
++        _view(1)
++
++
++@pytest.mark.parametrize("kind", ["title", "tester"])
++def test_two_processes_make_one_call(gh: _Gh, clock: _Clock, tmp_path: Path, kind: str) -> None:
++    if kind == "tester":
++        gh.error = _PRIMARY
++        _view(1)
++        clock.now += 300
++        gh.error = ""
++    gh.log, gh.delay = tmp_path / "calls", 0.5
++    context = multiprocessing.get_context("fork")
++    start = context.Event()
++    children = [context.Process(target=_child, args=(kind, start)) for _ in range(2)]
++    for child in children:
++        child.start()
++    start.set()
++    for child in children:
++        child.join(20)
++    assert [child.exitcode for child in children] == [0, 0]
++    assert len(gh.log.read_text().splitlines()) == 1
++
++
++def test_logins_and_hosts_do_not_share_and_file_holds_no_secret(
++    gh: _Gh, hosts: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    _title(1)
++    hosts.write_text("github.com:\n    user: bob\n")
++    _title(1)
++    monkeypatch.setenv("GH_TOKEN", "ghp_envsecret000")
++    _title(1)
++    assert len(gh.calls) == 3
++    assert cache._login("github.com", "x") != cache._login("ghe.example.com", "x")
++    text = cache._path().read_text()
++    for secret in ("ghp_", "secret", "alice", "bob"):
++        assert secret not in text
++    assert stat.S_IMODE(cache._path().stat().st_mode) == 0o600
++
++
++def test_sandbox_key_survives_a_rewrite(hosts: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("IS_SANDBOX", "1")
++    first = cache._login("github.com", None)
++    hosts.write_text("github.com:\n    user: alice\n    oauth_token: rotated\n")
++    assert cache._login("github.com", None) == first
++
++
++def test_preferred_account_uses_one_token_or_stores_nothing(
++    gh: _Gh, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr("omnigent.config.github_account_preference", lambda _key: "carol")
++    tokens: list[str | None] = ["tok-carol", "tok-other"]
++    seen: list[str | None] = []
++    monkeypatch.setattr(github_resource, "_gh_auth_token", lambda *_a: tokens.pop(0))
++    monkeypatch.setattr(
++        github_resource,
++        "_gh",
++        lambda _argv, **kw: seen.append(kw.get("token")) or (0, '{"title": "T"}', ""),
++    )
++    assert _title(1) == "T"
++    assert seen == ["tok-carol"]
++    cache._path().unlink()
++    tokens[:] = [None, "tok-carol"]
++    assert _title(1) == "T"
++    assert not cache._path().exists()
++
++
++@pytest.mark.parametrize(
++    "error",
++    [
++        "HTTP 404: Not Found",
++        "HTTP 401: Bad credentials",
++        "HTTP 403: Resource protected by organization SAML enforcement.",
++        "GraphQL: Could not resolve to a PullRequest with the number of 1.",
++    ],
++)
++def test_lost_access_drops_the_title(gh: _Gh, clock: _Clock, error: str) -> None:
++    _title(1)
++    clock.now += 901
++    gh.error = error
++    assert _title(1) is None
++    assert "PR 1" not in cache._path().read_text()
++
++
++def test_outage_keeps_the_title(gh: _Gh, clock: _Clock) -> None:
++    _title(1)
++    clock.now += 901
++    gh.error = "error connecting to api.github.com"
++    assert _title(1) == "PR 1"
++
++
++def test_off_switch(gh: _Gh, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv("OMNIGENT_GH_PR_CACHE", "0")
++    _title(1)
++    _title(1)
++    assert len(gh.calls) == 2
++    assert not cache._path().exists()
++
++
++@pytest.mark.parametrize(
++    "content", ["{not json", "[1]", '{"entries": 3, "stops": {"a": 1}}', "\x00"]
++)
++def test_corrupt_file_is_no_memory(gh: _Gh, content: str) -> None:
++    cache._path().parent.mkdir(parents=True)
++    cache._path().write_text(content)
++    assert _title(1) == "PR 1"
++    assert _title(1) == "PR 1"
++    assert len(gh.calls) == 1
++
++
++@pytest.mark.parametrize("kind", ["link", "fifo", "folder"])
++def test_only_a_regular_own_file_is_used(gh: _Gh, tmp_path: Path, kind: str) -> None:
++    path = cache._path()
++    path.parent.mkdir(parents=True)
++    target = tmp_path / "elsewhere"
++    target.write_text("{}")
++    {"link": lambda: path.symlink_to(target), "fifo": lambda: os.mkfifo(path),
++     "folder": path.mkdir}[kind]()  # fmt: skip
++    assert _title(1) == "PR 1"
++    assert _title(1) == "PR 1"
++    assert len(gh.calls) == 2
++    assert target.read_text() == "{}"
++
++
++@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
++def test_read_only_folder_is_no_memory(gh: _Gh) -> None:
++    folder = cache._path().parent
++    folder.mkdir(parents=True)
++    folder.chmod(0o500)
++    try:
++        assert _title(1) == "PR 1"
++        assert _title(1) == "PR 1"
++        assert len(gh.calls) == 2
++    finally:
++        folder.chmod(0o700)
++
++
++def _branch(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    answers: dict[str, tuple[int | None, str, str]],
++    head: str = "topic",
++) -> tuple[dict[str, Any], list[str]]:
++    calls: list[str] = []
++    git = {"rev-parse": head, "config": "origin", "remote": "git@github.com:acme/repo.git"}
++    monkeypatch.setattr(github_resource, "_git", lambda argv, **_kw: (0, git[argv[0]], ""))
++    monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: None)
++
++    def run(argv: list[str], **_kwargs: Any) -> tuple[int | None, str, str]:
++        name = " ".join(argv[1:3]) if argv[1] != "api" else "api"
++        calls.append(name)
++        return answers.get(name, (1, "", ""))
++
++    monkeypatch.setattr(github_resource, "_run", run)
++    return github_resource._workspace_github_info(str(tmp_path)), calls
++
++
++_REPO = (0, '{"nameWithOwner": "acme/repo"}', "")
++
++
++def test_a_refused_branch_lookup_asks_nothing_more(
++    hosts: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    answers = {"pr view": (1, "", _PRIMARY), "repo view": _REPO}
++    info, calls = _branch(monkeypatch, tmp_path, answers)
++    assert calls == ["pr view"]
++    again, later = _branch(monkeypatch, tmp_path, answers)
++    assert later == []
++    for each in (info, again):
++        assert "authenticated" not in each and each["pr"] is None
++        assert each["repo"] == {"name_with_owner": "acme/repo"}
++        assert each["warnings"][0].startswith(_STOPPED)
++
++
++@pytest.mark.parametrize(
++    ("failure", "warned"),
++    [
++        ((1, "", 'no pull requests found for branch "topic"'), False),
++        ((None, "", "timed out"), True),
++        ((1, "", "HTTP 502: Bad Gateway"), True),
++        ((1, "", "error connecting to api.github.com"), True),
++    ],
++)
++def test_could_not_look_is_not_nothing_there(
++    hosts: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    failure: tuple[int | None, str, str],
++    warned: bool,
++) -> None:
++    answers = {"pr view": failure, "repo view": _REPO}
++    info, _ = _branch(monkeypatch, tmp_path, answers)
++    assert info["authenticated"] is True and info["repo"] and info["pr"] is None
++    assert bool(info.get("warnings")) is warned
++
++
++def test_the_branch_uses_its_own_host(
++    hosts: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    hosts.write_text(hosts.read_text() + "ghe.example.com:\n    user: bob\n")
++    for url, host in (
++        ("git@github.com:a/b.git", "github.com"),
++        ("https://ghe.example.com/a/b", "ghe.example.com"),
++        ("ssh://git@ghe.example.com:22/a/b", "ghe.example.com"),
++        ("work:a/b", "github.com"),
++        ("ssh://git@ssh.github.com:443/a/b", "github.com"),
++        ("git@ssh.github.com:a/b.git", "github.com"),
++        ("git@github.com-work:a/b.git", "github.com"),
++        ("git@corp.ghe.com:a/b.git", "corp.ghe.com"),
++    ):
++        monkeypatch.setattr(github_resource, "_git", lambda _a, url=url, **_k: (0, url, ""))
++        assert cache._workspace_host(str(tmp_path)) == host
++
++
++def test_one_hour_of_an_open_panel(gh: _Gh, clock: _Clock) -> None:
++    """130 tracked (100 merged, 10 closed, 20 open), three processes, a 5 s poll."""
++    for number in range(1, 130):
++        gh.states[str(number)] = "MERGED" if number < 101 else "CLOSED" if number < 111 else "OPEN"
++    for tick in range(720):
++        for _process in range(3):
++            _view(130)  # the selected one, asked every time
++            if tick % 60 == 0:  # the registry asks again after 300 s
++                for number in range(1, 130):
++                    _title(number)
++        clock.now += 5
++    # 2160 views; titles: 100 merged + 10 closed once, 19 open four times.
++    assert len(gh.calls) == 2160 + 186
++
++
++def test_no_remote_says_so_without_asking_gh(gh: _Gh, tmp_path: Path) -> None:
++    for argv in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "base"]):
++        subprocess.run(
++            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *argv],
++            cwd=tmp_path,
++            check=True,
++        )
++    info = github_resource._workspace_github_info(str(tmp_path))
++    assert info["no_remote"] is True and info["repo"] is None
++    assert "authenticated" not in info
++    assert gh.calls == []
++
++
++@pytest.mark.parametrize(
++    ("error", "kept"),
++    [
++        ("error connecting to api.github.com", True),
++        (
++            "none of the git remotes configured for this repository point to a known GitHub host",
++            False,
++        ),
++    ],
++)
++def test_a_failed_lookup_is_not_another_forge(
++    hosts: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: str, kept: bool
++) -> None:
++    git = {"rev-parse": "topic", "config": "origin", "remote": "git@gh.work:acme/repo.git"}
++    monkeypatch.setattr(github_resource, "_git", lambda argv, **_kw: (0, git[argv[0]], ""))
++    monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: None)
++    monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (True, []))
++    monkeypatch.setattr(github_resource, "_run", lambda *_a, **_kw: (1, "", error))
++    resolution = pr_resource.ProviderResolution("github", "gh.work", unclaimed=True)
++    info = pr_resource._workspace_info(str(tmp_path), resolution)
++    assert bool(info.get("warnings")) is kept
++    assert (info.get("reason") != "unsupported_remote") is kept
++
++
++def test_a_detached_head_is_looked_at(
++    hosts: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    error = "could not determine current branch: failed to run git: not on any branch"
++    answers = {"pr view": (1, "", error), "repo view": _REPO}
++    info, calls = _branch(monkeypatch, tmp_path, answers, head="HEAD")
++    assert calls == ["pr view", "api", "repo view"]
++    assert "warnings" not in info and info["pr"] is None
++    packages = Path(__file__).parents[3] / "packages"
++    monkeypatch.syspath_prepend(str(packages / "ae_omni_policies" / "src"))
++    tracked_read = pytest.importorskip("ae_omni_policies.tracked_read")
++    assert tracked_read._looked(_with_provider_fields(info)) is True
++
++
++@pytest.mark.parametrize(
++    "error",
++    [
++        'Post "https://api.github.com/graphql": EOF',
++        'Post "https://api.github.com/graphql": context deadline exceeded',
++        'Post "https://api.github.com/graphql": x509: certificate signed by unknown authority',
++        "To get started with GitHub CLI, please run:  gh auth login",
++    ],
++)
++def test_a_call_that_never_reached_github_keeps_the_stop(
++    gh: _Gh, clock: _Clock, error: str
++) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    clock.now += 300
++    gh.error = error
++    _view(1)
++    assert _stop()["until"] == clock.now + 60
++
++
++@pytest.mark.parametrize("kind", ["unopenable", "no locks"])
++def test_a_lock_never_had_ignores_the_stop(
++    gh: _Gh, clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str
++) -> None:
++    gh.error = _PRIMARY
++    _view(1)
++    clock.now += 300
++    gh.error = ""
++    lock = cache._path().with_suffix(".lock")
++    if kind == "unopenable":
++        lock.unlink()
++        lock.mkdir()
++    else:
++
++        def refuse(*_args: object) -> None:
++            raise OSError(errno.ENOLCK, "No locks available")
++
++        monkeypatch.setattr(auth.fcntl, "flock", refuse)
++    assert _view(1)["pr"]["title"] == "PR 1"
++
++
++def test_stopped_without_a_repository_gives_no_sign_in_advice(
++    hosts: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    monkeypatch.setattr(github_resource, "_commit_lookup_repo", lambda _root: None)
++    info, _ = _branch(monkeypatch, tmp_path, {"pr view": (1, "", _PRIMARY)}, head="HEAD")
++    # The panel reads ``available: false`` as "not available", before ``auth``.
++    assert info["available"] is False and "reason" not in info
++    assert _with_provider_fields(info)["auth"] is None
++    assert info["warnings"][0].startswith(_STOPPED)
+diff --git a/tests/runner/test_github_resource.py b/tests/runner/test_github_resource.py
+index 642a15d5dd43fab7a0e1ea99483e79eab5f180a4..8512a73bc404062ab45e5bdef71d7ad526c3a6aa 100644
+--- a/tests/runner/test_github_resource.py
++++ b/tests/runner/test_github_resource.py
+@@ -79,6 +79,8 @@ def repo(tmp_path: Path) -> Path:
+     _run(["git", "add", "."], tmp_path)
+     _run(["git", "commit", "-m", "base"], tmp_path)
+     _run(["git", "branch", "-M", "main"], tmp_path)
++    # A workspace with no remote at all asks GitHub nothing.
++    _run(["git", "remote", "add", "elsewhere", "git@github.com:acme/repo.git"], tmp_path)
+ 
+     _run(["git", "checkout", "-b", "feature"], tmp_path)
+     (tmp_path / "fileA.py").write_text("A changed")
+diff --git a/tests/runner/test_session_pr_resources.py b/tests/runner/test_session_pr_resources.py
+index 94a3acf9b31ad5deb079cad286e669cc67e0f558..212159009232e58abec2a705b265d55fe49064e8 100644
+--- a/tests/runner/test_session_pr_resources.py
++++ b/tests/runner/test_session_pr_resources.py
+@@ -70,7 +70,15 @@ def test_explicit_repo_is_used_for_all_pr_reads(
+         == "second-repo-patch"
+     )
+     assert calls[0][calls[0].index("-R") + 1] == "github.com/example/two"
+-    assert calls[1] == ["pr", "view", "42", "-R", "github.com/example/one", "--json", "title"]
++    assert calls[1] == [
++        "pr",
++        "view",
++        "42",
++        "-R",
++        "github.com/example/one",
++        "--json",
++        "title,state",
++    ]
+     assert calls[2][-1] == "repos/example/two/pulls/42/files?per_page=100"
+     assert calls[3][-2:] == ["-R", "github.com/example/two"]
+ 
+@@ -93,7 +101,7 @@ def test_titles_include_unselected_prs_and_are_cached_between_polls(
+     }
+     assert [call[-1] for call in calls] == [
+         github._PR_VIEW_FIELDS + ",headRefOid,baseRefOid",
+-        "title",
++        "title,state",
+     ]
+     registry = SessionPrRegistry("session")
+     assert {pr.url: pr.title for pr in registry.list()} == {A: "First repository", B: "Second"}
+@@ -215,7 +223,7 @@ def test_slow_title_lookups_preserve_metadata_and_leave_queued_prs_for_next_poll
+ 
+     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
+         nonlocal clock
+-        if argv[-1] != "title":
++        if argv[-1] != "title,state":
+             assert github._pr_title_deadline.get() is None
+             assert timeout == github._gh_timeout_seconds()
+             return 0, '{"title": "Selected PR"}', ""
+@@ -261,7 +269,7 @@ def test_title_retries_do_not_starve_queued_prs_after_backoff_expires(
+ 
+     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
+         nonlocal clock
+-        if argv[-1] != "title":
++        if argv[-1] != "title,state":
+             return 0, '{"title": "Selected PR"}', ""
+         attempted.append(argv[3])
+         clock += timeout
+@@ -314,7 +322,7 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
+         result = github._pr_json(
+             str(tmp_path),
+             PullRequestRef.from_url(A.replace("github.com", "github.example.org")),
+-            "title",
++            "title,state",
+         )
+         timed_out = github._pr_title_timed_out.get()
+     finally:
+@@ -363,7 +371,7 @@ def test_title_timeout_at_request_deadline_retries_after_short_backoff(
+ 
+     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
+         nonlocal clock
+-        if argv[-1] != "title":
++        if argv[-1] != "title,state":
+             clock += 6.5
+             return 0, '{"title": "Selected PR"}', ""
+         timeouts.append(timeout)
+@@ -417,7 +425,7 @@ def test_non_deadline_failures_keep_normal_title_cache(
+ 
+     def run(argv: list[str], **_kwargs: object) -> tuple[int | None, str, str]:
+         nonlocal clock, attempted
+-        if argv[-1] != "title":
++        if argv[-1] != "title,state":
+             return 0, '{"title": "Selected PR"}', ""
+         attempted += 1
+         clock += command_seconds
+@@ -706,7 +714,7 @@ def test_default_selection_matches_metadata_and_all_pages(
+ ) -> None:
+     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+         if args[:2] == ["pr", "view"]:
+-            if args[-1] == "title":
++            if args[-1] == "title,state":
+                 assert args[args.index("-R") + 1] == "github.com/example/two"
+                 return 0, json.dumps({"title": "Second repository"}), ""
+             assert args[args.index("-R") + 1] == "github.com/example/one"

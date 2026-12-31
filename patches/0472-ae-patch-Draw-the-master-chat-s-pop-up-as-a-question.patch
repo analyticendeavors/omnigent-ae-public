@@ -1,0 +1,1089 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:50:55 -0800
+Subject: [PATCH] [ae-patch] Draw the master chat's pop-up as a question card
+ with one tile per choice, only in the owner's master chat.
+
+A pop-up whose requestedSchema carries an x-ae-card block that passes a strict
+parser (version, kind, types, caps, choice numbers and values agreeing with
+the schema's own enum, Skip and Stop last, no unknown key) is drawn as a card:
+header with progress pips and the ref, the session's title as a link built
+from its id, a two line quote, the question, one tile per choice with a number
+badge, a recommends tag, its meaning, and Skip, Stop and Open the session at the
+foot. Every word is a plain text node. It draws only when the card's own
+conversation is the registered master chat and the prompt is not mirrored from
+another session; anywhere else the same data draws the plain card. An answered
+card folds to one line that names the pick and never says sent. AeClampedMessage
+gains a lines prop (default three) and a plain flag.
+---
+ .../blocks/AeClampedMessage.test.tsx          |  13 +
+ .../components/blocks/AeClampedMessage.tsx    |  20 +-
+ .../components/blocks/AeQuestionCard.test.tsx | 120 +++++++++
+ web/src/components/blocks/AeQuestionCard.tsx  | 215 ++++++++++++++++
+ .../components/blocks/ApprovalCard.test.tsx   |  82 +++++++
+ web/src/components/blocks/ApprovalCard.tsx    |  12 +
+ web/src/lib/aeMasterCard.test.ts              | 140 +++++++++++
+ web/src/lib/aeMasterCard.ts                   | 230 ++++++++++++++++++
+ web/src/lib/aeMasterCardFixture.ts            |  65 +++++
+ web/src/pages/InboxPage.tsx                   |   1 +
+ 10 files changed, 894 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/blocks/AeQuestionCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeQuestionCard.tsx
+ create mode 100644 web/src/lib/aeMasterCard.test.ts
+ create mode 100644 web/src/lib/aeMasterCard.ts
+ create mode 100644 web/src/lib/aeMasterCardFixture.ts
+
+diff --git a/web/src/components/blocks/AeClampedMessage.test.tsx b/web/src/components/blocks/AeClampedMessage.test.tsx
+index 1f8fe4ad29ef6472310650e29bfdbd357a3e4e0f..ac58b62b4719a1f1dfd25d37fce5ced216a4dc01 100644
+--- a/web/src/components/blocks/AeClampedMessage.test.tsx
++++ b/web/src/components/blocks/AeClampedMessage.test.tsx
+@@ -40,6 +40,19 @@ afterEach(() => {
+ });
+ 
+ describe("AeClampedMessage", () => {
++  it("clamps to three lines by default and to two when asked", () => {
++    const { unmount } = render(<AeClampedMessage message="hello" />);
++    expect(screen.getByTestId("ae-clamped-message").className).toContain("line-clamp-3");
++    unmount();
++    render(<AeClampedMessage message="hello" lines={2} />);
++    expect(screen.getByTestId("ae-clamped-message").className).toContain("line-clamp-2");
++  });
++
++  it("draws a plain message with none of the gating line's formatting", () => {
++    render(<AeClampedMessage message="x wants to call **tool**" plain />);
++    expect(screen.getByTestId("ae-clamped-message").querySelector("strong")).toBeNull();
++  });
++
+   it("shows no toggle when the text fits in three lines", () => {
+     fakeLayout(false);
+     render(<AeClampedMessage message="Is this still on topic?" />);
+diff --git a/web/src/components/blocks/AeClampedMessage.tsx b/web/src/components/blocks/AeClampedMessage.tsx
+index fcf827d2b98272a5a91bb2d250fdce96c4bbb64a..aba5ca005b2f360f3c60ad7e574e318889adb63a 100644
+--- a/web/src/components/blocks/AeClampedMessage.tsx
++++ b/web/src/components/blocks/AeClampedMessage.tsx
+@@ -1,7 +1,7 @@
+ // An approval message folded to about three lines with a Show more toggle, so the Approve
+ // and Reject buttons stay on screen on a phone (omnigent-ae, 2026-11-20: policy messages
+ // ran 15 lines and pushed the buttons below the fold). The clamp is always on while
+-// collapsed; the toggle appears only when the text really overflows three lines (measured,
++// collapsed; the toggle appears only when the text really overflows its lines (measured,
+ // so a wide screen or a short message shows no toggle).
+ //
+ // The fold is visual only: the full text stays in the accessibility tree, so the toggle
+@@ -13,7 +13,19 @@ import { useLayoutEffect, useRef, useState } from "react";
+ import { cn } from "@/lib/utils";
+ import { ElicitationMessage } from "./ElicitationMessage";
+ 
+-export function AeClampedMessage({ message }: { message: string }) {
++const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" } as const;
++
++export function AeClampedMessage({
++  message,
++  lines = 3,
++  plain = false,
++}: {
++  message: string;
++  /** Lines shown while folded. */
++  lines?: keyof typeof CLAMP;
++  /** Draw the text as it is, with none of the gating line's formatting. */
++  plain?: boolean;
++}) {
+   const text = message.replace(/\s+$/, "");
+   const [open, setOpen] = useState(false);
+   const [overflows, setOverflows] = useState(false);
+@@ -44,9 +56,9 @@ export function AeClampedMessage({ message }: { message: string }) {
+         ref={bodyRef}
+         data-testid="ae-clamped-message"
+         data-clamped={open ? "false" : "true"}
+-        className={cn("break-words whitespace-pre-wrap", !open && "line-clamp-3")}
++        className={cn("break-words whitespace-pre-wrap", !open && CLAMP[lines])}
+       >
+-        <ElicitationMessage message={text} />
++        {plain ? text : <ElicitationMessage message={text} />}
+       </div>
+       {(overflows || open) && (
+         <button
+diff --git a/web/src/components/blocks/AeQuestionCard.test.tsx b/web/src/components/blocks/AeQuestionCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..404c26ebbd2c364830632b25a8fc5f3a547c1b3c
+--- /dev/null
++++ b/web/src/components/blocks/AeQuestionCard.test.tsx
+@@ -0,0 +1,120 @@
++import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeMasterCardOf } from "@/lib/aeMasterCard";
++import { cardSchema, SESSION_ID } from "@/lib/aeMasterCardFixture";
++import { AeAnsweredQuestion, AeQuestionCard } from "./AeQuestionCard";
++
++afterEach(cleanup);
++
++const draw = (schema = cardSchema(), onChoose = vi.fn()) => {
++  const card = aeMasterCardOf(schema)!;
++  render(
++    <MemoryRouter>
++      <AeQuestionCard card={card} onChoose={onChoose} />
++    </MemoryRouter>,
++  );
++  return { card, onChoose };
++};
++
++describe("AeQuestionCard", () => {
++  it("draws the header, session row, quote, question and one tile per choice", () => {
++    draw();
++    expect(screen.getByText("Master chat")).toBeDefined();
++    expect(screen.getByText("question 2 of 3")).toBeDefined();
++    expect(screen.getByTestId("ae-card-ref").textContent).toBe("ref 7Q2K");
++    expect(screen.getByTestId("ae-card-pips").children).toHaveLength(3);
++    expect(screen.getByText("waiting 12 m")).toBeDefined();
++    expect(screen.getByText("Refunds")).toBeDefined();
++    expect(screen.getByText("Before it asked, the session wrote:")).toBeDefined();
++    expect(screen.getByText("The export works for orders.")).toBeDefined();
++    expect(screen.getByRole("group", { name: "Export refunds too?" })).toBeDefined();
++    const tile = screen.getByRole("button", { name: "1. File it (the session recommends)" });
++    expect(tile.getAttribute("data-recommended")).toBe("true");
++    expect(within(tile).getByText("1")).toBeDefined();
++    expect(within(tile).getByText("File it")).toBeDefined();
++    expect(within(tile).getByText("The session recommends")).toBeDefined();
++    expect(tile.getAttribute("aria-describedby")).toBeTruthy();
++    expect(document.getElementById(tile.getAttribute("aria-describedby")!)?.textContent).toBe(
++      "Ship without refunds",
++    );
++    const other = screen.getByRole("button", { name: "2. Add it now" });
++    expect(within(other).queryByText("The session recommends")).toBeNull();
++  });
++
++  it("folds the quote to two lines and lays tiles out by container width", () => {
++    draw();
++    expect(screen.getByTestId("ae-clamped-message").className).toContain("line-clamp-2");
++    expect(screen.getByTestId("ae-question-card").className).toContain("@container/mcard");
++    expect(
++      screen.getByRole("button", { name: "2. Add it now" }).parentElement?.className,
++    ).toContain("@md/mcard:grid-cols-2");
++  });
++
++  it("has Skip, the stop label with the full value as the name, no Reject, and an Open link", () => {
++    draw();
++    expect(
++      screen.getByRole("button", { name: "Skip this one (ask me again later)" }).textContent,
++    ).toBe("Skip");
++    expect(
++      screen.getByRole("button", { name: "Stop for now (keep the other 1 for later)" }).textContent,
++    ).toBe("Stop, 1 more waits");
++    expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
++    const open = screen.getByRole("link", { name: /Open the session/ });
++    expect(open.getAttribute("href")).toContain(`/c/${SESSION_ID}`);
++    expect(screen.getByRole("link", { name: "Add CSV export" }).getAttribute("href")).toContain(
++      `/c/${SESSION_ID}`,
++    );
++  });
++
++  it("submits exactly the tile's value once and disables every control", () => {
++    const { onChoose } = draw();
++    fireEvent.click(screen.getByRole("button", { name: "2. Add it now" }));
++    fireEvent.click(screen.getByRole("button", { name: "1. File it (the session recommends)" }));
++    expect(onChoose).toHaveBeenCalledExactlyOnceWith({ choice: "2. Add it now" });
++    for (const button of screen.getAllByRole("button")) {
++      expect(button.hasAttribute("disabled")).toBe(true);
++    }
++  });
++
++  it("submits Skip by its full value", () => {
++    const { onChoose } = draw();
++    fireEvent.click(screen.getByRole("button", { name: "Skip this one (ask me again later)" }));
++    expect(onChoose).toHaveBeenCalledExactlyOnceWith({
++      choice: "Skip this one (ask me again later)",
++    });
++  });
++
++  it("draws text from the data as text, never as HTML or markdown", () => {
++    const schema = cardSchema([
++      { label: "<b>x</b>", means: "**bold** <i>i</i>", recommended: true },
++      { label: "y" },
++    ]);
++    draw(schema);
++    expect(screen.getByText("<b>x</b>")).toBeDefined();
++    expect(screen.getByText("**bold** <i>i</i>")).toBeDefined();
++    expect(document.querySelector("b, i, strong, em")).toBeNull();
++  });
++
++  it("shows no pips past twelve questions", () => {
++    const schema = cardSchema();
++    (schema["x-ae-card"] as Record<string, unknown>).total = 13;
++    draw(schema);
++    expect(screen.queryByTestId("ae-card-pips")).toBeNull();
++  });
++});
++
++describe("AeAnsweredQuestion", () => {
++  it("is one line with the session title and the pick, and never says sent", () => {
++    const card = aeMasterCardOf(cardSchema())!;
++    render(
++      <AeAnsweredQuestion
++        card={card}
++        response={{ action: "accept", content: { choice: card.choices[0].value } }}
++      />,
++    );
++    const line = screen.getByTestId("ae-question-answered");
++    expect(line.textContent).toBe('Add CSV export· You picked "File it"');
++    expect(line.textContent).not.toMatch(/sent|delivered/i);
++  });
++});
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..841e2b0536061663eda2e3bd49960e329ff29a3c
+--- /dev/null
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -0,0 +1,215 @@
++// The master chat's question card (omnigent-ae, 2026-11-29): one tile per choice, the number in
++// the tile's upper left, its label, its meaning, a tag on the one the session recommends. The
++// whole tile is the button. Drawn only from the parsed card data (`@/lib/aeMasterCard`); every
++// word is a plain text node, and the one link is built here from the session id.
++
++import { CheckIcon, MessageCircleQuestionMark } from "lucide-react";
++import { useId, useState } from "react";
++import { Button } from "@/components/ui/button";
++import {
++  AE_CARD_FIELD,
++  AE_CARD_MAX_PIPS,
++  aeAnsweredPick,
++  type AeQuestionCardData,
++} from "@/lib/aeMasterCard";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { cn } from "@/lib/utils";
++import { AeClampedMessage } from "./AeClampedMessage";
++
++function SessionLink({
++  id,
++  className,
++  children,
++}: {
++  id: string;
++  className?: string;
++  children: React.ReactNode;
++}) {
++  const search = sessionNavigationSearch(useLocation().search);
++  return (
++    <Link
++      to={{ pathname: `/c/${id}`, search }}
++      componentId="master_card.open_session"
++      className={className}
++    >
++      {children}
++    </Link>
++  );
++}
++
++function Pips({ position, total }: { position: number; total: number }) {
++  if (total > AE_CARD_MAX_PIPS) return null;
++  return (
++    <span className="flex shrink-0 gap-1" aria-hidden="true" data-testid="ae-card-pips">
++      {Array.from({ length: total }, (_, i) => (
++        <span
++          key={i}
++          className={cn("block h-1 w-4 rounded-sm", i < position ? "bg-primary" : "bg-border")}
++        />
++      ))}
++    </span>
++  );
++}
++
++export function AeQuestionCard({
++  card,
++  onChoose,
++  className,
++}: {
++  card: AeQuestionCardData;
++  onChoose: (content: Record<string, string>) => void;
++  className?: string;
++}) {
++  // One tap only: a double tap must not post the verdict twice.
++  const [sent, setSent] = useState(false);
++  const ids = useId();
++  const pick = (value: string) => () => {
++    if (sent) return;
++    setSent(true);
++    onChoose({ [AE_CARD_FIELD]: value });
++  };
++  return (
++    <div
++      data-testid="ae-question-card"
++      className={cn(
++        "@container/mcard flex min-w-0 flex-col gap-2.5 rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        className,
++      )}
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
++        <MessageCircleQuestionMark className="size-4 shrink-0 text-yellow-600 dark:text-yellow-400" />
++        <span className="font-semibold whitespace-nowrap">Master chat</span>
++        <span className="whitespace-nowrap text-muted-foreground">
++          question {card.position} of {card.total}
++        </span>
++        <Pips position={card.position} total={card.total} />
++        <span
++          data-testid="ae-card-ref"
++          className="ml-auto rounded-md border px-1.5 font-mono text-xs whitespace-nowrap text-muted-foreground"
++        >
++          ref {card.ref}
++        </span>
++      </div>
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
++        <SessionLink
++          id={card.session.id}
++          className="min-w-0 break-words font-medium text-foreground underline underline-offset-4 decoration-muted-foreground"
++        >
++          {card.session.title}
++        </SessionLink>
++        <span className="whitespace-nowrap">waiting {card.waited}</span>
++        {card.topic && (
++          <span className="rounded-full border px-2 text-xs leading-5 whitespace-nowrap">
++            {card.topic}
++          </span>
++        )}
++      </div>
++      {card.quote && (
++        <div
++          className="flex min-w-0 flex-col border-l-2 pl-2.5 text-sm"
++          data-testid="ae-card-quote"
++        >
++          <small className="text-xs text-muted-foreground">
++            Before it asked, the session wrote:
++          </small>
++          <AeClampedMessage message={card.quote} lines={2} plain />
++        </div>
++      )}
++      <fieldset className="flex min-w-0 flex-col gap-2.5 border-0 p-0" disabled={sent}>
++        <legend className="mb-2.5 p-0 text-base leading-snug font-semibold">{card.question}</legend>
++        <div className="grid grid-cols-1 gap-2.5 pt-1 @md/mcard:grid-cols-2">
++          {card.choices.map((choice) => {
++            const meansId = `${ids}-${choice.n}`;
++            return (
++              <button
++                key={choice.value}
++                type="button"
++                aria-label={choice.value}
++                aria-describedby={choice.means ? meansId : undefined}
++                disabled={sent}
++                onClick={pick(choice.value)}
++                data-recommended={choice.recommended ? "true" : "false"}
++                className={cn(
++                  "relative flex h-full min-w-0 flex-col items-start gap-1 rounded-lg border bg-muted/40 px-3 py-2.5 text-left",
++                  "hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60",
++                  choice.recommended && "border-primary",
++                )}
++              >
++                {choice.recommended && (
++                  <span
++                    aria-hidden="true"
++                    className="absolute -top-2.5 right-3 rounded-full border border-primary bg-card px-2 text-[11.5px] leading-[19px] whitespace-nowrap text-primary"
++                  >
++                    The session recommends
++                  </span>
++                )}
++                <span className="flex min-w-0 items-start gap-2">
++                  <span
++                    aria-hidden="true"
++                    className="flex size-[22px] shrink-0 items-center justify-center rounded-md bg-border text-xs font-bold"
++                  >
++                    {choice.n}
++                  </span>
++                  <span className="min-w-0 break-words font-semibold">{choice.label}</span>
++                </span>
++                {choice.means && (
++                  <span id={meansId} className="text-sm break-words text-muted-foreground">
++                    {choice.means}
++                  </span>
++                )}
++              </button>
++            );
++          })}
++        </div>
++      </fieldset>
++      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
++        {[card.skip, card.stop].map((footer) => (
++          <Button
++            key={footer.value}
++            size="sm"
++            variant="ghost"
++            className="text-muted-foreground"
++            aria-label={footer.value}
++            disabled={sent}
++            onClick={pick(footer.value)}
++          >
++            {footer.label}
++          </Button>
++        ))}
++        <SessionLink
++          id={card.session.id}
++          className="ml-auto text-sm whitespace-nowrap text-muted-foreground hover:text-foreground"
++        >
++          Open the session ↗
++        </SessionLink>
++      </div>
++    </div>
++  );
++}
++
++/** An answered card, folded to one line. It never says sent or delivered. */
++export function AeAnsweredQuestion({
++  card,
++  response,
++  className,
++}: {
++  card: AeQuestionCardData;
++  response: { action: string; content?: Record<string, unknown> | null };
++  className?: string;
++}) {
++  return (
++    <div
++      data-testid="ae-question-answered"
++      data-state="responded"
++      className={cn(
++        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        className,
++      )}
++    >
++      <CheckIcon className="size-4 shrink-0 text-success" />
++      <span className="min-w-0 break-words font-medium text-foreground">{card.session.title}</span>
++      <span>· {aeAnsweredPick(card, response)}</span>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 00e5b4984e83a8326eeae654b1d6420191032b72..2844c09ca9cc14fdfce134a6347018b9c4d2c071 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -8,6 +8,8 @@ import { BlockStream } from "@/lib/blockStream";
+ import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+ import { parseEventLines } from "@/lib/sse";
+ import { useChatStore } from "@/store/chatStore";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
++import { cardSchema, changed } from "@/lib/aeMasterCardFixture";
+ import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
+ 
+ afterEach(() => {
+@@ -2019,6 +2021,86 @@ describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
+   });
+ });
+ 
++describe("ApprovalCard — the master chat's question card, patch B (2026-11-29)", () => {
++  const MASTER = "feedfeedfeedfeedfeedfeedfeedfeed";
++  const renderCard = (
++    over: {
++      conversationId?: string | null;
++      requester?: { sessionId: string; ancestorSessionId: string } | null;
++      schema?: Record<string, unknown>;
++      status?: "pending" | "responded";
++      response?: { action: "accept" | "decline"; content?: Record<string, unknown> } | null;
++      masterId?: string | null;
++    } = {},
++  ) => {
++    const client = new QueryClient();
++    if (over.masterId !== null) {
++      client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, {
++        sessionId: over.masterId ?? MASTER,
++        waiting: 0,
++        unseen: false,
++      });
++    }
++    return render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <ApprovalCard
++            elicitationId="elic_card"
++            message="Master chat · question 2 of 3 · ref 7Q2K"
++            phase="pre_tool_use"
++            policyName="claude_native_permission"
++            contentPreview=""
++            requestedSchema={over.schema ?? cardSchema()}
++            status={over.status ?? "pending"}
++            response={over.response ?? null}
++            conversationId={"conversationId" in over ? over.conversationId : MASTER}
++            requester={over.requester ?? null}
++          />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++  };
++
++  it("draws the card in the registered master chat", () => {
++    renderCard();
++    expect(screen.getByTestId("ae-question-card")).toBeDefined();
++    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
++  });
++
++  it("draws the plain card for the same data in any other conversation", () => {
++    renderCard({ conversationId: "0123456789abcdef0123456789abcdef" });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++    expect(screen.getByTestId("approval-card-choices")).toBeDefined();
++  });
++
++  it("draws the plain card with no conversation, no master chat known, or a requester", () => {
++    renderCard({ conversationId: undefined });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++    cleanup();
++    renderCard({ masterId: null });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++    cleanup();
++    renderCard({ requester: { sessionId: "conv_child", ancestorSessionId: MASTER } });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++  });
++
++  it("draws the plain card for malformed card data", () => {
++    renderCard({ schema: changed(cardSchema(), (card) => void (card.v = 2)) });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++    expect(screen.getByTestId("approval-card")).toBeDefined();
++  });
++
++  it("folds an answered card to one line that says what was picked", () => {
++    renderCard({
++      status: "responded",
++      response: { action: "accept", content: { choice: "2. Add it now" } },
++    });
++    const line = screen.getByTestId("ae-question-answered");
++    expect(line.textContent).toContain('You picked "Add it now"');
++    expect(screen.queryByTestId("approval-card")).toBeNull();
++  });
++});
++
+ describe("ApprovalCard — slots full ask", () => {
+   const SLOTS =
+     "Slots full: 1 of 1 taken. Run this as the 2nd? 1. Alpha (elapsed 1h) To park one instead, the longest running: Alpha. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.";
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 2c5c6734864546be11bb21e61d3efc21a3c34126..e7c3aefc407194924c36c318aefc8ae104262708 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -50,6 +50,7 @@ import { useDescendantSession } from "@/hooks/useChildSessions";
+ import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
++import { useAeMasterCard } from "@/lib/aeMasterCard";
+ import { parseAeSlotsFull } from "@/lib/aeSlotsFull";
+ import {
+   type AskUserQuestionPayload,
+@@ -74,6 +75,7 @@ import { AeApprovalPreview, aeFoldsApprovalPreview } from "./AeApprovalPreview";
+ import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AeChoiceButtons } from "./AeChoiceButtons";
+ import { AeClampedMessage } from "./AeClampedMessage";
++import { AeAnsweredQuestion, AeQuestionCard } from "./AeQuestionCard";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+ import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+ import {
+@@ -241,6 +243,8 @@ interface ApprovalCardProps {
+   onSubmit?: SubmitApprovalFn;
+   /** Set when the prompt was mirrored up from a sub-agent session. */
+   requester?: SubagentRequester | null;
++  /** The conversation this card is drawn in; the master chat's question card needs it (AE). */
++  conversationId?: string | null;
+   /** Extra classes for the card container, e.g. to drop its border when embedded. */
+   className?: string;
+ }
+@@ -267,6 +271,7 @@ export function ApprovalCard({
+   toolName,
+   onSubmit,
+   requester,
++  conversationId,
+   className,
+ }: ApprovalCardProps) {
+   // In a side-chat pane this resolves to the child id, so the verdict targets
+@@ -361,6 +366,7 @@ export function ApprovalCard({
+   const isSchemaForm = schemaFormFields.length > 0;
+   // AE: a one-field enum of 2 to 4 values is one button per value, not a form.
+   const aeChoice = isSchemaForm ? aeChoiceField(requestedSchema) : null;
++  const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // External URL: the elicitation points to a third-party page (OAuth,
+   // external MCP server, etc.) — show a link. Our own /approve/...
+@@ -543,6 +549,8 @@ export function ApprovalCard({
+   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
+ 
+   if (status === "responded" && response) {
++    if (aeCard)
++      return <AeAnsweredQuestion card={aeCard} response={response} className={className} />;
+     const autoResolved = response.action === "auto_resolved";
+     const promptExpired = autoResolved && response.reason === "unanswered";
+     const accepted = response.action === "accept";
+@@ -712,6 +720,9 @@ export function ApprovalCard({
+     );
+   }
+ 
++  if (aeCard)
++    return <AeQuestionCard card={aeCard} onChoose={submitSchemaAnswers} className={className} />;
++
+   // AE: every approval, from any harness, leads with a plain-English line.
+   const aeSummary =
+     isAskUserQuestion ||
+@@ -925,6 +936,7 @@ export function ElicitationCard({
+       toolName={item.toolName}
+       onSubmit={onSubmit}
+       requester={requester}
++      conversationId={conversationId}
+     />
+   );
+ }
+diff --git a/web/src/lib/aeMasterCard.test.ts b/web/src/lib/aeMasterCard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0533bfd23657a9262935ff9c34eb1d1ba65196d5
+--- /dev/null
++++ b/web/src/lib/aeMasterCard.test.ts
+@@ -0,0 +1,140 @@
++import { describe, expect, it } from "vitest";
++import { aeAnsweredPick, aeMasterCardOf } from "./aeMasterCard";
++import { cardSchema, changed } from "./aeMasterCardFixture";
++
++type Obj = Record<string, unknown>;
++const choice = (card: Obj, i: number) => (card.choices as Obj[])[i];
++const enumOf = (schema: Obj) => ((schema.properties as Obj).choice as Obj).enum as string[];
++
++describe("aeMasterCardOf accepts", () => {
++  it("two choices with every optional key", () => {
++    const card = aeMasterCardOf(cardSchema());
++    expect(card?.choices).toHaveLength(2);
++    expect(card?.choices[0]).toMatchObject({ n: 1, label: "File it", recommended: true });
++    expect(card).toMatchObject({ topic: "Refunds", quote: "The export works for orders." });
++    expect(card?.session.title).toBe("Add CSV export");
++  });
++  it("three choices without topic, quote or meanings", () => {
++    const schema = changed(cardSchema([{ label: "A" }, { label: "B" }, { label: "C" }]), (card) => {
++      delete card.topic;
++      delete card.quote;
++    });
++    const card = aeMasterCardOf(schema);
++    expect(card?.choices.map((c) => c.means)).toEqual([null, null, null]);
++    expect(card?.topic).toBeNull();
++    expect(card?.quote).toBeNull();
++  });
++  it("four choices, none recommended", () => {
++    const card = aeMasterCardOf(
++      cardSchema([{ label: "A" }, { label: "B" }, { label: "C" }, { label: "D" }]),
++    );
++    expect(card?.choices).toHaveLength(4);
++    expect(card?.choices.some((c) => c.recommended)).toBe(false);
++  });
++});
++
++describe("aeMasterCardOf refuses", () => {
++  const cases: [string, (card: Obj, schema: Obj) => void][] = [
++    ["a version other than 1", (c) => void (c.v = 2)],
++    ["another kind", (c) => void (c.kind = "queue")],
++    ["a position as a float", (c) => void (c.position = 1.5)],
++    ["a position past the total", (c) => void (c.position = 4)],
++    ["a position below 1", (c) => void (c.position = 0)],
++    ["a total as a string", (c) => void (c.total = "3")],
++    ["a session id the app does not link", (c) => void ((c.session as Obj).id = "../x")],
++    ["a null topic", (c) => void (c.topic = null)],
++    ["a missing question", (c) => void delete c.question],
++    [
++      "no choices",
++      (c, s) => {
++        c.choices = [];
++        enumOf(s).splice(0, 2);
++      },
++    ],
++    [
++      "five choices",
++      (c, s) => {
++        c.choices = [0, 1, 2, 3, 4].map((i) => ({
++          value: `${i + 1}. x`,
++          n: i + 1,
++          label: "x",
++          recommended: false,
++        }));
++        ((s.properties as Obj).choice as Obj).enum = [
++          ...(c.choices as Obj[]).map((x) => x.value),
++          "s",
++          "t",
++        ];
++      },
++    ],
++    ["an enum with an extra value", (_c, s) => void enumOf(s).push("extra")],
++    ["an enum that differs from a choice value", (_c, s) => void (enumOf(s)[0] = "1. Other")],
++    ["a wrong choice number", (c) => void (choice(c, 1).n = 5)],
++    [
++      "a value that is not number, label and suffix",
++      (c, s) => {
++        choice(c, 1).value = "2. Add it now (the session recommends)";
++        enumOf(s)[1] = "2. Add it now (the session recommends)";
++      },
++    ],
++    [
++      "two recommended choices",
++      (c, s) => {
++        choice(c, 1).recommended = true;
++        choice(c, 1).value = "2. Add it now (the session recommends)";
++        enumOf(s)[1] = "2. Add it now (the session recommends)";
++      },
++    ],
++    ["skip not second to last in the enum", (_c, s) => void enumOf(s).reverse()],
++    ["an over-long title", (c) => void ((c.session as Obj).title = "t".repeat(81))],
++    ["an over-long topic", (c) => void (c.topic = "t".repeat(81))],
++    ["an over-long question", (c) => void (c.question = "q".repeat(401))],
++    [
++      "an over-long label",
++      (c, s) => {
++        const long = "l".repeat(121);
++        choice(c, 1).label = long;
++        choice(c, 1).value = `2. ${long}`;
++        enumOf(s)[1] = `2. ${long}`;
++      },
++    ],
++    ["an over-long meaning", (c) => void (choice(c, 0).means = "m".repeat(201))],
++    ["an over-long quote", (c) => void (c.quote = "q".repeat(241))],
++    ["an over-long footer label", (c) => void ((c.stop as Obj).label = "s".repeat(41))],
++    ["an unknown key in the card", (c) => void (c.extra = "x")],
++    ["an unknown key in a choice", (c) => void (choice(c, 0).href = "https://x")],
++    ["a recommended flag as a string", (c) => void (choice(c, 0).recommended = "true")],
++  ];
++  it.each(cases)("%s", (_name, edit) => {
++    expect(aeMasterCardOf(changed(cardSchema(), edit))).toBeNull();
++  });
++  it("a schema with no card key, or no schema", () => {
++    expect(aeMasterCardOf({ type: "object" })).toBeNull();
++    expect(aeMasterCardOf(null)).toBeNull();
++    expect(aeMasterCardOf(undefined)).toBeNull();
++  });
++  it("a schema whose choice field is not a string enum", () => {
++    expect(
++      aeMasterCardOf(changed(cardSchema(), (_c, s) => void ((s.properties as Obj).choice = {}))),
++    ).toBeNull();
++  });
++});
++
++describe("aeAnsweredPick", () => {
++  const card = aeMasterCardOf(cardSchema())!;
++  it("names a choice by its label, not its number", () => {
++    expect(
++      aeAnsweredPick(card, { action: "accept", content: { choice: card.choices[1].value } }),
++    ).toBe('You picked "Add it now"');
++  });
++  it("says Skipped, Stopped here, Dismissed and Cancelled, and never sent", () => {
++    expect(aeAnsweredPick(card, { action: "accept", content: { choice: card.skip.value } })).toBe(
++      "Skipped",
++    );
++    expect(aeAnsweredPick(card, { action: "accept", content: { choice: card.stop.value } })).toBe(
++      "Stopped here",
++    );
++    expect(aeAnsweredPick(card, { action: "decline" })).toBe("Dismissed");
++    expect(aeAnsweredPick(card, { action: "cancel" })).toBe("Cancelled");
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4da6b78dee7c61248f64c2692f8cb90e33f61144
+--- /dev/null
++++ b/web/src/lib/aeMasterCard.ts
+@@ -0,0 +1,230 @@
++// The master chat's question card (omnigent-ae, 2026-11-29). The server builds the whole pop-up,
++// card data included, and records a pick only when the pending pop-up's message and schema equal
++// the ones it built (`ae_omni_policies.owner_confirm`). So the data read here is the server's
++// own, and this parser still refuses anything that is not exactly its shape: a pop-up from
++// another tool server that borrows the key must not borrow the look, and a card whose parts
++// disagree must not be drawn at all. `null` means "draw today's plain card".
++//
++// Kept out of the component files (the thin-fork rule): a constant two files share lives here.
++
++import { useContext, useSyncExternalStore } from "react";
++import { QueryClientContext } from "@tanstack/react-query";
++import { isSessionPath } from "@/lib/aeSessionLinks";
++import { readAeMasterChatId } from "@/lib/aeMasterChat";
++
++/** The key of the card's data inside the pop-up's `requestedSchema`. */
++export const AE_CARD_KEY = "x-ae-card";
++/** The one field the pop-up carries. */
++export const AE_CARD_FIELD = "choice";
++/** The words a recommended choice's value ends with; the tile shows a tag instead. */
++export const AE_RECOMMENDS_SUFFIX = " (the session recommends)";
++export const AE_CARD_MAX_CHOICES = 4;
++/** Progress pips are drawn for up to this many questions. */
++export const AE_CARD_MAX_PIPS = 12;
++
++const CAPS = {
++  title: 80,
++  topic: 80,
++  question: 400,
++  label: 120,
++  means: 200,
++  quote: 240,
++  footer: 40,
++  waited: 40,
++  ref: 8,
++  value: 200,
++} as const;
++
++export interface AeCardChoice {
++  value: string;
++  n: number;
++  label: string;
++  means: string | null;
++  recommended: boolean;
++}
++
++export interface AeQuestionCardData {
++  ref: string;
++  position: number;
++  total: number;
++  session: { id: string; title: string };
++  waited: string;
++  topic: string | null;
++  quote: string | null;
++  question: string;
++  choices: AeCardChoice[];
++  skip: { value: string; label: string };
++  stop: { value: string; label: string };
++}
++
++type Obj = Record<string, unknown>;
++
++function isObj(value: unknown): value is Obj {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++/** The object when it has exactly these keys (required ones and any of the optional), else null. */
++function exact(value: unknown, required: string[], optional: string[] = []): Obj | null {
++  if (!isObj(value)) return null;
++  const allowed = new Set([...required, ...optional]);
++  if (Object.keys(value).some((key) => !allowed.has(key))) return null;
++  return required.every((key) => key in value) ? value : null;
++}
++
++/** A string of 1 to `cap` characters (code points, as the server counts them), else null. */
++function text(value: unknown, cap: number): string | null {
++  if (typeof value !== "string" || value === "") return null;
++  return Array.from(value).length <= cap ? value : null;
++}
++
++function whole(value: unknown): number | null {
++  return typeof value === "number" && Number.isInteger(value) ? value : null;
++}
++
++function parseChoice(raw: unknown, index: number): AeCardChoice | null {
++  const c = exact(raw, ["value", "n", "label", "recommended"], ["means"]);
++  if (!c) return null;
++  const value = text(c.value, CAPS.value);
++  const label = text(c.label, CAPS.label);
++  const n = whole(c.n);
++  if (!value || !label || n !== index + 1 || typeof c.recommended !== "boolean") return null;
++  if (value !== `${n}. ${label}${c.recommended ? AE_RECOMMENDS_SUFFIX : ""}`) return null;
++  let means: string | null = null;
++  if ("means" in c) {
++    means = text(c.means, CAPS.means);
++    if (means === null) return null;
++  }
++  return { value, n, label, means, recommended: c.recommended };
++}
++
++function parseFooter(raw: unknown): { value: string; label: string } | null {
++  const f = exact(raw, ["value", "label"]);
++  const value = f && text(f.value, CAPS.value);
++  const label = f && text(f.label, CAPS.footer);
++  return value && label ? { value, label } : null;
++}
++
++/**
++ * The question card in a pop-up's `requestedSchema`, or null unless every rule holds: the
++ * version, kind and field types; position within total; a session id the app links to; one to
++ * four choices whose numbers, labels and values agree with the schema's own enum; at most one
++ * recommended; Skip and Stop as the last two enum values; every string within its cap; no
++ * unknown key.
++ */
++export function aeMasterCardOf(
++  requestedSchema: Record<string, unknown> | null | undefined,
++): AeQuestionCardData | null {
++  if (!requestedSchema || !(AE_CARD_KEY in requestedSchema)) return null;
++  const card = exact(
++    requestedSchema[AE_CARD_KEY],
++    [
++      "v",
++      "kind",
++      "ref",
++      "position",
++      "total",
++      "session",
++      "waited",
++      "question",
++      "choices",
++      "skip",
++      "stop",
++    ],
++    ["topic", "quote"],
++  );
++  if (!card || card.v !== 1 || card.kind !== "question") return null;
++  const ref = text(card.ref, CAPS.ref);
++  const position = whole(card.position);
++  const total = whole(card.total);
++  const waited = text(card.waited, CAPS.waited);
++  const question = text(card.question, CAPS.question);
++  if (!ref || position === null || total === null || !waited || !question) return null;
++  if (position < 1 || position > total) return null;
++  const session = exact(card.session, ["id", "title"]);
++  const sessionId = session && text(session.id, 64);
++  const title = session && text(session.title, CAPS.title);
++  if (!sessionId || !title || !isSessionPath(`/c/${sessionId}`)) return null;
++  let topic: string | null = null;
++  if ("topic" in card && (topic = text(card.topic, CAPS.topic)) === null) return null;
++  let quote: string | null = null;
++  if ("quote" in card && (quote = text(card.quote, CAPS.quote)) === null) return null;
++  if (!Array.isArray(card.choices)) return null;
++  if (card.choices.length < 1 || card.choices.length > AE_CARD_MAX_CHOICES) return null;
++  const choices: AeCardChoice[] = [];
++  for (const [i, raw] of card.choices.entries()) {
++    const choice = parseChoice(raw, i);
++    if (!choice) return null;
++    choices.push(choice);
++  }
++  if (choices.filter((c) => c.recommended).length > 1) return null;
++  const skip = parseFooter(card.skip);
++  const stop = parseFooter(card.stop);
++  if (!skip || !stop) return null;
++  // The schema the pop-up itself offers must list exactly these values, in this order.
++  const props = requestedSchema.properties;
++  const field = isObj(props) ? props[AE_CARD_FIELD] : null;
++  const offered = isObj(field) && field.type === "string" ? field.enum : null;
++  const expected = [...choices.map((c) => c.value), skip.value, stop.value];
++  if (!Array.isArray(offered) || offered.length !== expected.length) return null;
++  if (!expected.every((value, i) => offered[i] === value)) return null;
++  return {
++    ref,
++    position,
++    total,
++    session: { id: sessionId, title },
++    waited,
++    topic,
++    quote,
++    question,
++    choices,
++    skip,
++    stop,
++  };
++}
++
++/**
++ * What an answered card says: the session's title and the owner's pick, never that anything was
++ * sent or delivered (only the server's delivery knows that).
++ */
++export function aeAnsweredPick(
++  card: AeQuestionCardData,
++  response: { action: string; content?: Record<string, unknown> | null },
++): string {
++  if (response.action === "decline") return "Dismissed";
++  if (response.action === "cancel") return "Cancelled";
++  const picked = response.content?.[AE_CARD_FIELD];
++  if (picked === card.skip.value) return "Skipped";
++  if (picked === card.stop.value) return "Stopped here";
++  const choice = card.choices.find((c) => c.value === picked);
++  return choice ? `You picked "${choice.label}"` : "Answered";
++}
++
++/**
++ * The master chat's id from the query cache, or null with no cache (a test, a bare page). It
++ * follows the cache the sidebar row fills and never fetches; unlike `useAeMasterChatId` it does
++ * not need a provider, because cards render in places without one.
++ */
++export function useAeMasterChatIdIfCached(): string | null {
++  const client = useContext(QueryClientContext);
++  return useSyncExternalStore(
++    (notify) => (client ? client.getQueryCache().subscribe(notify) : () => {}),
++    () => (client ? readAeMasterChatId(client) : null),
++    () => null,
++  );
++}
++
++/**
++ * The card to draw for this pop-up, or null for today's plain card. It draws only for a pop-up
++ * that belongs to the owner's registered master chat (the card's own conversation is the one the
++ * server registered) and never for a prompt mirrored from another session. Anywhere else the
++ * same data is just a pop-up another tool server made.
++ */
++export function useAeMasterCard(
++  requestedSchema: Record<string, unknown> | null | undefined,
++  conversationId: string | null | undefined,
++  mirrored: boolean,
++): AeQuestionCardData | null {
++  const masterId = useAeMasterChatIdIfCached();
++  if (mirrored || !conversationId || conversationId !== masterId) return null;
++  return aeMasterCardOf(requestedSchema);
++}
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8853f542c3822ef1d5c91d49ea93c8e4d153dbe9
+--- /dev/null
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -0,0 +1,65 @@
++// A server-shaped pop-up schema for the question card's tests (2026-11-29).
++export const SESSION_ID = "0123456789abcdef0123456789abcdef";
++
++type Obj = Record<string, unknown>;
++
++export interface FixtureChoice {
++  label: string;
++  means?: string;
++  recommended?: boolean;
++}
++
++export function cardSchema(
++  choices: FixtureChoice[] = [
++    { label: "File it", means: "Ship without refunds", recommended: true },
++    { label: "Add it now", means: "About an hour more" },
++  ],
++  extra: Obj = {},
++): Record<string, unknown> {
++  const rows = choices.map((c, i) => ({
++    value: `${i + 1}. ${c.label}${c.recommended ? " (the session recommends)" : ""}`,
++    n: i + 1,
++    label: c.label,
++    ...(c.means ? { means: c.means } : {}),
++    recommended: c.recommended === true,
++  }));
++  const skip = { value: "Skip this one (ask me again later)", label: "Skip" };
++  const stop = { value: "Stop for now (keep the other 1 for later)", label: "Stop, 1 more waits" };
++  return {
++    type: "object",
++    properties: {
++      choice: {
++        type: "string",
++        title: "message",
++        enum: [...rows.map((r) => r.value), skip.value, stop.value],
++      },
++    },
++    required: ["choice"],
++    "x-ae-card": {
++      v: 1,
++      kind: "question",
++      ref: "7Q2K",
++      position: 2,
++      total: 3,
++      session: { id: SESSION_ID, title: "Add CSV export" },
++      waited: "12 m",
++      topic: "Refunds",
++      quote: "The export works for orders.",
++      question: "Export refunds too?",
++      choices: rows,
++      skip,
++      stop,
++      ...extra,
++    },
++  };
++}
++
++/** A deep copy of a fixture with one change applied by `edit`. */
++export function changed(
++  schema: Record<string, unknown>,
++  edit: (card: Obj, schema: Obj) => void,
++): Record<string, unknown> {
++  const copy = JSON.parse(JSON.stringify(schema)) as Obj;
++  edit(copy["x-ae-card"] as Obj, copy);
++  return copy;
++}
+diff --git a/web/src/pages/InboxPage.tsx b/web/src/pages/InboxPage.tsx
+index aceb24315124bb88e314c8b346ac352868fa5e90..6c05d2dcc2600784b2f0f31975bd82a36844fe00 100644
+--- a/web/src/pages/InboxPage.tsx
++++ b/web/src/pages/InboxPage.tsx
+@@ -377,6 +377,7 @@ export function InboxPage() {
+             codexPersistModes={item.elicitation.codexPersistModes}
+             toolName={item.elicitation.toolName}
+             onSubmit={makeSubmit(item)}
++            conversationId={item.row.id}
+             requester={
+               item.resolveSessionId !== item.row.id
+                 ? { sessionId: item.resolveSessionId, ancestorSessionId: item.row.id }

@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:29:55 -0800
+Subject: [PATCH] [ae-patch] Close the tray only when the last thing it lists
+ leaves this chat, and put a refused answer back at once
+
+---
+ web/src/components/AeActionDock.test.tsx | 63 ++++++++++++++++++++++--
+ web/src/components/AeActionDock.tsx      | 20 +++++---
+ web/src/lib/aeServerQueue.ts             | 37 ++++++++++++++
+ 3 files changed, 108 insertions(+), 12 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 2f8b652ae288741ed3edd2aa39d66aa02a2071c3..96082ff8391a25d9c22c7a857f37df514f3b9fc0 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -38,8 +38,9 @@ import { aeRevealDock } from "@/lib/aeDockReveal";
+ import { AE_ACCOUNT_FOLLOW_UP_DELAYS_MS } from "@/lib/aeClaudeAccount";
+ import { AeActionDock } from "./AeActionDock";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+-import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY, type AeWaitingItem, type AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_PROGRESS_PLAN_SAMPLE, AE_PROGRESS_SAMPLE } from "./aeProgress/aeProgressSample";
++import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { ComposerWorkspaceBar } from "./composer/ComposerControls";
+ import { ComposerPrLink } from "./composer/ComposerPrLink";
+ 
+@@ -124,7 +125,7 @@ function renderDock(texts: string[], pending: Question[] = [], labels?: Record<s
+     available: true,
+     prs: tracked.map((u) => ({ url: u })),
+   });
+-  const view = render(
++  const tree = (sessionId: string) => (
+     <QueryClientProvider client={qc}>
+       <MemoryRouter>
+         <Questions pending={pending} />
+@@ -132,7 +133,7 @@ function renderDock(texts: string[], pending: Question[] = [], labels?: Record<s
+         <form onSubmit={composerSubmit} data-testid="form">
+           <ComposerWorkspaceBar data-testid="composer-workspace-controls">
+             <ComposerPrLink state="ready" prCount={7} prNumber={180} onOpen={() => {}} />
+-            <AeActionDock sessionId="s1" />
++            <AeActionDock sessionId={sessionId} />
+             <div className="ml-auto" data-testid="bar-right-cluster" />
+           </ComposerWorkspaceBar>
+           <div data-composer-card="" data-testid="composer-card">
+@@ -140,9 +141,12 @@ function renderDock(texts: string[], pending: Question[] = [], labels?: Record<s
+           </div>
+         </form>
+       </MemoryRouter>
+-    </QueryClientProvider>,
++    </QueryClientProvider>
+   );
+-  return { ...view, qc };
++  const view = render(tree("s1"));
++  // The same dock shown another chat, as a parent that keeps it mounted would.
++  const showChat = (sessionId: string) => view.rerender(tree(sessionId));
++  return { ...view, qc, showChat };
+ }
+ 
+ function serve(cards: Record<number, AePrCard>) {
+@@ -2262,6 +2266,55 @@ describe("the dock with this chat's open questions", () => {
+       await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
+     });
+ 
++    // Review round 1, G3: the last-card watch carried one chat's count into the next.
++    it("keeps another chat's tray open when the dock moves to it from a chat with a card", async () => {
++      const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [ask()], [], { s1: 1 });
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      expect(screen.getByTestId("ae-dock-tray")).toBeTruthy();
++      // The other chat's record is read already, so its track and tray stand at once.
++      view.qc.setQueryData(
++        aeProgressQueryKey("s2"),
++        view.qc.getQueryData(aeProgressQueryKey("s1")),
++      );
++      view.showChat("s2");
++      await act(async () => {
++        await Promise.resolve();
++      });
++      expect(screen.getByTestId("ae-dock-tray")).toBeTruthy();
++    });
++
++    // Review round 1, G3: a refused answer is not the last card leaving.
++    it("stays open when the server refuses the answer and the card comes back", async () => {
++      const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [ask()], [], { s1: 1 });
++      const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++      vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++        /\/v1\/ae\/cards\/[^/]+\/answer$/.test(String(input))
++          ? json({ error: { message: "This card was closed" } }, 409)
++          : routes(input, init),
++      );
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      const tray = within(screen.getByTestId("ae-dock-tray"));
++      fireEvent.click(tray.getByRole("button", { name: /Keep \$5/ }));
++      await vi.waitFor(() =>
++        expect(view.qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)?.items).toHaveLength(1),
++      );
++      expect(screen.getByTestId("ae-dock-tray")).toBeTruthy();
++      expect(screen.getByText(/What monthly picture budget/)).toBeTruthy();
++    });
++
++    // Review round 1, C3: the count left out this chat's own plan steps the tray lists.
++    it("stays open on this chat's own step after its question is answered", async () => {
++      const view = renderWithQuestions(AE_PROGRESS_PLAN_SAMPLE, [ask()], [], { s1: 2 });
++      answerable(view, [ask()], []);
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      const tray = within(screen.getByTestId("ae-dock-tray"));
++      expect(within(tray.getByTestId("ae-questions")).getByTestId("ae-q-steps")).toBeTruthy();
++      fireEvent.click(tray.getByRole("button", { name: /Keep \$5/ }));
++      await vi.waitFor(() => expect(screen.queryByText(/What monthly picture budget/)).toBeNull());
++      const after = within(screen.getByTestId("ae-dock-tray"));
++      expect(after.getAllByTestId("ae-progress-move").length).toBeGreaterThan(0);
++    });
++
+     it("leaves a timeline opened with no cards open when the list is read again", async () => {
+       const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [], [], {});
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 32e2e750cacf83b0c29d35385f5214c9f0092023..8f737ef80816df06863c993ff5d1227a879cf7ca 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -103,6 +103,7 @@ import {
+   useAeWaitingList,
+   useAeWaitingShown,
+ } from "@/lib/aeWaitingCards";
++import { aeActInFlight } from "@/lib/aeServerQueue";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+ import { aeConflictItemFor, aeInboxItems, aeOwnRowsOnYou } from "@/lib/aeWaitingInbox";
+@@ -1048,15 +1049,20 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     // openTray too: a reveal can ask for the list while it is already empty.
+     if (listEmptied && openTray && openTray !== "timeline") setOpenTray(null);
+   }, [listEmptied, openTray]);
+-  // The owner's open cards, rows and pop-ups here. When the last one goes (answered, dismissed,
+-  // or cleared in another tab) the tray closes, the timeline included; one opened with none stays.
+-  const openOwn = questions.length + rowsOnYou + popups.length;
+-  const openOwnBefore = useRef(openOwn);
++  // The owner's open cards, pop-ups and every row of theirs the tray lists, own plan steps
++  // included, plus an act still on its way (a refused one comes back). When the last one goes
++  // in this chat (answered, dismissed, or cleared in another tab) the tray closes, the timeline
++  // included; one opened with none stays, and so does one the dock carries to another chat.
++  const ownRows = isMaster ? 0 : inbox.filter((i) => aeWaitingIsOwn(i, sessionId, family)).length;
++  const sending = ownQueued.filter((i) => aeActInFlight(i.id)).length;
++  const openOwn = questions.length + ownRows + popups.length + sending;
++  const openOwnBefore = useRef({ sessionId, count: openOwn });
+   useEffect(() => {
+     const before = openOwnBefore.current;
+-    openOwnBefore.current = openOwn;
+-    if (before > 0 && openOwn === 0 && hold === null) setOpenTray(null);
+-  }, [openOwn, hold]);
++    openOwnBefore.current = { sessionId, count: openOwn };
++    if (before.sessionId !== sessionId) return;
++    if (before.count > 0 && openOwn === 0 && hold === null) setOpenTray(null);
++  }, [sessionId, openOwn, hold]);
+   // A timeline left open must not come back by itself with a later record or question.
+   useEffect(() => {
+     if (!sheet) setOpenTray((was) => (was === "timeline" ? null : was));
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 1c7da1477e0e6172b0d14ab6e49179300f3318a7..1b7341dcdc8e8b37ae3d8b7bf71b1c5bb13ac6fa 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -134,6 +134,33 @@ async function post(path: string, body: unknown): Promise<Record<string, unknown
+   return data;
+ }
+ 
++/** The list with a refused act's item open again, where it was before the act moved it. */
++export function aeTakeBackQueued(list: AeWaitingList, item: AeWaitingItem): AeWaitingList {
++  const known = (list.queued ?? []).find((one) => one.id === item.id);
++  if (!known || known.queue_id || list.items.some((one) => one.id === item.id)) return list;
++  const sid = item.session_id ?? "";
++  const bySession = { ...list.counts_by_session };
++  if (sid) bySession[sid] = (bySession[sid] ?? 0) + 1;
++  const counts: Record<string, number> = { ...list.counts };
++  counts[item.kind] = (counts[item.kind] ?? 0) + 1;
++  return {
++    ...list,
++    items: [...list.items, item],
++    queued: list.queued.filter((one) => one.id !== item.id),
++    counts,
++    counts_by_session: bySession,
++    total: list.total + 1,
++  };
++}
++
++// The acts posted and not yet answered, by item id: the item is queued, but not settled.
++const inFlight = new Set<string>();
++
++/** Whether an act on this item is still on its way to the server. */
++export function aeActInFlight(itemId: string): boolean {
++  return inFlight.has(itemId);
++}
++
+ /**
+  * Record an act on the server. The item shows as queued at once; a refused act puts it back
+  * (the list is read again) and throws with the server's reason.
+@@ -145,6 +172,7 @@ export async function aeQueueAct(
+ ): Promise<void> {
+   const qc = client;
+   const word = act.kind === "step" ? act.as : act.kind;
++  inFlight.add(item.id);
+   qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+     list ? aeMoveToQueued(list, item.id, line, word) : list,
+   );
+@@ -152,10 +180,19 @@ export async function aeQueueAct(
+   try {
+     const data = await post(path, body);
+     const queueId = typeof data.queue_id === "string" ? data.queue_id : undefined;
++    inFlight.delete(item.id);
+     qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+       list ? aeMoveToQueued(list, item.id, line, word, queueId) : list,
+     );
++  } catch (failure) {
++    // Refused: the item is open again here at once, not only after the next read.
++    inFlight.delete(item.id);
++    qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
++      list ? aeTakeBackQueued(list, item) : list,
++    );
++    throw failure;
+   } finally {
++    inFlight.delete(item.id);
+     void qc?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+   }
+ }

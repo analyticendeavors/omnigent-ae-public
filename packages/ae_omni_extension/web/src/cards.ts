@@ -135,14 +135,16 @@ const openers = new WeakMap<HTMLButtonElement, (focus: number | null) => void>()
 
 let current: OpenMenu | null = null;
 let listening = false;
+let pressListening = false;
 let menus = 0;
 
 /** For tests: forget the open menu. */
 export function resetMenuState(): void {
   current = null;
+  endPress(false);
 }
 
-const ROW_KEYS = ["session", "task", "pr", "capacity"] as const;
+const ROW_KEYS = ["session", "task", "pr", "capacity", "warehouse"] as const;
 
 function whereOf(row: HTMLElement | null): Where | null {
   const section = row?.closest("section")?.id;
@@ -238,6 +240,99 @@ export function holdMenus(): () => void {
   };
 }
 
+// ── menus in a table that rebuilds (Needs you) ──────────────────────────────
+
+/** True from a press inside a menu (or on its button) until its click has run. */
+let pressing = false;
+let afterPress: (() => void) | null = null;
+let pressTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** A touch screen can send the click well after pointerup; a press dragged off sends none, so stop waiting here. */
+const CLICK_WAIT_MS = 400;
+
+function stopWatching(): void {
+  clearTimeout(pressTimer);
+  document.removeEventListener("pointerup", released, true);
+  document.removeEventListener("pointercancel", clicked, true);
+  document.removeEventListener("click", clicked, true);
+  window.removeEventListener("blur", blurred);
+}
+
+/** The press is over: run the held redraw, or drop it when *redraw* is false (the panel is going). */
+export function endPress(redraw = true): void {
+  stopWatching();
+  pressing = false;
+  const run = afterPress;
+  afterPress = null;
+  if (redraw) run?.();
+}
+
+function endPressAfter(ms: number): void {
+  clearTimeout(pressTimer);
+  pressTimer = setTimeout(() => endPress(), ms);
+}
+
+function released(): void {
+  document.addEventListener("click", clicked, true);
+  endPressAfter(CLICK_WAIT_MS);
+}
+
+/** The click (or a cancel, which has none): one turn later, after the click's own handlers. */
+function clicked(): void {
+  endPressAfter(0);
+}
+
+/** A context menu or another window can eat the pointerup. */
+function blurred(): void {
+  endPress();
+}
+
+function trackPress(event: Event): void {
+  // Only the primary button clicks: the others can open a context menu, which eats the pointerup.
+  if ((event as PointerEvent).button > 0) return;
+  if (!(event.target instanceof Element) || !event.target.closest(".menu-wrap")) return;
+  stopWatching();
+  pressing = true;
+  document.addEventListener("pointerup", released, true);
+  document.addEventListener("pointercancel", clicked, true);
+  window.addEventListener("blur", blurred);
+}
+
+/** While a menu is pressed, keep *redraw* for after the click (rebuilding the pressed node loses it). */
+export function deferForMenuPress(redraw: () => void): boolean {
+  if (pressing) afterPress = redraw;
+  return pressing;
+}
+
+/**
+ * Call before a rebuild and call what it returns after it: an open menu whose button carries a `data-menu-key`
+ * reopens on the new button with that key, and the control that had the focus (in it or on its button) gets it back.
+ */
+export function holdRowMenu(): () => void {
+  const open = current?.trigger.isConnected ? current : null;
+  const key = open?.trigger.dataset.menuKey;
+  if (!open || !key) return () => {};
+  const triggers = () =>
+    [...document.querySelectorAll<HTMLButtonElement>(".btn-menu")].filter((n) => n.dataset.menuKey === key);
+  // One item can be drawn twice (the Urgent block and its source), and either copy can leave or appear.
+  const inUrgent = (node: Element) => !!node.closest(".nt-urgent");
+  const urgent = inUrgent(open.trigger);
+  const nameOf = (node: Element) => node.getAttribute("aria-label") ?? node.textContent;
+  const active = document.hasFocus() ? document.activeElement : null;
+  const had = active && open.trigger.parentElement?.contains(active) ? nameOf(active) : null;
+  return () => {
+    if (current !== open || open.trigger.isConnected) return;
+    current = null;
+    const copies = triggers().filter(usable);
+    const trigger = copies.find((node) => inUrgent(node) === urgent) ?? copies[0];
+    if (!trigger) return;
+    openers.get(trigger)?.(null);
+    if (had === null) return;
+    const controls = [...(trigger.parentElement?.querySelectorAll<HTMLElement>("button, input") ?? [])];
+    controls.find((n) => nameOf(n) === had)?.focus({ preventScroll: true });
+  };
+}
+
 /** A press anywhere outside the open menu and its button closes it. */
 function onPointerDown(event: Event): void {
   if (!current) return;
@@ -285,6 +380,16 @@ export function rowMenu(
   row: { title: string },
   items: HTMLButtonElement[],
   look: RowMenuTrigger = {},
+  /**
+   * A node under the items (the snooze list's Pick a date panel, 2026-12-15). Keys pressed inside it reach its own
+   * controls (a date input's arrows), except Escape, which closes the menu.
+   */
+  extra?: HTMLElement,
+  /**
+   * Called each time the menu opens; returns fresh items that replace the current ones (the snooze list, whose rows
+   * depend on the time of day, 2026-12-15). Other menus pass nothing and keep their items.
+   */
+  onOpen?: () => HTMLButtonElement[],
 ): HTMLElement {
   const menuId = `row-menu-${++menus}`;
   const trigger = el(
@@ -307,16 +412,30 @@ export function rowMenu(
     "aria-label": look.label ?? `Actions for ${row.title}`,
     hidden: true,
   });
-  for (const item of items) {
-    item.setAttribute("role", "menuitem");
-    item.tabIndex = -1;
-    item.classList.add("menu-item");
-    menu.appendChild(item);
+  const fill = (): void => {
+    menu.replaceChildren();
+    for (const item of items) {
+      item.setAttribute("role", "menuitem");
+      item.tabIndex = -1;
+      item.classList.add("menu-item");
+      // `data-sep` puts a divider above the item; `data-keep` keeps the menu open when it is pressed (2026-12-15).
+      if (item.dataset.sep) menu.appendChild(el("div", { class: "menu-sep", role: "separator" }));
+      menu.appendChild(item);
+    }
+    if (extra) menu.appendChild(extra);
+  };
+  fill();
+  if (!pressListening) {
+    document.addEventListener("pointerdown", trackPress, true);
+    pressListening = true;
   }
   const state: OpenMenu = { where: null, trigger, focused: null, close };
-  const focusItem = (index: number, quiet = false) => {
+  // A disabled item cannot take the focus, so a move goes on past it, in the direction it was going.
+  const focusItem = (index: number, quiet = false, step = 1) => {
     const count = items.length;
-    state.focused = ((index % count) + count) % count;
+    let at = ((index % count) + count) % count;
+    for (let tries = 1; tries < count && items[at].disabled; tries += 1) at = (at + step + count) % count;
+    state.focused = at;
     items[state.focused].focus(quiet ? { preventScroll: true } : undefined);
   };
   function close(returnFocus: boolean): void {
@@ -327,11 +446,15 @@ export function rowMenu(
     if (current === state) current = null;
     if (returnFocus) trigger.focus();
   }
-  function open(focus: number | null, quiet = false): void {
+  function open(focus: number | null, quiet = false, step = 1): void {
     if (current && current !== state) current.close(false);
     if (!listening) {
       document.addEventListener("pointerdown", onPointerDown, true);
       listening = true;
+    }
+    if (onOpen && menu.hidden) {
+      items.splice(0, items.length, ...onOpen());
+      fill();
     }
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
@@ -342,7 +465,7 @@ export function rowMenu(
     state.focused = focus;
     current = state;
     place(trigger, menu);
-    if (focus !== null) focusItem(focus, quiet);
+    if (focus !== null) focusItem(focus, quiet, step);
   }
   // holdMenus reopens a redrawn row's menu through this, without scrolling.
   openers.set(trigger, (focus) =>
@@ -355,18 +478,20 @@ export function rowMenu(
   trigger.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      open(event.key === "ArrowDown" ? 0 : items.length - 1);
+      if (event.key === "ArrowDown") open(0);
+      else open(items.length - 1, false, -1);
     } else if (event.key === "Escape" && !menu.hidden) {
       event.preventDefault();
       close(true);
     }
   });
   menu.addEventListener("keydown", (event) => {
+    if (extra && event.key !== "Escape" && event.target instanceof Node && extra.contains(event.target)) return;
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
     if (event.key === "ArrowDown") focusItem(at < 0 ? 0 : at + 1);
-    else if (event.key === "ArrowUp") focusItem(at < 0 ? items.length - 1 : at - 1);
+    else if (event.key === "ArrowUp") focusItem(at < 0 ? items.length - 1 : at - 1, false, -1);
     else if (event.key === "Home") focusItem(0);
-    else if (event.key === "End") focusItem(items.length - 1);
+    else if (event.key === "End") focusItem(items.length - 1, false, -1);
     else if (event.key === "Escape") close(true);
     else if (event.key === "Tab") {
       // Back on the button, so the key's own move goes on from there.
@@ -385,7 +510,8 @@ export function rowMenu(
   menu.addEventListener(
     "click",
     (event) => {
-      if (items.includes(event.target as HTMLButtonElement)) close(true);
+      const item = (event.target as Element | null)?.closest?.<HTMLButtonElement>(".menu-item") ?? null;
+      if (item && items.includes(item) && !item.dataset.keep) close(true);
     },
     true,
   );

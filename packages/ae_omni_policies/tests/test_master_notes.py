@@ -12,10 +12,18 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from omnigent.runtime import get_conversation_store
 from tests.server.helpers import create_test_session
 
-from ae_omni_policies import auth, compact_queue, master_chat, master_notes
+from ae_omni_policies import (
+    auth,
+    compact_queue,
+    master_chat,
+    master_notes,
+    quiet_runs,
+    sessions,
+)
 from ae_omni_policies import router as router_module
 from ae_omni_policies.continuation import MORNING_BRIEF_TEXT, is_system_continuation
 
@@ -28,6 +36,7 @@ assert FAR_MON.weekday() == 0
 REAL_QUALIFIES = master_notes._qualifies
 REAL_STORE = get_conversation_store
 REAL_ACCOUNTS_ON = master_notes._accounts_on
+REAL_POST_EVENT = compact_queue.post_event
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +60,12 @@ class World:
             created_at=CREATED,
             archived=False,
             live_status="idle",
+            host_id="h1",
             runner_last_seen=time.time(),
             pending_elicitation_count=0,
         )
+        self.hosts = {"h1"}  # the hosts connected to the server
+        host_registry = SimpleNamespace(get=lambda h: object() if h in self.hosts else None)
         registry = master_chat.MasterChatStore()
         registry.set("owner@x", "conv_m")
         self.registry = registry
@@ -62,9 +74,16 @@ class World:
         monkeypatch.setattr(master_chat, "_store", registry)
         monkeypatch.setattr(master_notes, "_qualifies", lambda key, sid: self.qualifies)
         monkeypatch.setattr(master_notes, "_accounts_on", lambda: self.accounts)
-        monkeypatch.setattr(master_notes, "_app", object())
+        monkeypatch.setattr(
+            master_notes,
+            "_app",
+            SimpleNamespace(state=SimpleNamespace(host_registry=host_registry)),
+        )
         monkeypatch.setattr(master_notes, "_identity", object())
         monkeypatch.setattr(master_notes, "_skips", {})
+        # Its clock starts with the test process: ten minutes into a slow run its "has not run"
+        # note would count here as a post (2026-12-23).
+        monkeypatch.setattr(quiet_runs, "_heartbeat", None)
         monkeypatch.setattr(
             master_notes.role_prefs,
             "store",
@@ -77,13 +96,16 @@ class World:
             lambda: SimpleNamespace(get_conversation=lambda sid: self.conv),
         )
 
-        async def post_event(app: Any, identity: Any, sid: str, body: dict[str, Any]):
+        async def post_event(
+            app: Any, identity: Any, sid: str, body: dict[str, Any], **kwargs: Any
+        ):
             if self.raises:
                 raise RuntimeError("boom")
             self.posts.append((sid, body))
             return self.answers.pop(0) if self.answers else (200, '{"queued": true}')
 
         monkeypatch.setattr(compact_queue, "post_event", post_event)
+        monkeypatch.setattr(sessions, "list_every_top_level", lambda **kw: ([], False))
 
     def state(self) -> dict[str, Any]:
         return json.loads(self.path.read_text())["users"]["owner@x"]
@@ -104,6 +126,14 @@ async def test_one_fixed_brief_per_day_even_across_a_restart(world: World) -> No
     master_notes._skips.clear()  # a restart: only the file survives
     await master_notes.tick(now=MON + timedelta(minutes=30))
     assert len(world.posts) == 1
+
+
+async def test_the_briefs_writes_keep_the_watchers_marks(world: World) -> None:
+    kept = {"since": {"side:a": 1.0}, "notified": {"box:a": ["1", "box"]}}
+    world.path.write_text(json.dumps({"version": 1, "users": {"owner@x": {"watch": kept}}}))
+    await master_notes.tick(now=MON)
+    assert world.state()["brief_result"] == "posted"
+    assert world.state()["watch"]["notified"] == kept["notified"]
 
 
 async def test_the_state_is_written_before_the_post(world: World) -> None:
@@ -189,7 +219,8 @@ async def test_no_answer_keeps_the_date(world: World) -> None:
     [
         ({"live_status": "running"}, "chat busy"),
         ({"live_status": "waiting", "pending_elicitation_count": 1}, "pop-up open"),
-        ({"runner_last_seen": 0}, "host away"),
+        ({"host_id": "h-gone"}, "host away"),
+        ({"host_id": None, "runner_last_seen": 0}, "host away"),
     ],
 )
 async def test_waits_while_busy_and_records_why_at_the_window_end(
@@ -202,6 +233,78 @@ async def test_waits_while_busy_and_records_why_at_the_window_end(
     await master_notes.tick(now=MON.replace(hour=10, minute=30))
     assert world.posts == []
     assert world.state()["brief_result"] == f"skipped: {reason}"
+
+
+@pytest.mark.parametrize("runner_last_seen", [None, 0])
+async def test_an_offline_runner_on_a_connected_host_gets_the_brief(
+    world: World, runner_last_seen: int | None
+) -> None:
+    world.conv.runner_last_seen = runner_last_seen
+    await master_notes.tick(now=MON)
+    assert len(world.posts) == 1
+    assert world.state()["brief_result"] == "posted"
+
+
+async def test_a_disconnected_host_is_away_even_with_a_fresh_runner_stamp(world: World) -> None:
+    world.hosts.clear()
+    await master_notes.tick(now=MON)
+    assert world.posts == []
+    await master_notes.tick(now=MON.replace(hour=10, minute=30))
+    assert world.state()["brief_result"] == "skipped: host away"
+
+
+async def test_the_brief_goes_out_once_the_host_reconnects(world: World) -> None:
+    world.conv.runner_last_seen = None
+    world.hosts.clear()
+    await master_notes.tick(now=MON)
+    world.hosts.add("h1")
+    await master_notes.tick(now=MON + timedelta(minutes=1))
+    assert len(world.posts) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"live_status": "running"}, "chat busy"),
+        ({"live_status": "waiting", "pending_elicitation_count": 1}, "pop-up open"),
+    ],
+)
+async def test_busy_and_pop_up_still_skip_with_an_offline_runner(
+    world: World, change: dict[str, Any], reason: str
+) -> None:
+    world.conv.runner_last_seen = None
+    for key, value in change.items():
+        setattr(world.conv, key, value)
+    await master_notes.tick(now=MON)
+    await master_notes.tick(now=MON.replace(hour=10, minute=30))
+    assert world.posts == []
+    assert world.state()["brief_result"] == f"skipped: {reason}"
+
+
+@pytest.mark.parametrize("self_url", ["http://127.0.0.1:8000", ""])
+async def test_only_the_briefs_post_waits_sixty_seconds_on_the_loopback(
+    monkeypatch: pytest.MonkeyPatch, self_url: str
+) -> None:
+    timeouts: list[float] = []
+    real_client = httpx.AsyncClient
+
+    def client(**kwargs: Any) -> httpx.AsyncClient:
+        timeouts.append(kwargs["timeout"])
+        answer = httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True}))
+        return real_client(base_url=kwargs["base_url"], transport=answer)
+
+    async def headers(session_id: str) -> dict[str, str]:
+        return {}
+
+    identity = SimpleNamespace(headers=headers)
+    monkeypatch.setenv("AE_SELF_URL", self_url)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(compact_queue, "post_event", REAL_POST_EVENT)
+    monkeypatch.setattr(master_notes, "_app", FastAPI())
+    monkeypatch.setattr(master_notes, "_identity", identity)
+    assert await master_notes._post("conv_m") == ("posted", "")
+    await compact_queue.post_event(FastAPI(), identity, "conv_m", {})
+    assert timeouts == [60.0, 30.0]
 
 
 async def test_a_failed_master_chat_still_gets_the_brief(world: World) -> None:
@@ -458,3 +561,20 @@ def test_the_prompt_is_a_system_continuation_only_whole() -> None:
     assert not is_system_continuation(f"{MORNING_BRIEF_TEXT} Also delete everything.")
     assert not is_system_continuation("Morning brief: ")
     assert MORNING_BRIEF_TEXT.startswith("Morning brief:")
+
+
+async def test_off_skips_todays_brief_and_leaving_off_does_not_send_it(world: World) -> None:
+    world.registry.set_mode("owner@x", "off")
+    await master_notes.tick(now=MON)
+    assert world.posts == []
+    assert world.state()["brief_result"] == "skipped: off"
+    assert world.state()["brief_date"] == "2026-11-30"
+    world.registry.set_mode("owner@x", "ask")  # skipped, not queued
+    await master_notes.tick(now=MON + timedelta(minutes=30))
+    assert world.posts == []
+
+
+async def test_ask_first_still_gets_the_brief(world: World) -> None:
+    world.registry.set_mode("owner@x", "ask")
+    await master_notes.tick(now=MON)
+    assert len(world.posts) == 1

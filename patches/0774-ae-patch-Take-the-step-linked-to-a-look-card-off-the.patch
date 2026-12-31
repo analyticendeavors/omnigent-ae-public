@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:47:46 -0800
+Subject: [PATCH] [ae-patch] Take the step linked to a look card off the owner
+ at the merge yes
+
+Review fix on 0772: the press cleared the waiting list's count, but the progress step linked to the card said it was on the owner until the next read. The page also draws a step the server calls queued as on no one.
+---
+ .../aeProgress/AeLookApprove.test.tsx         | 46 +++++++++++++++++++
+ .../components/aeProgress/AeMergeForMe.tsx    |  6 ++-
+ web/src/lib/aeProgress.ts                     | 33 ++++++++++++-
+ 3 files changed, 82 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index bf5e8cb3efacc5d2cb7cc10cf52df9de794ac6d3..ade3c391e8155d7d8dbe1c048d318d837b316bae 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -13,7 +13,9 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+ 
+ import { AeLookApprove } from "./AeLookApprove";
+ import { AeMergingRow } from "./AeMergeForMe";
++import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { aeLookBinding } from "@/lib/aeLookApprove";
++import { aeOnYou, type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { aeChatQuestions } from "@/lib/aeWaitingCards";
+ import { aeMergingRows } from "@/lib/aeWaitingInbox";
+@@ -481,6 +483,50 @@ describe("AeLookApprove: the press takes the card off the owner", () => {
+     expect(aeMergingRows(cached(client).items, "sess1")).toEqual([]);
+   });
+ 
++  /** The chat's progress view: a step on the look card, one on another card, one behind work. */
++  const progressView = (over: object = {}) => {
++    const step = { ask: "a1", kind: "wait", owner: "user", state: "needs_you", after: [] };
++    return parseAeProgress({
++      has_record: true,
++      counts: { done: 0, total: 2, left: 2, on_you: 2, on_you_now: 2, waiting: 0, running: 0 },
++      machine_unknown: 0,
++      on_you_after: 2,
++      asks: [
++        {
++          id: "a1",
++          title: "Sample ask",
++          checkpoints: [
++            { ...step, id: "s1", name: "Look at the menu", card_id: "card1", ...over },
++            { ...step, id: "s2", name: "Pick a colour", card_id: "card2" },
++          ],
++        },
++      ],
++    }) as AeProgressView;
++  };
++
++  it("takes the step linked to the card off the owner in the same press", async () => {
++    routes();
++    const { client } = renderApprove("sess1", false, { list: listed() });
++    const key = aeProgressQueryKey("sess1");
++    client.setQueryData(key, progressView());
++    expect(client.getQueryData<AeProgressView>(key)!.plan).toMatchObject({ onYou: 2, waiting: 0 });
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await waitFor(() =>
++      expect(client.getQueryData<AeProgressView>(key)!.plan).toMatchObject({
++        onYou: 1,
++        waiting: 1,
++        onYouAfter: 1,
++      }),
++    );
++    const steps = client.getQueryData<AeProgressView>(key)!.asks[0]!.checkpoints;
++    expect(steps.map((step) => aeOnYou(step))).toEqual([false, true]);
++  });
++
++  it("draws a step the server calls queued as on no one", () => {
++    const [first, second] = progressView({ queued: true, state: "next" }).asks[0]!.checkpoints;
++    expect([aeOnYou(first!), aeOnYou(second!)]).toEqual([false, true]);
++  });
++
+   it("keeps the card on the owner when the server stored no look", async () => {
+     routes({ post: json(200, { sha: SHA, at: 1_765_500_000, covers_look: false }) });
+     const { client } = renderApprove("sess1", false, { list: listed() });
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 69ad0f13769938016790cac19771e0c52197fe01..52ed369aa9501780fd3fc3edde5962a42f4a1810 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -26,7 +26,7 @@ import {
+   takeBackAeMergeYes,
+ } from "@/lib/aeMergeForMe";
+ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+-import { aeClock, type AeProgressView, aeWithMerging } from "@/lib/aeProgress";
++import { aeClock, type AeProgressView, aeWithActedCards, aeWithMerging } from "@/lib/aeProgress";
+ import {
+   type AeLookBinding,
+   aeLookBinding,
+@@ -139,6 +139,7 @@ export function aeMarkMerging(
+   yes: AeOwnerYes,
+   sessionId: string | null,
+ ) {
++  const looks = new Set<string>();
+   client.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
+     if (!list) return list;
+     const items = list.items.map((item) => {
+@@ -147,6 +148,7 @@ export function aeMarkMerging(
+       if (look) {
+         if (item.own_press || !yes.coversLook || !aeLookSameHead(look, yes.head)) return item;
+         const { merge_stalled: _stalled, ...rest } = item;
++        looks.add(item.id);
+         return { ...rest, merging: true, pr: aeLookPrFacts(look, yes) };
+       }
+       if (!raw || raw.url !== pr.url) return item;
+@@ -183,7 +185,7 @@ export function aeMarkMerging(
+   if (!sessionId) return;
+   const owner = `pr:${aeMergeRef(pr)}`;
+   client.setQueryData<AeProgressView | "denied" | null>(aeProgressQueryKey(sessionId), (view) =>
+-    !view || view === "denied" ? view : aeWithMerging(view, owner),
++    !view || view === "denied" ? view : aeWithActedCards(aeWithMerging(view, owner), looks),
+   );
+ }
+ 
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 4e5cc1e0cb9d1a158015c1eda9b54b421eb2aab9..ed809dcd2b74cd0eb7784c2048670d395a375ed9 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -148,7 +148,8 @@ function parseRow(raw: Json): AeProgressRow {
+     startedAt: num(raw.started_at),
+     endedAt: num(raw.ended_at),
+     count: at != null && of != null ? [at, of] : null,
+-    ...(raw.unasked === true ? { unasked: true } : {}),
++    // `queued`: its card is answered, or the yes on its look card is in; nothing left to do.
++    ...(raw.unasked === true || raw.queued === true ? { unasked: true } : {}),
+     ...(raw.merging === true ? { merging: true } : {}),
+   };
+ }
+@@ -582,6 +583,36 @@ export function aeWithMerging(view: AeProgressView, owner: string): AeProgressVi
+   return { ...view, asks, plan };
+ }
+ 
++/**
++ * The view once the owner has acted on the cards *cardIds* (2026-12-16): each open step linked to
++ * one is on no one and counts as waiting, as the server draws it. The next read replaces the guess.
++ */
++export function aeWithActedCards(
++  view: AeProgressView,
++  cardIds: ReadonlySet<string>,
++): AeProgressView {
++  const steps = aeProgressSteps(view);
++  const moved = steps.filter(
++    (step) => isOpen(step) && aeOnYou(step) && step.cardId !== null && cardIds.has(step.cardId),
++  );
++  if (moved.length === 0) return view;
++  const ids = new Set(moved.map((step) => step.id));
++  const onYou = moved.filter((step) => aeReachable(step, steps)).length;
++  return {
++    ...view,
++    asks: view.asks.map((ask) => ({
++      ...ask,
++      checkpoints: ask.checkpoints.map((cp) => (ids.has(cp.id) ? { ...cp, unasked: true } : cp)),
++    })),
++    plan: view.plan && {
++      ...view.plan,
++      onYou: Math.max(0, view.plan.onYou - onYou),
++      waiting: view.plan.waiting + Math.min(onYou, view.plan.onYou),
++      onYouAfter: Math.max(0, view.plan.onYouAfter - moved.length),
++    },
++  };
++}
++
+ const sameDay = (epochS: number, nowMs: number) =>
+   new Date(epochS * 1000).toDateString() === new Date(nowMs).toDateString();
+ 

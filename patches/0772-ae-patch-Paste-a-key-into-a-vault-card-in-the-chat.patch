@@ -1,0 +1,2161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:52:52 -0800
+Subject: [PATCH] [ae-patch] Paste a key into a vault card in the chat
+
+---
+ web/src/components/AeActionDock.tsx           |   4 +
+ .../aeProgress/AeWaitingInbox.test.tsx        |  28 +
+ .../components/aeProgress/AeWaitingInbox.tsx  |  27 +-
+ web/src/components/aeSecret/AeSecret.css      | 271 ++++++++++
+ .../aeSecret/AeSecretCard.stories.tsx         | 182 +++++++
+ .../components/aeSecret/AeSecretCard.test.tsx | 486 ++++++++++++++++++
+ web/src/components/aeSecret/AeSecretCard.tsx  | 374 ++++++++++++++
+ web/src/components/aeSecret/aeSecretSample.ts |  40 ++
+ .../chat/Transcript.secret.test.tsx           | 105 ++++
+ web/src/components/chat/Transcript.tsx        |   2 +
+ web/src/components/chat/chatBubbleParts.tsx   |  11 +-
+ web/src/lib/aeOneList.test.ts                 |   1 +
+ web/src/lib/aeProgress.ts                     |   2 +
+ web/src/lib/aeSecretRequest.test.ts           |  38 ++
+ web/src/lib/aeSecretRequest.ts                | 254 +++++++++
+ web/src/lib/aeWaitingCards.test.ts            |  10 +
+ web/src/lib/aeWaitingCards.ts                 |  22 +-
+ web/src/lib/aeWaitingInbox.ts                 |   3 +
+ web/src/lib/aeWaitingRound3.test.ts           |   7 +-
+ 19 files changed, 1855 insertions(+), 12 deletions(-)
+ create mode 100644 web/src/components/aeSecret/AeSecret.css
+ create mode 100644 web/src/components/aeSecret/AeSecretCard.stories.tsx
+ create mode 100644 web/src/components/aeSecret/AeSecretCard.test.tsx
+ create mode 100644 web/src/components/aeSecret/AeSecretCard.tsx
+ create mode 100644 web/src/components/aeSecret/aeSecretSample.ts
+ create mode 100644 web/src/components/chat/Transcript.secret.test.tsx
+ create mode 100644 web/src/lib/aeSecretRequest.test.ts
+ create mode 100644 web/src/lib/aeSecretRequest.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index a713c7f4833cfd02c7f1228de9de6e1c16b0176c..75211b658b2595697b469833d87246b3ee3ecb6e 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -1275,6 +1275,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             COMPOSER_CONTENT_INSET_CLASS,
+           )}
+           ref={setTray}
++          // The vault card sits in the chat, which the tray covers.
++          onClick={(event) => {
++            if ((event.target as Element).closest("[data-ae-closes-tray]")) setOpenTray(null);
++          }}
+           data-testid="ae-dock-tray"
+           data-ae-tray={timelineOpen ? "timeline" : "dock"}
+         >
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 908fa8acef114388ca58c0ca5a24bcdc17293751..419491e529ec9aa47624efebc6b7620deabea173 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -509,6 +509,34 @@ describe("what the inbox lists", () => {
+   });
+ });
+ 
++describe("a secret request in the inbox", () => {
++  const secret = () =>
++    item({
++      id: "secret:r1",
++      kind: "secret",
++      text: "Paste some-key",
++      choices: [],
++      session_id: "s1",
++    });
++
++  it("only leads to its chat: no box, no answer, no x", () => {
++    renderInbox([secret()], "elsewhere");
++    const at = within(row("secret:r1"));
++    expect(row("secret:r1")).toHaveTextContent("Paste some-key");
++    expect(row("secret:r1").querySelector("input, textarea")).toBeNull();
++    expect(at.getAllByRole("button").map((b) => b.textContent)).toEqual(["Open chat ›"]);
++    expect(at.queryByRole("link")).toBeNull();
++    fireEvent.click(at.getByRole("button"));
++    expect(navigateMock).toHaveBeenCalledWith("/c/s1");
++  });
++
++  it("scrolls to the card in its own chat", () => {
++    renderInbox([secret()], "s1");
++    fireEvent.click(within(row("secret:r1")).getByRole("button", { name: "Show card ›" }));
++    expect(navigateMock).not.toHaveBeenCalled();
++  });
++});
++
+ describe("a conflict in the inbox", () => {
+   const CONFLICT = item({
+     id: "conflict:o/r#377",
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 376ca601fb85d650369ccb0bc7cd75c472156f89..f625c1889e9de293a87bf6b28532a252b3576f97 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -62,6 +62,7 @@ import {
+   AE_EXPLAIN,
+   AE_EXPLAIN_Q,
+ } from "@/lib/aeButtonLook";
++import { aeOpenSecretCard } from "@/lib/aeSecretRequest";
+ import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+ import { AeStoppedRow } from "@/components/aeProgress/AeStoppedRow";
+ import { AeMergeForMe } from "@/components/aeProgress/AeMergeForMe";
+@@ -124,6 +125,7 @@ function KindButtons({
+   if (item.kind === "prompt" || item.kind === "stuck") {
+     return <PromptActions item={item} here={here} />;
+   }
++  if (item.kind === "secret") return <SecretActions item={item} here={here} />;
+   if (item.kind === "conflict") {
+     return (
+       <span className="contents">
+@@ -494,7 +496,7 @@ export function AeWaitingRow({
+     !tick &&
+     !asking &&
+     !box &&
+-    (isStep(item) || (item.kind === "task" && item.choices.length === 0));
++    (isStep(item) || item.kind === "secret" || (item.kind === "task" && item.choices.length === 0));
+   const since = when && (
+     <span
+       className={cn(
+@@ -563,7 +565,7 @@ export function AeWaitingRow({
+             {buttons}
+             {since}
+             {x}
+-            {item.url && <RowJump item={item} />}
++            {item.url && item.kind !== "secret" && <RowJump item={item} />}
+           </div>
+         </article>
+       </li>
+@@ -734,6 +736,27 @@ function PromptActions({ item, here }: { item: AeWaitingItem; here: string | nul
+   );
+ }
+ 
++/** A key is pasted only in its own card: the row scrolls to it, or opens the chat that holds it. */
++function SecretActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
++  const navigate = useNavigate();
++  if (!item.session_id) return null;
++  const inThisChat = item.session_id === here;
++  return (
++    <button
++      type="button"
++      className={OTHER_BTN}
++      onClick={() => {
++        aeOpenSecretCard(item);
++        if (!inThisChat) navigate(`/c/${encodeURIComponent(item.session_id!)}`);
++      }}
++      data-ae-closes-tray=""
++      data-testid="ae-row-open-secret"
++    >
++      {inThisChat ? "Show card ›" : "Open chat ›"}
++    </button>
++  );
++}
++
+ function RowJump({ item }: { item: AeWaitingItem }) {
+   const external = /^https?:/.test(item.url);
+   return (
+diff --git a/web/src/components/aeSecret/AeSecret.css b/web/src/components/aeSecret/AeSecret.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5a9f7a2c1522e0147d07b47e701986e1865af19
+--- /dev/null
++++ b/web/src/components/aeSecret/AeSecret.css
+@@ -0,0 +1,271 @@
++/* The vault card (omnigent-ae, 2026-12-16). Its own blues and text colours in both themes, so a
++   custom palette cannot take its text under 4.5:1 or its edges under 3:1. It lays itself out by
++   its own width: side by side from 520 px, stacked with 44 px controls below. */
++.ae-secret-box {
++  --ae-s-ink: #18213a;
++  --ae-s-soft: #55617a;
++  --ae-s-line: #5b7fcb;
++  --ae-s-edge: #757b88;
++  --ae-s-bad: #b42318;
++  --ae-s-ring: #24407f;
++  width: 100%;
++  container-type: inline-size;
++}
++.dark .ae-secret-box {
++  --ae-s-ink: #f3f5fa;
++  --ae-s-soft: #94a3b8;
++  --ae-s-edge: #8b909c;
++  --ae-s-bad: #ff9d94;
++  --ae-s-ring: #a9c1ff;
++}
++.ae-secret {
++  overflow: hidden;
++  border: 1.5px solid var(--ae-s-line);
++  border-radius: 12px;
++  background: #f5f8ff;
++  color: var(--ae-s-ink);
++  font-size: 14px;
++  line-height: 1.4;
++}
++.dark .ae-secret {
++  background: #121a2b;
++}
++.ae-secret:focus-visible {
++  outline: 2px solid var(--ae-s-ring);
++  outline-offset: 2px;
++}
++.ae-secret svg,
++.ae-secret-ended svg {
++  width: 16px;
++  height: 16px;
++  flex: none;
++}
++.ae-secret-bar {
++  display: flex;
++  align-items: center;
++  gap: 9px;
++  padding: 8px 14px;
++  background: #24407f;
++  color: #fff;
++  font-weight: 650;
++}
++.ae-secret-when {
++  margin-left: auto;
++  color: #d5e0fb;
++  font-size: 12px;
++  font-weight: 400;
++  white-space: nowrap;
++}
++.ae-secret-in {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 12px 14px;
++}
++.ae-secret h3 {
++  margin: 0;
++  font-size: 15px;
++  font-weight: 650;
++  overflow-wrap: anywhere;
++}
++.ae-secret h3 code,
++.ae-secret-ended b {
++  font-family: ui-monospace, monospace;
++  font-size: 0.94em;
++}
++.ae-secret-why {
++  margin: 0;
++  color: var(--ae-s-soft);
++  font-size: 13px;
++  overflow-wrap: anywhere;
++}
++.ae-secret-why b {
++  color: var(--ae-s-ink);
++  font-weight: 600;
++}
++.ae-secret-path {
++  display: grid;
++  grid-template-columns: 1fr 18px 1fr 18px 1fr;
++  align-items: center;
++  gap: 6px;
++}
++.ae-secret-path > svg {
++  justify-self: center;
++  opacity: 0.6;
++}
++.ae-secret-tile {
++  min-width: 0;
++  height: 100%;
++  border-radius: 8px;
++  padding: 7px 10px;
++  background: rgba(91, 127, 203, 0.14);
++  font-size: 12.5px;
++  line-height: 1.3;
++}
++.ae-secret-tile b {
++  display: block;
++  font-size: 13px;
++  font-weight: 600;
++}
++.ae-secret-field {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  min-width: 0;
++  height: 38px;
++  border: 1px solid var(--ae-s-line);
++  border-radius: 8px;
++  padding: 0 11px;
++  background: rgba(0, 0, 0, 0.04);
++  cursor: text;
++}
++.dark .ae-secret-field {
++  background: rgba(0, 0, 0, 0.28);
++}
++.ae-secret-field:focus-within {
++  outline: 2px solid var(--ae-s-ring);
++  outline-offset: 1px;
++}
++.ae-secret-field[data-locked] {
++  opacity: 0.6;
++}
++.ae-secret-field svg {
++  opacity: 0.7;
++}
++.ae-secret-field input {
++  flex: 1;
++  min-width: 0;
++  height: 100%;
++  border: 0;
++  padding: 0;
++  background: transparent;
++  color: inherit;
++  font-size: 15px;
++  letter-spacing: 2px;
++  outline: none;
++}
++.ae-secret-field input::placeholder {
++  color: var(--ae-s-soft);
++  font-size: 13.5px;
++  letter-spacing: normal;
++  opacity: 1;
++}
++.ae-secret-field em {
++  color: var(--ae-s-soft);
++  font-size: 12px;
++  font-style: normal;
++  white-space: nowrap;
++}
++.ae-secret-error {
++  margin: 0;
++  color: var(--ae-s-bad);
++  font-size: 13px;
++  overflow-wrap: anywhere;
++}
++.ae-secret-note {
++  display: flex;
++  gap: 7px;
++  margin: 0;
++  font-size: 12.5px;
++}
++.ae-secret-note svg {
++  width: 15px;
++  height: 15px;
++  margin-top: 1px;
++}
++.ae-secret-buttons {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++.ae-secret-buttons button {
++  min-height: 32px;
++  border: 1px solid transparent;
++  border-radius: 8px;
++  padding: 4px 13px;
++  font-size: 13.5px;
++  font-weight: 600;
++  overflow-wrap: anywhere;
++  cursor: pointer;
++}
++.ae-secret-buttons button:focus-visible {
++  outline: 2px solid var(--ae-s-ring);
++  outline-offset: 2px;
++}
++.ae-secret-buttons button:disabled {
++  cursor: default;
++  opacity: 0.5;
++}
++.ae-secret-go {
++  background: #2f57b3;
++  color: #fff;
++}
++.ae-secret-go:hover:enabled {
++  background: #2a4e9f;
++}
++.ae-secret-go[data-armed],
++.ae-secret-go[data-armed]:hover:enabled {
++  background: #b91c1c;
++}
++.ae-secret-buttons .ae-secret-no {
++  border-color: var(--ae-s-edge);
++}
++.ae-secret-no:hover:enabled {
++  background: rgba(91, 127, 203, 0.14);
++}
++.ae-secret-ended {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  width: 100%;
++  border: 1px solid var(--border);
++  border-radius: 8px;
++  padding: 10px 14px;
++  background: var(--card);
++  color: var(--muted-foreground);
++  font-size: 14px;
++  line-height: 1.4;
++}
++.ae-secret-ended span {
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++.ae-secret-ended b {
++  color: var(--foreground);
++  font-weight: 600;
++}
++.ae-secret-ended[data-state="stored"] svg {
++  color: var(--success);
++}
++@container (max-width: 520px) {
++  .ae-secret-buttons button {
++    flex: 1 1 auto;
++  }
++  .ae-secret-path {
++    grid-template-columns: 1fr;
++    gap: 4px;
++  }
++  .ae-secret-path > svg {
++    width: 13px;
++    height: 13px;
++    transform: rotate(90deg);
++  }
++  .ae-secret-tile b {
++    display: inline;
++  }
++  .ae-secret-tile b::after {
++    content: ": ";
++  }
++}
++/* A phone, by its width or by its touch screen: 44 px to tap, and 16 px so iOS does not zoom. */
++@media (max-width: 767px), (pointer: coarse) {
++  .ae-secret-buttons button {
++    min-height: 44px;
++  }
++  .ae-secret-field {
++    height: 44px;
++  }
++  .ae-secret-field input {
++    font-size: 16px;
++  }
++}
+diff --git a/web/src/components/aeSecret/AeSecretCard.stories.tsx b/web/src/components/aeSecret/AeSecretCard.stories.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b59f9b8713ccc8487df097d1a30392f7cafdda4
+--- /dev/null
++++ b/web/src/components/aeSecret/AeSecretCard.stories.tsx
+@@ -0,0 +1,182 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import type { Meta, StoryObj } from "@storybook/react-vite";
++import { useEffect, useState } from "react";
++import { MemoryRouter } from "react-router-dom";
++import { AeActionDock } from "@/components/AeActionDock";
++import { AeWaitingInbox } from "@/components/aeProgress/AeWaitingInbox";
++import { ComposerWorkspaceBar } from "@/components/composer/ComposerControls";
++import { aeReadWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { useChatStore } from "@/store/chatStore";
++import { AeSecretCards } from "./AeSecretCard";
++import {
++  AE_SECRET_SAMPLE_ASKED_AT,
++  AE_SECRET_SAMPLE_SESSION as SESSION,
++  aeSecretSample,
++  aeSecretSampleItem,
++} from "./aeSecretSample";
++
++interface FrameProps {
++  /** One entry per request: what differs from the sample. */
++  requests: Record<string, unknown>[];
++  /** What the agent says after the card. */
++  after?: string;
++  /** The server's answer to Save; it stays away when left out, so the card reads Saving. */
++  refuse?: { status: number; code: string; message: string };
++}
++
++const NOW_MS = AE_SECRET_SAMPLE_ASKED_AT * 1000;
++
++/** The end of a chat: the agent's words, the card, and the dock over the composer. */
++function Frame({ requests, after, refuse }: FrameProps) {
++  const [real] = useState(() => {
++    const saved = { fetch: window.fetch, now: Date.now };
++    // The story's clock starts at the time the sample was asked and runs on from there.
++    const started = saved.now();
++    Date.now = () => NOW_MS + saved.now() - started;
++    const rows = requests.map(aeSecretSample);
++    window.fetch = async (input, init) => {
++      const url = String(input instanceof Request ? input.url : input);
++      if (url.endsWith("/secret-requests")) return Response.json({ on: true, requests: rows });
++      if (url.endsWith("/save")) {
++        if (!refuse) return new Promise<Response>(() => {});
++        const { status, code, message } = refuse;
++        return Response.json({ error: { code, message } }, { status });
++      }
++      return url.includes("/v1/") ? new Response("{}", { status: 404 }) : saved.fetch(input, init);
++    };
++    useChatStore.setState({
++      conversationId: SESSION,
++      blocks: [],
++      sessionHarness: "claude-native",
++    });
++    return saved;
++  });
++  useEffect(
++    () => () => {
++      window.fetch = real.fetch;
++      Date.now = real.now;
++      useChatStore.setState({ conversationId: null, blocks: [], sessionHarness: null });
++    },
++    [real],
++  );
++  const [client] = useState(() => {
++    const made = new QueryClient();
++    const open = requests.map(aeSecretSample).filter((row) => row.state === "open");
++    // In the app the sidebar reads this list and the dock follows it.
++    made.setQueryData(
++      AE_WAITING_QUERY_KEY,
++      aeReadWaitingList({
++        items: open.map((row) =>
++          aeSecretSampleItem({ id: `secret:${String(row.id)}`, text: `Paste ${String(row.name)}` }),
++        ),
++        counts: { secret: open.length },
++        counts_by_session: { [SESSION]: open.length },
++        counts_by_family: { [SESSION]: open.length },
++      }),
++    );
++    return made;
++  });
++  return (
++    <QueryClientProvider client={client}>
++      <MemoryRouter>
++        <div className="-mx-2 flex flex-col gap-3.5 text-sm" data-testid="ae-secret-story">
++          <p>
++            SmartLead turned off the old API key, so the health, pipeline and response sync
++            workflows all fail. They need the new key from SmartLead: Settings, then API Key.
++          </p>
++          <AeSecretCards sessionId={SESSION} />
++          {after && <p>{after}</p>}
++          <div className="pt-1">
++            <ComposerWorkspaceBar data-testid="composer-workspace-controls">
++              <span className="flex-1" />
++              <AeActionDock sessionId={SESSION} />
++            </ComposerWorkspaceBar>
++            <textarea
++              aria-label="Composer"
++              placeholder="Send a follow-up"
++              className="relative block h-20 w-full rounded-2xl border border-border bg-card px-3 pt-3 text-sm"
++            />
++          </div>
++        </div>
++      </MemoryRouter>
++    </QueryClientProvider>
++  );
++}
++
++const ended = (state: string) => [{ state, ended_at: NOW_MS / 1000 }];
++
++const meta = { title: "AE/Secret request", component: Frame } satisfies Meta<typeof Frame>;
++
++export default meta;
++type Story = StoryObj<typeof meta>;
++
++/** Paste some words, then press Replace twice: the red second tap, then Saving. */
++export const Replacing: Story = { args: { requests: [{}] } };
++export const NewKey: Story = { args: { requests: [{ replaces: null }] } };
++export const Refused: Story = {
++  args: {
++    requests: [{ replaces: null }],
++    refuse: {
++      status: 422,
++      code: "value_refused",
++      message: "That looks like a private key, which is never stored this way.",
++    },
++  },
++};
++export const VaultAway: Story = {
++  args: {
++    requests: [{ replaces: null }],
++    refuse: {
++      status: 503,
++      code: "not_reachable",
++      message: "The vault could not be reached; nothing was written. Try again.",
++    },
++  },
++};
++export const Saving: Story = { args: { requests: [{ state: "saving" }] } };
++export const Stored: Story = {
++  args: {
++    requests: ended("stored"),
++    after: "The new key is stored. Starting the three workflows again now.",
++  },
++};
++export const Declined: Story = { args: { requests: ended("declined") } };
++export const Expired: Story = { args: { requests: ended("expired") } };
++export const Unknown: Story = { args: { requests: ended("unknown") } };
++export const Several: Story = {
++  args: {
++    requests: [
++      { id: "req-sample-2", name: "weather-feed-token", replaces: null, asked_at: NOW_MS / 1000 },
++      { asked_at: NOW_MS / 1000 - 600 },
++    ],
++  },
++};
++/** The longest name the vault takes, 127 characters. */
++export const LongName: Story = {
++  args: { requests: [{ name: `${"long-secret-name-".repeat(8)}x`.slice(0, 127) }] },
++};
++
++/** The waiting list's rows: this chat's own request, and another chat's. */
++export const WaitingList: Story = {
++  args: { requests: [] },
++  render: () => (
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter>
++        <AeWaitingInbox
++          items={[
++            aeSecretSampleItem(),
++            aeSecretSampleItem({
++              id: "secret:req-sample-2",
++              text: "Paste weather-feed-token",
++              session_id: "conv_other",
++              session_title: "Weather feed",
++            }),
++          ]}
++          sessionId={SESSION}
++          nowMs={NOW_MS}
++        />
++      </MemoryRouter>
++    </QueryClientProvider>
++  ),
++};
+diff --git a/web/src/components/aeSecret/AeSecretCard.test.tsx b/web/src/components/aeSecret/AeSecretCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bdc0e8754baefc576c39b71907f5a25cf673f58
+--- /dev/null
++++ b/web/src/components/aeSecret/AeSecretCard.test.tsx
+@@ -0,0 +1,486 @@
++// The vault card (omnigent-ae, 2026-12-16): its states, both save paths, and where the typed
++// value may be. The requests go through the app's real fetch helper, with only `fetch` faked.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { ComposerTextarea } from "@/components/composer/ChatComposer";
++import { useAeVoiceSnips } from "@/hooks/useAeVoiceSnips";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { useChatStore } from "@/store/chatStore";
++import { AE_SECRET_ARM_MS, AE_SECRET_DOUBLE_MS, AeSecretCards } from "./AeSecretCard";
++import {
++  AE_SECRET_SAMPLE_ID as ID,
++  AE_SECRET_SAMPLE_SESSION as CHAT,
++  AE_SECRET_SAMPLE_VALUE as VALUE,
++  aeSecretSample,
++} from "./aeSecretSample";
++
++type Reply = () => Response | Promise<Response>;
++const refuse = (status: number, code: string, message: string) => () =>
++  Response.json({ error: { code, message } }, { status });
++
++let rows: Record<string, unknown>[];
++let onSave: Reply;
++let saves: { url: string; body: Record<string, unknown> }[];
++let declines: string[];
++let client: QueryClient;
++const said: unknown[][] = [];
++
++/** The list the server answers from now on. */
++const become = (over: Record<string, unknown>) => {
++  rows = [aeSecretSample(over)];
++};
++const ended = (state: string) => ({ state, ended_at: Date.now() / 1000 });
++
++beforeEach(() => {
++  vi.useFakeTimers({ shouldAdvanceTime: true });
++  rows = [aeSecretSample()];
++  saves = [];
++  declines = [];
++  said.length = 0;
++  onSave = () => {
++    become(ended("stored"));
++    return Response.json(rows[0]);
++  };
++  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
++    const url = String(input);
++    if (url.endsWith("/secret-requests")) return Response.json({ on: true, requests: rows });
++    if (url.endsWith("/save")) {
++      saves.push({ url, body: JSON.parse(init!.body as string) });
++      return onSave();
++    }
++    if (url.endsWith("/decline")) {
++      declines.push(url);
++      become(ended("declined"));
++      return Response.json(rows[0]);
++    }
++    return new Response("{}", { status: 404 });
++  });
++  for (const level of ["log", "info", "warn", "error", "debug"] as const) {
++    vi.spyOn(console, level).mockImplementation((...args) => void said.push(args));
++  }
++  useChatStore.setState({ conversationId: CHAT, blocks: [], sessionHarness: "claude-native" });
++});
++
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++  localStorage.clear();
++  sessionStorage.clear();
++  useChatStore.setState({ conversationId: null, blocks: [], sessionHarness: null });
++});
++
++const tree = (sessionId: string) => (
++  <QueryClientProvider client={client}>
++    <AeSecretCards sessionId={sessionId} />
++  </QueryClientProvider>
++);
++async function open() {
++  client = new QueryClient();
++  const view = render(tree(CHAT));
++  await settle();
++  return view;
++}
++const settle = (ms = 20) => act(() => vi.advanceTimersByTimeAsync(ms));
++const field = () => screen.getByTestId<HTMLInputElement>("ae-secret-field");
++const type = (value = VALUE) => fireEvent.change(field(), { target: { value } });
++const button = (name: string | RegExp) => screen.getByRole("button", { name });
++const press = async (name: string | RegExp) => {
++  fireEvent.click(button(name));
++  await settle();
++};
++const REPLACE = "Replace smartlead-api-key";
++const AGAIN = "Tap again to replace";
++async function replace() {
++  await press(REPLACE);
++  await settle(AE_SECRET_DOUBLE_MS);
++  await press(AGAIN);
++}
++
++/** Everywhere a value could be left behind, except the field element itself. */
++function expectNowhere(value = VALUE) {
++  const caches = [
++    ...client
++      .getQueryCache()
++      .getAll()
++      .map((q) => [q.queryKey, q.state]),
++    ...client
++      .getMutationCache()
++      .getAll()
++      .map((m) => m.state),
++  ];
++  expect(JSON.stringify(caches)).not.toContain(value);
++  expect(JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })).not.toContain(
++    value,
++  );
++  expect(said.flat().map(String).join("\n")).not.toContain(value);
++  expect(document.documentElement.outerHTML).not.toContain(value);
++  expect(location.href).not.toContain(value);
++  expect(JSON.stringify(useChatStore.getState())).not.toContain(value);
++}
++
++describe("asking", () => {
++  it("names the agent, the key and what it replaces, with the button off while empty", async () => {
++    rows = [aeSecretSample({ reason: "See [docs](https://example.com) <b>now</b>" })];
++    await open();
++    const card = screen.getByTestId("ae-secret-card");
++    expect(card).toHaveTextContent("Claude says: See [docs](https://example.com) <b>now</b>");
++    expect(card.querySelector("a")).toBeNull();
++    expect(card).toHaveTextContent("replaces Apr 23");
++    expect(button(REPLACE)).toBeDisabled();
++    expect(field()).toHaveAttribute("type", "password");
++    expect(field()).toHaveAttribute("autocomplete", "off");
++    expect(field()).not.toHaveAttribute("name");
++    expect(field().closest("form")).toBeNull();
++    type();
++    expect(card).toHaveTextContent(`${VALUE.length} characters`);
++    expectNowhere();
++  });
++
++  it("uses the asking agent's own name", async () => {
++    useChatStore.setState({ sessionHarness: "codex-native" });
++    await open();
++    expect(screen.getByTestId("ae-secret-card")).toHaveTextContent("Codex says:");
++  });
++
++  it("draws one card each, oldest first", async () => {
++    rows = [
++      aeSecretSample({ id: "b", name: "second-key", asked_at: 200 }),
++      aeSecretSample({ id: "a", name: "first-key", asked_at: 100 }),
++    ];
++    await open();
++    const names = screen.getAllByTestId("ae-secret-card").map((c) => c.dataset.aeSecret);
++    expect(names).toEqual(["a", "b"]);
++  });
++
++  it("shows nothing to anyone but the owner", async () => {
++    vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
++    await open();
++    expect(screen.queryByTestId("ae-secret-card")).toBeNull();
++    expect(screen.queryByTestId("ae-secret-ended")).toBeNull();
++  });
++
++  it("locks while the server is saving for another tab", async () => {
++    become({ state: "saving" });
++    await open();
++    expect(button("Saving")).toBeDisabled();
++    expect(button("Not now")).toBeDisabled();
++    expect(field()).toHaveAttribute("readonly");
++  });
++});
++
++describe("saving", () => {
++  it("saves a new name with one tap", async () => {
++    become({ replaces: null });
++    await open();
++    expect(screen.getByTestId("ae-secret-card")).toHaveTextContent("new key");
++    type();
++    await press("Save to vault");
++    expect(saves).toEqual([
++      {
++        url: `/v1/ae/secret-requests/${ID}/save`,
++        body: { name: "smartlead-api-key", value: VALUE, confirm_replace: false },
++      },
++    ]);
++    expect(screen.getByTestId("ae-secret-ended")).toHaveTextContent(
++      "smartlead-api-key is in the vault. This chat never saw it.",
++    );
++    expectNowhere();
++  });
++
++  it("replaces only on a second tap, and not on a double click", async () => {
++    await open();
++    type();
++    fireEvent.click(button(REPLACE));
++    fireEvent.click(button(AGAIN));
++    await settle();
++    expect(saves).toEqual([]);
++    await settle(AE_SECRET_DOUBLE_MS);
++    await press(AGAIN);
++    expect(saves.map((s) => s.body.confirm_replace)).toEqual([true]);
++  });
++
++  it("takes the first tap back after 5 seconds, on a new value and on leaving the card", async () => {
++    await open();
++    type();
++    await press(REPLACE);
++    await settle(AE_SECRET_ARM_MS);
++    expect(button(REPLACE)).toBeEnabled();
++    await press(REPLACE);
++    type("other-words");
++    expect(button(REPLACE)).toBeEnabled();
++    await press(REPLACE);
++    fireEvent.blur(button(AGAIN), { relatedTarget: button("Not now") });
++    expect(button(AGAIN)).toBeEnabled();
++    fireEvent.blur(button(AGAIN), { relatedTarget: document.body });
++    expect(button(REPLACE)).toBeEnabled();
++    expect(saves).toEqual([]);
++  });
++
++  it("treats Enter as the button: it arms a replace, and a held key never confirms", async () => {
++    await open();
++    fireEvent.keyDown(field(), { key: "Enter" });
++    type();
++    fireEvent.keyDown(field(), { key: "Enter" });
++    expect(button(AGAIN)).toBeEnabled();
++    await settle(AE_SECRET_DOUBLE_MS);
++    fireEvent.keyDown(field(), { key: "Enter", repeat: true });
++    await settle();
++    expect(saves).toEqual([]);
++    fireEvent.keyDown(field(), { key: "Enter" });
++    await settle();
++    expect(saves).toHaveLength(1);
++  });
++
++  it("leaves the Enter that ends an input method's text alone", async () => {
++    rows = [aeSecretSample({ replaces: null })];
++    await open();
++    type();
++    // fireEvent answers false when the key was taken.
++    expect(fireEvent.keyDown(field(), { key: "Enter", isComposing: true })).toBe(true);
++    await settle();
++    expect(saves).toEqual([]);
++    fireEvent.keyDown(field(), { key: "Enter" });
++    await settle();
++    expect(saves).toHaveLength(1);
++  });
++
++  it("sends once, locked, with the id and name the card showed", async () => {
++    let finish = (_: Response) => {};
++    onSave = () =>
++      new Promise<Response>((resolve) => {
++        finish = resolve;
++      });
++    await open();
++    type();
++    become({ name: "renamed-key" });
++    await act(() => client.refetchQueries());
++    await settle();
++    await replace();
++    expect(button("Saving")).toBeDisabled();
++    expect(button("Not now")).toBeDisabled();
++    expect(field()).toHaveAttribute("readonly");
++    fireEvent.keyDown(field(), { key: "Enter" });
++    await settle();
++    expect(saves.map((s) => s.body.name)).toEqual(["smartlead-api-key"]);
++    become(ended("stored"));
++    finish(Response.json(rows[0]));
++    await settle();
++    expect(screen.queryByTestId("ae-secret-card")).toBeNull();
++  });
++
++  it("keeps the typed value when the list is read again", async () => {
++    await open();
++    type();
++    rows = [aeSecretSample({ id: "newer", name: "another-key" }), ...rows];
++    await act(() => client.refetchQueries());
++    await settle();
++    const mine = screen
++      .getAllByTestId("ae-secret-card")
++      .find((c) => c.dataset.aeSecret === ID)!
++      .querySelector("input")!;
++    expect(mine.value).toBe(VALUE);
++  });
++});
++
++describe("a failed save", () => {
++  it.each([
++    [400, "bad_request", false],
++    [403, "forbidden", false],
++    [404, "not_found", false],
++    [409, "not_open", false],
++    [409, "name_mismatch", false],
++    [409, "soft_deleted", false],
++    [409, "confirm_replace", true],
++    [409, "changed", true],
++    [413, "too_large", false],
++    [422, "value_refused", false],
++    [422, "too_long", false],
++    [422, "invalid", false],
++    [502, "refused", false],
++    [503, "not_reachable", true],
++    [504, "unknown", false],
++  ])("%i %s says why under the field, value kept: %s", async (status, code, kept) => {
++    onSave = refuse(status, code, "Words from the server.");
++    await open();
++    type();
++    await replace();
++    const alert = screen.getByRole("alert");
++    expect(alert).toHaveTextContent("Words from the server.");
++    expect(field().getAttribute("aria-describedby")).toContain(alert.id);
++    expect(field()).toHaveAttribute("aria-invalid", "true");
++    expect(field().value).toBe(kept ? VALUE : "");
++    expect(button(REPLACE).matches(":disabled")).toBe(!kept);
++    expectNowhere();
++  });
++
++  it("asks for the second tap again after `changed`, with the new date", async () => {
++    onSave = () => {
++      become({ replaces: { updated_at: new Date(2026, 4, 2, 9).getTime() / 1000 } });
++      return refuse(409, "changed", "It changed.")();
++    };
++    await open();
++    type();
++    await replace();
++    expect(screen.getByTestId("ae-secret-card")).toHaveTextContent("replaces May 2");
++    expect(button(REPLACE)).toBeEnabled();
++    expect(saves).toHaveLength(1);
++  });
++
++  it("turns a new name into a replace after `confirm_replace`", async () => {
++    become({ replaces: null });
++    onSave = refuse(409, "confirm_replace", "That name is taken.");
++    await open();
++    type();
++    await press("Save to vault");
++    await replace();
++    expect(saves.map((s) => s.body.confirm_replace)).toEqual([false, true]);
++  });
++
++  it.each([
++    ["no answer", () => Promise.reject(new TypeError("Failed to fetch"))],
++    ["a proxy's page", () => new Response("<html>", { status: 502 })],
++  ] as [string, Reply][])("never sends again by itself after %s", async (_, reply) => {
++    onSave = reply;
++    await open();
++    type();
++    await replace();
++    expect(screen.getByRole("alert")).toHaveTextContent("still open");
++    expect(field().value).toBe(VALUE);
++    await settle(60_000);
++    expect(saves).toHaveLength(1);
++    expectNowhere();
++  });
++
++  it("shows the state the server reports after a lost connection", async () => {
++    onSave = () => {
++      become(ended("unknown"));
++      return Promise.reject(new TypeError("Failed to fetch"));
++    };
++    await open();
++    type();
++    await replace();
++    expect(screen.getByTestId("ae-secret-ended")).toHaveTextContent(
++      "Not sure smartlead-api-key was stored. Check the vault before asking again.",
++    );
++  });
++});
++
++describe("the value goes away", () => {
++  it("on Not now, which declines", async () => {
++    await open();
++    type();
++    const el = field();
++    await press("Not now");
++    expect(el.value).toBe("");
++    expect(declines).toEqual([`/v1/ae/secret-requests/${ID}/decline`]);
++    expect(screen.getByTestId("ae-secret-ended")).toHaveTextContent("smartlead-api-key: not now.");
++  });
++
++  it("on unmount and when the chat changes", async () => {
++    const view = await open();
++    type();
++    const first = field();
++    view.rerender(tree("conv_other"));
++    await settle();
++    expect(first.value).toBe("");
++    expect(field()).not.toBe(first);
++    type();
++    const second = field();
++    view.unmount();
++    expect(second.value).toBe("");
++  });
++
++  it.each([
++    ["saving", null],
++    ["stored", " is in the vault"],
++    ["declined", ": not now."],
++    ["expired", ": the request expired after a day."],
++    ["unknown", " was stored. Check the vault"],
++  ])("when the request becomes %s elsewhere", async (state, words) => {
++    await open();
++    type();
++    const el = field();
++    become(words ? ended(state) : { state });
++    await act(() => client.refetchQueries());
++    await settle();
++    expect(el.value).toBe("");
++    if (words) expect(screen.getByTestId("ae-secret-ended")).toHaveTextContent(words);
++  });
++});
++
++it("drops the ended row once the chat holds its posted line", async () => {
++  become(ended("stored"));
++  await open();
++  expect(screen.getByTestId("ae-secret-ended")).toBeInTheDocument();
++  const text = `Secret request result (${ID}): stored. smartlead-api-key is in the vault; read it.`;
++  act(() =>
++    useChatStore.setState({
++      blocks: [
++        {
++          type: "user_message",
++          ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "u", itemId: "u" },
++          content: [{ type: "input_text", text }],
++        },
++      ],
++    }),
++  );
++  expect(screen.queryByTestId("ae-secret-ended")).toBeNull();
++});
++
++it("keeps a pasted key out of the composer and its page-wide paste handler", async () => {
++  const addFiles = vi.fn();
++  const setValue = vi.fn();
++  renderHook(() =>
++    useAeVoiceSnips({
++      chatId: CHAT,
++      voiceOn: true,
++      phase: "listening",
++      cardActive: false,
++      files: [],
++      addFiles,
++      value: "",
++      setValue,
++      submit: vi.fn(),
++      canSend: true,
++    }),
++  );
++  const onWindow = vi.fn();
++  window.addEventListener("paste", onWindow);
++  client = new QueryClient();
++  render(
++    <>
++      {tree(CHAT)}
++      <ComposerTextarea aria-label="Composer" />
++    </>,
++  );
++  await settle();
++  field().focus();
++  const image = new File(["x"], "key.png", { type: "image/png" });
++  const clipboardData = {
++    files: [image],
++    items: [{ kind: "file", type: "image/png", getAsFile: () => image }],
++    getData: () => VALUE,
++  };
++  const allowed = fireEvent.paste(field(), { clipboardData });
++  type();
++  expect(allowed).toBe(true); // the browser's own paste into the field goes ahead
++  expect(field().value).toBe(VALUE);
++  expect(field()).toHaveFocus();
++  expect(onWindow).not.toHaveBeenCalled();
++  expect(addFiles).not.toHaveBeenCalled();
++  expect(setValue).not.toHaveBeenCalled();
++  expect(screen.getByLabelText<HTMLTextAreaElement>("Composer").value).toBe("");
++  window.removeEventListener("paste", onWindow);
++});
++
++it("reads the waiting list again after a save", async () => {
++  await open();
++  const spy = vi.spyOn(client, "invalidateQueries");
++  type();
++  await replace();
++  expect(spy).toHaveBeenCalledWith({ queryKey: AE_WAITING_QUERY_KEY });
++});
+diff --git a/web/src/components/aeSecret/AeSecretCard.tsx b/web/src/components/aeSecret/AeSecretCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..20b46dc3939933a4f28325100af744b70fc19f4b
+--- /dev/null
++++ b/web/src/components/aeSecret/AeSecretCard.tsx
+@@ -0,0 +1,374 @@
++// The vault card in the chat (omnigent-ae, 2026-12-16): the owner pastes a key an agent asked
++// for and it goes to the vault in one request. The typed value is only ever in the input element
++// itself: the field is uncontrolled, so React keeps no copy and writes no `value` attribute, and
++// this component's state holds just its length. Rules in AeSecret.css.
++
++import { QueryClientContext, useQueryClient } from "@tanstack/react-query";
++import {
++  useCallback,
++  useContext,
++  useEffect,
++  useId,
++  useLayoutEffect,
++  useRef,
++  useState,
++} from "react";
++import { aeAgentLabel } from "@/components/aeSessionContext";
++import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
++import { AE_ICON_CHECK } from "@/lib/aePrIcons";
++import { aeClock } from "@/lib/aeProgress";
++import {
++  AE_ICON_INFO,
++  AE_ICON_KEY,
++  AE_ICON_LOCK,
++  AE_SECRET_ENDED,
++  type AeSecretEnded,
++  type AeSecretRequest,
++  aeIsSecretResultOf,
++  aeSecretCardMounted,
++  aeSecretDay,
++  aeSecretJustEnded,
++  aeSecretOpen,
++  declineAeSecret,
++  reloadAeSecretRequests,
++  saveAeSecret,
++  useAeSecretRequests,
++} from "@/lib/aeSecretRequest";
++import { AeTablerSvg } from "@/lib/aeTablerIcon";
++import { isImeCompositionKeyEvent } from "@/lib/ime";
++import { ApiError } from "@/lib/sessionsApi";
++import { useChatStore } from "@/store/chatStore";
++import "./AeSecret.css";
++
++/** How long the red "Tap again" stands before it goes back. */
++export const AE_SECRET_ARM_MS = 5_000;
++/** A second press sooner than this is the same double click, not a second decision. */
++export const AE_SECRET_DOUBLE_MS = 350;
++
++/** Failures after which the typed key is still the right one to send. */
++const KEEPS_VALUE = new Set(["confirm_replace", "changed", "not_reachable"]);
++const LOST = "The connection was lost. Not sure it was stored.";
++const LOST_OPEN =
++  "The connection was lost and this request is still open. Check the key, then save it again.";
++
++/** "Claude" for every Claude harness, else the agent's own name. */
++function agentName(harness: string | null): string {
++  const label = aeAgentLabel(harness);
++  return label?.startsWith("Claude ") ? "Claude" : (label ?? "The agent");
++}
++
++function Tile({ who, what }: { who: string; what: string }) {
++  return (
++    <div className="ae-secret-tile">
++      <b>{who}</b>
++      <span>{what}</span>
++    </div>
++  );
++}
++
++export function AeSecretCard({
++  request,
++  sessionId,
++}: {
++  request: AeSecretRequest;
++  sessionId: string;
++}) {
++  const queryClient = useQueryClient();
++  const agent = agentName(useChatStore((s) => s.sessionHarness));
++  // What the card showed is what it sends, whatever a newer list says.
++  const [{ id, name }] = useState(request);
++  const titleId = useId();
++  const noteId = useId();
++  const errorId = useId();
++  const field = useRef<HTMLInputElement>(null);
++  const [length, setLength] = useState(0);
++  const [busy, setBusy] = useState<"save" | "decline" | null>(null);
++  /** Set in the same tick as the press, so a second one cannot send before the next render. */
++  const sending = useRef(false);
++  const [error, setError] = useState<string | null>(null);
++  /** The server said the name is taken, even if the list does not say so yet. */
++  const [taken, setTaken] = useState(false);
++  const [armed, setArmed] = useState(false);
++  const armedAt = useRef(0);
++
++  const replacing = taken || request.replaces !== null;
++  const saved = request.replaces?.updatedAt ?? null;
++  const locked = busy !== null || request.state === "saving";
++  const saving = busy === "save" || request.state === "saving";
++
++  const clear = useCallback(() => {
++    if (field.current) field.current.value = "";
++    setLength(0);
++    setArmed(false);
++  }, []);
++
++  // The element can outlive the card in a detached tree, so it is emptied as the card goes.
++  useLayoutEffect(() => {
++    const el = field.current;
++    return () => {
++      if (el) el.value = "";
++    };
++  }, []);
++  useEffect(() => aeSecretCardMounted(id), [id]);
++
++  // Someone else's save, or the server's own: what is typed here has no request to go to.
++  useEffect(() => {
++    if (!busy && request.state !== "open") clear();
++  }, [busy, request.state, clear]);
++
++  useEffect(() => {
++    if (!armed) return;
++    const timer = window.setTimeout(() => setArmed(false), AE_SECRET_ARM_MS);
++    return () => window.clearTimeout(timer);
++  }, [armed]);
++  // The first tap was about the key that stood there then.
++  useEffect(() => setArmed(false), [saved, replacing]);
++
++  const save = async () => {
++    const value = field.current?.value ?? "";
++    sending.current = true;
++    setBusy("save");
++    setError(null);
++    setArmed(false);
++    let failed: unknown = null;
++    try {
++      await saveAeSecret({ id, name }, value, replacing);
++    } catch (caught) {
++      failed = caught ?? true;
++    }
++    const code = failed instanceof ApiError ? failed.code : null;
++    // No answer, or a proxy's error page instead of one: the key may or may not have arrived.
++    const lost = failed !== null && !code && !(failed instanceof ApiError && failed.status < 500);
++    if (!lost && !(code && KEEPS_VALUE.has(code))) clear();
++    if (code === "confirm_replace") setTaken(true);
++    if (failed) setError(lost ? LOST : (failed as ApiError).message);
++    const list = await reloadAeSecretRequests(queryClient, sessionId);
++    if (lost && list?.find((r) => r.id === id)?.state === "open") setError(LOST_OPEN);
++    sending.current = false;
++    setBusy(null);
++    if (failed) field.current?.focus();
++  };
++
++  const press = () => {
++    if (sending.current || locked || !field.current?.value) return;
++    if (!replacing) return void save();
++    if (!armed) {
++      armedAt.current = Date.now();
++      setArmed(true);
++    } else if (Date.now() - armedAt.current >= AE_SECRET_DOUBLE_MS) void save();
++  };
++
++  const decline = async () => {
++    if (sending.current || locked) return;
++    sending.current = true;
++    clear();
++    setBusy("decline");
++    setError(null);
++    try {
++      await declineAeSecret(id);
++    } catch (caught) {
++      setError(
++        caught instanceof ApiError
++          ? caught.message
++          : "The connection was lost. Not sure the request was closed.",
++      );
++    }
++    await reloadAeSecretRequests(queryClient, sessionId);
++    sending.current = false;
++    setBusy(null);
++  };
++
++  return (
++    <div className="ae-secret-box">
++      <section
++        className="ae-secret"
++        aria-labelledby={titleId}
++        tabIndex={-1}
++        data-ae-secret={id}
++        data-state={request.state}
++        data-testid="ae-secret-card"
++        onBlur={(event) => {
++          if (!event.currentTarget.contains(event.relatedTarget)) setArmed(false);
++        }}
++      >
++        <div className="ae-secret-bar">
++          <AeTablerSvg node={AE_ICON_KEY} />
++          <span>Key for the vault</span>
++          <span className="ae-secret-when">asked {aeClock(request.askedAt)}</span>
++        </div>
++        <div className="ae-secret-in">
++          <h3 id={titleId}>
++            <span className="sr-only">Key for the vault: </span>
++            <code>{name}</code>
++          </h3>
++          {request.reason && (
++            <p className="ae-secret-why">
++              <b>{agent} says:</b> {request.reason}
++            </p>
++          )}
++          <div className="ae-secret-path">
++            <Tile who="You" what="paste it once" />
++            <AeTablerSvg node={AE_ICON_CHEVRON_RIGHT} />
++            <Tile
++              who="Vault"
++              what={
++                !replacing
++                  ? "new key"
++                  : saved === null
++                    ? "replaces the saved key"
++                    : `replaces ${aeSecretDay(saved)}`
++              }
++            />
++            <AeTablerSvg node={AE_ICON_CHEVRON_RIGHT} />
++            <Tile who="Every agent" what="can use it" />
++          </div>
++          <div className="flex flex-col gap-1.5">
++            <label className="ae-secret-field" data-locked={locked ? "" : undefined}>
++              <AeTablerSvg node={AE_ICON_LOCK} />
++              <input
++                ref={field}
++                type="password"
++                placeholder="Paste the key here"
++                aria-label={`Key for ${name}`}
++                aria-describedby={error ? `${errorId} ${noteId}` : noteId}
++                aria-invalid={error ? true : undefined}
++                readOnly={locked}
++                // Off for the browser; the rest are the opt-outs 1Password, LastPass, Bitwarden,
++                // Dashlane and Proton Pass read. No form and no `name`, so nothing is submitted.
++                autoComplete="off"
++                autoCapitalize="none"
++                autoCorrect="off"
++                spellCheck={false}
++                data-1p-ignore=""
++                data-lpignore="true"
++                data-bwignore=""
++                data-form-type="other"
++                data-protonpass-ignore="true"
++                onChange={(event) => {
++                  setLength(event.target.value.length);
++                  setArmed(false);
++                  setError(null);
++                }}
++                // The page's own paste and drop handlers fill the composer; this one stays here.
++                onPaste={(event) => event.stopPropagation()}
++                onDrop={(event) => event.stopPropagation()}
++                onKeyDown={(event) => {
++                  // While an input method is composing, Enter only accepts its text.
++                  if (event.key !== "Enter" || isImeCompositionKeyEvent(event)) return;
++                  event.preventDefault();
++                  event.stopPropagation();
++                  if (!event.repeat) press();
++                }}
++                data-testid="ae-secret-field"
++              />
++              {length > 0 && (
++                <em>
++                  {length} {length === 1 ? "character" : "characters"}
++                </em>
++              )}
++            </label>
++            {error && (
++              <p id={errorId} role="alert" className="ae-secret-error">
++                {error}
++              </p>
++            )}
++          </div>
++          <p id={noteId} className="ae-secret-note">
++            <AeTablerSvg node={AE_ICON_INFO} />
++            <span>This chat never sees it. Never paste an owner or admin key.</span>
++          </p>
++          <div className="ae-secret-buttons">
++            <button
++              type="button"
++              className="ae-secret-go"
++              data-armed={armed ? "" : undefined}
++              disabled={locked || length === 0}
++              onClick={press}
++            >
++              {saving
++                ? "Saving"
++                : armed
++                  ? "Tap again to replace"
++                  : replacing
++                    ? `Replace ${name}`
++                    : "Save to vault"}
++            </button>
++            <button
++              type="button"
++              className="ae-secret-no"
++              disabled={locked}
++              onClick={() => void decline()}
++            >
++              Not now
++            </button>
++          </div>
++          <span role="status" className="sr-only">
++            {armed ? `Press again to replace ${name}.` : saving ? `Saving ${name}.` : ""}
++          </span>
++        </div>
++      </section>
++    </div>
++  );
++}
++
++/** How a request ended, as one quiet row. */
++export function AeSecretEndedRow({ name, state }: { name: string; state: AeSecretEnded }) {
++  const words = AE_SECRET_ENDED[state];
++  return (
++    <div className="ae-secret-ended" data-testid="ae-secret-ended" data-state={state}>
++      <AeTablerSvg node={state === "stored" ? AE_ICON_CHECK : AE_ICON_KEY} />
++      <span>
++        {words.before}
++        <b>{name}</b>
++        {words.after}
++      </span>
++    </div>
++  );
++}
++
++function Cards({ sessionId }: { sessionId: string }) {
++  const requests = useAeSecretRequests(sessionId);
++  // The ids whose posted line the chat already holds, as one string so streaming does not redraw.
++  const told = useChatStore((s) =>
++    requests
++      .filter(
++        (r) =>
++          !aeSecretOpen(r) &&
++          s.blocks.some(
++            (b) =>
++              b.type === "user_message" &&
++              b.content.some((c) => c.type === "input_text" && aeIsSecretResultOf(c.text, r.id)),
++          ),
++      )
++      .map((r) => r.id)
++      .join(" "),
++  ).split(" ");
++  const shown = requests
++    .filter((r) => aeSecretOpen(r) || (aeSecretJustEnded(r) && !told.includes(r.id)))
++    .sort((a, b) => a.askedAt - b.askedAt);
++  const newest = shown.findLast(aeSecretOpen);
++  return (
++    <>
++      <span role="status" className="sr-only">
++        {newest ? `A key is asked for: ${newest.name}` : ""}
++      </span>
++      {shown.map((r) =>
++        aeSecretOpen(r) ? (
++          <AeSecretCard key={r.id} request={r} sessionId={sessionId} />
++        ) : (
++          <AeSecretEndedRow key={r.id} name={r.name} state={r.state as AeSecretEnded} />
++        ),
++      )}
++    </>
++  );
++}
++
++/**
++ * A chat's requests, below the windowed transcript: a row that scrolls out of that list is
++ * unmounted, and a half-typed key would go with it.
++ */
++export function AeSecretCards({ sessionId }: { sessionId: string | null | undefined }) {
++  const client = useContext(QueryClientContext);
++  // The key empties every field when the chat changes.
++  return client && sessionId ? <Cards key={sessionId} sessionId={sessionId} /> : null;
++}
+diff --git a/web/src/components/aeSecret/aeSecretSample.ts b/web/src/components/aeSecret/aeSecretSample.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..63907a08649ee53fac07675322f9dbcfc0ea3a37
+--- /dev/null
++++ b/web/src/components/aeSecret/aeSecretSample.ts
+@@ -0,0 +1,40 @@
++// Made-up secret requests for the story and the tests. No value here is, or looks like, a key.
++
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++export const AE_SECRET_SAMPLE_SESSION = "conv_secret_sample";
++export const AE_SECRET_SAMPLE_ID = "req-sample-1";
++/** Apr 23 and Dec 16 2026, 4:52 PM, in the reader's own time zone. */
++const SAVED_AT = new Date(2026, 3, 23, 9, 0).getTime() / 1000;
++export const AE_SECRET_SAMPLE_ASKED_AT = new Date(2026, 11, 16, 16, 52).getTime() / 1000;
++export const AE_SECRET_SAMPLE_VALUE = "not-a-real-key-only-words-for-a-test";
++
++/** One wire row: a key that replaces the one saved on Apr 23. */
++export function aeSecretSample(over: Record<string, unknown> = {}): Record<string, unknown> {
++  return {
++    id: AE_SECRET_SAMPLE_ID,
++    name: "smartlead-api-key",
++    reason: "SmartLead turned off the old key, so three workflows fail.",
++    state: "open",
++    replaces: { updated_at: SAVED_AT },
++    asked_at: AE_SECRET_SAMPLE_ASKED_AT,
++    ended_at: null,
++    error: null,
++    ...over,
++  };
++}
++
++export function aeSecretSampleItem(over: Partial<AeWaitingItem> = {}): AeWaitingItem {
++  return {
++    id: `secret:${AE_SECRET_SAMPLE_ID}`,
++    kind: "secret",
++    text: "Paste smartlead-api-key",
++    choices: [],
++    choice_details: [],
++    session_id: AE_SECRET_SAMPLE_SESSION,
++    session_title: "Outbound issue 2288",
++    asked_at: AE_SECRET_SAMPLE_ASKED_AT,
++    url: `/c/${AE_SECRET_SAMPLE_SESSION}`,
++    ...over,
++  } as AeWaitingItem;
++}
+diff --git a/web/src/components/chat/Transcript.secret.test.tsx b/web/src/components/chat/Transcript.secret.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8a9e5a6dc91c0895578a1436bdb500ec1eb0fbf
+--- /dev/null
++++ b/web/src/components/chat/Transcript.secret.test.tsx
+@@ -0,0 +1,105 @@
++// The vault card and its posted line, through the real transcript (omnigent-ae, 2026-12-16).
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, expect, it } from "vitest";
++import { aeSecretSample, aeSecretSampleItem } from "@/components/aeSecret/aeSecretSample";
++import { TooltipProvider } from "@/components/ui/tooltip";
++import { aeOpenSecretCard, aeSecretRequestOf, aeSecretRequestsKey } from "@/lib/aeSecretRequest";
++import type { MessageContentBlock, UserMessageBlock } from "@/lib/blocks";
++import { FileViewerContext } from "@/shell/FileViewerContext";
++import { useChatStore } from "@/store/chatStore";
++import { BubbleView } from "./chatBubbleParts";
++import { Transcript } from "./Transcript";
++
++afterEach(() => {
++  cleanup();
++  useChatStore.setState({ conversationId: null, blocks: [] });
++});
++
++const CHAT = "conv_secret";
++const LINE =
++  "Secret request result (req-sample-1): stored. some-key is in the vault; read it with the usual vault command.";
++
++function client() {
++  const made = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
++  made.setQueryData(aeSecretRequestsKey(CHAT), [aeSecretRequestOf(aeSecretSample())]);
++  return made;
++}
++
++it("puts the card in the chat and takes the jump a list asked for", () => {
++  aeOpenSecretCard(aeSecretSampleItem());
++  const said: UserMessageBlock = {
++    type: "user_message",
++    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "u1", itemId: "u1" },
++    content: [{ type: "input_text", text: "Protect the main branch" }],
++  };
++  useChatStore.setState({ conversationId: CHAT, blocks: [said] });
++  render(
++    <QueryClientProvider client={client()}>
++      <TooltipProvider>
++        <MemoryRouter>
++          <Transcript
++            hostId={null}
++            setConversationEl={() => {}}
++            containerEl={null}
++            scroller={null}
++            setScroller={() => {}}
++            sendScrollNonce={0}
++            hasMoreHistory={false}
++            loadingMoreHistory={false}
++            isMobileViewport
++            showsWorking={false}
++            agentsError={null}
++            sandboxLaunching={false}
++            spacerMeasureRef={{ current: null }}
++          />
++        </MemoryRouter>
++      </TooltipProvider>
++    </QueryClientProvider>,
++  );
++  const card = screen.getByTestId("ae-secret-card");
++  expect(card.closest(".chat-conversation-content")).not.toBeNull();
++  expect(card).toHaveFocus();
++});
++
++const VIEWER = {
++  openFile: () => {},
++  openGithubTab: () => {},
++  isChangedPath: () => false,
++  conversationId: undefined,
++  workspaceRoot: null,
++  workspaceHome: null,
++};
++
++function bubble(text: string, extra: MessageContentBlock[] = []) {
++  useChatStore.setState({ conversationId: CHAT });
++  render(
++    <QueryClientProvider client={client()}>
++      <TooltipProvider>
++        <FileViewerContext.Provider value={VIEWER}>
++          <BubbleView
++            bubble={{
++              kind: "user",
++              itemId: "u1",
++              content: [{ type: "input_text", text }, ...extra],
++            }}
++          />
++        </FileViewerContext.Provider>
++      </TooltipProvider>
++    </QueryClientProvider>,
++  );
++}
++
++it("draws the posted line as the quiet row, not as something the owner typed", () => {
++  bubble(LINE);
++  expect(screen.getByTestId("ae-secret-ended")).toHaveTextContent("some-key is in the vault.");
++  expect(screen.queryByTestId("message-bubble")).toBeNull();
++});
++
++it("leaves a line with more words after it an ordinary message", () => {
++  bubble(`${LINE}\nNow use it.`);
++  expect(screen.getByTestId("message-bubble")).toBeInTheDocument();
++  expect(screen.queryByTestId("ae-secret-ended")).toBeNull();
++});
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 86951ae57089c295dcc4581e342cf461308af89a..87a48c95db64a1df222db42f32d8b7548ecb5fa7 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -12,6 +12,7 @@ import {
+ import { Message, MessageContent } from "@/components/ai-elements/message";
+ import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+ import { aePendingCodexQuestions } from "./aeCodexQuestions";
++import { AeSecretCards } from "@/components/aeSecret/AeSecretCard";
+ import { AeSessionActivityLine } from "@/components/AeSessionActivity";
+ import { CodexQuestionCard } from "./CodexQuestionCard";
+ import { cn } from "@/lib/utils";
+@@ -441,6 +442,7 @@ function TranscriptImpl({
+                       </MessageContent>
+                     </Message>
+                   ))}
++                <AeSecretCards sessionId={display.conversationId} />
+                 {/* Status line: working, quiet, waiting, or paused for a schedule. */}
+                 <AeSessionActivityLine showsWorking={showWorkingIndicator} />
+                 {/* Managed-sandbox stage cue; only when Working is absent. */}
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index ab2426a9eff6f0d414d361cf1484709fc2736bd1..ebde96a931b63d3adaadcb0551ec046f2a8e4bfc 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -51,7 +51,9 @@ import { SystemMessageView } from "@/components/blocks/SystemMessage";
+ import { AeLeadNoteView } from "@/components/blocks/AeLeadNote";
+ import { SubagentActivityMessage } from "@/components/blocks/SubagentActivityMessage";
+ import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
++import { AeSecretEndedRow } from "@/components/aeSecret/AeSecretCard";
+ import { parseAeLeadNote } from "@/lib/aeLeadNote";
++import { parseAeSecretResult } from "@/lib/aeSecretRequest";
+ import { Button } from "@/components/ui/button";
+ import { BrandLogo } from "@/components/BrandLogo";
+ import { cn } from "@/lib/utils";
+@@ -750,10 +752,11 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+     // Server notes carry no author in most sessions, but Claude-native sessions stamp every user
+     // item with the owner. So a note also shows as a row when its author is the viewer; a message
+     // attributed to another participant stays a normal bubble.
+-    const leadNote =
+-      isShellCommand || (bubble.createdBy !== undefined && bubble.createdBy !== viewerId)
+-        ? null
+-        : parseAeLeadNote(text);
++    const fromServer =
++      !isShellCommand && (bubble.createdBy === undefined || bubble.createdBy === viewerId);
++    const secret = fromServer ? parseAeSecretResult(text) : null;
++    if (secret) return <AeSecretEndedRow name={secret.name} state={secret.state} />;
++    const leadNote = fromServer ? parseAeLeadNote(text) : null;
+     if (leadNote) return <AeLeadNoteView items={leadNote} />;
+   }
+   // Badge OTHER contributors' messages only (never your own).
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+index aa106394c3a60917eea7297c5192a479a3dff8dc..9dd114dda9be33ad13f07cc7c00b33a85ad188e5 100644
+--- a/web/src/lib/aeOneList.test.ts
++++ b/web/src/lib/aeOneList.test.ts
+@@ -89,6 +89,7 @@ describe("W6: the track line names counts and what it waits on (vote 3A)", () =>
+ 
+   it("says 1 overdue · after your vote", () => {
+     expect(aeTrackWaitLine(plan({}), aeWaitWord("vote"))).toBe("1 overdue · after your vote");
++    expect(aeTrackWaitLine(plan({}), aeWaitWord("secret"))).toBe("1 overdue · after your key");
+     expect(aeTrackWaitLine(plan({ overdue: 0 }), aeWaitWord("merge"))).toBe("after your merge");
+     expect(aeTrackWaitLine(plan({ overdue: 2, behindYou: 0 }), "vote")).toBe("2 overdue");
+   });
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 3b9ac36b98ad690ca6b04f558fdf4c444744970f..4e5cc1e0cb9d1a158015c1eda9b54b421eb2aab9 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -209,6 +209,8 @@ export function aeWaitWord(kind: string | null | undefined): string {
+     case "stopped":
+     case "stuck":
+       return "restart";
++    case "secret":
++      return "key";
+     default:
+       return "answer";
+   }
+diff --git a/web/src/lib/aeSecretRequest.test.ts b/web/src/lib/aeSecretRequest.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..61937f266e450916b5fcf035b2ede12f409d0e80
+--- /dev/null
++++ b/web/src/lib/aeSecretRequest.test.ts
+@@ -0,0 +1,38 @@
++import { describe, expect, it } from "vitest";
++import { aeSecretSample } from "@/components/aeSecret/aeSecretSample";
++import { aeSecretDay, aeSecretRequestOf, parseAeSecretResult } from "@/lib/aeSecretRequest";
++
++const line = (words: string) => `Secret request result (req_1-a): ${words}`;
++
++describe("parseAeSecretResult", () => {
++  // The four lines `secret_request.py` result_text writes.
++  it.each([
++    ["stored", "stored. some-key is in the vault; read it with the usual vault command."],
++    ["declined", "declined. some-key was not stored. Do not ask again unless the owner says so."],
++    ["expired", "expired. some-key was not stored; nobody saved it in 24 hours."],
++    ["unknown", "unknown. Not sure some-key was stored; check the vault before asking again."],
++  ])("reads the %s line", (state, words) => {
++    expect(parseAeSecretResult(line(words))).toEqual({ id: "req_1-a", name: "some-key", state });
++  });
++
++  it.each([
++    "Secret request result please",
++    line("stored. some key is in the vault; read it."),
++    `${line("stored. some-key is in the vault; read it.")}\nNow delete it.`,
++    `Hi. ${line("stored. some-key is in the vault; read it.")}`,
++  ])("leaves %j an ordinary message", (text) => {
++    expect(parseAeSecretResult(text)).toBeNull();
++  });
++});
++
++it("drops a row with an unknown state or no name", () => {
++  expect(aeSecretRequestOf(aeSecretSample())?.state).toBe("open");
++  expect(aeSecretRequestOf(aeSecretSample({ state: "later" }))).toBeNull();
++  expect(aeSecretRequestOf(aeSecretSample({ name: "" }))).toBeNull();
++});
++
++it("gives the year of a key saved in another one", () => {
++  const day = new Date(2025, 3, 23, 12).getTime() / 1000;
++  expect(aeSecretDay(day, new Date(2025, 11, 1))).not.toContain("2025");
++  expect(aeSecretDay(day, new Date(2026, 11, 1))).toContain("2025");
++});
+diff --git a/web/src/lib/aeSecretRequest.ts b/web/src/lib/aeSecretRequest.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bac4fdf276c5b0fc5d7a499deebdbf7cc8ffe619
+--- /dev/null
++++ b/web/src/lib/aeSecretRequest.ts
+@@ -0,0 +1,254 @@
++// Secret requests (omnigent-ae, 2026-12-16), the page's side. An agent asks for a key by name;
++// the chat's owner pastes it into the card and it goes to the vault in one request. The value is
++// an argument of `saveAeSecret` and nothing else here: never a query key, a cache entry, a
++// mutation (React Query keeps a mutation's variables), an error or a log line.
++
++import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useRef } from "react";
++import { aeJumpToCard } from "@/lib/aeJumpToCard";
++import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
++import { type AeWaitingItem, useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { authenticatedFetch } from "@/lib/identity";
++import { apiErrorFromResponse } from "@/lib/sessionsApi";
++
++const OPEN_STATES = ["open", "saving"] as const;
++const ENDED_STATES = ["stored", "declined", "expired", "unknown"] as const;
++
++export type AeSecretEnded = (typeof ENDED_STATES)[number];
++export type AeSecretState = (typeof OPEN_STATES)[number] | AeSecretEnded;
++
++export interface AeSecretRequest {
++  id: string;
++  name: string;
++  /** The agent's own words, drawn as text only; may be empty. */
++  reason: string;
++  state: AeSecretState;
++  /** The saved key this one replaces, or null for a new name. Epoch seconds. */
++  replaces: { updatedAt: number | null } | null;
++  askedAt: number;
++  endedAt: number | null;
++}
++
++/** How often a chat with an open request is read again. */
++export const AE_SECRET_POLL_MS = 5_000;
++/** How long an ended request stays at the end of the chat when its posted line is not there yet. */
++const TELL_MS = 10 * 60_000;
++/** The waiting list's kind, and its item id's prefix. */
++const WAITING_PREFIX = "secret:";
++
++export const AE_ICON_KEY: AeTablerIconNode = [
++  ["path", { d: "M4 15a4 4 0 1 0 8 0a4 4 0 1 0 -8 0" }],
++  ["path", { d: "M11 12l8 -8" }],
++  ["path", { d: "M16 7l3 3" }],
++];
++export const AE_ICON_LOCK: AeTablerIconNode = [
++  ["path", { d: "M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-5a2 2 0 0 1 2 -2" }],
++  ["path", { d: "M8 11v-3a4 4 0 0 1 8 0v3" }],
++];
++export const AE_ICON_INFO: AeTablerIconNode = [
++  ["path", { d: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" }],
++  ["path", { d: "M12 8v.01" }],
++  ["path", { d: "M12 11v5" }],
++];
++
++const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
++
++/** One wire record, or null when a field has the wrong shape or the state is unknown. */
++export function aeSecretRequestOf(raw: unknown): AeSecretRequest | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const r = raw as Record<string, unknown>;
++  const state = [...OPEN_STATES, ...ENDED_STATES].find((s) => s === r.state);
++  if (typeof r.id !== "string" || !r.id || typeof r.name !== "string" || !r.name) return null;
++  if (!state || !isTime(r.asked_at)) return null;
++  const replaces = r.replaces as { updated_at?: unknown } | null | undefined;
++  return {
++    id: r.id,
++    name: r.name,
++    reason: typeof r.reason === "string" ? r.reason.trim() : "",
++    state,
++    replaces: replaces
++      ? { updatedAt: isTime(replaces.updated_at) ? replaces.updated_at : null }
++      : null,
++    askedAt: r.asked_at,
++    endedAt: isTime(r.ended_at) ? r.ended_at : null,
++  };
++}
++
++export const aeSecretOpen = (request: Pick<AeSecretRequest, "state">): boolean =>
++  request.state === "open" || request.state === "saving";
++
++/** Ended a moment ago: its row stands at the end of the chat until the posted line is there. */
++export const aeSecretJustEnded = (request: AeSecretRequest): boolean =>
++  !aeSecretOpen(request) && Date.now() - (request.endedAt ?? 0) * 1000 < TELL_MS;
++
++/** "Apr 23", with the year when it is not this one. */
++export function aeSecretDay(epochS: number, now = new Date()): string {
++  const day = new Date(epochS * 1000);
++  return day.toLocaleDateString(undefined, {
++    month: "short",
++    day: "numeric",
++    ...(day.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
++  });
++}
++
++/** What follows the name in an ended request's row; `unknown` also has words before it. */
++export const AE_SECRET_ENDED: Record<AeSecretEnded, { before: string; after: string }> = {
++  stored: { before: "", after: " is in the vault. This chat never saw it." },
++  declined: { before: "", after: ": not now." },
++  expired: { before: "", after: ": the request expired after a day." },
++  unknown: {
++    before: "Not sure ",
++    after: " was stored. Check the vault before asking again.",
++  },
++};
++
++// The server's exact lines (`secret_request.py` result_text), so a typed look-alike with other
++// words stays a message. The name is the vault's own rule: letters, digits and dashes.
++const RESULT_START = "Secret request result (";
++const NAME = "([A-Za-z0-9-]{1,127})";
++const RESULTS: readonly [AeSecretEnded, RegExp][] = [
++  ["stored", new RegExp(`^stored\\. ${NAME} is in the vault; [^\\n]+$`)],
++  ["declined", new RegExp(`^declined\\. ${NAME} was not stored\\. [^\\n]+$`)],
++  ["expired", new RegExp(`^expired\\. ${NAME} was not stored; [^\\n]+$`)],
++  ["unknown", new RegExp(`^unknown\\. Not sure ${NAME} was stored; [^\\n]+$`)],
++];
++
++/** The ending a posted result line tells, or null for any other message. */
++export function parseAeSecretResult(
++  text: string,
++): { id: string; name: string; state: AeSecretEnded } | null {
++  const line = /^Secret request result \(([A-Za-z0-9_-]+)\): (.+)$/.exec(text.trim());
++  if (!line) return null;
++  for (const [state, pattern] of RESULTS) {
++    const name = pattern.exec(line[2]!)?.[1];
++    if (name) return { id: line[1]!, name, state };
++  }
++  return null;
++}
++
++/** True when a chat line is the posted result of request `id`. */
++export const aeIsSecretResultOf = (text: string, id: string): boolean =>
++  text.startsWith(`${RESULT_START}${id}):`);
++
++// ── reading ────────────────────────────────────────────────────────────
++
++export const aeSecretRequestsKey = (sessionId: string) =>
++  ["ae", "secret-requests", sessionId] as const;
++
++/** A chat's requests, newest first; none when the chat is not the user's own. */
++export async function fetchAeSecretRequests(sessionId: string): Promise<AeSecretRequest[]> {
++  const res = await authenticatedFetch(
++    `/v1/ae/sessions/${encodeURIComponent(sessionId)}/secret-requests`,
++  );
++  if (res.status === 404) return [];
++  if (!res.ok) throw await apiErrorFromResponse(res);
++  const body = (await res.json()) as { requests?: unknown } | null;
++  if (!body || !Array.isArray(body.requests)) return [];
++  return body.requests.flatMap((raw) => aeSecretRequestOf(raw) ?? []);
++}
++
++const NONE: readonly AeSecretRequest[] = [];
++
++/**
++ * A chat's requests: read on open, again when the waiting list's requests for this chat change,
++ * and on a timer only while one is open.
++ */
++export function useAeSecretRequests(sessionId: string): readonly AeSecretRequest[] {
++  const queryClient = useQueryClient();
++  const listed = (useAeWaitingShown() ?? [])
++    .filter((item) => item.kind === "secret" && item.session_id === sessionId)
++    .map((item) => item.id)
++    .join(",");
++  const { data } = useQuery({
++    queryKey: aeSecretRequestsKey(sessionId),
++    queryFn: () => fetchAeSecretRequests(sessionId),
++    staleTime: AE_SECRET_POLL_MS,
++    retry: false,
++    refetchInterval: (query) =>
++      listed || query.state.data?.some(aeSecretOpen) ? AE_SECRET_POLL_MS : false,
++  });
++  const seen = useRef(listed);
++  useEffect(() => {
++    if (seen.current === listed) return;
++    seen.current = listed;
++    void queryClient.invalidateQueries({ queryKey: aeSecretRequestsKey(sessionId) });
++  }, [sessionId, listed, queryClient]);
++  return data ?? NONE;
++}
++
++/** Read a chat's requests now; resolves when the answer, or its failure, is in. */
++export async function reloadAeSecretRequests(
++  queryClient: QueryClient,
++  sessionId: string,
++): Promise<AeSecretRequest[] | null> {
++  void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  const queryKey = aeSecretRequestsKey(sessionId);
++  // A read that left before the save would bring the old state back.
++  await queryClient.cancelQueries({ queryKey });
++  try {
++    return await queryClient.fetchQuery({
++      queryKey,
++      queryFn: () => fetchAeSecretRequests(sessionId),
++      staleTime: 0,
++      retry: false,
++    });
++  } catch {
++    return null;
++  }
++}
++
++// ── answering ──────────────────────────────────────────────────────────
++
++/** Send the value to the vault once. Throws an ApiError, or a TypeError when no answer came. */
++export async function saveAeSecret(
++  request: Pick<AeSecretRequest, "id" | "name">,
++  value: string,
++  confirmReplace: boolean,
++): Promise<void> {
++  const res = await authenticatedFetch(
++    `/v1/ae/secret-requests/${encodeURIComponent(request.id)}/save`,
++    {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ name: request.name, value, confirm_replace: confirmReplace }),
++    },
++  );
++  if (!res.ok) throw await apiErrorFromResponse(res);
++}
++
++export async function declineAeSecret(id: string): Promise<void> {
++  const res = await authenticatedFetch(`/v1/ae/secret-requests/${encodeURIComponent(id)}/decline`, {
++    method: "POST",
++  });
++  if (!res.ok) throw await apiErrorFromResponse(res);
++}
++
++// ── the way to the card ────────────────────────────────────────────────
++
++/** A request whose chat is being opened from a list; its card takes the jump when it mounts. */
++let wanted: string | null = null;
++
++const findCard = (id: string) =>
++  [...document.querySelectorAll<HTMLElement>("[data-ae-secret]")].find(
++    (el) => el.dataset.aeSecret === id,
++  );
++
++function jump(id: string): void {
++  aeJumpToCard(() => findCard(id));
++  findCard(id)?.focus({ preventScroll: true });
++}
++
++/** Bring a waiting item's card into view, now or as soon as its chat has drawn it. */
++export function aeOpenSecretCard(item: Pick<AeWaitingItem, "id">): void {
++  const id = item.id.slice(WAITING_PREFIX.length);
++  if (findCard(id)) jump(id);
++  else wanted = id;
++}
++
++/** Called by a card as it mounts. */
++export function aeSecretCardMounted(id: string): void {
++  if (wanted !== id) return;
++  wanted = null;
++  jump(id);
++}
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index c6892508bf907b48c199590e89da540e948a9d1c..ff2af194cd58ce5501c7c4ca1e81edaba42c4d1c 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -94,6 +94,16 @@ describe("aeWaitingCards", () => {
+     expect(await aeWaitingCardFor(client, "s9")).toBeNull();
+   });
+ 
++  it("finds a chat's secret request for its notification", async () => {
++    const items = [item({ id: "secret:x", kind: "secret", session_id: "s1" })];
++    fetchMock.mockResolvedValue({
++      ok: true,
++      status: 200,
++      json: async () => ({ items, counts: {}, total: 1, degraded: [] }),
++    });
++    expect((await aeWaitingCardFor(new QueryClient(), "s1"))?.id).toBe("secret:x");
++  });
++
+   it("finds only a card asked since the chat started running (review round 1)", async () => {
+     const items = [
+       item({ id: "card_old", session_id: "s1", asked_at: 100 }),
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 4fcca81b554fb7bf7680c229b773a53295a10efd..10b596ed4563526780f57c8c808b02ab953cf2be 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -32,7 +32,8 @@ export type AeWaitingKind =
+   | "conflict"
+   | "stopped"
+   | "prompt"
+-  | "stuck";
++  | "stuck"
++  | "secret";
+ 
+ export interface AeWaitingPicture {
+   path: string;
+@@ -160,6 +161,7 @@ export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
+   run: "DESKTOP",
+   prompt: "POP-UP",
+   stuck: "STUCK",
++  secret: "SECRET",
+   merge: "MERGE",
+   conflict: "CONFLICT",
+   stopped: "STOPPED",
+@@ -173,7 +175,17 @@ const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look", "vote
+ const CARD_ORDER: Record<string, number> = { decide: 0, vote: 1, run: 2, task: 3, look: 4 };
+ // A `conflict:` item is a pull request's state, never a card: nothing answers or clears it.
+ // A pop-up (`prompt:`) or a chat whose pop-up is gone (`stuck:`) is answered in its chat, never as a card.
+-const PREFIXES = ["step:", "prstep:", "merge:", "conflict:", "stopped:", "prompt:", "stuck:"];
++// A secret request (`secret:`) is answered in the vault card of its chat and nowhere else.
++const PREFIXES = [
++  "step:",
++  "prstep:",
++  "merge:",
++  "conflict:",
++  "stopped:",
++  "prompt:",
++  "stuck:",
++  "secret:",
++];
+ 
+ /** A progress step, never a card: a step on the user, or a merge wait the server read (`prstep:`). */
+ export const aeIsStepId = (id: string) => id.startsWith("step:") || id.startsWith("prstep:");
+@@ -648,7 +660,7 @@ export function aeSetCardHold(
+ }
+ 
+ /**
+- * The open question card of a chat whose turn just ended, for its notification: the first in
++ * The open question card or secret request of a chat whose turn just ended, for its notification: the first in
+  * card order, asked at or after `sinceMs` (when the chat last started running), so an
+  * old card does not take over every later turn-end. Reads the list once (a cached read from the
+  * last 10 s is reused); any failure is "none", so the notification falls back to its usual text.
+@@ -667,7 +679,9 @@ export async function aeWaitingCardFor(
+     return (
+       aeWaitingOrder(list.items).find(
+         (item) =>
+-          aeWaitingIsCard(item) && item.session_id === sessionId && item.asked_at * 1000 >= sinceMs,
++          (aeWaitingIsCard(item) || item.kind === "secret") &&
++          item.session_id === sessionId &&
++          item.asked_at * 1000 >= sinceMs,
+       ) ?? null
+     );
+   } catch {
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 54f34a68cb96b335c2000f82caf41681276a2727..e34ee1a85d07e2f6fccb64a960d2c2638d772237 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -167,8 +167,10 @@ export function aeChatSummary(group: AeInboxGroup): { line: string; mark: string
+   let prs = 0;
+   let stopped = 0;
+   let conflicts = 0;
++  let keys = 0;
+   for (const item of group.items) {
+     if (item.kind === "stopped") stopped += 1;
++    else if (item.kind === "secret") keys += 1;
+     else if (aeIsStepId(item.id)) steps += 1;
+     else if (item.kind === "merge" || item.kind === "conflict") prs += 1;
+     else answers += 1;
+@@ -178,6 +180,7 @@ export function aeChatSummary(group: AeInboxGroup): { line: string; mark: string
+     n ? [`${n} ${n === 1 ? one : many}`] : [];
+   const line = [
+     ...part(answers, "answer", "answers"),
++    ...part(keys, "key", "keys"),
+     ...part(steps, "step", "steps"),
+     ...part(prs, "pull request", "pull requests"),
+     ...part(stopped, "stopped", "stopped"),
+diff --git a/web/src/lib/aeWaitingRound3.test.ts b/web/src/lib/aeWaitingRound3.test.ts
+index f484f3380a4e2a57f7e897629822b06c62e3a8cd..510f74eaf8d90bde41d434830ac5e6c599b86b63 100644
+--- a/web/src/lib/aeWaitingRound3.test.ts
++++ b/web/src/lib/aeWaitingRound3.test.ts
+@@ -77,7 +77,9 @@ describe("composer text as a card's answer", () => {
+     });
+     aeBindWaitingClient(qc);
+     aeAnswerItem(item(), "Build as drawn");
+-    const list = qc.getQueryData<{ items: unknown[]; queued: AeWaitingItem[] }>(AE_WAITING_QUERY_KEY)!;
++    const list = qc.getQueryData<{ items: unknown[]; queued: AeWaitingItem[] }>(
++      AE_WAITING_QUERY_KEY,
++    )!;
+     expect(list.items).toEqual([]);
+     expect(list.queued[0].queued_line).toMatch(/\[card card_a\]$/);
+     expect(fetchMock.mock.calls[0][0]).toBe("/v1/ae/cards/card_a/answer");
+@@ -131,10 +133,11 @@ describe("a chat's line in the grouped inbox", () => {
+         item({ id: "card_b" }),
+         item({ id: "step:s1:x" }),
+         item({ id: "conflict:o/r#3", kind: "conflict" }),
++        item({ id: "secret:r1", kind: "secret" }),
+       ],
+     };
+     expect(aeChatSummary(group)).toEqual({
+-      line: "2 answers · 1 step · 1 pull request",
++      line: "2 answers · 1 key · 1 step · 1 pull request",
+       mark: "conflicts",
+     });
+     expect(

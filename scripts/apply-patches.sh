@@ -42,5 +42,5 @@ EOM
 fi
 
 applied="$(git rev-list --count "${UPSTREAM_SHA}..HEAD")"
-[ "$applied" = "$PATCH_COUNT" ] || die "applied $applied commit(s) but upstream.lock PATCH_COUNT is $PATCH_COUNT"
+[ "$applied" = "$PATCH_COUNT" ] || die "applied $applied commit(s) but patches/ holds $PATCH_COUNT file(s)"
 note "applied $applied patch(es): upstream/ HEAD is now $(git rev-parse HEAD)"

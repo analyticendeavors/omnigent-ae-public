@@ -61,18 +61,21 @@ import {
   isAdminOnly,
   fetchDatabricks,
   refreshDatabricksSpend,
+  saidNo,
 } from "./api";
-import { sparkline } from "./azure";
-import { ring } from "./board";
-import { liveNeedsLink } from "./attentionStore";
-import { announce, button, el, empty, notice, replaceChildren } from "./dom";
-import { externalLinkIcon, type FabricTone, refreshIcon, startIcon, stopIcon } from "./icons";
+import { creditBox, publishCredit } from "./cloudBill";
+import { notRefreshed } from "./board";
+import { holdMenus, rowMenu } from "./cards";
+import { drawTiles, type Failure, forgetMachines, type Machine, reportMachines, say, settle, type Tile } from "./computeTiles";
+import { announce, button, type Child, el, empty, notice, replaceChildren, replaceIfChanged } from "./dom";
+import { chevronRightIcon, externalLinkIcon, type FabricTone, powerIcon } from "./icons";
 import { copyText } from "./lot";
-import { type Health, registerRefresh, setTile, staleTile, type Tile, worst } from "./tiles";
+import { type Health, registerRefresh, serverOld, setTile, staleTile, type Tile as StatusTile, worst } from "./tiles";
 
 export const POLL_BUSY_MS = 15_000;
 export const POLL_IDLE_MS = 60_000;
-export const REFRESH_LABEL = "Refresh (wakes warehouse)";
+const WORKSPACE_LABEL = "Open the workspace in Databricks";
+export const REFRESH_LABEL = "Read again";
 /** States that change on their own within a minute or two: read them often. */
 const BUSY_STATES = new Set(["STARTING", "STOPPING", "DELETING"]);
 
@@ -130,21 +133,25 @@ function busyNote(state: string): string {
   return "Checking every 15 s.";
 }
 
-/** The auto stop as the meta line says it, or null when unknown. */
-function autoStopText(minutes: number | null): string | null {
-  if (minutes == null) return null;
-  return minutes === 0 ? "no auto stop" : `auto stop ${minutes} min`;
+/** The state on the tile: the words a Fabric capacity's tile uses. */
+export function tileWord(state: string): string {
+  const words: Record<string, string> = { RUNNING: "On", STOPPED: "Off", UNKNOWN: "Not known" };
+  return words[state] ?? stateText(state);
 }
 
-/** The muted line under the name: size, auto stop, serverless. */
-export function metaItems(warehouse: DatabricksWarehouse): string[] {
-  if (toneOf(warehouse.state) === "busy") return [busyNote(warehouse.state)];
-  const items: string[] = [];
-  if (warehouse.size) items.push(warehouse.size);
-  const stop = autoStopText(warehouse.autoStopMins);
-  if (stop) items.push(stop);
-  if (warehouse.serverless) items.push("serverless");
-  return items;
+/** When a warehouse stops by itself. */
+export function autoStopText(minutes: number | null): string {
+  if (minutes == null) return "Billed while it runs.";
+  if (minutes === 0) return "It has no auto stop: it is billed until someone stops it.";
+  return `Stops by itself after ${minutes} idle ${minutes === 1 ? "minute" : "minutes"}.`;
+}
+
+/** The one line under the size. */
+export function tileLine(warehouse: DatabricksWarehouse): string {
+  const tone = toneOf(warehouse.state);
+  if (tone === "busy") return busyNote(warehouse.state);
+  if (tone === "unknown") return "Whether it is on, and billed, is not known.";
+  return autoStopText(warehouse.autoStopMins);
 }
 
 /** The confirm step's sentence: what the tap costs, said once. */
@@ -273,7 +280,7 @@ export function spendStatusText(spend: DatabricksSpend, canAct = true): string |
   if (spend.status === "never") {
     // A non-admin has no Refresh (2026-10-22), so the line does not point at one.
     return canAct
-      ? "Spend has not been read yet. Refresh wakes the warehouse to read it."
+      ? "Spend has not been read yet. Read again wakes the warehouse to read it."
       : "Spend has not been read yet.";
   }
   if (spend.status === "no_access") {
@@ -372,7 +379,7 @@ export function creditHealth(spend: DatabricksSpend | null): Health {
 }
 
 /** The Databricks tile: the first warehouse's state, the headline spend of the credit. */
-export function databricksTile(data: DatabricksOverview | null, error: unknown): Tile {
+export function databricksTile(data: DatabricksOverview | null, error: unknown): StatusTile {
   if (!data) {
     return {
       id: "databricks",
@@ -431,15 +438,39 @@ export function databricksTile(data: DatabricksOverview | null, error: unknown):
 }
 
 /** The credit card's folded line and health ("$100 left"), as a tile the strip does not show. */
-export function creditTile(data: DatabricksOverview | null, error: unknown = null): Tile {
+export function creditTile(data: DatabricksOverview | null, error: unknown = null): StatusTile {
   const spend = data?.spend ?? null;
   const used = spend ? headlineUsd(spend) : null;
+  const left = spend && hasCredit(spend) && used != null;
+  // Why no amount shows: the card was read, so "not read yet" would be wrong (2026-12-23).
+  const missing = !data
+    ? error
+      ? "Databricks could not be read"
+      : undefined
+    : !data.configured
+      ? undefined
+      : !spend
+        ? "Spend not read yet"
+        : !hasCredit(spend)
+          ? spend.creditUsd == null
+            ? "No credit amount set"
+            : "No credit dates set"
+          : spend.status === "error" || spend.status === "no_access"
+            ? "Spend could not be read"
+            : "Spend not read yet";
+  const failed = spend?.status === "error" || spend?.status === "no_access";
+  const health = creditHealth(spend);
+  const old = !!spend && (!!error || readingIsStale(spend, Date.now()));
   return {
     id: "credit",
+    ...(left ? {} : missing ? { summary: missing } : {}),
+    // The balance is only as new as the spend reading behind it.
+    ...(left && (failed || readingIsStale(spend, Date.now())) ? { also: [failed ? "the newest reading failed" : null, asOfAge(spend)].filter(Boolean).join(", ") } : {}),
     value: spend && hasCredit(spend) && used != null ? `${dollars(Math.max(0, spend.creditUsd - used))} left` : "",
     brief: spend && hasCredit(spend) && used != null ? `${dollars(used)} of ${dollars(spend.creditUsd)} credit` : undefined,
-    note: "",
-    health: creditHealth(spend),
+    note: old ? "old reading" : "",
+    // The last good figure of a failed or old read is not a good one (cloudBill.ts creditBox says the same).
+    health: old && health === "ok" ? "attention" : health,
     // The server said Databricks is not configured: no credit card either (2026-11-06).
     ...(data?.configured === false && !error ? { notSetUp: true as const } : {}),
   };
@@ -458,7 +489,7 @@ interface SectionState {
   /** The confirm step that is open, per warehouse id; it survives a re-render. */
   confirming: Map<string, Action>;
   /** The last failed action's sentence, per warehouse id, until the next try. */
-  failed: Map<string, string>;
+  failed: Map<string, Failure<DatabricksWarehouse>>;
   /** A link the host would not open, per warehouse id ("host" for the workspace), to copy. */
   linkNote: Map<string, { lead: string; url: string }>;
   /** Warehouses with a call on its way; the card is kept as it is until it answers. */
@@ -469,6 +500,8 @@ interface SectionState {
   spendAction: number;
   /** A Refresh call on its way. */
   spendInFlight: boolean;
+  /** "Read again" was pressed and waits for "Read now" or "Cancel"; it survives a re-render. */
+  spendAsking: boolean;
   /** The last failed Refresh's sentence, until the next try. */
   spendFailed: string | null;
   /** A counter, not a time: orders reads against actions without clock skew. */
@@ -503,9 +536,13 @@ interface Section {
   status: HTMLElement;
   list: HTMLElement;
   strip: HTMLElement;
-  /** The header's slot for the workspace link. */
+  /** The credit's figures and products in the lists under the band. */
+  more: HTMLElement;
+  /** The slot for the workspace link while there is no tile to carry it. */
   host: HTMLElement;
   refreshed: HTMLElement;
+  /** The Compute band's state line, when the section is in one. */
+  words: HTMLElement | null;
   render: () => void;
   schedule: (delay: number) => void;
   /** After an action answers: the next read in *delay*, or right after the one that is out. */
@@ -619,11 +656,22 @@ function confirmPanel(
           state.lastAction.set(id, ++state.clock);
           state.inFlight.delete(id);
           state.confirming.delete(id);
-          state.failed.set(
-            id,
-            `${action === "start" ? "Start" : "Stop"} failed: ${describeError(error)}`,
-          );
+          const start = action === "start";
+          const unsure = start && !saidNo(error);
+          const lead = unsure ? "Start not confirmed" : `${start ? "Start" : "Stop"} failed`;
+          state.failed.set(id, {
+            text: `${lead}: ${describeError(error)}`,
+            start,
+            unsure,
+            seen: false,
+            at: state.clock,
+            failedAt: Date.now(),
+            done: (row) =>
+              start ? ["on", "busy"].includes(toneOf(row.state)) : ["STOPPED", "STOPPING"].includes(row.state),
+          });
           section.render();
+          // Start stays away until a new read has looked.
+          if (unsure) section.afterAction(POLL_BUSY_MS);
         }
       },
     }),
@@ -642,89 +690,128 @@ function confirmPanel(
   return box;
 }
 
-function actionButtons(section: Section, warehouse: DatabricksWarehouse): HTMLElement[] {
+/** The warehouse's own page and the workspace: one link opens at once, two open a menu. */
+function linksButton(section: Section, warehouse: DatabricksWarehouse): HTMLElement | null {
   const { id, name } = warehouse;
-  const { state } = section;
-  const nodes: HTMLElement[] = [];
-  if (warehouse.url) {
-    nodes.push(
-      keyed(
-        iconButton(`Open ${name} in Databricks`, externalLinkIcon(), () =>
-          openLink(section, id, warehouse.url),
-        ),
-        `dbx:${id}:open`,
-      ),
+  const workspace = section.state.data?.host;
+  const links = [
+    ...(warehouse.url ? [{ label: `Open ${name} in Databricks`, key: id, url: warehouse.url }] : []),
+    ...(workspace ? [{ label: WORKSPACE_LABEL, key: "host", url: workspace }] : []),
+  ];
+  const [first] = links;
+  if (!first) return null;
+  if (links.length === 1) {
+    // The workspace alone: with the warehouse's name, so two tiles never have a button of the same name.
+    const label = first.key === "host" ? `Open the workspace of ${name} in Databricks` : first.label;
+    return keyed(
+      iconButton(label, externalLinkIcon(), () => openLink(section, first.key, first.url)),
+      `dbx:${id}:open`,
     );
   }
-  // A non-admin sees the state and the link, never Start or Stop (2026-10-22).
-  if (!state.data?.can_act) return nodes;
-  const action = offered(warehouse);
+  return rowMenu(
+    { title: name },
+    links.map(({ label, key, url }) => button(label, { onClick: () => openLink(section, key, url) })),
+    { icon: externalLinkIcon(), label: `Links for ${name}`, title: "Open in Databricks", className: "btn-icon fabric-links" },
+  );
+}
+
+function actionButtons(section: Section, warehouse: DatabricksWarehouse): Array<HTMLElement | null> {
+  const { id, name } = warehouse;
+  const { state } = section;
+  const links = linksButton(section, warehouse);
+  // A non-admin sees the state and the links, never Start or Stop (2026-10-22).
+  if (!state.data?.can_act) return [links];
+  const failure = state.failed.get(id);
+  // After a start with no known outcome, no second one until a new read has looked.
+  const action = failure?.unsure && !failure.seen && warehouse.state === "STOPPED" ? null : offered(warehouse);
   const openStep = state.confirming.get(id);
   const toggle = (which: Action) => () => {
     if (state.confirming.get(id) === which) state.confirming.delete(id);
     else state.confirming.set(id, which);
     section.render();
   };
+  let main: HTMLElement | null = null;
   if (action === "stop") {
-    const stop = iconButton(`Stop ${name}`, stopIcon(), toggle("stop"), "fabric-off-btn");
-    stop.setAttribute("aria-expanded", String(openStep === "stop"));
-    nodes.push(keyed(stop, `dbx:${id}:stop`));
+    main = button("Stop", { title: `Stop ${name} (asks to confirm first)`, onClick: toggle("stop") });
+    main.setAttribute("aria-label", `Stop ${name}`);
+    main.classList.add("ct-main", "fabric-off-btn");
   } else if (action === "start") {
-    const start = button("Start", {
+    main = button("Start", {
       title: `Start ${name} (asks to confirm first)`,
       onClick: toggle("start"),
     });
-    start.classList.add("btn-tint", "fabric-wake");
-    start.prepend(startIcon());
-    start.setAttribute("aria-expanded", String(openStep === "start"));
-    nodes.push(keyed(start, `dbx:${id}:start`));
+    main.setAttribute("aria-label", `Start ${name}`);
+    main.classList.add("ct-main", "btn-tint", "fabric-wake");
   }
-  return nodes;
+  if (main) {
+    main.prepend(powerIcon());
+    main.setAttribute("aria-expanded", String(openStep === action));
+    keyed(main, `dbx:${id}:${action}`);
+  }
+  return [main, links];
 }
 
-function warehouseCard(section: Section, warehouse: DatabricksWarehouse): HTMLElement {
+/** The warehouse as the band counts it. */
+function machineOf(section: Section, warehouse: DatabricksWarehouse, old: boolean): Machine {
+  const failure = warehouse.state === "STOPPED" ? section.state.failed.get(warehouse.id) : undefined;
+  // Once a late enough read showed it off, only the sentence stays.
+  const unsure = !!failure?.start && failure.unsure && !failure.seen;
+  const refused = !!failure?.start && !failure.unsure;
+  return {
+    tone: refused ? "failed" : toneOf(warehouse.state),
+    word: unsure
+      ? "Start not confirmed"
+      : refused ? "Did not start" : old && warehouse.state === "RUNNING" ? "Was on" : tileWord(warehouse.state),
+    unsure,
+    // The server sends no price for a warehouse.
+    hourlyUsd: null,
+  };
+}
+
+function warehouseTile(section: Section, warehouse: DatabricksWarehouse, old: boolean): Tile {
   const { state } = section;
-  const held = state.inFlight.get(warehouse.id);
-  if (held) return held;
   const { id, name } = warehouse;
-  // A step the state no longer offers, or a caller who may not act, is dropped.
-  if (state.confirming.get(id) !== offered(warehouse) || !state.data?.can_act) {
-    state.confirming.delete(id);
+  const held = state.inFlight.get(id);
+  const canAct = state.data?.can_act === true;
+  if (!held) {
+    // A step the state no longer offers, or a caller who may not act, is dropped.
+    if (state.confirming.get(id) !== offered(warehouse) || !canAct) state.confirming.delete(id);
+    // A failed start is old news once the warehouse is on or on its way after all.
+    if (["on", "busy"].includes(toneOf(warehouse.state)) && state.failed.get(id)?.start) state.failed.delete(id);
   }
-  const meta = metaItems(warehouse);
-  const node = el(
-    "article",
-    {
-      class: `card card-fabric card-dbx fabric-${toneOf(warehouse.state)}`,
-      "data-warehouse": id,
-    },
-    el(
-      "div",
-      { class: meta.length ? "fabric-row" : "fabric-row fabric-row-solo" },
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el(
-        "div",
-        { class: "fabric-title" },
-        el("span", { class: "fabric-name" }, name),
-        el("span", { class: "fabric-state" }, stateText(warehouse.state)),
-      ),
-      el("div", { class: "fabric-acts" }, ...actionButtons(section, warehouse)),
-      meta.length
-        ? el(
-            "p",
-            { class: "fabric-meta" },
-            ...meta.map((item) => el("span", { class: "fabric-meta-item" }, item)),
-          )
-        : null,
-    ),
-  );
-  const failed = state.failed.get(id);
-  if (failed) node.appendChild(notice(failed, "error"));
+  const { tone, word, unsure } = machineOf(section, warehouse, old);
+  const failure = state.failed.get(id);
+  const failed = failure?.text;
   const note = state.linkNote.get(id);
-  if (note) node.appendChild(linkNotice(note));
   const open = state.confirming.get(id);
-  if (open) node.appendChild(confirmPanel(section, warehouse, open));
-  return node;
+  const line = tileLine(warehouse);
+  return {
+    key: `dbx:${id}`,
+    held,
+    line,
+    up: null,
+    sig: JSON.stringify([warehouse, state.data?.host, canAct, word, failed, failure?.seen, note, open, state.inFlight.has(id)]),
+    parts: () => ({
+      kind: "Databricks",
+      name,
+      attr: "data-warehouse",
+      id,
+      tone,
+      word,
+      size: warehouse.size || null,
+      hourlyUsd: null,
+      line,
+      up: null,
+      mark: unsure ? "unsure" : null,
+      acts: actionButtons(section, warehouse),
+      under: [
+        failed ? notice(failed, "error") : null,
+        note ? linkNotice(note) : null,
+        open ? confirmPanel(section, warehouse, open) : null,
+      ],
+      tip: [name, warehouse.serverless ? "Serverless" : "", `Databricks says: ${stateText(warehouse.state)}`].filter(Boolean).join("\n"),
+    }),
+  };
 }
 
 function barNode(bar: SpendBar, credit: number): HTMLElement {
@@ -757,6 +844,63 @@ function barNode(bar: SpendBar, credit: number): HTMLElement {
   );
 }
 
+/**
+ * The foot of the credit's box. "Read again" only asks: a reading wakes a paid warehouse, so nothing is posted
+ * before "Read now". Escape or "Cancel" goes back to the button.
+ */
+function readAgain(section: Section, spend: DatabricksSpend): HTMLElement {
+  const { state } = section;
+  if (!state.spendAsking || state.spendInFlight || spend.status === "reading") {
+    return el("span", { class: "band-foot cb-again" }, refreshButton(section, spend), el("span", { class: "sp-mu" }, "wakes a warehouse"));
+  }
+  const cancel = () => {
+    state.spendAsking = false;
+    section.render();
+    section.strip.querySelector<HTMLElement>(".dbx-refresh")?.focus({ preventScroll: true });
+  };
+  const go = keyed(button("Read now", { kind: "primary", onClick: () => readSpend(section) }), "dbx:refresh-now");
+  const back = keyed(button("Cancel", { onClick: cancel }), "dbx:refresh-cancel");
+  go.classList.add("band-btn");
+  back.classList.add("band-btn");
+  const box = el(
+    "span",
+    { class: "band-foot cb-again", role: "group", "aria-label": "Confirm reading the Databricks credit" },
+    el("span", { class: "sp-mu" }, "Wakes a warehouse, about a minute of cost."),
+    go,
+    back,
+  );
+  box.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    cancel();
+  });
+  return box;
+}
+
+async function readSpend(section: Section): Promise<void> {
+  const { state } = section;
+  if (state.spendInFlight) return;
+  state.spendAsking = false;
+  state.spendInFlight = true;
+  state.spendAction = ++state.clock;
+  state.spendFailed = null;
+  // Drawn at once, so the second press is answered before the server is.
+  section.render();
+  try {
+    const next = await refreshDatabricksSpend(section.context);
+    state.spendAction = ++state.clock;
+    state.spendInFlight = false;
+    if (state.data) state.data.spend = next;
+    section.render();
+    section.afterAction(POLL_BUSY_MS);
+  } catch (error) {
+    state.spendAction = ++state.clock;
+    state.spendInFlight = false;
+    state.spendFailed = `Refresh failed: ${describeError(error)}`;
+    section.render();
+  }
+}
+
 function refreshButton(section: Section, spend: DatabricksSpend): HTMLButtonElement {
   const { state } = section;
   const runsOn = state.data?.warehouses.find((item) => item.id === spend.warehouseId);
@@ -765,28 +909,14 @@ function refreshButton(section: Section, spend: DatabricksSpend): HTMLButtonElem
       ? `Read spend now on ${runsOn.name}; starts it if it is stopped`
       : "Read spend now; starts the warehouse if it is stopped",
     disabled: state.spendInFlight || spend.status === "reading",
-    onClick: async () => {
-      if (state.spendInFlight) return;
-      state.spendInFlight = true;
-      state.spendAction = ++state.clock;
-      state.spendFailed = null;
-      try {
-        const next = await refreshDatabricksSpend(section.context);
-        state.spendAction = ++state.clock;
-        state.spendInFlight = false;
-        if (state.data) state.data.spend = next;
-        section.render();
-        section.afterAction(POLL_BUSY_MS);
-      } catch (error) {
-        state.spendAction = ++state.clock;
-        state.spendInFlight = false;
-        state.spendFailed = `Refresh failed: ${describeError(error)}`;
-        section.render();
-      }
+    onClick: () => {
+      state.spendAsking = true;
+      section.render();
+      section.strip.querySelector<HTMLElement>('[data-focus-key="dbx:refresh-now"]')?.focus({ preventScroll: true });
     },
   });
-  node.classList.add("btn-tint", "dbx-refresh");
-  node.prepend(refreshIcon());
+  node.classList.add("band-btn", "dbx-refresh");
+  node.append(chevronRightIcon());
   return keyed(node, "dbx:refresh");
 }
 
@@ -796,43 +926,13 @@ function monthLine(spend: DatabricksSpend): HTMLElement {
   return el("p", { class: "dbx-asof" }, `This month: ${usd == null ? "not read yet" : dollars(usd)}`);
 }
 
-/** The ring of the credit left by the headline bar, or null before any reading. */
-function creditRing(spend: DatabricksSpend): HTMLElement | null {
-  const used = headlineUsd(spend);
-  if (!hasCredit(spend) || used == null || spend.creditUsd <= 0) return null;
-  const left = Math.max(0, spend.creditUsd - used);
-  const health = creditHealth(spend);
-  const tone = health === "problem" ? "ring-err" : health === "attention" ? "ring-warn" : "ring-ok";
-  return ring(
-    left / spend.creditUsd,
-    dollars(left),
-    "left",
-    tone,
-    `${dollars(left)} of the ${dollars(spend.creditUsd)} credit left`,
-  );
-}
-
-/** The sparkline and the top products under the ring, or null with no spend in them. */
-function breakdownBlock(spend: DatabricksSpend): HTMLElement | null {
-  const days = spendDays(spend);
+/** Under "Targets": what the credit and this month used, and the month's biggest products. */
+function creditLists(spend: DatabricksSpend): Child[] {
   const products = topProducts(spend);
-  if (!days && products.length === 0) return null;
-  return el(
-    "div",
-    { class: "dbx-breakdown" },
-    days
-      ? sparkline(
-          days.map((day) => day.usd),
-          (top) => `Daily spend for the last ${days.length} days, highest ${dollars(top)}`,
-        )
-      : null,
-    days
-      ? el(
-          "p",
-          { class: "azure-caption meta" },
-          `Daily spend, last ${days.length} days. Billing data lags a few hours.`,
-        )
-      : null,
+  if (spend.monthUsd == null && spend.totalUsd == null) return [];
+  return [
+    el("h3", { class: "azure-h" }, "Databricks"),
+    el("div", { class: "dbx-bars" }, ...(hasCredit(spend) ? spendBars(spend).map((bar) => barNode(bar, spend.creditUsd)) : [monthLine(spend)])),
     products.length
       ? el(
           "div",
@@ -841,76 +941,37 @@ function breakdownBlock(spend: DatabricksSpend): HTMLElement | null {
           el(
             "ul",
             {},
-            ...products.map((row) =>
-              el(
-                "li",
-                {},
-                el("span", {}, row.name),
-                el("span", { class: "azure-amt" }, dollars(row.usd)),
-              ),
-            ),
+            ...products.map((row) => el("li", {}, el("span", {}, row.name), el("span", { class: "azure-amt" }, dollars(row.usd)))),
           ),
         )
       : null,
-  );
+  ];
 }
 
-function spendStrip(section: Section, spend: DatabricksSpend, now: number): HTMLElement {
+/** The credit's box in the Cloud bill band (cloudBill.ts creditBox), with Read again and what went wrong. */
+function spendStrip(section: Section, spend: DatabricksSpend, now: number): Child[] {
   const { state } = section;
-  const quiet = spend.status === "reading";
   const status = spendStatusText(spend, state.data?.can_act === true);
-  const hasNumbers = spend.monthUsd != null || spend.totalUsd != null;
-  const asOf = asOfText(spend, now);
-  const asOfClass = readingIsStale(spend, now) ? "dbx-asof dbx-asof-stale" : "dbx-asof";
-  const node = el(
-    "div",
-    { class: "card card-fabric dbx-spend", role: "group", "aria-labelledby": "dbx-spend-h" },
-    el(
-      "div",
-      { class: "dbx-spend-top" },
-      el("span", { class: "fabric-name", id: "dbx-spend-h" }, "Spend"),
-      state.data?.can_act ? refreshButton(section, spend) : null,
-    ),
-    hasNumbers || spend.status === "ok"
-      ? el(
-          "div",
-          { class: "dbx-spend-main" },
-          creditRing(spend),
-          el(
-            "div",
-            { class: "dbx-bars" },
-            ...(hasCredit(spend)
-              ? spendBars(spend).map((bar) => barNode(bar, spend.creditUsd))
-              : [monthLine(spend)]),
-            asOf ? el("p", { class: asOfClass }, asOf) : null,
-          ),
-        )
-      : asOf
-        ? el("p", { class: asOfClass }, asOf)
-        : null,
-    hasNumbers ? breakdownBlock(spend) : null,
-    spend.note ? el("p", { class: "dbx-asof dbx-note" }, spend.note) : null,
-    hasCredit(spend) ? liveNeedsLink("databricks") : null,
-  );
-  if (status) {
-    if (quiet) node.appendChild(el("p", { class: "dbx-asof dbx-reading" }, status));
-    else if (spend.status === "never") node.appendChild(el("p", { class: "dbx-asof" }, status));
-    else node.appendChild(notice(status, spend.status === "error" ? "error" : "info"));
-  }
-  if (state.spendFailed) node.appendChild(notice(state.spendFailed, "error"));
-  if (hasCredit(spend)) {
-    const start = dayText(spend.creditStart);
-    const end = dayText(spend.creditEnd);
-    node.title = `The ${dollars(spend.creditUsd)} credit runs ${start} to ${end}.`;
-  }
-  return node;
+  const bad = spend.status === "error" || spend.status === "no_access";
+  return [
+    ...creditBox(spend, now, !!state.error),
+    status && !bad ? el("p", { class: "sp-mu dbx-reading" }, status) : null,
+    status && bad ? notice(status, spend.status === "error" ? "error" : "info") : null,
+    spend.note ? el("p", { class: "sp-mu dbx-note" }, spend.note) : null,
+    state.spendFailed ? notice(state.spendFailed, "error") : null,
+    state.error ? el("p", { class: "sp-mu sp-warn" }, "The last read of Databricks failed. This is the answer before it.") : null,
+    state.data?.can_act
+      ? readAgain(section, spend)
+      : null,
+  ];
 }
 
 function render(section: Section): void {
   const { state } = section;
   // The rows and the strip live in two cards: the focus is looked for in both.
   const wraps = [
-    section.list.closest<HTMLElement>(".admin-block, .admin-card") ?? section.list,
+    // The band, which also holds the notices above the tiles.
+    section.list.closest<HTMLElement>(".admin-card") ?? section.list.closest<HTMLElement>(".admin-block") ?? section.list,
     section.strip,
   ];
   const active = document.activeElement as HTMLElement | null;
@@ -919,55 +980,79 @@ function render(section: Section): void {
   const data = state.data;
   const now = Date.now();
   const hostNote = state.linkNote.get("host");
+  // An open links menu comes back on a redrawn tile (cards.ts holdMenus).
+  const restoreMenus = holdMenus();
   if (state.adminOnly) {
-    replaceChildren(section.status, []);
-    replaceChildren(section.list, [el("p", { class: "meta" }, "Databricks is for admins.")]);
-    replaceChildren(section.strip, []);
+    say(section.status, null, () => []);
+    say(section.list, "admins", () => [el("p", { class: "meta" }, "Databricks is for admins.")]);
+    reportMachines(section.words, "databricks", { state: "admins", machines: [] });
+    replaceChildren(section.strip, [el("p", { class: "sp-mu" }, "The Databricks credit is for admins.")]);
+    replaceChildren(section.more, []);
+    publishCredit({ spend: null, configured: true, adminOnly: true, error: null, at: 0 });
     setTile({ id: "databricks", value: "Admins only", note: "", health: "idle" });
     setTile({ id: "credit", value: "Admins only", note: "", health: "idle" });
     return;
   }
-  replaceChildren(section.status, [
+  const failure = state.error
+    ? data
+      ? `Showing the last answer; the refresh failed: ${describeError(state.error)}`
+      : `Databricks could not be read: ${describeError(state.error)}`
+    : null;
+  const unlisted = data?.error ? `Warehouses could not be read: ${data.error.message}` : null;
+  say(section.status, [hostNote, failure, unlisted], () => [
     hostNote ? linkNotice(hostNote) : null,
-    state.error
-      ? notice(
-          data
-            ? `Showing the last answer; the refresh failed: ${describeError(state.error)}`
-            : `Databricks could not be read: ${describeError(state.error)}`,
-          "error",
-        )
-      : null,
-    data?.error ? notice(`Warehouses could not be read: ${data.error.message}`, "error") : null,
+    failure ? notice(failure, "error") : null,
+    unlisted ? notice(unlisted, "error") : null,
   ]);
+  const old = notRefreshed(state.refreshedAt ?? 0, state.error, POLL_IDLE_MS, now);
+  section.list.classList.toggle("is-stale", !!old);
+  section.list.toggleAttribute("data-unset", data?.configured === false);
   if (!data) {
-    replaceChildren(section.list, [state.error ? null : el("p", { class: "meta" }, "Reading...")]);
-    replaceChildren(section.strip, []);
+    say(section.list, ["reading", !!failure], () => [failure ? null : el("p", { class: "meta" }, "Reading...")]);
+    replaceChildren(section.strip, [
+      el("p", { class: failure ? "sp-mu sp-warn" : "sp-mu" }, failure ? "The Databricks credit could not be read." : "Reading the Databricks credit..."),
+    ]);
   } else if (!data.configured) {
-    replaceChildren(section.list, [empty(data.note ?? "Databricks is not configured.")]);
-    replaceChildren(section.strip, []);
+    const why = data.note ?? "Databricks is not configured.";
+    say(section.list, why, () => [empty(why)]);
+  } else if (!data.warehouses.length) {
+    say(section.list, ["none", !!data.error], () => [data.error ? null : empty("No SQL warehouse in this workspace.")]);
   } else {
-    replaceChildren(
-      section.list,
-      data.warehouses.length === 0
-        ? [data.error ? null : empty("No SQL warehouse in this workspace.")]
-        : data.warehouses.map((warehouse) => warehouseCard(section, warehouse)),
-    );
-    replaceChildren(section.strip, [data.spend ? spendStrip(section, data.spend, now) : null]);
+    drawTiles(section.list, data.warehouses.map((warehouse) => warehouseTile(section, warehouse, !!old)));
   }
+  if (data?.configured) {
+    replaceIfChanged(
+      section.strip,
+      data.spend ? spendStrip(section, data.spend, now) : [el("p", { class: "sp-mu" }, "Databricks sent no spend.")],
+    );
+    replaceIfChanged(section.more, data.spend ? creditLists(data.spend) : []);
+  }
+  restoreMenus();
+  reportMachines(section.words, "databricks", {
+    // A failed read wins over an earlier "not set up".
+    state: !data ? (failure ? "failed" : "reading") : !data.configured ? (failure ? "failed" : "none") : data.error && !data.warehouses.length ? "failed" : "ok",
+    machines: data?.warehouses.map((warehouse) => machineOf(section, warehouse, !!old)) ?? [],
+    partial: !!data?.error,
+    old,
+  });
+  publishCredit({
+    spend: data?.spend ?? null,
+    configured: data?.configured !== false,
+    adminOnly: false,
+    error: state.error,
+    at: state.refreshedAt ?? 0,
+  });
   if (focusKey && !inside(document.activeElement)) {
     const next = wraps
       .flatMap((wrap) => [...wrap.querySelectorAll<HTMLElement>("[data-focus-key]")])
       .find((node) => node.dataset.focusKey === focusKey);
     next?.focus({ preventScroll: true });
   }
-  replaceChildren(section.host, [
-    data?.host
-      ? keyed(
-          iconButton("Open the workspace in Databricks", externalLinkIcon(), () =>
-            openLink(section, "host", data.host ?? ""),
-          ),
-          "dbx:host",
-        )
+  // With a warehouse its tile has the workspace link.
+  const workspace = data?.host && !data.warehouses.length ? data.host : null;
+  say(section.host, workspace, () => [
+    workspace
+      ? keyed(iconButton(WORKSPACE_LABEL, externalLinkIcon(), () => openLink(section, "host", workspace)), "dbx:host")
       : null,
   ]);
   if (state.refreshedAt === null) {
@@ -977,25 +1062,22 @@ function render(section: Section): void {
     section.refreshed.textContent = `Updated ${clockTime(state.refreshedAt)}`;
     section.refreshed.title = `Again in ${nextDelay(data) / 1000} s or on focus.`;
   }
-  setTile(creditTile(data, state.error));
+  const readAt = state.error ? undefined : (state.refreshedAt ?? undefined);
+  // serverOld, not staleTile: creditTile already gives an old balance its colour; this one adds the words in its row.
+  setTile(serverOld(creditTile(data, state.error), !!state.error && !!data, null), readAt);
   const tile = databricksTile(data, state.error);
   setTile(
     data ? staleTile(tile, state.error) : tile,
-    state.error ? undefined : (state.refreshedAt ?? undefined),
+    readAt,
   );
 }
 
-/**
- * The warehouses' block, for activateFabric to put in the Compute card under
- * the Fabric capacities, under its own "Databricks" heading that carries the
- * workspace link; activateDatabricks fills it.
- */
+/** The warehouses' block, for activateFabric to put in the Compute band after the capacities; activateDatabricks fills it. */
 export function databricksSection(): HTMLElement {
   return el(
     "div",
     { class: "admin-block admin-databricks" },
-    // Its own heading, so the workspace link sits with Databricks, not on the Compute card.
-    el("div", { class: "dbx-head" }, el("span", { class: "dbx-name" }, "Databricks"), el("span", { class: "dbx-host" })),
+    el("span", { class: "dbx-host" }),
     el("p", { class: "meta refreshed dbx-refreshed" }),
     el("div", { class: "page-status dbx-status", "aria-live": "polite" }),
     // An id, as on the Fabric list, so a redraw can find a card.
@@ -1007,7 +1089,7 @@ export function databricksSection(): HTMLElement {
   );
 }
 
-/** The spend strip's place, the Databricks credit card's body. */
+/** The place of the credit in the Cloud bill band (azure.ts azureSection). */
 export function databricksStrip(): HTMLElement {
   return el("div", { class: "dbx-strip" });
 }
@@ -1031,6 +1113,7 @@ export function activateDatabricks(
   context: ExtensionContext,
   root: HTMLElement,
   stripPlace?: HTMLElement,
+  morePlace?: HTMLElement,
 ): void {
   const status = root.querySelector<HTMLElement>(".dbx-status");
   const list = root.querySelector<HTMLElement>("#databricks-warehouses");
@@ -1061,6 +1144,7 @@ export function activateDatabricks(
     spendAction: 0,
     spendInFlight: false,
     spendFailed: null,
+    spendAsking: false,
     clock: 0,
   };
   let reading: Promise<void> | null = null;
@@ -1070,6 +1154,7 @@ export function activateDatabricks(
     if (reading) return reading;
     if (state.adminOnly && Date.now() - state.adminSince < ADMIN_RECHECK_MS) return Promise.resolve();
     const begin = ++state.clock;
+    const beganAt = Date.now();
     reading = fetchDatabricks(context)
       .then(
         (data) => {
@@ -1082,6 +1167,8 @@ export function activateDatabricks(
           );
           state.error = null;
           state.adminOnly = false;
+          state.refreshedAt = Date.now();
+          if (!data.error) settle(state.failed, (id) => state.data?.warehouses.find((row) => row.id === id), begin, beganAt);
         },
         (error: unknown) => {
           if (isAdminOnly(error)) {
@@ -1096,7 +1183,6 @@ export function activateDatabricks(
         },
       )
       .then(() => {
-        state.refreshedAt = Date.now();
         const queued = followUp;
         followUp = null;
         if (!live()) return;
@@ -1114,8 +1200,10 @@ export function activateDatabricks(
     status,
     list,
     strip,
+    more: morePlace ?? el("div"),
     host,
     refreshed,
+    words: root.querySelector<HTMLElement>(".band-st"),
     render: () => {
       if (live()) render(section);
     },
@@ -1143,6 +1231,7 @@ export function activateDatabricks(
 }
 
 export function deactivateDatabricks(): void {
+  forgetMachines("databricks");
   generation++;
   if (timer) clearTimeout(timer);
   timer = null;

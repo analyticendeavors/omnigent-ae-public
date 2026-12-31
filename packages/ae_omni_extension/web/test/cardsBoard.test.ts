@@ -6,7 +6,6 @@ import { buildBlocks } from "../src/attention";
 import { attentionView } from "../src/attentionView";
 import { resetAttention, setAttention } from "../src/attentionStore";
 import { verdictParts } from "../src/verdict";
-import { openCardsPanel } from "../src/cardsPanel";
 import { adminCard, arrange, type CardId, CARD_SETTINGS_EVENT, mountBoard } from "../src/board";
 import { type CardRow, cardOff, resetCardState, setCards, setHidden } from "../src/cardState";
 import { activateFabric, deactivateFabric } from "../src/fabric";
@@ -193,29 +192,11 @@ describe("the footer and the rail in the DOM", () => {
   });
 });
 
-describe("focus after the opener goes away", () => {
-  it("falls back to the Services tab", () => {
-    setCards(answer(ids.map((id) => row(id))));
-    const cardsBtn = document.createElement("button");
-    cardsBtn.id = "as-tab-services";
-    const gear = document.createElement("button");
-    document.body.append(cardsBtn, gear);
-    const ctx = {
-      server: { request: vi.fn(async () => ({ ok: true, status: 200, body: answer(ids.map((id) => row(id))) })) },
-      storage: { user: { get: vi.fn(), set: vi.fn().mockResolvedValue(undefined) } },
-      navigation: {},
-    } as unknown as ExtensionContext;
-    const panel = openCardsPanel(ctx, { opener: gear });
-    gear.remove();
-    panel.close();
-    expect(document.activeElement).toBe(cardsBtn);
-  });
-});
-
 describe("the page", () => {
-  function context(opts: { admin?: boolean } = {}) {
-    const request = vi.fn(async ({ path }: { method: string; path: string }) => {
+  function context(opts: { admin?: boolean; home?: unknown } = {}) {
+    const request = vi.fn(async ({ path }: { method: string; path: string }): Promise<{ ok: boolean; status: number; body: unknown }> => {
       if (path === "/v1/ae/access") return { ok: true, status: 200, body: { admin: opts.admin !== false, box_admin: true } };
+      if (path === "/v1/ae/home-security" && opts.home) return { ok: true, status: 200, body: opts.home };
       if (path === "/v1/ae/cards")
         return { ok: true, status: 200, body: answer(ids.map((id) => row(id, { on: id !== "social" }))) };
       return { ok: false, status: 500, body: { error: { code: "x", message: "none" } } };
@@ -253,6 +234,43 @@ describe("the page", () => {
     expect(document.querySelector<HTMLElement>("#as-panel-services")!.hidden).toBe(false);
     const open = document.querySelector<HTMLElement>('.ae-cards-page [data-card="vault"] .ae-card-setup')!;
     expect(open.hidden).toBe(false);
+  });
+
+  it("keeps the full Home security band, the path and both links, on the Box tab (2026-12-10: only the Overview shows the button)", async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    const { ctx } = context({
+      home: {
+        reachable: true,
+        stale: false,
+        lastScan: "2026-11-08T09:00:00Z",
+        alerts: 2,
+        firewalla: { api: "up", boxOnline: true, checkedAt: null },
+        portalUrl: "https://fw.firewalla.net/box/abc",
+        link: "https://home.example.com/security",
+        readAt: "2026-11-08T10:00:05Z",
+      },
+    });
+    await activateFabric(ctx);
+    await flush();
+    document.querySelector<HTMLButtonElement>("#as-tab-box")!.click();
+    const card = document.querySelector<HTMLElement>('#as-panel-box .admin-board .admin-card[data-card="home-security"]')!;
+    expect(card).not.toBeNull();
+    expect(card.dataset.wall).toBeUndefined();
+    expect([...card.querySelectorAll(".hs-node b")].map((n) => n.textContent)).toEqual(["Internet", "Firewalla", "2 alerts"]);
+    expect([...card.querySelectorAll(".hs-link")].map((n) => n.textContent)).toEqual(["Security page", "Firewalla"]);
+    // Three gears on the tab, three names; Secrets has no switch of its own, so its gear opens the box card's settings.
+    const gears = [...document.querySelectorAll<HTMLElement>("#as-panel-box .admin-gear")];
+    expect(gears.map((g) => g.getAttribute("aria-label"))).toEqual([
+      "Settings for Box health",
+      "Settings for Secrets on this box",
+      "Settings for Home security",
+    ]);
+    const opened: string[] = [];
+    document.addEventListener("admin-card-settings", (event) => opened.push((event as CustomEvent<string>).detail), { once: true });
+    gears[1].click();
+    expect(opened).toEqual(["box"]);
+    // The button belongs to the Overview's Box label only, never inside the card.
+    expect(card.querySelector(".hs-btn")).toBeNull();
   });
 
   it("tells a box admin that Box health is off instead of drawing the card", async () => {

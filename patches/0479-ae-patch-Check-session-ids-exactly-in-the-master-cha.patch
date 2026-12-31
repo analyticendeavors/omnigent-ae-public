@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:12:46 -0800
+Subject: [PATCH] [ae-patch] Check session ids exactly in the master chat cards
+ and keep the Card by card switch in the settings rows
+
+---
+ .../components/blocks/ApprovalCard.test.tsx   | 53 ++++++++++++++++++-
+ web/src/lib/aeFinishedCard.test.ts            |  7 +++
+ web/src/lib/aeMasterCard.test.ts              | 10 ++++
+ web/src/lib/aeMasterCard.ts                   | 12 +++--
+ web/src/lib/aeQueueCard.test.ts               |  6 +++
+ .../pages/settings/AeMasterChatSettings.tsx   | 35 ++++++++----
+ 6 files changed, 108 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index c9ebac71939bf542f7cd99c081d1502835af74bb..76faf750d4394355acc5cac997437b25c5acbd5a 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -9,7 +9,13 @@ import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+ import { parseEventLines } from "@/lib/sse";
+ import { useChatStore } from "@/store/chatStore";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+-import { askSchema, cardSchema, changed, finishedSchema } from "@/lib/aeMasterCardFixture";
++import {
++  askSchema,
++  cardSchema,
++  changed,
++  finishedSchema,
++  queueSchema,
++} from "@/lib/aeMasterCardFixture";
+ import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
+ 
+ afterEach(() => {
+@@ -2260,6 +2266,51 @@ describe("ApprovalCard — the master chat's own ask card (2026-11-29)", () => {
+   });
+ });
+ 
++describe("ApprovalCard — the master chat's queue card (2026-11-30)", () => {
++  const MASTER = "feedfeedfeedfeedfeedfeedfeedfeed";
++  const renderQueue = (
++    over: {
++      conversationId?: string;
++      requester?: { sessionId: string; ancestorSessionId: string } | null;
++    } = {},
++  ) => {
++    const client = new QueryClient();
++    client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: MASTER, waiting: 0, unseen: false });
++    return render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <ApprovalCard
++            elicitationId="elic_queue"
++            message="Master chat"
++            phase="pre_tool_use"
++            policyName="claude_native_permission"
++            contentPreview=""
++            requestedSchema={queueSchema()}
++            status="pending"
++            response={null}
++            conversationId={over.conversationId ?? MASTER}
++            requester={over.requester ?? null}
++          />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++  };
++
++  it("draws the queue card in the registered master chat, with no Reject", () => {
++    renderQueue();
++    expect(screen.getByTestId("ae-queue-card")).toBeDefined();
++    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
++  });
++
++  it("never draws it in another chat or for a mirrored child prompt", () => {
++    renderQueue({ conversationId: "0123456789abcdef0123456789abcdef" });
++    expect(screen.queryByTestId("ae-queue-card")).toBeNull();
++    cleanup();
++    renderQueue({ requester: { sessionId: "conv_child", ancestorSessionId: MASTER } });
++    expect(screen.queryByTestId("ae-queue-card")).toBeNull();
++  });
++});
++
+ describe("ApprovalCard — slots full ask", () => {
+   const SLOTS =
+     "Slots full: 1 of 1 taken. Run this as the 2nd? 1. Alpha (elapsed 1h) To park one instead, the longest running: Alpha. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.";
+diff --git a/web/src/lib/aeFinishedCard.test.ts b/web/src/lib/aeFinishedCard.test.ts
+index 2bedb06b8b06e4ab9888d6ae6ffa8664001cd7dc..1df3e98a2e291aa0627ae151e8c2fd57e64fede7 100644
+--- a/web/src/lib/aeFinishedCard.test.ts
++++ b/web/src/lib/aeFinishedCard.test.ts
+@@ -35,6 +35,13 @@ describe("aeFinishedCardOf", () => {
+     for (const edit of bad) expect(aeFinishedCardOf(changed(finishedSchema(2), edit))).toBeNull();
+   });
+ 
++  it("refuses a session id that is not exactly 32 hex characters", () => {
++    const schema = finishedSchema() as Obj;
++    const rows = (schema["x-ae-card"] as Obj).rows as { session: Obj }[];
++    rows[0].session.id = `${"a".repeat(32)}?x`;
++    expect(aeFinishedCardOf(schema)).toBeNull();
++  });
++
+   it("is never the question card, and the question parser never reads it", () => {
+     expect(aeMasterCardOf(finishedSchema())).toBeNull();
+   });
+diff --git a/web/src/lib/aeMasterCard.test.ts b/web/src/lib/aeMasterCard.test.ts
+index 06934b5ea5cc14626727019735da0ff214c9aa1b..0c8ffe54215eb2aa817ec7cecc37a2ce89055055 100644
+--- a/web/src/lib/aeMasterCard.test.ts
++++ b/web/src/lib/aeMasterCard.test.ts
+@@ -6,6 +6,16 @@ type Obj = Record<string, unknown>;
+ const choice = (card: Obj, i: number) => (card.choices as Obj[])[i];
+ const enumOf = (schema: Obj) => ((schema.properties as Obj).choice as Obj).enum as string[];
+ 
++describe("aeMasterCardOf session id", () => {
++  it("refuses an id that is not exactly 32 hex characters", () => {
++    const schema = cardSchema() as Obj;
++    const card = schema["x-ae-card"] as Obj;
++    expect(aeMasterCardOf(schema)).not.toBeNull();
++    (card.session as Obj).id = `${"a".repeat(32)}#x`;
++    expect(aeMasterCardOf(schema)).toBeNull();
++  });
++});
++
+ describe("aeMasterCardOf accepts", () => {
+   it("two choices with every optional key", () => {
+     const card = aeMasterCardOf(cardSchema());
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index 41e2c0961ada71712d0eb84fb08e5fc6c120a4f3..225ce412b18cdb620351f8e992cf1f8416783534 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -9,7 +9,6 @@
+ 
+ import { useContext, useSyncExternalStore } from "react";
+ import { QueryClientContext } from "@tanstack/react-query";
+-import { isSessionPath } from "@/lib/aeSessionLinks";
+ import { readAeMasterChatId } from "@/lib/aeMasterChat";
+ 
+ /** The key of the card's data inside the pop-up's `requestedSchema`. */
+@@ -22,6 +21,9 @@ export const AE_CARD_MAX_CHOICES = 4;
+ /** Progress pips are drawn for up to this many questions. */
+ export const AE_CARD_MAX_PIPS = 12;
+ 
++/** A session id is exactly 32 lowercase hex characters: a link built from it cannot carry a query. */
++const SESSION_ID = /^[0-9a-f]{32}$/;
++
+ const CAPS = {
+   title: 80,
+   topic: 80,
+@@ -144,7 +146,7 @@ export function aeMasterCardOf(
+   const session = exact(card.session, ["id", "title"]);
+   const sessionId = session && text(session.id, 64);
+   const title = session && text(session.title, CAPS.title);
+-  if (!sessionId || !title || !isSessionPath(`/c/${sessionId}`)) return null;
++  if (!sessionId || !title || !SESSION_ID.test(sessionId)) return null;
+   let topic: string | null = null;
+   if ("topic" in card && (topic = text(card.topic, CAPS.topic)) === null) return null;
+   let quote: string | null = null;
+@@ -285,7 +287,7 @@ function parseFinishedRow(raw: unknown, index: number): AeFinishedRow | null {
+   const session = exact(r.session, ["id", "title"]);
+   const id = session && text(session.id, 64);
+   const title = session && text(session.title, CAPS.title);
+-  if (!id || !title || !isSessionPath(`/c/${id}`)) return null;
++  if (!id || !title || !SESSION_ID.test(id)) return null;
+   let pr: AeFinishedRow["pr"] = null;
+   if ("pr" in r) {
+     const p = exact(r.pr, ["number", "more", "state"]);
+@@ -475,7 +477,7 @@ export function aeAskCardOf(
+     const s = exact(card.session, ["id", "title"]);
+     const id = s && text(s.id, 64);
+     const title = s && text(s.title, ASK_CAPS.title);
+-    if (!id || !title || !isSessionPath(`/c/${id}`)) return null;
++    if (!id || !title || !SESSION_ID.test(id)) return null;
+     session = { id, title };
+   }
+   if (!session && choices.some((c) => c.relay)) return null;
+@@ -607,7 +609,7 @@ function parseQueueGroup(
+     const e = exact(item, ["id", "title"], withReasons ? ["reason"] : []);
+     const id = e && text(e.id, 64);
+     const title = e && text(e.title, CAPS.title);
+-    if (!e || !id || !title || !isSessionPath(`/c/${id}`)) return null;
++    if (!e || !id || !title || !SESSION_ID.test(id)) return null;
+     let reason: string | null = null;
+     if (withReasons) {
+       if (typeof e.reason !== "string" || !QUEUE_REASONS.has(e.reason)) return null;
+diff --git a/web/src/lib/aeQueueCard.test.ts b/web/src/lib/aeQueueCard.test.ts
+index ef741d6a755cd0eecf1edaff248cf5ef0a18b58b..45e962ff423ef438646bb2a5f3406d19e17f5acb 100644
+--- a/web/src/lib/aeQueueCard.test.ts
++++ b/web/src/lib/aeQueueCard.test.ts
+@@ -75,6 +75,12 @@ describe("aeQueueCardOf", () => {
+       (s) =>
+         void ((s["x-ae-card"].there.names as Record<string, unknown>[])[0].reason = "mcp_form"),
+     ],
++    [
++      "a session id that carries a query",
++      (s) =>
++        void ((s["x-ae-card"].questions.names as Record<string, unknown>[])[0].id =
++          `${"a".repeat(32)}?x`),
++    ],
+     ["merged above the count", (s) => void (s["x-ae-card"].finished.merged = 9)],
+     ["a long oldest", (s) => void (s["x-ae-card"].questions.oldest = "o".repeat(41))],
+     [
+diff --git a/web/src/pages/settings/AeMasterChatSettings.tsx b/web/src/pages/settings/AeMasterChatSettings.tsx
+index 6b0246cf107d7548357e1523544f29acab6a2f9f..3073dfbc30047b1717a55c9c2d9dc5e44bb35dc3 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.tsx
+@@ -56,7 +56,8 @@ function useMasterSave() {
+   return { state, saving, write };
+ }
+ 
+-const CELL = "flex h-12 min-w-0 items-center gap-2 px-3.5 whitespace-nowrap";
++const CELL =
++  "flex h-12 min-w-0 items-center gap-1.5 px-1.5 whitespace-nowrap @min-[640px]:gap-2 @min-[640px]:px-3.5";
+ 
+ function Card() {
+   const { state, saving, write } = useMasterSave();
+@@ -78,11 +79,15 @@ function Card() {
+ 
+   const briefAt = state?.master_brief_at ?? DEFAULT_BRIEF_AT;
+   return (
+-    // Two columns only when the card itself is wide enough for both cells on one line: from a
+-    // 768 px window up the settings sit beside the sidebar, so the viewport width says little.
++    // The cells share a row only when the card itself is wide enough: the brief takes a full row
++    // from 340 px (the two switches share the next), and all three sit in one row from 640 px.
++    // The settings sit beside the sidebar from a 768 px window up, so the viewport says little.
+     <div ref={card} id="master-chat" className="@container" data-testid="ae-master-chat">
+-      <div className="grid grid-cols-1 divide-y divide-border @min-[640px]:grid-cols-3 @min-[640px]:divide-x @min-[640px]:divide-y-0">
+-        <div className={CELL} data-testid="ae-master-brief">
++      <div className="grid grid-cols-1 @min-[340px]:grid-cols-2 @min-[640px]:grid-cols-3">
++        <div
++          className={`${CELL} @min-[340px]:col-span-2 @min-[640px]:col-span-1`}
++          data-testid="ae-master-brief"
++        >
+           <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+           <span id={briefLabel} className="text-ui font-medium">
+             {AE_SETTING_HINTS["master.brief"].label}
+@@ -121,8 +126,14 @@ function Card() {
+             </SelectContent>
+           </Select>
+         </div>
+-        <div className={CELL} data-testid="ae-master-alerts">
+-          <BellIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <div
++          className={`${CELL} border-t border-border @min-[640px]:border-t-0 @min-[640px]:border-l`}
++          data-testid="ae-master-alerts"
++        >
++          <BellIcon
++            className="hidden size-4 shrink-0 text-muted-foreground @min-[640px]:block"
++            aria-hidden="true"
++          />
+           <span id={alertsLabel} className="text-ui font-medium">
+             {AE_SETTING_HINTS["master.alerts"].label}
+           </span>
+@@ -138,8 +149,14 @@ function Card() {
+             componentId="settings.general.master_alerts"
+           />
+         </div>
+-        <div className={CELL} data-testid="ae-master-cards">
+-          <Layers2Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <div
++          className={`${CELL} border-t border-border @min-[340px]:border-l @min-[640px]:border-t-0`}
++          data-testid="ae-master-cards"
++        >
++          <Layers2Icon
++            className="hidden size-4 shrink-0 text-muted-foreground @min-[640px]:block"
++            aria-hidden="true"
++          />
+           <span id={cardsLabel} className="text-ui font-medium">
+             {AE_SETTING_HINTS["master.cards_per_call"].label}
+           </span>

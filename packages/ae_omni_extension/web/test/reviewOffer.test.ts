@@ -131,7 +131,7 @@ describe("the merged card's review offer", () => {
     const first = target.querySelector<HTMLElement>('[data-pr$="/pull/1"]')!;
     [...first.querySelectorAll("button")].find((b) => b.textContent === "Merge")!.click();
     [...first.querySelectorAll("button")]
-      .find((b) => b.textContent === "Squash into main")!
+      .find((b) => b.textContent === "Merge as one commit into main")!
       .click();
     await flush();
     let done = target.querySelector<HTMLElement>(".card-pr-merged")!;
@@ -165,7 +165,7 @@ describe("the review offer with a cached list", () => {
       const node = target.querySelector<HTMLElement>(`[data-pr$="/pull/${n}"]`)!;
       [...node.querySelectorAll("button")].find((b) => b.textContent === "Merge")!.click();
       [...node.querySelectorAll("button")]
-        .find((b) => b.textContent === "Squash into main")!
+        .find((b) => b.textContent === "Merge as one commit into main")!
         .click();
       await flush();
     };
@@ -181,5 +181,74 @@ describe("the review offer with a cached list", () => {
       expect(buttons(node)).toContain("Mark session done");
       expect(node.querySelector(".pr-more-open")).toBeNull();
     }
+  });
+});
+
+// 2026-11-30: Mark session done calls the done route, and the card says whether
+// the session was asked about cleanup.
+describe("the merged card after Mark session done", () => {
+  async function mergedWith(sessions: PrSessionRef[]) {
+    const deps = stubContext();
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    renderPrsSection(target, { data: prs([card(1, sessions)]), error: null }, deps);
+    const node = target.querySelector<HTMLElement>('[data-pr$="/pull/1"]')!;
+    [...node.querySelectorAll("button")].find((b) => b.textContent === "Merge")!.click();
+    [...node.querySelectorAll("button")]
+      .find((b) => b.textContent === "Merge as one commit into main")!
+      .click();
+    await flush();
+    return { deps, target, done: target.querySelector<HTMLElement>(".card-pr-merged")! };
+  }
+
+  it("says each button frees a slot and asks when the card has several sessions", async () => {
+    const { done } = await mergedWith([S1, S2]);
+    expect(done.querySelector(".pr-done-hint")?.textContent).toBe(
+      "each frees a slot, asks to clean up",
+    );
+  });
+
+  it.each([
+    [{ status: "review", asked: true }, " It will ask before cleaning up."],
+    [{ status: "reference", asked: false, reason: "already-done" }, ""],
+    [{ status: "review", asked: false, reason: "503" }, " The cleanup question did not send."],
+  ])("names the session and reports %o", async (answer, tail) => {
+    const { deps, target, done } = await mergedWith([S1]);
+    const request = vi.mocked(deps.context.server.request);
+    request.mockResolvedValueOnce({ ok: true, status: 200, body: answer } as never);
+    [...done.querySelectorAll("button")].find((b) => b.textContent === "Mark session done")!.click();
+    await flush();
+    expect(request).toHaveBeenCalledWith({
+      method: "POST",
+      path: "/v1/ae/sessions/s1/done",
+      body: undefined,
+    });
+    expect(done.querySelector(".pr-done .meta")?.textContent).toBe(
+      `"Merge button" marked done. Its slot is free.${tail}`,
+    );
+    // The refresh after the click redraws the card: the sentence stays, alone.
+    renderPrsSection(target, { data: prs([]), error: null }, deps);
+    const redrawn = target.querySelector<HTMLElement>(".card-pr-merged .pr-done")!;
+    expect(redrawn.textContent).toBe(`"Merge button" marked done. Its slot is free.${tail}`);
+    expect(redrawn.querySelector("button, .pr-done-hint")).toBeNull();
+  });
+
+  it("keeps the button and its hint, and remembers nothing, when the click fails", async () => {
+    const { deps, target, done } = await mergedWith([S1]);
+    const request = vi.mocked(deps.context.server.request);
+    request.mockResolvedValueOnce({
+      ok: false,
+      status: 502,
+      body: { error: { message: "marking the session done failed: 503" } },
+    } as never);
+    [...done.querySelectorAll("button")].find((b) => b.textContent === "Mark session done")!.click();
+    await flush();
+    expect(done.querySelector(".pr-done button")?.textContent).toBe("Mark session done");
+    expect(done.querySelector(".pr-done-hint")).not.toBeNull();
+    expect(done.textContent).toContain("marking the session done failed: 503");
+    renderPrsSection(target, { data: prs([]), error: null }, deps);
+    const redrawn = target.querySelector<HTMLElement>(".card-pr-merged .pr-done")!;
+    expect(redrawn.querySelector(".pr-done-note")).toBeNull();
+    expect(redrawn.querySelector("button")?.textContent).toBe("Mark session done");
   });
 });

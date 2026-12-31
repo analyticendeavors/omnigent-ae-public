@@ -5,10 +5,11 @@ import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoxActionOffer, BoxCleanupState, BoxHealthView, BoxUser } from "../src/api";
 import { getFilter, resetAttention, setAttention } from "../src/attentionStore";
-import { cardHealth, openByDefault } from "../src/board";
+import { bandCard, cardHealth, openByDefault } from "../src/board";
 import {
   activateBoxHealth,
   agoText,
+  datedClock,
   BOX_HEALTH_HINTS,
   POLL_MS,
   boxHealthSection,
@@ -19,10 +20,10 @@ import {
   offerForNeed,
   openCleanup,
   openDetails,
+  rendersText,
   sizeText,
   sparkline,
   summaryNode,
-  summaryOf,
   tileOf,
   updateSummary,
   worstOf,
@@ -159,65 +160,15 @@ describe("the words", () => {
 });
 
 describe("the summary", () => {
-  it("shows the worst three needs, then how many more", () => {
-    const v = view({ needs: [need(1, "red"), need(2), need(3), need(4), need(5)] });
-    const s = summaryOf(v);
-    expect(s.needs.map((n) => n.text)).toEqual(["Need 1", "Need 2", "Need 3"]);
-    expect(s.more).toBe(2);
-    const node = summaryNode(v, () => {});
-    // The needs are listed once, in the Needs you panel; the card no longer draws them.
-    expect(node.querySelector(".bh-need")).toBeNull();
-    expect(node.querySelector(".bh-more")).toBeNull();
-    expect([...node.querySelectorAll(".bh-tile .bh-lbl")].map((n) => n.textContent)).toEqual([
-      "Heat",
-      "CPU",
-      "Memory",
-      "Storage",
-      "Bloat",
-    ]);
-  });
-
-  it("puts the status line first, then the five tiles, then the link to the Needs you panel", () => {
+  it("puts the tiles first, then the cleanup request, then the way to Needs you and Details", () => {
     setAttention(overview([item("b1", { source: "box", kind: "heat" }), item("g1")]));
     const node = summaryNode(view({ needs: [need(1)] }), () => {});
-    expect([...node.children].map((n) => n.className)).toEqual(["bh-status", "bh-rest"]);
-    const kids = [...node.querySelector(".bh-rest")!.children].map((n) => n.className);
-    expect(kids).toEqual(["bh-tiles"]);
-    expect(node.querySelector(".bh-age")?.textContent).toBe("read 3 m ago");
-    expect(node.querySelectorAll(".bh-tiles > .bh-tile[title]")).toHaveLength(5);
-    expect(node.querySelector(".bh-tile")?.getAttribute("aria-label")).toBe("Heat: CPU 91C · SSD 49C");
-    // One box item in the panel (the Git one is not this card's): the header pill and button.
-    expect(node.querySelector(".bh-worst")?.textContent).toContain("1 need you");
-    expect(node.querySelector(".bh-status .needs-link-btn")?.textContent).toBe("See in Needs you");
+    expect([...node.children].map((n) => n.className)).toEqual(["bh-first", "bt-tiles", "bh-ask-slot", "bh-request", "band-acts"]);
+    expect([...node.querySelectorAll(".bt-label")].map((n) => n.textContent)).toEqual(["Heat", "CPU", "Memory", "Disk", "Leftovers"]);
+    expect(node.querySelector(".band-acts .needs-link-btn")?.textContent).toBe("See in Needs you");
+    // The needs are listed once, in the Needs you panel; the band does not draw them.
+    expect(node.querySelector(".bh-need")).toBeNull();
     expect(node.querySelector(".bh-todo")).toBeNull();
-  });
-
-  it("counts the pill from the panel once it has read, and explains a zero", () => {
-    const v = view({ tone: "amber", needs: [need(1), need(2)] });
-    // Before the panel's read: the monitor's own count.
-    expect(worstOf(v)).toMatchObject({ text: "2 need you" });
-    // One box item open, one held by a working chat: the panel counts one.
-    setAttention(
-      overview([
-        item("b1", { source: "box", kind: "heat" }),
-        item("b2", { source: "box", kind: "units", working: { session_id: "s", title: "t", path: "/s/s" } }),
-      ]),
-    );
-    expect(worstOf(v)).toEqual({ text: "1 need you", tone: "amber" });
-    // A long answer cut rows to fit: the server's full count wins over the rows left.
-    setAttention(
-      overview([item("b1", { source: "box", kind: "heat" })], {
-        more: 3,
-        counts: { urgent: 0, review: 4, by_source: { box: { urgent: 0, review: 4 } } },
-      }),
-    );
-    expect(worstOf(v)).toMatchObject({ text: "4 need you" });
-    // Nothing counts: not "OK" in amber, and the title says why.
-    setAttention(overview([]));
-    const zero = worstOf(v);
-    expect(zero).toMatchObject({ text: "0 need you", tone: "amber" });
-    expect(zero.title).toMatch(/dismissed or a chat is working/);
-    expect(worstOf(view())).toEqual({ text: "OK", tone: "green" });
   });
 
   it("opens the panel filtered to the box from the link", () => {
@@ -233,14 +184,7 @@ describe("the summary", () => {
     const node = summaryNode(view(), () => {});
     expect(node.querySelector(".needs-link-btn")).toBeNull();
     expect(node.querySelector(".bh-todo")).toBeNull();
-    expect(node.querySelectorAll(".bh-tile")).toHaveLength(5);
-  });
-
-  it("tints a tile by its tone", () => {
-    const v = view();
-    v.areas[0].tone = "amber";
-    const node = summaryNode(v, () => {});
-    expect(node.querySelector(".bh-tile")?.classList.contains("bh-t-amber")).toBe(true);
+    expect(node.querySelectorAll(".bt")).toHaveLength(5);
   });
 
   it("draws a missing reading as one grey line plus the setup command", () => {
@@ -248,7 +192,7 @@ describe("the summary", () => {
     const node = summaryNode(v, () => {});
     expect(node.textContent).toContain("No reading from the box yet.");
     expect(node.querySelector("code")?.textContent).toBe("systemctl --user enable --now x.timer");
-    expect(node.querySelector(".bh-age")?.textContent).toBe("no reading yet");
+    expect(node.classList.contains("is-stale")).toBe(true);
   });
 
   it("dims a stale reading", () => {
@@ -257,44 +201,71 @@ describe("the summary", () => {
   });
 });
 
-describe("the worst-state pill", () => {
-  it("says N need you in the server's tone, OK when green, No reading when missing", () => {
-    expect(worstOf(view({ tone: "amber", needs: [need(1), need(2), need(3)] }))).toEqual({
-      text: "3 need you",
-      tone: "amber",
+describe("the band's state", () => {
+  const worst = (id: string, tone: "amber" | "red") => {
+    const v = view({ tone, needs: [{ ...need(1, tone), area: id }] });
+    v.areas.find((area) => area.id === id)!.tone = tone;
+    return v;
+  };
+
+  it("names the trouble in words, in the server's tone", () => {
+    expect(worstOf(view())).toMatchObject({ text: "The box is fine", tone: "ok", title: "Read 3 m ago" });
+    expect(worstOf(worst("storage", "red"))).toMatchObject({ text: "The disk is almost full", short: "Disk almost full", tone: "err" });
+    expect(worstOf(worst("cpu", "amber"))).toMatchObject({ text: "The box is busy", tone: "warn" });
+    expect(worstOf(worst("heat", "amber"))).toMatchObject({ text: "The box runs hot", tone: "warn" });
+    expect(worstOf(worst("memory", "red"))).toMatchObject({ text: "Memory is tight", tone: "err" });
+    expect(worstOf(view({ state: "missing", tone: "grey", age_s: null }))).toEqual({ text: "No reading yet", tone: "idle" });
+    expect(worstOf(view({ state: "stale", tone: "amber", age_s: 7200 }))).toMatchObject({ text: "Read 2 h ago", tone: "warn" });
+  });
+
+  it("names the area with a problem to solve before one that is only as amber", () => {
+    const v = view({ tone: "amber", needs: [{ ...need(1), area: "storage" }] });
+    v.areas[1].tone = "amber";
+    v.areas[3].tone = "amber";
+    expect(worstOf(v).text).toBe("The disk is almost full");
+  });
+
+  it("counts the needs when no area carries the tone, and explains why nothing is counted", () => {
+    const v = view({ tone: "amber", needs: [need(1), need(2)] });
+    // Before the panel's read: the monitor's own count.
+    expect(worstOf(v).text).toBe("2 need you");
+    // One box item open, one held by a working chat: the panel counts one.
+    setAttention(
+      overview([
+        item("b1", { source: "box", kind: "heat" }),
+        item("b2", { source: "box", kind: "units", working: { session_id: "s", title: "t", path: "/s/s" } }),
+      ]),
+    );
+    expect(worstOf(v).text).toBe("1 needs you");
+    // A long answer cut rows to fit: the server's full count wins over the rows left.
+    setAttention(
+      overview([item("b1", { source: "box", kind: "heat" })], {
+        more: 3,
+        counts: { urgent: 0, review: 4, by_source: { box: { urgent: 0, review: 4 } } },
+      }),
+    );
+    expect(worstOf(v).text).toBe("4 need you");
+    // Nothing counts: still amber, never "fine", and the title says why.
+    setAttention(overview([]));
+    expect(worstOf(v)).toMatchObject({ text: "Nothing needs you", tone: "warn" });
+    expect(worstOf(v).title).toMatch(/dismissed or a chat is working/);
+  });
+
+  it("is written beside the band's name and follows the poll", async () => {
+    const { context } = stubContext({
+      "/v1/ae/box-health": [ok(worst("storage", "red")), ok(view())],
     });
-    expect(worstOf(view())).toEqual({ text: "OK", tone: "green" });
-    expect(worstOf(view({ state: "missing", tone: "grey" }))).toEqual({ text: "No reading", tone: "grey" });
-  });
-
-  it("draws a neutral icon for no reading and a warning icon for a need", () => {
-    const missing = summaryNode(view({ state: "missing", tone: "grey" }), () => {});
-    const need1 = summaryNode(view({ tone: "amber", needs: [need(1)] }), () => {});
-    const icon = (n: HTMLElement) => n.querySelector(".bh-worst svg")?.getAttribute("class");
-    expect(icon(missing)).toContain("icon-circle-dashed");
-    expect(icon(need1)).toContain("icon-alert");
-  });
-
-  it("keeps the age and its hint together in one nowrap group", () => {
-    const node = summaryNode(view(), () => {});
-    const read = node.querySelector(".bh-when .bh-read")!;
-    expect(read.querySelector(".bh-age")).not.toBeNull();
-    expect(read.querySelector(".ae-hint-btn")).not.toBeNull();
-  });
-
-  it("is drawn in the status line with a title, and kept in step by updateSummary", () => {
-    const node = summaryNode(view(), () => {});
-    const details = node.querySelector(".bh-details");
-    const pill = node.querySelector<HTMLElement>(".bh-worst")!;
-    expect(pill.textContent).toBe("OK");
-    expect(pill.classList.contains("bh-worst-green")).toBe(true);
-    expect(pill.getAttribute("title")).toBeTruthy();
-    updateSummary(node, view({ tone: "red", needs: [need(1, "red"), need(2)] }));
-    expect(node.querySelector(".bh-worst")).toBe(pill);
-    expect(pill.textContent).toBe("2 need you");
-    expect(pill.classList.contains("bh-worst-red")).toBe(true);
-    expect(pill.classList.contains("bh-worst-green")).toBe(false);
-    expect(node.querySelector(".bh-details")).toBe(details);
+    const root = bandCard("box", "Box health", document.createElementNS("http://www.w3.org/2000/svg", "svg"), [boxHealthSection()]);
+    document.body.appendChild(root);
+    activateBoxHealth(context, root);
+    expect(root.querySelector(".band-st")?.textContent).toBe("Reading...");
+    await flush();
+    expect(root.querySelector(".band-st .band-long")?.textContent).toBe("The disk is almost full");
+    expect(root.querySelector<HTMLElement>(".band")?.dataset.tone).toBe("err");
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+    expect(root.querySelector(".band-st")?.textContent).toBe("The box is fine");
+    expect(root.querySelector<HTMLElement>(".band")?.dataset.tone).toBe("ok");
   });
 });
 
@@ -325,7 +296,7 @@ describe("the tile", () => {
       summary: "Temp folder count stopped early",
       health: "attention",
     });
-    expect(worstOf(v)).toMatchObject({ text: "1 need you", tone: "amber" });
+    expect(worstOf(v)).toMatchObject({ text: "Leftovers need a look", tone: "warn" });
   });
 
   it("makes the card a problem, and unfolds it on a phone, when it is red", async () => {
@@ -370,6 +341,20 @@ describe("the Details dialog", () => {
     expect(text).toContain("14 live sessions protected");
     expect(text).toContain("4 Remote Control");
     expect(text).toContain("24 worktrees");
+  });
+
+  it("draws the load, the CPU's and the GPU's busy percent, and no GPU line on a box without one", () => {
+    const names = (v: BoxHealthView) => [...detailsBody(v).querySelectorAll(".bh-spark-name")].map((n) => n.textContent);
+    const v = view();
+    expect(names(v)).toEqual(["CPU 24 h", "SSD 24 h", "Load 24 h", "CPU busy 24 h"]);
+    expect(detailsBody(v).textContent).not.toContain("CPU and GPU");
+    v.details.heat!.gpu_busy_pct = 21.3;
+    Object.assign(v.history, { cpu_busy_pct: [10, 99], gpu_busy_pct: [5, 81] });
+    expect(names(v)).toEqual(["CPU 24 h", "SSD 24 h", "Load 24 h", "CPU busy 24 h", "GPU busy 24 h"]);
+    expect(detailsBody(v).textContent).toContain("CPU and GPU");
+    const text = detailsBody(v).textContent;
+    expect(text).toContain("GPU busy 21%");
+    expect(text).toContain("highest 81");
   });
 
   it("draws a sparkline that breaks at a gap and says its highest", () => {
@@ -509,7 +494,8 @@ describe("who sees what", () => {
     expect(document.querySelectorAll("[data-card]").length).toBeGreaterThan(5);
     const body = document.querySelector('[data-card="box"] .admin-card-body')!;
     expect(body.firstElementChild?.className).toContain("admin-boxhealth");
-    expect(document.querySelector('.rail-block[data-area="box"]')).not.toBeNull();
+    // 2026-12-11: the area-tab Overview is the summary board (its health blocks left with the old Overview).
+    expect(document.querySelector("#as-panel-overview .ob")).not.toBeNull();
   });
 
   it("draws the page as before when /v1/ae/access cannot be read, even on a second try", async () => {
@@ -545,7 +531,6 @@ describe("the dialog and the poll", () => {
     const { root, details, advance } = await openFromPage();
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
     await advance(60_000);
-    expect(root.querySelector(".bh-age")?.textContent).toBe("read 60 m ago");
     expect(root.querySelector(".bh-details")).toBe(details);
     expect(details.isConnected).toBe(true);
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -556,23 +541,22 @@ describe("the dialog and the poll", () => {
   it("does not close an open hint on the summary when the poll redraws", async () => {
     const { root, advance } = await openFromPage();
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    const hintButton = root.querySelector<HTMLButtonElement>(".bh-when .ae-hint-btn")!;
+    const hintButton = root.querySelector<HTMLButtonElement>(".band-acts .ae-hint-btn")!;
     hintButton.click();
     expect(hasOpenHint()).toBe(true);
     await advance(60_000);
-    expect(root.querySelector(".bh-when .ae-hint-btn")).toBe(hintButton);
+    expect(root.querySelector(".band-acts .ae-hint-btn")).toBe(hintButton);
     expect(hasOpenHint()).toBe(true);
     expect(hintButton.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("updates the lines under the header in place", () => {
+  it("updates the tiles in place", () => {
     const first = summaryNode(view(), () => {});
-    const head = first.querySelector(".bh-status");
+    const heat = first.querySelector(".bt");
     updateSummary(first, view({ state: "stale", tone: "amber", age_s: 2520, needs: [need(1)] }));
-    expect(first.querySelector(".bh-status")).toBe(head);
+    expect(first.querySelector(".bt")).toBe(heat);
     expect(first.classList.contains("is-stale")).toBe(true);
     expect(first.querySelectorAll(".needs-link")).toHaveLength(0);
-    expect(first.querySelector(".bh-age")?.textContent).toBe("read 42 m ago");
   });
 
   it("lets an open hint inside the dialog take Escape first, then the dialog closes", () => {
@@ -729,6 +713,18 @@ describe("cleanup offers", () => {
     expect(detailsBody(withActions()).textContent).not.toContain("Aged automatically");
   });
 
+  it("counts old scratch items apart from folders, singular when one, hidden when none", () => {
+    const one = detailsBody(
+      withActions({ details: { ...view().details, cleanup: { enabled: true, auto_aged: [], auto_items: { count: 1, bytes: 5 * 1024 * 1024 } } } }),
+    );
+    expect(one.textContent).toContain("1 old scratch item in kept chats");
+    const many = detailsBody(
+      withActions({ details: { ...view().details, cleanup: { enabled: true, auto_aged: [], auto_items: { count: 3, bytes: 0 } } } }),
+    );
+    expect(many.textContent).toContain("3 old scratch items in kept chats");
+    expect(detailsBody(withActions()).textContent).not.toContain("scratch item");
+  });
+
   it("shows one quiet auto-clean line only when the box posted a sweep record", () => {
     const sweep = { at: "2026-11-28T06:17:00Z", removed: 212, bytes: 134 * 1024 * 1024, skipped: 3, failed: 0, partial: false };
     const shown = detailsBody(
@@ -737,6 +733,18 @@ describe("cleanup offers", () => {
     expect(shown.textContent).toContain("Auto-clean: last run");
     expect(shown.textContent).toContain("removed 212 items, 134 MB");
     expect(detailsBody(withActions()).textContent).not.toContain("Auto-clean");
+  });
+
+  it("shows the date on the auto-clean line only when the record is not from today", () => {
+    const now = new Date(2026, 10, 28, 9, 0);
+    const time = new Date(2026, 10, 28, 6, 17).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(datedClock(new Date(2026, 10, 28, 6, 17).toISOString(), now)).toBe(time);
+    const older = datedClock(new Date(2026, 10, 26, 6, 17).toISOString(), now);
+    expect(older).toContain("Nov");
+    expect(older).toContain("26");
+    expect(older).toContain(time);
+    expect(datedClock("not a date", now)).toBe("unknown");
+    expect(datedClock(null, now)).toBe("never");
   });
 
   it("matches a Needs-you line to an offer by action and owner (any owner for Docker)", () => {
@@ -761,13 +769,72 @@ describe("cleanup offers", () => {
     document.body.appendChild(opener);
     expect(openCleanup({ id: "claude_scratch", owner: "UserB" }, opener)).toBe(false);
     expect(openCleanup({ id: "claude_scratch", owner: "UserA", where: "box" }, opener)).toBe(true);
-    expect(document.querySelector(".bh-confirm-text")?.textContent).toBe(FOUR[0].confirm);
-    expect(document.querySelectorAll(".bh-confirm .bh-act")).toHaveLength(2);
+    // In the page, with the one that was pressed, though four are on offer.
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(root.querySelector(".bh-ask-text")?.textContent).toBe(FOUR[0].confirm);
+    expect(root.querySelectorAll(".bh-ask .bh-act")).toHaveLength(2);
   });
 
-  it("puts no Clean up button on the card's own summary any more", () => {
+  it("tells the row that opened it when the question closes, once", async () => {
+    vi.useFakeTimers();
+    const { context } = stubContext({ "/v1/ae/box-health": [ok(withActions())] });
+    const root = boxHealthSection();
+    document.body.appendChild(root);
+    activateBoxHealth(context, root);
+    await vi.advanceTimersByTimeAsync(0);
+    const closed = vi.fn();
+    expect(openCleanup({ id: "claude_scratch", owner: "UserA", where: "box" }, null, closed)).toBe(true);
+    expect(closed).not.toHaveBeenCalled();
+    root.querySelector<HTMLButtonElement>(".bh-ask-close")!.click();
+    expect(root.querySelector(".bh-ask")).toBeNull();
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it("draws no need, and no button of a need, on the band", () => {
     const v = withActions({ needs: [{ ...need(1), action: "claude_scratch", owner: "UserA" }] });
     expect(summaryNode(v, () => {}).querySelector(".bh-need-act")).toBeNull();
+  });
+});
+
+describe("the Leftovers tile's Clean up button", () => {
+  const docker = (bytes: number) => ({ ...offer({ id: "docker_prune", owner: "all", label: "Prune Docker", bytes }) });
+
+  it("opens the confirm step of the one cleanup that can run, with the newest reading", () => {
+    const node = summaryNode(view({ actions: [docker(GIB)] }), () => {});
+    document.body.appendChild(node);
+    updateSummary(node, view({ actions: [docker(3 * GIB)] }));
+    const clean = node.querySelector<HTMLButtonElement>(".bh-clean")!;
+    expect(node.querySelector('[data-area="bloat"] .bt-now')?.textContent).toBe("3.0 GB can go");
+    clean.focus();
+    clean.click();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(node.querySelector(".bh-ask-text")).not.toBeNull();
+    expect(clean.getAttribute("aria-expanded")).toBe("true");
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(node.querySelector(".bh-ask")).toBeNull();
+    expect(clean.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(clean);
+  });
+
+  it("opens Details when several can run", () => {
+    const node = summaryNode(view({ actions: [docker(GIB), offer({ id: "tmp_litter", bytes: GIB })] }), () => {});
+    document.body.appendChild(node);
+    node.querySelector<HTMLButtonElement>(".bh-clean")!.click();
+    expect(document.querySelector('[role="dialog"] h3')?.textContent).toBe("Box health details");
+    expect(document.querySelector('[role="dialog"] .bh-confirm-text')).toBeNull();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+
+  it("keeps the focus across a poll, and gives it to Details when nothing is left", () => {
+    const node = summaryNode(view({ actions: [docker(GIB)] }), () => {});
+    document.body.appendChild(node);
+    const clean = node.querySelector<HTMLButtonElement>(".bh-clean")!;
+    clean.focus();
+    updateSummary(node, view({ actions: [docker(2 * GIB)] }));
+    expect(document.activeElement).toBe(clean);
+    updateSummary(node, view({ actions: [] }));
+    expect(clean.hidden).toBe(true);
+    expect(document.activeElement).toBe(node.querySelector(".bh-details"));
   });
 });
 
@@ -911,6 +978,145 @@ describe("cleanup requests", () => {
     expect(paths().filter((p) => p === "/v1/ae/box-health")).toHaveLength(2);
   });
 
+  describe("asked in the page", () => {
+    const one = (extra: Partial<BoxActionOffer> = {}) => withActions({ actions: [offer(extra)] });
+    const running = () => withActions({ actions: [], cleanup: cleanup("queued") });
+
+    async function ask(replies: Record<string, Reply[]>) {
+      const stub = stubContext(replies);
+      const root = boxHealthSection();
+      document.body.appendChild(root);
+      activateBoxHealth(stub.context, root);
+      await flush();
+      const clean = root.querySelector<HTMLButtonElement>(".bh-clean")!;
+      clean.focus();
+      clean.click();
+      return { ...stub, root, clean, strip: () => root.querySelector<HTMLElement>(".bh-ask") };
+    }
+    const run = (root: ParentNode) => root.querySelector<HTMLButtonElement>(".bh-ask .btn-primary")!;
+
+    it("sends the same body once for two presses, then closes and says what the box says", async () => {
+      const { request, root, strip } = await ask({ "/v1/ae/box-health": [ok(one()), ok(running())], [POST]: [ok({ state: "queued" })] });
+      const button = run(root);
+      button.click();
+      button.click();
+      run(root).click();
+      await flush();
+      const posts = request.mock.calls.filter((c) => c[0].method === "POST") as unknown as [{ body: unknown }][];
+      expect(posts.map((c) => c[0].body)).toEqual([{ action: "claude_scratch", owner: "UserA", count: 268 }]);
+      expect(strip()).toBeNull();
+      expect(root.querySelector(".bh-c-queued")?.textContent).toContain("Message for queued.");
+      // The Clean up button left with its offer: the neighbour has the focus, not the page.
+      expect(document.activeElement).toBe(root.querySelector(".bh-details"));
+    });
+
+    it("keeps the question on box_health_busy and says why, once", async () => {
+      const { root, strip } = await ask({
+        "/v1/ae/box-health": [ok(one()), ok(one())],
+        [POST]: [{ ok: false, status: 409, body: { error: { code: "box_health_busy", message: "Another cleanup is running." } } }],
+      });
+      run(root).click();
+      await flush();
+      expect(strip()!.querySelector(".notice-error")?.textContent).toBe("Another cleanup is running.");
+      expect(root.querySelectorAll(".notice-error")).toHaveLength(1);
+      expect(run(root).disabled).toBe(false);
+    });
+
+    it("shows the server's words on box_health_changed, without a way to send the old numbers", async () => {
+      const { root, strip } = await ask({
+        "/v1/ae/box-health": [ok(one()), ok(one({ count: 270, confirm: "Remove 270?" }))],
+        [POST]: [{ ok: false, status: 409, body: { error: { code: "box_health_changed", message: "The numbers changed. Look again." } } }],
+      });
+      run(root).click();
+      await flush();
+      expect(strip()!.textContent).toContain("The numbers changed. Look again.");
+      expect(run(root)).toBeNull();
+      expect(strip()!.querySelector(".bh-ask-close")?.textContent).toBe("Close");
+    });
+
+    it("stays open, with the focus, over a reading that changes nothing", async () => {
+      const { root, strip } = await ask({ "/v1/ae/box-health": [ok(one()), ok(one())] });
+      const before = strip();
+      expect(document.activeElement?.textContent).toBe("Cancel");
+      window.dispatchEvent(new Event("focus"));
+      updateSummary(root.querySelector<HTMLElement>(".bh")!, one());
+      expect(strip()).toBe(before);
+      expect(document.activeElement?.textContent).toBe("Cancel");
+    });
+
+    it("says so in words when the offer goes away or its numbers move", async () => {
+      const { root, strip } = await ask({ "/v1/ae/box-health": [ok(one())] });
+      const summary = root.querySelector<HTMLElement>(".bh")!;
+      updateSummary(summary, withActions({ actions: [] }));
+      expect(strip()!.textContent).toContain("no longer offers this cleanup");
+      expect(run(root)).toBeNull();
+      expect(document.activeElement?.textContent).toBe("Close");
+      (document.activeElement as HTMLElement).click();
+      expect(document.activeElement).toBe(root.querySelector(".bh-details"));
+      updateSummary(summary, one());
+      root.querySelector<HTMLButtonElement>(".bh-clean")!.click();
+      updateSummary(summary, one({ count: 300, confirm: "Remove 300?" }));
+      expect(strip()!.textContent).toContain("The numbers changed");
+      expect(run(root)).toBeNull();
+    });
+
+    it("keeps the guard and the request's error when Details opens while it is on its way", async () => {
+      let answer!: (reply: Reply) => void;
+      const held = new Promise<Reply>((resolve) => (answer = resolve));
+      const { request, root, strip } = await ask({
+        "/v1/ae/box-health": [ok(one()), ok(one())],
+        [POST]: [held as unknown as Reply],
+      });
+      run(root).click();
+      openDetails(one(), null, offer());
+      const again = document.querySelector<HTMLButtonElement>(".bh-confirm .btn-primary")!;
+      expect(again.disabled).toBe(true);
+      again.disabled = false;
+      again.click();
+      expect(request.mock.calls.filter((c) => c[0].method === "POST")).toHaveLength(1);
+      expect(strip()).not.toBeNull();
+      answer({ ok: false, status: 409, body: { error: { code: "box_health_busy", message: "Another cleanup is running." } } });
+      await flush();
+      expect(document.querySelector(".bh-confirm .notice-error")?.textContent).toBe("Another cleanup is running.");
+      expect(strip()!.querySelector(".notice-error")?.textContent).toBe("Another cleanup is running.");
+      expect(run(root).disabled).toBe(false);
+    });
+
+    it("asks again when the numbers move behind a sentence that rounds them the same", async () => {
+      for (const moved of [{ bytes: 3 * GIB + 1 }, { count: 269 }, { files: 12001 }]) {
+        document.body.replaceChildren();
+        deactivateBoxHealth();
+        const { root, strip } = await ask({ "/v1/ae/box-health": [ok(one())] });
+        updateSummary(root.querySelector<HTMLElement>(".bh")!, one(moved));
+        expect(strip()!.textContent).toContain("The numbers changed");
+        expect(run(root)).toBeNull();
+      }
+    });
+
+    it("shows a refused Cancel request while the question is open", async () => {
+      const both = () => withActions({ actions: [offer()], cleanup: cleanup("queued") });
+      const { root, strip } = await ask({
+        "/v1/ae/box-health": [ok(both()), ok(both())],
+        [`${POST}/cancel`]: [{ ok: false, status: 409, body: { error: { message: "The box already took it." } } }],
+      });
+      expect(strip()).not.toBeNull();
+      click(buttonsIn(root.querySelector(".bh-request")!, "Cancel request")[0]);
+      await flush();
+      expect(root.querySelector(".bh-request .notice-error")?.textContent).toBe("The box already took it.");
+      expect(strip()!.querySelector(".notice-error")).toBeNull();
+    });
+
+    it("shows why a cleanup cannot run, and a run button that does nothing", async () => {
+      const { request, root } = await ask({ "/v1/ae/box-health": [ok(withActions({ actions: [offer({ can_run: false, why_not: "Only an admin may run it." })] }))] });
+      expect(root.querySelector(".bh-ask")).toBeNull();
+      expect(openCleanup({ id: "claude_scratch", owner: "UserA", where: "box" }, null)).toBe(true);
+      expect(run(root).disabled).toBe(true);
+      expect(root.querySelector(".bh-ask")!.textContent).toContain("Only an admin may run it.");
+      run(root).click();
+      expect(request.mock.calls.filter((c) => c[0].method === "POST")).toHaveLength(0);
+    });
+  });
+
   it("keeps the confirm open on box_health_busy and says why", async () => {
     await openOnPage({
       "/v1/ae/box-health": [ok(withActions()), ok(withActions())],
@@ -1003,5 +1209,141 @@ describe("round 1 review of PR 395", () => {
     back.click();
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+});
+
+describe("the render lane line in Details", () => {
+  const renders = {
+    avail_b: 20 * GIB,
+    avail_min_b: 18 * GIB,
+    avail_max_b: 22 * GIB,
+    lines: 5,
+    span_s: 290,
+    gpu_b: 21 * GIB,
+    frozen: 0,
+    running: 2,
+    waiting: 3,
+    longest_wait_s: 3 * 3600,
+    last_kill_age_s: 2 * 3600,
+    kills_24h: 1,
+    restart_services: 2,
+  };
+
+  it("reads GPU memory, queue, last kill and services to restart in one line", () => {
+    expect(rendersText(renders)).toBe(
+      "GPU memory 21 GB · queue 2 running, 3 waiting, longest wait 3 h · last kill 2 h ago · 2 services need a restart",
+    );
+    expect(rendersText({ ...renders, last_kill_age_s: null, restart_services: 0, waiting: 0 })).toBe(
+      "GPU memory 21 GB · queue 2 running, 0 waiting · last kill none in 7 d",
+    );
+    const one = rendersText({ ...renders, restart_services: 1, longest_wait_s: 9000 });
+    expect(one).toContain("longest wait 2 h ·"); // rounded down, as in the Needs you line
+    expect(one).toContain("1 service needs a restart");
+  });
+
+  it("draws the line inside Memory, as text, and nothing when the block is missing", () => {
+    const withBlock = detailsBody(view({ details: { ...view().details, renders } }));
+    const memory = [...withBlock.querySelectorAll(".bh-sec")].find(
+      (s) => s.querySelector(".bh-sec-h")?.textContent?.startsWith("Memory"),
+    )!;
+    expect(memory.textContent).toContain("GPU memory 21 GB");
+    const without = detailsBody(view());
+    expect(without.textContent).not.toContain("GPU memory");
+    expect(rendersText(undefined)).toBeNull();
+  });
+});
+
+describe("test user trips (2026-12-23)", () => {
+  const one = () => withActions({ actions: [offer({ confirm: "Remove 268 folders? The box runs it within 5 minutes." })] });
+  async function ask(replies: Record<string, Reply[]>) {
+    const stub = stubContext(replies);
+    const root = boxHealthSection();
+    document.body.appendChild(root);
+    activateBoxHealth(stub.context, root);
+    await flush();
+    const clean = root.querySelector<HTMLButtonElement>(".bh-clean")!;
+    clean.click();
+    return { ...stub, root, clean, strip: () => root.querySelector<HTMLElement>(".bh-ask") };
+  }
+  const closeDialog = () => click(document.querySelector(".ae-dialog-close"));
+
+  it("shows a refusal on the strip opened while Details' request was out", async () => {
+    let answer!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => (answer = resolve));
+    const { root, clean, strip } = await ask({
+      "/v1/ae/box-health": [ok(one()), ok(one())],
+      "/v1/ae/box-health/cleanup": [held as unknown as Reply],
+    });
+    click(strip()!.querySelector(".bh-ask-close"));
+    openDetails(one(), null, offer({ confirm: one().actions![0]!.confirm }));
+    click(document.querySelector(".bh-confirm .btn-primary"));
+    closeDialog();
+    clean.click();
+    expect(root.querySelector<HTMLButtonElement>(".bh-ask .btn-primary")!.disabled).toBe(true);
+    answer({ ok: false, status: 409, body: { error: { code: "box_health_busy", message: "Another cleanup is running." } } });
+    await flush();
+    expect(strip()!.querySelector(".notice-error")?.textContent).toBe("Another cleanup is running.");
+    expect(strip()!.querySelector<HTMLButtonElement>(".btn-primary")!.disabled).toBe(false);
+  });
+
+  it("keeps a refusal that came while Details was open over the strip", async () => {
+    let answer!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => (answer = resolve));
+    const { strip } = await ask({
+      "/v1/ae/box-health": [ok(one()), ok(one())],
+      "/v1/ae/box-health/cleanup": [held as unknown as Reply],
+    });
+    click(strip()!.querySelector(".btn-primary"));
+    openDetails(one(), null);
+    answer({ ok: false, status: 409, body: { error: { code: "box_health_busy", message: "Another cleanup is running." } } });
+    await flush();
+    closeDialog();
+    expect(strip()!.querySelector(".notice-error")?.textContent).toBe("Another cleanup is running.");
+  });
+
+  it("drops the page's question when Details closes on another request still out", async () => {
+    const both = one();
+    both.actions = [...both.actions!, offer({ id: "tmp_litter", owner: "other", label: "Other", confirm: "Remove the other? Gone." })];
+    let answer!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => (answer = resolve));
+    const { root, strip } = await ask({
+      "/v1/ae/box-health": [ok(one()), ok(both)],
+      "/v1/ae/box-health/cleanup": [held as unknown as Reply],
+    });
+    openDetails(both, null, both.actions[both.actions.length - 1]);
+    click(document.querySelector(".bh-confirm .btn-primary"));
+    closeDialog();
+    expect(strip()).toBeNull();
+    answer({ ok: false, status: 409, body: { error: { code: "box_health_busy", message: "Another cleanup is running." } } });
+    await flush();
+    expect(root.textContent).toContain("Another cleanup is running.");
+  });
+
+  it("keeps the page's question over Details, and drops it once cancelled in there", async () => {
+    const { root, strip } = await ask({ "/v1/ae/box-health": [ok(one())] });
+    const before = strip()!.textContent;
+    click(root.querySelector(".bh-details"));
+    openDetails(one(), null);
+    closeDialog();
+    expect(strip()!.textContent).toBe(before);
+    openDetails(one(), null, one().actions![0]);
+    click(buttonsIn(document.querySelector(".bh-confirm")!, "Cancel")[0]);
+    closeDialog();
+    expect(strip()).toBeNull();
+  });
+
+  it("promises no time while the box is known to be gone", async () => {
+    setAttention(overview([item("host:offline", { source: "host" })]));
+    const { strip } = await ask({ "/v1/ae/box-health": [ok(one())] });
+    expect(strip()!.textContent).toContain("The box runs it when it is connected again.");
+    expect(strip()!.textContent).not.toContain("5 minutes");
+    expect(strip()!.querySelector(".btn-primary")!.getAttribute("title") ?? "").not.toContain("5 minutes");
+  });
+
+  it("names no time in the queued line either while the box is gone", async () => {
+    setAttention(overview([item("host:offline", { source: "host" })]));
+    const queued = { ...one(), cleanup: { state: "queued", message: "Queued by a box admin at 21:05 UTC; the box runs it within 5 minutes" } } as BoxHealthView;
+    const { root } = await ask({ "/v1/ae/box-health": [ok(queued)] });
+    expect(root.querySelector(".bh-cleanup-msg")!.textContent).toBe("Queued by a box admin at 21:05 UTC; the box runs it when it is connected again");
   });
 });

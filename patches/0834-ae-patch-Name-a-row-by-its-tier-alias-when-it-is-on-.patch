@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:20:40 -0800
+Subject: [PATCH] [ae-patch] Name a row by its tier alias when it is on the
+ tier's newest served model
+
+The lead notice writes a fixed row as its tier alias (opus) only when the row's id is the
+tier's current one, which it read from the omnigent-ae package's constants (Opus 5.5). A
+row Update moved to Opus 5.6, or a built-in persona that follows its family, therefore
+read as its full id although a native subagent takes the alias. _current_ids now prefers
+the package's current_ids(), each tier's newest served model, and falls back to the
+constants.
+---
+ omnigent/inner/ae_roles.py   | 17 ++++++++++++++++-
+ tests/inner/test_ae_roles.py | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/omnigent/inner/ae_roles.py b/omnigent/inner/ae_roles.py
+index a88ca73e1305b816cba7a65dcf9f1224635a2165..27de08fd89f5923d491b7b0938601750ae267586 100644
+--- a/omnigent/inner/ae_roles.py
++++ b/omnigent/inner/ae_roles.py
+@@ -389,10 +389,25 @@ def _lead_session(conv: Conversation) -> dict[str, object]:
+ 
+ 
+ def _current_ids() -> dict[str, str]:
+-    """The current catalog id per tier alias, from the omnigent-ae package (else none)."""
++    """The current catalog id per tier alias, from the omnigent-ae package (else none).
++
++    The package's ``current_ids()`` comes first (2026-12-22): it gives each tier's newest
++    served model, so a row moved to Opus 5.6 by Update reads as ``opus`` rather than its full
++    id. Its constants (``OPUS`` and the rest) are the fallback.
++    """
+     module = _role_prefs()
+     if module is None:
+         return {}
++    getter = getattr(module, "current_ids", None)
++    if callable(getter):
++        try:
++            found = getter()
++        except Exception:  # noqa: BLE001 (the constants below still answer)
++            found = None
++        if isinstance(found, dict):
++            served = {a: v for a, v in found.items() if a in _ALIASES and isinstance(v, str)}
++            if served:
++                return served
+     current = {alias: getattr(module, alias.upper(), None) for alias in _ALIASES}
+     return {alias: value for alias, value in current.items() if isinstance(value, str)}
+ 
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index 0692281543de71d9e78c9350f8fd8750753fc651..e41cefffc1dd8c4add33f84e469771a4755b8aff 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -1358,3 +1358,32 @@ def test_only_a_git_mode_line_the_hook_strips_reaches_the_notice() -> None:
+ def test_a_broken_progress_module_never_blocks_the_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setitem(sys.modules, "ae_omni_policies", None)
+     assert ae_roles._progress_unplaced(owner_store(), "conv") == 0
++
++
++def test_current_ids_prefer_the_package_newest_served_ids(monkeypatch: pytest.MonkeyPatch) -> None:
++    """A row on the newest served model reads as its tier alias (2026-12-22)."""
++    module = ae_roles._role_prefs()
++    assert module is not None
++    monkeypatch.setattr(
++        module,
++        "current_ids",
++        lambda: {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "other": "x"},
++        raising=False,
++    )
++    assert ae_roles._current_ids() == {
++        "opus": "claude-opus-5-6",
++        "sonnet": "claude-sonnet-5-6",
++    }
++    assert ae_roles._named("claude-opus-5-6", ae_roles._current_ids()) == "opus"
++    assert ae_roles._named("claude-opus-5-5", ae_roles._current_ids()) == "claude-opus-5-5"
++
++
++def test_current_ids_fall_back_to_the_constants(monkeypatch: pytest.MonkeyPatch) -> None:
++    module = ae_roles._role_prefs()
++    assert module is not None
++
++    def broken() -> dict[str, str]:
++        raise OSError("unreadable")
++
++    monkeypatch.setattr(module, "current_ids", broken, raising=False)
++    assert ae_roles._current_ids()["opus"] == module.OPUS

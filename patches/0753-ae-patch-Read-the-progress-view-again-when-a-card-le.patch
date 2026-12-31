@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:33:11 -0800
+Subject: [PATCH] [ae-patch] Read the progress view again when a card leaves
+ the waiting list
+
+A queued answer sends, its card leaves both the open and the queued lists, and the progress view was still the old read that said the step and its card were open, so Your move rebuilt the step as a task row until the next timer read. useAeProgress now watches the waiting list's cache and invalidates the progress query when a card the previous list showed (open or queued) is gone. Tests: useAeProgress.test.tsx (card leaves, card only added or moved) and a dock test that the step linked to a queued card has no task row.
+---
+ web/src/components/AeActionDock.test.tsx | 21 +++++++++++
+ web/src/hooks/useAeProgress.test.tsx     | 45 ++++++++++++++++++++++++
+ web/src/hooks/useAeProgress.ts           | 16 +++++++++
+ web/src/lib/aeSettledCards.ts            | 22 ++++++++++++
+ 4 files changed, 104 insertions(+)
+ create mode 100644 web/src/lib/aeSettledCards.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 762a6f941692e146bc26b36df7ce576c174510d0..5538aca664a8319bcd2e35d3f9c99248223a310f 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2159,6 +2159,15 @@ describe("the dock with this chat's open questions", () => {
+       });
+     }
+ 
++    function withQueuedCard(view: { qc: QueryClient }, id: string) {
++      act(() => {
++        view.qc.setQueryData(AE_WAITING_QUERY_KEY, (list: object | undefined) => ({
++          ...list,
++          queued: [{ ...QUEUED, id }],
++        }));
++      });
++    }
++
+     it("sits at the top of an open tray, and only there", async () => {
+       const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [OWNERS], [], { s1: 1 });
+       withQueued(view);
+@@ -2176,6 +2185,18 @@ describe("the dock with this chat's open questions", () => {
+       expect(within(line).getByTestId("ae-queued-list").className).not.toMatch(/\babsolute\b/);
+     });
+ 
++    it("holds no task row for the step whose card's answer is queued", async () => {
++      const view = renderWithQuestions(PLAN_WITH_CARD, [], [], { s1: 1 });
++      withQueuedCard(view, "card_budget");
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      const tray = screen.getByTestId("ae-dock-tray");
++      expect(within(tray).getByTestId("ae-queued-answers")).toBeTruthy();
++      const rows = within(tray)
++        .queryAllByTestId("ae-progress-move")
++        .map((row) => row.dataset.item);
++      expect(rows).not.toContain("step:s1:s11");
++    });
++
+     // Re-shoot after patch 0707: with a progress record the tray closes after the last card,
+     // and the held answers' Undo was out of reach until the tray was opened again.
+     it("keeps a short line with Undo beside the track while the tray is closed", async () => {
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index 62bea078a27328276382dbb894fe2a29061bbb6f..52fcf06c637fbad66216cfbf8a357f7dd12bb18b 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -7,6 +7,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { AE_PROGRESS_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { authenticatedFetch } from "@/lib/identity";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { useChatStore } from "@/store/chatStore";
+ import { createInitialConversationState } from "@/store/conversationState";
+ import { useAeProgress } from "./useAeProgress";
+@@ -169,3 +170,47 @@ describe("useAeProgress", () => {
+     await waitFor(() => expect(fetched).toHaveBeenCalledTimes(3), { timeout: 4000 });
+   });
+ });
++
++describe("useAeProgress and the waiting list", () => {
++  function setup() {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    fetched.mockImplementation(async () => Response.json(AE_PROGRESS_SAMPLE));
++    client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [{ id: "card_a" }] });
++    const hook = renderHook(() => useAeProgress(CONV), {
++      wrapper: ({ children }: { children: ReactNode }) => (
++        <QueryClientProvider client={client}>{children}</QueryClientProvider>
++      ),
++    });
++    return { client, hook };
++  }
++
++  it("reads the view again when a queued card leaves the list", async () => {
++    const { client, hook } = setup();
++    await waitFor(() => expect(hook.result.current.data).toBeTruthy());
++    const reads = fetched.mock.calls.length;
++    act(() => client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [] }));
++    await waitFor(() => expect(fetched.mock.calls.length).toBeGreaterThan(reads));
++  });
++
++  it("does not read again when a card is only added or moves from open to queued", async () => {
++    const { client, hook } = setup();
++    await waitFor(() => expect(hook.result.current.data).toBeTruthy());
++    const reads = fetched.mock.calls.length;
++    act(() =>
++      client.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: [{ id: "card_b" }],
++        queued: [{ id: "card_a" }],
++      }),
++    );
++    act(() =>
++      client.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: [],
++        queued: [{ id: "card_a" }, { id: "card_b" }],
++      }),
++    );
++    await new Promise<void>((resolve) => {
++      setTimeout(resolve, 50);
++    });
++    expect(fetched.mock.calls.length).toBe(reads);
++  });
++});
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index b3711f05e13d0adf5bfd70b0b5fd7736c6f28f44..e3877e2934f68e38b3a4c5f3acd09870da0cc7ca 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -4,6 +4,8 @@
+ import { useEffect, useRef } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
++import { aeCardSettled, aeListedIds } from "@/lib/aeSettledCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { isTempConvId } from "@/lib/tempConversationId";
+@@ -94,5 +96,19 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+     return () => clearTimeout(timer);
+   }, [status, todos, wrote, on, sessionId, queryClient]);
+ 
++  // A card leaving the waiting list (its queued answer sent, or it closed) settles its step: read
++  // the progress view again now, not at the next timer, so the step is not rebuilt as a task row.
++  useEffect(() => {
++    if (!on) return;
++    let prev = aeListedIds(queryClient.getQueryData(AE_WAITING_QUERY_KEY));
++    return queryClient.getQueryCache().subscribe((event) => {
++      if (event.type !== "updated" || event.query.queryKey[1] !== AE_WAITING_QUERY_KEY[1]) return;
++      const next = aeListedIds(event.query.state.data as Parameters<typeof aeListedIds>[0]);
++      const settled = aeCardSettled(prev, next);
++      prev = next;
++      if (settled) void queryClient.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
++    });
++  }, [on, sessionId, queryClient]);
++
+   return query;
+ }
+diff --git a/web/src/lib/aeSettledCards.ts b/web/src/lib/aeSettledCards.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..98cf4095d89156c8c5627736b852ee8b7ef3de94
+--- /dev/null
++++ b/web/src/lib/aeSettledCards.ts
+@@ -0,0 +1,22 @@
++// A card that leaves the waiting list (answered, sent from the queue, closed) settles the step
++// that names it. The progress view is read on its own timer, so for a while it still says the
++// step and its card are open, and Your move rebuilds the step as a task row. Spotting the
++// departure lets the progress view be read again at once.
++
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++interface WaitingListShape {
++  items?: readonly Pick<AeWaitingItem, "id">[];
++  queued?: readonly Pick<AeWaitingItem, "id">[];
++}
++
++/** The ids a list shows, open or queued. */
++export function aeListedIds(list: WaitingListShape | undefined | null): Set<string> {
++  return new Set([...(list?.items ?? []), ...(list?.queued ?? [])].map((item) => item.id));
++}
++
++/** Whether a card the previous list showed (open or queued) is gone from the next. */
++export function aeCardSettled(prev: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
++  for (const id of prev) if (!next.has(id)) return true;
++  return false;
++}

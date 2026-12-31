@@ -10,12 +10,17 @@
 // lines (`box_health.py`); this module draws them. It does no judging of its
 // own, except the tile.
 //
-// The summary is built to fit a 200 px card (two columns on a 520 to 600 px
-// page): a header ("This box", when it was read, and Details), up to three
-// Needs-you lines, then five one-line rows (a dot, a 64 px label and a value cut
-// with an ellipsis; the whole text is the row's title). Details opens a dialog
+// Since 2026-12-23 it is a band (board.ts bandCard): the state in words beside the
+// name ("The box is fine", "The disk is almost full"), the tiles with the day's
+// line (boxTiles.ts), the cleanup request when there is one, and a foot with the
+// host's line (host.ts), the way to Needs you and Details. Details opens a dialog
 // (dialog.ts) with the full tables, a day of heat history and every setting
 // with a one-line hint (hint.ts).
+//
+// The same day, two more of the owner's votes: the busiest hour under the state words (boxBusiest.ts), and the
+// question of a Clean up in the page. The Clean up button of the Leftovers tile and the one on a Needs you card
+// open a strip under the tiles, so the numbers it is about stay in sight. The cleanups listed in Details keep
+// their question there. Both send the one request below (doRun).
 //
 // Privacy: the reading holds no folder, project, session, branch, worktree or
 // file name, for any user; rows are per user label with counts, sizes and ages.
@@ -29,10 +34,10 @@ import type { ExtensionContext } from "@omnigent/extension-sdk";
 import {
   AeRequestError,
   type BoxActionOffer,
-  type BoxArea,
   type BoxClaudeRoot,
   type BoxHealthView,
   type BoxNeed,
+  type BoxRenders,
   type BoxTone,
   type BoxUser,
   cancelBoxCleanup,
@@ -41,17 +46,22 @@ import {
   requestBoxCleanup,
 } from "./api";
 import { attentionCount, needsButton, onAttention, sourceRead } from "./attentionStore";
+import { type BandWords, notRefreshed, setBandState } from "./board";
+import { busiestHour } from "./boxBusiest";
+import { goToCard } from "./cardNav";
+import { fillTiles, hasGpu, runnableOffers, sizeText, tilesNode } from "./boxTiles";
 import { openDialog } from "./dialog";
-import { el, notice, replaceChildren } from "./dom";
+import { boxOffline } from "./host";
+import { el, focusedControl, notice, replaceChildren, restoreFocus } from "./dom";
 import { HINT_MAX, hint } from "./hint";
-import { alertTriangleIcon, circleCheckIcon, circleDashedIcon, queuedClockIcon } from "./icons";
-import { registerRefresh, setTile, staleTile, type Health, type Tile } from "./tiles";
+import { chevronRightIcon, queuedClockIcon } from "./icons";
+import { registerRefresh, serverOld, setTile, staleTile, type Health, type Tile } from "./tiles";
+
+export { sizeText };
 
 export const POLL_MS = 60_000;
 /** The poll while a cleanup is queued, untaken or running (2026-10-28). */
 export const FAST_POLL_MS = 10_000;
-/** How many Needs-you lines the summary shows before "+n more in Details". */
-export const SUMMARY_NEEDS = 3;
 
 /** The hint for each control of the monitor's own (the settings' come from the server). */
 export const BOX_HEALTH_HINTS = {
@@ -67,9 +77,13 @@ export const BOX_HEALTH_HINTS = {
     "Cleanups the box offers now. Each one asks you to confirm first, and the box skips anything a live session still holds.",
   autoClean:
     "The box's own six-hourly sweep of old test leftovers at the top of /tmp. Counts only; it never needs a click.",
+  autoItems:
+    "Old files in the scratchpad of a chat still in use, unread and unwritten for days. Git checkouts are never removed.",
   cleanAction:
     "Opens a confirm step with the exact numbers. Nothing is removed until you confirm there.",
-  cleanUp: "Opens Details on the confirm step for this cleanup. Nothing is removed until you confirm.",
+  cleanUp: "Asks you first, under the tiles. Nothing is removed until you confirm.",
+  cleanUpMany: "Opens Details with the list of cleanups. Each one asks you first.",
+  stripCancel: "Closes the question without removing anything.",
   confirmRun: "Asks the box to run this within 5 minutes. It skips anything a live session still holds.",
   confirmBack: "Goes back to the details without removing anything.",
   cancelRequest: "Withdraws the request before the box starts it. Too late once the box has taken it.",
@@ -79,25 +93,6 @@ export const BOX_HEALTH_HINTS = {
 const OPEN_STATES = ["queued", "untaken", "running"];
 
 // ── words ───────────────────────────────────────────────────────────────────
-
-const KB = 1024;
-
-/** Bytes as short words: "482 MB", "13 GB". */
-export function sizeText(bytes: number | null | undefined): string {
-  if (bytes == null) return "n/a";
-  for (const [unit, size] of [
-    ["TB", KB ** 4],
-    ["GB", KB ** 3],
-    ["MB", KB ** 2],
-    ["KB", KB],
-  ] as const) {
-    if (bytes >= size) {
-      const amount = bytes / size;
-      return `${amount >= 10 ? Math.round(amount) : amount.toFixed(1)} ${unit}`;
-    }
-  }
-  return `${Math.round(bytes)} B`;
-}
 
 /** A count as short words: "1,204", "26k", "1.05M". */
 export function countText(count: number | null | undefined): string {
@@ -116,6 +111,29 @@ export function agoText(seconds: number | null | undefined): string {
   return `${Math.round(seconds / 86_400)} d ago`;
 }
 
+/** The render lane's one Details line, or null when the box sent none (2026-12-17). */
+export function rendersText(r: BoxRenders | null | undefined): string | null {
+  if (!r) return null;
+  const parts: string[] = [];
+  // Whole hours, rounded down as the server's "A render has waited 2 h" line does.
+  let wait = r.longest_wait_s;
+  if (wait != null && wait >= 3600) wait -= wait % 3600;
+  if (r.gpu_b != null) parts.push(`GPU memory ${sizeText(r.gpu_b)}`);
+  if (r.running != null && r.waiting != null) {
+    parts.push(
+      `queue ${r.running} running, ${r.waiting} waiting` +
+        (r.waiting > 0 && r.longest_wait_s != null
+          ? `, longest wait ${agoText(wait).replace(/ ago$/, "")}`
+          : ""),
+    );
+  }
+  parts.push(`last kill ${r.last_kill_age_s == null ? "none in 7 d" : agoText(r.last_kill_age_s)}`);
+  if (r.restart_services) {
+    parts.push(r.restart_services === 1 ? "1 service needs a restart" : `${r.restart_services} services need a restart`);
+  }
+  return parts.join(" · ");
+}
+
 function upText(seconds: number | null | undefined): string {
   if (seconds == null) return "";
   const days = Math.floor(seconds / 86_400);
@@ -128,6 +146,21 @@ function clock(iso: string | null): string {
     : "never";
 }
 
+/** A record time for a line that can go stale: time only when it is from today, with the date
+ * ("Nov 26, 6:17 AM") when it is not, so an old record never looks recent. "unknown" when the
+ * stamp does not parse. */
+export function datedClock(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return "never";
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return "unknown";
+  const time = { hour: "numeric", minute: "2-digit" } as const;
+  return at.toDateString() === now.toDateString()
+    ? at.toLocaleTimeString([], time)
+    : at.toLocaleString([], { month: "short", day: "numeric", ...time });
+}
+
+const BAND_TONES: Record<BoxTone, BandWords["tone"]> = { green: "ok", amber: "warn", red: "err", grey: "idle" };
+
 const HEALTH: Record<BoxTone, Health> = {
   green: "ok",
   amber: "attention",
@@ -136,29 +169,6 @@ const HEALTH: Record<BoxTone, Health> = {
 };
 
 // ── what the summary shows ──────────────────────────────────────────────────
-
-export interface Summary {
-  /** "read 3 m ago", or "no reading yet". */
-  age: string;
-  needs: BoxNeed[];
-  more: number;
-  areas: BoxArea[];
-  stale: boolean;
-  missing: boolean;
-}
-
-/** The summary's content from a view: the worst few needs first, then five areas. */
-export function summaryOf(view: BoxHealthView): Summary {
-  const shown = view.needs.slice(0, SUMMARY_NEEDS);
-  return {
-    age: view.state === "missing" ? "no reading yet" : `read ${agoText(view.age_s)}`,
-    needs: shown,
-    more: Math.max(0, view.needs.length - shown.length),
-    areas: view.areas,
-    stale: view.state === "stale",
-    missing: view.state === "missing",
-  };
-}
 
 /** The Box health tile: "OK" or the worst need, and how fresh the reading is. */
 export function tileOf(view: BoxHealthView | null, error: unknown): Tile {
@@ -199,17 +209,37 @@ export function needCount(view: BoxHealthView): number {
   return attentionCount("box") ?? view.needs.length;
 }
 
-/** The status line's pill: the worst state in the tile's own words, in the server's tone. */
-export function worstOf(view: BoxHealthView): { text: string; tone: BoxTone; title?: string } {
-  if (view.state === "missing") return { text: "No reading", tone: view.tone };
+/** What the band says when an area is the trouble; the short form goes on a phone's one line. */
+const AREA_WORDS: Record<string, { text: string; short?: string }> = {
+  heat: { text: "The box runs hot" },
+  cpu: { text: "The box is busy" },
+  memory: { text: "Memory is tight" },
+  storage: { text: "The disk is almost full", short: "Disk almost full" },
+  bloat: { text: "Leftovers need a look" },
+};
+
+/** The band's state: the worst area in words, in the server's tone, with when the box was read as its title. */
+export function worstOf(view: BoxHealthView): BandWords {
+  const tone = BAND_TONES[view.tone];
+  if (view.state === "missing") return { text: "No reading yet", tone };
+  const read = `Read ${agoText(view.age_s)}`;
+  if (view.state === "stale") return { text: read, tone, title: "The box timer may have stopped. The values are from the last reading." };
+  if (view.tone === "green") return { text: "The box is fine", tone, title: read };
   const n = needCount(view);
-  if (n) return { text: `${n} need you`, tone: view.tone };
-  if (!view.needs.length) return { text: "OK", tone: view.tone };
-  // The monitor still has needs, but the panel counts none: say why instead of reading "OK" in amber.
+  // The monitor still has needs, but the panel counts none: say why it is not green.
+  const dismissed =
+    view.needs.length && !n
+      ? "The monitor still lists problems, but each one is dismissed or a chat is working on it."
+      : null;
+  // Of the areas as bad as the box, one with a problem to solve goes before a busy one.
+  const worst = view.areas.filter((area) => area.tone === view.tone && AREA_WORDS[area.id]);
+  // An area speaks only for a need of its own: a failed service must not read "The box is busy".
+  const area = worst.find((one) => view.needs.some((need) => need.area === one.id)) ?? (view.needs.length ? undefined : worst[0]);
+  if (area) return { ...AREA_WORDS[area.id]!, tone, title: dismissed ?? read };
   return {
-    text: "0 need you",
-    tone: view.tone,
-    title: "The monitor still lists problems, but each one is dismissed or a chat is working on it.",
+    text: n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you",
+    tone,
+    title: dismissed ?? view.needs[0]?.text ?? read,
   };
 }
 
@@ -217,19 +247,6 @@ export function worstOf(view: BoxHealthView): { text: string; tone: BoxTone; tit
 
 function dot(tone: BoxTone): HTMLElement {
   return el("span", { class: `bh-dot bh-${tone}`, "aria-hidden": "true" });
-}
-
-function tileRow(area: BoxArea): HTMLElement {
-  return el(
-    "li",
-    {
-      class: `bh-tile bh-t-${area.tone}`,
-      title: area.title,
-      "aria-label": `${area.label}: ${area.value}`,
-    },
-    el("span", { class: "bh-tile-l" }, dot(area.tone), el("span", { class: "bh-lbl" }, area.label)),
-    el("span", { class: "bh-val" }, area.value),
-  );
 }
 
 // ── cleanup (2026-10-28, Box health PR 2) ───────────────────────────────────
@@ -309,7 +326,7 @@ function whyNotNode(offer: BoxActionOffer, button: HTMLElement, scope: string): 
 function cleanupStateNode(view: BoxHealthView, full: boolean): HTMLElement | null {
   const c = view.cleanup;
   if (!c) return null;
-  const parts: Array<Node | null> = [queuedClockIcon(), el("span", { class: "bh-cleanup-msg" }, c.message)];
+  const parts: Array<Node | null> = [queuedClockIcon(), el("span", { class: "bh-cleanup-msg" }, whenRun(c.message))];
   if (c.state === "queued" && c.can_cancel) {
     const cancel = tipped(
       el("button", { type: "button", class: "btn btn-quiet bh-act" }, "Cancel request"),
@@ -353,11 +370,15 @@ function cleanupStateNode(view: BoxHealthView, full: boolean): HTMLElement | nul
 const problemNode = (): HTMLElement | null =>
   problem ? notice(problem, "error") : null;
 
+/** A refused "Cancel request", apart from the question's error: it shows while the strip is open too. */
+const cancelProblemNode = (): HTMLElement | null =>
+  cancelProblem ? notice(cancelProblem, "error") : null;
+
 function cleanupSection(view: BoxHealthView): HTMLElement {
   const enabled = view.details.cleanup?.enabled !== false;
   const offers = enabled ? offersOf(view) : [];
   const aged = (view.details.cleanup?.auto_aged ?? []).filter((a) => a.count > 0);
-  const nodes: Array<Node | null> = [problemNode(), cleanupStateNode(view, true)];
+  const nodes: Array<Node | null> = [problemNode(), cleanupStateNode(view, true), cancelProblemNode()];
   if (!enabled) {
     nodes.push(el("p", { class: "bh-line bh-dim" }, "Cleanup is switched off on the box"));
   } else if (!offers.length) {
@@ -427,13 +448,23 @@ function cleanupSection(view: BoxHealthView): HTMLElement {
       ),
     );
   }
+  const items = view.details.cleanup?.auto_items;
+  if (items && items.count > 0) {
+    nodes.push(
+      el(
+        "p",
+        { class: "bh-line bh-dim", title: BOX_HEALTH_HINTS.autoItems },
+        `Aged automatically in the last hour: ${countText(items.count)} old scratch item${items.count === 1 ? "" : "s"} in kept chats, ${sizeText(items.bytes)}`,
+      ),
+    );
+  }
   const sweep = view.details.cleanup?.last_sweep;
   if (sweep) {
     nodes.push(
       el(
         "p",
         { class: "bh-line bh-dim", title: BOX_HEALTH_HINTS.autoClean },
-        `Auto-clean: last run ${clock(sweep.at)}, removed ${countText(sweep.removed)} item${sweep.removed === 1 ? "" : "s"}, ${sizeText(sweep.bytes)}` +
+        `Auto-clean: last run ${datedClock(sweep.at)}, removed ${countText(sweep.removed)} item${sweep.removed === 1 ? "" : "s"}, ${sizeText(sweep.bytes)}` +
           (sweep.partial ? " (stopped early)" : "") +
           (sweep.failed ? `, ${countText(sweep.failed)} failed` : ""),
       ),
@@ -442,24 +473,31 @@ function cleanupSection(view: BoxHealthView): HTMLElement {
   return section("Cleanup", BOX_HEALTH_HINTS.cleanup, ...nodes);
 }
 
-/** The confirm step: the server's text as is, the offer's button, Cancel. */
-function confirmNode(offer: BoxActionOffer): HTMLElement {
+/** The button that sends the request for *offer*, asked in *asked*: the dialog's step or the strip in the page. */
+function runButton(offer: BoxActionOffer, asked: Asked | null): HTMLButtonElement {
   const run = tipped(
     el(
       "button",
-      { type: "button", class: "btn btn-primary bh-act", disabled: !offer.can_run || !!dlg?.busy },
+      { type: "button", class: "btn btn-primary bh-act", disabled: !offer.can_run || !!asked?.busy || sending.has(offerKey(offer)) },
       offer.label,
     ),
-    BOX_HEALTH_HINTS.confirmRun,
+    boxOffline() ? "Asks the box for this cleanup. The box runs it when it is connected again." : BOX_HEALTH_HINTS.confirmRun,
     offer.can_run ? null : offer.why_not || WHY_NOT_FALLBACK,
   );
+  run.addEventListener("click", () => void doRun(offer, asked));
+  return run;
+}
+
+/** The confirm step: the server's text as is, the offer's button, Cancel. */
+function confirmNode(offer: BoxActionOffer): HTMLElement {
+  const run = runButton(offer, dlg);
   const back = tipped(
     el("button", { type: "button", class: "btn btn-quiet bh-act", disabled: !!dlg?.busy }, "Cancel"),
     BOX_HEALTH_HINTS.confirmBack,
   );
-  run.addEventListener("click", () => void doRun(offer));
   back.addEventListener("click", () => {
     if (!dlg) return;
+    dropStrip(offer);
     problem = null;
     dlg.step = null;
     drawDialog();
@@ -470,102 +508,250 @@ function confirmNode(offer: BoxActionOffer): HTMLElement {
     { class: "bh-confirm" },
     el("h4", { class: "bh-sec-h" }, `${ACTION_NAMES[offer.id] ?? offer.id} · ${ownerText(offer.owner)}`),
     problemNode(),
-    el("p", { class: "bh-confirm-text" }, offer.confirm),
+    el("p", { class: "bh-confirm-text" }, whenRun(offer.confirm)),
     whyNotNode(offer, run, "confirm"),
     el("div", { class: "bh-confirm-actions" }, run, back),
   );
 }
 
-const WORST_HINT = "The worst state on this box right now";
+/** Each drawn summary's newest view, for its Clean up button: the button outlives the reading it was made from. */
+const drawn = new WeakMap<HTMLElement, BoxHealthView>();
 
-/** Draw the pill's icon and words, and its tone class. */
-function setWorst(pill: HTMLElement, worst: { text: string; tone: BoxTone; title?: string }): void {
-  pill.className = `bh-worst bh-worst-${worst.tone}`;
-  pill.title = worst.title ?? WORST_HINT;
-  const icon =
-    worst.tone === "green" ? circleCheckIcon() : worst.tone === "grey" ? circleDashedIcon() : alertTriangleIcon();
-  replaceChildren(pill, [icon, worst.text]);
-}
-
-/** The summary block's content. *onDetails* opens the dialog from the Details button. */
+/** The band's content: the tiles, the cleanup request, and the foot. *onDetails* opens the dialog from Details. */
 export function summaryNode(
   view: BoxHealthView,
   onDetails: (opener: HTMLElement) => void,
 ): HTMLElement {
-  const summary = summaryOf(view);
   const details = el(
     "button",
-    {
-      type: "button",
-      class: "btn btn-quiet bh-details",
-      "aria-haspopup": "dialog",
-    },
+    { type: "button", class: "btn btn-quiet band-btn bh-details", "aria-haspopup": "dialog" },
     "Details",
+    chevronRightIcon(),
   );
   details.addEventListener("click", () => onDetails(details));
-  const worst = worstOf(view);
-  const pill = el("span", { class: `bh-worst bh-worst-${worst.tone}`, title: WORST_HINT });
-  setWorst(pill, worst);
-  const head = el(
-    "div",
-    { class: "bh-status" },
-    pill,
-    el("span", { class: "bh-needs-slot" }, summary.missing ? null : needsButton("box")),
-    el(
-      "span",
-      { class: "bh-when" },
-      el("span", { class: "bh-title" }, "This box"),
-      el("span", { class: "bh-read" }, el("span", { class: "bh-age" }, summary.age), hint(BOX_HEALTH_HINTS.details, "Details")),
-    ),
-    details,
+  const clean = tipped(
+    el("button", { type: "button", class: "btn btn-quiet band-btn bh-clean" }),
+    BOX_HEALTH_HINTS.cleanUp,
   );
   const root = el(
     "div",
-    { class: `bh${summary.stale ? " is-stale" : ""}` },
-    head,
-    el("div", { class: "bh-rest" }, ...restNodes(view)),
+    { class: "bh" },
+    el("div", { class: "bh-first" }),
+    tilesNode(view, clean),
+    el("div", { class: "bh-ask-slot", id: "bh-ask" }),
+    el("div", { class: "bh-request" }),
+    el(
+      "div",
+      { class: "band-acts" },
+      el("span", { class: "bh-needs-slot" }),
+      hint(BOX_HEALTH_HINTS.details, "Details"),
+      details,
+    ),
   );
+  // The clean up can take the button away while its window is open; the focus then goes to Details.
+  const after = () => {
+    if (clean.hidden) details.focus({ preventScroll: true });
+  };
+  clean.addEventListener("click", () => {
+    const latest = drawn.get(root) ?? view;
+    const offers = runnableOffers(latest);
+    // One cleanup asks in the page; several go to the list of them in Details.
+    if (offers.length > 1) openDetails(latest, clean, null, after);
+    else if (strip?.root === root && strip.opener === clean) closeStrip();
+    else if (offers.length) openStrip(root, offers[0]!, clean);
+  });
+  updateSummary(root, view);
+  summaryRoot = root;
   return root;
 }
 
-/** The part of the summary under its header: the missing-reading line, the areas, the link to Needs you. */
-function restNodes(view: BoxHealthView): Node[] {
-  const summary = summaryOf(view);
-  const nodes: Node[] = [];
-  if (summary.missing) {
-    nodes.push(el("p", { class: "bh-empty" }, "No reading from the box yet."));
-    if (view.setup) nodes.push(el("code", { class: "bh-setup" }, view.setup));
-  }
-  // 2026-11-03: the needs are listed once, in the Needs you panel (attention.ts); the card
-  // keeps a line that opens the panel filtered to the box, and the cleanup request below.
-  const todo: Node[] = [];
-  const cleanup = cleanupStateNode(view, false);
-  if (cleanup) {
-    todo.push(cleanup);
-    const failure = problemNode();
-    if (failure) todo.push(failure);
-  }
-  nodes.push(el("ul", { class: "bh-tiles" }, ...summary.areas.map(tileRow)));
-  if (todo.length) nodes.push(el("div", { class: "bh-todo" }, el("p", { class: "bh-todo-h" }, "Cleanup request"), ...todo));
-  return nodes;
-}
-
 /**
- * Bring a drawn summary up to date in place. The header (the Details button that an
- * open dialog returns focus to, and its hint, which may be open) is kept; only the age
- * and the lines under it are replaced. A poll must not rebuild what has focus.
+ * Bring a drawn summary up to date in place. The buttons (Details and Clean up, which an open dialog returns
+ * focus to) and the hint, which may be open, are kept; a poll must not rebuild what has focus.
  */
 export function updateSummary(root: HTMLElement, view: BoxHealthView): void {
-  const summary = summaryOf(view);
-  root.classList.toggle("is-stale", summary.stale);
-  const age = root.querySelector(".bh-age");
-  if (age) age.textContent = summary.age;
-  const pill = root.querySelector<HTMLElement>(".bh-worst");
-  if (pill) setWorst(pill, worstOf(view));
-  const slot = root.querySelector(".bh-needs-slot");
-  if (slot) replaceChildren(slot, [summary.missing ? null : needsButton("box")]);
-  const rest = root.querySelector(".bh-rest");
-  if (rest) replaceChildren(rest, restNodes(view));
+  const clean = root.querySelector<HTMLElement>(".bh-clean");
+  const onClean = !!clean && document.activeElement === clean;
+  drawn.set(root, view);
+  root.classList.toggle("is-stale", view.state !== "ok");
+  const fill = (selector: string, nodes: Array<Node | null>) => {
+    const part = root.querySelector<HTMLElement>(selector);
+    if (!part) return;
+    const focused = focusedControl(part);
+    replaceChildren(part, nodes);
+    restoreFocus(part, focused);
+  };
+  const missing = view.state === "missing";
+  fill(".bh-first", [
+    missing ? el("p", { class: "bh-empty" }, "No reading from the box yet.") : null,
+    missing && view.setup ? el("code", { class: "bh-setup" }, view.setup) : null,
+  ]);
+  const tiles = root.querySelector<HTMLElement>(".bt-tiles");
+  if (tiles) fillTiles(tiles, view);
+  syncStrip(root, view);
+  if (clean) fitCleanButton(clean, runnableOffers(view).length > 1, strip?.root === root && strip.opener === clean);
+  // 2026-11-03: the needs are listed once, in the Needs you panel (attention.ts); the band keeps a
+  // button that opens the panel filtered to the box, and the cleanup request here.
+  const cleanup = cleanupStateNode(view, false);
+  fill(".bh-request", [
+    cleanup ? el("div", { class: "bh-todo" }, el("p", { class: "bh-todo-h" }, "Cleanup request"), cleanup, cancelProblemNode(), strip ? null : problemNode()) : null,
+    // A refusal with no request line, question or window to stand in.
+    cleanup || strip || dlg ? null : problemNode(),
+  ]);
+  fill(".bh-needs-slot", [missing ? null : needsButton("box")]);
+  // Nothing left to clean up: the button went, so the focus goes to Details and not to the page.
+  if (onClean && clean.hidden) root.querySelector<HTMLElement>(".bh-details")?.focus({ preventScroll: true });
+}
+
+// ── the question in the page (2026-12-23) ───────────────────────────────────
+
+/** Where a cleanup is asked: what doRun changes while its request is out. */
+interface Asked {
+  /** The cleanup asked about; null once it has run or its numbers changed. */
+  step: BoxActionOffer | null;
+  busy: boolean;
+}
+
+interface Strip extends Asked {
+  /** The summary it stands in, and the button that opened it. */
+  root: HTMLElement;
+  opener: HTMLElement | null;
+  onClose?: () => void;
+  /** Whether the box was known to be gone when it was drawn: its words follow that. */
+  offline?: boolean;
+  /** Why the question can no longer be answered, in words. */
+  over: string | null;
+}
+
+let strip: Strip | null = null;
+/** The summary drawn last: where a Clean up of Needs you asks. */
+let summaryRoot: HTMLElement | null = null;
+
+const offerKey = (o: BoxActionOffer): string => `${o.id}|${o.owner}|${o.where ?? "box"}`;
+const sameOffer = (a: BoxActionOffer, b: BoxActionOffer): boolean => offerKey(a) === offerKey(b);
+
+/** The sentence rounds its sizes, so the numbers themselves are compared too: a changed offer asks again. */
+const changedOffer = (was: BoxActionOffer, now: BoxActionOffer): boolean =>
+  now.count !== was.count || now.files !== was.files || now.bytes !== was.bytes || now.confirm !== was.confirm;
+
+/** Say on the tile's button what a press does: it opens the strip, or Details where there are several. */
+function fitCleanButton(clean: HTMLElement, many: boolean, open: boolean): void {
+  const text = many ? BOX_HEALTH_HINTS.cleanUpMany : BOX_HEALTH_HINTS.cleanUp;
+  if (clean.title !== text) tipped(clean, text);
+  const attrs: Record<string, string | null> = {
+    "aria-haspopup": many ? "dialog" : null,
+    "aria-expanded": many ? null : String(open),
+    "aria-controls": many ? null : "bh-ask",
+  };
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === null) clean.removeAttribute(name);
+    else clean.setAttribute(name, value);
+  }
+}
+
+function openStrip(root: HTMLElement, offer: BoxActionOffer, opener: HTMLElement | null, onClose?: () => void): void {
+  // A question already open in the page gives way to the one that was pressed, but not while its request is out.
+  if (strip?.busy) return;
+  strip = { step: offer, busy: false, root, opener, onClose, over: null };
+  problem = null;
+  cancelProblem = null;
+  drawStrip();
+  const node = root.querySelector<HTMLElement>(".bh-ask");
+  node?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  node?.querySelector<HTMLElement>(".bh-ask-close")?.focus({ preventScroll: true });
+}
+
+/** Close the strip; the focus goes back to the button that opened it, else to a neighbour that is still there. */
+function closeStrip(): void {
+  const mine = strip;
+  if (!mine || mine.busy) return;
+  const had = !!mine.root.querySelector(".bh-ask")?.contains(document.activeElement);
+  strip = null;
+  problem = null;
+  drawStrip(mine.root);
+  // The viewer may have gone on while the request was out: then the focus is theirs.
+  if (!had && document.activeElement !== document.body) return;
+  const gone = (node: HTMLElement | null): boolean => !node?.isConnected || !!node.closest("[hidden]");
+  if (!gone(mine.opener)) mine.opener!.focus();
+  else mine.onClose?.();
+  if (document.activeElement === document.body) {
+    const clean = mine.root.querySelector<HTMLElement>(".bh-clean");
+    (gone(clean) ? mine.root.querySelector<HTMLElement>(".bh-details") : clean)?.focus({ preventScroll: true });
+  }
+}
+
+/** Forget the page's question about *offer*: it was answered in Details. */
+function dropStrip(offer: BoxActionOffer): void {
+  if (!strip || strip.busy || !strip.step || !sameOffer(strip.step, offer)) return;
+  const { root } = strip;
+  strip = null;
+  drawStrip(root);
+}
+
+/** While the box is not connected no question or hint promises a time (2026-12-23). The server's text is kept. */
+const whenRun = (text: string): string =>
+  boxOffline() ? text.replace(/(the box runs it) within 5 minutes/gi, "$1 when it is connected again") : text;
+
+/** The question: the server's text, its first sentence larger when it is the question itself. */
+function askText(text: string): HTMLElement {
+  const [, first, rest] = /^([^?]*\?)(\s.*)$/s.exec(text) ?? [];
+  return el("p", { class: "bh-ask-text" }, ...(first ? [el("b", {}, first), rest!] : [text]));
+}
+
+function drawStrip(root = strip?.root): void {
+  const slot = root?.querySelector<HTMLElement>(".bh-ask-slot");
+  if (!root || !slot) return;
+  const mine = strip?.root === root ? strip : null;
+  const clean = root.querySelector<HTMLElement>(".bh-clean");
+  clean?.setAttribute("aria-expanded", String(!!mine && mine.opener === clean));
+  if (clean?.getAttribute("aria-haspopup")) clean.removeAttribute("aria-expanded");
+  const inside = slot.contains(document.activeElement);
+  const focused = focusedControl(slot);
+  if (!mine) {
+    replaceChildren(slot, []);
+    return;
+  }
+  const offer = mine.over === null ? mine.step : null;
+  const close = tipped(
+    el("button", { type: "button", class: "btn btn-quiet bh-act bh-ask-close", disabled: mine.busy, "data-focus-key": "ask:close" }, offer ? "Cancel" : "Close"),
+    BOX_HEALTH_HINTS.stripCancel,
+  );
+  close.addEventListener("click", closeStrip);
+  const run = offer ? runButton(offer, mine) : null;
+  run?.setAttribute("data-focus-key", "ask:run");
+  const node = el(
+    "div",
+    { class: "bh-ask", role: "group", "aria-label": "Clean up", tabindex: "-1", "aria-busy": mine.busy ? "true" : undefined },
+    problemNode(),
+    offer ? askText(whenRun(offer.confirm)) : null,
+    mine.over ? notice(mine.over) : null,
+    offer && run ? whyNotNode(offer, run, "strip") : null,
+    el("span", { class: "bh-ask-acts" }, run, close),
+  );
+  node.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.stopPropagation();
+    if (!mine.busy) closeStrip();
+  });
+  mine.offline = boxOffline();
+  replaceChildren(slot, [node]);
+  if (!inside) return;
+  restoreFocus(slot, focused);
+  if (!slot.contains(document.activeElement)) (close.disabled ? node : close).focus({ preventScroll: true });
+}
+
+const NUMBERS_CHANGED = "The numbers changed since you opened that. Check the new numbers and try again.";
+
+/** A new reading arrived: the question stands only while the same offer with the same words is there. */
+function syncStrip(root: HTMLElement, view: BoxHealthView): void {
+  if (!strip || strip.root !== root || strip.busy || !strip.step || strip.over !== null) return;
+  const step = strip.step;
+  const now = offersOf(view).find((o) => sameOffer(o, step));
+  if (!now || view.details.cleanup?.enabled === false) strip.over = "The box no longer offers this cleanup.";
+  else if (changedOffer(step, now)) strip.over = NUMBERS_CHANGED;
+  else if (JSON.stringify(now) === JSON.stringify(step) && strip.offline === boxOffline()) return;
+  else strip.step = now;
+  drawStrip();
 }
 
 // ── the Details dialog ──────────────────────────────────────────────────────
@@ -798,9 +984,11 @@ export function detailsBody(view: BoxHealthView): HTMLElement {
   );
 
   const cpu = d.cpu;
+  const cpuBusy = view.history.cpu_busy_pct ?? [];
+  const gpuBusy = view.history.gpu_busy_pct ?? [];
   body.appendChild(
     section(
-      "CPU",
+      hasGpu(view) ? "CPU and GPU" : "CPU",
       null,
       line(
         cpu
@@ -809,6 +997,7 @@ export function detailsBody(view: BoxHealthView): HTMLElement {
               (cpu.psi_some_avg60 != null ? ` · pressure ${Math.round(cpu.psi_some_avg60)}%` : "")
           : "Not read.",
       ),
+      heat?.gpu_busy_pct != null ? line(`GPU busy ${Math.round(heat.gpu_busy_pct)}%`) : null,
       el(
         "div",
         { class: "bh-sparks" },
@@ -819,6 +1008,22 @@ export function detailsBody(view: BoxHealthView): HTMLElement {
           sparkline(view.history.load1, "Load over 24 hours"),
           el("span", { class: "bh-spark-top" }, top(view.history.load1)),
         ),
+        el(
+          "span",
+          { class: "bh-spark-item" },
+          el("span", { class: "bh-spark-name" }, "CPU busy 24 h"),
+          sparkline(cpuBusy, "CPU busy percent over 24 hours"),
+          el("span", { class: "bh-spark-top" }, top(cpuBusy)),
+        ),
+        hasGpu(view)
+          ? el(
+              "span",
+              { class: "bh-spark-item" },
+              el("span", { class: "bh-spark-name" }, "GPU busy 24 h"),
+              sparkline(gpuBusy, "GPU busy percent over 24 hours"),
+              el("span", { class: "bh-spark-top" }, top(gpuBusy)),
+            )
+          : null,
       ),
     ),
   );
@@ -840,6 +1045,7 @@ export function detailsBody(view: BoxHealthView): HTMLElement {
               mem.tmpfs.map((t) => `${t.path} ${sizeText(t.used_b)}`).join(", "),
           )
         : null,
+      d.renders ? line(rendersText(d.renders) ?? "") : null,
     ),
   );
 
@@ -978,10 +1184,8 @@ export function detailsBody(view: BoxHealthView): HTMLElement {
 let dialog: { close: () => void } | null = null;
 
 /** The open dialog's own state: the view it shows, the confirm step if one is open. */
-interface DialogState {
+interface DialogState extends Asked {
   view: BoxHealthView;
-  step: BoxActionOffer | null;
-  busy: boolean;
   wrap: HTMLElement;
   /** Changes when something the Cleanup section draws changes. */
   sig: string;
@@ -990,6 +1194,11 @@ interface DialogState {
 let dlg: DialogState | null = null;
 /** The last cleanup failure, in the server's words; cleared when the next try starts. */
 let problem: string | null = null;
+/** How many cleanup requests were answered: tells an error that came while Details was open from an older one. */
+let answered = 0;
+let cancelProblem: string | null = null;
+/** The cleanups asked for and not yet answered, by `offerKey`: never a second request for one of them. */
+const sending = new Set<string>();
 /** What the section hands the buttons: the context, a forced re-read and a summary redraw. */
 let controller: { context: ExtensionContext; refreshNow: () => Promise<void>; draw: () => void } | null = null;
 
@@ -1006,41 +1215,6 @@ function drawDialog(): void {
   restoreFocus(dlg.wrap, focused);
 }
 
-interface FocusMark {
-  tag: string;
-  label: string;
-  nth: number;
-}
-
-/** The control that has focus inside the dialog body, by what it says and which of its twins it is. */
-function focusedControl(wrap: HTMLElement): FocusMark | null {
-  const active = document.activeElement;
-  if (!(active instanceof HTMLElement) || !wrap.contains(active)) return null;
-  const label = (active.textContent ?? "").trim();
-  const twins = [...wrap.querySelectorAll<HTMLElement>(active.tagName)].filter(
-    (e) => (e.textContent ?? "").trim() === label,
-  );
-  return { tag: active.tagName, label, nth: Math.max(0, twins.indexOf(active)) };
-}
-
-/** After a redraw put focus back on the matching control, else on the dialog title, never on the body. */
-function restoreFocus(wrap: HTMLElement, mark: FocusMark | null): void {
-  if (!mark) return;
-  const twins = [...wrap.querySelectorAll<HTMLElement>(mark.tag)].filter(
-    (e) => (e.textContent ?? "").trim() === mark.label && !(e as HTMLButtonElement).disabled,
-  );
-  const target = twins[mark.nth] ?? twins[0];
-  if (target) {
-    target.focus();
-    return;
-  }
-  const title = wrap.closest<HTMLElement>("[role=dialog]")?.querySelector<HTMLElement>("h2, h3");
-  if (title) {
-    title.tabIndex = -1;
-    title.focus();
-  }
-}
-
 /** A fresh view reached the open dialog: redraw only if the Cleanup part changed. */
 function syncDialog(view: BoxHealthView): void {
   if (!dlg) return;
@@ -1050,21 +1224,25 @@ function syncDialog(view: BoxHealthView): void {
   dlg.sig = sig;
   if (dlg.step) {
     const step = dlg.step;
-    const now = offersOf(view).find((o) => o.id === step.id && o.owner === step.owner);
-    if (!now || now.confirm !== step.confirm) {
+    const now = offersOf(view).find((o) => sameOffer(o, step));
+    if (!now || changedOffer(step, now)) {
       dlg.step = null;
-      problem = "The numbers changed since you opened that. Check the new numbers and try again.";
+      problem = NUMBERS_CHANGED;
     }
   }
   drawDialog();
 }
 
-async function doRun(offer: BoxActionOffer): Promise<void> {
-  const mine = dlg;
-  if (!mine || !controller || mine.busy) return;
+async function doRun(offer: BoxActionOffer, mine: Asked | null): Promise<void> {
+  const key = offerKey(offer);
+  if (!mine || !controller || mine.busy || sending.has(key)) return;
+  const redraw = () => (mine === strip ? drawStrip() : mine === dlg ? drawDialog() : undefined);
+  // Asked in Details: the same question still standing in the page behind it has been asked.
+  if (mine === dlg) dropStrip(offer);
   problem = null;
   mine.busy = true;
-  drawDialog();
+  sending.add(key);
+  redraw();
   try {
     await requestBoxCleanup(controller.context, {
       action: offer.id,
@@ -1078,18 +1256,31 @@ async function doRun(offer: BoxActionOffer): Promise<void> {
     if (error instanceof AeRequestError && error.code === "box_health_changed") mine.step = null;
   }
   mine.busy = false;
+  answered += 1;
+  sending.delete(key);
+  // Details opened while the request was out: it stops asking what has now been asked, and shows the answer.
+  const other = dlg && dlg !== mine ? dlg : null;
+  if (other?.step && !problem && sameOffer(other.step, offer)) other.step = null;
   await controller?.refreshNow();
-  if (dlg === mine) drawDialog();
+  if (other && other === dlg) drawDialog();
+  // The strip has no list to fall back to: a request that went out closes it, a refusal stays to be read.
+  if (mine === strip && !mine.step && !problem) closeStrip();
+  else redraw();
+  // A strip opened while the request was out (from the dialog) asks the same: it shows the answer too.
+  if (strip && strip !== mine && strip.step && sameOffer(strip.step, offer)) {
+    if (problem) drawStrip();
+    else closeStrip();
+  }
   controller?.draw();
 }
 
 async function doCancel(): Promise<void> {
   if (!controller) return;
-  problem = null;
+  cancelProblem = null;
   try {
     await cancelBoxCleanup(controller.context);
   } catch (error) {
-    problem = describeError(error);
+    cancelProblem = describeError(error);
   }
   await controller?.refreshNow();
   if (dlg) drawDialog();
@@ -1104,9 +1295,15 @@ export function openDetails(
   view: BoxHealthView,
   opener: HTMLElement | null,
   offer?: BoxActionOffer | null,
+  onClose?: () => void,
 ): void {
   dialog?.close();
-  problem = null;
+  // A question open in the page stays behind the window as it was, error and all; it goes only when the same
+  // cleanup is asked or cancelled in there (dropStrip).
+  const kept = strip ? problem : null;
+  const before = answered;
+  if (!sending.size) problem = null;
+  cancelProblem = null;
   const wrap = el("div", { class: "bh-dlg" });
   const state: DialogState = { view, step: offer ?? null, busy: false, wrap, sig: cleanupSig(view) };
   dlg = state;
@@ -1121,6 +1318,16 @@ export function openDetails(
     onClose: () => {
       dialog = null;
       if (dlg === state) dlg = null;
+      if (strip && !strip.busy) {
+        // Closed on a request still out: its answer belongs in the band, not on another cleanup's question.
+        if (state.busy && strip.step) dropStrip(strip.step);
+        else {
+          // A refusal that came while the window was open stays to be read.
+          if (answered === before) problem = kept;
+          drawStrip();
+        }
+      }
+      onClose?.();
     },
   });
   dialog = open;
@@ -1131,14 +1338,17 @@ export function openDetails(
 let lastView: BoxHealthView | null = null;
 
 /**
- * Open the Clean up confirm for the Needs you panel's row (2026-11-03): the same dialog,
- * confirm text and request path as the card's own button had. The offer is matched to the
+ * Ask for a Clean up of the Needs you panel's row (2026-11-03) in the strip under the band's tiles, with
+ * the same text and request path as the tile's own button. Where the band is not in sight (hidden for
+ * this viewer) the Details dialog asks, as it did until 2026-12-23. The offer is matched to the
  * latest reading by action, owner and where; false when the card has no such offer (the
- * reading moved on), so the caller can say to look again.
+ * reading moved on), so the caller can say to look again. *onClose* gives the focus back when a redraw
+ * replaced *opener*.
  */
 export function openCleanup(
   offer: { id: string; owner: string; where?: string },
   opener: HTMLElement | null,
+  onClose?: () => void,
 ): boolean {
   const view = lastView;
   if (!view) return false;
@@ -1149,7 +1359,10 @@ export function openCleanup(
       (o.id === "docker_prune" || (o.where ?? "box") === (offer.where ?? "box")),
   );
   if (!match) return false;
-  openDetails(view, opener, match);
+  // Shows the Box tab and opens a folded card first.
+  goToCard("box");
+  if (summaryRoot?.isConnected && !summaryRoot.closest("[hidden]")) openStrip(summaryRoot, match, opener, onClose);
+  else openDetails(view, opener, match, onClose);
   return true;
 }
 
@@ -1175,13 +1388,37 @@ export function boxHealthSection(): HTMLElement {
     { class: "admin-block admin-boxhealth" },
     el("p", { class: "meta refreshed bh-refreshed" }),
     el("div", { class: "bh-body", "aria-label": "Box health" }),
-    el("div", { class: "page-status bh-status", "aria-live": "polite" }),
   );
 }
 
-function render(body: HTMLElement, refreshed: HTMLElement | null, state: SectionState): void {
+/** Write the busiest hour under the band's state words; the line is there only when it has something to say. */
+function setBusiest(words: HTMLElement | null, day: ReturnType<typeof busiestHour>): void {
+  const top = words?.closest<HTMLElement>(".admin-card-top");
+  if (!top) return;
+  let line = top.querySelector<HTMLElement>(".band-day");
+  if (!day) {
+    line?.remove();
+    return;
+  }
+  if (!line) {
+    line = el("p", { class: "band-day" }, el("b", {}), el("span", {}));
+    top.append(line);
+  }
+  const [head, facts] = [line.querySelector("b")!, line.querySelector("span")!];
+  if (head.textContent !== day.head) head.textContent = day.head;
+  if (facts.textContent !== day.facts) facts.textContent = day.facts;
+}
+
+function render(body: HTMLElement, refreshed: HTMLElement | null, words: HTMLElement | null, state: SectionState): void {
   const failure = (): HTMLElement =>
     notice(`The box health could not be read (${describeError(state.error)}).`, "error");
+  setBandState(
+    words,
+    state.view ? (notRefreshed(state.at, state.error, POLL_MS) ?? worstOf(state.view)) : state.error ? { text: "Could not be read", short: "Not read", tone: "warn" } : { text: "Reading...", tone: "idle" },
+  );
+  // Nothing about the day while the reads fail: what shows then is an old answer.
+  const day = state.view && !notRefreshed(state.at, state.error, POLL_MS) ? busiestHour(state.view) : null;
+  setBusiest(words, day);
   if (!state.view) {
     replaceChildren(body, [
       state.error ? failure() : el("p", { class: "meta" }, "Reading..."),
@@ -1210,13 +1447,14 @@ function render(body: HTMLElement, refreshed: HTMLElement | null, state: Section
       : "";
   }
   const tile = tileOf(state.view, state.error);
-  setTile(state.view ? staleTile(tile, state.error) : tile, state.at || undefined);
+  setTile(serverOld(state.view ? staleTile(tile, state.error) : tile, state.view?.state === "stale", state.view?.read_at), state.at || undefined);
 }
 
 /** Read and draw the section inside *root* (from boxHealthSection, or the card holding it). */
 export function activateBoxHealth(context: ExtensionContext, root: HTMLElement): void {
   const body = root.querySelector<HTMLElement>(".bh-body");
   const refreshed = root.querySelector<HTMLElement>(".bh-refreshed");
+  const words = root.querySelector<HTMLElement>(".band-st");
   if (!body) throw new Error("Box health section is missing");
   const mine = ++generation;
   const live = () => generation === mine;
@@ -1233,7 +1471,7 @@ export function activateBoxHealth(context: ExtensionContext, root: HTMLElement):
   const draw = () => {
     if (!live()) return;
     lastView = state.view;
-    render(body, refreshed, state);
+    render(body, refreshed, words, state);
     if (state.view) syncDialog(state.view);
   };
   const schedule = () => {
@@ -1300,6 +1538,10 @@ export function deactivateBoxHealth(): void {
   dialog = null;
   dlg = null;
   controller = null;
+  cancelProblem = null;
+  sending.clear();
+  strip = null;
+  summaryRoot = null;
   problem = null;
   if (onFocus) {
     window.removeEventListener("focus", onFocus);

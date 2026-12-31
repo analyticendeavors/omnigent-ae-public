@@ -25,10 +25,12 @@ export const CARD_TILES: Record<CardId, TileId[]> = {
   git: ["git"],
   presets: ["presets", "family"],
   social: ["social"],
+  livestreams: ["livestreams"],
+  shorts_related: ["shorts"],
   "home-security": ["homesecurity"],
 };
 
-export type CardGroup = "ship" | "box" | "cloud" | "money";
+export type CardGroup = "ship" | "social" | "box" | "cloud" | "money";
 
 export interface CardField {
   label: string;
@@ -77,6 +79,12 @@ export interface CardsAnswer {
 }
 
 let answer: CardsAnswer | null = null;
+/** When the answer held now arrived, in ms (0 before one did). */
+let answerAt = 0;
+/** Requests for the cards are counted as they begin; an answer or a failure is as new as its request (2026-12-23). */
+let asked = 0;
+/** The newest request that brought a good answer. */
+let good = 0;
 let hidden = new Set<string>();
 const listeners = new Set<() => void>();
 
@@ -89,14 +97,37 @@ export function getCards(): CardsAnswer | null {
   return answer;
 }
 
+/** A request for the cards begins: its number, for setCards() and for telling an old failure from a new one. */
+export function askCards(): number {
+  asked += 1;
+  return asked;
+}
+
+/** The number of the newest request that brought a good answer (0 before one did). */
+export function goodCards(): number {
+  return good;
+}
+
 /**
- * Take a server answer. One older than the one held is ignored (2026-11-07): a slow opening read
- * landing after a switch would otherwise flip the card back. `null` clears.
+ * Take a server answer to the request *from* (askCards; the newest when left out). One older than the one held is
+ * ignored (2026-11-07): a slow opening read landing after a switch would otherwise flip the card back. A server whose
+ * state file broke answers revision 0, so an answer that differs in state_ok is taken whatever its revision, unless
+ * its request began before that of the answer held (2026-12-23). `null` clears.
  */
-export function setCards(next: CardsAnswer | null): void {
-  if (next && answer && next.revision < answer.revision) return;
+export function setCards(next: CardsAnswer | null, from = askCards()): void {
+  if (next) {
+    const older = from < good;
+    if (!older) good = from;
+    if (answer && (next.state_ok === answer.state_ok ? next.revision < answer.revision : older)) return;
+  }
   answer = next;
+  answerAt = next ? Date.now() : 0;
   notify();
+}
+
+/** When the answer held now arrived: a page whose next read fails says this time (2026-12-23). */
+export function cardsAt(): number {
+  return answerAt;
 }
 
 /** The ids this viewer has hidden for themselves. */
@@ -153,6 +184,9 @@ export function onCardState(listener: () => void): () => void {
 /** For tests: forget everything. */
 export function resetCardState(): void {
   answer = null;
+  answerAt = 0;
+  asked = 0;
+  good = 0;
   hidden = new Set();
   listeners.clear();
 }

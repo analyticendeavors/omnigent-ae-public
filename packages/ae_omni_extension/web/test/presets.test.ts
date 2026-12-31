@@ -195,6 +195,8 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
   document.getElementById("root")?.appendChild(node);
   activatePresets(context, node);
   await flush();
+  // The preset page is closed under the band until its button is pressed.
+  node.querySelector<HTMLButtonElement>('[data-part="presets"]')!.click();
   return node;
 }
 
@@ -249,7 +251,7 @@ describe("the card", () => {
       (k) => k.textContent,
     );
     expect(kpis[0]).toContain("148");
-    expect(kpis[0]).toContain("31 families");
+    expect(kpis[0]).toContain("31 chats");
     expect(kpis[1]).toContain("$412");
     expect(kpis[1]).toContain("+18% vs prior");
     expect(kpis[2]).toContain("38 min");
@@ -326,14 +328,14 @@ describe("the toggle", () => {
     const node = await mount(context);
     const seven = [
       ...node.querySelectorAll<HTMLButtonElement>(".presets-seg"),
-    ].find((b) => b.textContent === "7 d");
+    ].find((b) => b.textContent === "7 days");
     seven?.click();
     await flush();
     expect(request).toHaveBeenLastCalledWith(
       expect.objectContaining({ path: "/v1/ae/presets?days=7" }),
     );
     expect(window.localStorage.getItem(DAYS_KEY)).toBe("7");
-    expect(node.querySelector(".presets-seg.is-on")?.textContent).toBe("7 d");
+    expect(node.querySelector(".presets-seg.is-on")?.textContent).toBe("7 days");
     deactivatePresets();
     const again = stubContext([ok(answer({ days: 7 }))]);
     await mount(again.context);
@@ -461,6 +463,7 @@ describe("review round 1", () => {
     expect(updatedText(view, NOW)).not.toContain("refresh failing");
     const tile = presetsTile(view, null, 30, NOW);
     expect(tile.health).toBe("ok");
+    expect(tile.period).toBe("in 30 days");
     expect(tile.note).toContain("refreshing");
     expect(tile.note).not.toContain("refresh failing");
     const plain = presetsTile({ ...answer(), asOf: old }, null, 30, NOW);

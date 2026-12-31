@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:04:54 -0800
+Subject: [PATCH] [ae-patch] Show the Jump to the question pill only while the
+ question is below the visible chat
+
+---
+ .../components/blocks/AeReadFirst.test.tsx    | 71 ++++++++++++++++++-
+ web/src/components/blocks/AeReadFirst.tsx     | 42 +++++++++--
+ .../blocks/AskUserQuestionForm.test.tsx       | 11 ++-
+ web/src/hooks/useAeRevealTop.ts               |  2 +-
+ web/src/lib/aeJumpPill.test.ts                | 13 ++++
+ web/src/lib/aeJumpPill.ts                     |  7 ++
+ 6 files changed, 133 insertions(+), 13 deletions(-)
+ create mode 100644 web/src/lib/aeJumpPill.test.ts
+ create mode 100644 web/src/lib/aeJumpPill.ts
+
+diff --git a/web/src/components/blocks/AeReadFirst.test.tsx b/web/src/components/blocks/AeReadFirst.test.tsx
+index 19fc00276a6e639aff97e9864a7de3b2d87b09c2..c05fd7afef69cdbe1ec9131a09b591030f88540f 100644
+--- a/web/src/components/blocks/AeReadFirst.test.tsx
++++ b/web/src/components/blocks/AeReadFirst.test.tsx
+@@ -1,8 +1,11 @@
+-import { cleanup, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it } from "vitest";
++import { act, cleanup, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { AeReadFirst } from "./AeReadFirst";
+ 
+-afterEach(cleanup);
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++});
+ 
+ const TABLE = "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |";
+ 
+@@ -25,3 +28,65 @@ describe("AeReadFirst outside a question (2026-12-01)", () => {
+     expect(box.querySelector('[title="View fullscreen"]')).toBeNull();
+   });
+ });
++
++describe("the jump pill follows geometry (2026-12-02)", () => {
++  function setup() {
++    const resizers: (() => void)[] = [];
++    vi.stubGlobal(
++      "ResizeObserver",
++      class {
++        constructor(cb: () => void) {
++          resizers.push(cb);
++        }
++        observe() {}
++        disconnect() {}
++      },
++    );
++    vi.stubGlobal("IntersectionObserver", undefined);
++    const frames: (() => void)[] = [];
++    vi.stubGlobal("requestAnimationFrame", (cb: () => void) => frames.push(cb));
++    const scroller = document.createElement("div");
++    scroller.style.overflowY = "auto";
++    document.body.appendChild(scroller);
++    let targetTop = 1500;
++    scroller.getBoundingClientRect = () => ({ bottom: 800 }) as DOMRect;
++    const view = render(
++      <>
++        <AeReadFirst reading="read me" question />
++        <div data-testid="target" />
++      </>,
++      { container: scroller.appendChild(document.createElement("div")) },
++    );
++    screen.getByTestId("target").getBoundingClientRect = () => ({ top: targetTop }) as DOMRect;
++    // Mount measured before the stub; re-measure through the scroller's own event.
++    return {
++      scroller,
++      resizers,
++      flush: () => act(() => frames.splice(0).forEach((cb) => cb())),
++      move: (top: number) => {
++        targetTop = top;
++      },
++      view,
++    };
++  }
++
++  it("shows while the question is below the view, hides after a scroll or a resize brings it in", () => {
++    const t = setup();
++    act(() => t.scroller.dispatchEvent(new Event("scroll")));
++    t.flush();
++    expect(screen.queryByTestId("ask-user-question-jump")).not.toBeNull();
++    t.move(300);
++    act(() => t.scroller.dispatchEvent(new Event("scroll")));
++    t.flush();
++    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
++    t.move(1500);
++    act(() => t.scroller.dispatchEvent(new Event("scroll")));
++    t.flush();
++    expect(screen.queryByTestId("ask-user-question-jump")).not.toBeNull();
++    t.move(300);
++    act(() => t.resizers.forEach((cb) => cb()));
++    t.flush();
++    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
++    t.scroller.remove();
++  });
++});
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index 8e009b6f1153861eb06102615a8a30bd46cb8210..2304ea18cb0e21e170d8334e29633b51841adc26 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -10,6 +10,8 @@
+ import "./AeReadFirst.css";
+ import { ArrowDownIcon } from "lucide-react";
+ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
++import { scrollParent } from "@/hooks/useAeRevealTop";
++import { aeQuestionBelowView } from "@/lib/aeJumpPill";
+ import { aeLabelReadingTables } from "@/lib/aeReadingLayout";
+ import { cn } from "@/lib/utils";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+@@ -25,13 +27,39 @@ function JumpToQuestion() {
+     setTarget(next instanceof HTMLElement ? next : null);
+   }, []);
+   useEffect(() => {
+-    if (!target || typeof IntersectionObserver === "undefined") return;
+-    const observer = new IntersectionObserver(([entry]) => {
+-      // Off screen below only: a question scrolled past above needs no pill.
+-      setOffScreen(!!entry && !entry.isIntersecting && entry.boundingClientRect.top > 0);
+-    });
+-    observer.observe(target);
+-    return () => observer.disconnect();
++    if (!target) return;
++    const scroller = scrollParent(target);
++    let frame = 0;
++    let queued = false;
++    // Geometry, not observer entries: the oldest entry of a batch can be stale. A question
++    // scrolled past above needs no pill.
++    const measure = () => {
++      queued = false;
++      const viewBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
++      setOffScreen(
++        aeQuestionBelowView({ targetTop: target.getBoundingClientRect().top, viewBottom }),
++      );
++    };
++    const schedule = () => {
++      if (queued) return;
++      queued = true;
++      frame = requestAnimationFrame(measure);
++    };
++    measure();
++    const scrollTarget: HTMLElement | Window = scroller ?? window;
++    scrollTarget.addEventListener("scroll", schedule, { passive: true });
++    const io =
++      typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(schedule);
++    io?.observe(target);
++    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
++    if (scroller) ro?.observe(scroller);
++    if (target.parentElement) ro?.observe(target.parentElement);
++    return () => {
++      cancelAnimationFrame(frame);
++      scrollTarget.removeEventListener("scroll", schedule);
++      io?.disconnect();
++      ro?.disconnect();
++    };
+   }, [target]);
+   return (
+     // Zero height and sticky, so the pill floats at the bottom of the chat without taking space.
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index b63207bd8b471c2bcb174343901f98ec92822929..d8715ba646f59511543bfe9f6abf0fc16538dcb2 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -69,18 +69,25 @@ describe("AskUserQuestionForm reading and tiles", () => {
+         disconnect() {}
+       },
+     );
++    vi.stubGlobal("requestAnimationFrame", (run: () => void) => {
++      run();
++      return 1;
++    });
+     try {
+       draw();
+       expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
+       const { cb, el } = observers.at(-1)!;
+       expect(el).toBe(screen.getByTestId("ask-user-question-progress").parentElement);
+-      const report = (isIntersecting: boolean, top: number) =>
+-        act(() =>
++      // The pill reads geometry (2026-12-02); the observer entry is only a trigger.
++      const report = (isIntersecting: boolean, top: number) => {
++        (el as HTMLElement).getBoundingClientRect = () => ({ top }) as DOMRect;
++        return act(() =>
+           cb(
+             [{ isIntersecting, boundingClientRect: { top } } as IntersectionObserverEntry],
+             {} as IntersectionObserver,
+           ),
+         );
++      };
+       report(false, 900);
+       const jump = screen.getByTestId("ask-user-question-jump");
+       expect(jump.textContent).toBe("Jump to the question");
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 8b3bd0be70c56f6216a414986d0aa69299c4eac1..425a74c08445387f310a19f32ce914e89bef2967 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -13,7 +13,7 @@ const WATCH_MS = 1500;
+ const revealed = new Set<string>();
+ const HAND_EVENTS = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+ 
+-function scrollParent(el: HTMLElement): HTMLElement | null {
++export function scrollParent(el: HTMLElement): HTMLElement | null {
+   for (let p = el.parentElement; p; p = p.parentElement) {
+     const overflowY = getComputedStyle(p).overflowY;
+     if (overflowY === "auto" || overflowY === "scroll") return p;
+diff --git a/web/src/lib/aeJumpPill.test.ts b/web/src/lib/aeJumpPill.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..41dd947dffb5883d62a389f2b16dfb6aea9dbf76
+--- /dev/null
++++ b/web/src/lib/aeJumpPill.test.ts
+@@ -0,0 +1,13 @@
++import { describe, expect, it } from "vitest";
++import { aeQuestionBelowView } from "./aeJumpPill";
++
++describe("aeQuestionBelowView", () => {
++  it("is false above the view and inside it", () => {
++    expect(aeQuestionBelowView({ targetTop: -300, viewBottom: 800 })).toBe(false);
++    expect(aeQuestionBelowView({ targetTop: 400, viewBottom: 800 })).toBe(false);
++  });
++  it("is true at the bottom edge and below it", () => {
++    expect(aeQuestionBelowView({ targetTop: 800, viewBottom: 800 })).toBe(true);
++    expect(aeQuestionBelowView({ targetTop: 1200, viewBottom: 800 })).toBe(true);
++  });
++});
+diff --git a/web/src/lib/aeJumpPill.ts b/web/src/lib/aeJumpPill.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f39ebc830e9f1e395d4dbf8060eb6db45519e4b3
+--- /dev/null
++++ b/web/src/lib/aeJumpPill.ts
+@@ -0,0 +1,7 @@
++// When the "Jump to the question" pill shows (omnigent-ae, 2026-12-02). A pure function of
++// geometry, so a stale observer entry cannot leave the pill up over a visible question.
++
++/** True only when the target's top edge is at or below the visible bottom of the chat's scroller. */
++export function aeQuestionBelowView(args: { targetTop: number; viewBottom: number }): boolean {
++  return args.targetTop >= args.viewBottom - 1;
++}

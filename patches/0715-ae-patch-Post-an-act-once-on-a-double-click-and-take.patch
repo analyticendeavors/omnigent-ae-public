@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:38:06 -0800
+Subject: [PATCH] [ae-patch] Post an act once on a double click, and take a
+ queued item out of its family's count too
+
+---
+ web/src/lib/aeOneList.test.ts | 46 +++++++++++++++++++++++++++++++++++
+ web/src/lib/aeServerQueue.ts  | 12 +++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+index 582e576e10a9cebebff35a71b582b99108a07999..6cd02983ad3fde06e7e0c9d44f6f6acc85479a1e 100644
+--- a/web/src/lib/aeOneList.test.ts
++++ b/web/src/lib/aeOneList.test.ts
+@@ -18,6 +18,9 @@ import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
+ import { useChatStore } from "@/store/chatStore";
+ import { getSessionState } from "@/hooks/useSessionState";
+ import { aePromptsOf } from "@/lib/aeOpenCounts";
++import { aeBindWaitingClient, aeMoveToQueued, aeQueueAct } from "@/lib/aeServerQueue";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { QueryClient } from "@tanstack/react-query";
+ 
+ const fetched = vi.mocked(authenticatedFetch);
+ 
+@@ -193,3 +196,46 @@ describe("G2: one tool-approval pop-up is one wait everywhere", () => {
+     expect(aeOnYouParts(undefined, "s1", undefined, 2, 1)).toEqual({ paused: 1, onYou: 2 });
+   });
+ });
++
++// Review round 1, nits G4 and G5.
++describe("G4 and G5: one post per act, and every count moves with it", () => {
++  const list = (): AeWaitingList => ({
++    items: [
++      { id: "card_a", kind: "decide", session_id: "s1", family_root: "lead" } as AeWaitingItem,
++    ],
++    queued: [],
++    counts: { decide: 1 },
++    counts_by_session: { s1: 1 },
++    counts_by_family: { lead: 1 },
++    total: 1,
++    degraded: [],
++  });
++  afterEach(() => aeBindWaitingClient(null as unknown as QueryClient));
++
++  it("G4: a double click on an answer posts it once", async () => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++    aeBindWaitingClient(qc);
++    const answers: ((r: Response) => void)[] = [];
++    const answer = (r: Response) => answers.forEach((done) => done(r.clone()));
++    fetched.mockImplementation((path) =>
++      String(path).endsWith("/answer")
++        ? new Promise<Response>((done) => {
++            answers.push(done);
++          })
++        : Promise.resolve(Response.json(list())),
++    );
++    const item = list().items[0]!;
++    const first = aeQueueAct(item, { kind: "answer", answer: "$10" }, "line");
++    const second = aeQueueAct(item, { kind: "answer", answer: "$10" }, "line");
++    answer(Response.json({ ok: true, queue_id: "q1" }));
++    await Promise.all([first, second]);
++    expect(fetched.mock.calls.filter(([path]) => String(path).endsWith("/answer"))).toHaveLength(1);
++  });
++
++  it("G5: an item moved to queued leaves its family's count too", () => {
++    const moved = aeMoveToQueued(list(), "card_a", "line", "answer");
++    expect(moved.counts_by_session).toEqual({ s1: 0 });
++    expect(moved.counts_by_family).toEqual({ lead: 0 });
++  });
++});
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index acf82e276c1b222082affadb52ebd3b9b3c12b80..35d4da422692599a46c7b9ea0713665e8bb195b9 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -77,6 +77,10 @@ export function aeMoveToQueued(
+   const sid = item.session_id ?? "";
+   const bySession = { ...list.counts_by_session };
+   if (sid && bySession[sid]) bySession[sid] = Math.max(0, bySession[sid] - 1);
++  // The server counts a family under its root chat, as the item names it.
++  const root = item.family_root ?? sid;
++  const byFamily = { ...list.counts_by_family };
++  if (root && byFamily[root]) byFamily[root] = Math.max(0, byFamily[root] - 1);
+   const counts: Record<string, number> = { ...list.counts };
+   if (counts[item.kind]) counts[item.kind] = Math.max(0, counts[item.kind] - 1);
+   return {
+@@ -95,6 +99,7 @@ export function aeMoveToQueued(
+     ],
+     counts,
+     counts_by_session: bySession,
++    counts_by_family: byFamily,
+     total: Math.max(0, list.total - 1),
+   };
+ }
+@@ -160,6 +165,9 @@ export function aeTakeBackQueued(
+   const sid = item.session_id ?? "";
+   const bySession = { ...list.counts_by_session };
+   if (sid) bySession[sid] = (bySession[sid] ?? 0) + 1;
++  const root = item.family_root ?? sid;
++  const byFamily = { ...list.counts_by_family };
++  if (root) byFamily[root] = (byFamily[root] ?? 0) + 1;
+   const counts: Record<string, number> = { ...list.counts };
+   counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+   return {
+@@ -168,6 +176,7 @@ export function aeTakeBackQueued(
+     queued: list.queued.filter((one) => one.id !== item.id),
+     counts,
+     counts_by_session: bySession,
++    counts_by_family: byFamily,
+     total: list.total + 1,
+   };
+ }
+@@ -190,6 +199,9 @@ export async function aeQueueAct(
+   line: string,
+ ): Promise<void> {
+   const qc = client;
++  // A second click while the first is on its way, or on an item already queued, posts nothing.
++  const held = qc?.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)?.queued ?? [];
++  if (inFlight.has(item.id) || held.some((one) => one.id === item.id && one.queue_id)) return;
+   const word = act.kind === "step" ? act.as : act.kind;
+   inFlight.add(item.id);
+   let listed = true;

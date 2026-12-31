@@ -41,7 +41,6 @@ UPSTREAM_SHA=eebef804e1fe4beddc61ea232b951cddddd7f890
 AE_FORK=https://github.com/analyticendeavors/omnigent.git
 AE_BRANCH=ae/{tag}
 AE_BRANCH_SHA=9445361ae8d07a46d851660e39d595aa8ace1d57
-PATCH_COUNT=4
 """
 
 
@@ -462,6 +461,27 @@ def test_a_squash_onto_a_moved_main_waits_for_ci(fast: FastPath) -> None:
     assert out["fast"] == "false"
     assert "main moved" in out["reason"]
     assert not any("/runs?" in c[1] for c in fast.calls()), "no CI lookup once the trees differ"
+
+
+@pytest.mark.parametrize(("attempt", "ci_answer"), [(1, "true"), (2, "false"), (None, "false")])
+def test_only_ci_on_main_minds_a_pass_on_a_rerun(
+    fast: FastPath, attempt: int | None, ci_answer: str
+) -> None:
+    """A rerun of the image job alone skips the docker tests, so main runs CI in full."""
+    fast.runs([{**fast.run_(1, "completed", "success"), "run_attempt": attempt}])
+    assert fast.answer()["fast"] == "true", "the release starts at once, as before"
+    fast.env["TREE_MATCH_FIRST_ATTEMPT"] = "1"
+    assert fast.answer()["fast"] == ci_answer
+
+
+def test_ci_on_main_wants_the_rules_block_compared(fast: FastPath) -> None:
+    """A run without the rules token checked the markers only; main then compares."""
+    fast.env["TREE_MATCH_RULES_COMPARED"] = "1"
+    out = fast.answer()
+    assert out["fast"] == "false" and "did not compare the rules block" in out["reason"]
+    compared = {"title": "rules-compared", "message": "matches", "annotation_level": "notice"}
+    fast.annotations([fast.tested(fast.tree), compared])
+    assert fast.answer()["fast"] == "true"
 
 
 def test_ci_that_tested_another_tree_waits(fast: FastPath) -> None:

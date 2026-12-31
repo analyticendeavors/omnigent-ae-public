@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:08:11 -0800
+Subject: [PATCH] [ae-patch] Keep asking about progress after a refusal, space
+ the track's read-out text, and drop the bar from very narrow rows
+
+---
+ .../aeProgress/AeProgressTrack.test.tsx       | 32 ++++++++++++++-
+ .../components/aeProgress/AeProgressTrack.tsx | 33 ++++++++++++---
+ web/src/hooks/useAeProgress.test.tsx          | 40 ++++++++++++++++---
+ web/src/hooks/useAeProgress.ts                | 24 ++++++-----
+ 4 files changed, 106 insertions(+), 23 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 544e880f2ec237722536336a633bd1d32ceb3460..5a8ca882a8786af39bc40c7f35d685e2c35fcfc9 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -55,7 +55,8 @@ describe("progress track", () => {
+     const row = await track();
+     expect(row).toHaveTextContent("2 of 7");
+     expect(row).toHaveTextContent("Now: Button and menu built");
+-    expect(row).toHaveTextContent("+1 more");
++    // The raw text, as a screen reader or a copy gets it.
++    expect(row.textContent).toContain("2 of 7 · Now: Button and menu built · +1 more");
+     expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^about /);
+     expect(
+       screen.getByTestId("ae-progress-dots").querySelectorAll("[data-state-mark]"),
+@@ -112,7 +113,7 @@ describe("progress track", () => {
+   it("says there is no plan yet without a record", async () => {
+     setup(AE_PROGRESS_NO_RECORD_SAMPLE);
+     const row = await track();
+-    expect(row).toHaveTextContent("No plan yet · 2 of 15· Now: Builder chat");
++    expect(row).toHaveTextContent("No plan yet · 2 of 15 · Now: Builder chat");
+     expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
+     expect(screen.queryByTestId("ae-progress-dots")).toBeNull();
+     const sheet = await openSheet();
+@@ -201,6 +202,33 @@ describe("progress sheet", () => {
+     expect(stale).toHaveClass("border-warning", "border-dashed");
+   });
+ 
++  it("turns the caret only while the sheet is open", async () => {
++    setup(AE_PROGRESS_SAMPLE);
++    await track();
++    const caret = () => screen.getByTestId("ae-progress-caret");
++    expect(caret()).not.toHaveClass("rotate-180");
++    const sheet = await openSheet();
++    expect(caret()).toHaveClass("rotate-180");
++    fireEvent.keyDown(sheet, { key: "Escape" });
++    await waitFor(() => expect(caret()).not.toHaveClass("rotate-180"));
++  });
++
++  it("keys rows with an empty id apart", async () => {
++    const errors = vi.spyOn(console, "error");
++    const ask = AE_PROGRESS_SAMPLE.asks[0]!;
++    const noId = { ...ask, id: "", checkpoints: ask.checkpoints.map((c) => ({ ...c, id: "" })) };
++    setup({
++      ...AE_PROGRESS_SAMPLE,
++      asks: [noId, noId],
++      unplaced: AE_PROGRESS_SAMPLE.unplaced.map((message) => ({ ...message, id: "" })),
++    });
++    const sheet = await openSheet();
++    expect(within(sheet).getAllByRole("heading", { level: 3 })).toHaveLength(2);
++    expect(noId.checkpoints.length).toBeGreaterThan(1);
++    expect(AE_PROGRESS_SAMPLE.unplaced.length).toBeGreaterThan(1);
++    expect(errors.mock.calls.filter((call) => /\bkey\b/.test(call.join(" ")))).toEqual([]);
++  });
++
+   it("closes on Escape and hands focus back to the track", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const sheet = await openSheet();
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 832226256221813f0400c334205dbfe33c42077a..7852171dd9adfd169a2633e25d8d3225e04da128 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -28,10 +28,27 @@ const NARROW = {
+   many: { dots: "@max-[380px]:hidden", bar: "@max-[380px]:flex" },
+ };
+ 
+-function Dots({ segments }: { segments: AeProgressState[] }) {
++// Under 48px the bar reads as ticks, so it goes. The row width where that
++// happens grows with a finish that carries a weekday and with a two-digit count.
++const BAR_GONE = {
++  short: { small: "@max-[230px]:hidden", large: "@max-[244px]:hidden" },
++  long: { small: "@max-[262px]:hidden", large: "@max-[276px]:hidden" },
++};
++
++function barGone(count: string, finish: string | null) {
++  const byFinish = BAR_GONE[(finish?.length ?? 0) > "about 12:30 PM".length ? "long" : "short"];
++  return byFinish[count.length > "2 of 7".length ? "large" : "small"];
++}
++
++function Dots({ segments, gone }: { segments: AeProgressState[]; gone: string }) {
+   if (segments.length === 0) return null;
+   if (segments.length > AE_PROGRESS_MAX_DOTS) {
+-    return <AeProgressBar segments={segments} className="w-35 min-w-0 shrink overflow-hidden" />;
++    return (
++      <AeProgressBar
++        segments={segments}
++        className={cn("w-35 min-w-0 shrink overflow-hidden", gone)}
++      />
++    );
+   }
+   const narrow = NARROW[segments.length > 8 ? "many" : "few"];
+   return (
+@@ -63,7 +80,7 @@ function Dots({ segments }: { segments: AeProgressState[] }) {
+       <AeProgressBar
+         segments={segments}
+         testId="ae-progress-narrow-bar"
+-        className={cn("hidden w-35 min-w-0 shrink overflow-hidden", narrow.bar)}
++        className={cn("hidden w-35 min-w-0 shrink overflow-hidden", narrow.bar, gone)}
+       />
+     </>
+   );
+@@ -74,7 +91,9 @@ function TrackRow({ view }: { view: AeProgressView }) {
+   const finish = aeFinishText(view);
+   return (
+     <>
+-      {view.hasRecord && <Dots segments={aeProgressSegments(view)} />}
++      {view.hasRecord && (
++        <Dots segments={aeProgressSegments(view)} gone={barGone(aeCountText(view), finish)} />
++      )}
+       {/* The words share one box, so both forms space their "·" alike. */}
+       <span className="flex grow items-center gap-1 text-muted-foreground">
+         {view.hasRecord ? (
+@@ -86,8 +105,9 @@ function TrackRow({ view }: { view: AeProgressView }) {
+         )}
+         {now !== null && (
+           <span data-testid="ae-progress-now" className="flex w-0 min-w-0 grow @max-[420px]:hidden">
+-            <span className="min-w-0 truncate">· Now: {now}</span>
+-            {more > 0 && <span className="shrink-0 pl-1">· +{more} more</span>}
++            {/* The leading spaces are for the read-out text; the layout drops them. */}
++            <span className="min-w-0 truncate"> · Now: {now}</span>
++            {more > 0 && <span className="shrink-0 pl-1"> · +{more} more</span>}
+           </span>
+         )}
+       </span>
+@@ -128,6 +148,7 @@ function Track({ sessionId, defaultOpen }: { sessionId: string; defaultOpen: boo
+             <TrackRow view={view} />
+             <ChevronUpIcon
+               aria-hidden="true"
++              data-testid="ae-progress-caret"
+               className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-180")}
+             />
+           </button>
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index 0ef71ce8cfe2c027fd40bac36c98ef7ba7d6e388..f703b81b06b3b8b854f8780bc8af0a7c99fe5915 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -59,18 +59,46 @@ describe("useAeProgress", () => {
+     expect(after.data?.counts.total).toBe(7);
+   });
+ 
+-  it.each([
+-    ["stops the timer after a 404", 404, 1],
+-    ["keeps the timer after a good read", 200, 3],
+-  ])("%s", async (_what, status, reads) => {
++  it("keeps the timer after a good read", async () => {
+     vi.useFakeTimers();
+     try {
+       // A finished chat polls once a minute.
+       const idle = { ...AE_PROGRESS_SAMPLE, counts: { done: 7, running: 0, total: 7 } };
+-      fetched.mockImplementation(async () => Response.json(idle, { status }));
++      fetched.mockImplementation(async () => Response.json(idle));
+       renderHook(() => useAeProgress(CONV), { wrapper });
+       await act(() => vi.advanceTimersByTimeAsync(125_000));
+-      expect(fetched).toHaveBeenCalledTimes(reads);
++      expect(fetched).toHaveBeenCalledTimes(3);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it.each([401, 403])("asks again 5 minutes after a %i and shows the view", async (status) => {
++    vi.useFakeTimers();
++    try {
++      fetched.mockImplementation(async () => new Response("{}", { status }));
++      const { result } = renderHook(() => useAeProgress(CONV), { wrapper });
++      // Reading data here makes the hook render again when it changes.
++      expect(result.current.data).toBeUndefined();
++      await act(() => vi.advanceTimersByTimeAsync(299_000));
++      expect(result.current.data).toBeNull();
++      expect(fetched).toHaveBeenCalledTimes(1);
++      fetched.mockImplementation(async () => Response.json(AE_PROGRESS_SAMPLE));
++      await act(() => vi.advanceTimersByTimeAsync(2_000));
++      expect(fetched).toHaveBeenCalledTimes(2);
++      expect(result.current.data?.counts.total).toBe(7);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("schedules no poll after a 404", async () => {
++    vi.useFakeTimers();
++    try {
++      fetched.mockImplementation(async () => new Response("{}", { status: 404 }));
++      renderHook(() => useAeProgress(CONV), { wrapper });
++      await act(() => vi.advanceTimersByTimeAsync(3_600_000));
++      expect(fetched).toHaveBeenCalledTimes(1);
+     } finally {
+       vi.useRealTimers();
+     }
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index 6e544111efc50ae98a8f616d2ef7fe4b6125c004..9f13ba8004864015c21073c8de58932db18849f8 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -11,16 +11,19 @@ import { useChatStore } from "@/store/chatStore";
+ const WORKING_POLL_MS = 10_000;
+ const IDLE_POLL_MS = 60_000;
+ const INVALIDATE_THROTTLE_MS = 2_000;
++const DENIED_POLL_MS = 300_000;
+ 
+ export const aeProgressQueryKey = (sessionId: string | null) => ["ae-progress", sessionId] as const;
+ 
+-/** The answers that mean "no view here": not the owner, or a server without the route. */
+-const NO_VIEW_STATUSES = [401, 403, 404];
+-
+-/** Throws on any other failure, so react-query keeps the last good view. */
+-async function fetchAeProgress(sessionId: string): Promise<AeProgressView | null> {
++/**
++ * One read. "denied" (401, 403) and null (404: a server without the route) both
++ * show no view, but a refusal can pass, so only it is asked again on a timer.
++ * Throws on any other failure, so react-query keeps the last good view.
++ */
++async function fetchAeProgress(sessionId: string): Promise<AeProgressView | "denied" | null> {
+   const res = await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/progress`);
+-  if (NO_VIEW_STATUSES.includes(res.status)) return null;
++  if (res.status === 404) return null;
++  if (res.status === 401 || res.status === 403) return "denied";
+   const view = res.ok ? parseAeProgress(await res.json()) : null;
+   if (!view) throw new Error(`Could not read this chat's progress (HTTP ${res.status}).`);
+   return view;
+@@ -35,15 +38,18 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+   const query = useQuery({
+     queryKey: aeProgressQueryKey(sessionId),
+     queryFn: () => fetchAeProgress(sessionId!),
++    select: (read) => (read === "denied" ? null : read),
+     enabled: on,
+     retry: false,
+     // react-query holds the timer while the tab is hidden.
+     refetchInterval: (q) => {
+-      // "No view" stops the timer; a change in the open chat still asks again.
+-      if (q.state.data === null) return false;
++      const read = q.state.data;
++      // A 404 stops the timer; a change in the open chat still asks again.
++      if (read === null) return false;
++      if (read === "denied") return DENIED_POLL_MS;
+       const working =
+         status === null
+-          ? (q.state.data?.counts.running ?? 0) > 0
++          ? (read?.counts.running ?? 0) > 0
+           : status === "running" || status === "waiting";
+       return working ? WORKING_POLL_MS : IDLE_POLL_MS;
+     },

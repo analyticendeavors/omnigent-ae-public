@@ -68,6 +68,17 @@ describe("the hint", () => {
     expect(behind).toBe(0);
   });
 
+  it("closes when the window changes its size, and leaves no listener behind", () => {
+    const { button, tip } = mount();
+    const remove = vi.spyOn(window, "removeEventListener");
+    button.focus();
+    expect(tip.hidden).toBe(false);
+    window.dispatchEvent(new Event("resize"));
+    expect([tip.hidden, button.getAttribute("aria-expanded"), hasOpenHint()]).toEqual([true, "false", false]);
+    expect(remove).toHaveBeenCalledWith("resize", expect.any(Function));
+    remove.mockRestore();
+  });
+
   it("closes on a tap outside, and only one tip is open at a time", () => {
     const first = mount();
     const second = mount("Another hint.");

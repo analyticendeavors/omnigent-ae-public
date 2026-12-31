@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -27,6 +28,7 @@ from ae_omni_policies import (
     deploy_wrapup,
     labels,
     limits,
+    sessions,
     slot_limit,
 )
 from ae_omni_policies import router as router_module
@@ -426,6 +428,21 @@ async def test_gate_reply_failure_leaves_the_gate_open(
     assert _labels(session_id)[labels.GATE] == "open"
 
 
+async def test_a_gate_reply_a_policy_refused_leaves_the_gate_open(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refused(*_args: object) -> httpx.Response:
+        return httpx.Response(200, json={"queued": False, "denied": True, "reason": "Slots full."})
+
+    monkeypatch.setattr(router_module, "_loopback_post", refused)
+    session_id = await _session(client, "Gated", {labels.GATE: "open"})
+    response = await client.post(f"/v1/ae/gate/{session_id}/reply", json={"route": "B"})
+    error = response.json()["error"]
+    assert (response.status_code, error["code"]) == (502, "gate_reply_not_posted")
+    assert "refused: Slots full." in error["message"]
+    assert _labels(session_id)[labels.GATE] == "open"
+
+
 async def test_a_transport_failure_never_shows_the_loopback_url(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -498,6 +515,187 @@ async def test_gate_reply_needs_an_open_gate(
     assert error["code"] == "conflict"
     assert error["message"].startswith(f"no open gate on session {session_id}")
     assert loopback.calls == []
+
+
+# ── Mark session done (2026-11-30) ──────────────────────────────────────
+
+DONE_EVENT = {
+    "type": "message",
+    "data": {
+        "role": "user",
+        "content": [
+            {
+                "type": "input_text",
+                "text": (
+                    "The owner marked this session done from a merged pull request. Keep this "
+                    "session's status at review while you do the following. Check that nothing "
+                    "is still running (watched pull requests, scheduled check-ins, background "
+                    "jobs) and report anything that is. Then ask the owner one question: ready "
+                    "to close and clean up? Include the count and approximate size of the "
+                    "temporary files this session created. Delete only on a yes, and only files "
+                    "this session made; then report what was removed and set this session's "
+                    "status to reference. On a no, delete nothing and set this session's "
+                    "status back to review."
+                ),
+            }
+        ],
+    },
+}
+
+
+async def test_session_done_sets_review_then_posts_the_cleanup_question(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = await _session(client, "Merged", {labels.STATUS: "working"})
+    posted: list[tuple[str, dict[str, Any], str | None, str | None]] = []
+
+    async def post(request: Request, path: str, body: dict[str, Any]) -> httpx.Response:
+        # The status read at post time shows the order: the label is already written.
+        cookie = router_module.forwarded_headers(request).get("cookie")
+        posted.append((path, body, _labels(session_id).get(labels.STATUS), cookie))
+        return httpx.Response(202, json={"queued": True})
+
+    monkeypatch.setattr(router_module, "_loopback_post", post)
+    response = await client.post(
+        f"/v1/ae/sessions/{session_id}/done", headers={"cookie": "__Host-ap_session=abc"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "review", "asked": True}
+    assert posted == [
+        (f"/v1/sessions/{session_id}/events", DONE_EVENT, "review", "__Host-ap_session=abc")
+    ]
+    assert _labels(session_id)[labels.STATUS] == "review"
+
+
+@pytest.mark.parametrize("status", ["review", "reference"])
+async def test_session_done_twice_sends_nothing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    session_id = await _session(client, "Done already", {labels.STATUS: status})
+    response = await client.post(f"/v1/ae/sessions/{session_id}/done")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": status, "asked": False, "reason": "already-done"}
+    assert loopback.calls == []
+    assert _labels(session_id)[labels.STATUS] == status
+
+
+async def test_session_done_for_an_unknown_session_is_404(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    response = await client.post(f"/v1/ae/sessions/{ABSENT_SESSION}/done")
+    assert response.status_code == 404
+    assert response.json()["error"]["message"] == f"no session {ABSENT_SESSION}"
+    assert loopback.calls == []
+
+
+@pytest.mark.parametrize("status", [None, "blocked", "parked"])
+async def test_session_done_asks_from_any_status_that_is_not_done(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, status: str | None
+) -> None:
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    seed = {labels.STATUS: status} if status else None
+    session_id = await _session(client, "Merged", seed)
+    response = await client.post(f"/v1/ae/sessions/{session_id}/done")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "review", "asked": True}
+    assert [(path, body) for path, body, _ in loopback.calls] == [
+        (f"/v1/sessions/{session_id}/events", DONE_EVENT)
+    ]
+    assert _labels(session_id)[labels.STATUS] == "review"
+
+
+async def test_session_done_clicked_twice_at_once_sends_one_question(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The thread card and the panel card, clicked together.
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    session_id = await _session(client, "Merged", {labels.STATUS: "working"})
+    real = router_module._loopback
+
+    async def patch(*args: Any) -> httpx.Response:
+        await asyncio.sleep(0)
+        return await real(*args)
+
+    monkeypatch.setattr(router_module, "_loopback", patch)
+    url = f"/v1/ae/sessions/{session_id}/done"
+    responses = await asyncio.gather(client.post(url), client.post(url))
+    assert sorted((r.json() for r in responses), key=lambda body: body["asked"]) == [
+        {"status": "review", "asked": False, "reason": "already-done"},
+        {"status": "review", "asked": True},
+    ]
+    assert len(loopback.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["refused", "down"])
+async def test_session_done_posts_nothing_when_the_status_write_fails(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    session_id = await _session(client, "Stuck", {labels.STATUS: "working"})
+
+    async def patch(
+        request: Request, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        assert (method, path) == ("PATCH", f"/v1/sessions/{session_id}")
+        assert body == {"labels": {labels.STATUS: "review"}}
+        if failure == "down":
+            raise httpx.ConnectError("cannot connect to http://127.0.0.1:8000/v1/sessions/x")
+        return httpx.Response(403, json={"error": "no"})
+
+    monkeypatch.setattr(router_module, "_loopback", patch)
+    response = await client.post(f"/v1/ae/sessions/{session_id}/done")
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "session_done_not_set"
+    assert error["message"].startswith("marking the session done failed: ")
+    assert "127.0.0.1" not in error["message"]
+    assert loopback.calls == []
+    assert _labels(session_id)[labels.STATUS] == "working"
+
+
+@pytest.mark.parametrize("failure", ["refused", "down", "denied"])
+async def test_session_done_stands_when_the_question_does_not_send(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    async def post(*_args: object) -> httpx.Response:
+        if failure == "down":
+            raise httpx.ConnectError("cannot connect to http://127.0.0.1:8000/v1/sessions/x")
+        if failure == "denied":
+            return httpx.Response(202, json={"queued": False, "denied": True, "reason": "no"})
+        return httpx.Response(503, json={"ok": False})
+
+    monkeypatch.setattr(router_module, "_loopback_post", post)
+    session_id = await _session(client, "Merged", {labels.STATUS: "working"})
+    response = await client.post(f"/v1/ae/sessions/{session_id}/done")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["asked"]) == ("review", False)
+    assert body["reason"] and body["reason"] != "already-done"
+    assert "127.0.0.1" not in body["reason"]
+    if failure == "denied":
+        assert body["reason"] == "a policy refused the cleanup question"
+    assert _labels(session_id)[labels.STATUS] == "review"
+
+
+async def test_session_done_refuses_a_foreign_origin_and_changes_nothing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loopback = _Loopback()
+    monkeypatch.setattr(router_module, "_loopback_post", loopback)
+    session_id = await _session(client, "Merged", {labels.STATUS: "working"})
+    response = await client.post(
+        f"/v1/ae/sessions/{session_id}/done", headers={"Origin": "https://evil.example"}
+    )
+    assert response.status_code == 403, response.text
+    assert loopback.calls == []
+    assert _labels(session_id)[labels.STATUS] == "working"
 
 
 # ── Phase 5 (2026-09-23): the two routes the MCP server's worker tools need ──
@@ -652,9 +850,13 @@ async def test_complete_marks_done_and_closes_the_issue(
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
     issue = "/repos/analyticendeavors/example-books/issues/148"
+    done = {**PROSPECT, "status": "done"}
     with respx.mock(assert_all_called=True) as mock:
-        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
-        patched = mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
+        # Read first, then read back after the PATCH.
+        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").mock(
+            side_effect=[httpx.Response(200, json=PROSPECT), httpx.Response(200, json=done)]
+        )
+        patched = mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=done)
         comment = mock.post(f"{GH_API}{issue}/comments").respond(201, json={"id": 1})
         closed = mock.patch(f"{GH_API}{issue}").respond(200, json={"state": "closed"})
         response = await client.post(
@@ -675,6 +877,10 @@ async def test_complete_marks_done_and_closes_the_issue(
         "task_id": PROSPECT["id"],
         "title": PROSPECT["title"],
         "status": "done",
+        "status_before": "open",
+        "status_after": "done",
+        "url": f"{BASE}/#/all?list={LOT_ID}&q=contoso-vendor-category-check&qd=1",
+        "warnings": [],
         "issue": {
             "url": "https://github.com/analyticendeavors/example-books/issues/148",
             "closed": True,
@@ -688,9 +894,12 @@ async def test_complete_dropped_closes_as_not_planned(
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
     issue = "/repos/analyticendeavors/example-books/issues/148"
+    dropped = {**PROSPECT, "status": "dropped"}
     with respx.mock() as mock:
-        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
-        patched = mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
+        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").mock(
+            side_effect=[httpx.Response(200, json=PROSPECT), httpx.Response(200, json=dropped)]
+        )
+        patched = mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=dropped)
         mock.post(f"{GH_API}{issue}/comments").respond(201, json={"id": 1})
         closed = mock.patch(f"{GH_API}{issue}").respond(200, json={"state": "closed"})
         response = await client.post(
@@ -707,9 +916,12 @@ async def test_complete_falls_back_to_the_sync_when_github_refuses(
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
     issue = "/repos/analyticendeavors/example-books/issues/148"
+    done = {**PROSPECT, "status": "done"}
     with respx.mock() as mock:
-        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
-        mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=PROSPECT)
+        mock.get(f"{BASE}/api/tasks/{PROSPECT['id']}").mock(
+            side_effect=[httpx.Response(200, json=PROSPECT), httpx.Response(200, json=done)]
+        )
+        mock.patch(f"{BASE}/api/tasks/{PROSPECT['id']}").respond(200, json=done)
         mock.post(f"{GH_API}{issue}/comments").respond(
             403, json={"message": "Resource not accessible by personal access token"}
         )
@@ -728,15 +940,45 @@ async def test_complete_without_a_token_or_an_issue(
     bare = {**PROSPECT, "links": []}
     answers = {}
     for name, task in (("no_token", PROSPECT), ("no_issue", bare)):
+        finished = {**task, "status": "done"}
         with respx.mock(base_url=BASE) as mock:
-            mock.get(f"/api/tasks/{PROSPECT['id']}").respond(200, json=task)
-            mock.patch(f"/api/tasks/{PROSPECT['id']}").respond(200, json=task)
+            mock.get(f"/api/tasks/{PROSPECT['id']}").mock(
+                side_effect=[httpx.Response(200, json=task), httpx.Response(200, json=finished)]
+            )
+            mock.patch(f"/api/tasks/{PROSPECT['id']}").respond(200, json=finished)
             answer = await client.post(f"/v1/ae/lot/{PROSPECT['id']}/complete", json={})
             answers[name] = answer.json()
     no_token, no_issue = answers["no_token"], answers["no_issue"]
     assert no_token["issue"]["closed"] is False
     assert no_token["issue"]["note"].startswith("No GitHub token here.")
     assert no_issue["issue"] == {"url": None, "closed": False, "note": "The task links no issue."}
+
+
+async def test_complete_leaves_the_issue_open_when_a_repeating_task_rolled_forward(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
+    monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
+    repeating = {**PROSPECT, "recurrence": {"freq": "daily"}}
+    # No GitHub route is mocked: any call to close the issue would raise.
+    with respx.mock(base_url=BASE) as mock:
+        mock.get(f"/api/tasks/{PROSPECT['id']}").respond(200, json=repeating)
+        mock.patch(f"/api/tasks/{PROSPECT['id']}").respond(200, json=repeating)
+        response = await client.post(f"/v1/ae/lot/{PROSPECT['id']}/complete", json={})
+    body = response.json()
+    assert response.status_code == 200, response.text
+    assert body["outcome"] == "rolled_forward"
+    assert body["status_after"] == "open"
+    assert body["issue"]["closed"] is False
+    assert "left open" in body["issue"]["note"]
+
+
+async def test_complete_refuses_note_and_summary_together(client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        f"/v1/ae/lot/{PROSPECT['id']}/complete", json={"note": "a", "summary": "b"}
+    )
+    assert response.json()["outcome"] == "not_completed"
+    assert "not both" in response.json()["reason"]
 
 
 async def test_complete_reports_a_task_the_store_refused(client: httpx.AsyncClient) -> None:
@@ -775,6 +1017,9 @@ AGENTS = {
         {"id": "ag_sdk", "name": "claude-sdk-ui"},
         {"id": "ag_native", "name": "claude-native-ui"},
         {"id": "ag_codex", "name": "codex-native-ui"},
+        {"id": "ag_open", "name": "opencode-native-ui", "harness": "opencode-native"},
+        {"id": "ag_debby", "name": "debby", "harness": "claude-sdk"},
+        {"id": "ag_mine", "name": "my-claude", "harness": "claude-native"},
     ]
 }
 BOX = {
@@ -785,6 +1030,9 @@ BOX = {
 }
 
 
+REFUSED_POST = {"queued": False, "denied": True, "reason": "Slots full."}
+
+
 class _App:
     """Stands in for the loopback: answers the four upstream routes Resume calls."""
 
@@ -793,10 +1041,12 @@ class _App:
         hosts: list[dict[str, Any]] | None = None,
         create_status: int = 201,
         post_status: int = 202,
+        post_body: dict[str, Any] | None = None,
     ) -> None:
         self.hosts = [BOX] if hosts is None else hosts
         self.create_status = create_status
         self.post_status = post_status
+        self.post_body = post_body or {}
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     async def __call__(
@@ -810,7 +1060,7 @@ class _App:
         if (method, path) == ("POST", "/v1/sessions"):
             return httpx.Response(self.create_status, json={"id": "conv_resumed"})
         if (method, path) == ("POST", "/v1/sessions/conv_resumed/events"):
-            return httpx.Response(self.post_status, json={})
+            return httpx.Response(self.post_status, json=self.post_body)
         return httpx.Response(404, json={"detail": "not stubbed"})
 
 
@@ -994,6 +1244,20 @@ async def test_resume_session_create_and_post_failures(
     assert posted_error["block"]
 
 
+async def test_a_refused_first_message_is_not_a_resume(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    with respx.mock(base_url=BASE) as mock:
+        task = _task_mock(mock)
+        monkeypatch.setattr(
+            router_module, "_loopback", _App(post_status=200, post_body=REFUSED_POST)
+        )
+        response = await client.post(f"/v1/ae/lot/{task['id']}/session")
+    error = response.json()["error"]
+    assert (response.status_code, error["code"]) == (502, "resume_block_not_posted")
+    assert "refused: Slots full." in error["message"]
+
+
 async def test_resume_session_reports_a_missing_task(client: httpx.AsyncClient) -> None:
     with respx.mock(base_url=BASE) as mock:
         mock.get("/api/tasks/gone").respond(404, json={"error": "no task with id gone"})
@@ -1081,6 +1345,23 @@ START = {
 }
 # A create with no lead: the only kind that takes a slot of its own.
 ALONE = {key: value for key, value in START.items() if key != "orchestrator"}
+
+
+@pytest.mark.parametrize("connectors", [True, False])
+async def test_create_session_stamps_the_connectors_opt_in_only_when_asked(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    home: list[str],
+    connectors: bool,
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    response = await client.post("/v1/ae/sessions", json=START | {"connectors": connectors})
+    assert response.status_code == 200, response.text
+    method, path, create = app.calls[2]
+    assert (method, path) == ("POST", "/v1/sessions")
+    assert create is not None
+    assert create["labels"].get(labels.CONNECTORS) == ("on" if connectors else None)
 
 
 async def test_start_session_holds_a_slot_creates_and_briefs(
@@ -1222,6 +1503,53 @@ async def test_a_lead_with_no_login_gives_the_child_none(
     assert switched == []
 
 
+@pytest.mark.parametrize(
+    ("asked", "inherits"),
+    [
+        ({}, True),
+        ({"agent": "my-claude"}, True),
+        ({"harness": "codex"}, False),
+        ({"agent": "debby"}, False),
+        ({"agent": "opencode-native-ui"}, False),
+    ],
+)
+async def test_only_a_claude_native_child_takes_the_leads_login(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    home: list[str],
+    switched: list[tuple[str, str, dict[str, Any]]],
+    asked: dict[str, str],
+    inherits: bool,
+) -> None:
+    monkeypatch.setattr(router_module, "_loopback", _App())
+    lead = await _lead_on(client, {limits.ACCOUNT_LIVE_LABEL: "shared:Backup"})
+    response = await client.post("/v1/ae/sessions", json=START | {"orchestrator": lead} | asked)
+    assert response.status_code == 200, response.text
+    assert ("claude_account" in response.json()) is inherits
+    assert switched == (
+        [("SWITCH", "conv_resumed", {"account": "shared:Backup"})] if inherits else []
+    )
+
+
+async def test_a_claude_subagent_wrapper_takes_the_leads_login(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    home: list[str],
+    switched: list[tuple[str, str, dict[str, Any]]],
+) -> None:
+    # The same prefix test the model route reads a wrapper by.
+    monkeypatch.setattr(router_module, "_loopback", _App())
+    monkeypatch.setattr(
+        router_module,
+        "_wrapper_labels",
+        lambda _agent: {"omnigent.wrapper": "claude-code-native-ui-subagent"},
+    )
+    lead = await _lead_on(client, {limits.ACCOUNT_LIVE_LABEL: "shared:Backup"})
+    response = await client.post("/v1/ae/sessions", json=START | {"orchestrator": lead})
+    assert response.json()["claude_account"] == "shared:Backup", response.text
+    assert switched == [("SWITCH", "conv_resumed", {"account": "shared:Backup"})]
+
+
 async def test_a_standalone_chat_inherits_nothing(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -1231,7 +1559,8 @@ async def test_a_standalone_chat_inherits_nothing(
     monkeypatch.setattr(router_module, "_loopback", _App())
     lead = await _lead_on(client, {CLAUDE_ACCOUNT_LABEL_KEY: "shared:Backup"})
     response = await client.post(
-        "/v1/ae/sessions", json=ALONE | {"orchestrator": lead, "standalone": True}
+        "/v1/ae/sessions",
+        json=ALONE | {"orchestrator": lead, "standalone": True, "place": "standalone"},
     )
     assert response.status_code == 200, response.text
     assert switched == []
@@ -1321,6 +1650,102 @@ async def test_start_session_holds_at_the_limit_set_on_the_settings_page(
     assert error["message"].startswith("Slots full: 2 of 2 taken; this one would make 3 of 2.")
     assert error["limit"] == 2
     assert app.calls == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "agent_id", "wrapper"),
+    [
+        ("opencode-native-ui", "ag_open", {"omnigent.ui": "terminal"}),
+        ("debby", "ag_debby", None),
+    ],
+)
+async def test_create_session_with_another_agent_joins_the_family(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    home: list[str],
+    agent: str,
+    agent_id: str,
+    wrapper: dict[str, str] | None,
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    response = await client.post(
+        "/v1/ae/sessions", json=START | {"agent": agent, "role": "builder"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["agent"] == {"id": agent_id, "name": agent}
+    create = app.calls[2][2]
+    assert create is not None
+    assert create["agent_id"] == agent_id
+    stamped = create["labels"]
+    assert (stamped[labels.ORCH], stamped[labels.ROLE]) == (START["orchestrator"], "builder")
+    assert stamped.get(labels.STATUS) == "working"
+    if wrapper is None:
+        assert "omnigent.ui" not in stamped and "omnigent.wrapper" not in stamped
+    else:
+        assert stamped["omnigent.ui"] == wrapper["omnigent.ui"]
+        assert stamped["omnigent.wrapper"] == "opencode-native-ui"
+
+
+async def test_create_session_with_another_agent_counts_against_the_slot_cap(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    for title in ("One", "Two", "Three"):
+        await _session(client, title, {labels.STATUS: "working"})
+    full = await client.post("/v1/ae/sessions", json=ALONE | {"agent": "debby"})
+    assert full.status_code == 409, full.text
+    assert full.json()["error"]["code"] == "slots_full"
+    assert app.calls == []
+
+
+async def test_a_third_agent_child_is_held_to_the_family_cap(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    lead = await _session(client, "Lead", {labels.STATUS: "working"})
+    child = START | {"orchestrator": lead, "agent": "debby", "role": "builder"}
+    first = await client.post("/v1/ae/sessions", json=child | {"key": "kid-room"})
+    assert first.status_code == 200, first.text
+    stamped = app.calls[2][2]["labels"]
+    assert (stamped[labels.ORCH], stamped[labels.ROLE]) == (lead, "builder")
+    for key in ("a", "b", "c"):
+        await _session(
+            client, key, {labels.STATUS: "working", labels.ORCH: lead, labels.ORCH_KEY: key}
+        )
+    full = await client.post("/v1/ae/sessions", json=child | {"key": "kid-full"})
+    assert full.status_code == 409, full.text
+    assert full.json()["error"]["code"] == "family_full"
+
+
+async def test_create_session_agent_with_harness_or_unknown_is_refused(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    both = await client.post(
+        "/v1/ae/sessions", json=START | {"agent": "debby", "harness": "claude"}
+    )
+    assert both.status_code == 422, both.text
+    assert "agent or harness, not both" in both.text
+    assert app.calls == []
+    unknown = await client.post("/v1/ae/sessions", json=START | {"agent": "nobody"})
+    assert unknown.status_code == 503, unknown.text
+    assert "nobody" in unknown.json()["error"]["message"]
+
+
+async def test_the_native_codex_agent_name_is_read_as_the_codex_harness(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    response = await client.post("/v1/ae/sessions", json=START | {"agent": "codex-native-ui"})
+    assert response.status_code == 200, response.text
+    create = app.calls[2][2]
+    assert create is not None
+    assert create["labels"]["omnigent.wrapper"] == "codex-native-ui"
 
 
 async def test_start_session_at_the_limit_asks_unless_riding(
@@ -1436,6 +1861,11 @@ async def test_start_session_failures_name_what_to_do(
     not_created = await client.post("/v1/ae/sessions", json=START)
     assert not_created.status_code == 502
     assert not_created.json()["error"]["code"] == "session_not_created"
+    assert not_created.json()["error"]["nothing_written"] is True  # refused: nothing exists
+
+    monkeypatch.setattr(router_module, "_loopback", _App(create_status=500))
+    lost = await client.post("/v1/ae/sessions", json=START)
+    assert "nothing_written" not in lost.json()["error"]  # the chat may exist
 
     monkeypatch.setattr(router_module, "_loopback", _App(post_status=409))
     not_posted = await client.post("/v1/ae/sessions", json=START)
@@ -1443,6 +1873,12 @@ async def test_start_session_failures_name_what_to_do(
     assert (not_posted.status_code, error["code"]) == (502, "session_brief_not_posted")
     assert error["session_id"] == "conv_resumed"
     assert "post_message" in error["message"]
+
+    monkeypatch.setattr(router_module, "_loopback", _App(post_status=200, post_body=REFUSED_POST))
+    refused = await client.post("/v1/ae/sessions", json=START)
+    error = refused.json()["error"]
+    assert (refused.status_code, error["code"]) == (502, "session_brief_not_posted")
+    assert "refused: Slots full." in error["message"]
 
     async def _no_home(request: Request, host_id: str) -> str | None:
         return None
@@ -1565,7 +2001,47 @@ NOT_HELD = {
     "remaining_s": 0,
     "choices": [1, 2, 3],
     "error": None,
+    "kind": None,
+    "session_id": None,
+    "title": None,
+    "released": None,
 }
+
+
+async def test_a_chat_hold_is_bound_to_an_open_chat_of_the_caller(
+    client: httpx.AsyncClient, hold_store: None
+) -> None:
+    sid = await _session(client, "Fix the wall")
+    response = await client.post(
+        "/v1/ae/deploy/hold", json={"hours": 1, "via": "chat", "session_id": sid}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["kind"], body["session_id"], body["title"]) == ("chat", sid, "Fix the wall")
+    assert body["changed"] is True
+    seen = (await client.get("/v1/ae/deploy/hold")).json()
+    assert seen["kind"] == "chat" and seen["title"] == "Fix the wall"
+    # An owner hold wins: a chat asking later changes nothing.
+    await client.post("/v1/ae/deploy/resume", json={})
+    await client.post("/v1/ae/deploy/hold", json={"hours": 3})
+    again = (
+        await client.post(
+            "/v1/ae/deploy/hold", json={"hours": 1, "via": "chat", "session_id": sid}
+        )
+    ).json()
+    assert again["changed"] is False and again["owner_held"] is True and again["kind"] == "owner"
+
+
+async def test_a_chat_hold_needs_a_known_open_chat(
+    client: httpx.AsyncClient, hold_store: None
+) -> None:
+    missing = await client.post("/v1/ae/deploy/hold", json={"hours": 1, "via": "chat"})
+    assert missing.status_code == 400 or missing.status_code == 422, missing.text
+    unknown = await client.post(
+        "/v1/ae/deploy/hold", json={"hours": 1, "via": "chat", "session_id": "conv_nope"}
+    )
+    assert unknown.status_code == 404, unknown.text
+    assert (await client.get("/v1/ae/deploy/hold")).json()["held"] is False
 
 
 async def test_deploy_hold_is_empty_at_first(client: httpx.AsyncClient, hold_store: None) -> None:
@@ -1609,23 +2085,29 @@ async def test_deploy_hold_refuses_extra_fields(
     assert response.status_code == 422
 
 
-async def test_deploy_hold_replaces_the_hold_in_force(
+async def test_deploy_hold_replaces_a_shorter_hold_and_refuses_to_shorten(
     client: httpx.AsyncClient, hold_store: None
 ) -> None:
-    await client.post("/v1/ae/deploy/hold", json={"hours": 3})
-    shorter = (await client.post("/v1/ae/deploy/hold", json={"hours": 1})).json()
-    assert shorter["remaining_s"] <= 3600
+    await client.post("/v1/ae/deploy/hold", json={"hours": 2})
+    longer = (await client.post("/v1/ae/deploy/hold", json={"hours": 3})).json()
+    assert longer["remaining_s"] > 2 * 3600
+    refused = await client.post("/v1/ae/deploy/hold", json={"hours": 1})
+    assert refused.status_code == 409, refused.text
+    assert (await client.get("/v1/ae/deploy/hold")).json()["until"] == longer["until"]
+
+
+BROWSER = {"Sec-Fetch-Site": "same-origin"}
 
 
 async def test_deploy_resume_clears_and_is_idempotent(
     client: httpx.AsyncClient, hold_store: None
 ) -> None:
     await client.post("/v1/ae/deploy/hold", json={"hours": 2})
-    cleared = await client.post("/v1/ae/deploy/resume", json={})
+    cleared = await client.post("/v1/ae/deploy/resume", json={}, headers=BROWSER)
     assert cleared.status_code == 200, cleared.text
     assert cleared.json() == NOT_HELD
     assert (await client.get("/v1/ae/deploy/hold")).json() == NOT_HELD
-    again = await client.post("/v1/ae/deploy/resume", json={"ignored": True})
+    again = await client.post("/v1/ae/deploy/resume", json={"ignored": True}, headers=BROWSER)
     assert again.status_code == 200, again.text
     assert again.json() == NOT_HELD
 
@@ -1639,13 +2121,13 @@ async def test_deploy_hold_records_the_user_and_logs_both_posts(
     owner = {"X-Forwarded-Email": "owner@example.com"}
     assert (await client.get("/v1/ae/deploy/hold")).status_code == 401
     assert (await client.post("/v1/ae/deploy/hold", json={"hours": 1})).status_code == 401
-    assert (await client.post("/v1/ae/deploy/resume", json={})).status_code == 401
+    assert (await client.post("/v1/ae/deploy/resume", json={}, headers=BROWSER)).status_code == 401
     with caplog.at_level(logging.INFO, logger=router_module.__name__):
         held = await client.post("/v1/ae/deploy/hold", json={"hours": 2}, headers=owner)
         assert held.json()["set_by"] == "owner@example.com"
         until = held.json()["until"][11:16] + "Z"
-        await client.post("/v1/ae/deploy/resume", json={}, headers=owner)
-        await client.post("/v1/ae/deploy/resume", json={}, headers=owner)
+        await client.post("/v1/ae/deploy/resume", json={}, headers={**owner, **BROWSER})
+        await client.post("/v1/ae/deploy/resume", json={}, headers={**owner, **BROWSER})
     lines = [r.getMessage() for r in caplog.records if r.name == router_module.__name__]
     assert f"deploy hold set for 2h until {until} by owner@example.com" in lines
     assert f"deploy hold cleared by owner@example.com (was until {until})" in lines
@@ -1662,7 +2144,7 @@ async def test_deploy_hold_is_admin_only(
     refusals = [
         await client.get("/v1/ae/deploy/hold", headers=member),
         await client.post("/v1/ae/deploy/hold", json={"hours": 1}, headers=member),
-        await client.post("/v1/ae/deploy/resume", json={}, headers=member),
+        await client.post("/v1/ae/deploy/resume", json={}, headers={**member, **BROWSER}),
     ]
     for refused in refusals:
         assert refused.status_code == 403, refused.text
@@ -1771,10 +2253,22 @@ async def test_deploy_hold_posts_are_json_only_and_origin_checked(
     assert foreign.status_code == 403
     await client.post("/v1/ae/deploy/hold", json={"hours": 1})
     foreign_resume = await client.post(
-        "/v1/ae/deploy/resume", json={}, headers={"Origin": "https://evil.example"}
+        "/v1/ae/deploy/resume",
+        json={},
+        headers={**BROWSER, "Origin": "https://evil.example"},
     )
     assert foreign_resume.status_code == 403
     assert (await client.get("/v1/ae/deploy/hold")).json()["held"] is True
+
+
+def test_the_derived_session_key_tells_agents_apart() -> None:
+    def key(**extra: str) -> str:
+        return router_module._session_key(
+            router_module.SessionRequest(title="t", brief="b", **extra)
+        )
+
+    assert key(agent="debby") != key()
+    assert key(agent="claude-native-ui") == key(harness="claude")
 
 
 def test_the_derived_session_key_is_scoped_to_the_lead() -> None:
@@ -1920,7 +2414,7 @@ class _HandoffApp(_App):
         ):
             text = body["data"]["content"][0]["text"] if body else ""
             self.notes.append((path.split("/")[3], text))
-            return httpx.Response(self.post_status, json={})
+            return httpx.Response(self.post_status, json=self.post_body)
         return await super().__call__(request, method, path, body)
 
 
@@ -2016,6 +2510,9 @@ async def test_handoff_moves_the_family_to_a_new_lead(
         },
         {"id": "t2", "name": "Mine", "prompt": f"post to session_id {old}"},
     ]
+    from ae_omni_policies import git_mode
+
+    git_mode.set_mode(git_mode.shared_state(), old, "ask", "owner")
     response = await client.post(
         f"/v1/ae/sessions/{old}/handoff", json={"packet": "State.\nSTART ON: Opus"}
     )
@@ -2051,6 +2548,21 @@ async def test_handoff_moves_the_family_to_a_new_lead(
         "t1": {"prompt": schedules.checkin_prompt(NEW_LEAD, "PR 9")},
         "t2": {"prompt": f"post to session_id {NEW_LEAD}"},
     }
+    # The server's own handoff is the one place two leads are linked in the Git mode store.
+    held = git_mode.resolve(old, get_conversation_store(), git_mode.shared_state())
+    assert (held.lead_id, held.mode) == (NEW_LEAD, "ask")
+
+
+async def test_a_handoff_chat_that_hands_off_stays_under_its_opener(
+    client: httpx.AsyncClient, handoff: Any
+) -> None:
+    app, _tasks, _switch = handoff
+    old = await _old_lead(client, {labels.OPENED_BY: "conv_opener"})
+    response = await client.post(f"/v1/ae/sessions/{old}/handoff", json={"packet": "State."})
+    assert response.status_code == 200, response.text
+    (create,) = _creates(app)
+    assert create["labels"][labels.OPENED_BY] == "conv_opener"
+    assert create["labels"][labels.ORCH] == "1"
 
 
 async def test_a_failed_create_changes_nothing(client: httpx.AsyncClient, handoff: Any) -> None:
@@ -2369,6 +2881,22 @@ async def test_a_lost_brief_is_posted_on_the_retry_before_the_commit(
     again = await client.post(f"/v1/ae/sessions/{old}/handoff", json={"packet": "The packet."})
     assert again.status_code == 200 and again.json()["session_id"] == new
     assert [text for target, text in app.notes if target == new] == ["The packet."]
+
+
+async def test_a_refused_handoff_brief_does_not_move_the_lead(
+    client: httpx.AsyncClient, handoff: Any
+) -> None:
+    app, _, _ = handoff
+    old = await _old_lead(client)
+    new = await _session(
+        client, "Lead", {labels.STATUS: "working", labels.ORCH_KEY: f"handoff:{old}"}
+    )
+    app.post_status, app.post_body = 200, REFUSED_POST
+    response = await client.post(f"/v1/ae/sessions/{old}/handoff", json={"packet": "P."})
+    error = response.json()["error"]
+    assert (response.status_code, error["code"]) == (502, "session_brief_not_posted")
+    assert labels.HANDOFF_TO not in _labels(old)
+    assert labels.HANDOFF_BRIEF not in _labels(new)
 
 
 async def test_a_retry_never_commits_while_the_brief_cannot_be_posted(
@@ -2722,6 +3250,18 @@ async def test_a_create_from_the_master_chat_starts_a_chat_of_its_own(
     created = app.calls[2][2]["labels"]
     assert created[labels.ORCH] == "1", "its own lead, not the master chat's family"
     assert master not in created.values()
+    assert labels.OPENED_BY not in created, "the master chat writes no opener label"
+
+
+async def test_separate_needs_standalone(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    refused = await client.post("/v1/ae/sessions", json=START | {"separate": True})
+    assert refused.status_code == 422, refused.text
+    assert "separate is only for a standalone chat" in refused.text
+    assert app.calls == []
 
 
 async def test_a_create_from_the_master_chat_at_the_limit_is_slots_full_not_family_full(
@@ -2810,3 +3350,50 @@ async def test_a_create_from_an_ordinary_lead_still_joins_its_family(
     assert response.status_code == 200, response.text
     assert "note" not in response.json()
     assert app.calls[2][2]["labels"][labels.ORCH] == lead
+
+
+# ── 2026-12-17: quiet chats rest ──
+
+
+def _rest(monkeypatch: pytest.MonkeyPatch, *ids: str) -> None:
+    """Make *ids* read as quiet since long ago, on a server up for hours."""
+    real = sessions.last_moved
+    monkeypatch.setattr(sessions, "_STARTED_AT", 0.0)
+    monkeypatch.setattr(sessions, "last_moved", lambda row: 1000 if row.id in ids else real(row))
+
+
+async def test_capacity_sessions_and_slots_full_show_one_number_with_a_resting_chat(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    for title in ("One", "Two", "Three"):
+        await _session(client, title, {labels.STATUS: "working"})
+    quiet = await _session(client, "Quiet", {labels.STATUS: "working", labels.ORCH: "1"})
+    _rest(monkeypatch, quiet)
+    body = (await client.get("/v1/ae/capacity")).json()
+    assert body["slots_used"] == 3
+    assert {row["title"] for row in body["working"]} == {"One", "Two", "Three"}
+    assert [(row["id"], row["quiet_since"]) for row in body["resting"]] == [(quiet, 1000)]
+    assert body["resting"][0]["family"] == quiet
+    assert (await client.get("/v1/ae/sessions")).json()["slots_used"] == 3
+    full = await client.post("/v1/ae/sessions", json=ALONE)
+    error = full.json()["error"]
+    assert error["code"] == "slots_full"
+    assert error["message"].startswith("Slots full: 3 of 3 taken")
+    assert "Quiet" not in error["message"]
+    assert {row["title"] for row in error["working"]} == {"One", "Two", "Three"}
+
+
+async def test_capacity_lists_resting_rows_only_to_their_owner(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = await _session(client, "Mine", {labels.STATUS: "working"})
+    theirs = await _session(client, "Theirs", {labels.STATUS: "working"})
+    _rest(monkeypatch, mine, theirs)
+
+    async def own(_who: str | None) -> set[str]:
+        return {mine}
+
+    monkeypatch.setattr(router_module, "_own_session_ids", own)
+    body = (await client.get("/v1/ae/capacity")).json()
+    assert [row["id"] for row in body["resting"]] == [mine]
+    assert (body["slots_used"], body["others_working"]) == (0, 0)

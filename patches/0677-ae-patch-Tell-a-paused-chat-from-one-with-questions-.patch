@@ -1,0 +1,1610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:19:44 -0800
+Subject: [PATCH] [ae-patch] Tell a paused chat from one with questions
+ waiting, in the sidebar and in the chat's tray
+
+A pop-up, approval or input prompt pauses a chat until it is answered; a card filed for
+later waits while the chat keeps working. The owner voted for two markers (needs-levels
+vote, 2026-12-10): a solid pink speech bubble with "!" for paused, an outline amber bubble
+for waiting. A running chat with open cards used to show only its spinner, because
+aeCardsShown returned 0 for a running chat; it now shows the waiting bubble beside a 14px
+spinner. Paused outranks waiting. A folded family lead shows the strongest level among
+the lead and its children, with how many questions wait. Tooltips read "Paused until you
+answer" and "Waiting on you, chat keeps working".
+
+Inside the chat, the tray's Waiting on you list opens with a pink band naming each pop-up
+that pauses the chat, with a Jump to it link, and the track gains a filled "N paused" pill
+before the amber "N on you" pill.
+---
+ web/src/components/AeActionDock.tsx           | 20 ++---
+ web/src/components/AeAwaitingMarker.tsx       | 51 +++++++++---
+ web/src/components/AeSessionHoverStatus.tsx   |  5 +-
+ web/src/components/SessionStateBadge.test.tsx | 57 ++++++++------
+ web/src/components/SessionStateBadge.tsx      | 46 +++++++++--
+ .../components/aeProgress/AePausedBand.tsx    | 51 ++++++++++++
+ .../components/aeProgress/AeProgressSheet.tsx | 12 ++-
+ .../aeProgress/AeProgressTrack.test.tsx       | 22 ++++++
+ .../components/aeProgress/AeProgressTrack.tsx | 35 ++++++++-
+ .../aeProgress/AeQuestionCards.test.tsx       | 45 +++++++++++
+ .../components/aeProgress/AeQuestionCards.tsx | 30 +++++++-
+ .../SessionUpdatesProvider.aeCards.test.tsx   |  7 +-
+ web/src/hooks/SessionUpdatesProvider.tsx      |  7 +-
+ web/src/hooks/useAeActionDockItems.ts         |  7 ++
+ web/src/hooks/useSessionState.test.ts         | 12 ++-
+ web/src/hooks/useSessionState.ts              | 12 +--
+ web/src/lib/aeAwaiting.ts                     | 77 +++++++++++++++----
+ web/src/lib/aeFamilyTree.test.ts              | 22 +++++-
+ web/src/lib/aeFamilyTree.ts                   | 22 ++++--
+ web/src/lib/aeJumpToCard.ts                   |  9 +++
+ web/src/lib/aeLeadRowSlots.ts                 | 26 ++++++-
+ web/src/lib/aeProgress.ts                     |  9 ++-
+ web/src/shell/AeFamilyTree.tsx                | 20 +++--
+ web/src/shell/Sidebar.aeLeadSlots.test.tsx    | 58 +++++++++++++-
+ web/src/shell/Sidebar.aeStatus.test.tsx       | 63 +++++++++++++--
+ web/src/shell/Sidebar.test.tsx                |  4 +-
+ web/src/shell/Sidebar.tsx                     | 59 ++++++++++----
+ web/src/shell/sidebarNav.test.ts              |  4 +-
+ web/src/shell/sidebarNav.ts                   |  7 +-
+ 29 files changed, 648 insertions(+), 151 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AePausedBand.tsx
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index aa4c40850ffae4bef94f2cb9793aca7bb46d7a56..7b5d6c7149011233531f24ecd76fffd9bc52cc6a 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -37,7 +37,11 @@ import {
+   DropdownMenuTrigger,
+ } from "@/components/ui/dropdown-menu";
+ import { showToast } from "@/components/ui/toast";
+-import { useAeActionDockItems, useAeQuestionsOnScreen } from "@/hooks/useAeActionDockItems";
++import {
++  useAeActionDockItems,
++  useAeChatPopups,
++  useAeQuestionsOnScreen,
++} from "@/hooks/useAeActionDockItems";
+ import { useAeDockLift } from "@/hooks/useAeDockLift";
+ import { useAeMarkReady } from "@/hooks/useAeMarkReady";
+ import { useAeProgress } from "@/hooks/useAeProgress";
+@@ -103,7 +107,7 @@ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+ import { aeCiText } from "@/lib/aePrs";
+ import { aeSwitchSummary } from "@/lib/aeClaudeAccount";
+ import { aeSwitchOrAsk } from "@/lib/aeSwitchFamily";
+-import { aeJumpToCard } from "@/lib/aeJumpToCard";
++import { aeJumpToQuestion } from "@/lib/aeJumpToCard";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+ import { Link, useNavigate } from "@/lib/routing";
+@@ -150,13 +154,7 @@ export interface AeLimitActions {
+ }
+ 
+ /** Scroll the feed to the pending question's card, and hold it there while rows settle. */
+-function jumpTo(anchor: string) {
+-  aeJumpToCard(() =>
+-    [...document.querySelectorAll("[data-ae-question]")].find(
+-      (el) => el.getAttribute("data-ae-question") === anchor,
+-    ),
+-  );
+-}
++const jumpTo = aeJumpToQuestion;
+ 
+ function ItemIcon({ item }: { item: AeDockItem }) {
+   const live = item.kind === "deploy" && item.deploy.state === "live";
+@@ -857,6 +855,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   };
+   const questionsOnScreen = useAeQuestionsOnScreen();
+   const { items, dismiss } = useAeActionDockItems(sessionId, questionsOnScreen);
++  // This chat's pop-ups, on screen or not: the track's paused pill and the tray's band.
++  const popups = useAeChatPopups(sessionId);
+   // Always starts closed: an open tray left over from an earlier visit would
+   // cover the newest lines of the chat.
+   // One tray at a time: the timeline, the dock's list, or only a merge confirm
+@@ -1082,6 +1082,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           view={progress}
+           nowMs={nowMs}
+           onYou={onYou}
++          paused={popups.length}
+           open={timelineOpen}
+           controls={timelineOpen ? trayId : undefined}
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+@@ -1265,6 +1266,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+                   nowMs={nowMs}
+                   sessionId={sessionId}
+                   questions={questions}
++                  popups={popups}
+                   heading={<h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>}
+                 />
+               </div>
+diff --git a/web/src/components/AeAwaitingMarker.tsx b/web/src/components/AeAwaitingMarker.tsx
+index 3e41b055a40a767d69f0e4f4beeb811a2558dabb..c9c14c7046c79e9efdb3b3849cf1e32d3e98144f 100644
+--- a/web/src/components/AeAwaitingMarker.tsx
++++ b/web/src/components/AeAwaitingMarker.tsx
+@@ -1,21 +1,50 @@
+-// The "Needs response" marker (omnigent-ae, 2026-12-10): a 20px round speech bubble
+-// in the brand pink, in place of the 104px "Needs response" pill, so a waiting chat
+-// keeps most of its title in the narrow sidebar. The count and wording stay in the
+-// tooltip and aria-label (aeAwaitingTooltip), on SessionStateBadge's wrapper. Its
+-// 20px (size-5) is AE_AWAITING_MARKER_W in aeLeadRowSlots.ts, which rows reserve.
++// The "Needs response" marker (omnigent-ae, needs-levels vote 1A, 2026-12-10): a 20px speech
++// bubble at one of two levels. Paused (a pop-up holds the chat): solid brand pink with a white
++// "!". Waiting (cards only, the chat keeps working): an amber outline. Shape and colour both
++// differ, so the levels read in grey too. The words stay in the tooltip and aria-label, on
++// SessionStateBadge's wrapper. Its 20px (size-5) is AE_AWAITING_MARKER_W in aeLeadRowSlots.ts.
+ 
+-import { MessageCircleIcon } from "lucide-react";
++import { AE_AWAITING_AMBER, type AeAwaitingLevel } from "@/lib/aeAwaiting";
++import { cn } from "@/lib/utils";
+ 
+-export function AeAwaitingMarker() {
++/** lucide's MessageCircle outline, filled for the paused level. */
++const BUBBLE = "M7.9 20A9 9 0 1 0 4 16.1L2 22Z";
++
++export function AeAwaitingMarker({
++  level,
++  className,
++}: {
++  level: AeAwaitingLevel;
++  className?: string;
++}) {
++  const paused = level === "paused";
+   return (
+     <span
+       aria-hidden
+       data-testid="ae-awaiting-marker"
+-      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-brand-accent/20 text-brand-accent"
++      data-level={level}
++      className={cn(
++        "relative inline-flex size-5 shrink-0 items-center justify-center",
++        paused ? "text-brand-accent" : AE_AWAITING_AMBER,
++        className,
++      )}
+     >
+-      {/* `!`: the phone sidebar sets every glyph to 16px (index.css), which would
+-          crowd the 20px circle; the bubble keeps 12px everywhere. */}
+-      <MessageCircleIcon className="size-3!" strokeWidth={2.6} />
++      {/* `!` sizes: the phone sidebar sets every glyph to 16px (index.css). */}
++      <svg viewBox="0 0 24 24" className="block size-5!">
++        <path
++          d={BUBBLE}
++          fill={paused ? "currentColor" : "none"}
++          stroke="currentColor"
++          strokeWidth={paused ? 1.5 : 2.4}
++          strokeLinecap="round"
++          strokeLinejoin="round"
++        />
++      </svg>
++      {paused && (
++        <b className="absolute inset-x-0 top-0.5 text-center font-black text-[12px] text-white leading-[14px]">
++          !
++        </b>
++      )}
+     </span>
+   );
+ }
+diff --git a/web/src/components/AeSessionHoverStatus.tsx b/web/src/components/AeSessionHoverStatus.tsx
+index 54a911319066db9a71e731b6058f694579f7b647..3fc443870412c3627578162e884bb6f791bfe67c 100644
+--- a/web/src/components/AeSessionHoverStatus.tsx
++++ b/web/src/components/AeSessionHoverStatus.tsx
+@@ -21,7 +21,6 @@ import { AeFamilyContext } from "@/lib/aeFamilyView";
+ import { fetchAeSessionPeek } from "@/lib/aeSessionPeek";
+ import { aeDuration, aeScheduledTooltip, aeWaitingLabel } from "@/lib/aeSessionActivity";
+ import { cn } from "@/lib/utils";
+-import { aeCardsShown } from "@/lib/aeAwaiting";
+ import { useAeOpenCardCounts } from "@/lib/aeWaitingCards";
+ import { agentModelLabel, isChildFinished } from "@/shell/aeAgentsPaneModel";
+ import { childPrimaryLabel } from "@/shell/subagentLabel";
+@@ -205,8 +204,8 @@ type MemberState = "waiting" | "working" | "idle";
+ function memberState(c: Conversation, cards = 0): MemberState {
+   if ((c.pending_elicitations_count ?? 0) > 0) return "waiting";
+   if (c.turn_active === true || c.status === "running") return "working";
+-  // An open question card waits on you once the chat stops, as its sidebar row says.
+-  return aeCardsShown(c.status, cards) > 0 ? "waiting" : "idle";
++  // An open question card waits on you, as its sidebar row's marker says.
++  return cards > 0 ? "waiting" : "idle";
+ }
+ 
+ const STATE_TEXT: Record<MemberState, string> = {
+diff --git a/web/src/components/SessionStateBadge.test.tsx b/web/src/components/SessionStateBadge.test.tsx
+index 46d21e0b8fb38b1914432ea336f587150de0d390..b17f0bfd764bb15119d7241225e20cc77fd8adb0 100644
+--- a/web/src/components/SessionStateBadge.test.tsx
++++ b/web/src/components/SessionStateBadge.test.tsx
+@@ -16,50 +16,57 @@ function renderBadge(state: SessionState) {
+ afterEach(cleanup);
+ 
+ describe("SessionStateBadge — per-state rendering", () => {
+-  it("renders awaiting as a 20px speech-bubble marker with a count-aware accessible label", () => {
++  it("renders a pop-up as the paused level: a solid pink 20px bubble with !", () => {
+     renderBadge({ kind: "awaiting", count: 3 });
+     const badge = screen.getByTestId("session-state-badge");
+     expect(badge).toHaveAttribute("data-state", "awaiting");
+-    expect(badge).toHaveAttribute("aria-label", "3 approval prompts waiting");
+-    // A round pink marker in place of the 104px "Needs response" pill, so the
+-    // title keeps its room; the wording lives in the tooltip and label.
++    expect(badge).toHaveAttribute("aria-label", "Paused until you answer. 3 approval prompts");
+     const marker = within(badge).getByTestId("ae-awaiting-marker");
+-    expect(marker).toHaveClass("size-5", "rounded-full", "bg-brand-accent/20", "text-brand-accent");
+-    expect(marker.querySelector("svg")).toHaveClass("size-3!");
++    expect(marker).toHaveAttribute("data-level", "paused");
++    expect(marker).toHaveClass("size-5", "text-brand-accent");
++    expect(marker.querySelector("path")).toHaveAttribute("fill", "currentColor");
++    expect(marker).toHaveTextContent("!");
+     expect(badge).not.toHaveTextContent("Needs response");
+   });
+ 
+-  it("keeps the awaiting tooltip text unchanged", async () => {
++  it("renders cards alone as the waiting level: an amber outline bubble", () => {
++    renderBadge({ kind: "awaiting", count: 0, cards: 1 });
++    const badge = screen.getByTestId("session-state-badge");
++    expect(badge).toHaveAttribute("aria-label", "Waiting on you, chat keeps working. 1 question");
++    const marker = within(badge).getByTestId("ae-awaiting-marker");
++    expect(marker).toHaveAttribute("data-level", "waiting");
++    expect(marker).toHaveClass("text-amber-700", "dark:text-[#e8a23a]");
++    expect(marker.querySelector("path")).toHaveAttribute("fill", "none");
++    expect(marker).not.toHaveTextContent("!");
++  });
++
++  it("lets a pop-up outrank cards and names both under the title", async () => {
+     renderBadge({ kind: "awaiting", count: 2, cards: 1 });
+     const badge = screen.getByTestId("session-state-badge");
++    expect(within(badge).getByTestId("ae-awaiting-marker")).toHaveAttribute("data-level", "paused");
+     // The bubble has no words, so a keyboard user Tabs to it and the tooltip opens.
+     expect(badge).toHaveAttribute("tabindex", "0");
+     expect(badge).toHaveClass("focus-visible:ring-2");
+     await userEvent.tab();
+     expect(badge).toHaveFocus();
+-    const tips = await screen.findAllByText("2 approval prompts and 1 question waiting");
+-    expect(tips.length).toBeGreaterThan(0);
++    expect((await screen.findAllByText("Paused until you answer")).length).toBeGreaterThan(0);
++    expect(screen.getAllByText("2 approval prompts and 1 question").length).toBeGreaterThan(0);
+   });
+ 
+-  it("uses singular wording when only one prompt is pending", () => {
+-    renderBadge({ kind: "awaiting", count: 1 });
+-    expect(screen.getByTestId("session-state-badge")).toHaveAttribute(
+-      "aria-label",
+-      "1 approval prompt waiting",
+-    );
+-  });
+-
+-  it("names open question cards beside pop-ups in the same tag", () => {
+-    renderBadge({ kind: "awaiting", count: 0, cards: 1 });
++  it("shows a family's question count left of the bubble, nine and more as 9+", () => {
++    renderBadge({ kind: "awaiting", count: 1, cards: 2, family: true });
+     const badge = screen.getByTestId("session-state-badge");
+-    expect(badge).toHaveAttribute("aria-label", "1 question waiting");
+-    expect(within(badge).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+-    cleanup();
+-    renderBadge({ kind: "awaiting", count: 2, cards: 3 });
+-    expect(screen.getByTestId("session-state-badge")).toHaveAttribute(
++    expect(within(badge).getByTestId("ae-awaiting-count")).toHaveTextContent("3");
++    expect(badge).toHaveAttribute(
+       "aria-label",
+-      "2 approval prompts and 3 questions waiting",
++      "Paused until you answer. 1 approval prompt and 2 questions in this family",
+     );
++    cleanup();
++    renderBadge({ kind: "awaiting", count: 0, cards: 12, family: true });
++    expect(screen.getByTestId("ae-awaiting-count")).toHaveTextContent("9+");
++    cleanup();
++    renderBadge({ kind: "awaiting", count: 0, cards: 2 });
++    expect(screen.queryByTestId("ae-awaiting-count")).toBeNull();
+   });
+ 
+   it("renders running with a spinning grey spinner", () => {
+diff --git a/web/src/components/SessionStateBadge.tsx b/web/src/components/SessionStateBadge.tsx
+index a83a62e5574db01cd35f7d961baa37d05826767f..e9257180567ddc61c75b44e801e04e47850e9a23 100644
+--- a/web/src/components/SessionStateBadge.tsx
++++ b/web/src/components/SessionStateBadge.tsx
+@@ -6,11 +6,18 @@ import { RunningDot } from "@/components/RunningDot";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import type { SessionState } from "@/hooks/useSessionState";
+ import { cn } from "@/lib/utils";
+-import type { ReactElement } from "react";
++import type { ReactElement, ReactNode } from "react";
+ import { CircleAlertIcon } from "lucide-react";
+ import { aeDescribeSessionState } from "@/components/AeSessionActivity";
+ import { isAeSessionState } from "@/lib/aeSessionActivity";
+-import { aeAwaitingTooltip } from "@/lib/aeAwaiting";
++import {
++  AE_AWAITING_TITLE,
++  aeAwaitingCountLabel,
++  aeAwaitingDetail,
++  aeAwaitingLevel,
++  AE_AWAITING_AMBER,
++  AE_AWAITING_PINK_TEXT,
++} from "@/lib/aeAwaiting";
+ import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
+ 
+ export interface SessionStateBadgeProps {
+@@ -20,7 +27,7 @@ export interface SessionStateBadgeProps {
+ interface Visual {
+   kind: SessionState["kind"];
+   ariaLabel: string;
+-  tooltip: string;
++  tooltip: ReactNode;
+   render: () => ReactElement;
+   /** Where the tooltip opens; left unless set. */
+   side?: "top" | "left";
+@@ -32,12 +39,37 @@ function describe(state: SessionState): Visual {
+   if (isAeSessionState(state)) return aeDescribeSessionState(state);
+   switch (state.kind) {
+     case "awaiting": {
+-      const tooltip = aeAwaitingTooltip(state.count, state.cards);
++      const level = aeAwaitingLevel(state.count);
++      const cards = state.cards ?? 0;
++      const title = AE_AWAITING_TITLE[level];
++      const detail = aeAwaitingDetail(state.count, cards, state.family === true);
+       return {
+         kind: state.kind,
+-        ariaLabel: tooltip,
+-        tooltip,
+-        render: () => <AeAwaitingMarker />,
++        ariaLabel: `${title}. ${detail}`,
++        tooltip: (
++          <>
++            {title}
++            <span className="block text-[11.5px] opacity-75">{detail}</span>
++          </>
++        ),
++        render: () => (
++          <>
++            {/* A folded family counts every question in it, left of the bubble. */}
++            {state.family && (
++              <span
++                aria-hidden
++                data-testid="ae-awaiting-count"
++                className={cn(
++                  "mr-0.5 min-w-3.5 text-right font-extrabold text-[12px] tabular-nums leading-none",
++                  level === "paused" ? AE_AWAITING_PINK_TEXT : AE_AWAITING_AMBER,
++                )}
++              >
++                {aeAwaitingCountLabel(state.count + cards)}
++              </span>
++            )}
++            <AeAwaitingMarker level={level} />
++          </>
++        ),
+         // Above the bubble (the mockup's spot): on hover a lead's bubble sits left
+         // of the row actions, too far in for a left tooltip, which then flipped
+         // right over the actions.
+diff --git a/web/src/components/aeProgress/AePausedBand.tsx b/web/src/components/aeProgress/AePausedBand.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bcbc38ba0e513d6e8c38b4bae91bb73e1b7d9dc
+--- /dev/null
++++ b/web/src/components/aeProgress/AePausedBand.tsx
+@@ -0,0 +1,51 @@
++// The paused band (omnigent-ae, needs-levels vote 3A, 2026-12-10): a pop-up in this chat holds
++// it until answered, so the tray's Waiting on you list opens with a pink band naming each
++// pop-up, above the cards the chat keeps working past. The pop-up's own card stays in the chat
++// just above the dock; the band's Jump brings it into view.
++
++import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
++import type { AeDockQuestion } from "@/lib/aeActionDock";
++import { AE_AWAITING_PINK_TEXT, AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
++import { aeJumpToQuestion } from "@/lib/aeJumpToCard";
++import { cn } from "@/lib/utils";
++
++/** The tray list's caption type: 11px capitals, the mockup's `.cap`. */
++export const AE_TRAY_CAPTION = "text-[11px] font-normal tracking-[0.08em] uppercase";
++// Pink tint over the tray, the mockup's popbg, 2px pink above and the tray's edge below. The
++// tray's scroller clips 8px outside the list, so the band reaches that far each side.
++const BAND =
++  "-mx-2 mt-1 border-t-2 border-b border-brand-accent border-b-border bg-[#fdf2f7] px-2 pt-2 pb-2.5 dark:bg-[#3d2733]";
++const JUMP =
++  "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:min-w-11 max-md:items-center max-md:justify-center";
++
++export function AePausedBand({ popups }: { popups: readonly AeDockQuestion[] }) {
++  if (popups.length === 0) return null;
++  return (
++    <div className={BAND} data-testid="ae-paused-band">
++      <h3 className={cn(AE_TRAY_CAPTION, "flex items-center gap-1.5", AE_AWAITING_PINK_TEXT)}>
++        <AeAwaitingMarker level="paused" className="scale-80" />
++        {/* One run of text, so a phone wraps it as a line, not as two columns. */}
++        <span className="min-w-0">
++          {AE_AWAITING_TITLE.paused}{" "}
++          <span className="text-[12px] tracking-normal text-muted-foreground normal-case">
++            · the chat waits for this
++          </span>
++        </span>
++      </h3>
++      <ul>
++        {popups.map((popup) => (
++          <li
++            key={popup.key}
++            className="mt-1.5 flex items-baseline gap-3 text-[13.5px] leading-snug text-foreground"
++            data-testid="ae-paused-popup"
++          >
++            <span className="min-w-0 flex-1 wrap-anywhere">{popup.text}</span>
++            <button type="button" className={JUMP} onClick={() => aeJumpToQuestion(popup.anchor)}>
++              Jump to it ›
++            </button>
++          </li>
++        ))}
++      </ul>
++    </div>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 806f57497c062e5923ca6910da9c7a9cea8d9415..5a89a95b0dc6ebc05b9f4458db293bdc468424b4 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -55,6 +55,7 @@ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+ import { aeInboxItems } from "@/lib/aeWaitingInbox";
++import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+@@ -672,6 +673,7 @@ export function AeProgressSheet({
+   sessionId,
+   heading,
+   questions = NO_QUESTIONS,
++  popups,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+@@ -681,6 +683,8 @@ export function AeProgressSheet({
+   heading?: ReactNode;
+   /** This chat's open question cards, newest first. */
+   questions?: readonly AeWaitingItem[];
++  /** This chat's pop-ups, for the paused band above the cards. */
++  popups?: readonly AeDockQuestion[];
+ }) {
+   const [unfolded, setUnfolded] = useState(false);
+   const foldId = useId();
+@@ -729,7 +733,13 @@ export function AeProgressSheet({
+       className="pb-2 text-sm"
+     >
+       {list && sessionId && (
+-        <AeQuestionCards items={questions} steps={steps} sessionId={sessionId} nowMs={nowMs} />
++        <AeQuestionCards
++          items={questions}
++          steps={steps}
++          sessionId={sessionId}
++          nowMs={nowMs}
++          popups={popups}
++        />
+       )}
+       {list && view && (
+         // The tray's heading, as a fold: one line under the list, Show opens the timeline.
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index b6de7db97368875ef7042cd9243dc8f3a808951f..e9bbe23949cdc0fbf5f36024953c0489ed7c0f3a 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -11,6 +11,7 @@ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AeActionDock } from "@/components/AeActionDock";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
++import { AeProgressTrack } from "@/components/aeProgress/AeProgressTrack";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_LONG_ASK_SAMPLE,
+@@ -985,3 +986,24 @@ describe("questions first in the open pane", () => {
+     expect(line).toContainElement(within(row).getByText("Vote on the polish changes"));
+   });
+ });
++
++describe("AeProgressTrack paused pill", () => {
++  it("adds a filled pink pill for the chat's pop-ups before the on-you pill", () => {
++    render(
++      <AeProgressTrack view={null} nowMs={0} onYou={2} paused={1} open={false} onClick={() => {}} />,
++    );
++    const pill = screen.getByTestId("ae-progress-paused");
++    expect(pill.textContent).toBe("1 paused");
++    expect(pill.className).toContain("bg-brand-accent");
++    expect(pill.className).toContain("text-white");
++    expect(screen.getByTestId("ae-progress-on-you").textContent).toBe("2 on you");
++    expect(screen.getByTestId("ae-progress-track").getAttribute("aria-label")).toBe(
++      "Waiting on you: 1 paused, 2. Open your questions",
++    );
++  });
++
++  it("draws no paused pill without a pop-up", () => {
++    render(<AeProgressTrack view={null} nowMs={0} onYou={2} open={false} onClick={() => {}} />);
++    expect(screen.queryByTestId("ae-progress-paused")).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 048a757808bec05880af2dd5745d8f3663225f8d..1e0c5f33b36e6b73fd2872bafa0ccddba0fadd90 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -45,16 +45,40 @@ function OnYouPill({ onYou, className }: { onYou: number; className?: string })
+   );
+ }
+ 
++/** The chat's pop-ups hold it (vote 3A): a filled pink pill, before the on-you pill. */
++function PausedPill({ paused, className }: { paused: number; className?: string }) {
++  return (
++    <span
++      data-testid="ae-progress-paused"
++      className={cn(
++        "shrink-0 rounded-full border border-brand-accent bg-brand-accent px-2 text-[13px] leading-[18px] font-semibold whitespace-nowrap text-white",
++        className,
++      )}
++    >
++      {paused} paused
++    </span>
++  );
++}
++
+ function TrackRow({
+   view,
+   nowMs,
+   onYou,
++  paused,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+   onYou: number;
++  paused: number;
+ }) {
+-  if (!view) return onYou > 0 ? <OnYouPill onYou={onYou} /> : null;
++  if (!view) {
++    return (
++      <span className="flex h-full min-w-0 items-center gap-2 whitespace-nowrap">
++        {paused > 0 && <PausedPill paused={paused} />}
++        {onYou > 0 && <OnYouPill onYou={onYou} />}
++      </span>
++    );
++  }
+   const segments = aeLeftSegments(view);
+   const finish = aeTrackFinish(view, undefined, nowMs);
+   return (
+@@ -79,6 +103,7 @@ function TrackRow({
+         <span data-testid="ae-progress-left" className="shrink-0 font-semibold text-foreground">
+           {aeLeftText(aeLeft(view))}
+         </span>
++        {paused > 0 && <PausedPill paused={paused} className={PILL_GONE} />}
+         {onYou > 0 && <OnYouPill onYou={onYou} className={PILL_GONE} />}
+         {finish !== null && (
+           <span
+@@ -122,12 +147,14 @@ export const AeProgressTrack = forwardRef<
+     nowMs: number;
+     /** What the pill counts: `aeOnYouCount`. */
+     onYou: number;
++    /** This chat's pop-ups, which pause it: the pink pill's count. */
++    paused?: number;
+     open: boolean;
+     /** The tray's id, while it is open. */
+     controls?: string;
+     onClick: () => void;
+   }
+->(function AeProgressTrack({ view, nowMs, onYou, open, controls, onClick }, ref) {
++>(function AeProgressTrack({ view, nowMs, onYou, paused = 0, open, controls, onClick }, ref) {
+   return (
+     // type="button": this sits inside the composer's form. The container
+     // queries inside measure this button, so its row is a child.
+@@ -135,13 +162,13 @@ export const AeProgressTrack = forwardRef<
+       ref={ref}
+       type="button"
+       data-testid="ae-progress-track"
+-      aria-label={aeTrackLabel(view, undefined, nowMs, open, onYou)}
++      aria-label={aeTrackLabel(view, undefined, nowMs, open, onYou, paused)}
+       aria-expanded={open}
+       aria-controls={controls}
+       onClick={onClick}
+       className="@container relative order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+     >
+-      <TrackRow view={view} nowMs={nowMs} onYou={onYou} />
++      <TrackRow view={view} nowMs={nowMs} onYou={onYou} paused={paused} />
+     </button>
+   );
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 777e3039044647130ceb9183402c8af1114eb5b7..fbe325113aa8666a28f45c09a7a51df1a66a9ec2 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -635,3 +635,48 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     expect(queue()[0]!.aeAction).toMatchObject({ kind: "answer", answer: "Done" });
+   });
+ });
++
++// Needs-levels vote 3A (2026-12-10): a pop-up holds the chat, so it heads the list in a pink
++// band, above the cards that let the chat keep working.
++describe("AeQuestionCards paused band", () => {
++  const POPUP = {
++    kind: "question" as const,
++    key: "question:elic_1",
++    anchor: "elic_1",
++    order: 0,
++    text: "Which merge method should the new Git setting use by default?",
++  };
++  const renderPaused = (popups: (typeof POPUP)[]) =>
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <AeQuestionCards items={[item({}), TASK]} sessionId={SID} popups={popups} />
++      </QueryClientProvider>,
++    );
++
++  it("heads the list with a pink band for the chat's pop-up, above the cards", () => {
++    renderPaused([POPUP]);
++    const band = screen.getByTestId("ae-paused-band");
++    expect(within(band).getByText("Paused until you answer")).toBeTruthy();
++    expect(within(band).getByText("· the chat waits for this")).toBeTruthy();
++    expect(within(band).getByTestId("ae-awaiting-marker").dataset.level).toBe("paused");
++    expect(within(band).getByText(POPUP.text)).toBeTruthy();
++    expect(within(band).getByRole("button", { name: /Jump to it/ })).toBeTruthy();
++    expect(band.className).toContain("border-t-2");
++    expect(band.className).toContain("border-brand-accent");
++    expect(band.className).toContain("bg-[#fdf2f7]");
++    expect(band.className).toContain("dark:bg-[#3d2733]");
++    const caption = screen.getByText("Waiting on you, chat keeps working · 2");
++    expect(caption.closest("h3")!.querySelector("[data-level]")!.getAttribute("data-level")).toBe(
++      "waiting",
++    );
++    // The band comes first.
++    const card = screen.getByTestId("ae-q-card");
++    expect(band.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++  });
++
++  it("shows no band and the plain caption while nothing pauses the chat", () => {
++    renderPaused([]);
++    expect(screen.queryByTestId("ae-paused-band")).toBeNull();
++    expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index f8d290b1273f04ad5be968cd19fff1d4da6b9caa..e8c7640c9f8db1c472b01fbab9a446926b168049 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -41,6 +41,10 @@ import { useChatStore } from "@/store/chatStore";
+ import { useNavigate } from "@/lib/routing";
+ import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
+ import { cn } from "@/lib/utils";
++import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
++import { AePausedBand } from "@/components/aeProgress/AePausedBand";
++import type { AeDockQuestion } from "@/lib/aeActionDock";
++import { AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
+ 
+ const AMBER_TEXT = "text-amber-700 dark:text-[#e8a23a]";
+ const CAPTION = "text-[11px] font-normal tracking-[0.08em] text-muted-foreground uppercase";
+@@ -111,6 +115,7 @@ export function AeQuestionCards({
+   steps = NO_STEPS,
+   sessionId,
+   nowMs = Date.now(),
++  popups = NO_POPUPS,
+ }: {
+   items: readonly AeWaitingItem[];
+   /**
+@@ -122,13 +127,23 @@ export function AeQuestionCards({
+   sessionId: string;
+   /** The clock for the steps' "since" times. */
+   nowMs?: number;
++  /** This chat's pop-ups: they pause it, so they head the list in a pink band (vote 3A). */
++  popups?: readonly AeDockQuestion[];
+ }) {
+   return (
+-    <Section key={sessionId} items={items} steps={steps} sessionId={sessionId} nowMs={nowMs} />
++    <Section
++      key={sessionId}
++      items={items}
++      steps={steps}
++      sessionId={sessionId}
++      nowMs={nowMs}
++      popups={popups}
++    />
+   );
+ }
+ 
+ const NO_STEPS: readonly AeWaitingItem[] = [];
++const NO_POPUPS: readonly AeDockQuestion[] = [];
+ 
+ /**
+  * The card opened in full is pinned, so a poll never swaps it under the reader; a card answered
+@@ -139,11 +154,13 @@ function Section({
+   steps: allSteps,
+   sessionId,
+   nowMs,
++  popups,
+ }: {
+   items: readonly AeWaitingItem[];
+   steps: readonly AeWaitingItem[];
+   sessionId: string;
+   nowMs: number;
++  popups: readonly AeDockQuestion[];
+ }) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+@@ -200,7 +217,16 @@ function Section({
+       className="mt-0.5 mb-2.5"
+       data-testid="ae-questions"
+     >
+-      <h3 className={cn(CAPTION, "mt-1.5 mb-0.5", AMBER_TEXT)}>Waiting on you · {count}</h3>
++      <AePausedBand popups={popups} />
++      {popups.length > 0 ? (
++        // Beside a pop-up, the cards say the chat keeps working past them (vote 3A).
++        <h3 className={cn(CAPTION, "mt-2 mb-0.5 flex items-center gap-1.5", AMBER_TEXT)}>
++          <AeAwaitingMarker level="waiting" className="scale-80" />
++          {AE_AWAITING_TITLE.waiting} · {count}
++        </h3>
++      ) : (
++        <h3 className={cn(CAPTION, "mt-1.5 mb-0.5", AMBER_TEXT)}>Waiting on you · {count}</h3>
++      )}
+       <QuestionCard
+         key={full.id}
+         item={full}
+diff --git a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+index ca1a1b7e46fb2ff4146263b52e33dbf401ce18b0..21d241f84b39a6b153088c2b52d6a9e7c1629232 100644
+--- a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+@@ -164,7 +164,7 @@ describe("SessionUpdatesProvider and open question cards", () => {
+     }
+   });
+ 
+-  it("skips the read for a running chat's frame, but not for a frame with no status", async () => {
++  it("reads for a running chat's frame too: its cards show while it works", async () => {
+     const client = new QueryClient();
+     seed(client);
+     render(
+@@ -177,12 +177,7 @@ describe("SessionUpdatesProvider and open question cards", () => {
+       </QueryClientProvider>,
+     );
+     const handler = frameHandler();
+-    // A running chat's cards are hidden, so its stream reads nothing.
+     act(() => handler(changed("conv_a")));
+-    expect(waitingReads()).toBe(0);
+-    // Frames carry partial rows: one without a status is still read.
+-    const { status: _status, ...partial } = changed("conv_a").items[0];
+-    act(() => handler({ type: "changed", items: [partial] }));
+     await waitFor(() => expect(screen.getByTestId("mark").textContent).toBe("0"));
+     expect(waitingReads()).toBe(1);
+   });
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index 3aaddfe2b71af77e571623f63f76500860f60663..a199003995fa7a2497093a0959a821bcc0b8069c 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -398,11 +398,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+         case "snapshot":
+         case "changed": {
+           syncCommentsFingerprints(frame.items);
+-          // A running chat's cards are hidden (aeCardsShown), so its frames need no read;
+-          // a partial row with no status still counts.
+-          if (frame.type === "changed") {
+-            aeCards.changed(frame.items.filter((i) => i.status !== "running").map((i) => i.id));
+-          }
++          // A running chat's cards show too, so any changed chat with a card rereads the list.
++          if (frame.type === "changed") aeCards.changed(frame.items.map((i) => i.id));
+           if (frame.type === "snapshot") {
+             // A snapshot restates the full watch-set, so fingerprints for
+             // sessions outside it are de-watched leftovers — prune them to
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index c1852cc2cb3f69a6576d5ecfc5ee8cf4643d530a..1400f12d9f8420d5c1f51553c27e98619dc11515 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -13,6 +13,7 @@ import {
+   type AeDockChildPromptSource,
+   type AeDockItem,
+   type AeDockPr,
++  type AeDockQuestion,
+   type AeDockQuestionSource,
+   AE_DOCK_LIVE_MS,
+   aeDeployTrack,
+@@ -89,6 +90,12 @@ function useDockQuestions(conversationId: string | undefined) {
+   return (conversationId && current.get(conversationId)) || NONE;
+ }
+ 
++/** This chat's pending pop-ups, on screen or not: they pause it (the tray's paused band). */
++export function useAeChatPopups(conversationId: string | undefined): AeDockQuestion[] {
++  const questions = useDockQuestions(conversationId);
++  return useMemo(() => aeDockQuestions(questions), [questions]);
++}
++
+ // ── prompts of sessions this chat started ──────────────────────────────
+ 
+ /**
+diff --git a/web/src/hooks/useSessionState.test.ts b/web/src/hooks/useSessionState.test.ts
+index 0e08cad8e01151ac92e3908f64f8465dbf106206..6aceabd7e78af823a7c58adcdddbf449cb45cba9 100644
+--- a/web/src/hooks/useSessionState.test.ts
++++ b/web/src/hooks/useSessionState.test.ts
+@@ -14,6 +14,7 @@ describe("getSessionState — priority composition", () => {
+     expect(getSessionState(conv({ status: "running", pending_elicitations_count: 3 }))).toEqual({
+       kind: "awaiting",
+       count: 3,
++      running: true,
+     });
+   });
+ 
+@@ -90,8 +91,13 @@ describe("getSessionState — priority composition", () => {
+     expect(getSessionState(conv({}))).toBeNull();
+   });
+ 
+-  it("keeps a running chat's spinner with an open question card, and asks once it stops", () => {
+-    expect(getSessionState(conv({ status: "running" }), null, 1)).toEqual({ kind: "running" });
++  it("marks a running chat with an open question card as waiting, still running", () => {
++    expect(getSessionState(conv({ status: "running" }), null, 1)).toEqual({
++      kind: "awaiting",
++      count: 0,
++      cards: 1,
++      running: true,
++    });
+     expect(getSessionState(conv({ status: "idle" }), null, 2)).toEqual({
+       kind: "awaiting",
+       count: 0,
+@@ -102,6 +108,6 @@ describe("getSessionState — priority composition", () => {
+   it("lets a pending pop-up outrank running, naming the cards too", () => {
+     expect(
+       getSessionState(conv({ status: "running", pending_elicitations_count: 1 }), null, 1),
+-    ).toEqual({ kind: "awaiting", count: 1, cards: 1 });
++    ).toEqual({ kind: "awaiting", count: 1, cards: 1, running: true });
+   });
+ });
+diff --git a/web/src/hooks/useSessionState.ts b/web/src/hooks/useSessionState.ts
+index bc94307e8089f34f4d2068987c3f826cf1d339f3..fbf0dd550b55e5fa7e1cf9c99054c0459215a4de 100644
+--- a/web/src/hooks/useSessionState.ts
++++ b/web/src/hooks/useSessionState.ts
+@@ -12,11 +12,11 @@
+ import type { Conversation } from "@/hooks/useConversations";
+ import type { LatestSessionError } from "@/lib/sessionError";
+ import type { AeSessionState } from "@/lib/aeSessionActivity";
+-import { aeAwaitingState, aeCardsShown } from "@/lib/aeAwaiting";
++import { type AeAwaiting, aeAwaitingState } from "@/lib/aeAwaiting";
+ 
+ export type SessionState =
+-  // `count` pop-ups; `cards` open question cards (omnigent-ae), one marker for both.
+-  | { kind: "awaiting"; count: number; cards?: number }
++  // `count` pop-ups (paused); `cards` open question cards (waiting); omnigent-ae.
++  | AeAwaiting
+   | { kind: "running" }
+   | { kind: "error" }
+   | { kind: "disconnected" }
+@@ -34,9 +34,9 @@ export function getSessionState(
+   openCards = 0,
+ ): SessionState | null {
+   const pending = conversation?.pending_elicitations_count ?? 0;
+-  if (pending > 0) return aeAwaitingState(pending, openCards);
+-  if (aeCardsShown(conversation?.status, openCards) > 0) return aeAwaitingState(0, openCards);
+-  if (conversation?.status === "running") return { kind: "running" };
++  const running = conversation?.status === "running";
++  if (pending > 0 || openCards > 0) return aeAwaitingState(pending, openCards, running);
++  if (running) return { kind: "running" };
+   if (latestError === "disconnected") return { kind: "disconnected" };
+   if (latestError === "recovered_disconnect") return null;
+   if (conversation?.status === "failed" || latestError === "error") return { kind: "error" };
+diff --git a/web/src/lib/aeAwaiting.ts b/web/src/lib/aeAwaiting.ts
+index f25338506e69e87e970cb3a67f650f504385981f..df36893dc11dc3eeb0766f8b43afff7eb658ce3b 100644
+--- a/web/src/lib/aeAwaiting.ts
++++ b/web/src/lib/aeAwaiting.ts
+@@ -1,26 +1,77 @@
+-// A chat waits on its owner for a pop-up or for an open question card (omnigent-ae,
+-// 2026-12-09): the sidebar gives both the one "Needs response" marker.
++// A chat waits on its owner at one of two levels (omnigent-ae, needs-levels vote, 2026-12-10):
++// paused, when a pop-up or approval prompt holds the chat until it is answered; waiting, when
++// only open question cards are filed and the chat keeps working. Both show beside the running
++// spinner, never in its place.
++
++export type AeAwaitingLevel = "paused" | "waiting";
++
++export interface AeAwaiting {
++  kind: "awaiting";
++  /** Pop-ups and approval prompts the chat is parked on. */
++  count: number;
++  /** Open question cards, set only when there is one. */
++  cards?: number;
++  /** The chat is also running: its row keeps the spinner beside the marker. */
++  running?: true;
++  /** A folded family's roll-up: the marker counts every question in the family. */
++  family?: true;
++}
+ 
+ /** The awaiting state; `cards` is set only when the chat has an open question card. */
+-export function aeAwaitingState(
+-  count: number,
+-  cards: number,
+-): { kind: "awaiting"; count: number; cards?: number } {
+-  return cards > 0 ? { kind: "awaiting", count, cards } : { kind: "awaiting", count };
++export function aeAwaitingState(count: number, cards: number, running = false): AeAwaiting {
++  return {
++    kind: "awaiting",
++    count,
++    ...(cards > 0 ? { cards } : {}),
++    ...(running ? { running: true as const } : {}),
++  };
+ }
+ 
+-/** A running chat keeps its spinner: its open cards mark it only once it stops. */
+-export function aeCardsShown(status: string | null | undefined, cards = 0): number {
+-  return status === "running" ? 0 : cards;
++/** A pop-up pauses the chat; cards alone wait while it keeps working. */
++export function aeAwaitingLevel(count: number): AeAwaitingLevel {
++  return count > 0 ? "paused" : "waiting";
+ }
+ 
++/** The waiting level's amber, the same as the waiting cards' kind tag. */
++export const AE_AWAITING_AMBER = "text-amber-700 dark:text-[#e8a23a]";
++/** Text in the paused level's pink, readable on the sidebar and the chat in both themes. */
++export const AE_AWAITING_PINK_TEXT = "text-pink-700 dark:text-pink-400";
++
++export const AE_AWAITING_TITLE: Record<AeAwaitingLevel, string> = {
++  paused: "Paused until you answer",
++  waiting: "Waiting on you, chat keeps working",
++};
++
+ const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+ 
+-/** The marker's tooltip: "1 approval prompt waiting", "2 questions waiting", or both. */
+-export function aeAwaitingTooltip(count: number, cards = 0): string {
++/** The tooltip's second line: "1 approval prompt", "2 questions", or both. */
++export function aeAwaitingDetail(count: number, cards = 0, family = false): string {
+   const parts = [
+     count > 0 ? plural(count, "approval prompt") : "",
+     cards > 0 ? plural(cards, "question") : "",
+   ].filter(Boolean);
+-  return `${parts.join(" and ")} waiting`;
++  return parts.join(" and ") + (family ? " in this family" : "");
++}
++
++/** The family count beside the bubble, capped so its slot keeps one width. */
++export function aeAwaitingCountLabel(total: number): string {
++  return total > 9 ? "9+" : String(total);
++}
++
++/**
++ * A folded lead's marker: its own state with its hidden sessions' pop-ups and cards added, at
++ * the strongest level among them; null when no one in the family waits. Running stays the
++ * lead's own, since a folded child's spinner already has its slot.
++ */
++export function aeFamilyAwaiting<S extends { kind: string }>(
++  own: S | AeAwaiting | null,
++  hidden: { count: number; cards: number } | null,
++): S | AeAwaiting | null {
++  if (hidden === null) return own;
++  const mine = own?.kind === "awaiting" ? (own as AeAwaiting) : null;
++  const count = (mine?.count ?? 0) + hidden.count;
++  const cards = (mine?.cards ?? 0) + hidden.cards;
++  if (count + cards === 0) return own;
++  const running = mine ? mine.running === true : own?.kind === "running";
++  return { ...aeAwaitingState(count, cards, running), family: true };
+ }
+diff --git a/web/src/lib/aeFamilyTree.test.ts b/web/src/lib/aeFamilyTree.test.ts
+index fe15836c0e73abf50627e645bb24501552b7f4bd..02913d5930fc7bd05430eb8490469f96537f6cbe 100644
+--- a/web/src/lib/aeFamilyTree.test.ts
++++ b/web/src/lib/aeFamilyTree.test.ts
+@@ -128,11 +128,25 @@ describe("aeFamilyTree", () => {
+     );
+   });
+ 
+-  it("does not raise a folded lead's dot for a card in a session that is still running", () => {
+-    const ordered = [row("lead"), row("asks", orch("lead"), { status: "running" })];
+-    const openCards = new Map([["asks", 1]]);
++  it("counts a still-running session's cards: it waits on you while it works", () => {
++    const ordered = [
++      row("lead"),
++      row("asks", orch("lead"), { status: "running" }),
++      row("pops", orch("lead"), { pending_elicitations_count: 2 }),
++    ];
++    const openCards = new Map([
++      ["asks", 1],
++      ["pops", 1],
++    ]);
+     const lead = build(ordered, { folded: ["lead"], openCards }).tree.leads.get("lead")!;
+-    expect(lead.needsResponse).toBe(false);
++    expect(lead.needsResponse).toBe(true);
++    // The hidden sessions' pop-ups and cards, for the lead's rolled-up marker.
++    expect(lead.waiting).toEqual({ count: 2, cards: 2 });
++  });
++
++  it("rolls nothing up for an open family", () => {
++    const ordered = [row("lead"), row("pops", orch("lead"), { pending_elicitations_count: 1 })];
++    expect(build(ordered).tree.leads.get("lead")!.waiting).toEqual({ count: 0, cards: 0 });
+   });
+ 
+   it("stands in for a lead that is not listed, as its own entry before its sessions", () => {
+diff --git a/web/src/lib/aeFamilyTree.ts b/web/src/lib/aeFamilyTree.ts
+index bf6ac64b05c38a26166dd250d8d39a6d2174fb5d..910879509f7a8e83778ff7151a2ff4d9fec1d787 100644
+--- a/web/src/lib/aeFamilyTree.ts
++++ b/web/src/lib/aeFamilyTree.ts
+@@ -16,7 +16,6 @@ import {
+   aeIsClosedMember,
+   aeNewestFirst,
+ } from "@/lib/aeFamilyClosed";
+-import { aeCardsShown } from "@/lib/aeAwaiting";
+ import { aeStatusOf } from "@/lib/aeLabels";
+ 
+ export const AE_FAMILIES_SECTION = "Families";
+@@ -56,6 +55,8 @@ export interface AeTreeLead {
+   folded: boolean;
+   /** Folded with a hidden session waiting on a response. */
+   needsResponse: boolean;
++  /** Folded: the hidden sessions' pop-ups (`count`) and open cards, for the lead's marker. */
++  waiting: { count: number; cards: number };
+   /** Folded with a hidden session running. */
+   running: boolean;
+   /**
+@@ -102,10 +103,15 @@ export interface AeFamilyTreeOptions {
+   closed?: AeClosedInput;
+ }
+ 
+-function needsResponse(c: Conversation, openCards?: ReadonlyMap<string, number>): boolean {
+-  return (
+-    (c.pending_elicitations_count ?? 0) > 0 || aeCardsShown(c.status, openCards?.get(c.id)) > 0
+-  );
++/** The hidden sessions' pop-ups and open cards, running or not: both wait on you. */
++function waitingOf(hidden: readonly Conversation[], openCards?: ReadonlyMap<string, number>) {
++  let count = 0;
++  let cards = 0;
++  for (const c of hidden) {
++    count += c.pending_elicitations_count ?? 0;
++    cards += openCards?.get(c.id) ?? 0;
++  }
++  return { count, cards };
+ }
+ 
+ /** Lines for a family's flattened rows, from their depths alone. */
+@@ -218,6 +224,7 @@ export function aeFamilyTree(
+     const total = others.length + archived.length;
+     const isFolded = folded.has(root) && total > 0;
+     const hidden = isFolded ? others : [];
++    const waiting = waitingOf(hidden, openCards);
+     const review = openOthers.filter((c) => aeStatusOf(c.labels) === "review").length;
+     leads.set(root, {
+       family,
+@@ -235,7 +242,8 @@ export function aeFamilyTree(
+               review,
+             },
+       folded: isFolded,
+-      needsResponse: hidden.some((c) => needsResponse(c, openCards)),
++      needsResponse: waiting.count + waiting.cards > 0,
++      waiting,
+       running: hidden.some((c) => c.status === "running"),
+       standIn: real ? null : { lead: known },
+     });
+@@ -406,7 +414,7 @@ function treeSignature(tree: AeFamilyTree): string {
+   for (const [id, lead] of tree.leads) {
+     const { family, standIn } = lead;
+     parts.push(
+-      `L${id}:${family.color}:${lead.count}:${lead.folded ? 1 : 0}${lead.needsResponse ? 1 : 0}${lead.running ? 1 : 0}`,
++      `L${id}:${family.color}:${lead.count}:${lead.folded ? 1 : 0}${lead.needsResponse ? 1 : 0}${lead.running ? 1 : 0}:${lead.waiting.count}:${lead.waiting.cards}`,
+       lead.closed ? Object.values(lead.closed).join(",") : "-",
+       lead.archivedCapped ? "cap" : "",
+       standIn ? `${standIn.lead?.title ?? ""}:${standIn.lead ? 1 : 0}` : "-",
+diff --git a/web/src/lib/aeJumpToCard.ts b/web/src/lib/aeJumpToCard.ts
+index 9857e21d65b1c94a886455df42729ca377fc35fd..61cecadb108a54b39268dd62affb349e7f2ee1a6 100644
+--- a/web/src/lib/aeJumpToCard.ts
++++ b/web/src/lib/aeJumpToCard.ts
+@@ -63,3 +63,12 @@ export function aeJumpToCard(find: () => Element | null | undefined): void {
+   };
+   frame = requestAnimationFrame(tick);
+ }
++
++/** Scroll the chat to the pending question (pop-up) whose card carries `data-ae-question`. */
++export function aeJumpToQuestion(anchor: string): void {
++  aeJumpToCard(() =>
++    [...document.querySelectorAll("[data-ae-question]")].find(
++      (el) => el.getAttribute("data-ae-question") === anchor,
++    ),
++  );
++}
+diff --git a/web/src/lib/aeLeadRowSlots.ts b/web/src/lib/aeLeadRowSlots.ts
+index da6cf868c042cc0900d3cd30c496805abbeea31b..a89d71ae30ea455fb052cf10a9cc23390ba401aa 100644
+--- a/web/src/lib/aeLeadRowSlots.ts
++++ b/web/src/lib/aeLeadRowSlots.ts
+@@ -35,8 +35,10 @@ const SPINNER_W = 16;
+ const SHARED_W = 24;
+ const TITLE_GAP = 8;
+ 
+-/** The "Needs response" marker: a 20px round speech bubble (AeAwaitingMarker). */
++/** The "Needs response" marker: a 20px speech bubble (AeAwaitingMarker). */
+ export const AE_AWAITING_MARKER_W = 20;
++/** A folded family's question count left of the bubble: 14px of digits and a 2px gap. */
++export const AE_AWAITING_COUNT_W = 16;
+ 
+ // What the time slot holds, px wide, so the title runs up to it at rest (the owner,
+ // 2026-12-10: the slot used to keep 34px for a 14px spinner or a 7px dot). The time
+@@ -51,11 +53,12 @@ const CONTENT_W = {
+ const TIME_FALLBACK_W = 34;
+ 
+ /**
+- * How wide a marker in the time slot is: the speech bubble, the unseen dot, the
++ * How wide a marker in the time slot is: the speech bubble (and a family's count), the unseen dot, the
+  * disconnected ring, a spinner, or a 14px icon (an error, or the draft pencil, `null`).
+  */
+-export function aeSlotMarkerWidth(kind: string | null): number {
+-  if (kind === "awaiting" || kind === "unseen" || kind === "disconnected") return CONTENT_W[kind];
++export function aeSlotMarkerWidth(kind: string | null, counted = false): number {
++  if (kind === "awaiting") return CONTENT_W.awaiting + (counted ? AE_AWAITING_COUNT_W : 0);
++  if (kind === "unseen" || kind === "disconnected") return CONTENT_W[kind];
+   if (kind === "running" || kind === "starting") return CONTENT_W.spinner;
+   return CONTENT_W.icon;
+ }
+@@ -156,6 +159,12 @@ export const AE_LEAD_ACTIONS_RESERVE_AWAITING = [
+   "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[138px]!",
+ ].join(" ");
+ export const AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING = "md:pr-[138px]!";
++// With a family's count left of the bubble the title keeps 16px more: 138 + 16 = 154.
++export const AE_LEAD_ACTIONS_RESERVE_AWAITING_COUNTED = [
++  "md:group-hover:pr-[154px]!",
++  "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[154px]!",
++].join(" ");
++export const AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING_COUNTED = "md:pr-[154px]!";
+ 
+ // A row outside a family puts its marker in a 24px box at right-1 (center 16px from
+ // the edge, under the kebab), so the bubble's left edge is 4 + 2 + 20 = 26 and the
+@@ -173,6 +182,15 @@ export const AE_ROW_AWAITING_ACTIONS_RESERVE =
+   "md:group-hover:pr-[110px] md:group-has-[:focus-visible]:pr-[110px]";
+ export const AE_ROW_AWAITING_ACTIONS_RESERVE_MENU = "md:pr-[110px]";
+ 
++// A running chat that waits keeps its 12px spinner 4px left of the bubble (its right edge at
++// 26 + 4 = 30), so the title keeps 30 + 12 + 8 = 50; the shared icon moves 4px left of the
++// spinner (46) and the title ends 8px short of it: 46 + 24 + 8 = 78. The spinner fades for the
++// row actions, as a lead's does, so the hover reserves stay the bubble's.
++export const AE_ROW_AWAITING_SPINNER_RIGHT = "right-[30px]";
++export const AE_ROW_AWAITING_RUNNING_RESERVE = "pr-[50px]";
++export const AE_ROW_AWAITING_RUNNING_RESERVE_SHARED = "pr-[78px]";
++export const AE_ROW_AWAITING_RUNNING_SHARED_RIGHT = "right-[46px]";
++
+ // A row outside a family puts its time right-2, right-aligned in the 34px column; the
+ // title ends 8px before the text's rendered width (the --ae-time-w style the row
+ // sets), and the shared icon sits 4px left of it (its left edge at w + 28), with the
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 1b0ba2e0163411f90b28311d7aad47391a143918..ca2049383b7559a9ff9d73065488641b1190ef98 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -397,8 +397,13 @@ export function aeTrackLabel(
+   nowMs?: number,
+   open = false,
+   onYou = view?.plan?.onYou ?? 0,
++  paused = 0,
+ ): string {
+-  if (!view) return `Waiting on you: ${onYou}. ${open ? "Close" : "Open"} your questions`;
++  const held = paused > 0 ? `${paused} paused` : null;
++  if (!view) {
++    const waits = [held, onYou > 0 || !held ? String(onYou) : null].filter(Boolean).join(", ");
++    return `Waiting on you: ${waits}. ${open ? "Close" : "Open"} your questions`;
++  }
+   const at = view.plan?.machineFinishAt ?? null;
+   const finish = view.plan
+     ? at === null
+@@ -407,7 +412,7 @@ export function aeTrackLabel(
+     : aeFinishText(view, locale, nowMs);
+   const unmeasured = at !== null && view.plan ? aeMachineUnknownText(view.plan) : null;
+   const plus = unmeasured && `plus ${unmeasured.slice(1)}`;
+-  const parts = [aeLeftText(aeLeft(view)), onYou > 0 ? `${onYou} on you` : null, finish, plus];
++  const parts = [aeLeftText(aeLeft(view)), held, onYou > 0 ? `${onYou} on you` : null, finish, plus];
+   return `Progress: ${parts.filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+diff --git a/web/src/shell/AeFamilyTree.tsx b/web/src/shell/AeFamilyTree.tsx
+index fbc6712cac911acb8c7466c2790f8c368b872e26..00bf7eb0895397e31683a9a90efc5d982551c59b 100644
+--- a/web/src/shell/AeFamilyTree.tsx
++++ b/web/src/shell/AeFamilyTree.tsx
+@@ -227,17 +227,15 @@ function FoldChevron({ lead, slotTop }: { lead: AeTreeLead; slotTop?: string })
+         if (event.key === "Enter" || event.key === " ") toggle(event);
+       }}
+     >
+-      {/* Folded: the open count as a badge on the chevron's corner, pink when a hidden
+-          session waits on you. A badge, so the row's time column never moves (2026-10-26). */}
++      {/* Folded: the open count as a badge on the chevron's corner. A badge, so the row's
++          time column never moves (2026-10-26). */}
+       {lead.folded && open > 0 && (
+         <span
+           aria-hidden="true"
+           data-testid="ae-family-fold-count"
+           data-waiting={lead.needsResponse}
+-          className={cn(
+-            "-top-1.5 -right-1.5 absolute min-w-3.5 rounded-full px-[3px] text-center font-bold text-[9.5px] leading-3.5 tabular-nums ring-2 ring-sidebar",
+-            lead.needsResponse ? "bg-brand-accent text-white" : "bg-foreground/25 text-foreground",
+-          )}
++          // Grey always: the lead's marker carries the wait and its count (needs-levels 2A).
++          className="-top-1.5 -right-1.5 absolute min-w-3.5 rounded-full bg-foreground/25 px-[3px] text-center font-bold text-[9.5px] text-foreground leading-3.5 tabular-nums ring-2 ring-sidebar"
+         >
+           {open}
+         </span>
+@@ -290,6 +288,16 @@ export function useAeLeadSlots(conversationId: string): {
+   return { slots, foldedRunning: slots && !!lead?.folded && !!lead?.running };
+ }
+ 
++/** A folded lead's hidden pop-ups and cards, for its rolled-up marker; null when open. */
++export function useAeFamilyWaiting(
++  conversationId: string,
++): { count: number; cards: number } | null {
++  const { tree } = useContext(AeFamilyContext);
++  const inFamilies = useContext(InFamilies);
++  const lead = inFamilies ? tree?.leads.get(conversationId) : undefined;
++  return lead?.folded && !lead.standIn ? lead.waiting : null;
++}
++
+ /** What a child's marks read: its labels, and the model it runs on now once usage lands. */
+ function useChildMarks(conversationId: string) {
+   const { tree } = useContext(AeFamilyContext);
+diff --git a/web/src/shell/Sidebar.aeLeadSlots.test.tsx b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+index 08dcd448ec29c028a35961050e546060dd9fdf58..ff5176fd24d2a27981e20b9edfc904635c1c36bb 100644
+--- a/web/src/shell/Sidebar.aeLeadSlots.test.tsx
++++ b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+@@ -240,9 +240,8 @@ describe("lead row slots", () => {
+     expect(slot.className).not.toContain("md:group-hover:opacity-0");
+     expect(link().className).toContain("md:group-hover:pr-[138px]!");
+     expect(link().className).not.toContain("md:group-hover:pr-[106px]!");
+-    // The tooltip text is unchanged.
+     expect(
+-      within(slot).getByRole("img", { name: "1 approval prompt waiting" }),
++      within(slot).getByRole("img", { name: "Paused until you answer. 1 approval prompt" }),
+     ).toBeInTheDocument();
+     expect(within(slot).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+   });
+@@ -254,8 +253,61 @@ describe("lead row slots", () => {
+     fireEvent.click(chevron());
+     const marker = within(lead()).getByTestId("ae-lead-time");
+     expect(marker.style.right).toBe("28px");
++    // Folded, the bubble has the family's count left of it (16px more).
++    expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("68px");
++    expect(link().style.paddingRight).toBe("92px");
++  });
++
++  // Family roll-up (needs-levels vote 2A, 2026-12-10): a folded lead shows the strongest
++  // level in its family with how many questions wait; an open one shows only its own.
++  const withChild = (name: string, extra: Partial<Conversation>) =>
++    useConvMock.mockImplementation(() =>
++      conversationPage(ROWS.map((c) => (c.id === sid(name) ? { ...c, ...extra } : c))),
++    );
++
++  it("rolls a folded child's pop-up up to the lead as paused, with a count", () => {
++    withChild("Child A", { pending_elicitations_count: 1 });
++    renderSidebar();
++    expect(within(lead()).queryByTestId("ae-awaiting-marker")).toBeNull();
++    fireEvent.click(chevron());
++    const slot = within(lead()).getByTestId("ae-lead-time");
++    expect(within(slot).getByTestId("ae-awaiting-marker")).toHaveAttribute("data-level", "paused");
++    expect(within(slot).getByTestId("ae-awaiting-count")).toHaveTextContent("1");
++    // The count takes 16px of the title's room, left of the 20px bubble.
++    expect(link().style.paddingRight).toBe(`${28 + 20 + 16 + 8}px`);
++    expect(link().className).toContain("md:group-hover:pr-[154px]!");
++  });
++
++  it("lets the strongest level win and counts every question in the family", () => {
++    mocks.states.set(sid("Lead"), { kind: "awaiting", count: 0, cards: 2 });
++    withChild("Child B", { pending_elicitations_count: 1 });
++    renderSidebar();
++    // Open: the lead shows its own level, with no count.
++    let slot = within(lead()).getByTestId("ae-lead-time");
++    expect(within(slot).getByTestId("ae-awaiting-marker")).toHaveAttribute("data-level", "waiting");
++    expect(within(slot).queryByTestId("ae-awaiting-count")).toBeNull();
++    fireEvent.click(chevron());
++    slot = within(lead()).getByTestId("ae-lead-time");
++    expect(within(slot).getByTestId("ae-awaiting-marker")).toHaveAttribute("data-level", "paused");
++    expect(within(slot).getByTestId("ae-awaiting-count")).toHaveTextContent("3");
++  });
++
++  it("keeps the chevron's count grey: the marker carries the wait", () => {
++    withChild("Child A", { pending_elicitations_count: 1 });
++    renderSidebar();
++    fireEvent.click(chevron());
++    expect(within(lead()).getByTestId("ae-family-fold-count").className).not.toContain(
++      "bg-brand-accent",
++    );
++  });
++
++  it("puts a running lead's spinner left of its waiting marker", () => {
++    mocks.states.set(sid("Lead"), { kind: "awaiting", count: 0, cards: 1, running: true });
++    renderSidebar();
++    expect(within(lead()).getByTestId("ae-lead-time").style.right).toBe("28px");
+     expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("52px");
+-    expect(link().style.paddingRight).toBe("76px");
++    // 14px, the mockup's spinner beside a marker.
++    expect(within(lead()).getByTestId("ae-lead-spinner").firstElementChild).toHaveClass("size-3.5");
+   });
+ 
+   it("lets focus on the chevron leave the time and spinner alone, but not focus in the actions", () => {
+diff --git a/web/src/shell/Sidebar.aeStatus.test.tsx b/web/src/shell/Sidebar.aeStatus.test.tsx
+index a39c916cddf98673ebc46db5fe8265fa2607f2d3..88e0610ec52a5fd25465454a3cc9f5a30675b050 100644
+--- a/web/src/shell/Sidebar.aeStatus.test.tsx
++++ b/web/src/shell/Sidebar.aeStatus.test.tsx
+@@ -382,9 +382,9 @@ describe("open question card marker", () => {
+     renderSidebar([], [waitingItem("card_1", "c"), waitingItem("step:s:t1", "s", "task")]);
+     const [card] = badgeOf("c");
+     expect(card).toHaveAttribute("data-state", "awaiting");
+-    expect(card).toHaveAccessibleName("1 question waiting");
++    expect(card).toHaveAccessibleName("Waiting on you, chat keeps working. 1 question");
+     expect(within(card).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+-    expect(badgeOf("p")[0]).toHaveAccessibleName("1 approval prompt waiting");
++    expect(badgeOf("p")[0]).toHaveAccessibleName("Paused until you answer. 1 approval prompt");
+     expect(badgeOf("s")).toHaveLength(0);
+   });
+ 
+@@ -395,19 +395,17 @@ describe("open question card marker", () => {
+     const link = screen.getByRole("link", { name: /Session h/ });
+     // The pointer crosses the row first, so its session card opens.
+     await user.hover(link);
+-    expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).not.toHaveTextContent(
+-      "2 questions waiting",
+-    );
++    expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).not.toHaveTextContent("2 questions");
+     // Then onto the marker: its own tooltip takes over, the row's card closes.
+     await user.hover(within(link.closest("li")!).getByTestId("session-state-badge"));
+     expect(
+-      await screen.findByRole("tooltip", { name: "2 questions waiting" }, { timeout: 2000 }),
++      await screen.findByRole("tooltip", { name: /2 questions/ }, { timeout: 2000 }),
+     ).toBeInTheDocument();
+     expect(screen.getAllByRole("tooltip")).toHaveLength(1);
+     // Back on the row, its card comes back.
+     await user.hover(link);
+     await vi.waitFor(
+-      () => expect(screen.getByRole("tooltip")).not.toHaveTextContent("2 questions waiting"),
++      () => expect(screen.getByRole("tooltip")).not.toHaveTextContent("2 questions"),
+       { timeout: 2000 },
+     );
+   });
+@@ -417,9 +415,58 @@ describe("open question card marker", () => {
+     renderSidebar([], [waitingItem("card_1", "b"), waitingItem("card_2", "b", "look")]);
+     const badges = badgeOf("b");
+     expect(badges).toHaveLength(1);
+-    expect(badges[0]).toHaveAccessibleName("1 approval prompt and 2 questions waiting");
++    expect(badges[0]).toHaveAccessibleName(
++      "Paused until you answer. 1 approval prompt and 2 questions",
++    );
+     expect(screen.getAllByTestId("ae-awaiting-marker")).toHaveLength(1);
+   });
++
++  // Two levels (needs-levels vote 1A, 2026-12-10): a pop-up pauses the chat, a card waits
++  // while it keeps working, and both show beside the running spinner.
++  const rowOf = (id: string) =>
++    screen.getByRole("link", { name: new RegExp(`Session ${id}`) }).closest("li")!;
++
++  it("marks a running chat with open cards as waiting, beside its spinner", () => {
++    mockConversations([conv("r", { status: "running" })]);
++    renderSidebar([], [waitingItem("card_1", "r"), waitingItem("card_2", "r")]);
++    const [badge] = badgeOf("r");
++    expect(badge).toHaveAttribute("data-state", "awaiting");
++    expect(badge).toHaveAccessibleName("Waiting on you, chat keeps working. 2 questions");
++    expect(within(badge).getByTestId("ae-awaiting-marker")).toHaveAttribute(
++      "data-level",
++      "waiting",
++    );
++    expect(within(rowOf("r")).getByTestId("ae-awaiting-spinner")).toBeInTheDocument();
++    // 14px, the mockup's spinner beside a marker.
++    expect(within(rowOf("r")).getByTestId("running-dot")).toHaveClass("size-3.5");
++  });
++
++  it("lets a pop-up outrank the cards: paused, still beside the spinner", () => {
++    mockConversations([conv("q", { status: "running", pending_elicitations_count: 1 })]);
++    renderSidebar([], [waitingItem("card_1", "q")]);
++    const [badge] = badgeOf("q");
++    expect(within(badge).getByTestId("ae-awaiting-marker")).toHaveAttribute(
++      "data-level",
++      "paused",
++    );
++    expect(within(rowOf("q")).getByTestId("ae-awaiting-spinner")).toBeInTheDocument();
++  });
++
++  it("shows no spinner beside the marker of a chat that stopped", () => {
++    mockConversations([conv("i")]);
++    renderSidebar([], [waitingItem("card_1", "i")]);
++    expect(within(rowOf("i")).queryByTestId("ae-awaiting-spinner")).toBeNull();
++  });
++
++  it("names the level in the marker's tooltip, with the count under it", async () => {
++    const user = userEvent.setup();
++    mockConversations([conv("t", { pending_elicitations_count: 1 })]);
++    renderSidebar([], []);
++    await user.hover(within(rowOf("t")).getByTestId("session-state-badge"));
++    const tip = await screen.findByRole("tooltip", {}, { timeout: 2000 });
++    expect(tip).toHaveTextContent("Paused until you answer");
++    expect(tip).toHaveTextContent("1 approval prompt");
++  });
+ });
+ 
+ describe("slots pill", () => {
+diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
+index c7a2c5d2f67194b15c3a13c7c1f415138cec26bd..9328d2158e1cf7507ecfcf418bee69099749d175 100644
+--- a/web/src/shell/Sidebar.test.tsx
++++ b/web/src/shell/Sidebar.test.tsx
+@@ -656,7 +656,7 @@ describe("Sidebar session list", () => {
+     const row = screen.getByText("Awaiting row title").closest("a")!;
+     const tag = screen.getByTestId("session-state-badge");
+     expect(tag).toHaveAttribute("data-state", "awaiting");
+-    expect(tag).toHaveAttribute("aria-label", "1 approval prompt waiting");
++    expect(tag).toHaveAttribute("aria-label", "Paused until you answer. 1 approval prompt");
+     expect(row).toHaveClass("pr-[34px]");
+ 
+     for (const trigger of ["md:group-hover:", "md:group-has-[:focus-visible]:"]) {
+@@ -2651,7 +2651,7 @@ describe("Sidebar collapsed project marker", () => {
+       "awaiting",
+     );
+     expect(
+-      within(header).getByRole("img", { name: "2 approval prompts waiting" }),
++      within(header).getByRole("img", { name: "Paused until you answer. 2 approval prompts" }),
+     ).toBeInTheDocument();
+     expect(within(header).queryByRole("img", { name: "Latest message is an error" })).toBeNull();
+   });
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 66a76e9338c91f9063c32b0390e9b87dc6d3b346..e758f740d5527ecd8ca1384e9c876c8c3242ed7e 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -193,6 +193,7 @@ import { AeCreateProjectRow } from "./AeCreateProjectRow";
+ import { EmojiPicker } from "@/components/ProjectIconPicker";
+ import { AeProjectIconGlyph } from "@/lib/aeTablerIcon";
+ import { SessionStateBadge } from "@/components/SessionStateBadge";
++import { RunningDot } from "@/components/RunningDot";
+ import { AeSessionHoverStatus } from "@/components/AeSessionHoverStatus";
+ import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+ import { useActiveRootSessionId } from "@/hooks/useSession";
+@@ -202,7 +203,7 @@ import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/s
+ import { useNow } from "@/hooks/useNow";
+ import { useOptimisticTitle } from "@/lib/optimisticTitles";
+ import { getSessionState, type SessionState } from "@/hooks/useSessionState";
+-import { aeAwaitingState } from "@/lib/aeAwaiting";
++import { aeAwaitingState, aeFamilyAwaiting } from "@/lib/aeAwaiting";
+ import { useSessionErrorStates } from "@/hooks/useSessionErrors";
+ import type { LatestSessionError } from "@/lib/sessionError";
+ import { useChatStore } from "@/store/chatStore";
+@@ -285,6 +286,12 @@ import {
+   AE_LEAD_AWAITING_SLOT,
+   AE_LEAD_ACTIONS_RESERVE_AWAITING,
+   AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING,
++  AE_LEAD_ACTIONS_RESERVE_AWAITING_COUNTED,
++  AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING_COUNTED,
++  AE_ROW_AWAITING_RUNNING_RESERVE,
++  AE_ROW_AWAITING_RUNNING_RESERVE_SHARED,
++  AE_ROW_AWAITING_RUNNING_SHARED_RIGHT,
++  AE_ROW_AWAITING_SPINNER_RIGHT,
+   AE_ROW_AWAITING_RESERVE,
+   AE_ROW_AWAITING_RESERVE_SHARED,
+   AE_ROW_AWAITING_SLOT,
+@@ -2028,10 +2035,7 @@ function ConversationList({
+     // Merge the server pinned set in, so a pinned session outside the loaded
+     // paginated window still renders. Dedupe by id: a pinned session is usually
+     // also present in the paginated list, and merging both would render it twice.
+-    const allWithPinned = dedupeConversationsById([
+-      ...allConversations,
+-      ...pinnedConversations,
+-    ])
++    const allWithPinned = dedupeConversationsById([...allConversations, ...pinnedConversations])
+       .filter((c) => !isAeMasterChat(c, masterId))
+       .filter((c) => !familyFilter || families.byRow.get(c.id)?.family.root === familyFilter);
+     const notArchived = allWithPinned.filter((c) => c.archived !== true);
+@@ -5069,7 +5073,8 @@ function ConversationRowImpl({
+     conversation,
+     getSessionState(conversation, latestError, openCards),
+   );
+-  const derivedState = aeState.state;
++  // A folded lead shows the strongest level in its family, with a count (omnigent-ae).
++  const derivedState = aeFamilyAwaiting(aeState.state, AeTree.useAeFamilyWaiting(conversation.id));
+   // The bound session's launch/relaunch window: a send is in flight (local
+   // status "streaming") or the runner is auto-creating the PTY
+   // (`terminalPending`), but the server hasn't confirmed `running` yet — a
+@@ -5106,6 +5111,9 @@ function ConversationRowImpl({
+   // The time text's rendered width: the title runs up to it, not to the 34px column.
+   const [timeRef, timeWidth] = useAeElementWidth<HTMLSpanElement>();
+   const awaiting = sessionState?.kind === "awaiting";
++  // A waiting chat that also runs keeps its spinner beside the marker (omnigent-ae).
++  const awaitingRunning = sessionState?.kind === "awaiting" && sessionState.running === true;
++  const counted = sessionState?.kind === "awaiting" && sessionState.family === true;
+   const leadGeometry = aeLeadRowGeometry({
+     shared: showSharedIndicator,
+     wide: aeIsWideMarker(sessionState)
+@@ -5115,11 +5123,11 @@ function ConversationRowImpl({
+       : null,
+     marker: hasSessionIndicator,
+     slotWidth: hasSessionIndicator
+-      ? aeSlotMarkerWidth(sessionState?.kind ?? null)
++      ? aeSlotMarkerWidth(sessionState?.kind ?? null, counted)
+       : show.includes("updated")
+         ? timeWidth
+         : 0,
+-    spinner: leadSlots.slots && (leadSpinner || leadSlots.foldedRunning),
++    spinner: leadSlots.slots && (leadSpinner || leadSlots.foldedRunning || awaitingRunning),
+   });
+   // A lead's spinner in the time slot replaces the time.
+   const showUpdated =
+@@ -5363,8 +5371,12 @@ function ConversationRowImpl({
+             ? undefined // paddingRight below, from aeLeadRowGeometry
+             : awaiting
+               ? showSharedIndicator
+-                ? AE_ROW_AWAITING_RESERVE_SHARED
+-                : AE_ROW_AWAITING_RESERVE
++                ? awaitingRunning
++                  ? AE_ROW_AWAITING_RUNNING_RESERVE_SHARED
++                  : AE_ROW_AWAITING_RESERVE_SHARED
++                : awaitingRunning
++                  ? AE_ROW_AWAITING_RUNNING_RESERVE
++                  : AE_ROW_AWAITING_RESERVE
+               : aeIsWideMarker(sessionState)
+                 ? aeWideMarkerReserve(sessionState, showSharedIndicator)
+                 : showUpdated
+@@ -5386,7 +5398,9 @@ function ConversationRowImpl({
+         !selectionMode &&
+           (leadSlots.slots
+             ? awaiting
+-              ? AE_LEAD_ACTIONS_RESERVE_AWAITING
++              ? counted
++                ? AE_LEAD_ACTIONS_RESERVE_AWAITING_COUNTED
++                : AE_LEAD_ACTIONS_RESERVE_AWAITING
+               : AE_LEAD_ACTIONS_RESERVE
+             : awaiting
+               ? AE_ROW_AWAITING_ACTIONS_RESERVE
+@@ -5395,7 +5409,9 @@ function ConversationRowImpl({
+           menuOpen &&
+           (leadSlots.slots
+             ? awaiting
+-              ? AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING
++              ? counted
++                ? AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING_COUNTED
++                : AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING
+               : AE_LEAD_ACTIONS_RESERVE_MENU
+             : awaiting
+               ? AE_ROW_AWAITING_ACTIONS_RESERVE_MENU
+@@ -5678,6 +5694,15 @@ function ConversationRowImpl({
+           </span>
+         </span>
+       ) : null}
++      {!selectionMode && awaitingRunning && !leadSlots.slots && (
++        <span
++          data-testid="ae-awaiting-spinner"
++          className={cn(SESSION_STATE_SLOT_CLASS, overlayTop, AE_ROW_AWAITING_SPINNER_RIGHT)}
++        >
++          {/* 14px beside the marker, the needs-levels mockup's spinner. */}
++          <RunningDot className="size-3.5" />
++        </span>
++      )}
+       {!selectionMode && leadSlots.slots && leadGeometry.spinnerRight !== null && (
+         <span
+           data-testid="ae-lead-spinner"
+@@ -5694,7 +5719,11 @@ function ConversationRowImpl({
+           ) : (
+             <span
+               aria-hidden="true"
+-              className="size-3 animate-spin rounded-full border-2 border-current border-t-transparent text-muted-foreground motion-reduce:animate-none"
++              className={cn(
++                "animate-spin rounded-full border-2 border-current border-t-transparent text-muted-foreground motion-reduce:animate-none",
++                // 14px beside a marker, the needs-levels mockup's spinner.
++                sessionState?.kind === "awaiting" ? "size-3.5" : "size-3",
++              )}
+             />
+           )}
+         </span>
+@@ -5711,7 +5740,9 @@ function ConversationRowImpl({
+             leadSlots.slots
+               ? undefined
+               : hasSessionIndicator
+-                ? "right-8"
++                ? awaitingRunning
++                  ? AE_ROW_AWAITING_RUNNING_SHARED_RIGHT
++                  : "right-8"
+                 : showUpdated
+                   ? AE_ROW_TIME_SHARED_RIGHT
+                   : "right-1",
+diff --git a/web/src/shell/sidebarNav.test.ts b/web/src/shell/sidebarNav.test.ts
+index 4b3b36cbbe3a5c33df1cc6c5005daf33cc1e0aa9..56a2d516134e173f44323390f9766cfe5c3030fc 100644
+--- a/web/src/shell/sidebarNav.test.ts
++++ b/web/src/shell/sidebarNav.test.ts
+@@ -691,8 +691,8 @@ describe("statusBucket", () => {
+     expect(statusBucket({ ...base, status: "idle" }, false, false, 1)).toBe("Needs attention");
+     expect(statusBucket({ ...base, status: "idle" }, false, false, 0)).toBe("Done");
+   });
+-  it("keeps a running chat with an open question card under Working", () => {
+-    expect(statusBucket({ ...base, status: "running" }, false, false, 1)).toBe("Working");
++  it("puts a running chat with an open question card with the approvals: it waits on you", () => {
++    expect(statusBucket({ ...base, status: "running" }, false, false, 1)).toBe("Needs attention");
+   });
+   it("ranks working, then unread, then draft, then done", () => {
+     expect(statusBucket({ ...base, status: "running" }, false, true)).toBe("Working");
+diff --git a/web/src/shell/sidebarNav.ts b/web/src/shell/sidebarNav.ts
+index f313f99f3ac4e2b2af927cfffdb7bd00358034b3..f0c6cc9ec1fab35e3c4d23d15efbea2b16d8de80 100644
+--- a/web/src/shell/sidebarNav.ts
++++ b/web/src/shell/sidebarNav.ts
+@@ -1,5 +1,4 @@
+ import type { Conversation } from "@/hooks/useConversations";
+-import { aeCardsShown } from "@/lib/aeAwaiting";
+ import { stripLeadingGlyph } from "@/lib/aeLabels";
+ import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+ import { getOptimisticTitle } from "@/lib/optimisticTitles";
+@@ -253,7 +252,8 @@ export type StatusBucket = (typeof STATUS_BUCKETS)[number];
+ 
+ /**
+  * What a session needs from the viewer. `unseen` / `hasDraft` come from client stores;
+- * `openCards` counts its open question cards (omnigent-ae), which need attention like a pop-up once it stops running.
++ * `openCards` counts its open question cards (omnigent-ae), which need attention like a pop-up,
++ * running or not.
+  */
+ export function statusBucket(
+   c: Conversation,
+@@ -261,8 +261,7 @@ export function statusBucket(
+   hasDraft: boolean,
+   openCards = 0,
+ ): StatusBucket {
+-  const cards = aeCardsShown(c.status, openCards);
+-  if ((c.pending_elicitations_count ?? 0) > 0 || cards > 0 || c.status === "failed") {
++  if ((c.pending_elicitations_count ?? 0) > 0 || openCards > 0 || c.status === "failed") {
+     return "Needs attention";
+   }
+   if (c.status === "running") return "Working";

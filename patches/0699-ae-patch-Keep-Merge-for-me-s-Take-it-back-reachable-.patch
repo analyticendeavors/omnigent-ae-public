@@ -1,0 +1,739 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:05:41 -0800
+Subject: [PATCH] [ae-patch] Keep Merge for me's Take it back reachable: list
+ the chat's stored yeses in the Git mode menu, arm from the POST answer, treat
+ a lost answer as unsure, and send one POST per double click
+
+---
+ .../aeProgress/AeMergeForMe.test.tsx          |  58 ++++++
+ .../components/aeProgress/AeMergeForMe.tsx    | 103 +++++++----
+ web/src/components/composer/AeChatYeses.tsx   |  97 ++++++++++
+ .../composer/AeGitModeChip.test.tsx           |  66 +++++++
+ web/src/components/composer/AeGitModeChip.tsx |   2 +
+ web/src/lib/aeMergeForMe.ts                   | 167 +++++++++++++++---
+ 6 files changed, 437 insertions(+), 56 deletions(-)
+ create mode 100644 web/src/components/composer/AeChatYeses.tsx
+
+diff --git a/web/src/components/aeProgress/AeMergeForMe.test.tsx b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+index 0f9d1b15ef74a5d79e59fefc9e0a2dbb3019f725..f8bb303f03d7089b1f56ec30dba6dd58cd84757e 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.test.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+@@ -29,8 +29,10 @@ vi.mock("@/store/chatStore", async () => {
+ 
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
++  AE_MERGE_FOR_ME_CHECKING,
+   AE_MERGE_FOR_ME_HELP,
+   AE_MERGE_FOR_ME_MOVED,
++  AE_MERGE_FOR_ME_UNSURE,
+   aeArmedText,
+   aeMergeFacts,
+   aeMergeForMeState,
+@@ -241,6 +243,62 @@ describe("Merge for me on the waiting list", () => {
+     expect(screen.getByTestId("ae-merge-for-me-button")).toBeEnabled();
+   });
+ 
++  it("arms at once from the POST answer, before (or without) a waiting-list refresh", async () => {
++    fetchMock.mockResolvedValue(json(200, { yes: true, sha: HEAD, at: 100, covers_look: false }));
++    renderStep(PR);
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    // No refresh lands in this test: the list still says no yes, as when the refresh fails.
++    expect(await screen.findByTestId("ae-merge-armed")).toHaveTextContent(
++      /This chat merges #378 at commit 4f2a9c1/,
++    );
++    expect(screen.getByTestId("ae-merge-take-back")).toBeEnabled();
++    expect(screen.queryByTestId("ae-merge-for-me-button")).toBeNull();
++  });
++
++  it("never says nothing was recorded when the answer was lost, and offers Take it back", async () => {
++    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
++    renderStep(PR);
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    const error = await screen.findByTestId("ae-merge-error");
++    expect(error.textContent).toBe(AE_MERGE_FOR_ME_UNSURE);
++    expect(error.textContent).not.toMatch(/no yes was recorded|nothing was recorded/i);
++    expect(screen.getByTestId("ae-merge-take-back")).toBeEnabled();
++    cleanup();
++    aeResetSeenYes();
++    // A 5xx may come after the store wrote: the same unsure answer.
++    fetchMock.mockResolvedValue(json(502, { error: { message: "Bad gateway" } }));
++    renderStep(PR);
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    expect((await screen.findByTestId("ae-merge-error")).textContent).toBe(AE_MERGE_FOR_ME_UNSURE);
++    expect(screen.getByTestId("ae-merge-take-back")).toBeInTheDocument();
++  });
++
++  it("keeps Take it back after a new commit, and while the head is not read says it is checking", () => {
++    aeNoteYes(PR.url, HEAD);
++    renderStep({ ...PR, head: NEW_HEAD });
++    expect(screen.getByTestId("ae-merge-moved")).toHaveTextContent(AE_MERGE_FOR_ME_MOVED);
++    expect(screen.getByTestId("ae-merge-take-back")).toBeInTheDocument();
++    cleanup();
++    renderStep({ ...PR, head: null });
++    expect(screen.queryByTestId("ae-merge-moved")).toBeNull();
++    expect(screen.getByTestId("ae-merge-checking")).toHaveTextContent(AE_MERGE_FOR_ME_CHECKING);
++    expect(screen.getByTestId("ae-merge-take-back")).toBeInTheDocument();
++    expect(aeMergeForMeState(aeMergePr({ ...PR, head: null })!)).toBe("checking");
++  });
++
++  it("sends one POST for a fast double click", async () => {
++    fetchMock.mockReturnValue(new Promise<Response>(() => {}));
++    renderStep(PR);
++    const button = screen.getByTestId("ae-merge-for-me-button");
++    // Both clicks land before React re-renders the button disabled.
++    act(() => {
++      button.click();
++      button.click();
++    });
++    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
+   it("keeps the plain step's buttons when the item carries no pull request", () => {
+     renderStep(null);
+     expect(screen.queryByTestId("ae-merge-for-me")).toBeNull();
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 24049173fe55525aafff494866228b3e0bea4ffa..290541898b2487c36f3cf4a0ec179668d43e7f74 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -3,17 +3,22 @@ import { useQueryClient } from "@tanstack/react-query";
+ import { GitMergeIcon } from "lucide-react";
+ import { AE_BTN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+ import {
++  AE_MERGE_FOR_ME_CHECKING,
+   AE_MERGE_FOR_ME_COOL_MS,
+   AE_MERGE_FOR_ME_HELP,
+   AE_MERGE_FOR_ME_LABEL,
+   AE_MERGE_FOR_ME_MOVED,
+   AE_MERGE_FOR_ME_TAKE_BACK,
++  AeMergeYesError,
+   type AeMergePr,
++  type AeOwnerYes,
+   aeArmedText,
++  aeMayHaveYes,
+   aeMergeFacts,
+   aeMergeForMeAria,
+   aeMergeForMeBlocked,
+   aeMergeForMeState,
++  aeNoteUnsureYes,
+   aeNoteYes,
+   sayAeMergeYes,
+   takeBackAeMergeYes,
+@@ -81,9 +86,16 @@ export function AeMergeForMe({
+ }) {
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+-  const [failure, setFailure] = useState<string | null>(null);
++  // Set before the first await, so a double click sends one request.
++  const inFlight = useRef(false);
++  const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
+   const [cooling, setCooling] = useState(false);
+-  const state = aeMergeForMeState(pr);
++  // The yes this tab's press stored, shown at once; the waiting list's own read replaces it once
++  // a refresh lands after the press (a failed refresh leaves it showing).
++  const [posted, setPosted] = useState<{ yes: AeOwnerYes; atMs: number } | null>(null);
++  const listAt = client.getQueryState(AE_WAITING_QUERY_KEY)?.dataUpdatedAt ?? 0;
++  const local = posted && !pr.yes && listAt <= posted.atMs ? posted.yes : null;
++  const state = aeMergeForMeState(pr, local);
+   const lastHead = useRef(pr.head);
+   // A head that moved under the card turns the button off for a few seconds (and on a moved yes).
+   useEffect(() => {
+@@ -95,20 +107,25 @@ export function AeMergeForMe({
+     return () => clearTimeout(timer);
+     // oxlint-disable-next-line react-hooks/exhaustive-deps -- runs per head, not per poll
+   }, [pr.head]);
++  const yesHead = pr.yes?.head ?? null;
+   useEffect(() => {
+-    if (state === "armed") aeNoteYes(pr.url, pr.yes?.head ?? null);
+-  }, [state, pr.url, pr.yes?.head]);
++    if (yesHead) aeNoteYes(pr.url, yesHead);
++  }, [pr.url, yesHead]);
+ 
+   const refresh = () => void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-  const run = (work: () => Promise<void>, after: () => void) => {
+-    if (busy) return;
++  const run = (work: () => Promise<void>) => {
++    if (inFlight.current) return;
++    inFlight.current = true;
+     setBusy(true);
+     setFailure(null);
+     work()
+-      .then(after, (error: unknown) =>
+-        setFailure(error instanceof Error ? error.message : String(error)),
+-      )
++      .catch((error: unknown) => {
++        const unsure = error instanceof AeMergeYesError && error.unsure;
++        if (unsure) aeNoteUnsureYes(pr.url);
++        setFailure({ text: error instanceof Error ? error.message : String(error), unsure });
++      })
+       .finally(() => {
++        inFlight.current = false;
+         setBusy(false);
+         refresh();
+       });
+@@ -116,20 +133,25 @@ export function AeMergeForMe({
+   const shownHead = pr.head;
+   const press = () => {
+     if (!shownHead || !sessionId) return;
+-    run(
+-      () => sayAeMergeYes(pr, shownHead, sessionId),
+-      () => aeNoteYes(pr.url, shownHead),
+-    );
++    run(async () => {
++      const yes = await sayAeMergeYes(pr, shownHead, sessionId);
++      aeNoteYes(pr.url, yes.head);
++      setPosted({ yes, atMs: Date.now() });
++    });
+   };
+   const takeBack = () =>
+-    run(
+-      () => takeBackAeMergeYes(pr),
+-      () => aeNoteYes(pr.url, null),
+-    );
++    run(async () => {
++      await takeBackAeMergeYes(pr);
++      aeNoteYes(pr.url, null);
++      setPosted(null);
++    });
+ 
+   const blocked = aeMergeForMeBlocked(pr) ?? (sessionId ? null : "This step names no chat.");
+-  const armed = state === "armed" && pr.yes;
+-  const text = armed ? aeArmedText(pr, aeClock(pr.yes!.at, undefined, nowMs)) : null;
++  const shownYes = pr.yes ?? local;
++  const armed = state === "armed" && shownYes !== null;
++  const text = armed ? aeArmedText(pr, aeClock(shownYes.at, undefined, nowMs)) : null;
++  // Take it back shows whenever a yes may exist, not only while it is armed.
++  const canTakeBack = armed || aeMayHaveYes(pr, local);
+   return (
+     <div data-testid="ae-merge-for-me" data-state={state}>
+       <AeMergeFacts pr={pr} />
+@@ -146,6 +168,14 @@ export function AeMergeForMe({
+           </div>
+         </div>
+       )}
++      {state === "checking" && (
++        <p
++          className="mt-1.5 mb-0 text-[12.5px] text-muted-foreground"
++          data-testid="ae-merge-checking"
++        >
++          {AE_MERGE_FOR_ME_CHECKING}
++        </p>
++      )}
+       {state === "moved" && (
+         <p
+           className="mt-1.5 mb-0 text-[12.5px] font-semibold text-amber-700 dark:text-[#e8a23a]"
+@@ -155,17 +185,7 @@ export function AeMergeForMe({
+         </p>
+       )}
+       <div className="mt-2 flex flex-wrap items-center gap-1.5">
+-        {armed ? (
+-          <button
+-            type="button"
+-            className={OTHER_BTN}
+-            disabled={busy}
+-            onClick={takeBack}
+-            data-testid="ae-merge-take-back"
+-          >
+-            {AE_MERGE_FOR_ME_TAKE_BACK}
+-          </button>
+-        ) : (
++        {!armed && (
+           <>
+             <button
+               type="button"
+@@ -184,6 +204,17 @@ export function AeMergeForMe({
+             </button>
+           </>
+         )}
++        {canTakeBack && (
++          <button
++            type="button"
++            className={OTHER_BTN}
++            disabled={busy}
++            onClick={takeBack}
++            data-testid="ae-merge-take-back"
++          >
++            {AE_MERGE_FOR_ME_TAKE_BACK}
++          </button>
++        )}
+         <button
+           type="button"
+           className={OTHER_BTN}
+@@ -195,7 +226,7 @@ export function AeMergeForMe({
+         <span className="flex-1" />
+         {jump}
+       </div>
+-      {!armed && (
++      {!armed && state !== "checking" && (
+         <p className="mt-1.5 mb-0 text-[12.5px] text-muted-foreground" data-testid="ae-merge-help">
+           {blocked ?? AE_MERGE_FOR_ME_HELP}
+         </p>
+@@ -203,10 +234,16 @@ export function AeMergeForMe({
+       {failure && (
+         <p
+           role="alert"
+-          className="mt-1 mb-0 text-[12.5px] text-red-600 dark:text-red-400"
++          className={cn(
++            "mt-1 mb-0 text-[12.5px]",
++            failure.unsure
++              ? "font-semibold text-amber-700 dark:text-[#e8a23a]"
++              : "text-red-600 dark:text-red-400",
++          )}
+           data-testid="ae-merge-error"
++          data-unsure={failure.unsure || undefined}
+         >
+-          {failure}
++          {failure.text}
+         </p>
+       )}
+     </div>
+diff --git a/web/src/components/composer/AeChatYeses.tsx b/web/src/components/composer/AeChatYeses.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e16433125ba38434f6d84a51e34437073614082e
+--- /dev/null
++++ b/web/src/components/composer/AeChatYeses.tsx
+@@ -0,0 +1,97 @@
++import { useState } from "react";
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
++import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
++import {
++  AE_MERGE_FOR_ME_TAKE_BACK,
++  AE_MERGE_FOR_ME_YESES_TITLE,
++  type AeChatYes,
++  aeMergeYesLine,
++  aeNoteYes,
++  fetchAeChatYeses,
++  takeBackAeMergeYes,
++} from "@/lib/aeMergeForMe";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++
++const yesesKey = (sessionId: string) => ["ae", "chat-yeses", sessionId] as const;
++
++/**
++ * The Git mode menu's Merge for me yeses on this chat's pull requests, each with Take it back.
++ * Read from the store each time the menu opens (it mounts only then), so a yes stays reachable
++ * after the agent completes or removes the merge-wait step that showed it.
++ */
++export function AeChatYeses({ sessionId }: { sessionId: string }) {
++  const client = useQueryClient();
++  const [busy, setBusy] = useState<string | null>(null);
++  const [failure, setFailure] = useState<string | null>(null);
++  const yeses = useQuery({
++    queryKey: yesesKey(sessionId),
++    queryFn: async () => {
++      // The chat's tracked list, shared with the pull request panel's query.
++      const info = await client.fetchQuery({
++        queryKey: ["github-info", sessionId],
++        queryFn: () => fetchPullRequestInfo(sessionId),
++        staleTime: 30_000,
++      });
++      return fetchAeChatYeses((info.prs ?? []).map((pr) => pr.url));
++    },
++    staleTime: 0,
++    refetchOnMount: "always",
++    retry: false,
++  });
++  const list = yeses.data ?? [];
++  if (list.length === 0 && !failure) return null;
++
++  const takeBack = (yes: AeChatYes) => {
++    if (busy) return;
++    setBusy(yes.url);
++    setFailure(null);
++    takeBackAeMergeYes(yes)
++      .then(
++        () => aeNoteYes(yes.url, null),
++        (error: unknown) => setFailure(error instanceof Error ? error.message : String(error)),
++      )
++      .finally(() => {
++        setBusy(null);
++        void client.invalidateQueries({ queryKey: yesesKey(sessionId) });
++        void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++      });
++  };
++
++  return (
++    <div
++      className="mx-0.5 mt-1.5 border-t border-border pt-1.5"
++      data-testid="composer-git-mode-yeses"
++    >
++      <div className="px-2 py-1 text-xs text-muted-foreground">{AE_MERGE_FOR_ME_YESES_TITLE}</div>
++      {list.map((yes) => {
++        const line = aeMergeYesLine(`${yes.repo}#${yes.number}`, yes.head);
++        return (
++          <DropdownMenuItem
++            key={yes.url}
++            disabled={busy !== null}
++            onSelect={(event) => {
++              event.preventDefault();
++              takeBack(yes);
++            }}
++            aria-label={`${AE_MERGE_FOR_ME_TAKE_BACK}: ${line}`}
++            className="items-center gap-2 py-1.5 whitespace-normal"
++            data-testid="composer-git-mode-yes"
++          >
++            <span className="min-w-0 flex-1 text-xs leading-snug">{line}</span>
++            <span className="shrink-0 text-xs font-semibold">{AE_MERGE_FOR_ME_TAKE_BACK}</span>
++          </DropdownMenuItem>
++        );
++      })}
++      {failure && (
++        <p
++          className="px-2 py-1.5 text-xs leading-snug text-destructive"
++          role="alert"
++          data-testid="composer-git-mode-yes-error"
++        >
++          {failure}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/composer/AeGitModeChip.test.tsx b/web/src/components/composer/AeGitModeChip.test.tsx
+index e587cc53c3ecbd2b2388f3d88d06f4799b3d27f7..535cec7317cda010566c36577a051da4bf344426 100644
+--- a/web/src/components/composer/AeGitModeChip.test.tsx
++++ b/web/src/components/composer/AeGitModeChip.test.tsx
+@@ -30,8 +30,37 @@ function json(status: number, body: unknown): Response {
+ 
+ let current: Record<string, unknown> = { mode: "ready", default: false, lead_id: null };
+ let refuse: { status: number; body: unknown } | null = null;
++// The chat's tracked pull requests and the ones the store holds a Merge for me yes on.
++let tracked: string[] = [];
++const yeses = new Map<string, string>();
++const HEAD = "4f2a9c1d0123456789abcdef0123456789abcdef";
++const GITHUB_INFO = `/v1/sessions/${SESSION}/resources/github`;
+ 
+ function route(url: string, init?: RequestInit): Response {
++  if (url === GITHUB_INFO) {
++    return json(200, {
++      object: "session.github.info",
++      available: true,
++      tracking_available: true,
++      prs: tracked.map((pr) => ({
++        url: pr,
++        host: "github.com",
++        repository: pr.split("/").slice(3, 5).join("/"),
++        number: Number(pr.split("/").pop()),
++        relationship: "created",
++      })),
++    });
++  }
++  if (url.startsWith("/v1/ae/git-mode?")) {
++    const pr = new URLSearchParams(url.split("?")[1]).get("pr")!;
++    const head = yeses.get(pr);
++    return json(200, { pr, mode: "ask", owner_yes: !!head, head: head ?? HEAD });
++  }
++  const yesPath = /^\/v1\/ae\/prs\/([^/]+)\/([^/]+)\/(\d+)\/yes$/.exec(url);
++  if (yesPath && init?.method === "DELETE") {
++    yeses.delete(`https://github.com/${yesPath[1]}/${yesPath[2]}/pull/${yesPath[3]}`);
++    return json(200, { taken_back: true });
++  }
+   if (url !== URL) return json(404, {});
+   if (init?.method === "PUT") {
+     if (refuse) return json(refuse.status, refuse.body);
+@@ -77,6 +106,8 @@ describe("AeComposerModeSplit", () => {
+   beforeEach(() => {
+     current = { mode: "ready", default: false, lead_id: null };
+     refuse = null;
++    tracked = [];
++    yeses.clear();
+     mocks.fetch.mockReset();
+     mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
+       Promise.resolve(route(url, init)),
+@@ -252,4 +283,39 @@ describe("AeComposerModeSplit", () => {
+     await screen.findByTestId("composer-git-mode-chip");
+     expect(screen.queryByTestId("perm")).toBeNull();
+   });
++  it("lists a stored yes on the chat's pull requests and takes it back, step row or not", async () => {
++    const pr = "https://github.com/acme/widgets/pull/378";
++    tracked = [pr, "https://github.com/acme/widgets/pull/12"];
++    yeses.set(pr, HEAD);
++    renderSplit();
++    await openMenu();
++    const row = await screen.findByTestId("composer-git-mode-yes");
++    expect(row).toHaveTextContent("Your yes: acme/widgets#378 at 4f2a9c1");
++    expect(row).toHaveTextContent("Take it back");
++    fireEvent.click(row);
++    await waitFor(() =>
++      expect(
++        mocks.fetch.mock.calls.some(([, init]) => (init as RequestInit)?.method === "DELETE"),
++      ).toBe(true),
++    );
++    const [url, init] = mocks.fetch.mock.calls.find(
++      ([, i]) => (i as RequestInit)?.method === "DELETE",
++    ) as [string, RequestInit];
++    expect(url).toBe("/v1/ae/prs/acme/widgets/378/yes");
++    expect(init.credentials).toBe("same-origin");
++    expect(new Headers(init.headers).has("Authorization")).toBe(false);
++    await waitFor(() => expect(screen.queryByTestId("composer-git-mode-yes")).toBeNull());
++  });
++
++  it("asks about at most ten pull requests, and only once the menu opens", async () => {
++    tracked = Array.from({ length: 14 }, (_, i) => `https://github.com/acme/widgets/pull/${i + 1}`);
++    renderSplit();
++    await screen.findByTestId("composer-git-mode-chip");
++    const reads = () =>
++      mocks.fetch.mock.calls.filter(([u]) => String(u).startsWith("/v1/ae/git-mode?")).length;
++    expect(reads()).toBe(0);
++    await openMenu();
++    await waitFor(() => expect(reads()).toBe(10));
++    expect(screen.queryByTestId("composer-git-mode-yes")).toBeNull();
++  });
+ });
+diff --git a/web/src/components/composer/AeGitModeChip.tsx b/web/src/components/composer/AeGitModeChip.tsx
+index e0a5605a1033ee11762aaac8a7baa15cff1027e4..bbbb92e11099ac5af4221382b6fee2284230669c 100644
+--- a/web/src/components/composer/AeGitModeChip.tsx
++++ b/web/src/components/composer/AeGitModeChip.tsx
+@@ -29,6 +29,7 @@ import {
+   type AeGitMode,
+ } from "@/lib/aeGitMode";
+ import { cn } from "@/lib/utils";
++import { AeChatYeses } from "./AeChatYeses";
+ 
+ /** Each mode's icon and its tint, so the closed chip shows the state without words. */
+ const MODE_ICON: Record<AeGitMode, { Icon: LucideIcon; tint: string; menuTint: string }> = {
+@@ -162,6 +163,7 @@ function GitModeHalf({ sessionId }: { sessionId: string }) {
+             {failure}
+           </p>
+         )}
++        <AeChatYeses sessionId={sessionId} />
+         <div
+           className="mx-0.5 mt-1.5 flex gap-1.5 border-t border-border px-1.5 pt-2 pb-0.5 text-xs leading-snug text-muted-foreground"
+           data-testid="composer-git-mode-footer"
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index 9c3d630d1187534cf0f425c63aacf50c00cc5bb6..f74ab91942d5b51bdaebc5dbbd17c097044d923f 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -6,6 +6,7 @@
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { aeGitModeErrorText } from "@/lib/aeGitMode";
++import { parseAePrUrl } from "@/lib/aePrs";
+ 
+ /** The owner's stored yes, as the waiting list reports it. */
+ export interface AeOwnerYes {
+@@ -47,6 +48,18 @@ export const AE_MERGE_FOR_ME_NOT_OPEN = "This pull request is not open, so it ca
+ export const AE_MERGE_FOR_ME_DRAFT = "This pull request is a draft, so it cannot take a yes.";
+ /** How long the button stays off after the head moves, so a press never lands on a new commit unseen. */
+ export const AE_MERGE_FOR_ME_COOL_MS = 4000;
++/** While the head is not read but a yes is known: Take it back still shows. */
++export const AE_MERGE_FOR_ME_CHECKING = "Checking the pull request...";
++/** A press whose answer never arrived: the yes may be stored, and DELETE is safe to repeat. */
++export const AE_MERGE_FOR_ME_UNSURE = "We could not confirm the yes. Take it back to be sure.";
++/** A press waits this long for the server before its outcome counts as unknown. */
++export const AE_MERGE_FOR_ME_TIMEOUT_MS = 20_000;
++/** The Git mode menu's list of yeses this chat can take back, whatever its waiting list shows. */
++export const AE_MERGE_FOR_ME_YESES_TITLE = "Your Merge for me yeses";
++/** How many of the chat's tracked pull requests the menu asks about, most recently seen first. */
++export const AE_MERGE_FOR_ME_YESES_CAP = 10;
++export const aeMergeYesLine = (ref: string, head: string | null) =>
++  `Your yes: ${ref}${head ? ` at ${aeShortSha(head)}` : ""}`;
+ 
+ const SHA = /^[0-9a-f]{40}$/;
+ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+@@ -123,22 +136,44 @@ export function aeMergeFacts(pr: AeMergePr): {
+ // The head each pull request's yes was last seen at in this tab. The server drops a yes whose
+ // head moved, so this is how the card can still say a new commit cancelled it.
+ const seenYes = new Map<string, string>();
++// Presses whose answer was lost: a yes may be stored, so Take it back stays offered.
++const unsureYes = new Set<string>();
+ 
+ /** Note the yes the card shows (or forget it, after Take it back). */
+ export function aeNoteYes(url: string, head: string | null): void {
++  unsureYes.delete(url);
+   if (head) seenYes.set(url, head);
+   else seenYes.delete(url);
+ }
+ 
++/** Note a press whose outcome is unknown. */
++export const aeNoteUnsureYes = (url: string) => void unsureYes.add(url);
++
++/** True when Take it back has something to take: a stored, seen or possible yes. */
++export const aeMayHaveYes = (pr: AeMergePr, local: AeOwnerYes | null = null) =>
++  !!(pr.yes ?? local) || seenYes.has(pr.url) || unsureYes.has(pr.url);
++
+ /** Forget every noted yes (tests). */
+-export const aeResetSeenYes = () => seenYes.clear();
++export const aeResetSeenYes = () => {
++  seenYes.clear();
++  unsureYes.clear();
++};
+ 
+-export type AeMergeForMeState = "idle" | "armed" | "moved";
++export type AeMergeForMeState = "idle" | "armed" | "moved" | "checking";
+ 
+-/** Armed while the yes names the head now; moved when a yes was given for an older head. */
+-export function aeMergeForMeState(pr: AeMergePr): AeMergeForMeState {
+-  if (pr.yes && pr.head && pr.yes.head === pr.head) return "armed";
+-  const said = pr.yes?.head ?? seenYes.get(pr.url) ?? null;
++/**
++ * Armed while the yes names the head now; moved only when the head is read and differs from a
++ * yes given before; checking while a yes is known and the head is not read. `local` is the yes
++ * this tab's press stored, until the waiting list reports it.
++ */
++export function aeMergeForMeState(
++  pr: AeMergePr,
++  local: AeOwnerYes | null = null,
++): AeMergeForMeState {
++  const yes = pr.yes ?? local;
++  const said = yes?.head ?? seenYes.get(pr.url) ?? null;
++  if (pr.head === null) return said !== null ? "checking" : "idle";
++  if (yes && yes.head === pr.head) return "armed";
+   return said !== null && said !== pr.head ? "moved" : "idle";
+ }
+ 
+@@ -165,49 +200,135 @@ export function aeArmedText(pr: AeMergePr, clock: string): { title: string; body
+ export const aeMergeForMeAria = (pr: AeMergePr) =>
+   `${AE_MERGE_FOR_ME_LABEL}: ${aeMergeRef(pr)} at commit ${pr.head ? aeShortSha(pr.head) : "unknown"}`;
+ 
+-const yesPath = (pr: AeMergePr) => {
++/** The pull request a yes is about: `owner/repo` and its number. */
++export type AeYesTarget = Pick<AeMergePr, "repo" | "number">;
++
++const yesPath = (pr: AeYesTarget) => {
+   const [owner, repo] = pr.repo.split("/");
+   return `/v1/ae/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${pr.number}/yes`;
+ };
+ 
+-const NETWORK = {
+-  say: "Could not reach the server, so no yes was recorded. Check the connection and try again.",
+-  take: "Could not reach the server, so the yes was not taken back. Check the connection and try again.",
+-} as const;
++/** A failed call; `unsure` when the answer was lost, so a yes may have been stored. */
++export class AeMergeYesError extends Error {
++  readonly unsure: boolean;
++  constructor(message: string, unsure = false) {
++    super(message);
++    this.unsure = unsure;
++  }
++}
++
++const TAKE_NETWORK =
++  "Could not reach the server, so the yes was not taken back. Check the connection and try again.";
+ 
+-async function send(pr: AeMergePr, what: keyof typeof NETWORK, init: RequestInit) {
++async function send(
++  pr: AeYesTarget,
++  what: "say" | "take",
++  init: RequestInit,
++  timeoutMs?: number,
++): Promise<Response> {
++  const lost = () =>
++    what === "say"
++      ? new AeMergeYesError(AE_MERGE_FOR_ME_UNSURE, true)
++      : new AeMergeYesError(TAKE_NETWORK);
++  const abort = timeoutMs ? new AbortController() : null;
++  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : null;
+   let res: Response;
+   try {
+     // The browser's own session cookie; both routes refuse a bearer token.
+-    res = await authenticatedFetch(yesPath(pr), { ...init, credentials: "same-origin" });
++    res = await authenticatedFetch(yesPath(pr), {
++      ...init,
++      credentials: "same-origin",
++      ...(abort ? { signal: abort.signal } : {}),
++    });
+   } catch {
+-    throw new Error(NETWORK[what]);
++    throw lost();
++  } finally {
++    if (timer) clearTimeout(timer);
+   }
++  // Only a refusal (4xx) says nothing was stored; a 5xx may come after the store wrote.
++  if (!res.ok && what === "say" && res.status >= 500) throw lost();
+   if (!res.ok) {
+     const text = await aeGitModeErrorText(res, "change");
+-    throw new Error(
++    throw new AeMergeYesError(
+       text.startsWith("Changing the Git mode failed")
+         ? `${what === "say" ? AE_MERGE_FOR_ME_LABEL : AE_MERGE_FOR_ME_TAKE_BACK} failed (${res.status}). Reload the page and try again.`
+         : text,
+     );
+   }
++  return res;
+ }
+ 
+-/** `POST .../yes` for exactly the head the card shows. Throws the server's sentence. */
++/**
++ * `POST .../yes` for exactly the head the card shows; resolves to the yes the server stored.
++ * Throws the server's sentence, or an unsure error when the answer was lost.
++ */
+ export async function sayAeMergeYes(
+   pr: AeMergePr,
+   sha: string,
+   sessionId: string,
+   coversLook = false,
+-): Promise<void> {
+-  await send(pr, "say", {
+-    method: "POST",
+-    headers: { "Content-Type": "application/json" },
+-    body: JSON.stringify({ sha, session_id: sessionId, covers_look: coversLook }),
+-  });
++): Promise<AeOwnerYes> {
++  const res = await send(
++    pr,
++    "say",
++    {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ sha, session_id: sessionId, covers_look: coversLook }),
++    },
++    AE_MERGE_FOR_ME_TIMEOUT_MS,
++  );
++  let body: unknown = null;
++  try {
++    body = await res.json();
++  } catch {
++    // An ok with no readable body still stored the yes; fall back to the press itself.
++  }
++  const row = (body ?? {}) as Record<string, unknown>;
++  return (
++    yesOf({ at: row.at, head: row.sha, covers_look: row.covers_look }) ?? {
++      at: Date.now() / 1000,
++      head: sha,
++      coversLook,
++    }
++  );
+ }
+ 
+ /** `DELETE .../yes`: safe to repeat; works while GitHub is down. Throws the server's sentence. */
+-export async function takeBackAeMergeYes(pr: AeMergePr): Promise<void> {
++export async function takeBackAeMergeYes(pr: AeYesTarget): Promise<void> {
+   await send(pr, "take", { method: "DELETE" });
+ }
++
++/** A yes the gate's read reports for one of the chat's pull requests. */
++export interface AeChatYes extends AeYesTarget {
++  url: string;
++  /** The head the yes names (GitHub's head now, since the read checks they match). */
++  head: string | null;
++}
++
++/** `GET /v1/ae/git-mode?pr=`: the yes on one pull request, or null when it has none. */
++async function readYes(url: string): Promise<AeChatYes | null> {
++  const ref = parseAePrUrl(url);
++  if (!ref) return null;
++  const res = await authenticatedFetch(`/v1/ae/git-mode?${new URLSearchParams({ pr: url })}`, {
++    credentials: "same-origin",
++  });
++  if (!res.ok) return null;
++  const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
++  if (body?.owner_yes !== true) return null;
++  const head = typeof body.head === "string" && SHA.test(body.head) ? body.head : null;
++  return { url, repo: ref.repo, number: ref.number, head };
++}
++
++/**
++ * The yeses on the chat's tracked pull requests (the first AE_MERGE_FOR_ME_YESES_CAP, which the
++ * server lists most recently seen first), read from the store, so an agent that removes its
++ * merge-wait step cannot hide one. A pull request that cannot be read is left out.
++ */
++export async function fetchAeChatYeses(urls: readonly string[]): Promise<AeChatYes[]> {
++  const unique = [...new Set(urls.filter((url) => parseAePrUrl(url) !== null))];
++  const read = await Promise.all(
++    unique.slice(0, AE_MERGE_FOR_ME_YESES_CAP).map((url) => readYes(url).catch(() => null)),
++  );
++  return read.filter((yes): yes is AeChatYes => yes !== null);
++}

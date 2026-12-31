@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:36:56 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0744: count only an
+ active, visible pane and re-read it before each attach
+
+---
+ .../BrowserPane/BrowserPane.test.tsx          |  21 +++
+ .../components/BrowserPane/BrowserPane.tsx    |   1 +
+ web/src/hooks/useBrowserAgentRelay.test.tsx   |   2 +
+ web/src/lib/aeBrowserRevealAgentTab.test.ts   | 169 +++++++++++++++++-
+ web/src/lib/aeBrowserRevealAgentTab.ts        |  57 ++++--
+ 5 files changed, 229 insertions(+), 21 deletions(-)
+
+diff --git a/web/src/components/BrowserPane/BrowserPane.test.tsx b/web/src/components/BrowserPane/BrowserPane.test.tsx
+index 92a9a348f0c811a575dfde2b2bb4221d75bdfba3..22d4ea77735ec38318fa9dc675d68be44e9b9aae 100644
+--- a/web/src/components/BrowserPane/BrowserPane.test.tsx
++++ b/web/src/components/BrowserPane/BrowserPane.test.tsx
+@@ -127,6 +127,27 @@ describe("BrowserPane cold-start (no view yet)", () => {
+     expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+   });
+ 
++  it("marks the pane active only while it is active and has a view", async () => {
++    installBridge({
++      browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
++    });
++    const { container, rerender } = render(<BrowserPane conversationId="conv_mark" active />);
++    const pane = () => container.querySelector("[data-browser-pane-conversation]");
++    await waitFor(() => expect(pane()?.getAttribute("data-browser-pane-active")).toBe("true"));
++    rerender(<BrowserPane conversationId="conv_mark" active={false} />);
++    await waitFor(() => expect(pane()?.hasAttribute("data-browser-pane-active")).toBe(false));
++  });
++
++  it("does not mark a pane that has no view", async () => {
++    const { container } = render(<BrowserPane conversationId="conv_none" active />);
++    await screen.findByRole("textbox", { name: "Address bar" });
++    expect(
++      container
++        .querySelector("[data-browser-pane-conversation]")
++        ?.hasAttribute("data-browser-pane-active"),
++    ).toBe(false);
++  });
++
+   it("reports native view-cap failures instead of silently leaving a blank tab", async () => {
+     installBridge({
+       browserOpenOrNavigate: vi
+diff --git a/web/src/components/BrowserPane/BrowserPane.tsx b/web/src/components/BrowserPane/BrowserPane.tsx
+index 28ebc34843ba1bf49cc81c44112db7838b725c3f..aedcc236e04317d3f221b520645c4c50ff7baad2 100644
+--- a/web/src/components/BrowserPane/BrowserPane.tsx
++++ b/web/src/components/BrowserPane/BrowserPane.tsx
+@@ -408,6 +408,7 @@ export function BrowserPane({
+     <div
+       className={cn("flex min-h-0 min-w-0 flex-col", className)}
+       data-browser-pane-conversation={conversationId}
++      data-browser-pane-active={active && hasView ? "true" : undefined}
+     >
+       <div className="flex shrink-0 items-center gap-1 border-border border-b bg-card px-2 py-1.5">
+         <button
+diff --git a/web/src/hooks/useBrowserAgentRelay.test.tsx b/web/src/hooks/useBrowserAgentRelay.test.tsx
+index cdc74386dad2d87f4f7b701b31a3441329b0b4c6..ddffe593832888b00c27b5e8ffb7e3ed868db129 100644
+--- a/web/src/hooks/useBrowserAgentRelay.test.tsx
++++ b/web/src/hooks/useBrowserAgentRelay.test.tsx
+@@ -35,6 +35,8 @@ const CONV = "conv_relay";
+ const mountPane = (id = CONV) => {
+   const el = document.createElement("div");
+   el.setAttribute("data-browser-pane-conversation", id);
++  el.setAttribute("data-browser-pane-active", "true");
++  el.getClientRects = () => [{ width: 10, height: 10 }] as unknown as DOMRectList;
+   document.body.appendChild(el);
+   return () => el.remove();
+ };
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+index 13c5c462a41bd19d6a516e84d180ce60855108bc..72a0884d49e2a4801a69b161119cda65dfad3e21 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.test.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -19,10 +19,16 @@ const viewing = (id: string | null = "c1", alive = () => true) => ({ mounted: ()
+ const mountPane = (id = "c1") => {
+   const el = document.createElement("div");
+   el.setAttribute("data-browser-pane-conversation", id);
++  el.setAttribute("data-browser-pane-active", "true");
++  el.getClientRects = () => [{ width: 10, height: 10 }] as unknown as DOMRectList;
+   document.body.appendChild(el);
++  return el;
+ };
+ /** setActive calls after the pre-capture attach (the first call when a pane is mounted). */
+-const recoveryCalls = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls.slice(1);
++const recoveryCalls = (fn: { mock: { calls: unknown[][] } }, initial = true) => {
++  if (initial) expect(fn.mock.calls[0]).toEqual(["c1"]);
++  return initial ? fn.mock.calls.slice(1) : fn.mock.calls;
++};
+ const showOther = () =>
+   writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
+ 
+@@ -222,9 +228,9 @@ describe("aeCaptureAgentTab", () => {
+     });
+ 
+     it.each([
+-      ["a chat that is off screen", "c2", "c1"],
+-      ["another chat attached", "c1", "c2"],
+-    ])("never re-attaches for %s", async (_label, mounted, attached) => {
++      ["a chat that is off screen", "c2", "c1", false],
++      ["another chat attached", "c1", "c2", true],
++    ])("never re-attaches for %s", async (_label, mounted, attached, initial) => {
+       trackAttached(attached);
+       const setActive = vi.fn();
+       const r = await aeCaptureAgentTab(
+@@ -234,7 +240,7 @@ describe("aeCaptureAgentTab", () => {
+         AGENT,
+         { browserSetActive: setActive },
+       );
+-      expect(recoveryCalls(setActive)).toEqual([]);
++      expect(recoveryCalls(setActive, initial)).toEqual([]);
+       expect(r.error).toContain("reattach=skipped");
+     });
+ 
+@@ -534,4 +540,157 @@ describe("aeCaptureAgentTab", () => {
+       expect(r.error).toContain("pane=same set=skipped mounted=same]");
+     });
+   });
++  describe("pane ownership read fresh (fix round 1)", () => {
++    const calls = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls;
++    const agentShown = () =>
++      writeSessionWorkspaceState("c1", { openBrowsers: [AGENT], selectedBrowserId: AGENT });
++    const track = () => {
++      let fire: ((p: { conversationId: string | null }) => void) | undefined;
++      aeTrackBrowserHostActive({
++        onBrowserHostActiveChanged: (cb) => {
++          fire = cb;
++          return () => {};
++        },
++      });
++      return (id: string | null) => fire?.({ conversationId: id });
++    };
++
++    it.each([
++      ["an inactive pane", (el: HTMLElement) => el.removeAttribute("data-browser-pane-active")],
++      [
++        "a zero-size pane",
++        (el: HTMLElement) => {
++          el.getClientRects = () => [] as unknown as DOMRectList;
++        },
++      ],
++      [
++        "a pane in a closed rail",
++        (el: HTMLElement) => {
++          const rail = document.createElement("div");
++          rail.setAttribute("data-state", "closed");
++          document.body.appendChild(rail);
++          rail.appendChild(el);
++        },
++      ],
++      [
++        "an aria-hidden pane",
++        (el: HTMLElement) => {
++          const rail = document.createElement("div");
++          rail.setAttribute("aria-hidden", "true");
++          document.body.appendChild(rail);
++          rail.appendChild(el);
++        },
++      ],
++    ])("%s never attaches and fails fast", async (_l, hide) => {
++      hide(mountPane());
++      agentShown();
++      const setActive = vi.fn().mockResolvedValue({ ok: true });
++      const capture = vi.fn().mockResolvedValue(blank);
++      const r = await aeCaptureAgentTab(capture, "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(setActive).not.toHaveBeenCalled();
++      expect(capture).toHaveBeenCalledTimes(1);
++      expect(r.error).toContain("pane=none set=skipped");
++    });
++
++    it("a hidden matching marker never wins over a visible pane of another chat", async () => {
++      mountPane("c1").removeAttribute("data-browser-pane-active");
++      mountPane("c9");
++      const setActive = vi.fn().mockResolvedValue({ ok: true });
++      const r = await aeCaptureAgentTab(vi.fn().mockResolvedValue(blank), "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(setActive).not.toHaveBeenCalled();
++      expect(r.error).toContain("pane=other set=skipped");
++    });
++
++    it("stops recovery attaches when the pane is removed during the first capture", async () => {
++      const el = mountPane();
++      agentShown();
++      const setActive = vi.fn().mockResolvedValue({ ok: true });
++      const capture = vi.fn(async () => {
++        el.remove();
++        return blank;
++      });
++      const r = await aeCaptureAgentTab(capture, "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(calls(setActive)).toEqual([["c1"]]);
++      expect(capture).toHaveBeenCalledTimes(1);
++      expect(r.error).toContain("not shown in any Browser pane");
++      expect(r.error).toContain("pane=none set=ok");
++    });
++
++    it("goes the attach and retry path when the pane appears during the first capture", async () => {
++      const setActive = vi.fn().mockResolvedValue({ ok: true });
++      const capture = vi.fn(async () => {
++        if (!document.querySelector("[data-browser-pane-conversation]")) mountPane();
++        return blank;
++      });
++      const r = await aeCaptureAgentTab(capture, "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(capture.mock.calls.length).toBeGreaterThan(1);
++      expect(calls(setActive)).toEqual([["c1"]]);
++      expect(r.error).not.toContain("not shown in any Browser pane");
++      expect(r.error).toContain("reattach=blank pane=same set=skipped");
++    });
++
++    it("detaches when ownership is lost after the pre-capture attach and this chat is attached", async () => {
++      const fire = track();
++      const el = mountPane();
++      agentShown();
++      const setActive = vi.fn(async (id: string | null) => {
++        if (id === "c1") {
++          fire("c1");
++          el.remove();
++        }
++        return { ok: true };
++      });
++      const r = await aeCaptureAgentTab(vi.fn().mockResolvedValue(blank), "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(calls(setActive)).toEqual([["c1"], [null]]);
++      expect(r.error).toContain("pane=none");
++    });
++
++    it("does not detach when ownership is lost but another chat is attached", async () => {
++      const fire = track();
++      const el = mountPane();
++      agentShown();
++      const setActive = vi.fn(async (id: string | null) => {
++        if (id === "c1") {
++          fire("c2");
++          el.remove();
++        }
++        return { ok: true };
++      });
++      await aeCaptureAgentTab(vi.fn().mockResolvedValue(blank), "c1", viewing(), AGENT, {
++        browserSetActive: setActive,
++      });
++      expect(calls(setActive)).toEqual([["c1"]]);
++    });
++
++    it("direct recovery attach does not run once the budget is spent", async () => {
++      vi.useFakeTimers();
++      try {
++        mountPane();
++        const setActive = vi.fn().mockResolvedValue({ ok: true });
++        const capture = vi.fn(async () => {
++          vi.setSystemTime(Date.now() + AE_CAPTURE_BUDGET_MS + 1);
++          return blank;
++        });
++        const pending = aeCaptureAgentTab(capture, "c1", viewing(), AGENT, {
++          browserSetActive: setActive,
++        });
++        await vi.advanceTimersByTimeAsync(3000);
++        const r = await pending;
++        expect(calls(setActive)).toEqual([["c1"]]);
++        expect(r.error).toContain("reattach=skipped");
++      } finally {
++        vi.useRealTimers();
++      }
++    });
++  });
+ });
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+index 817b7c1ee888b12a320e26b4cc37e010761d5cb7..3cbc503cf8c582a0d401fe62ab05c43a6430f935 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -123,12 +123,20 @@ export const AE_NO_PANE_ERROR =
+ 
+ type AeRel = "same" | "other" | "none";
+ 
+-/** Which chat the Browser pane in this window shows, against the action's chat. */
++/** Which chat the visible, active Browser pane in this window shows, against the action's
++ *  chat. A pane whose rail is closed stays mounted but inactive, zero-sized or inside a
++ *  closed or aria-hidden container; it never counts, so it can neither win over a visible
++ *  pane of another chat nor let an attach paint a view over the wrong chat. */
+ function aePaneRel(id: string): AeRel {
+   if (typeof document === "undefined") return "none";
+-  const marks = Array.from(document.querySelectorAll("[data-browser-pane-conversation]")).map(
+-    (el) => el.getAttribute("data-browser-pane-conversation"),
+-  );
++  const marks = Array.from(
++    document.querySelectorAll('[data-browser-pane-conversation][data-browser-pane-active="true"]'),
++  )
++    .filter(
++      (el) =>
++        el.getClientRects().length > 0 && !el.closest('[aria-hidden="true"],[data-state="closed"]'),
++    )
++    .map((el) => el.getAttribute("data-browser-pane-conversation"));
+   if (marks.length === 0) return "none";
+   return marks.includes(id) ? "same" : "other";
+ }
+@@ -175,16 +183,17 @@ export async function aeCaptureAgentTab(
+     const m = view.mounted();
+     return m == null ? "none" : m === sourceConversationId ? "same" : "other";
+   };
++  // Read fresh before every bridge call: the chat on screen, its pane and its tab can change.
++  const ownsPane = () =>
++    view.alive() &&
++    mountedRel() === "same" &&
++    aePaneRel(sourceConversationId) === "same" &&
++    !aePaneShowsOtherTab(sourceConversationId, agentTabId);
+   const revealed = await reveal();
+   if (!view.alive()) return stopped;
+   // Attach before capture: only for this chat's own pane with the agent tab selected.
+   let set = "skipped";
+-  if (
+-    typeof bridge?.browserSetActive === "function" &&
+-    mountedRel() === "same" &&
+-    aePaneRel(sourceConversationId) === "same" &&
+-    !aePaneShowsOtherTab(sourceConversationId, agentTabId)
+-  ) {
++  if (typeof bridge?.browserSetActive === "function" && ownsPane()) {
+     try {
+       const r = (await bridge.browserSetActive(sourceConversationId)) as
+         { ok?: boolean } | undefined;
+@@ -195,11 +204,20 @@ export async function aeCaptureAgentTab(
+     await nextFrame();
+     await nextFrame();
+     if (!view.alive()) return stopped;
++    // Ownership lost while attaching: do not leave this chat's view painted over another pane.
++    if (!ownsPane() && lastHostActive?.id === sourceConversationId) {
++      try {
++        await bridge.browserSetActive(null);
++      } catch {
++        /* nothing more to do */
++      }
++    }
+   }
+-  const ctx = { set, pane: aePaneRel(sourceConversationId), mounted: mountedRel() };
++  const ctx = { set, mounted: mountedRel() };
+   let result = await attempt();
+   if (usable(result)) return result;
+-  if (ctx.pane !== "same" && isBlankOk(result)) {
++  // Read the pane again: the user may have opened or closed it during the capture.
++  if (aePaneRel(sourceConversationId) !== "same" && isBlankOk(result)) {
+     // No pane here shows this chat's view: retries and a re-attach cannot help.
+     const outcome = await aeDiagnoseBlank(
+       capture,
+@@ -271,7 +289,7 @@ async function aeDiagnoseBlank(
+   attempts: number,
+   last: AeCaptureResult,
+   deadlineAt: number,
+-  ctx: { set: string; pane: AeRel; mounted: AeRel },
++  ctx: { set: string; mounted: AeRel },
+   recover: boolean,
+ ): Promise<{ good?: AeCaptureResult; diag: string }> {
+   let hasView = "n/a";
+@@ -295,7 +313,10 @@ async function aeDiagnoseBlank(
+           : "other";
+   const attached = attachedNow();
+   const onScreen = () =>
+-    view.alive() && view.mounted() === id && !aePaneShowsOtherTab(id, agentTabId);
++    view.alive() &&
++    view.mounted() === id &&
++    !aePaneShowsOtherTab(id, agentTabId) &&
++    aePaneRel(id) === "same";
+   // Before the detach the chat's own view must be the attached one; after it, the
+   // pane may only be empty or already ours (another chat's attach means we lost).
+   // The budget never blocks the attach: a detached view would leave the pane empty.
+@@ -346,7 +367,11 @@ async function aeDiagnoseBlank(
+       }
+       if (!detached) reattach = "failed";
+       else if (canAttach()) await attachAndCapture();
+-    } else if (ctx.pane === "same" && (attached === "n/a" || attached === "none") && canAttach()) {
++    } else if (
++      Date.now() < deadlineAt &&
++      (attached === "n/a" || attached === "none") &&
++      canAttach()
++    ) {
+       // Nothing is attached (or unknown): attach directly, no detach first.
+       await attachAndCapture();
+     }
+@@ -356,7 +381,7 @@ async function aeDiagnoseBlank(
+       ? "visible"
+       : "hidden";
+   const focus = typeof document !== "undefined" && document.hasFocus() ? "yes" : "no";
+-  const diag = `[diag attempts=${attempts} len=${len} attached=${attached} hasView=${hasView} url=${url} vis=${vis} focus=${focus} reattach=${reattach} pane=${ctx.pane} set=${ctx.set} mounted=${ctx.mounted}]`;
++  const diag = `[diag attempts=${attempts} len=${len} attached=${attached} hasView=${hasView} url=${url} vis=${vis} focus=${focus} reattach=${reattach} pane=${aePaneRel(id)} set=${ctx.set} mounted=${ctx.mounted}]`;
+   if (good) console.info("browser screenshot recovered after re-attach", diag);
+   return { good, diag };
+ }

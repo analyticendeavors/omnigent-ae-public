@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:50:50 -0800
+Subject: [PATCH] [ae-patch] Name scheduled tasks apart: one name per owner on
+ create and rename, and the check-in rail matches labelled names
+
+---
+ .../server/routes/scheduled_task_names.py     | 42 +++++++++
+ omnigent/server/routes/scheduled_tasks.py     |  7 ++
+ .../test_scheduled_tasks_routes.py            | 85 ++++++++++++++++++-
+ web/src/lib/aeRailScheduled.test.ts           | 17 ++++
+ web/src/lib/aeRailScheduled.ts                |  7 +-
+ web/src/lib/aeSessionActivity.test.ts         |  6 ++
+ 6 files changed, 160 insertions(+), 4 deletions(-)
+ create mode 100644 omnigent/server/routes/scheduled_task_names.py
+
+diff --git a/omnigent/server/routes/scheduled_task_names.py b/omnigent/server/routes/scheduled_task_names.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6d078deb9d245485338aeadacd31d3f2f153de6
+--- /dev/null
++++ b/omnigent/server/routes/scheduled_task_names.py
+@@ -0,0 +1,42 @@
++"""One owner, one name: the duplicate check behind the scheduled-task create and rename routes.
++
++Two rows with one name look identical in the Automations list (2026-12-11), so a create or a
++rename that would repeat a name the same owner already has answers 409 and names the clash.
++Names compare trimmed and case-insensitively. Rows that already share a name are left alone:
++the check runs only when a name is being set.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++
++from omnigent.errors import ErrorCode, OmnigentError
++
++
++def name_key(name: str) -> str:
++    """The form two names compare in: trimmed, case-folded."""
++    return name.strip().casefold()
++
++
++def refuse_duplicate_name(
++    name: str,
++    owned_tasks: Iterable[object],
++    *,
++    exclude_id: str | None = None,
++) -> None:
++    """Raise a 409 when one of *owned_tasks* (the caller's own rows) already has *name*.
++
++    :param exclude_id: A task's own id on a rename, so it never clashes with itself.
++    :raises OmnigentError: ``CONFLICT``, naming the clashing task's id.
++    """
++    key = name_key(name)
++    for task in owned_tasks:
++        task_id = getattr(task, "id", None)
++        if task_id == exclude_id:
++            continue
++        if name_key(str(getattr(task, "name", ""))) == key:
++            raise OmnigentError(
++                f"A scheduled task named '{name.strip()}' already exists "
++                f"(id {task_id}); pick a different name.",
++                code=ErrorCode.CONFLICT,
++            )
+diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
+index 0f911ec2bff4b5dcc716528e22ad1a334f92e1be..04809d90a7e33aaa471410ab768e371032a70341 100644
+--- a/omnigent/server/routes/scheduled_tasks.py
++++ b/omnigent/server/routes/scheduled_tasks.py
+@@ -29,6 +29,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+ from omnigent.server.bundles import agent_for_user
+ from omnigent.server.routes._auth_helpers import require_user
+ from omnigent.server.routes._host_launch import resolve_host_owner
++from omnigent.server.routes.scheduled_task_names import refuse_duplicate_name
+ from omnigent.server.routes._session_create_validation import (
+     validate_existing_host_workspace,
+     validate_permission_mode_agent_support,
+@@ -376,6 +377,9 @@ def create_scheduled_tasks_router(
+             or task.account_generation == account_generation(owner or RESERVED_USER_LOCAL)
+         )
+ 
++    def _owned_tasks(owner: str | None) -> list[ScheduledTask]:
++        return [t for t in store.list(owner_user_id=owner) if _owns_task(t, owner)]
++
+     def _require_owned(scheduled_task_id: str, owner: str | None) -> ScheduledTask:
+         """Load a task the caller owns, or raise 404.
+ 
+@@ -423,6 +427,7 @@ def create_scheduled_tasks_router(
+             execution_target=body.execution_target,
+         )
+         owner_id = None if owner == RESERVED_USER_LOCAL else owner
++        refuse_duplicate_name(body.name, _owned_tasks(owner_id))
+         if "project_id" in body.model_fields_set:
+             project_id = _owned_project_id(body.project_id, owner_id)
+         else:
+@@ -631,6 +636,8 @@ def create_scheduled_tasks_router(
+         if body.timezone is not None:
+             _validate_timezone_or_400(body.timezone)
+         fields = body.model_dump(exclude_unset=True)
++        if body.name is not None and body.name.strip() != existing.name.strip():
++            refuse_duplicate_name(body.name, _owned_tasks(owner_id), exclude_id=existing.id)
+         keep_runs_set = "keep_runs" in fields
+         keep_runs = fields.pop("keep_runs", None)
+         project_set = "project_id" in fields
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index d929f018c44b1eed88ed386f75e462a07914a6a9..74fecfa9171eba8c2b7c3d2ecad6b08a1bced36d 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -1893,11 +1893,15 @@ async def test_default_project_applies_only_when_create_omits_one(
+     )
+     assert omitted.json()["project_id"] == default_id
+     explicit = await auth_client.post(
+-        "/v1/scheduled-tasks", json=_create_body(project_id=other_id), headers=_headers()
++        "/v1/scheduled-tasks",
++        json=_create_body(name="explicit project", project_id=other_id),
++        headers=_headers(),
+     )
+     assert explicit.json()["project_id"] == other_id
+     unfiled = await auth_client.post(
+-        "/v1/scheduled-tasks", json=_create_body(project_id=None), headers=_headers()
++        "/v1/scheduled-tasks",
++        json=_create_body(name="unfiled", project_id=None),
++        headers=_headers(),
+     )
+     assert unfiled.json()["project_id"] is None
+ 
+@@ -2018,3 +2022,80 @@ async def test_claude_account_check_never_probes_a_host_the_caller_does_not_own(
+     )
+     assert denied.status_code == 403, denied.text
+     assert probed == []
++
++
++async def _post(client: httpx.AsyncClient, email: str = "alice@example.com", **over: object):
++    return await client.post(
++        "/v1/scheduled-tasks", json=_create_body(**over), headers=_headers(email)
++    )
++
++
++async def test_create_refuses_a_name_the_owner_already_has(
++    auth_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    _make_user(db_uri)
++    first = await _post(auth_client, name="Morning brief")
++    assert first.status_code == 200, first.text
++    for clash in ("Morning brief", "  morning BRIEF  "):
++        resp = await _post(auth_client, name=clash)
++        assert resp.status_code == 409, resp.text
++        assert "A scheduled task named 'Morning brief'" in resp.text or "named" in resp.text
++        assert first.json()["id"] in resp.text
++        assert "pick a different name" in resp.text
++
++
++async def test_two_owners_may_share_a_name(auth_client: httpx.AsyncClient, db_uri: str) -> None:
++    _make_user(db_uri, email="alice@example.com")
++    _make_user(db_uri, email="bob@example.com")
++    assert (await _post(auth_client, name="Shared")).status_code == 200
++    body = _create_body(name="Shared")
++    del body["workspace"], body["host_id"]
++    resp = await auth_client.post(
++        "/v1/scheduled-tasks", json=body, headers=_headers("bob@example.com")
++    )
++    assert resp.status_code == 200, resp.text
++
++
++async def test_rename_into_a_clash_is_refused_and_other_edits_pass(
++    auth_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    _make_user(db_uri)
++    a = (await _post(auth_client, name="Alpha")).json()
++    b = (await _post(auth_client, name="Beta")).json()
++    clash = await auth_client.patch(
++        f"/v1/scheduled-tasks/{b['id']}", json={"name": " alpha "}, headers=_headers()
++    )
++    assert clash.status_code == 409, clash.text
++    assert a["id"] in clash.text
++    # A rename to its own name (case change) and to a free name both pass.
++    same = await auth_client.patch(
++        f"/v1/scheduled-tasks/{b['id']}", json={"name": "BETA"}, headers=_headers()
++    )
++    assert same.status_code == 200, same.text
++    free = await auth_client.patch(
++        f"/v1/scheduled-tasks/{b['id']}", json={"name": "Gamma"}, headers=_headers()
++    )
++    assert free.status_code == 200, free.text
++
++
++async def test_an_existing_duplicate_can_change_other_fields(
++    auth_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    _make_user(db_uri)
++    a = (await _post(auth_client, name="Twin")).json()
++    # A duplicate row made before the rule: written straight to the store.
++    store = SqlAlchemyScheduledTaskStore(db_uri)
++    dup = store.create(
++        scheduled_task_id="d" * 32,
++        name="Twin",
++        prompt="p",
++        rrule=_VALID_RRULE,
++        user_id="alice@example.com",
++        agent_id=a["agent_id"],
++        timezone="America/Los_Angeles",
++    )
++    for body in ({"prompt": "new prompt"}, {"name": "Twin", "prompt": "again"}):
++        resp = await auth_client.patch(
++            f"/v1/scheduled-tasks/{dup.id}", json=body, headers=_headers()
++        )
++        assert resp.status_code == 200, resp.text
+diff --git a/web/src/lib/aeRailScheduled.test.ts b/web/src/lib/aeRailScheduled.test.ts
+index bd221844f3bbbc6d3137ede3460d19980ca72224..a796949d1e7e663103180bb88f46460b1a55b00e 100644
+--- a/web/src/lib/aeRailScheduled.test.ts
++++ b/web/src/lib/aeRailScheduled.test.ts
+@@ -9,6 +9,7 @@ import {
+   beforeClosingLine,
+   createdScheduleIds,
+   formatNextRun,
++  isAeCheckin,
+   parseAeRrule,
+   scheduleTitle,
+   scheduleWhen,
+@@ -120,6 +121,22 @@ describe("schedulesForSession", () => {
+   });
+ });
+ 
++describe("isAeCheckin", () => {
++  it("matches the bare name and `name: label`, nothing that only starts with it", () => {
++    expect(isAeCheckin({ name: AE_CHECKIN_NAME })).toBe(true);
++    expect(isAeCheckin({ name: `${AE_CHECKIN_NAME}: Fix the build` })).toBe(true);
++    expect(isAeCheckin({ name: `${AE_CHECKIN_NAME}X` })).toBe(false);
++    expect(isAeCheckin({ name: `${AE_CHECKIN_NAME}2` })).toBe(false);
++    expect(isAeCheckin({ name: "Recheck CI" })).toBe(false);
++  });
++
++  it("titles a labelled check-in by its rule", () => {
++    expect(
++      scheduleTitle({ name: `${AE_CHECKIN_NAME}: Fix the build`, rrule: "FREQ=HOURLY;INTERVAL=2" }),
++    ).toBe("Check-in every 2 hours");
++  });
++});
++
+ describe("parseAeRrule", () => {
+   it("reads FREQ, INTERVAL, COUNT and UNTIL", () => {
+     const rule = parseAeRrule("FREQ=HOURLY;INTERVAL=2;UNTIL=20261021T065959Z");
+diff --git a/web/src/lib/aeRailScheduled.ts b/web/src/lib/aeRailScheduled.ts
+index 6c67e497590a5baacca7ec60ed12850d75ff6b6e..bb8d84883d7d134bdf5c5ebd5bd14e2da02c1729 100644
+--- a/web/src/lib/aeRailScheduled.ts
++++ b/web/src/lib/aeRailScheduled.ts
+@@ -4,7 +4,10 @@
+ import type { AnyBlock } from "@/lib/blocks";
+ import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+ 
+-/** The orchestrator check-in's row name (ae_omni_policies schedules.py CHECKIN_NAME). */
++/**
++ * The orchestrator check-in's row name prefix (ae_omni_policies schedules.py CHECKIN_NAME).
++ * A row is named this exactly or `${AE_CHECKIN_NAME}: <chat title>`.
++ */
+ export const AE_CHECKIN_NAME = "AE orchestrator check-in";
+ 
+ const CREATE_TOOL = /(^|__)sys_scheduled_task_create$/;
+@@ -34,7 +37,7 @@ export function createdScheduleIds(blocks: readonly AnyBlock[]): Set<string> {
+ }
+ 
+ export function isAeCheckin(task: Pick<ScheduledTask, "name">): boolean {
+-  return task.name === AE_CHECKIN_NAME;
++  return task.name === AE_CHECKIN_NAME || task.name.startsWith(`${AE_CHECKIN_NAME}: `);
+ }
+ 
+ /**
+diff --git a/web/src/lib/aeSessionActivity.test.ts b/web/src/lib/aeSessionActivity.test.ts
+index b437fb0bd635ce1bc13b90969d99067f60bb4501..8b584ccb92cfe7362a6302a717fce698eeafa5c2 100644
+--- a/web/src/lib/aeSessionActivity.test.ts
++++ b/web/src/lib/aeSessionActivity.test.ts
+@@ -293,6 +293,12 @@ describe("labels", () => {
+     expect(aeScheduleWaker({ name: "AE orchestrator check-in", rrule: "FREQ=SECONDLY" })).toBe(
+       "the check-in",
+     );
++    expect(
++      aeScheduleWaker({ name: "AE orchestrator check-in: Fix the build", rrule: "FREQ=HOURLY" }),
++    ).toBe("the hourly check-in");
++    expect(aeScheduleWaker({ name: "AE orchestrator check-inX", rrule: "FREQ=HOURLY" })).toBe(
++      'the "AE orchestrator check-inX" schedule',
++    );
+     expect(aeScheduleWaker({ name: "Nightly report", rrule: "FREQ=DAILY" })).toBe(
+       'the "Nightly report" schedule',
+     );

@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:38:10 -0800
+Subject: [PATCH] [ae-patch] Offer Mark session done after a merge only when
+ the chat's progress record has no steps left, and say how many are left
+ otherwise (round 4 W8, web half)
+
+---
+ web/src/components/AeInlinePrCards.test.tsx | 15 ++++-
+ web/src/components/AePrCards.test.tsx       | 67 +++++++++++++++++++--
+ web/src/components/AePrCards.tsx            |  9 ++-
+ web/src/lib/aeReviewOffer.test.ts           | 17 +++++-
+ web/src/lib/aeReviewOffer.ts                | 38 +++++++++++-
+ 5 files changed, 134 insertions(+), 12 deletions(-)
+
+diff --git a/web/src/components/AeInlinePrCards.test.tsx b/web/src/components/AeInlinePrCards.test.tsx
+index 149be22c0a8bf8cf6bc897cd5e1b300b14ef4ae1..a05b209e883351f2cb15e52ff9d44b8cb5ec4351 100644
+--- a/web/src/components/AeInlinePrCards.test.tsx
++++ b/web/src/components/AeInlinePrCards.test.tsx
+@@ -117,8 +117,11 @@ describe("AeInlinePrCards", () => {
+       "Open pull request#41 PR 41ready",
+     );
+     expect(screen.getAllByTestId("ae-pr-inline")).toHaveLength(1);
+-    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+-    expect(authenticatedFetch).toHaveBeenCalledWith(`/v1/ae/prs/${REPO}/41`, { method: "GET" });
++    // One pull request read; the chat's progress read (Mark session done waits on it) is apart.
++    const prReads = vi
++      .mocked(authenticatedFetch)
++      .mock.calls.filter(([u]) => String(u).startsWith("/v1/ae/prs/"));
++    expect(prReads).toEqual([[`/v1/ae/prs/${REPO}/41`, { method: "GET" }]]);
+   });
+ 
+   it("stays silent when the card cannot be read", async () => {
+@@ -184,10 +187,18 @@ describe("AeInlinePrCards", () => {
+           });
+         }
+         if (String(input).endsWith("/deploy")) return json({ state: "waiting" });
++        // No progress record: nothing holds the offer back.
++        if (String(input).endsWith("/progress")) return json({}, 404);
+         return json(card(41));
+       });
+       renderText(`Opened ${url(41)}`, [url(41)], card(41));
+       await screen.findByTestId("ae-pr-receipt");
++      // The chat's progress is read before the merge, as the dock's track has it in the app.
++      await vi.waitFor(() =>
++        expect(
++          vi.mocked(authenticatedFetch).mock.calls.some(([u]) => String(u).endsWith("/progress")),
++        ).toBe(true),
++      );
+       // Read the receipt the moment it first says "merged": it is open already,
+       // never one collapsed frame first (that frame flaked CI on 2026-11-09).
+       const firstMerged: (string | null)[] = [];
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index 363b2d61f182645ddc53252cfec489a70628f71f..f8872a81f72f9945d713963c31d3f41a1061258b 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { authenticatedFetch } from "@/lib/identity";
++import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { type AePrCard, parseAePrUrl } from "@/lib/aePrs";
+ import { aeReceiptClock } from "@/lib/aePrReceipt";
+ import { AePrCards, AePrCardView } from "./AePrCards";
+@@ -38,11 +39,17 @@ const json = (body: unknown, status = 200) =>
+ 
+ type Route = (path: string, init?: RequestInit) => Promise<Response>;
+ 
++/** A chat with no progress record unless the route answers its progress itself (W8). */
+ function serve(route: Route) {
+-  vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
+-    route(String(input), init as RequestInit | undefined),
+-  );
++  vi.mocked(authenticatedFetch).mockImplementation((input, init) => {
++    const path = String(input);
++    if (/^\/v1\/ae\/sessions\/[^/]+\/progress$/.test(path) && !progressServed) {
++      return json({ detail: "no record" }, 404);
++    }
++    return route(path, init as RequestInit | undefined);
++  });
+ }
++let progressServed = false;
+ 
+ function renderCards(
+   prs: { url: string }[],
+@@ -212,7 +219,7 @@ describe("AePrCards", () => {
+       method: "merge",
+       session_id: "s1",
+     });
+-    const markDone = screen.getByRole("button", { name: "Mark session done" });
++    const markDone = await screen.findByRole("button", { name: "Mark session done" });
+     expect(markDone.getAttribute("title")).toBe(
+       "Set this session's status to Review (done), which frees one of your slots, and ask it whether to clean up its temporary files",
+     );
+@@ -227,6 +234,58 @@ describe("AePrCards", () => {
+     expect(calls.some((call) => call.path === "/v1/sessions/s1")).toBe(false);
+   });
+ 
++  describe("W8: Mark session done waits for the chat's steps", () => {
++    afterEach(() => {
++      progressServed = false;
++    });
++    function mergeWith(progress: unknown) {
++      progressServed = true;
++      serve((path) => {
++        if (path === "/v1/ae/sessions/s1/progress") {
++          return progress ? json(progress) : json({ detail: "no record" }, 404);
++        }
++        if (path.endsWith("/merge")) {
++          return json({
++            merged: true,
++            repo: REPO,
++            number: 8,
++            method: "squash",
++            sha: "m3rg3d0000",
++            message: "merged",
++            session: { id: "s1", status: "working", offer_review: true },
++          });
++        }
++        return json(card(8));
++      });
++      renderCards([{ url: url(8) }]);
++    }
++    async function merge() {
++      fireEvent.click(await screen.findByRole("button", { name: "Merge" }));
++      const group = screen.getByRole("group", { name: "Confirm merge" });
++      fireEvent.click(within(group).getByRole("button", { name: "Squash into main" }));
++      await screen.findByTestId("ae-pr-merged");
++    }
++
++    it("shows no Mark session done after a merge while the progress record has steps left", async () => {
++      mergeWith(AE_PROGRESS_PLAN_SAMPLE);
++      await merge();
++      const left = await screen.findByTestId("ae-pr-steps-left");
++      expect(left.textContent).toMatch(/^\d+ steps? left in this session\.$/);
++      expect(screen.queryByRole("button", { name: "Mark session done" })).toBeNull();
++    });
++
++    it("offers Mark session done once nothing is left", async () => {
++      const done = {
++        ...AE_PROGRESS_PLAN_SAMPLE,
++        counts: { done: 21, running: 0, total: 21, left: 0, on_you: 0, on_you_now: 0, waiting: 0 },
++      };
++      mergeWith(done);
++      await merge();
++      expect(await screen.findByRole("button", { name: "Mark session done" })).toBeTruthy();
++      expect(screen.queryByTestId("ae-pr-steps-left")).toBeNull();
++    });
++  });
++
+   // 2026-09-25: a session with four pull requests offered review after the
+   // first merge. Review waits for the session's last open one (patch P20).
+   function serveMerge(states: Record<number, AePrCard["state"]>) {
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index af474207a81f51c1ad3e3b71587cfec7836ac76b..d2f4380d90607cfc4f19cd340f682c8a515c5920 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -116,7 +116,7 @@ import {
+ } from "@/lib/aePrReceipt";
+ import { cn } from "@/lib/utils";
+ import { useAeLowestOpenReceipt } from "@/lib/aeLastOpenReceipt";
+-import { aeMoreOpenText, useAeReviewOffer } from "@/lib/aeReviewOffer";
++import { aeMoreOpenText, aeStepsLeftText, useAeReviewOffer } from "@/lib/aeReviewOffer";
+ import { aeSessionDoneText, markAeSessionDone } from "@/lib/aeSessionDone";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+@@ -325,6 +325,11 @@ function MergedNote({
+           {aeMoreOpenText(offer.count)}.
+         </span>
+       )}
++      {offer.kind === "steps" && (
++        <span className="text-muted-foreground" data-testid="ae-pr-steps-left">
++          {aeStepsLeftText(offer.count)}.
++        </span>
++      )}
+       {sessionId &&
+         result.session?.offer_review &&
+         offer.kind === "offer" &&
+@@ -769,7 +774,7 @@ export function AePrCardView({
+   // Derived while rendering, so the frame that first says "merged" is already
+   // open (an effect left one collapsed frame, which flaked CI, 2026-11-09).
+   const inlineMerge = variant === "inline" && result?.session?.offer_review ? result : null;
+-  const offer = useAeReviewOffer(inlineMerge ? sessionId : undefined, inlineMerge, tracked);
++  const offer = useAeReviewOffer(variant === "inline" ? sessionId : undefined, inlineMerge, tracked);
+   const offersDone = !!sessionId && !!inlineMerge && offer.kind === "offer";
+   const [receiptEl, setReceiptEl] = useState<HTMLElement | null>(null);
+   const autoOpen = useAeLowestOpenReceipt(receiptEl, offersDone);
+diff --git a/web/src/lib/aeReviewOffer.test.ts b/web/src/lib/aeReviewOffer.test.ts
+index f20412a7a481228c2a4567078c73b66c59b913f5..7048bb5b349883db2d92ef0712df642951767e8e 100644
+--- a/web/src/lib/aeReviewOffer.test.ts
++++ b/web/src/lib/aeReviewOffer.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeMoreOpenText, aeOtherTrackedPrs, aeReviewOffer } from "./aeReviewOffer";
++import { aeMoreOpenText, aeOtherTrackedPrs, aeReviewOffer, aeStepsLeftText } from "./aeReviewOffer";
+ 
+ const REPO = "analyticendeavors/omnigent-ae";
+ const url = (n: number, repo = REPO) => `https://github.com/${repo}/pull/${n}`;
+@@ -57,3 +57,18 @@ describe("aeMoreOpenText", () => {
+     expect(aeMoreOpenText(3)).toBe("3 more open pull requests in this session");
+   });
+ });
++
++describe("W8: Mark session done waits for the chat's steps", () => {
++  it("holds the offer while the progress record has steps left, and says how many", () => {
++    expect(aeReviewOffer([], 2)).toEqual({ kind: "steps", count: 2 });
++    expect(aeReviewOffer(["merged"], 1)).toEqual({ kind: "steps", count: 1 });
++    expect(aeStepsLeftText(2)).toBe("2 steps left in this session");
++    expect(aeStepsLeftText(1)).toBe("1 step left in this session");
++  });
++
++  it("offers it with nothing left, or with no record, and says nothing while the record is read", () => {
++    expect(aeReviewOffer([], 0)).toEqual({ kind: "offer" });
++    expect(aeReviewOffer([], null)).toEqual({ kind: "offer" });
++    expect(aeReviewOffer([], "unknown")).toEqual({ kind: "unknown" });
++  });
++});
+diff --git a/web/src/lib/aeReviewOffer.ts b/web/src/lib/aeReviewOffer.ts
+index 1c8481d3697d284267a4eff4471d1d3303182ce7..e8dc2e8bfcc31eb2f51b201c05d3593faa4a9446 100644
+--- a/web/src/lib/aeReviewOffer.ts
++++ b/web/src/lib/aeReviewOffer.ts
+@@ -11,11 +11,22 @@
+ 
+ import { useQueries, useQuery } from "@tanstack/react-query";
+ import { useMemo } from "react";
++import { useAeProgress } from "@/hooks/useAeProgress";
+ import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+ import { type AePrCard, fetchAePrCard, parseAePrUrl } from "@/lib/aePrs";
+ 
+ export type AeReviewOffer =
+-  { kind: "offer" } | { kind: "open"; count: number } | { kind: "unknown" };
++  | { kind: "offer" }
++  | { kind: "open"; count: number }
++  | { kind: "steps"; count: number }
++  | { kind: "unknown" };
++
++/**
++ * The chat's open steps from its progress record, the count the track bar shows: a number, null
++ * for a chat with no record, "unknown" while it is read. Round 4 W8 (2026-12-11): a merged card
++ * offered "Mark session done" while the track still said "2 left".
++ */
++export type AeStepsLeft = number | null | "unknown";
+ 
+ interface PrRef {
+   repo: string;
+@@ -50,14 +61,21 @@ export function aeOtherTrackedPrs(tracked: readonly { url: string }[], merged: P
+  */
+ export function aeReviewOffer(
+   others: readonly (AePrCard["state"] | undefined)[] | undefined,
++  stepsLeft: AeStepsLeft = null,
+ ): AeReviewOffer {
+-  if (!others) return { kind: "unknown" };
++  if (typeof stepsLeft === "number" && stepsLeft > 0) return { kind: "steps", count: stepsLeft };
++  if (stepsLeft === "unknown" || !others) return { kind: "unknown" };
+   const count = others.filter((state) => state === "open").length;
+   if (count > 0) return { kind: "open", count };
+   if (others.some((state) => state === undefined)) return { kind: "unknown" };
+   return { kind: "offer" };
+ }
+ 
++/** "1 step left in this session", "2 steps left in this session". */
++export function aeStepsLeftText(count: number): string {
++  return `${count} step${count === 1 ? "" : "s"} left in this session`;
++}
++
+ /** "1 more open pull request in this session", "3 more open pull requests in this session". */
+ export function aeMoreOpenText(count: number): string {
+   return `${count} more open pull request${count === 1 ? "" : "s"} in this session`;
+@@ -92,5 +110,19 @@ export function useAeReviewOffer(
+       retry: false,
+     })),
+   });
+-  return aeReviewOffer(others && cards.map((query) => query.data?.state));
++  // Read before the merge (the dock's track shares this cache) so the merged frame already knows.
++  const progress = useAeProgress(sessionId ?? null);
++  const view = progress.data;
++  const stepsLeft: AeStepsLeft =
++    view === undefined
++      ? progress.isError
++        ? null
++        : "unknown"
++      : view === null
++        ? null
++        : (view.plan?.left ?? Math.max(0, view.counts.total - view.counts.done));
++  return aeReviewOffer(
++    others && cards.map((query) => query.data?.state),
++    merged && sessionId ? stepsLeft : null,
++  );
+ }

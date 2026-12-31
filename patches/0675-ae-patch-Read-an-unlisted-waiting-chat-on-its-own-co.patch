@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:01:52 -0800
+Subject: [PATCH] [ae-patch] Read an unlisted waiting chat on its own, count a
+ family's rows in the dock, and keep merge waits off the list
+
+---
+ web/src/components/AeActionDock.tsx           | 22 +++++---
+ .../aeProgress/AeProgressTrack.test.tsx       | 30 ++++++++++
+ web/src/lib/aeFamilyWaiting.test.tsx          | 47 +++++++++++++---
+ web/src/lib/aeFamilyWaiting.ts                | 55 ++++++++++++++-----
+ web/src/lib/aeWaitingCards.test.ts            | 18 ++++++
+ web/src/lib/aeWaitingCards.ts                 | 25 ++++++++-
+ web/src/lib/aeWaitingInbox.ts                 |  7 ++-
+ 7 files changed, 169 insertions(+), 35 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 4124d3ca493c60785effb87ba75c65d09f46a6a7..aa4c40850ffae4bef94f2cb9793aca7bb46d7a56 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -887,16 +887,20 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+-  const inbox = aeInboxItems(waiting, null, sessionId, family);
++  const inbox = aeInboxItems(waiting, progress, sessionId, family);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+-  // This chat's own and its family's stopped and step lines make a pane too: the track counts them and opens
+-  // them. The master chat reaches its own through the Your move pill with the rest.
+-  const ownOnly =
+-    hasCards || isMaster
+-      ? 0
+-      : inbox.filter((item) => aeWaitingIsOwn(item, sessionId, family)).length;
+-  const pane = hasCards || ownOnly > 0;
+-  const onYou = cardsOnYou + ownOnly;
++  // This chat's own and its family's stopped and step lines make a pane too, and count. With a
++  // plan the server's count above already holds this chat's own, so only the family's are added.
++  // The master chat reaches these through the Your move pill with the rest.
++  const rowsOnYou = isMaster
++    ? 0
++    : inbox.filter(
++        (item) =>
++          aeWaitingIsOwn(item, sessionId, family) &&
++          (item.session_id !== sessionId || !progress?.plan),
++      ).length;
++  const pane = hasCards || rowsOnYou > 0;
++  const onYou = cardsOnYou + rowsOnYou;
+   // A master chat with nothing of its own shows just a "Your move · N" pill for every chat's
+   // waits, which opens the same tray at the inbox; no strip.
+   const othersWaiting = !pane && isMaster ? inbox.length : 0;
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 1a8e71f314437a095a5899c3aeade5a2bd94b896..b6de7db97368875ef7042cd9243dc8f3a808951f 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -839,6 +839,36 @@ describe("questions first in the open pane", () => {
+     expect(screen.queryByText(/H1 notes builder|Meet page widget/)).toBeNull();
+   });
+ 
++  const childStep = () =>
++    question({
++      id: `step:${CHILD}:look`,
++      kind: "task",
++      text: "Look at the child's preview",
++      choices: [],
++      session_id: CHILD,
++      session_title: "Social tab round 3",
++    });
++
++  it("counts a child's waiting step beside a record with nothing on you", async () => {
++    const quiet = {
++      ...AE_PROGRESS_PLAN_SAMPLE,
++      asks: [],
++      counts: { ...AE_PROGRESS_PLAN_SAMPLE.counts, on_you: 0, on_you_now: 0 },
++    };
++    const { client } = setup(quiet, null, [childStep()]);
++    seedRows(client);
++    await screen.findByTestId("ae-progress-left");
++    expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent(/^1 on you$/);
++    const sheet = await openSheet();
++    expect(within(sheet).getByText("Look at the child's preview")).toBeTruthy();
++  });
++
++  it("counts a child's step beside this chat's own question card", async () => {
++    const { client } = setup(null, null, [question(), childStep()]);
++    seedRows(client);
++    expect(await screen.findByTestId("ae-progress-on-you")).toHaveTextContent(/^2 on you$/);
++  });
++
+   it("leaves the master chat as it was: a child's card stays in the Your move box", async () => {
+     const { client } = setup(AE_PROGRESS_SAMPLE, null, [childCard()]);
+     seedRows(client);
+diff --git a/web/src/lib/aeFamilyWaiting.test.tsx b/web/src/lib/aeFamilyWaiting.test.tsx
+index d9fd710efca1f994ccaad3f228bdee1bac59822b..39b94b042e3691a5ca7854bdd33022214d52a47f 100644
+--- a/web/src/lib/aeFamilyWaiting.test.tsx
++++ b/web/src/lib/aeFamilyWaiting.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, renderHook, waitFor } from "@testing-library/react";
++import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+ import { createElement, type ReactNode } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -18,12 +18,25 @@ const from = (session_id: string) => ({ id: `card_${session_id}`, session_id })
+ 
+ let rows = [row("lead")];
+ let lists = 0;
++// Chats the single-session read knows, and every id it was asked for.
++let alone: Record<string, Record<string, string>> = {};
++let reads: string[] = [];
+ 
+ beforeEach(() => {
+   rows = [row("lead"), row("child", { "ae.orch": "lead" }), row("other")];
+   lists = 0;
++  alone = {};
++  reads = [];
+   fetched.mockReset();
+   fetched.mockImplementation(async (input) => {
++    const one = /\/v1\/sessions\/([^/?]+)\?/.exec(String(input))?.[1];
++    if (one) {
++      reads.push(one);
++      const labels = alone[one];
++      return labels
++        ? Response.json({ id: one, labels, items: [] })
++        : new Response("{}", { status: 404 });
++    }
+     if (!String(input).includes("/v1/sessions?")) return new Response("{}", { status: 404 });
+     lists += 1;
+     return Response.json({ data: rows, has_more: false, last_id: null });
+@@ -48,13 +61,31 @@ describe("useAeFamilyChildIds", () => {
+     expect(lists).toBe(1);
+   });
+ 
+-  it("reads the list again when a wait names a chat it does not hold yet", async () => {
+-    const { result, rerender } = run("lead", [from("child")]);
+-    await waitFor(() => expect([...result.current]).toEqual(["child"]));
+-    rows = [...rows, row("newer", { "ae.orch": "lead" })];
+-    rerender({ waiting: [from("child"), from("newer")] });
+-    await waitFor(() => expect([...result.current]).toEqual(["child", "newer"]));
+-    expect(lists).toBe(2);
++  it("reads a waiting chat no list page holds on its own, never the list again", async () => {
++    alone = { older: { "ae.orch": "lead" } };
++    const { result } = run("lead", [from("child"), from("older")]);
++    await waitFor(() => expect([...result.current]).toEqual(["child", "older"]));
++    expect(lists).toBe(1);
++    expect(reads).toEqual(["older"]);
++  });
++
++  it("reads an unrelated or unreadable chat once, and never names it", async () => {
++    alone = { stray: { "ae.orch": "conv_elsewhere" } };
++    const waiting = [from("child"), from("stray"), from("gone")];
++    const { result, rerender } = run("lead", waiting);
++    await waitFor(() => expect(reads).toHaveLength(2));
++    // A later poll, and one that drops a wait and brings it back, ask for nothing again.
++    rerender({ waiting: [from("child")] });
++    rerender({ waiting: [...waiting] });
++    await act(
++      () =>
++        new Promise<void>((resolve) => {
++          setTimeout(resolve, 50);
++        }),
++    );
++    expect([...result.current]).toEqual(["child"]);
++    expect(reads.sort()).toEqual(["gone", "stray"]);
++    expect(lists).toBe(1);
+   });
+ 
+   it("reads nothing when only this chat waits, or with no chat", () => {
+diff --git a/web/src/lib/aeFamilyWaiting.ts b/web/src/lib/aeFamilyWaiting.ts
+index 0f67c3f0ce1285b1bf24239679bd424a0bb50772..90d4628cb54dc114918547df527b0775485624d7 100644
+--- a/web/src/lib/aeFamilyWaiting.ts
++++ b/web/src/lib/aeFamilyWaiting.ts
+@@ -1,30 +1,52 @@
+ // Whose waits a chat's pane lists besides its own (omnigent-ae, 2026-12-10): the family chats
+ // it started (`aeChildChatsOf`, the rail's "Child chats"), never any other chat's.
+ 
+-import { useQueryClient } from "@tanstack/react-query";
+-import { useCallback, useEffect, useSyncExternalStore } from "react";
++import { useQueries, useQueryClient } from "@tanstack/react-query";
++import { useCallback, useSyncExternalStore } from "react";
+ import { type Conversation, useConversations } from "@/hooks/useConversations";
+ import { aeChildChatsOf } from "@/lib/aeRailChildChats";
++import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ 
+ export const AE_NO_FAMILY: ReadonlySet<string> = new Set();
+ 
++// Chats read one by one, because no list page held them.
++const ONE_KEY = ["ae", "family-chat"] as const;
++
+ interface CachedList {
+   pages?: { data?: Conversation[] }[];
+ }
+ 
+ /** Every chat row in any cached conversation list: the sidebar's, the rail's, a folder's. */
+-function cachedRows(queryClient: ReturnType<typeof useQueryClient>): Conversation[] {
++function listedRows(queryClient: ReturnType<typeof useQueryClient>): Conversation[] {
+   return queryClient
+     .getQueriesData<CachedList>({ queryKey: ["conversations"] })
+     .flatMap(([, list]) => list?.pages?.flatMap((page) => page.data ?? []) ?? []);
+ }
+ 
++function cachedRows(queryClient: ReturnType<typeof useQueryClient>): Conversation[] {
++  const one = queryClient
++    .getQueriesData<Conversation | null>({ queryKey: ONE_KEY })
++    .flatMap(([, row]) => (row ? [row] : []));
++  return [...listedRows(queryClient), ...one];
++}
++
++/** One chat's id and labels; null for one that is gone or not the user's to read. */
++async function readOne(id: string): Promise<Conversation | null> {
++  try {
++    const { labels } = await getSessionSlim(id);
++    return { id, labels: labels ?? {} } as Conversation;
++  } catch (error) {
++    if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return null;
++    throw error;
++  }
++}
++
+ /**
+  * The ids of the chats `sessionId` started. The sidebar keeps its own lists current; the
+- * rail's list is read here too (the rail may be closed, and a phone has none), and read again
+- * when a wait names a chat no list holds yet, such as a child started a moment ago. Empty
+- * without a `sessionId`, which is how the master chat opts out.
++ * rail's list is read here too (the rail may be closed, and a phone has none). A waiting chat
++ * no list page holds (an older one, or one started a moment ago) is read on its own, once.
++ * Empty without a `sessionId`, which is how the master chat opts out.
+  */
+ export function useAeFamilyChildIds(
+   sessionId: string | null | undefined,
+@@ -42,13 +64,20 @@ export function useAeFamilyChildIds(
+         .sort()
+         .join(",")
+     : "";
+-  const { data, refetch } = useConversations("", false, { enabled: others !== "" });
+-  const read = data !== undefined;
+-  useEffect(() => {
+-    if (!others || !read) return;
+-    const known = new Set(cachedRows(queryClient).map((row) => row.id));
+-    if (others.split(",").some((id) => !known.has(id))) void refetch({ cancelRefetch: false });
+-  }, [others, read, queryClient, refetch]);
++  // The list first: one read that settles most ids.
++  const { isFetched } = useConversations("", false, { enabled: others !== "" });
++  const listed = new Set(isFetched ? listedRows(queryClient).map((row) => row.id) : []);
++  useQueries({
++    queries: (others && isFetched ? others.split(",") : [])
++      .filter((id) => !listed.has(id))
++      .map((id) => ({
++        queryKey: [...ONE_KEY, id],
++        queryFn: () => readOne(id),
++        staleTime: Number.POSITIVE_INFINITY,
++        gcTime: Number.POSITIVE_INFINITY,
++        retry: false,
++      })),
++  });
+   const subscribe = useCallback(
+     (changed: () => void) => queryClient.getQueryCache().subscribe(changed),
+     [queryClient],
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index c3602691f12791379d8c0285734b12bffb8220a0..d556388d41dbf09101ec7c3bfedd63049c9f5385 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -241,6 +241,24 @@ describe("a wait on a pull request's merge", () => {
+     expect(aeInboxItems([], view, "s1").map((i) => i.id)).toEqual(["step:s1:look"]);
+   });
+ 
++  const listed = (session_id: string, id: string) => item({ id, session_id, choices: [] });
++
++  it("makes no row when the waiting list names it either", () => {
++    const rows = aeInboxItems(
++      [listed("s1", "step:s1:eo-merge"), listed("s1", "step:s1:look")],
++      view,
++      "s1",
++    );
++    expect(rows.map((i) => i.id)).toEqual(["step:s1:look"]);
++  });
++
++  it("keeps a family chat's merge line, while this chat's own stays on the dock", () => {
++    const merges = [listed("s1", "merge:o/r#1"), listed("kid", "merge:o/r#2")];
++    expect(aeInboxItems(merges, null, "s1", new Set(["kid"])).map((i) => i.id)).toEqual([
++      "merge:o/r#2",
++    ]);
++  });
++
+   it("still counts as on the user, as the server counts it", () => {
+     expect(aeOnYouCount(view, [], "s1")).toBe(2);
+   });
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 155f68503672a20ad4997f6ed78e15636fac162d..25fa954cef26168b530ca3d24219e43bf7a0280b 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -8,7 +8,12 @@
+ import { type QueryClient, useQuery } from "@tanstack/react-query";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+-import { aeYourMoves, type AeProgressCheckpoint, type AeProgressView } from "@/lib/aeProgress";
++import {
++  aeYourMoves,
++  type AeProgressCheckpoint,
++  type AeProgressView,
++  aeProgressSteps,
++} from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ 
+@@ -194,8 +199,22 @@ export function aeMovesWithoutCard(
+ ): AeProgressCheckpoint[] {
+   if (!view?.plan) return [];
+   return aeYourMoves(view).filter(
+-    (step) =>
+-      !step.owner.startsWith("pr:") && !aeWaitingForStep(questions, sessionId, step, family),
++    (step) => !onMerge(step) && !aeWaitingForStep(questions, sessionId, step, family),
++  );
++}
++
++const onMerge = (step: AeProgressCheckpoint) => step.owner.startsWith("pr:");
++
++/** The waiting list's ids for this chat's merge waits, which are never a row. */
++export function aeMergeWaitIds(
++  view: AeProgressView | null | undefined,
++  sessionId: string | null | undefined,
++): ReadonlySet<string> {
++  if (!view || !sessionId) return new Set();
++  return new Set(
++    aeProgressSteps(view)
++      .filter(onMerge)
++      .map((step) => `step:${sessionId}:${step.id}`),
+   );
+ }
+ 
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 6deed9ece2e45a41696b7940df7e862a0089b070..d7a0e6fcb74ac94d830646d2513b8d33a2aa4b84 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -8,6 +8,7 @@ import {
+   AE_CARD_ANSWER_MAX,
+   type AeWaitingItem,
+   aeChatQuestions,
++  aeMergeWaitIds,
+   aeMovesWithoutCard,
+   aeStepMessageUrl,
+   aeWaitingIsCard,
+@@ -48,8 +49,8 @@ export function aeStepAsItem(
+ 
+ /**
+  * What the inbox lists: every waiting item but this chat's and its family's question cards
+- * (drawn in full above) and this chat's merges (the dock has its own line for them), plus this chat's steps on the
+- * user that the list has not read yet.
++ * (drawn in full above), this chat's merges (the dock has its own line for them) and its steps
++ * that wait on a merge, plus this chat's steps on the user that the list has not read yet.
+  */
+ export function aeInboxItems(
+   items: readonly AeWaitingItem[] | undefined,
+@@ -60,9 +61,11 @@ export function aeInboxItems(
+   const all = items ?? [];
+   const questions = aeChatQuestions(all, sessionId, family);
+   const own = new Set(questions.map((q) => q.id));
++  const merging = aeMergeWaitIds(view, sessionId);
+   const listed = all.filter(
+     (item) =>
+       !own.has(item.id) &&
++      !merging.has(item.id) &&
+       !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")),
+   );
+   if (!sessionId || !view) return listed;

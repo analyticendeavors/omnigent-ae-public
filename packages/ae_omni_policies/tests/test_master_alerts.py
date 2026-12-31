@@ -14,11 +14,14 @@ import pytest
 from ae_omni_policies import (
     compact_queue,
     deploy_wrapup,
+    families,
     labels,
     master_alerts,
     master_chat,
     master_notes,
     master_seen,
+    omni,
+    quiet_runs,
     sessions,
 )
 from ae_omni_policies import router as router_module
@@ -29,6 +32,8 @@ OTHER = "other@x"
 CODE = "omnigent.last_task_error_code"
 RUNNER = "omnigent.last_task_error_runner_id"
 KEY = "owner@x"
+
+_REAL_URL = master_alerts._url
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +89,7 @@ class World:
         self.hosts = Hosts()
         registry = master_chat.MasterChatStore()
         registry.set(KEY, "conv_m")
+        monkeypatch.setattr(master_alerts, "STOPPED_NOTES", True)
         monkeypatch.setenv("AE_MASTER_NOTES_FILE", str(self.path))
         monkeypatch.setenv("AE_MASTER_SEEN_FILE", str(tmp_path / "seen.json"))
         monkeypatch.setenv("AE_TASK_STORE_TZ", "UTC")
@@ -95,6 +101,9 @@ class World:
             master_notes, "_app", SimpleNamespace(state=SimpleNamespace(host_registry=self.hosts))
         )
         monkeypatch.setattr(master_notes, "_identity", object())
+        # Its clock starts with the test process: ten minutes into a slow run its "has not run"
+        # note would count here as a note (2026-12-23).
+        monkeypatch.setattr(quiet_runs, "_heartbeat", None)
         monkeypatch.setattr(master_notes, "_skips", {})
         monkeypatch.setattr(
             master_notes.role_prefs,
@@ -112,6 +121,7 @@ class World:
                     created_at=self.now.timestamp() - 86_400,
                     archived=False,
                     live_status=self.master_status,
+                    host_id="h-master",
                     runner_last_seen=time.time(),
                     pending_elicitation_count=0,
                 )
@@ -132,7 +142,9 @@ class World:
         )
         monkeypatch.setattr(master_alerts, "_url", lambda sid: f"https://box.test/c/{sid}")
 
-        async def post_event(app: Any, identity: Any, sid: str, body: dict[str, Any]):
+        async def post_event(
+            app: Any, identity: Any, sid: str, body: dict[str, Any], **kwargs: Any
+        ):
             self.posts.append((sid, body))
             return self.answers.pop(0) if self.answers else (202, '{"queued": false}')
 
@@ -179,7 +191,22 @@ async def test_no_note_before_ten_connected_minutes_then_one(world: World) -> No
     assert world.notes == []
     await world.tick(1)
     assert len(world.notes) == 1
-    assert world.notes[0].startswith("**Server note · 12:")
+    assert "\n" not in world.notes[0] and "Server note" not in world.notes[0]
+    assert world.notes[0] == (
+        "`a` lost its runner at 12:10 and is still stopped. [Open it](https://box.test/c/a)"
+    ) or world.notes[0].endswith("[Open it](https://box.test/c/a)")
+
+
+async def test_live_card_on_posts_no_stopped_note_but_the_dot_lights(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(master_alerts, "STOPPED_NOTES", False)
+    await settled(world, conv("a"))
+    await world.tick(11)
+    assert world.posts == []
+    assert master_alerts.unseen(KEY) is True  # the sidebar red dot still lights
+    await world.tick(30)
+    assert world.posts == []  # named once: nothing piles up later either
 
 
 async def test_the_note_is_a_message_that_starts_no_turn(world: World) -> None:
@@ -293,8 +320,8 @@ async def test_one_note_names_five_and_counts_the_rest(world: World) -> None:
     await settled(world, *[conv(f"s{i}") for i in range(8)])
     await world.tick(11)
     (note,) = world.notes
-    assert note.count("[Open it]") == 5
-    assert "And 3 more are stopped." in note
+    assert note.count("[Open it]") == 1 and "\n" not in note
+    assert "And 7 more are stopped." in note
     assert all(f"s{i}" in world.row()["notified"] for i in range(8))
 
 
@@ -363,8 +390,8 @@ async def test_one_night_note_when_the_brief_will_not_list_them(world: World, ca
     world.now = day + timedelta(hours=8, minutes=1)
     await world.tick(2)
     (note,) = world.notes
-    assert "Stopped since midnight:" in note
-    assert note.count("[Open it]") == 2
+    assert "Stopped since midnight" not in note and "\n" not in note
+    assert note.count("[Open it]") == 1 and "And 1 more are stopped." in note
 
 
 # ── write before the post, refusals ────────────────────────────────────────
@@ -377,9 +404,9 @@ async def test_the_marks_are_written_before_the_note_is_posted(
     seen: list[dict[str, Any]] = []
     original = compact_queue.post_event
 
-    async def spying(app: Any, identity: Any, sid: str, body: dict[str, Any]):
+    async def spying(app: Any, identity: Any, sid: str, body: dict[str, Any], **kwargs: Any):
         seen.append(world.row())
-        return await original(app, identity, sid, body)
+        return await original(app, identity, sid, body, **kwargs)
 
     monkeypatch.setattr(compact_queue, "post_event", spying)
     await world.tick(11)
@@ -463,7 +490,7 @@ async def test_a_hostile_title_stays_inside_its_code_span_and_adds_no_link(
     await settled(world, conv("abc123", title))
     await world.tick(11)
     (note,) = world.notes
-    paragraph = note.split("\n\n")[1]
+    paragraph = note
     assert paragraph.count("`") == 2 and paragraph.startswith("`")
     inside = paragraph[1 : paragraph.index("`", 1)]
     assert "\n" not in inside and "\x1b" not in inside and "[" not in inside
@@ -506,48 +533,26 @@ def waiting(world: World, *, deadline_in: int = 600, key: str = "k1") -> None:
     }
 
 
-async def test_a_deploy_note_once_per_call_naming_the_busy_sessions(world: World) -> None:
+async def test_a_deploy_with_only_working_sessions_posts_nothing(world: World) -> None:
     await settled(world, conv("w1", "Working one", live_status="running"))
     waiting(world)
-    await world.tick(1)
-    await world.tick(3)
-    (note,) = world.notes
-    assert "A deploy restarts the box at about 12:" in note
-    assert "`Working one`" in note
-    assert "They were told to finish their step and stop." in note
+    await world.tick(4)
     waiting(world, key="k2")
-    await world.tick(1)
-    assert len(world.notes) == 2
-
-
-@pytest.mark.parametrize("case", ["nobody busy", "not waiting", "deadline passed"])
-async def test_no_deploy_note_when_nothing_to_say(world: World, case: str) -> None:
-    await settled(world, conv("idle", live_status="idle"))
-    waiting(world, deadline_in=-5 if case == "deadline passed" else 600)
-    if case == "not waiting":
-        world.rows = [conv("w1", live_status="running")]
-        world.control["state"] = "done"
-    await world.tick(3)
+    await world.tick(4)
     assert world.notes == []
+    assert "deploy" not in world.row()
 
 
-async def test_the_deploy_note_ignores_the_hourly_limit_and_the_night(world: World) -> None:
+async def test_a_deploy_posts_nothing_with_the_hourly_limit_free_or_the_night(
+    world: World,
+) -> None:
     world.brief_at = "08:00"
     world.now = MON_MIDNIGHT + timedelta(hours=2)
-    now = world.now.timestamp()
-    world.seed(notified={}, sent=[now - 5] * 4)
+    world.seed(notified={})
     world.rows = [conv("w1", live_status="running")]
     waiting(world)
-    await world.tick(1)
-    assert len(world.notes) == 1
-
-
-async def test_a_deploy_note_names_five_and_counts_the_rest(world: World) -> None:
-    await settled(world, *[conv(f"w{i}", f"W{i}", live_status="running") for i in range(7)])
-    waiting(world)
-    await world.tick(1)
-    assert " and 2 more" in world.notes[0]
-    assert world.notes[0].count("`W") == 5
+    await world.tick(3)
+    assert [n for n in world.notes if "deploy" in n.lower()] == []
 
 
 async def test_the_master_chat_is_never_named_busy(world: World) -> None:
@@ -596,6 +601,7 @@ async def test_the_briefs_own_writes_keep_the_notes_fields(world: World) -> None
         sent=[before],
         note_at=before,
         named={"a": before},
+        cards=[{"item": "msg_kept"}],
     )
     await world.tick(2)
     row = world.row()
@@ -604,6 +610,7 @@ async def test_the_briefs_own_writes_keep_the_notes_fields(world: World) -> None
     assert row["note_at"] == before
     assert row["named"] == {"a": before}
     assert row["sent"] == [before]
+    assert row["cards"] == [{"item": "msg_kept"}]
 
 
 # ── fix round 1 ────────────────────────────────────────────────────────────
@@ -782,8 +789,8 @@ async def test_a_note_with_night_and_day_sessions_has_no_midnight_line(world: Wo
     assert world.notes == []
     await world.tick(6)
     (note,) = world.notes
-    assert "Stopped since midnight:" not in note
-    assert "`Night one`" in note and "`Day one`" in note
+    assert "Stopped since midnight" not in note and "\n" not in note
+    assert note.count("[Open it]") == 1 and "And 1 more are stopped." in note
 
 
 async def test_a_rename_after_the_stop_cannot_turn_a_night_session_into_a_day_one(
@@ -874,3 +881,214 @@ async def test_a_scan_that_returns_early_drops_the_clock(
     assert world.notes == []
     await world.tick(6)
     assert len(world.notes) == 1
+
+
+# ── the "Open it" link and AE_PUBLIC_URL ───────────────────────────────────
+
+
+@pytest.fixture()
+def real_url(world: World, monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """The real ``_url`` in place of the world's stand-in, with both address variables unset."""
+    monkeypatch.setattr(master_alerts, "_url", _REAL_URL)
+    monkeypatch.delenv("AE_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("OMNIGENT_SERVER_URL", raising=False)
+    # The tool side may also find its address in a config or login file; none here.
+    monkeypatch.setattr(omni, "configured_server", lambda: None)
+    monkeypatch.setattr(omni, "stored_servers", list)
+    master_alerts.reset()
+    return monkeypatch
+
+
+async def test_the_public_url_alone_gives_the_open_it_link(
+    world: World, real_url: pytest.MonkeyPatch
+) -> None:
+    real_url.setenv("AE_PUBLIC_URL", "https://omnigent.test:8010")
+    await settled(world, conv("abc123", "x"))
+    await world.tick(11)
+    assert world.notes[0].endswith(" [Open it](https://omnigent.test:8010/c/abc123)")
+
+
+def test_the_public_url_wins_over_the_tool_sides_address(real_url: pytest.MonkeyPatch) -> None:
+    real_url.setenv("OMNIGENT_SERVER_URL", "https://tools.test")
+    assert master_alerts._url("s1") == "https://tools.test/c/s1"
+    real_url.setenv("AE_PUBLIC_URL", "https://box.test")
+    assert master_alerts._url("s1") == "https://box.test/c/s1"
+
+
+@pytest.mark.parametrize(
+    ("given", "result"),
+    [
+        ("https://box.test", "https://box.test"),
+        ("http://box.test:8010", "http://box.test:8010"),
+        ("https://box.test/", "https://box.test"),
+        ("HTTPS://Box.Test/", "https://box.test"),
+        ("https://198.51.100.0", "https://198.51.100.0"),
+        ("https://1box.test", "https://1box.test"),
+        ("https://box.1st", "https://box.1st"),
+        ("https://203.0.113.5:8010", "https://203.0.113.5:8010"),
+        ("https://box.test:08010", "https://box.test:8010"),
+    ],
+)
+def test_a_plain_public_url_is_normalised(
+    real_url: pytest.MonkeyPatch, given: str, result: str
+) -> None:
+    real_url.setenv("AE_PUBLIC_URL", given)
+    assert master_alerts._url("s1") == f"{result}/c/s1"
+
+
+BAD_PUBLIC_URLS = [
+    "box.test",
+    "javascript:alert(1)",
+    "https://box.test/app",
+    "https://box.test?x=1",
+    "https://u:p@box.test",
+    "https://box.test)",
+    "https://box.test x",
+    "https://box.test&commat;evil.test",
+    "https://box.test&sol;x",
+    "https://box.test\u3002evil",
+    "https://box.test\x01",
+    "https://box\u200b.test",
+    "https://b\u00fccher.test",
+    "https://bo\u212a.test",
+    "https://box.test.",
+    "https://box..test",
+    "https://-box.test",
+    "https://box_test",
+    "https://box.test%29",
+    "https://box.test:0",
+    "https://box.test:99999",
+    "https://box.test:",
+    "https://[::1]:8010",
+    "ftp://box.test",
+    "https://203.0.113.05",
+    "https://0xcb.0.113.5",
+    "https://3405803781",
+    "https://203.0.113",
+    "https://203.0.113.5.6",
+    "https://203.0.113.256",
+    "https://box.test.0x7f",
+    "https://0x",
+]
+
+
+@pytest.mark.parametrize("bad", BAD_PUBLIC_URLS)
+def test_a_bad_public_url_gives_no_link_from_it_and_falls_back(
+    real_url: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad: str
+) -> None:
+    real_url.setenv("AE_PUBLIC_URL", bad)
+    with caplog.at_level("WARNING"):
+        assert master_alerts._url("s1") is None
+        assert master_alerts._url("s2") is None
+    assert caplog.text.count("AE_PUBLIC_URL") == 1
+    real_url.setenv("OMNIGENT_SERVER_URL", "https://tools.test")
+    assert master_alerts._url("s1") == "https://tools.test/c/s1"
+
+
+async def test_with_both_unset_the_line_has_no_link(
+    world: World, real_url: pytest.MonkeyPatch
+) -> None:
+    await settled(world, conv("abc123", "x"))
+    await world.tick(11)
+    assert world.notes[0].endswith("is still stopped.")
+    assert "Open it" not in world.notes[0]
+
+
+def test_a_bad_public_url_is_warned_once_without_its_value(
+    real_url: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real_url.setenv("AE_PUBLIC_URL", "https://box.test/secret-path")
+    with caplog.at_level("WARNING"):
+        master_alerts._url("s1")
+        master_alerts._url("s2")
+    assert caplog.text.count("AE_PUBLIC_URL") == 1
+    assert "secret-path" not in caplog.text
+
+
+# ── families ──────────────────────────────────────────────────
+
+LEAD = "a" * 32
+HELP = "b" * 32
+HELP2 = "c" * 32
+ITEM_ANSWER = (202, '{"queued": false, "item_id": "msg_note1"}')
+
+
+def helper(sid: str, title: str, lead: str = LEAD, **extra: Any) -> Any:
+    labelled = {CODE: "runner_disconnected", RUNNER: "r1", labels.ORCH: lead}
+    return conv(sid, title, **{"labels": labelled, **extra})
+
+
+def idle(sid: str, title: str, **extra: Any) -> Any:
+    return conv(sid, title, **{"labels": {}, "live_status": "idle", **extra})
+
+
+async def test_a_family_is_one_line_with_one_link(world: World) -> None:
+    await settled(world, conv(LEAD, "Build"), helper(HELP, "Tests"), helper(HELP2, "Docs"))
+    await world.tick(11)
+    (note,) = world.notes
+    assert note.count("[Open it]") == 1 and "\n" not in note
+    assert note.endswith(f"[Open it](https://box.test/c/{LEAD})")
+    assert "`Build` lost its runner" in note
+    assert "helper" not in note
+    assert not world.row().get("cards")
+    # Only the session the note shows by name is held back from the next brief or note.
+    assert set(world.row()["named"]) == {LEAD}
+    assert set(world.row()["notified"]) == {LEAD, HELP, HELP2}
+
+
+async def test_a_helpers_failure_names_the_lead_and_the_helper(world: World) -> None:
+    await settled(world, idle(LEAD, "Build"), helper(HELP, "Tests"))
+    await world.tick(11)
+    (note,) = world.notes
+    assert "`Build`: its helper `Tests` lost its runner" in note
+    assert f"/c/{LEAD})" in note and HELP not in note
+    assert set(world.row()["named"]) == {HELP}
+
+
+async def test_a_helper_of_a_missing_lead_is_shown_tagged(world: World) -> None:
+    await settled(world, helper(HELP, "Tests", lead="not-a-session-id"))
+    await world.tick(11)
+    assert "`Tests` (its lead is missing)" in world.notes[0]
+
+
+async def test_families_that_cannot_be_read_leave_a_plain_note(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _boom(self: Any, conv: Any) -> Any:
+        raise RuntimeError("bad row")
+
+    monkeypatch.setattr(families.Resolver, "lead_of", _boom)
+    await settled(world, conv(LEAD, "Build"), helper(HELP, "Tests"))
+    await world.tick(11)
+    (note,) = world.notes
+    assert "`Build` " in note and "\n" not in note and "And 1 more are stopped." in note
+    assert set(world.row()["notified"]) == {LEAD, HELP}
+    assert caplog.text.count("families for") == 1
+
+
+async def test_off_names_no_stopped_session_and_leaving_off_posts_none(world: World) -> None:
+    master_chat.store().set_mode(KEY, "off")
+    await settled(world, conv("a"))
+    await world.tick(11)
+    assert world.posts == []
+    master_chat.store().set_mode(KEY, "ask")  # skipped, not queued
+    await world.tick(30)
+    assert world.posts == []
+    world.rows = [conv("a"), conv("b")]  # Ask first: new stopped work is named again
+    await world.tick(11)
+    assert len(world.notes) == 1 and "`title b`" in world.notes[0]
+
+
+async def test_off_marks_a_stopped_session_even_when_the_hour_is_full(world: World) -> None:
+    """A full hour or a pending retry must not keep a session seen during Off for later."""
+    await settled(world, conv("a"))
+    master_chat.store().set_mode(KEY, "off")
+    data = json.loads(world.path.read_text())
+    data["users"][KEY]["sent"] = [world.now.timestamp()] * master_alerts.PER_HOUR
+    data["users"][KEY]["retry"] = {"tries": 1, "at": world.now.timestamp()}
+    world.path.write_text(json.dumps(data))
+    await world.tick(11)
+    assert world.posts == [] and "a" in world.row()["notified"]
+    master_chat.store().set_mode(KEY, "ask")
+    await world.tick(61)  # past the hour and the retry wait
+    assert world.posts == []

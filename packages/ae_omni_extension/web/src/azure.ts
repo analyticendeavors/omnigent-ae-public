@@ -25,9 +25,12 @@ import {
   describeError,
   fetchAzureCost,
 } from "./api";
+import { liveNeedsLink } from "./attentionStore";
+import { cardGear } from "./board";
+import { publishAzure, startBill, stopBill } from "./cloudBill";
 import { mountTargets, type Targets, targetsSection } from "./azureTargets";
 import { button, type Child, el, notice, replaceChildren } from "./dom";
-import { externalLinkIcon } from "./icons";
+import { chevronRightIcon } from "./icons";
 import { copyText } from "./lot";
 import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
 
@@ -72,6 +75,17 @@ export function flagText(flag: AzureFlag, currency: string): string {
   );
 }
 
+/** How many subscriptions are missing from the total: never read. Only these make it short. */
+export const missingSubscriptions = (view: AzureView): number => view.subscriptions.filter((sub) => sub.read === false).length;
+
+/** How many are not up to date: missing, or their last read failed. The server keeps the earlier figure of the
+ *  second kind in the total, so with those alone the total is old, not short. */
+export const unreadSubscriptions = (view: AzureView): number => view.subscriptions.filter((sub) => sub.error || sub.read === false).length;
+
+/** True when there is no figure at all: then $0 is not one. A failed read with an earlier figure keeps that. */
+export const noneRead = (view: AzureView): boolean =>
+  view.month.spent <= 0 && view.subscriptions.length > 0 && missingSubscriptions(view) === view.subscriptions.length;
+
 export function azureTile(
   view: AzureView | null,
   configured: boolean,
@@ -106,11 +120,14 @@ export function azureTile(
     };
   }
   const flags = view.flags.length;
-  const failed = view.subscriptions.filter((sub) => sub.error).length;
-  const spent = `${money(view.month.spent, view.currency)} this month`;
+  const failed = unreadSubscriptions(view);
+  const missing = missingSubscriptions(view);
+  const none = noneRead(view);
+  const spent = none ? "Not read" : `${money(view.month.spent, view.currency)} this month`;
   const parts = [spent];
   if (flags) parts.push(flags === 1 ? "1 flag" : `${flags} flags`);
-  else if (failed) parts.push(failed === 1 ? "1 not read" : `${failed} not read`);
+  else if (missing) parts.push(`${missing} not read`);
+  else if (failed) parts.push(`${failed} not refreshed`);
   // Unread subscriptions carry no error of their own while limited, so the tile says it.
   // 2026-11-07: a rate limit is temporary and the totals are the last good reading, so it is
   // not a thing to act on and does not make the tile amber; the note still says it.
@@ -122,8 +139,8 @@ export function azureTile(
   const delta = paceDelta(view.month.pace, view.month.lastMonth);
   return {
     id: "azure",
-    value: money(view.month.spent, view.currency),
-    note: parts.slice(1).join(" · ") || (delta ? `pace ${delta}` : ""),
+    value: none ? "Not read" : money(view.month.spent, view.currency),
+    note: parts.slice(1).join(" · ") || (delta && !missing ? `pace ${delta}` : ""),
     health: flags || failed ? "attention" : "ok",
     summary: parts.join(" · "),
   };
@@ -318,6 +335,9 @@ interface Parts {
   status: HTMLElement;
   list: HTMLElement;
   refreshed: HTMLElement;
+  /** Cost Management in the band's foot, and the place of its note. */
+  link: HTMLButtonElement | null;
+  linkNote: HTMLElement;
 }
 
 interface SectionState {
@@ -329,38 +349,30 @@ interface SectionState {
   asOf: number;
   error: unknown;
   said: string;
-  /** The failure of the last Open Cost Management, to show the URL to copy. */
-  linkNote: string | null;
   /** An Open Cost Management is out, so a second tap cannot open a second tab. */
   linking: boolean;
   /** The server answered admin_only (2026-10-22): one quiet line, and no more polls. */
   adminOnly: boolean;
 }
 
-/** Open Cost Management: a button, and under it the URL to copy when the host would not open it. */
-function costLink(parts: Parts, state: SectionState): HTMLElement {
-  const open = button("Open Cost Management", {
-    title: "Open the Azure portal's cost analysis",
-    onClick: async () => {
-      if (state.linking) return;
-      state.linking = true;
-      state.linkNote = null;
-      try {
-        await parts.context.navigation.openExternal(COST_URL);
-      } catch (error) {
-        state.linkNote = `Could not open Azure from here (${describeError(error)}). Tap and hold to copy:`;
-      } finally {
-        state.linking = false;
-      }
-      render(parts, state);
-    },
-  });
-  open.classList.add("azure-open");
-  open.prepend(externalLinkIcon(), " ");
-  const note = state.linkNote ? notice(`${state.linkNote} `, "info") : null;
-  if (note) {
-    note.appendChild(el("code", { class: "link-copy" }, COST_URL));
-    note.append(
+/** Wire Cost Management's button; under the foot, the URL to copy when the host would not open it. */
+function costLink(parts: Parts, state: SectionState): void {
+  const open = parts.link;
+  if (!open) return;
+  open.onclick = async () => {
+    if (state.linking) return;
+    state.linking = true;
+    let failed = "";
+    try {
+      await parts.context.navigation.openExternal(COST_URL);
+    } catch (error) {
+      failed = `Could not open Azure from here (${describeError(error)}). Tap and hold to copy:`;
+    } finally {
+      state.linking = false;
+    }
+    const note = failed ? notice(`${failed} `, "info") : null;
+    note?.append(
+      el("code", { class: "link-copy" }, COST_URL),
       " ",
       button("Copy", {
         title: "Copy the link",
@@ -369,8 +381,8 @@ function costLink(parts: Parts, state: SectionState): HTMLElement {
         },
       }),
     );
-  }
-  return el("div", { class: "azure-link" }, open, note);
+    replaceChildren(parts.linkNote, [note]);
+  };
 }
 
 function render(parts: Parts, state: SectionState): void {
@@ -387,24 +399,69 @@ function render(parts: Parts, state: SectionState): void {
     const text = state.error ? null : "Reading...";
     replaceChildren(parts.list, [text ? el("p", { class: "meta" }, text) : null]);
   } else {
-    replaceChildren(parts.list, [...azureBody(state.view, state.rateLimit), costLink(parts, state)]);
+    replaceChildren(parts.list, azureBody(state.view, state.rateLimit));
   }
   parts.refreshed.textContent = state.asOf
     ? `Updated ${new Date(state.asOf).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
     : "";
+  const { view, configured, adminOnly, note, error, asOf } = state;
+  publishAzure({ view, configured, adminOnly, note, error, asOf, rateLimit: state.rateLimit });
   const tile = azureTile(state.view, state.configured, state.reading, state.error, state.rateLimit, state.adminOnly);
   setTile(state.view ? staleTile(tile, state.error) : tile, state.asOf || undefined);
 }
 
-/** The Azure card's body; activateAzure fills it. */
-export function azureSection(): HTMLElement {
+let sectionCounter = 0;
+
+/**
+ * The Cloud bill band's body (cloudBill.ts): Azure's box, the Databricks credit's (*credit*, from
+ * databricksStrip) and, closed under them, the full lists with *more* (the Databricks products).
+ */
+export function azureSection(credit?: HTMLElement, more?: HTMLElement): HTMLElement {
+  const id = `cloud-bill-more-${++sectionCounter}`;
+  const lists = el(
+    "div",
+    { class: "sp-more", id, hidden: true },
+    el(
+      "div",
+      { class: "admin-azure", "data-side": "azure" },
+      el("p", { class: "meta refreshed azure-refreshed" }),
+      targetsSection(),
+      el("section", { class: "azure-list", "aria-label": "Azure spend" }),
+    ),
+    more ? el("div", { "data-side": "credit" }, more) : null,
+  );
+  const open = el("button", { type: "button", class: "btn band-btn sp-open cb-open", "aria-expanded": "false", "aria-controls": id }, "Targets", chevronRightIcon());
+  open.addEventListener("click", () => {
+    lists.hidden = !lists.hidden;
+    open.setAttribute("aria-expanded", String(!lists.hidden));
+    // The targets fold is the first thing asked for, so it opens with the lists; it still folds on its own.
+    const head = lists.querySelector<HTMLButtonElement>(".azure-targets-head");
+    if (!lists.hidden && head?.getAttribute("aria-expanded") === "false") head.click();
+  });
   return el(
     "div",
-    { class: "admin-block admin-azure" },
-    el("p", { class: "meta refreshed azure-refreshed" }),
+    { class: "admin-block cb band-body" },
     el("div", { class: "page-status azure-status" }),
-    el("section", { class: "azure-list", "aria-label": "Azure spend" }),
-    targetsSection(),
+    el(
+      "div",
+      { class: "cb-two" },
+      el("div", { class: "sp-box cb-azure" }),
+      el("div", { class: "sp-box cb-dbx", tabindex: "-1", "data-band": "credit" }, cardGear("credit", "Databricks credit"), credit ?? null),
+    ),
+    el(
+      "div",
+      { class: "band-foot" },
+      el("span", { class: "cb-targets" }),
+      el("span", { "data-side": "credit" }, liveNeedsLink("databricks")),
+      el(
+        "span",
+        { class: "band-acts" },
+        open,
+        el("button", { type: "button", class: "btn band-btn azure-open", "data-side": "azure", title: "Open the Azure portal's cost analysis" }, "Cost Management", chevronRightIcon()),
+      ),
+    ),
+    el("div", { class: "azure-link" }),
+    lists,
   );
 }
 
@@ -433,10 +490,18 @@ export function activateAzure(context: ExtensionContext, root: HTMLElement): voi
   // In the card the header carries the time, so this one may have moved.
   const refreshed = root.querySelector<HTMLElement>(".azure-refreshed") ?? el("p");
   if (!list || !status) throw new Error("Azure section is missing");
-  const parts: Parts = { context, status, list, refreshed };
+  const parts: Parts = {
+    context,
+    status,
+    list,
+    refreshed,
+    link: root.querySelector<HTMLButtonElement>(".azure-open"),
+    linkNote: root.querySelector<HTMLElement>(".azure-link") ?? el("div"),
+  };
   const mine = ++generation;
   const live = () => generation === mine;
   stop();
+  startBill(root);
   const panel = root.querySelector<HTMLElement>(".azure-targets");
   const mounted = panel ? mountTargets(context, panel) : null;
   targets = mounted;
@@ -449,10 +514,10 @@ export function activateAzure(context: ExtensionContext, root: HTMLElement): voi
     asOf: 0,
     error: null,
     said: "",
-    linkNote: null,
     linking: false,
     adminOnly: false,
   };
+  costLink(parts, state);
   let reading: Promise<void> | null = null;
   const schedule = () => {
     if (timer) clearTimeout(timer);
@@ -522,4 +587,5 @@ export function activateAzure(context: ExtensionContext, root: HTMLElement): voi
 export function deactivateAzure(): void {
   generation++;
   stop();
+  stopBill();
 }

@@ -5,10 +5,11 @@ role presets performed (``preset_review.build_read``) and submits at most five s
 through ``submit_preset_suggestions``. This module holds them:
 
 * ``own``: a change to one preset in a user's list, as ``changes`` (``path`` and ``value``)
-  the server can apply. ``before`` is the preset when the review ran; Apply refuses with
-  ``preset_changed`` when the preset no longer matches it, and keeps ``after`` so Undo can
-  tell whether the preset is still what Apply wrote. Presets have only a list revision, no
-  per-preset history (``role_prefs``), so the two copies are the undo.
+  the server can apply. ``before`` is the preset when the review ran. Apply checks and writes
+  only the fields a suggestion changes: it refuses with ``preset_changed`` when one of them no
+  longer holds its value from ``before``, so applying one suggestion never blocks a sibling
+  that changes another field (2026-12-21). ``after`` is the preset Apply wrote; Undo puts back
+  only the suggestion's own fields, and only while they still hold what Apply wrote.
 * ``starter``: a change to the shipped starters in code, or one with no field to change. An
   admin turns it into a GitHub issue; the server never edits code.
 * ``no_change``: the reviewer checked the preset and found nothing that clears the bar.
@@ -35,13 +36,13 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ae_omni_policies import role_prefs
+from ae_omni_policies import newer_models, role_prefs
 
 _logger = logging.getLogger(__name__)
 
@@ -57,6 +58,10 @@ FORCED_MAX_AGE_S = 30 * 60.0
 RESERVATION_TTL_S = 2 * 60.0
 MAX_DUE_READS = 200
 DROPPABLE_STATUSES = frozenset({"dismissed", "issue_opened", "undone"})
+# How long an applied suggestion keeps Undo, counted from ``applied_at``. After it the change
+# is history: the card folds it away and the server refuses Undo (decided 2026-12-21, vote
+# preset-history-r1); a later revert is an ordinary edit on the Roles page.
+UNDO_WINDOW = timedelta(hours=24)
 
 Kind = Literal["own", "starter", "no_change"]
 Status = Literal[
@@ -279,6 +284,28 @@ def _iso(now: datetime) -> str:
     return now.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _stamp(record: dict[str, Any], status: str, now: datetime) -> dict[str, Any]:
+    """The ``applied_at`` this status write sets, so the Undo window starts once and never renews.
+
+    - From ``open`` or ``undone`` straight to ``applied``: now.
+    - From ``applying`` to ``applied``: when ``applying`` was written, the moment the preset
+      change began, so an Apply settled by recovery days later keeps its real start.
+    - Any write on an ``applied`` or ``undoing`` record that has no stamp (applied before
+      ``applied_at`` existed): its ``updated_at``, frozen before this write overwrites it, so a
+      failed Undo (``undoing`` then back to ``applied``) does not renew the window.
+    """
+    prior = record.get("status")
+    if status == "applied" and prior in ("open", "undone"):
+        return {"applied_at": _iso(now)}
+    if status == "applied" and prior == "applying":
+        began = _parse_iso(record.get("updated_at"))
+        return {"applied_at": _iso(began or now)}
+    if prior in ("applied", "undoing") and not record.get("applied_at"):
+        began = _parse_iso(record.get("updated_at"))
+        return {"applied_at": _iso(began)} if began is not None else {}
+    return {}
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
@@ -287,6 +314,9 @@ def _describe_role(value: Any) -> str:
     if isinstance(value, dict):
         mode = value.get("mode")
         if mode == "fixed":
+            if not value.get("model"):
+                # A persona-only reviewer slot names no model or effort.
+                return f"persona {value.get('persona')}" if value.get("persona") else "fixed"
             return f"{value.get('model')} {value.get('effort')}"
         if mode == "agent":
             return f"agent {value.get('agent_name') or value.get('agent')}"
@@ -307,12 +337,8 @@ def _walk(dump: Any, path: str) -> Any:
     return node
 
 
-def changes_text(record: dict[str, Any]) -> str:
-    """One line per change, from the preset before and after: what Apply does or did.
-
-    A role row reads ``Builder: claude-opus-5-5 high to claude-sonnet-5-5 medium``; anything else
-    reads ``path: old to new``. Empty for a record with no changes.
-    """
+def _change_pairs(record: dict[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(path, old, new)`` per change, read from ``before`` and ``after`` (or computed)."""
     changes = record.get("changes") or []
     before = record.get("before")
     after = record.get("after")
@@ -321,23 +347,166 @@ def changes_text(record: dict[str, Any]) -> str:
             after = _dump(apply_changes(before, changes))
         except (ValueError, TypeError):
             after = None
-    lines: list[str] = []
+    pairs: list[tuple[str, Any, Any]] = []
     for change in changes:
         path = str(change.get("path"))
         new = change.get("value")
-        old = _walk(before, path) if isinstance(before, dict) else None
+        old = _value(before, path) if isinstance(before, dict) else None
         if isinstance(after, dict):
-            new = _walk(after, path)
-        match = re.fullmatch(r"roles\.(\w+)", path)
-        if match and match.group(1) in role_prefs.ROLES:
-            name = match.group(1).capitalize()
-            lines.append(f"{name}: {_describe_role(old)} to {_describe_role(new)}")
+            new = _value(after, path)
+        pairs.append((path, old, new))
+    return pairs
+
+
+def _is_role_path(path: str) -> bool:
+    match = re.fullmatch(r"roles\.(\w+)", path)
+    return bool(
+        (match and match.group(1) in role_prefs.ROLES)
+        or re.fullmatch(r"roles\.reviewer\.reviewers\.\d", path)
+    )
+
+
+def changes_text(record: dict[str, Any]) -> str:
+    """One line per change, from the preset before and after: what Apply does or did.
+
+    A role row reads ``Builder: claude-opus-5-5 high to claude-sonnet-5-5 medium``; anything else
+    reads ``path: old to new``. Empty for a record with no changes.
+    """
+    lines: list[str] = []
+    for path, old, new in _change_pairs(record):
+        if _is_role_path(path):
+            lines.append(f"{field_label(path)}: {_describe_role(old)} to {_describe_role(new)}")
         else:
             lines.append(
                 f"{path}: {json.dumps(old, separators=(',', ':'))} to "
                 f"{json.dumps(new, separators=(',', ':'))}"
             )
     return "\n".join(lines)
+
+
+def _fixed_model(value: Any) -> tuple[str, str] | None:
+    if isinstance(value, dict) and value.get("mode") == "fixed" and value.get("model"):
+        return str(value["model"]), str(value.get("effort") or "")
+    return None
+
+
+def _short_role(old: Any, new: Any) -> str:
+    """``Sonnet 5.5 to Sonnet 5.6``, ``effort medium to low``, or both when both moved."""
+    a, b = _fixed_model(old), _fixed_model(new)
+    if a is None or b is None:
+        return f"{_describe_role(old)} to {_describe_role(new)}"
+    (m1, e1), (m2, e2) = a, b
+    n1, n2 = newer_models.name_of(m1), newer_models.name_of(m2)
+    if m1 != m2 and e1 == e2:
+        return f"{n1} to {n2}"
+    if m1 == m2 and e1 != e2:
+        return f"effort {e1} to {e2}"
+    return f"{n1} {e1} to {n2} {e2}"
+
+
+def history_text(record: dict[str, Any]) -> str:
+    """The short line the History list shows: ``Reviewer 2: Sonnet 5.5 to Sonnet 5.6``.
+
+    Several changes are joined with ``; ``. Falls back to the title when there are none.
+    """
+    parts: list[str] = []
+    for path, old, new in _change_pairs(record):
+        if _is_role_path(path):
+            parts.append(f"{field_label(path)}: {_short_role(old, new)}")
+        else:
+            parts.append(f"{field_label(path)}: {_shown(old)} to {_shown(new)}")
+    return "; ".join(parts) or str(record.get("title") or "")
+
+
+def _parse_iso(text: Any) -> datetime | None:
+    """An ISO time as an aware datetime; one written without an offset reads as UTC."""
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+
+
+def undo_until(record: dict[str, Any]) -> datetime | None:
+    """When Undo ends for an applied record: ``applied_at`` plus :data:`UNDO_WINDOW`.
+
+    Records applied before ``applied_at`` existed count from ``updated_at``, the time of their
+    last status change. None for a record that is not applied.
+    """
+    if record.get("status") not in ("applied", "undoing"):
+        return None
+    start = _parse_iso(record.get("applied_at")) or _parse_iso(record.get("updated_at"))
+    return start + UNDO_WINDOW if start is not None else None
+
+
+def undo_open(record: dict[str, Any], now: datetime) -> bool:
+    """True while an applied record may still be undone.
+
+    An ``undoing`` record always may: it is a half-finished Undo the next call settles.
+    """
+    if record.get("status") == "undoing":
+        return True
+    until = undo_until(record)
+    return until is not None and now < until
+
+
+_RULE_DEFAULTS = {
+    name: info.default
+    for name, info in role_prefs.Rules.model_fields.items()
+    if not info.is_required()
+}
+
+
+def _value(dump: Any, path: str) -> Any:
+    """The value at *path*, with a rule's default where the dump leaves the rule out.
+
+    ``Rules`` omits ``review_merge`` and ``reviewer_unavailable`` at their defaults, so a
+    plain walk reads None there, which is not a value Undo can write back.
+    """
+    value = _walk(dump, path)
+    if value is None and path.startswith("rules."):
+        return _RULE_DEFAULTS.get(path.split(".", 1)[1])
+    return value
+
+
+def field_changes(record: dict[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(path, from, to)`` for each change of an ``own`` record.
+
+    ``from`` is the field when the review ran (from ``before``); ``to`` is what Apply writes
+    there, read back from the validated result so it compares equal to the stored preset.
+
+    :raises ValueError: When the changes no longer make a valid preset from ``before``.
+    """
+    before = record.get("before")
+    if not isinstance(before, dict):
+        raise ValueError("the suggestion has no copy of the preset from the review")
+    after = _dump(apply_changes(before, record.get("changes") or []))
+    return [
+        (str(c.get("path")), _value(before, str(c.get("path"))), _value(after, str(c.get("path"))))
+        for c in record.get("changes") or []
+    ]
+
+
+def field_label(path: str) -> str:
+    """``Planner`` for ``roles.planner``, ``Reviewer 2`` for ``roles.reviewer.reviewers.1``."""
+    if match := re.fullmatch(r"roles\.reviewer\.reviewers\.(\d)", path):
+        return f"Reviewer {int(match.group(1)) + 1}"
+    if match := re.fullmatch(r"roles\.(\w+)", path):
+        return match.group(1).capitalize()
+    if match := re.fullmatch(r"rules\.(\w+)", path):
+        return f"The {match.group(1).replace('_', ' ')} rule"
+    return path
+
+
+def _shown(value: Any) -> str:
+    return _describe_role(value) if isinstance(value, dict) else json.dumps(value)
+
+
+def _overlaps(a: str, b: str) -> bool:
+    """True when one path is the other or sits inside it (``roles.reviewer`` and its reviewers)."""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
 
 
 def bare_title(title: str, preset_title: str | None) -> str:
@@ -352,18 +521,40 @@ def bare_title(title: str, preset_title: str | None) -> str:
     return title
 
 
-def public(record: dict[str, Any], viewer: str | None) -> dict[str, Any]:
-    """*record* for a client: no ``before``/``after``, plus ``can_apply``, ``can_undo`` and
-    ``changes_text`` (server-rendered, one line per change)."""
+def public(
+    record: dict[str, Any],
+    viewer: str | None,
+    stale: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """*record* for a client: no ``before``/``after``, plus ``can_apply``, ``can_undo``,
+    ``changes_text`` (server-rendered, one line per change), ``stale``, ``stale_message``,
+    ``undo_until`` (when Undo ends, applied records only), ``done_at`` (when it was applied or
+    last changed) and ``history_text`` (the short line the History list shows).
+
+    :param stale: Why the record can no longer apply (:meth:`SuggestionStore.stale_messages`),
+        or None. A stale record cannot be applied.
+    """
     mine = viewer is not None and record.get("owner") == viewer
     out = {k: v for k, v in record.items() if k not in ("before", "after", "prev_status")}
+    out["stale"] = stale is not None
+    out["stale_message"] = stale
     out["can_apply"] = bool(
         mine
+        and stale is None
         and record.get("kind") == "own"
         and record.get("status") in ("open", "undone", "applying")
     )
-    out["can_undo"] = bool(mine and record.get("status") in ("applied", "undoing"))
+    when = now or datetime.now(UTC)
+    until = undo_until(record)
+    out["can_undo"] = bool(
+        mine and record.get("status") in ("applied", "undoing") and undo_open(record, when)
+    )
+    out["undo_until"] = _iso(until) if until is not None else None
+    applied = record.get("status") in ("applied", "undoing")
+    out["done_at"] = (applied and record.get("applied_at")) or record.get("updated_at")
     out["changes_text"] = changes_text(record) if record.get("kind") == "own" else ""
+    out["history_text"] = history_text(record) if record.get("kind") == "own" else ""
     if isinstance(out.get("title"), str):
         out["title"] = bare_title(out["title"], out.get("preset_title")) or out["title"]
     return out
@@ -740,7 +931,9 @@ class SuggestionStore:
         self, record: dict[str, Any], status: Status, now: datetime, **fields: Any
     ) -> None:
         snapshot = copy.deepcopy(self._data)
-        record.update({"status": status, "updated_at": _iso(now), **fields})
+        record.update(
+            {"status": status, "updated_at": _iso(now), **_stamp(record, status, now), **fields}
+        )
         self._commit(snapshot)
 
     def _review_date(self, record: dict[str, Any]) -> str:
@@ -749,16 +942,78 @@ class SuggestionStore:
                 return str(review.get("at", ""))[:10]
         return str(record.get("created_at", ""))[:10]
 
+    def _set_many(
+        self, records: list[dict[str, Any]], status: Status, now: datetime, **fields: Any
+    ) -> None:
+        """:meth:`_set_status` for several records in one write."""
+        snapshot = copy.deepcopy(self._data)
+        for record in records:
+            record.update(
+                {
+                    "status": status,
+                    "updated_at": _iso(now),
+                    **_stamp(record, status, now),
+                    **fields,
+                }
+            )
+        self._commit(snapshot)
+
+    def _moved(self, record: dict[str, Any], live: dict[str, Any] | None) -> str | None:
+        """Why *record* can no longer apply to the *live* preset, or None.
+
+        Only the fields the record changes count: each must still hold its value from the
+        review. Edits to other fields, a sibling suggestion's Apply included, never count.
+        """
+        if live is None:
+            name = record.get("preset_title") or record.get("preset_id")
+            return f"The preset {name!r} no longer exists."
+        try:
+            fields = field_changes(record)
+        except (ValueError, TypeError) as exc:
+            return f"The change no longer fits: {_short(exc)}"
+        for path, old, _new in fields:
+            now = _value(live, path)
+            if now != old:
+                return (
+                    f"{field_label(path)} changed since the review on {self._review_date(record)}"
+                    f" (it is {_shown(now)} now). Dismiss it or edit the preset yourself."
+                )
+        return None
+
+    def stale_messages(self, records: list[dict[str, Any]], roles: Any) -> dict[str, str]:
+        """``{id: why}`` for the open or undone ``own`` records in *records* that are stale."""
+        out: dict[str, str] = {}
+        states: dict[str, Any] = {}
+        with self._lock:
+            self._load()
+            for record in records:
+                if record.get("kind") != "own" or record.get("status") not in ("open", "undone"):
+                    continue
+                owner = str(record.get("owner"))
+                if owner not in states:
+                    states[owner] = roles.get(owner)
+                state = states[owner]
+                current = next(
+                    (p for p in getattr(state, "presets", []) if p.id == record.get("preset_id")),
+                    None,
+                )
+                why = self._moved(record, _dump(current) if current is not None else None)
+                if why is not None:
+                    out[str(record.get("id"))] = why
+        return out
+
     def _swap(
         self,
         roles: Any,
         user: str,
-        record: dict[str, Any],
-        expect: dict[str, Any],
-        new: dict[str, Any],
-    ) -> int:
-        """Put *new* in place of the preset when it still equals *expect*; the new revision."""
-        preset_id = record["preset_id"]
+        preset_id: str,
+        build: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> tuple[int, dict[str, Any]]:
+        """Write ``build(live preset)`` in its place; ``(new revision, what was written)``.
+
+        *build* checks the fields it changes against the live preset and raises
+        :class:`SuggestionError` when one moved. It runs again on a list conflict.
+        """
         for attempt in range(2):
             state = roles.get(user)
             current = next((p for p in state.presets if p.id == preset_id), None)
@@ -766,13 +1021,7 @@ class SuggestionStore:
                 raise SuggestionError(
                     409, "preset_gone", f"The preset {preset_id!r} no longer exists."
                 )
-            if _dump(current) != expect:
-                raise SuggestionError(
-                    409,
-                    "preset_changed",
-                    f"This preset changed since the review on {self._review_date(record)}. "
-                    "Dismiss it or edit the preset yourself.",
-                )
+            new = build(_dump(current))
             swapped = [
                 role_prefs.Preset.model_validate(new) if p.id == preset_id else p
                 for p in state.presets
@@ -792,11 +1041,62 @@ class SuggestionStore:
             except role_prefs.RolesSaveError as exc:
                 raise SuggestionError(503, role_prefs.CODE_NOT_SAVED, str(exc)) from exc
             if not result.conflict:
-                return int(result.state.revision)
+                return int(result.state.revision), new
             _ = attempt
         raise SuggestionError(
             409, "conflict", "The role presets changed on another device; reload and retry."
         )
+
+    def _apply_build(
+        self, records: list[dict[str, Any]]
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        """A :meth:`_swap` builder that writes every change of *records* onto the live preset."""
+
+        def build(live: dict[str, Any]) -> dict[str, Any]:
+            changes: list[dict[str, Any]] = []
+            for record in records:
+                if why := self._moved(record, live):
+                    raise SuggestionError(409, "preset_changed", why)
+                changes.extend(record.get("changes") or [])
+            try:
+                return _dump(apply_changes(live, changes))
+            except (ValueError, TypeError) as exc:
+                raise SuggestionError(
+                    422, "invalid_change", f"The change no longer fits: {_short(exc)}"
+                ) from exc
+
+        return build
+
+    def _undo_build(self, record: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        """A :meth:`_swap` builder that puts back only the fields *record* changed."""
+
+        def build(live: dict[str, Any]) -> dict[str, Any]:
+            try:
+                fields = field_changes(record)
+            except (ValueError, TypeError) as exc:
+                raise SuggestionError(
+                    422, "invalid_change", f"The change no longer fits: {_short(exc)}"
+                ) from exc
+            for path, _old, new in fields:
+                now = _value(live, path)
+                if now != new:
+                    raise SuggestionError(
+                        409,
+                        "preset_changed",
+                        f"{field_label(path)} changed after this suggestion was applied (it is "
+                        f"{_shown(now)} now), so Undo would overwrite that. Edit the preset "
+                        "yourself.",
+                    )
+            try:
+                return _dump(
+                    apply_changes(live, [{"path": p, "value": old} for p, old, _ in fields])
+                )
+            except (ValueError, TypeError) as exc:
+                raise SuggestionError(
+                    422, "invalid_change", f"The old value no longer fits: {_short(exc)}"
+                ) from exc
+
+        return build
 
     def _live(self, roles: Any, user: str, record: dict[str, Any]) -> tuple[Any, int]:
         """``(the live preset as a dump or None, the list revision)``."""
@@ -807,20 +1107,29 @@ class SuggestionStore:
     def _recover(self, roles: Any, user: str, record: dict[str, Any], when: datetime) -> bool:
         """Settle a record left in ``applying`` or ``undoing`` by a failed write.
 
-        The live preset decides: equal to the step's target means the swap landed, so the final
-        status is recorded and True returns; otherwise the status goes back to what it was.
+        The live preset decides: when every field the record changes holds the step's target
+        value, the swap landed, so the final status is recorded and True returns; otherwise the
+        status goes back to what it was.
         """
         status = record.get("status")
         if status not in ("applying", "undoing"):
             return False
-        target = record.get("after") if status == "applying" else record.get("before")
         live, revision = self._live(roles, user, record)
-        if live is not None and live == target:
+        try:
+            fields = field_changes(record)
+        except (ValueError, TypeError):
+            fields = []
+        target = 2 if status == "applying" else 1
+        if live is not None and fields and all(_value(live, f[0]) == f[target] for f in fields):
+            # Apply records ``after`` only with its final write, so a recovered Apply takes the
+            # live preset as ``after``; Undo needs it.
+            extra = {"after": live} if status == "applying" else {}
             self._set_status(
                 record,
                 "applied" if status == "applying" else "undone",
                 when,
                 applied_revision=revision,
+                **extra,
             )
             return True
         self._set_status(record, record.get("prev_status") or "open", when)
@@ -835,9 +1144,8 @@ class SuggestionStore:
         *,
         working: Status,
         done: Status,
-        expect: dict[str, Any],
-        new: dict[str, Any],
-        fields: dict[str, Any],
+        build: Callable[[dict[str, Any]], dict[str, Any]],
+        keep_after: bool,
     ) -> int:
         """Record *working* first, swap the preset, then record *done*.
 
@@ -845,14 +1153,15 @@ class SuggestionStore:
         next Apply or Undo settles through :meth:`_recover`.
         """
         prior = record.get("status")
-        self._set_status(record, working, when, prev_status=prior, **fields)
+        self._set_status(record, working, when, prev_status=prior)
         try:
-            revision = self._swap(roles, user, record, expect, new)
+            revision, new = self._swap(roles, user, record["preset_id"], build)
         except SuggestionError:
             with contextlib.suppress(SuggestionError):
                 self._set_status(record, prior, when)
             raise
-        self._set_status(record, done, when, applied_revision=revision)
+        extra = {"after": new} if keep_after else {}
+        self._set_status(record, done, when, applied_revision=revision, **extra)
         return revision
 
     def apply(
@@ -860,8 +1169,10 @@ class SuggestionStore:
     ) -> tuple[dict[str, Any], int]:
         """Apply an ``own`` suggestion to *user*'s preset; ``(record, new revision)``.
 
-        The record is written as ``applying`` (with ``after``) before the preset changes and as
-        ``applied`` after, so a failure between the two is found and settled on the next try.
+        Only the fields the suggestion changes are checked and written: each must still hold
+        its value from the review, and the rest of the live preset is kept as it is. The record
+        is written as ``applying`` before the preset changes and as ``applied`` (with ``after``)
+        after, so a failure between the two is found and settled on the next try.
 
         :raises SuggestionError: 404, 403 ``not_owner``, 409 ``not_applicable``,
             409 ``preset_changed``, 409 ``preset_gone``, 409 ``conflict``, 422 ``invalid_change``.
@@ -883,13 +1194,6 @@ class SuggestionStore:
                 )
             if self._recover(roles, user, record, when):
                 return copy.deepcopy(record), int(record.get("applied_revision") or 0)
-            before = record.get("before")
-            try:
-                new = _dump(apply_changes(before, record.get("changes") or []))
-            except (ValueError, TypeError) as exc:
-                raise SuggestionError(
-                    422, "invalid_change", f"The change no longer fits: {_short(exc)}"
-                ) from exc
             revision = self._two_step(
                 roles,
                 user,
@@ -897,18 +1201,138 @@ class SuggestionStore:
                 when,
                 working="applying",
                 done="applied",
-                expect=before,
-                new=new,
-                fields={"after": new},
+                build=self._apply_build([record]),
+                keep_after=True,
             )
             return copy.deepcopy(record), revision
+
+    def apply_all(
+        self,
+        user: str,
+        review_id: str,
+        *,
+        roles: Any | None = None,
+        now: datetime | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Apply every open ``own`` suggestion of *user* from review *review_id*.
+
+        Skipped, each with a ``reason`` and a ``message``: ``stale`` (a field it changes moved
+        since the review), ``conflict`` (another suggestion here changes the same field; neither
+        is applied) and ``failed`` (its preset's write failed). Each preset is written once, all
+        or nothing; a failed preset leaves its suggestions open and the other presets still
+        apply. Every applied record keeps its own Undo.
+
+        :returns: ``(applied records, skipped entries)``.
+        :raises SuggestionError: 404 ``not_found`` when *user* has no suggestion in that review.
+        """
+        roles = roles or role_prefs.store()
+        when = now or datetime.now(UTC)
+        with self._lock:
+            self._load()
+            mine = [
+                r
+                for r in self._data["suggestions"]
+                if r.get("review_id") == review_id and r.get("owner") == user
+            ]
+            if not mine:
+                raise SuggestionError(
+                    404, "not_found", f"you have no suggestions from review {review_id}"
+                )
+            skipped: list[dict[str, Any]] = []
+
+            def skip(record: dict[str, Any], reason: str, message: str) -> None:
+                skipped.append({"id": record["id"], "reason": reason, "message": message})
+
+            ready: list[tuple[dict[str, Any], list[str]]] = []
+            lives: dict[str, Any] = {}
+            for record in mine:
+                if record.get("kind") != "own" or record.get("status") != "open":
+                    continue
+                try:
+                    paths = [f[0] for f in field_changes(record)]
+                except (ValueError, TypeError) as exc:
+                    skip(record, "stale", f"The change no longer fits: {_short(exc)}")
+                    continue
+                preset_id = str(record.get("preset_id"))
+                if preset_id not in lives:
+                    lives[preset_id] = self._live(roles, user, record)[0]
+                # Stale first, so a stale suggestion never blocks a sibling as a conflict.
+                if why := self._moved(record, lives[preset_id]):
+                    skip(record, "stale", why)
+                    continue
+                ready.append((record, paths))
+            by_preset: dict[str, list[dict[str, Any]]] = {}
+            for record, paths in ready:
+                rivals = [
+                    other
+                    for other, other_paths in ready
+                    if other is not record
+                    and other.get("preset_id") == record.get("preset_id")
+                    and any(_overlaps(a, b) for a in paths for b in other_paths)
+                ]
+                if rivals:
+                    names = ", ".join(field_label(p) for p in paths)
+                    skip(
+                        record,
+                        "conflict",
+                        f"{names}: another suggestion in this review changes the same field, "
+                        "so neither was applied. Apply one of them by hand.",
+                    )
+                else:
+                    by_preset.setdefault(str(record["preset_id"]), []).append(record)
+            applied: list[dict[str, Any]] = []
+            # A failed write of the suggestions file puts the store back to its last saved
+            # copy, so the records in hand no longer belong to it: stop there and report the
+            # rest as failed rather than change presets the store cannot record.
+            stopped: str | None = None
+            for preset_id, todo in by_preset.items():
+                if stopped is not None:
+                    for record in todo:
+                        skip(record, "failed", stopped)
+                    continue
+                try:
+                    self._set_many(todo, "applying", when, prev_status="open")
+                except SuggestionError as exc:
+                    stopped = exc.message
+                    for record in todo:
+                        skip(record, "failed", exc.message)
+                    continue
+                try:
+                    revision, new = self._swap(roles, user, preset_id, self._apply_build(todo))
+                except SuggestionError as exc:
+                    try:
+                        self._set_many(todo, "open", when)
+                    except SuggestionError as back:
+                        stopped = back.message
+                    for record in todo:
+                        skip(record, "failed", exc.message)
+                    continue
+                try:
+                    self._set_many(todo, "applied", when, applied_revision=revision, after=new)
+                except SuggestionError as exc:
+                    stopped = exc.message
+                    for record in todo:
+                        skip(
+                            record,
+                            "failed",
+                            "The preset changed, but the suggestion could not be marked applied "
+                            f"({exc.message}). Press Apply on it to finish.",
+                        )
+                    continue
+                applied.extend(todo)
+            return copy.deepcopy(applied), skipped
 
     def undo(
         self, user: str, sid: str, *, roles: Any | None = None, now: datetime | None = None
     ) -> tuple[dict[str, Any], int]:
-        """Put the preset back to ``before`` when it is still ``after``; ``(record, revision)``.
+        """Put back the fields this suggestion changed; ``(record, revision)``.
 
-        Written as ``undoing`` before the swap and ``undone`` after, like :meth:`apply`.
+        Each field must still hold what Apply wrote; other fields, including ones a sibling
+        suggestion changed after this one, are kept. Written as ``undoing`` before the swap and
+        ``undone`` after, like :meth:`apply`. Undo is open for :data:`UNDO_WINDOW` after Apply.
+
+        :raises SuggestionError: 404, 403 ``not_owner``, 409 ``not_applicable``,
+            409 ``undo_expired``, 409 ``preset_changed``, 409 ``preset_gone``.
         """
         roles = roles or role_prefs.store()
         when = now or datetime.now(UTC)
@@ -923,6 +1347,12 @@ class SuggestionStore:
                 )
             if self._recover(roles, user, record, when):
                 return copy.deepcopy(record), int(record.get("applied_revision") or 0)
+            if not undo_open(record, when):
+                raise SuggestionError(
+                    409,
+                    "undo_expired",
+                    "Undo ends 24 hours after Apply. Change the preset on the Roles page instead.",
+                )
             revision = self._two_step(
                 roles,
                 user,
@@ -930,9 +1360,8 @@ class SuggestionStore:
                 when,
                 working="undoing",
                 done="undone",
-                expect=record["after"],
-                new=record["before"],
-                fields={},
+                build=self._undo_build(record),
+                keep_after=False,
             )
             return copy.deepcopy(record), revision
 

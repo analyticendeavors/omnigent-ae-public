@@ -265,6 +265,7 @@ def test_tokens_totals_series_and_change_vs_prior_window(_files: Path) -> None:
             tok_line(3, {"input_tokens": 400, "output_tokens": 100}, age_days=3),
             tok_line(4, 2_000_000, age_days=9),  # prior window of the 7 day view
             line(5, age_days=1),  # no tokens recorded
+            line(6, age_days=20),  # in neither window; the log reaches back past the prior one
         ],
     )
     view = preset_stats.compute(7, now=NOW)
@@ -579,7 +580,9 @@ def test_amended_line_keeps_its_first_at(_files: Path) -> None:
     first = line(1, cost=1.0, rev=0, run_key="k", age_days=20)
     amended = line(1, cost=9.0, rev=1, run_key="k", age_days=1)
     write(_files, [first, amended])
-    assert preset_stats.compute(7, now=NOW)["kpis"]["runs"] == 0  # still where it ended
+    # No row in this window, so compute asks the session store: give it an empty one of its own.
+    week = preset_stats.compute(7, now=NOW, store_factory=lambda: Store([]))
+    assert week["kpis"]["runs"] == 0  # still where it ended
     view = preset_stats.compute(30, now=NOW)
     assert view["kpis"]["cost"] == 9.0  # content from the highest rev
     (run,) = view["presets"][0]["recent"]
@@ -758,6 +761,7 @@ def test_no_cache_and_a_failed_recompute_answers_state_error(
 
 def test_tokens_change_needs_tokens_on_half_the_runs_of_each_window(_files: Path) -> None:
     full = [
+        line(99, age_days=20),  # in neither window; the log reaches back past the prior one
         tok_line(1, 1_000_000, age_days=1),
         tok_line(2, 1_000_000, age_days=2),
         tok_line(3, 500_000, age_days=9),
@@ -770,10 +774,10 @@ def test_tokens_change_needs_tokens_on_half_the_runs_of_each_window(_files: Path
     assert preset_stats.compute(7, now=NOW)["kpis"]["tokens_change_pct"] is not None
     # A window where under half of the runs carry tokens draws no change.
     many_bare = [line(10 + i, age_days=1) for i in range(3)]
-    write(_files, [full[0], *many_bare, full[2], full[3]])
+    write(_files, [full[0], full[1], *many_bare, full[3], full[4]])
     assert preset_stats.compute(7, now=NOW)["kpis"]["tokens_change_pct"] is None
     prior_bare = [line(20 + i, age_days=9) for i in range(3)]
-    write(_files, [full[0], full[1], full[2], *prior_bare])
+    write(_files, [full[0], full[1], full[2], full[3], *prior_bare])
     assert preset_stats.compute(7, now=NOW)["kpis"]["tokens_change_pct"] is None
 
 
@@ -820,3 +824,284 @@ def test_short_runs_on_the_rest_side_do_not_dilute_the_comparison(_files: Path) 
     got = [t for t in preset_stats.compute(30, now=NOW)["takeaways"] if t["id"] == "cost:a"]
     assert got and "$3.00" in got[0]["why"]
     assert "under 3 minutes are left out" in got[0]["why"]
+
+
+# -- a session that ends more than once (2026-11-30): each line carries the session's totals
+
+
+def end(
+    models: dict[str, tuple[float, int]],
+    *,
+    age_days: float,
+    wall: float = 1800,
+    session: str = "s1",
+    preset: str = "balanced",
+    rev: int = 0,
+    agents: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """One end of *session*; *models* is ``{model: (total usd, total tokens)}`` so far."""
+    out = line(1, preset=preset, wall=wall, age_days=age_days, rev=rev, agents=agents)
+    out["session"] = session
+    out["run_key"] = f"{session}:{age_days}:review"
+    out["cost"] = {
+        "total_usd": sum(usd for usd, _ in models.values()),
+        "by_model": {
+            m: {"usd": usd, "input_tokens": tokens, "output_tokens": 0, "total_tokens": tokens}
+            for m, (usd, tokens) in models.items()
+        },
+    }
+    return out
+
+
+def read_all() -> list[dict[str, Any]]:
+    runs = sorted(preset_stats.read_log_runs(0, NOW), key=lambda r: r["at"])
+    for run in runs:
+        assert (run["cost"] or 0.0) == pytest.approx(sum(run["by_model"].values()))
+    return runs
+
+
+def test_each_end_of_a_session_gets_only_what_it_added(_files: Path) -> None:
+    ends = [
+        end({"opus": (1.0, 100)}, age_days=3),
+        end({"opus": (3.0, 300), "haiku": (0.5, 50)}, age_days=2),
+        end({"opus": (6.0, 700), "haiku": (1.5, 90)}, age_days=1),
+    ]
+    # The older lines sit in the rotation file.
+    write(_files.with_name(_files.name + ".1"), ends[:2])
+    write(_files, ends[2:])
+    runs = read_all()
+    assert [r["cost"] for r in runs] == [1.0, 2.5, 4.0]
+    assert [r["tokens"] for r in runs] == [100, 250, 440]
+    assert sum(r["cost"] for r in runs) == 7.5
+    assert preset_stats.compute(30, now=NOW)["kpis"]["tokens"] == 790
+
+
+def test_amending_an_earlier_end_leaves_the_later_delta_alone(_files: Path) -> None:
+    ends = [
+        end({"opus": (1.0, 100)}, age_days=3),
+        end({"opus": (3.0, 300)}, age_days=2),
+        end({"opus": (6.0, 600)}, age_days=1),
+    ]
+    # The amendment raises the second end's totals; a reader that kept rev 0 would fail.
+    amended = {**end({"opus": (4.0, 450)}, age_days=2), "rev": 1, "at": int(NOW - 0.5 * DAY)}
+    write(_files, [*ends, amended])
+    runs = read_all()
+    assert [r["cost"] for r in runs] == [1.0, 3.0, 2.0]
+    assert [r["tokens"] for r in runs] == [100, 350, 150]
+
+
+def test_an_end_before_the_window_is_still_subtracted(_files: Path) -> None:
+    write(
+        _files,
+        [end({"opus": (5.0, 500)}, age_days=20), end({"opus": (7.0, 700)}, age_days=1)],
+    )
+    (run,) = preset_stats.read_log_runs(NOW - 7 * DAY, NOW)
+    assert run["cost"] == 2.0 and run["tokens"] == 200
+
+
+def test_a_dip_and_recovery_is_not_paid_twice(_files: Path) -> None:
+    write(
+        _files,
+        [
+            end({"opus": (100.0, 100), "haiku": (4.0, 40)}, age_days=3),
+            end({"opus": (80.0, 80)}, age_days=2),  # the family shrank
+            end({"opus": (100.0, 100), "haiku": (4.0, 40)}, age_days=1),
+        ],
+    )
+    runs = read_all()
+    assert [r["cost"] for r in runs] == [104.0, None, None]
+    assert [r["tokens"] for r in runs] == [140, None, None]
+
+
+def test_a_preset_change_charges_the_new_preset_only_the_delta(_files: Path) -> None:
+    write(
+        _files,
+        [
+            end({"opus": (5.0, 500)}, age_days=2, preset="a"),
+            end({"opus": (8.0, 800)}, age_days=1, preset="b"),
+        ],
+    )
+    view = preset_stats.compute(30, now=NOW)
+    assert {p["id"]: p["total_tokens"] for p in view["presets"]} == {"a": 500, "b": 300}
+    assert view["kpis"]["cost"] == 8.0
+
+
+def test_the_next_delta_absorbs_a_missing_end(_files: Path) -> None:
+    # The end at 2.0 never reached the log, and another session's lines do not mix in.
+    write(
+        _files,
+        [
+            end({"opus": (1.0, 100)}, age_days=3),
+            end({"opus": (9.0, 900)}, age_days=2.5, session="s2"),
+            end({"opus": (3.0, 300)}, age_days=1),
+        ],
+    )
+    assert [r["cost"] for r in read_all()] == [1.0, 9.0, 2.0]
+
+
+def test_wall_time_and_start_are_per_end(_files: Path) -> None:
+    ends = [
+        end({"opus": (1.0, 100)}, age_days=3, wall=5000),
+        end({"opus": (2.0, 200)}, age_days=2, wall=7000),
+        end({"opus": (3.0, 300)}, age_days=1.5, wall=6000),
+        end({"opus": (4.0, 400)}, age_days=1, wall=7500),
+    ]
+    write(_files, ends)
+    runs = read_all()
+    assert [r["wall_s"] for r in runs] == [5000, 2000, 0, 500]
+    assert [r["start_at"] for r in runs] == [
+        e["at"] - r["wall_s"] for e, r in zip(ends, runs, strict=True)
+    ]
+    assert preset_stats.compute(30, now=NOW)["kpis"]["median_wall_s"] == 1250
+
+
+def test_one_session_that_stays_hung_counts_once(_files: Path) -> None:
+    sticky = [end({"opus": (n, n)}, age_days=4 - n, agents=[hung("builder")]) for n in (1, 2, 3)]
+    write(_files, sticky)
+    view = preset_stats.compute(30, now=NOW)
+    assert view["takeaways"] == []
+    assert view["kpis"]["hung_runs"] == 1 and view["presets"][0]["hung_runs"] == 1
+    others = [
+        end({"opus": (1, 1)}, age_days=1, session=s, agents=[hung("builder")])
+        for s in ("s2", "s3")
+    ]
+    write(_files, [*sticky, *others])
+    (take,) = preset_stats.compute(30, now=NOW)["takeaways"]
+    assert take["text"] == "Builder hung 3 times"
+    assert "in 3 sessions. Presets: Balanced (3)." in take["why"]
+
+
+@pytest.mark.parametrize(("first_age", "covered"), [(10, False), (12.9, False), (13.1, True)])
+def test_changes_need_a_log_that_reaches_the_prior_window(
+    _files: Path, first_age: float, covered: bool
+) -> None:
+    # The 7 day prior window starts 14 days back; one day short of that is close enough.
+    # The oldest line sits in the rotation file.
+    write(_files.with_name(_files.name + ".1"), [tok_line(3, 1_000_000, age_days=first_age)])
+    write(
+        _files,
+        [tok_line(1, 2_000_000, age_days=1), tok_line(2, 1_000_000, age_days=9)],
+    )
+    kpis = preset_stats.compute(7, now=NOW)["kpis"]
+    changes = [kpis[k] for k in ("cost_change_pct", "tokens_change_pct", "wall_change_s")]
+    assert all((c is not None) is covered for c in changes)
+
+
+def _tok(value: Any, age_days: float, key: str = "input_tokens") -> dict[str, Any]:
+    out = end({"opus": (1.0, 0)}, age_days=age_days)
+    bucket = out["cost"]["by_model"]["opus"]
+    for k in ("input_tokens", "output_tokens", "total_tokens"):
+        bucket.pop(k)
+    if value != "absent":
+        bucket[key] = value
+    return out
+
+
+@pytest.mark.parametrize("missing", [None, "absent"])
+def test_a_null_or_absent_field_does_not_reset_the_peak(_files: Path, missing: Any) -> None:
+    write(_files, [_tok(100, 3), _tok(missing, 2), _tok(100, 1)])
+    runs = read_all()
+    assert sum(r["tokens"] or 0 for r in runs) == 100
+
+
+def test_null_cost_and_wall_do_not_reset_the_peak(_files: Path) -> None:
+    ends = [end({"opus": (5.0, 50)}, age_days=d, wall=w) for d, w in ((3, 600), (2, 0), (1, 600))]
+    ends[1]["cost"] = {"total_usd": None, "by_model": {"opus": {"usd": None}}}
+    ends[1]["wall_s"] = None
+    write(_files, ends)
+    runs = read_all()
+    assert sum(r["cost"] or 0.0 for r in runs) == 5.0
+    assert [r["wall_s"] for r in runs] == [600, None, 0]
+
+
+def test_a_single_line_session_and_a_sessionless_line_count_whole(_files: Path) -> None:
+    solo = end({"opus": (4.0, 400)}, age_days=2)
+    anon = end({"opus": (3.0, 300)}, age_days=1)
+    del anon["session"]
+    write(_files, [solo, anon])
+    assert [r["cost"] for r in read_all()] == [4.0, 3.0]
+
+
+def test_total_usd_without_by_model_is_delta_d(_files: Path) -> None:
+    ends = [end({"opus": (5.0, 0)}, age_days=2), end({"opus": (7.0, 0)}, age_days=1)]
+    for e in ends:
+        e["cost"] = {"total_usd": e["cost"]["total_usd"], "by_model": {}}
+    write(_files, ends)
+    assert [r["cost"] for r in preset_stats.read_log_runs(0, NOW)] == [5.0, 2.0]
+
+
+def test_buckets_without_usd_keep_the_total(_files: Path) -> None:
+    ends = [end({"opus": (5.0, 0)}, age_days=2), end({"opus": (7.0, 0)}, age_days=1)]
+    for e in ends:
+        e["cost"]["by_model"] = {"opus": {"input_tokens": 1}}
+    write(_files, ends)
+    assert [r["cost"] for r in preset_stats.read_log_runs(0, NOW)] == [5.0, 2.0]
+
+
+def test_a_zero_cost_delta_stays_out_of_the_cost_median(_files: Path) -> None:
+    write(
+        _files,
+        [
+            end({"opus": (4.0, 40)}, age_days=3),
+            end({"opus": (4.0, 40)}, age_days=2),  # re-end, no new spend
+            end({"opus": (10.0, 100)}, age_days=1),
+        ],
+    )
+    runs = read_all()
+    assert [r["cost"] for r in runs] == [4.0, None, 6.0]
+    assert len(runs) == 3
+    assert preset_stats.compute(30, now=NOW)["presets"][0]["median_cost"] == 5.0
+
+
+def test_session_less_hung_runs_each_count(_files: Path) -> None:
+    ends = [end({"opus": (1.0, 1)}, age_days=d, agents=[hung("builder")]) for d in (2, 1)]
+    for i, e in enumerate(ends):
+        del e["session"]
+        e["run_key"] = f"k{i}"
+    write(_files, ends)
+    assert preset_stats.compute(30, now=NOW)["kpis"]["hung_runs"] == 2
+
+
+def _wide_view(counts: list[int]) -> dict[str, Any]:
+    run = {"session": "s" * 32, "title": "A run with a title of a usual length", "cost": 1.25}
+    return {
+        "state": "ready",
+        "presets": [
+            {
+                "id": f"p{i}",
+                "runs": count,
+                "recent": [{**run, "at": f"{n:04d}"} for n in range(count)],
+            }
+            for i, count in enumerate(counts)
+        ],
+    }
+
+
+def test_an_answer_over_the_limit_drops_the_oldest_runs_of_the_longest_lists() -> None:
+    view = _wide_view([500, 200, 3])
+    before = json.dumps(view)
+    fitted = preset_stats.fit(view)
+    size = len(json.dumps(fitted, separators=(",", ":")))
+    assert preset_stats.MAX_CHARS - 300 < size <= preset_stats.MAX_CHARS
+    first, second, third = fitted["presets"]
+    assert abs(len(first["recent"]) - len(second["recent"])) <= 1
+    assert len(third["recent"]) == 3  # a short list keeps every run
+    assert [r["at"] for r in first["recent"][:2]] == ["0000", "0001"]  # the newest stay
+    assert first["runs"] == 500  # the page says "the newest N of 500"
+    assert json.dumps(view) == before  # the shared cache is not cut
+
+
+def test_an_answer_under_the_limit_is_not_touched() -> None:
+    view = _wide_view([20, 5])
+    assert preset_stats.fit(view) is view
+
+
+def test_the_cached_answer_is_fitted_when_it_is_read() -> None:
+    preset_stats._state["loaded"] = True
+    preset_stats._state["windows"]["30"] = {
+        "at": preset_stats.time.time(),
+        "view": _wide_view([900]),
+    }
+    answer = preset_stats.overview(30)
+    assert len(json.dumps(answer, separators=(",", ":"))) <= preset_stats.MAX_CHARS
+    assert answer["presets"][0]["runs"] == 900

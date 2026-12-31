@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:32:44 -0800
+Subject: [PATCH] [ae-patch] Show a family chat's waits in the dock of the chat
+ that started it
+
+---
+ web/src/components/AeActionDock.tsx           | 22 +++--
+ .../components/aeProgress/AeProgressSheet.tsx | 16 +++-
+ .../aeProgress/AeProgressTrack.test.tsx       | 92 +++++++++++++++++++
+ .../components/aeProgress/AeQuestionCards.tsx | 52 +++++++++--
+ web/src/lib/aeFamilyWaiting.test.tsx          | 66 +++++++++++++
+ web/src/lib/aeFamilyWaiting.ts                | 65 +++++++++++++
+ web/src/lib/aeWaitingCards.ts                 | 34 +++++--
+ web/src/lib/aeWaitingInbox.ts                 |  9 +-
+ 8 files changed, 323 insertions(+), 33 deletions(-)
+ create mode 100644 web/src/lib/aeFamilyWaiting.test.tsx
+ create mode 100644 web/src/lib/aeFamilyWaiting.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 863119354ea43baf4921a8ea0cbf1ae1837da4db..4124d3ca493c60785effb87ba75c65d09f46a6a7 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -92,8 +92,10 @@ import {
+   aeOnYouCount,
+   useAeCardHold,
+   useAeWaitingList,
++  aeWaitingIsOwn,
+ } from "@/lib/aeWaitingCards";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
++import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+ import { aeInboxItems } from "@/lib/aeWaitingInbox";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+@@ -875,20 +877,24 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // This chat's open questions, from the list the sidebar already polls: they open the tray
+   // first, and with no record they alone make the track and the tray.
+   const waiting = useAeWaitingList().data?.items;
+-  const questions = aeChatQuestions(waiting, sessionId);
+-  const cardsOnYou = aeOnYouCount(progress, waiting, sessionId);
++  // Other chats' waits show only in the master chat; every other chat lists its own and those
++  // of the family chats it started.
++  const masterId = useAeMasterChatIdIfCached();
++  const isMaster = Boolean(sessionId) && sessionId === masterId;
++  const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
++  const questions = aeChatQuestions(waiting, sessionId, family);
++  const cardsOnYou = aeOnYouCount(progress, waiting, sessionId, family);
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+-  // Other chats' waits show only in the master chat.
+-  const masterId = useAeMasterChatIdIfCached();
+-  const isMaster = Boolean(sessionId) && sessionId === masterId;
+-  const inbox = aeInboxItems(waiting, null, sessionId);
++  const inbox = aeInboxItems(waiting, null, sessionId, family);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+-  // This chat's own stopped and step lines make a pane too: the track counts them and opens
++  // This chat's own and its family's stopped and step lines make a pane too: the track counts them and opens
+   // them. The master chat reaches its own through the Your move pill with the rest.
+   const ownOnly =
+-    hasCards || isMaster ? 0 : inbox.filter((item) => item.session_id === sessionId).length;
++    hasCards || isMaster
++      ? 0
++      : inbox.filter((item) => aeWaitingIsOwn(item, sessionId, family)).length;
+   const pane = hasCards || ownOnly > 0;
+   const onYou = cardsOnYou + ownOnly;
+   // A master chat with nothing of its own shows just a "Your move · N" pill for every chat's
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index fed7c2a3c582b231c00cd7bb7f17d4305d5a3c9b..aa25ec9ced46762116c3a3cb5c99d94a7676504b 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -43,7 +43,13 @@ import {
+   type AeProgressUnplaced,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+-import { type AeWaitingItem, useAeCardHold, useAeWaitingList } from "@/lib/aeWaitingCards";
++import {
++  type AeWaitingItem,
++  aeWaitingIsOwn,
++  useAeCardHold,
++  useAeWaitingList,
++} from "@/lib/aeWaitingCards";
++import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+@@ -659,7 +665,8 @@ function FoldedSummary({ view, nowMs }: { view: AeProgressView; nowMs: number })
+  * This chat's open questions and its steps on the user in one list (`aeChatQuestions`, then
+  * the steps), then a view that has a record (`aeProgressShows`); with no record, the questions
+  * alone. While the list shows, the timeline folds to one line under it (Show opens it).
+- * A chat lists only its own waits; the master chat lists every chat's.
++ * A chat lists its own waits and those of the family chats it started; the master chat lists
++ * every chat's.
+  */
+ export function AeProgressSheet({
+   view,
+@@ -685,8 +692,9 @@ export function AeProgressSheet({
+   const waiting = useAeWaitingList().data?.items;
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+-  const all = aeInboxItems(waiting, view, sessionId);
+-  const inbox = isMaster ? all : all.filter((item) => item.session_id === sessionId);
++  const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
++  const all = aeInboxItems(waiting, view, sessionId, family);
++  const inbox = isMaster ? all : all.filter((item) => aeWaitingIsOwn(item, sessionId, family));
+   const list = Boolean(sessionId) && (questions.length > 0 || hold !== null);
+   // This chat's steps join its questions' list; a stopped chat's line stays in the box.
+   const ownStep = (item: AeWaitingItem) =>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 9f085b62d366a3595aa9e0f6a481f7b7f5e6c609..a873bd033f218cbf8dbf680f7fd2601b9c0e6fdc 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -9,6 +9,7 @@ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AeActionDock } from "@/components/AeActionDock";
++import { useChatStore } from "@/store/chatStore";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+@@ -760,6 +761,97 @@ describe("questions first in the open pane", () => {
+     expect(fold).toHaveTextContent(/Hide ‹$/);
+   });
+ 
++  const CHILD = "conv_child";
++  const childCard = () =>
++    question({
++      id: "card_child",
++      text: "Two chats hold the Social tab work. Which one continues?",
++      choices: ["This chat continues", "The other chat continues"],
++      session_id: CHILD,
++      session_title: "Social tab round 3",
++      url: `/c/${CHILD}?message=resp_9`,
++    });
++  /** The conversation list the sidebar and the rail's Child chats read. */
++  const seedRows = (client: QueryClient) =>
++    act(() => {
++      const row = (id: string, labels: Record<string, string>) => ({ id, labels, updated_at: 1 });
++      client.setQueryData(["conversations", "", false], {
++        pages: [
++          {
++            data: [
++              row(SID, {}),
++              row(CHILD, { "ae.orch": SID }),
++              row("conv_other", {}),
++              row("conv_third", { "ae.orch": "conv_other" }),
++            ],
++            has_more: false,
++            last_id: null,
++          },
++        ],
++        pageParams: [undefined],
++      });
++    });
++
++  it("shows a child chat's card in its parent, by the child's name, and counts it", async () => {
++    useChatStore.setState({ queuedMessages: [] });
++    const { client } = setup(null, null, [childCard(), ...elsewhere()]);
++    seedRows(client);
++    expect(await screen.findByTestId("ae-progress-on-you")).toHaveTextContent("1 on you");
++    fireEvent.click(await track());
++    const cards = await screen.findByTestId("ae-questions");
++    expect(within(cards).getByText(/Which one continues/)).toBeTruthy();
++    expect(within(cards).getByTestId("ae-q-from")).toHaveTextContent("Social tab round 3");
++    expect(within(cards).getByTestId("ae-q-jump")).toBeTruthy();
++    expect(screen.queryByText(/H1 notes builder|Meet page widget/)).toBeNull();
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++    // The answer is queued for the child's chat, never the parent's.
++    fireEvent.click(within(cards).getByText("This chat continues"));
++    expect(useChatStore.getState().queuedMessages.map((m) => m.conversationId)).toEqual([CHILD]);
++    useChatStore.setState({ queuedMessages: [] });
++  });
++
++  it("counts a child's card beside this chat's own, naming only the child's", async () => {
++    const own = question({ asked_at: AE_PROGRESS_PLAN_NOW_MS / 1000 - 60 });
++    const { client } = setup(null, null, [own, childCard()]);
++    seedRows(client);
++    expect(await screen.findByTestId("ae-progress-on-you")).toHaveTextContent("2 on you");
++    fireEvent.click(await track());
++    const cards = await screen.findByTestId("ae-questions");
++    expect(within(cards).getAllByTestId("ae-q-from")).toHaveLength(1);
++    expect(within(cards).getByTestId("ae-q-row")).toHaveTextContent("Social tab round 3");
++  });
++
++  it("lists a child's stopped line in its parent's pane, and no other chat's", async () => {
++    const stopped = question({
++      id: `stopped:${CHILD}`,
++      kind: "stopped",
++      text: "Social tab round 3, stopped on you",
++      choices: [],
++      session_id: CHILD,
++      session_title: "Social tab round 3",
++    });
++    const { client } = setup(null, null, [stopped, ...elsewhere()]);
++    seedRows(client);
++    expect(await screen.findByTestId("ae-progress-on-you")).toHaveTextContent("1 on you");
++    fireEvent.click(await track());
++    const box = await screen.findByTestId("ae-progress-your-move");
++    expect(within(box).getByText("Social tab round 3, stopped on you")).toBeTruthy();
++    expect(screen.queryByText(/H1 notes builder|Meet page widget/)).toBeNull();
++  });
++
++  it("leaves the master chat as it was: a child's card stays in the Your move box", async () => {
++    const { client } = setup(AE_PROGRESS_SAMPLE, null, [childCard()]);
++    seedRows(client);
++    act(() => {
++      client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: SID, waiting: 1, unseen: false });
++    });
++    await screen.findByTestId("ae-progress-left");
++    const sheet = await openSheet();
++    expect(within(sheet).queryByTestId("ae-questions")).toBeNull();
++    const box = within(sheet).getByTestId("ae-progress-your-move");
++    expect(within(box).getByText(/Which one continues/)).toBeTruthy();
++  });
++
+   const elsewhere = () => [
+     question({
+       id: "stopped:conv_other",
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 393fda0d78c1b0aaab9506cf76054461f6d34592..f8d290b1273f04ad5be968cd19fff1d4da6b9caa 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -99,12 +99,12 @@ function choicesOf(item: AeWaitingItem): string[] {
+ }
+ 
+ /**
+- * The "Waiting on you" section: `items` are one chat's open questions, newest first
+- * (`aeChatQuestions`). The open card and typed replies belong to `sessionId`'s chat and start
+- * over when the chat changes; an answer's state comes from the chat's queue and the server, so
+- * it outlives the pane and a chat switch. A card answered elsewhere under a typed reply is held
+- * for the chat (`useAeCardHold`) while the section is open, so the pane stays open on it after
+- * the list drops it.
++ * The "Waiting on you" section: `items` are one chat's open questions and its family chats',
++ * newest first (`aeChatQuestions`); a family chat's carries that chat's name. The open card and
++ * typed replies belong to `sessionId`'s chat and start over when the chat changes; an answer's
++ * state comes from the chat's queue and the server, so it outlives the pane and a chat switch. A
++ * card answered elsewhere under a typed reply is held for the chat (`useAeCardHold`) while the
++ * section is open, so the pane stays open on it after the list drops it.
+  */
+ export function AeQuestionCards({
+   items,
+@@ -210,6 +210,7 @@ function Section({
+         onReply={(text) => setDraft(full.id, text)}
+         onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
++        from={childName(full, sessionId)}
+       />
+       {rest.length + steps.length > 0 && (
+         <h3 className={cn(CAPTION, "mt-2.5")}>Also waiting · {rest.length + steps.length}</h3>
+@@ -226,6 +227,7 @@ function Section({
+                 sectionRef.current?.scrollIntoView?.({ block: "nearest" });
+               }}
+               onJump={() => navigate(item.url)}
++              from={childName(item, sessionId)}
+             />
+           ))}
+         </ul>
+@@ -237,6 +239,12 @@ function Section({
+   );
+ }
+ 
++/** The family chat a question came from; null for `sessionId`'s own. */
++function childName(item: AeWaitingItem, sessionId: string): string | null {
++  if (!item.session_id || item.session_id === sessionId) return null;
++  return item.session_title?.trim() || "A child chat";
++}
++
+ /** The question in full: kind, time, words, pictures, choices, reply box and Jump. */
+ export function QuestionCard({
+   item,
+@@ -246,8 +254,11 @@ export function QuestionCard({
+   onReply,
+   onDismiss,
+   onJump,
++  from = null,
+ }: {
+   item: AeWaitingItem;
++  /** The family chat that asked, by name; null for this chat's own. */
++  from?: string | null;
+   /** Answered elsewhere: shown read-only under the reply typed for it. */
+   gone?: boolean;
+   /** Focus the reply field on mount (the card was opened from a row's Answer). */
+@@ -407,6 +418,15 @@ export function QuestionCard({
+     >
+       <div className="flex items-center gap-2">
+         <KindTag kind={item.kind} />
++        {from && (
++          <span
++            className="min-w-0 truncate text-xs text-muted-foreground"
++            title={from}
++            data-testid="ae-q-from"
++          >
++            {from}
++          </span>
++        )}
+         {when && (
+           <span className="ml-auto shrink-0 text-xs whitespace-nowrap text-muted-foreground">
+             asked {when}
+@@ -639,8 +659,11 @@ export function AlsoWaitingRow({
+   item,
+   onAnswer,
+   onJump,
++  from = null,
+ }: {
+   item: AeWaitingItem;
++  /** The family chat that asked, by name; null for this chat's own. */
++  from?: string | null;
+   /** Open this question as the full card in place. */
+   onAnswer: () => void;
+   onJump: () => void;
+@@ -683,9 +706,20 @@ export function AlsoWaitingRow({
+       <div className="flex flex-col items-stretch gap-[5px] @min-[420px]/q:flex-row @min-[420px]/q:items-center @min-[420px]/q:gap-2.5">
+         <div className="flex min-w-0 flex-1 items-start gap-2 text-[13.5px] text-foreground dark:text-[#f1f1f3]">
+           <KindTag kind={item.kind} />
+-          <span className="line-clamp-2 wrap-anywhere" title={item.text}>
+-            {item.text}
+-          </span>
++          <div className="min-w-0">
++            {from && (
++              <span
++                className="block truncate text-xs text-muted-foreground"
++                title={from}
++                data-testid="ae-q-from"
++              >
++                {from}
++              </span>
++            )}
++            <span className="line-clamp-2 wrap-anywhere" title={item.text}>
++              {item.text}
++            </span>
++          </div>
+         </div>
+         <div className="flex shrink-0 items-center justify-end gap-2">
+           {tick ? (
+diff --git a/web/src/lib/aeFamilyWaiting.test.tsx b/web/src/lib/aeFamilyWaiting.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9fd710efca1f994ccaad3f228bdee1bac59822b
+--- /dev/null
++++ b/web/src/lib/aeFamilyWaiting.test.tsx
+@@ -0,0 +1,66 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, renderHook, waitFor } from "@testing-library/react";
++import { createElement, type ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: vi.fn(),
++}));
++
++import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
++import { authenticatedFetch } from "@/lib/identity";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++const fetched = vi.mocked(authenticatedFetch);
++const row = (id: string, labels: Record<string, string> = {}) => ({ id, labels, updated_at: 1 });
++const from = (session_id: string) => ({ id: `card_${session_id}`, session_id }) as AeWaitingItem;
++
++let rows = [row("lead")];
++let lists = 0;
++
++beforeEach(() => {
++  rows = [row("lead"), row("child", { "ae.orch": "lead" }), row("other")];
++  lists = 0;
++  fetched.mockReset();
++  fetched.mockImplementation(async (input) => {
++    if (!String(input).includes("/v1/sessions?")) return new Response("{}", { status: 404 });
++    lists += 1;
++    return Response.json({ data: rows, has_more: false, last_id: null });
++  });
++});
++afterEach(cleanup);
++
++function run(sessionId: string | null, items: AeWaitingItem[]) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const wrapper = ({ children }: { children: ReactNode }) =>
++    createElement(QueryClientProvider, { client }, children);
++  return renderHook(({ waiting }) => useAeFamilyChildIds(sessionId, waiting), {
++    wrapper,
++    initialProps: { waiting: items },
++  });
++}
++
++describe("useAeFamilyChildIds", () => {
++  it("reads the list itself when none is cached, and names only the chat's children", async () => {
++    const { result } = run("lead", [from("child"), from("other")]);
++    await waitFor(() => expect([...result.current]).toEqual(["child"]));
++    expect(lists).toBe(1);
++  });
++
++  it("reads the list again when a wait names a chat it does not hold yet", async () => {
++    const { result, rerender } = run("lead", [from("child")]);
++    await waitFor(() => expect([...result.current]).toEqual(["child"]));
++    rows = [...rows, row("newer", { "ae.orch": "lead" })];
++    rerender({ waiting: [from("child"), from("newer")] });
++    await waitFor(() => expect([...result.current]).toEqual(["child", "newer"]));
++    expect(lists).toBe(2);
++  });
++
++  it("reads nothing when only this chat waits, or with no chat", () => {
++    const own = run("lead", [from("lead")]);
++    const none = run(null, [from("child")]);
++    expect([...own.result.current, ...none.result.current]).toEqual([]);
++    expect(lists).toBe(0);
++  });
++});
+diff --git a/web/src/lib/aeFamilyWaiting.ts b/web/src/lib/aeFamilyWaiting.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f67c3f0ce1285b1bf24239679bd424a0bb50772
+--- /dev/null
++++ b/web/src/lib/aeFamilyWaiting.ts
+@@ -0,0 +1,65 @@
++// Whose waits a chat's pane lists besides its own (omnigent-ae, 2026-12-10): the family chats
++// it started (`aeChildChatsOf`, the rail's "Child chats"), never any other chat's.
++
++import { useQueryClient } from "@tanstack/react-query";
++import { useCallback, useEffect, useSyncExternalStore } from "react";
++import { type Conversation, useConversations } from "@/hooks/useConversations";
++import { aeChildChatsOf } from "@/lib/aeRailChildChats";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++export const AE_NO_FAMILY: ReadonlySet<string> = new Set();
++
++interface CachedList {
++  pages?: { data?: Conversation[] }[];
++}
++
++/** Every chat row in any cached conversation list: the sidebar's, the rail's, a folder's. */
++function cachedRows(queryClient: ReturnType<typeof useQueryClient>): Conversation[] {
++  return queryClient
++    .getQueriesData<CachedList>({ queryKey: ["conversations"] })
++    .flatMap(([, list]) => list?.pages?.flatMap((page) => page.data ?? []) ?? []);
++}
++
++/**
++ * The ids of the chats `sessionId` started. The sidebar keeps its own lists current; the
++ * rail's list is read here too (the rail may be closed, and a phone has none), and read again
++ * when a wait names a chat no list holds yet, such as a child started a moment ago. Empty
++ * without a `sessionId`, which is how the master chat opts out.
++ */
++export function useAeFamilyChildIds(
++  sessionId: string | null | undefined,
++  items: readonly AeWaitingItem[] | undefined,
++): ReadonlySet<string> {
++  const queryClient = useQueryClient();
++  const others = sessionId
++    ? [
++        ...new Set(
++          (items ?? []).flatMap((item) =>
++            item.session_id && item.session_id !== sessionId ? [item.session_id] : [],
++          ),
++        ),
++      ]
++        .sort()
++        .join(",")
++    : "";
++  const { data, refetch } = useConversations("", false, { enabled: others !== "" });
++  const read = data !== undefined;
++  useEffect(() => {
++    if (!others || !read) return;
++    const known = new Set(cachedRows(queryClient).map((row) => row.id));
++    if (others.split(",").some((id) => !known.has(id))) void refetch({ cancelRefetch: false });
++  }, [others, read, queryClient, refetch]);
++  const subscribe = useCallback(
++    (changed: () => void) => queryClient.getQueryCache().subscribe(changed),
++    [queryClient],
++  );
++  // A string, so the snapshot compares by value.
++  const ids = useSyncExternalStore(subscribe, () =>
++    sessionId
++      ? [...new Set(aeChildChatsOf(cachedRows(queryClient), sessionId).map((row) => row.id))]
++          .sort()
++          .join(",")
++      : "",
++  );
++  return ids ? new Set(ids.split(",")) : AE_NO_FAMILY;
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index a44e7e2c9de8047f8e362a574ac08b943312bfcc..0c483e8a728cd0c91867811277c62822793e2da0 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -133,34 +133,50 @@ export function aeWaitingPictureName(path: string): string {
+   return name ? name.charAt(0).toUpperCase() + name.slice(1) : base;
+ }
+ 
++/** Whether a wait is `sessionId`'s own: its chat, or a chat in `family` (the ones it started). */
++export function aeWaitingIsOwn(
++  item: Pick<AeWaitingItem, "session_id">,
++  sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
++): boolean {
++  if (!sessionId || !item.session_id) return false;
++  return item.session_id === sessionId || Boolean(family?.has(item.session_id));
++}
++
+ /** The waiting item a timeline step names: its card, or the step itself. */
+ export function aeWaitingForStep(
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
+   step: { id: string; cardId?: string | null },
++  family?: ReadonlySet<string>,
+ ): AeWaitingItem | null {
+   if (!items || !sessionId) return null;
+   return (
+     items.find(
+       (item) =>
+-        item.session_id === sessionId &&
++        aeWaitingIsOwn(item, sessionId, family) &&
+         ((step.cardId && item.id === step.cardId) || item.id === `step:${sessionId}:${step.id}`),
+     ) ?? null
+   );
+ }
+ 
+ /**
+- * One chat's open question cards (`decide`, `task`, `look`, `vote`, `run`; never a step, a
+- * merge or a stopped chat), newest first: the newest is the card shown in full.
++ * One chat's open question cards and its family chats' (`decide`, `task`, `look`, `vote`,
++ * `run`; never a step, a merge or a stopped chat), newest first: the newest is the card shown
++ * in full.
+  */
+ export function aeChatQuestions(
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
+ ): AeWaitingItem[] {
+   if (!items || !sessionId) return [];
+   return items
+     .filter(
+-      (item) => item.session_id === sessionId && CARD_KINDS.has(item.kind) && aeWaitingIsCard(item),
++      (item) =>
++        aeWaitingIsOwn(item, sessionId, family) &&
++        CARD_KINDS.has(item.kind) &&
++        aeWaitingIsCard(item),
+     )
+     .sort((a, b) => b.asked_at - a.asked_at);
+ }
+@@ -173,24 +189,26 @@ export function aeMovesWithoutCard(
+   view: AeProgressView | null | undefined,
+   questions: readonly AeWaitingItem[],
+   sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
+ ): AeProgressCheckpoint[] {
+   if (!view?.plan) return [];
+-  return aeYourMoves(view).filter((step) => !aeWaitingForStep(questions, sessionId, step));
++  return aeYourMoves(view).filter((step) => !aeWaitingForStep(questions, sessionId, step, family));
+ }
+ 
+ /**
+- * The track's "N on you": this chat's open questions plus the server's reachable steps on the
++ * The track's "N on you": the open questions this chat lists plus the server's reachable steps on the
+  * user less those a listed question covers, so a step and its card count once.
+  */
+ export function aeOnYouCount(
+   view: AeProgressView | null | undefined,
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
+ ): number {
+-  const questions = aeChatQuestions(items, sessionId);
++  const questions = aeChatQuestions(items, sessionId, family);
+   if (!view?.plan) return questions.length;
+   const covered = aeYourMoves(view).filter((step) =>
+-    aeWaitingForStep(questions, sessionId, step),
++    aeWaitingForStep(questions, sessionId, step, family),
+   ).length;
+   return questions.length + Math.max(0, view.plan.onYou - covered);
+ }
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index a75b7c095b793ae1421df0421ba830cc7bd447be..6deed9ece2e45a41696b7940df7e862a0089b070 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -47,17 +47,18 @@ export function aeStepAsItem(
+ }
+ 
+ /**
+- * What the inbox lists: every waiting item but this chat's question cards (drawn in full above)
+- * and this chat's merges (the dock has its own line for them), plus this chat's steps on the
++ * What the inbox lists: every waiting item but this chat's and its family's question cards
++ * (drawn in full above) and this chat's merges (the dock has its own line for them), plus this chat's steps on the
+  * user that the list has not read yet.
+  */
+ export function aeInboxItems(
+   items: readonly AeWaitingItem[] | undefined,
+   view: AeProgressView | null | undefined,
+   sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
+ ): AeWaitingItem[] {
+   const all = items ?? [];
+-  const questions = aeChatQuestions(all, sessionId);
++  const questions = aeChatQuestions(all, sessionId, family);
+   const own = new Set(questions.map((q) => q.id));
+   const listed = all.filter(
+     (item) =>
+@@ -66,7 +67,7 @@ export function aeInboxItems(
+   );
+   if (!sessionId || !view) return listed;
+   const ids = new Set(listed.map((item) => item.id));
+-  const steps = aeMovesWithoutCard(view, questions, sessionId)
++  const steps = aeMovesWithoutCard(view, questions, sessionId, family)
+     .map((step) => aeStepAsItem(view, sessionId, step))
+     .filter((item) => !ids.has(item.id));
+   return [...listed, ...steps];

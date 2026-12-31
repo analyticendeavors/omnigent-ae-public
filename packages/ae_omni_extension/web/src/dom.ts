@@ -34,6 +34,64 @@ export function replaceChildren(parent: Element, children: Child[]): void {
   append(parent, children);
 }
 
+/**
+ * Put *children* in *parent* only when they draw something new, so a poll with the same answer keeps the
+ * focus, a tooltip and a live region as they are. When it does redraw, the focus goes to the same control
+ * (`data-focus-key`), else to the first one left in *parent*, else to *parent* itself.
+ */
+export function replaceIfChanged(parent: HTMLElement, children: Child[]): void {
+  const next = document.createElement("div");
+  append(next, children);
+  if (next.innerHTML === parent.innerHTML) return;
+  const active = document.activeElement;
+  const held = active instanceof HTMLElement && parent.contains(active) ? active : null;
+  parent.replaceChildren(...next.childNodes);
+  if (!held) return;
+  const keys = [...parent.querySelectorAll<HTMLElement>("[data-focus-key]")];
+  const target = keys.find((node) => node.dataset.focusKey === held.dataset.focusKey) ?? parent.querySelector<HTMLElement>("button, a[href]");
+  if (!target) parent.tabIndex = -1;
+  (target ?? parent).focus({ preventScroll: true });
+}
+
+export interface FocusMark {
+  tag: string;
+  label: string;
+  nth: number;
+  /** The control's `data-focus-key`, for one whose words or place change between draws. */
+  key?: string;
+}
+
+/** The control that has focus inside *wrap*, by what it says and which of its twins it is. */
+export function focusedControl(wrap: HTMLElement): FocusMark | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !wrap.contains(active)) return null;
+  const label = (active.textContent ?? "").trim();
+  const twins = [...wrap.querySelectorAll<HTMLElement>(active.tagName)].filter(
+    (e) => (e.textContent ?? "").trim() === label,
+  );
+  return { tag: active.tagName, label, nth: Math.max(0, twins.indexOf(active)), key: active.dataset.focusKey };
+}
+
+/** After a redraw put focus back on the matching control, else on the dialog title, never on the body. */
+export function restoreFocus(wrap: HTMLElement, mark: FocusMark | null): void {
+  if (!mark) return;
+  const twins = [...wrap.querySelectorAll<HTMLElement>(mark.tag)].filter(
+    (e) =>
+      (mark.key ? e.dataset.focusKey === mark.key : (e.textContent ?? "").trim() === mark.label) &&
+      !(e as HTMLButtonElement).disabled,
+  );
+  const target = mark.key ? twins[0] : (twins[mark.nth] ?? twins[0]);
+  if (target) {
+    target.focus({ preventScroll: true });
+    return;
+  }
+  const title = wrap.closest<HTMLElement>("[role=dialog]")?.querySelector<HTMLElement>("h2, h3");
+  if (title) {
+    title.tabIndex = -1;
+    title.focus();
+  }
+}
+
 export interface ButtonOptions {
   kind?: "primary" | "quiet" | "danger";
   title?: string;

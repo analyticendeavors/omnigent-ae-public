@@ -230,9 +230,10 @@ def test_config_kwargs_reads_both_keys_and_skips_absent_ones() -> None:
 
 def test_explicit_kwargs_win_over_the_config(monkeypatch, tmp_path: Path) -> None:
     import omnigent.server.app as app_module
-    from ae_omni_policies import docker_entrypoint
+    from ae_omni_policies import docker_entrypoint, draft_fences
 
     seen: list[dict] = []
+    monkeypatch.setattr(draft_fences, "install", lambda app: None)  # the fake app is a string
 
     def fake_create_app(**kwargs):
         seen.append(kwargs)
@@ -249,6 +250,36 @@ def test_explicit_kwargs_win_over_the_config(monkeypatch, tmp_path: Path) -> Non
     assert seen == [
         {"policy_modules": ["explicit"], "debug_router_modules": ["routes_from_config"]}
     ]
+
+
+@pytest.mark.parametrize("proof_added", [True, False])
+def test_the_click_mark_is_added_only_beside_the_browser_proof(
+    monkeypatch, proof_added: bool
+) -> None:
+    import omnigent.server.app as app_module
+    from ae_omni_policies import (
+        browser_click,
+        browser_proof,
+        desktop_signin,
+        docker_entrypoint,
+        draft_fences,
+        session_cookie,
+    )
+
+    marked: list[object] = []
+    fenced: list[object] = []
+    monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+    monkeypatch.setattr(app_module, "create_app", lambda **kwargs: "app")
+    monkeypatch.setattr(session_cookie, "install", lambda *a, **kw: False)
+    monkeypatch.setattr(browser_proof, "install", lambda *a, **kw: proof_added)
+    monkeypatch.setattr(desktop_signin, "install", lambda *a, **kw: False)
+    monkeypatch.setattr(browser_click, "install", marked.append)
+    monkeypatch.setattr(draft_fences, "install", fenced.append)
+    docker_entrypoint.install()
+    assert app_module.create_app() == "app"
+    assert marked == (["app"] if proof_added else [])
+    # The Draft reply fences go up in every sign-in mode, with or without the browser proof.
+    assert fenced == ["app"]
 
 
 def test_image_cmd_runs_the_wrapper() -> None:
@@ -277,6 +308,8 @@ def test_the_orchestrator_is_registered_even_when_the_box_line_omits_it(tmp_path
     assert docker_entrypoint.EXTRA_AGENT_DIRS == (
         "/opt/ae/agents/orchestrator",
         "/opt/ae/agents/preset-reviewer",
+        "/opt/ae/agents/community-drafter",
+        "/opt/ae/agents/issues-reviewer",
     )
 
 

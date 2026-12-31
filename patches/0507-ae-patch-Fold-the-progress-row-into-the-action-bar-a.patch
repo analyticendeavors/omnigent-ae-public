@@ -1,0 +1,1262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:46:03 -0800
+Subject: [PATCH] [ae-patch] Fold the progress row into the action bar as one
+ card with two rows, and draw no progress without a record
+
+---
+ web/src/components/AeActionDock.test.tsx      |  88 +++++-
+ web/src/components/AeActionDock.tsx           | 297 +++++++++++-------
+ .../components/aeProgress/AeProgressSheet.tsx |  85 ++---
+ .../aeProgress/AeProgressTrack.stories.tsx    | 154 +++++++--
+ .../aeProgress/AeProgressTrack.test.tsx       |  67 ++--
+ .../components/aeProgress/AeProgressTrack.tsx |  99 +++---
+ .../components/composer/ComposerControls.tsx  |   2 +-
+ web/src/lib/aeProgress.test.ts                |   7 +-
+ web/src/lib/aeProgress.ts                     |  11 +-
+ web/src/pages/ChatPage.tsx                    |   3 -
+ 10 files changed, 495 insertions(+), 318 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index c2f8a5387372f5dcad069967584cb2b51097e4b2..fb8257d63c04bc9c70ee0bea4511e592e64aa514 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -28,6 +28,7 @@ import { resetAeCompactPlans, startAeCompactPlan } from "@/lib/aeCompactPlan";
+ import { aeRevealDock } from "@/lib/aeDockReveal";
+ import { AE_ACCOUNT_FOLLOW_UP_DELAYS_MS } from "@/lib/aeClaudeAccount";
+ import { AeActionDock } from "./AeActionDock";
++import { AE_PROGRESS_SAMPLE } from "./aeProgress/aeProgressSample";
+ import { ComposerWorkspaceBar } from "./composer/ComposerControls";
+ import { ComposerPrLink } from "./composer/ComposerPrLink";
+ 
+@@ -164,6 +165,13 @@ function serveLive() {
+   });
+ }
+ 
++/** Every request but the progress read, which the dock makes for any chat. */
++const readsBesidesProgress = () =>
++  vi
++    .mocked(authenticatedFetch)
++    .mock.calls.map(([input]) => String(input))
++    .filter((path) => !path.endsWith("/progress"));
++
+ const question: Question = {
+   elicitationId: "e1",
+   message: "Approve?",
+@@ -568,7 +576,7 @@ describe("AeActionDock", () => {
+       });
+     });
+     expect(screen.queryByTestId("ae-action-dock")).toBeNull();
+-    expect(authenticatedFetch).not.toHaveBeenCalled();
++    expect(readsBesidesProgress()).toEqual([]);
+   });
+ 
+   it("lists a pull request linked twice with different casing once", async () => {
+@@ -1159,7 +1167,7 @@ describe("the Compact card", () => {
+     ["a Codex chat", { "omnigent.wrapper": "codex-native-ui" }],
+   ])("shows no card for %s with a stale suggest label", async (_name, extra) => {
+     const view = renderDock([], [], { ...SUGGEST, ...extra });
+-    await waitFor(() => expect(authenticatedFetch).not.toHaveBeenCalled());
++    await waitFor(() => expect(readsBesidesProgress()).toEqual([]));
+     expect(view.container.querySelector("[data-testid=ae-dock-lead]")).toBeNull();
+     expect(view.container.querySelector("[data-testid=ae-dock-compact]")).toBeNull();
+   });
+@@ -1264,3 +1272,79 @@ describe("the Compact card", () => {
+     }
+   });
+ });
++
++describe("the dock with the chat's progress", () => {
++  /** The dock's own routes, plus a progress view for this chat. */
++  function serveWithProgress(cards: Record<number, AePrCard>) {
++    serve(cards);
++    const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++    vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++      String(input).endsWith("/progress") ? json(AE_PROGRESS_SAMPLE) : routes(input, init),
++    );
++  }
++
++  it("record alone: progress and a caret in the bar, no second row", async () => {
++    serveWithProgress({});
++    renderDock([]);
++    const button = await screen.findByTestId("ae-progress-track");
++    expect(button.parentElement).toBe(screen.getByTestId("ae-action-dock"));
++    expect(button).toHaveClass("order-first", "flex-1", "min-w-0");
++    expect(button).toHaveAccessibleName(/^Progress: 2 of 7 done, .*\. Open the timeline$/);
++    expect(screen.getByTestId("ae-dock-caret")).toBeTruthy();
++    expect(screen.queryByTestId("ae-dock-row")).toBeNull();
++    // The chips' icon-only rule keys on this marker.
++    expect(screen.getByTestId("ae-action-dock")).toHaveAttribute("data-ae-dock-items");
++  });
++
++  it("record and an item: both rows, the item's sentence in the second", async () => {
++    serveWithProgress({ 180: card(180) });
++    renderDock([`Opened ${url(180)}`], [question]);
++    await screen.findByTestId("ae-progress-track");
++    const row = await screen.findByTestId("ae-dock-row");
++    expect(row).toHaveAttribute("data-ae-dock-row");
++    expect(row).toHaveTextContent("Run the inotify fix now or park it?");
++    expect(within(row).queryByTestId("ae-progress-track")).toBeNull();
++    expect(within(row).queryByTestId("ae-dock-caret")).toBeNull();
++    expect(await within(row).findByTestId("ae-dock-badge")).toBeTruthy();
++  });
++
++  it("the tray shows the list, then the timeline, in one scroll area", async () => {
++    serveWithProgress({ 180: card(180) });
++    renderDock([`Opened ${url(180)}`], [question]);
++    await screen.findByTestId("ae-progress-track");
++    await screen.findByTestId("ae-dock-badge");
++    fireEvent.click(screen.getByTestId("ae-dock-caret"));
++    const scroll = screen.getByTestId("ae-dock-scroll");
++    expect(scroll).toHaveClass("max-h-[60dvh]", "overflow-y-auto");
++    const list = within(scroll).getByTestId("ae-dock-list");
++    expect(list.className).not.toContain("max-h-");
++    const timeline = within(scroll).getByTestId("ae-progress-sheet");
++    expect(list.compareDocumentPosition(timeline) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(scroll.textContent).toMatch(/^Needs you.*Timeline.*2 of 7 done/);
++    // The second row stays, so the card keeps its height.
++    expect(screen.getByTestId("ae-dock-row")).toHaveTextContent("2 waiting");
++  });
++
++  it("the progress button opens the tray at the timeline", async () => {
++    serveWithProgress({});
++    renderDock([], [question]);
++    const button = await screen.findByTestId("ae-progress-track");
++    const offset = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockReturnValue(40);
++    fireEvent.click(button);
++    expect(button).toHaveAttribute("aria-expanded", "true");
++    expect(screen.getByTestId("ae-dock-scroll").scrollTop).toBe(40);
++    offset.mockRestore();
++  });
++
++  it("no record: no progress, and the list keeps its own sizes", async () => {
++    serve({ 180: card(180) });
++    renderDock([`Opened ${url(180)}`]);
++    await screen.findByTestId("ae-dock-merge");
++    expect(screen.queryByTestId("ae-progress-track")).toBeNull();
++    fireEvent.click(screen.getByTestId("ae-dock-caret"));
++    expect(screen.getByTestId("ae-dock-list")).toHaveClass("max-h-[120px]");
++    expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("contents");
++    expect(screen.queryByTestId("ae-progress-sheet")).toBeNull();
++    expect(screen.queryByText("Needs you")).toBeNull();
++  });
++});
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index f4ac4415f9efbe509569f916e9764a885f8b6136..3f2164a320351c826101cdb4e65c62c9900eb187 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -1,10 +1,12 @@
+ // The action dock: what waits on the user in this chat (a question, a pull
+ // request ready to merge or still open, a merge on its way to the box), inside the composer's
+-// workspace bar, and an account near its usage limit. The most urgent item sits after the folder and PR chips with
+-// its button, a badge per other kind sits before the bar's right cluster, and
+-// the caret opens a list as a tray above the bar (designs E1 and D3b). A question
+-// hides while its own card is on screen; every other item stays, wherever the
+-// feed is scrolled. Nothing waiting draws nothing.
++// workspace bar, and an account near its usage limit. The bar's first row holds
++// the chat's progress, when it has a record, and the caret. While something
++// waits a second row holds the most urgent item with its button and a badge per
++// other kind. The caret opens one tray above the bar: the list, then the
++// progress timeline. A question hides while its own card is on screen; every
++// other item stays, wherever the feed is scrolled. Nothing waiting and no
++// progress draws nothing.
+ 
+ import { QueryClientContext, useIsMutating, useQueryClient } from "@tanstack/react-query";
+ import {
+@@ -12,12 +14,15 @@ import {
+   forwardRef,
+   useContext,
+   useEffect,
++  useId,
+   useLayoutEffect,
+   useRef,
+   useState,
+ } from "react";
+ import { ConfirmMerge, MERGED_TEXT } from "@/components/AePrCards";
+ import { AeDockChildPrompt } from "@/components/AeDockChildPrompt";
++import { AeProgressSheet } from "@/components/aeProgress/AeProgressSheet";
++import { AeProgressTrack, useAeProgressNow } from "@/components/aeProgress/AeProgressTrack";
+ import { useAeDockReveal } from "@/lib/aeDockReveal";
+ import { AePrLinkHoverCard } from "@/components/AePrLinkHoverCard";
+ import { COMPOSER_CONTENT_INSET_CLASS } from "@/components/composer/ChatComposer";
+@@ -32,6 +37,7 @@ import { showToast } from "@/components/ui/toast";
+ import { useAeActionDockItems, useAeQuestionsOnScreen } from "@/hooks/useAeActionDockItems";
+ import { useAeDockLift } from "@/hooks/useAeDockLift";
+ import { useAeMarkReady } from "@/hooks/useAeMarkReady";
++import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeSwitchClaudeAccount } from "@/hooks/useAeSwitchClaudeAccount";
+ import { useAeUpdateBranch } from "@/hooks/useAeUpdateBranch";
+ import {
+@@ -72,6 +78,7 @@ import {
+   postAeHandoffSnooze,
+ } from "@/lib/aeCompactSuggestion";
+ import { aeLimitGateShort, aeLimitGateText } from "@/lib/aeLimitGate";
++import { aeProgressShows } from "@/lib/aeProgress";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+@@ -110,6 +117,7 @@ const KIND_STYLE: Record<AeDockKind, { icon: AeTablerIconNode; tone: string; tin
+ };
+ 
+ const ACTION = "h-6 shrink-0 px-2 text-xs";
++const TRAY_HEADING = "text-[11.5px] tracking-wider text-muted-foreground uppercase";
+ 
+ /** What the limit item's buttons do; ChatPage supplies the model menu opener. */
+ export interface AeLimitActions {
+@@ -235,15 +243,7 @@ function ItemBody({ item, now, expanded }: { item: AeDockItem; now: number; expa
+           #{item.number}
+         </a>
+       </AePrLinkHoverCard>
+-      {/* A phone drops the detail beside a button that names the state; a waiting line has no such button. */}
+-      <span
+-        className={cn(
+-          "min-w-0 truncate text-muted-foreground",
+-          !expanded && item.kind !== "waiting" && "hidden md:inline",
+-        )}
+-        title={detail}
+-        data-ae-lead-text=""
+-      >
++      <span className="min-w-0 truncate text-muted-foreground" title={detail} data-ae-lead-text="">
+         {detail}
+       </span>
+     </>
+@@ -612,12 +612,20 @@ function DockConfirm({
+ }
+ 
+ function Caret({ open, total, onClick }: { open: boolean; total: number; onClick: () => void }) {
++  // No total: the tray holds only the progress timeline.
++  const label = open
++    ? total
++      ? "Collapse the waiting list"
++      : "Collapse the progress timeline"
++    : total
++      ? `Show all ${total} waiting`
++      : "Show the progress timeline";
+   return (
+     <button
+       type="button"
+       className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+       aria-expanded={open}
+-      aria-label={open ? "Collapse the waiting list" : `Show all ${total} waiting`}
++      aria-label={label}
+       onClick={onClick}
+       data-testid="ae-dock-caret"
+     >
+@@ -715,9 +723,18 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // cover the newest lines of the chat.
+   const [open, setOpen] = useState(false);
+   const [confirming, setConfirming] = useState<string | null>(null);
+-  const [scrollTo, setScrollTo] = useState<AeDockKind | null>(null);
++  const [scrollTo, setScrollTo] = useState<AeDockKind | "timeline" | null>(null);
+   const [scrollChild, setScrollChild] = useState<string | null>(null);
+   const listRef = useRef<HTMLUListElement>(null);
++  const scrollerRef = useRef<HTMLDivElement>(null);
++  const timelineRef = useRef<HTMLDivElement>(null);
++  const trackRef = useRef<HTMLButtonElement>(null);
++  const trayId = useId();
++  const { data: view } = useAeProgress(sessionId ?? null);
++  const progress = aeProgressShows(view) ? view : null;
++  const hasProgress = progress !== null;
++  // One clock for the progress button, its label and the timeline.
++  const nowMs = useAeProgressNow();
+   const [tray, setTray] = useState<HTMLDivElement | null>(null);
+   useAeDockLift(tray);
+   const leadRef = useRef<HTMLDivElement>(null);
+@@ -734,27 +751,34 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   });
+   const now = Date.now();
+   useLayoutEffect(() => {
+-    if (!open || !scrollTo || !listRef.current) return;
+-    const lines = listRef.current.querySelectorAll<HTMLElement>(`[data-kind="${scrollTo}"]`);
+-    // A reveal naming a child goes to that child's line, else to the first of the kind.
+-    const line =
+-      (scrollChild && [...lines].find((el) => el.dataset.child === scrollChild)) || lines[0];
+-    if (line) listRef.current.scrollTop = line.offsetTop;
++    // With progress the whole tray scrolls; without it the list does.
++    const scroller = hasProgress ? scrollerRef.current : listRef.current;
++    if (!open || !scrollTo || !scroller) return;
++    let target: HTMLElement | null | undefined = timelineRef.current;
++    if (scrollTo !== "timeline") {
++      const lines = scroller.querySelectorAll<HTMLElement>(`[data-kind="${scrollTo}"]`);
++      // A reveal naming a child goes to that child's line, else to the first of the kind.
++      target =
++        (scrollChild && [...lines].find((el) => el.dataset.child === scrollChild)) || lines[0];
++    }
++    if (target) scroller.scrollTop = target.offsetTop;
+     setScrollTo(null);
+     setScrollChild(null);
+-  }, [open, scrollTo, scrollChild]);
++  }, [open, scrollTo, scrollChild, hasProgress]);
+   // Escape closes the tray, and abandons a confirm in it.
+   useEffect(() => {
+     if (!open) return;
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key !== "Escape") return;
++      // Focus inside the tray would be lost with it.
++      if (tray?.contains(document.activeElement)) trackRef.current?.focus();
+       openedForConfirm.current = false;
+       setConfirming(null);
+       setOpen(false);
+     };
+     document.addEventListener("keydown", onKey);
+     return () => document.removeEventListener("keydown", onKey);
+-  }, [open]);
++  }, [open, tray]);
+   // An open confirm scrolls into view inside the (taller) list, so Confirm is reachable.
+   useLayoutEffect(() => {
+     if (!open || !confirming) return;
+@@ -782,8 +806,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     setCompact,
+     summary ? `${open}|${summary.lead.key}|${summary.badges.map((b) => b.label).join("|")}` : "",
+   );
+-  if (!summary) return null;
+-  const toggle = (next: boolean, kind: AeDockKind | null = null) => {
++  if (!summary && !progress) return null;
++  const toggle = (next: boolean, kind: AeDockKind | "timeline" | null = null) => {
+     openedForConfirm.current = false;
+     setConfirming(null);
+     setOpen(next);
+@@ -822,80 +846,110 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+       limitActions={limitActions}
+     />
+   );
+-  const { lead } = summary;
+-  const liveNotice = lead.kind === "deploy" && lead.deploy.state === "live";
++  const lead = summary?.lead;
++  const liveNotice = lead?.kind === "deploy" && lead.deploy.state === "live";
++  const total = summary?.total ?? 0;
+   // Rendered inside the composer's workspace bar: `contents`, so each part is
+-  // one of the bar's own flex items (the caret goes last, after the bar's
+-  // right cluster). The list opens as a tray above the bar.
++  // one of the bar's own flex items (progress first, the caret last, after the
++  // bar's right cluster). The row of what waits sits along the bar's bottom
++  // (the bar grows for it), and the tray opens above the bar.
+   return (
+     <div
+       data-testid="ae-action-dock"
++      // The workspace chips drop to icons while the dock shares the bar.
+       data-ae-dock-items=""
+       data-ae-dock-open={open ? "" : undefined}
+       role="region"
+-      aria-label={`Action dock: ${aeDockCountText(summary.total)}`}
++      aria-label={`Action dock: ${total ? aeDockCountText(total) : "progress"}`}
+       className="contents text-xs"
+     >
+-      <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-border md:mx-0" />
+-      <div
+-        ref={leadRef}
+-        className="flex min-w-0 flex-1 items-center gap-1.5 text-xs md:gap-2"
+-        data-testid="ae-dock-lead"
+-      >
+-        {open ? (
+-          <span className="shrink-0 font-semibold">{aeDockCountText(summary.total)}</span>
+-        ) : (
+-          <span
+-            className={cn(
+-              "flex min-w-0 items-center gap-1.5 overflow-hidden md:gap-2",
+-              liveNotice && "h-6 rounded-md bg-emerald-500/15 pr-0.5 pl-1.5",
+-            )}
+-            data-testid={liveNotice ? "ae-dock-live" : undefined}
++      {progress && (
++        <AeProgressTrack
++          ref={trackRef}
++          view={progress}
++          nowMs={nowMs}
++          open={open}
++          controls={open ? trayId : undefined}
++          onClick={() => {
++            // An open tray only scrolls, so a confirm in it stays.
++            if (open) setScrollTo("timeline");
++            else toggle(true, "timeline");
++          }}
++        />
++      )}
++      {summary && lead && (
++        <div
++          data-ae-dock-row=""
++          data-testid="ae-dock-row"
++          className={cn(
++            "absolute inset-x-0 bottom-0 flex h-7 items-center gap-1.5 border-t border-border/60 md:h-[30px] md:gap-2",
++            COMPOSER_CONTENT_INSET_CLASS,
++          )}
++        >
++          <div
++            ref={leadRef}
++            className="flex min-w-0 flex-1 items-center gap-1.5 text-xs md:gap-2"
++            data-testid="ae-dock-lead"
+           >
+-            <ItemIcon item={lead} />
+-            <ItemBody item={lead} now={now} expanded={liveNotice} />
+-            {actions(lead, false)}
+-            {summary.more > 0 && (
+-              <span className="shrink-0 whitespace-nowrap text-muted-foreground">
+-                +{summary.more}
+-                <span className="hidden md:inline"> more</span>
++            {open ? (
++              <span className="shrink-0 font-semibold">{aeDockCountText(total)}</span>
++            ) : (
++              <span
++                className={cn(
++                  "flex min-w-0 items-center gap-1.5 overflow-hidden md:gap-2",
++                  liveNotice && "h-6 rounded-md bg-emerald-500/15 pr-0.5 pl-1.5",
++                )}
++                data-testid={liveNotice ? "ae-dock-live" : undefined}
++              >
++                <ItemIcon item={lead} />
++                <ItemBody item={lead} now={now} expanded={liveNotice} />
++                {actions(lead, false)}
++                {summary.more > 0 && (
++                  <span className="shrink-0 whitespace-nowrap text-muted-foreground">
++                    +{summary.more}
++                    <span className="hidden md:inline"> more</span>
++                  </span>
++                )}
+               </span>
+             )}
+-          </span>
+-        )}
+-      </div>
+-      {!open && summary.badges.length > 0 && (
+-        <div ref={badgesRef} className="flex shrink-0 items-center gap-1 text-xs md:gap-1.5">
+-          {summary.badges.map((badge) => (
+-            <button
+-              key={badge.kind}
+-              type="button"
+-              className={cn(
+-                "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 whitespace-nowrap text-foreground hover:brightness-125",
+-                KIND_STYLE[badge.kind].tint,
+-              )}
+-              title={badge.label}
+-              onClick={() => toggle(true, badge.kind)}
+-              data-testid="ae-dock-badge"
+-              data-compact={compact ? "" : undefined}
+-            >
+-              <AeTablerSvg
+-                node={KIND_STYLE[badge.kind].icon}
+-                className={cn("size-3.5", KIND_STYLE[badge.kind].tone)}
+-              />
+-              <span className={cn("hidden", !compact && "md:inline")}>{badge.label}</span>
+-              <span className={cn("font-semibold", !compact && "md:hidden")}>{badge.count}</span>
+-            </button>
+-          ))}
++          </div>
++          {!open && summary.badges.length > 0 && (
++            <div ref={badgesRef} className="flex shrink-0 items-center gap-1 text-xs md:gap-1.5">
++              {summary.badges.map((badge) => (
++                <button
++                  key={badge.kind}
++                  type="button"
++                  className={cn(
++                    "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 whitespace-nowrap text-foreground hover:brightness-125",
++                    KIND_STYLE[badge.kind].tint,
++                  )}
++                  title={badge.label}
++                  onClick={() => toggle(true, badge.kind)}
++                  data-testid="ae-dock-badge"
++                  data-compact={compact ? "" : undefined}
++                >
++                  <AeTablerSvg
++                    node={KIND_STYLE[badge.kind].icon}
++                    className={cn("size-3.5", KIND_STYLE[badge.kind].tone)}
++                  />
++                  <span className={cn("hidden", !compact && "md:inline")}>{badge.label}</span>
++                  <span className={cn("font-semibold", !compact && "md:hidden")}>
++                    {badge.count}
++                  </span>
++                </button>
++              ))}
++            </div>
++          )}
+         </div>
+       )}
+-      {!liveNotice || open || summary.total > 1 ? (
++      {progress || !liveNotice || open || total > 1 ? (
+         <span className="order-last flex shrink-0 items-center">
+-          <Caret open={open} total={summary.total} onClick={() => toggle(!open)} />
++          <Caret open={open} total={total} onClick={() => toggle(!open)} />
+         </span>
+       ) : null}
+       {open && (
+         <div
++          id={trayId}
+           className={cn(
+             "composer-workspace-surface absolute -right-px bottom-full -left-px z-10 rounded-t-2xl border border-b-0 border-border pt-1",
+             COMPOSER_CONTENT_INSET_CLASS,
+@@ -903,38 +957,59 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           ref={setTray}
+           data-testid="ae-dock-tray"
+         >
+-          <ul
+-            ref={listRef}
+-            className={cn(
+-              "relative",
+-              "overflow-x-hidden overflow-y-auto overscroll-contain",
+-              // Four lines; a confirm or a child's prompt gets up to half the screen to show whole.
+-              tallList ? "max-h-[50vh]" : "max-h-[120px]",
+-            )}
+-            data-testid="ae-dock-list"
++          {/* Always here, so an item's card keeps its state when progress arrives. */}
++          <div
++            ref={scrollerRef}
++            className={
++              progress
++                ? "relative max-h-[60dvh] overflow-y-auto overscroll-contain border-b border-border/60"
++                : "contents"
++            }
++            data-testid="ae-dock-scroll"
+           >
+-            {items.map((item, index) => (
+-              <li
+-                key={item.key}
+-                data-kind={item.kind}
+-                data-child={item.kind === "childPrompt" ? item.childId : undefined}
+-                className={cn(index > 0 && "border-t border-border/60")}
+-                data-testid="ae-dock-line"
+-              >
+-                {item.kind === "childPrompt" ? (
+-                  <AeDockChildPrompt item={item} />
+-                ) : (
+-                  <div className="flex h-[30px] min-w-0 items-center gap-2">
+-                    <ItemIcon item={item} />
+-                    <ItemBody item={item} now={now} expanded />
+-                    <span className="flex-1" />
+-                    {actions(item, true)}
+-                  </div>
++            {progress && summary && <p className={cn(TRAY_HEADING, "pt-1")}>Needs you</p>}
++            {summary && (
++              <ul
++                ref={listRef}
++                className={cn(
++                  !progress && [
++                    "relative overflow-x-hidden overflow-y-auto overscroll-contain",
++                    // Four lines; a confirm or a child's prompt gets up to half the screen to show whole.
++                    tallList ? "max-h-[50vh]" : "max-h-[120px]",
++                  ],
+                 )}
+-                {confirmFor(item)}
+-              </li>
+-            ))}
+-          </ul>
++                data-testid="ae-dock-list"
++              >
++                {items.map((item, index) => (
++                  <li
++                    key={item.key}
++                    data-kind={item.kind}
++                    data-child={item.kind === "childPrompt" ? item.childId : undefined}
++                    className={cn(index > 0 && "border-t border-border/60")}
++                    data-testid="ae-dock-line"
++                  >
++                    {item.kind === "childPrompt" ? (
++                      <AeDockChildPrompt item={item} />
++                    ) : (
++                      <div className="flex h-[30px] min-w-0 items-center gap-2">
++                        <ItemIcon item={item} />
++                        <ItemBody item={item} now={now} expanded />
++                        <span className="flex-1" />
++                        {actions(item, true)}
++                      </div>
++                    )}
++                    {confirmFor(item)}
++                  </li>
++                ))}
++              </ul>
++            )}
++            {progress && (
++              <div ref={timelineRef} className={cn(summary && "mt-1 border-t border-border")}>
++                <p className={cn(TRAY_HEADING, "pt-2")}>Timeline</p>
++                <AeProgressSheet view={progress} nowMs={nowMs} />
++              </div>
++            )}
++          </div>
+         </div>
+       )}
+     </div>
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 456118ce483e147300747861ee9333c917654c10..fca640cd6054ec5768ca2d800fba411cbc8d460e 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -1,8 +1,7 @@
+-// The timeline sheet the track raises: the steps grouped by the user's asks.
++// The timeline in the action dock's tray: the steps grouped by the user's asks.
+ 
+ import { useId, useState, type ReactNode } from "react";
+ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+-import { PopoverContent } from "@/components/ui/popover";
+ import { useAeProgress } from "@/hooks/useAeProgress";
+ import {
+   aeAskCounts,
+@@ -281,18 +280,22 @@ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+   );
+ }
+ 
+-function SheetBody({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++/** Draws a view that has a record (`aeProgressShows`). */
++export function AeProgressSheet({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   const unknown = aeUnknownFinishText(view, nowMs);
+   const finish = unknown === null ? aeFinishText(view, undefined, nowMs) : null;
+   const moved = aeMovedText(view);
+   const { running } = view.counts;
+   return (
+-    <>
++    <div
++      role="region"
++      aria-label="Progress timeline"
++      data-testid="ae-progress-sheet"
++      className="py-2 text-sm"
++    >
+       <div className="flex items-baseline justify-between gap-3">
+         <h2 className="min-w-0 font-semibold">
+-          {view.hasRecord
+-            ? `${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`
+-            : "No plan yet"}
++          {`${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`}
+         </h2>
+         {finish !== null && (
+           <span
+@@ -306,62 +309,18 @@ function SheetBody({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+         )}
+       </div>
+       {unknown !== null && <p className="mt-1 text-xs text-muted-foreground">{unknown}</p>}
+-      {view.hasRecord ? (
+-        <>
+-          <AeProgressBar segments={aeProgressSegments(view)} className="mt-2 gap-[3px]" />
+-          {moved && <p className={cn("mt-2 text-xs", AE_PROGRESS_WARN_TEXT)}>{moved}</p>}
+-          {view.asks.map((ask, index) => (
+-            <AskGroup
+-              key={ask.id || `ask-${index}`}
+-              ask={ask}
+-              index={index}
+-              view={view}
+-              nowMs={nowMs}
+-            />
+-          ))}
+-        </>
+-      ) : (
+-        <>
+-          <ul className="mt-1">
+-            {view.rows.map((row, index) => (
+-              <StepRow
+-                // oxlint-disable-next-line react/no-array-index-key -- rows carry no id of their own
+-                key={index}
+-                step={row}
+-                time={aeStepTime(row, view, nowMs)}
+-                line={ownerLine(row, null, nowMs)}
+-              />
+-            ))}
+-          </ul>
+-          {view.hidden > 0 && (
+-            <p className="pl-6.5 text-xs text-muted-foreground">plus {view.hidden} more</p>
+-          )}
+-        </>
+-      )}
++      <AeProgressBar segments={aeProgressSegments(view)} className="mt-2 gap-[3px]" />
++      {moved && <p className={cn("mt-2 text-xs", AE_PROGRESS_WARN_TEXT)}>{moved}</p>}
++      {view.asks.map((ask, index) => (
++        <AskGroup
++          key={ask.id || `ask-${index}`}
++          ask={ask}
++          index={index}
++          view={view}
++          nowMs={nowMs}
++        />
++      ))}
+       <Unplaced messages={view.unplaced} />
+-    </>
+-  );
+-}
+-
+-/** Must sit inside the track's `Popover`; opens upward at the track's width. */
+-export function AeProgressSheet({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+-  return (
+-    <PopoverContent
+-      side="top"
+-      align="start"
+-      sideOffset={6}
+-      collisionPadding={8}
+-      aria-label="Progress timeline"
+-      data-testid="ae-progress-sheet"
+-      tabIndex={-1}
+-      // Focus the sheet, so opening it does not ring the first fold button.
+-      onOpenAutoFocus={(event) => {
+-        event.preventDefault();
+-        (event.currentTarget as HTMLElement).focus();
+-      }}
+-      className="block max-h-[min(60dvh,var(--radix-popover-content-available-height))] w-(--radix-popover-trigger-width) overflow-y-auto overscroll-contain rounded-xl px-3.5 py-3 text-sm"
+-    >
+-      <SheetBody view={view} nowMs={nowMs} />
+-    </PopoverContent>
++    </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index a84631ca12d9575d41e556bbd6e2a2d119848992..e35bf53b8fa6db6c4a0e3a69236b143d3e7c340c 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -2,7 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import type { Meta, StoryObj } from "@storybook/react-vite";
+ import { useEffect, useState } from "react";
+ import { MemoryRouter } from "react-router-dom";
+-import { AeProgressTrack } from "./AeProgressTrack";
++import { AeActionDock } from "@/components/AeActionDock";
++import { ComposerWorkspaceBar } from "@/components/composer/ComposerControls";
++import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
++import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
++import type { AePrCard } from "@/lib/aePrs";
++import { useChatStore } from "@/store/chatStore";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+@@ -15,34 +20,128 @@ import {
+   AE_PROGRESS_WAIT_AHEAD_SAMPLE,
+ } from "./aeProgressSample";
+ 
+-/** Answers the progress route from the sample, and pins the clock to its 1:55 PM. */
+-function Frame({ answer, open }: { answer: object; open: boolean }) {
++const SESSION = "conv_progress_story";
++const REPO = "example/shop";
++
++/** A green, mergeable pull request: one "ready to merge" item in the dock. */
++function card(number: number): AePrCard {
++  return {
++    repo: REPO,
++    number,
++    url: `https://github.com/${REPO}/pull/${number}`,
++    title: "Add a date format setting to the order export",
++    state: "open",
++    draft: false,
++    author: null,
++    head_ref: `topic-${number}`,
++    base_ref: "main",
++    head_sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
++    ci: { state: "passing", passing: 5, failing: 0, pending: 0, total: 5 },
++    mergeable: { state: "clean", detail: "" },
++    review: { state: "none", approvals: 0, changes_requested: 0, requested: [] },
++    merge: {
++      methods: ["squash"],
++      default_method: "squash",
++      recommended_method: "squash",
++      recommended_reason: "Feature branch into main.",
++      allowed: true,
++      reason: null,
++    },
++  };
++}
++
++/** A pull request still a draft: a second kind of item, so the row shows a badge. */
++const draft = (number: number): AePrCard => ({ ...card(number), draft: true });
++
++interface FrameProps {
++  /** What the progress route answers. */
++  answer: object;
++  /** The pull requests the chat has opened; each is an item in the dock. */
++  prs: AePrCard[];
++  open: boolean;
++}
++
++/** The workspace bar as the chat mounts it, answered from samples at its 1:55 PM. */
++function Frame({ answer, prs, open }: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+     Date.now = () => AE_PROGRESS_SAMPLE_NOW_MS;
+     window.fetch = async (input, init) => {
+       const url = String(input instanceof Request ? input.url : input);
+-      if (!url.includes("/progress")) return saved.fetch(input, init);
+-      return Response.json(url.includes("conv_builder") ? AE_PROGRESS_CHILD_SAMPLE : answer);
++      if (url.includes("/progress")) {
++        return Response.json(url.includes("conv_builder") ? AE_PROGRESS_CHILD_SAMPLE : answer);
++      }
++      const pr = /\/v1\/ae\/prs\/[^/]+\/[^/]+\/(\d+)$/.exec(url);
++      const found = pr && prs.find((one) => one.number === Number(pr[1]));
++      if (found) return Response.json(found);
++      return url.includes("/v1/") ? new Response("{}", { status: 404 }) : saved.fetch(input, init);
+     };
++    useChatStore.setState({
++      conversationId: SESSION,
++      blocks: prs.map((one, index) => ({
++        type: "text_done",
++        ctx: {
++          agent: null,
++          depth: 0,
++          turn: 1,
++          timestamp: 0,
++          responseId: "r1",
++          itemId: `m${index}`,
++        },
++        fullText: `Opened ${one.url}`,
++        hasCodeBlocks: false,
++      })),
++    });
+     return saved;
+   });
+   useEffect(
+     () => () => {
+       window.fetch = real.fetch;
+       Date.now = real.now;
++      useChatStore.setState({ conversationId: null, blocks: [] });
+     },
+     [real],
+   );
+-  const [client] = useState(() => new QueryClient());
++  const [client] = useState(() => {
++    const made = new QueryClient();
++    made.setQueryData(["github-info", SESSION], {
++      available: true,
++      prs: prs.map((one) => ({ url: one.url })),
++    });
++    return made;
++  });
++  // The tray starts shut in the app, so an open story clicks the caret once it is there.
++  useEffect(() => {
++    if (!open) return;
++    const timer = setTimeout(
++      () => document.querySelector<HTMLElement>('[data-testid="ae-dock-caret"]')?.click(),
++      1200,
++    );
++    return () => clearTimeout(timer);
++  }, [open]);
+   return (
+     <QueryClientProvider client={client}>
+-      <div className="flex h-[900px] w-[min(768px,100vw-3rem)] flex-col justify-end">
+-        {/* The sheet's "Open chat" links need a router. */}
++      <div className="flex h-[820px] w-[min(768px,100vw-2rem)] flex-col justify-end">
++        {/* The timeline's "Open chat" links need a router. */}
+         <MemoryRouter>
+-          <AeProgressTrack sessionId="conv_progress_story" defaultOpen={open} />
++          <ComposerWorkspaceBar data-testid="composer-workspace-controls">
++            <ComposerWorkspaceStatus
++              workspacePath="~/repos/shop"
++              worktreePath="~/repos/shop-wt/export"
++              isWorktree
++              branch="feat/date-format"
++              branchState="branch"
++              creationBranch="main"
++              showWorktree
++            />
++            <ComposerPrLink state="ready" prCount={1} prNumber={57} onOpen={() => {}} />
++            <AeActionDock sessionId={SESSION} />
++            <div className="ml-auto flex shrink-0 items-center gap-1">
++              <span aria-hidden className="size-4 rounded-full border-2 border-muted-foreground" />
++            </div>
++          </ComposerWorkspaceBar>
+         </MemoryRouter>
+-        <div className="mx-3 rounded-2xl border border-border bg-card px-3 pt-3 pb-8 text-sm text-muted-foreground">
++        <div className="relative rounded-2xl border border-border bg-card px-3 pt-3 pb-8 text-sm text-muted-foreground">
+           Send a follow-up
+         </div>
+       </div>
+@@ -53,22 +152,33 @@ function Frame({ answer, open }: { answer: object; open: boolean }) {
+ const meta = {
+   title: "AE/Progress track",
+   component: Frame,
+-  args: { answer: AE_PROGRESS_SAMPLE, open: false },
++  args: { answer: AE_PROGRESS_SAMPLE, prs: [], open: false },
+ } satisfies Meta<typeof Frame>;
+ 
+ export default meta;
+ type Story = StoryObj<typeof meta>;
+ 
+-export const Track: Story = {};
+-export const Sheet: Story = { args: { open: true } };
+-export const UnknownTrack: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE } };
+-export const UnknownSheet: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE, open: true } };
+-export const NoRecordTrack: Story = { args: { answer: AE_PROGRESS_NO_RECORD_SAMPLE } };
+-export const NoRecordSheet: Story = { args: { answer: AE_PROGRESS_NO_RECORD_SAMPLE, open: true } };
+-export const TwelveStepsTrack: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE } };
+-export const TwelveStepsSheet: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE, open: true } };
+-export const TomorrowTrack: Story = { args: { answer: AE_PROGRESS_TOMORROW_SAMPLE } };
+-export const WaitAheadSheet: Story = {
++export const NoRecordOneItem: Story = {
++  args: { answer: AE_PROGRESS_NO_RECORD_SAMPLE, prs: [card(57)] },
++};
++export const NoRecordOneItemOpen: Story = {
++  args: { ...NoRecordOneItem.args, open: true },
++};
++export const RecordAlone: Story = {};
++export const RecordAloneOpen: Story = { args: { open: true } };
++export const RecordOneItem: Story = { args: { prs: [card(57)] } };
++export const RecordOneItemOpen: Story = { args: { prs: [card(57)], open: true } };
++export const RecordThreeItems: Story = { args: { prs: [card(57), card(58), draft(59)] } };
++export const RecordThreeItemsOpen: Story = {
++  args: { prs: [card(57), card(58), draft(59)], open: true },
++};
++export const Unknown: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE } };
++export const UnknownOpen: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE, open: true } };
++export const TwelveSteps: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE } };
++export const Tomorrow: Story = {
++  args: { answer: AE_PROGRESS_TOMORROW_SAMPLE, prs: [card(57)] },
++};
++export const WaitAheadOpen: Story = {
+   args: { answer: AE_PROGRESS_WAIT_AHEAD_SAMPLE, open: true },
+ };
+-export const NeedsYouSheet: Story = { args: { answer: AE_PROGRESS_NEEDS_YOU_SAMPLE, open: true } };
++export const NeedsYouOpen: Story = { args: { answer: AE_PROGRESS_NEEDS_YOU_SAMPLE, open: true } };
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index a1b832ef77ebaa77b7f660a0e856e9d4c44df59c..ea55577999ff525df6cc8f8fdcf519c2a2d721e8 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+-import { AeProgressTrack } from "./AeProgressTrack";
++import { AeActionDock } from "@/components/AeActionDock";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+@@ -28,7 +28,7 @@ function setup(answer: object | null) {
+   return render(
+     <QueryClientProvider client={client}>
+       <MemoryRouter>
+-        <AeProgressTrack sessionId="conv_progress_track" />
++        <AeActionDock sessionId="conv_progress_track" />
+       </MemoryRouter>
+     </QueryClientProvider>,
+   );
+@@ -37,7 +37,7 @@ function setup(answer: object | null) {
+ const track = () => screen.findByTestId("ae-progress-track");
+ async function openSheet() {
+   fireEvent.click(await track());
+-  return screen.findByRole("dialog", { name: "Progress timeline" });
++  return screen.findByRole("region", { name: "Progress timeline" });
+ }
+ const rowOf = (name: string) => within(screen.getByText(name).closest("li")!);
+ 
+@@ -151,24 +151,10 @@ describe("progress track", () => {
+     expect(rowOf("Date format setting").getAllByText(/min in$/)).not.toHaveLength(0);
+   });
+ 
+-  it("says there is no plan yet without a record", async () => {
+-    setup(AE_PROGRESS_NO_RECORD_SAMPLE);
+-    const row = await track();
+-    expect(row).toHaveTextContent("No plan yet · 2 of 15 · Now: Builder chat");
+-    expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
+-    expect(screen.queryByTestId("ae-progress-dots")).toBeNull();
+-    const sheet = await openSheet();
+-    expect(within(sheet).getByRole("heading", { name: "No plan yet" })).toBeInTheDocument();
+-    expect(sheet).toHaveTextContent("plus 12 more");
+-    expect(within(sheet).getByRole("link", { name: "Pull request #12" })).toHaveAttribute(
+-      "target",
+-      "_blank",
+-    );
+-  });
+-
+   it.each([
+     ["no view", null],
+     ["no record and no rows", { has_record: false, rows: [] }],
++    ["no record, whatever rows the server built", AE_PROGRESS_NO_RECORD_SAMPLE],
+   ])("draws nothing with %s", async (_what, answer) => {
+     const { container } = setup(answer);
+     await waitFor(() => expect(fetched).toHaveBeenCalled());
+@@ -179,13 +165,6 @@ describe("progress track", () => {
+   });
+ });
+ 
+-describe("progress track without a query client", () => {
+-  it("draws nothing instead of throwing", () => {
+-    const { container } = render(<AeProgressTrack sessionId="conv_progress_track" />);
+-    expect(container).toBeEmptyDOMElement();
+-  });
+-});
+-
+ describe("progress sheet", () => {
+   it("groups the steps by ask, with each added time and the moved line", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+@@ -243,17 +222,6 @@ describe("progress sheet", () => {
+     expect(stale).toHaveClass("border-warning", "border-dashed");
+   });
+ 
+-  it("turns the caret only while the sheet is open", async () => {
+-    setup(AE_PROGRESS_SAMPLE);
+-    await track();
+-    const caret = () => screen.getByTestId("ae-progress-caret");
+-    expect(caret()).not.toHaveClass("rotate-180");
+-    const sheet = await openSheet();
+-    expect(caret()).toHaveClass("rotate-180");
+-    fireEvent.keyDown(sheet, { key: "Escape" });
+-    await waitFor(() => expect(caret()).not.toHaveClass("rotate-180"));
+-  });
+-
+   it("keys rows with an empty id apart", async () => {
+     const errors = vi.spyOn(console, "error");
+     const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+@@ -270,13 +238,28 @@ describe("progress sheet", () => {
+     expect(errors.mock.calls.filter((call) => /\bkey\b/.test(call.join(" ")))).toEqual([]);
+   });
+ 
+-  it("closes on Escape and hands focus back to the track", async () => {
++  it("names the caret for the timeline, and closes from it", async () => {
++    setup(AE_PROGRESS_SAMPLE);
++    await openSheet();
++    fireEvent.click(screen.getByRole("button", { name: "Collapse the progress timeline" }));
++    expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++    expect(screen.getByRole("button", { name: "Show the progress timeline" })).toHaveAttribute(
++      "aria-expanded",
++      "false",
++    );
++  });
++
++  it("closes on Escape and hands focus back to the progress button", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const sheet = await openSheet();
+-    expect(screen.getByTestId("ae-progress-track")).toHaveAttribute("aria-controls", sheet.id);
+-    expect(screen.getByTestId("ae-progress-track")).toHaveAttribute("aria-expanded", "true");
+-    fireEvent.keyDown(sheet, { key: "Escape" });
+-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+-    await waitFor(() => expect(screen.getByTestId("ae-progress-track")).toHaveFocus());
++    const button = screen.getByTestId("ae-progress-track");
++    expect(button).toHaveAttribute("aria-controls", screen.getByTestId("ae-dock-tray").id);
++    expect(button).toHaveAttribute("aria-expanded", "true");
++    const fold = within(sheet).getByRole("button", { name: "Show the steps of Builder chat" });
++    fold.focus();
++    fireEvent.keyDown(fold, { key: "Escape" });
++    expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++    expect(button).toHaveFocus();
++    expect(button).not.toHaveAttribute("aria-controls");
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 5e549d90d85130051ae5d5fdb812d99e32c9156d..b01cf52fd693adaeec1b6e7bbbd1486f94fad1d7 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -1,11 +1,7 @@
+-// The one-row progress track above the message box; a click raises the
+-// timeline sheet from it.
++// The progress part of the workspace bar's first row; a click opens the
++// action dock's tray at the timeline.
+ 
+-import { Fragment, useContext, useEffect, useState } from "react";
+-import { QueryClientContext } from "@tanstack/react-query";
+-import { ChevronUpIcon } from "lucide-react";
+-import { Popover, PopoverTrigger } from "@/components/ui/popover";
+-import { useAeProgress } from "@/hooks/useAeProgress";
++import { Fragment, forwardRef, useEffect, useState } from "react";
+ import {
+   AE_PROGRESS_MAX_DOTS,
+   AE_PROGRESS_WARN_TEXT,
+@@ -13,7 +9,6 @@ import {
+   aeFinishText,
+   aeNeedsYou,
+   aeProgressSegments,
+-  aeProgressShows,
+   aeTrackLabel,
+   aeTrackSummary,
+   type AeProgressState,
+@@ -21,10 +16,9 @@ import {
+ } from "@/lib/aeProgress";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+-import { AeProgressSheet } from "./AeProgressSheet";
+ 
+ // The dots cannot shrink, so a row too narrow for them draws the bar instead.
+-// The bar can shrink to nothing: the count, finish and caret never clip.
++// The bar can shrink to nothing: the count and finish never clip.
+ const NARROW = {
+   few: { dots: "@max-[340px]:hidden", bar: "@max-[340px]:flex" },
+   many: { dots: "@max-[380px]:hidden", bar: "@max-[380px]:flex" },
+@@ -93,18 +87,10 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   const finish = aeFinishText(view, undefined, nowMs);
+   return (
+     <>
+-      {view.hasRecord && (
+-        <Dots segments={aeProgressSegments(view)} gone={barGone(aeCountText(view), finish)} />
+-      )}
++      <Dots segments={aeProgressSegments(view)} gone={barGone(aeCountText(view), finish)} />
+       {/* The words share one box, so both forms space their "·" alike. */}
+       <span className="flex grow items-center gap-1 text-muted-foreground">
+-        {view.hasRecord ? (
+-          <span className="shrink-0 font-semibold text-foreground">{aeCountText(view)}</span>
+-        ) : (
+-          <span className="shrink-0">
+-            <span className="font-semibold text-foreground">No plan yet</span> · {aeCountText(view)}
+-          </span>
+-        )}
++        <span className="shrink-0 font-semibold text-foreground">{aeCountText(view)}</span>
+         {now !== null && (
+           <span data-testid="ae-progress-now" className="flex w-0 min-w-0 grow @max-[420px]:hidden">
+             {/* The leading spaces are for the read-out text; the layout drops them. */}
+@@ -133,7 +119,7 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+ }
+ 
+ /** The time, re-read every 30 s: a wait is reached, and "4 min in" moves, with no new data. */
+-function useNow(): number {
++export function useAeProgressNow(): number {
+   const [, setTick] = useState(0);
+   useEffect(() => {
+     const timer = setInterval(() => setTick((tick) => tick + 1), 30_000);
+@@ -142,48 +128,33 @@ function useNow(): number {
+   return Date.now();
+ }
+ 
+-function Track({ sessionId, defaultOpen }: { sessionId: string; defaultOpen: boolean }) {
+-  const { data: view } = useAeProgress(sessionId);
+-  const [open, setOpen] = useState(defaultOpen);
+-  // One clock for the track, its label and the sheet, so the three agree.
+-  const nowMs = useNow();
+-  if (!aeProgressShows(view)) return null;
++export const AeProgressTrack = forwardRef<
++  HTMLButtonElement,
++  {
++    view: AeProgressView;
++    nowMs: number;
++    open: boolean;
++    /** The tray's id, while it is open. */
++    controls?: string;
++    onClick: () => void;
++  }
++>(function AeProgressTrack({ view, nowMs, open, controls, onClick }, ref) {
+   return (
+-    <div className="@container mx-3 mb-1.5 w-auto">
+-      <Popover open={open} onOpenChange={setOpen}>
+-        <PopoverTrigger asChild>
+-          {/* type="button": this sits inside the composer's form. */}
+-          <button
+-            type="button"
+-            data-testid="ae-progress-track"
+-            aria-label={aeTrackLabel(view, undefined, nowMs)}
+-            className="flex h-[34px] w-full items-center gap-3 overflow-hidden @max-[420px]:gap-2 @max-[300px]:gap-1.5 @max-[300px]:px-2 rounded-[10px] border border-border bg-card px-3 text-left text-sm whitespace-nowrap text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+-          >
+-            <TrackRow view={view} nowMs={nowMs} />
+-            <ChevronUpIcon
+-              aria-hidden="true"
+-              data-testid="ae-progress-caret"
+-              className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-180")}
+-            />
+-          </button>
+-        </PopoverTrigger>
+-        <AeProgressSheet view={view} nowMs={nowMs} />
+-      </Popover>
+-    </div>
++    // type="button": this sits inside the composer's form. The container
++    // queries inside measure this button, so its row is a child.
++    <button
++      ref={ref}
++      type="button"
++      data-testid="ae-progress-track"
++      aria-label={aeTrackLabel(view, undefined, nowMs)}
++      aria-expanded={open}
++      aria-controls={controls}
++      onClick={onClick}
++      className="@container order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
++    >
++      <span className="flex w-full min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap @max-[420px]:gap-2 @max-[300px]:gap-1.5">
++        <TrackRow view={view} nowMs={nowMs} />
++      </span>
++    </button>
+   );
+-}
+-
+-export function AeProgressTrack({
+-  sessionId,
+-  defaultOpen = false,
+-}: {
+-  sessionId: string | null;
+-  defaultOpen?: boolean;
+-}) {
+-  // The composer also renders without a query client (its own tests, a bare embed).
+-  const client = useContext(QueryClientContext);
+-  // Keyed, so a switch of chat starts with the sheet shut.
+-  return client && sessionId ? (
+-    <Track key={sessionId} sessionId={sessionId} defaultOpen={defaultOpen} />
+-  ) : null;
+-}
++});
+diff --git a/web/src/components/composer/ComposerControls.tsx b/web/src/components/composer/ComposerControls.tsx
+index 06852cd10ba9e40be9062f30639fe50737133e09..73eb2737437555c7f27f9149870d3deb024d7934 100644
+--- a/web/src/components/composer/ComposerControls.tsx
++++ b/web/src/components/composer/ComposerControls.tsx
+@@ -40,7 +40,7 @@ export function ComposerWorkspaceBar({ className, ...props }: ComponentPropsWith
+     <div
+       ref={barRef}
+       className={cn(
+-        "composer-workspace-surface group/composer-workspace relative z-0 -mb-px flex has-[[data-ae-dock-open]]:rounded-tl-none has-[[data-ae-dock-open]]:rounded-tr-none has-[[data-ae-dock-open]]:z-20 h-7 min-w-0 items-center gap-0.5 rounded-t-2xl border border-b-0 border-border py-0.5 md:h-[37px] md:gap-2 md:py-1.5",
++        "composer-workspace-surface group/composer-workspace relative z-0 -mb-px flex has-[[data-ae-dock-open]]:rounded-tl-none has-[[data-ae-dock-open]]:rounded-tr-none has-[[data-ae-dock-open]]:z-20 has-[[data-ae-dock-row]]:h-14 has-[[data-ae-dock-row]]:pb-[30px] md:has-[[data-ae-dock-row]]:h-[67px] md:has-[[data-ae-dock-row]]:pb-9 h-7 min-w-0 items-center gap-0.5 rounded-t-2xl border border-b-0 border-border py-0.5 md:h-[37px] md:gap-2 md:py-1.5",
+         COMPOSER_CONTENT_INSET_CLASS,
+         COMPOSER_TRAY_INSET_CLASS,
+         className,
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index 82d8ceb2cef74fee7fb3364ef9515b5ea17b0b3c..b7cb2b28271909c622f8265deb85d7ef5eeed0d6 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -50,7 +50,10 @@ describe("parseAeProgress", () => {
+   it("reads a no-record view", () => {
+     expect(bare).toMatchObject({ hasRecord: false, hidden: 12, finishAt: null });
+     expect(bare.rows).toHaveLength(3);
+-    expect(aeProgressShows(bare)).toBe(true);
++    // No record, no progress, whatever rows the server built.
++    expect(aeProgressShows(bare)).toBe(false);
++    expect(aeProgressShows(full)).toBe(true);
++    expect(aeProgressShows(null)).toBe(false);
+   });
+ 
+   it("takes every missing field", () => {
+@@ -157,11 +160,9 @@ describe("progress words", () => {
+ 
+   it("summarises the track", () => {
+     expect(aeTrackSummary(full)).toEqual({ now: "Button and menu built", more: 1 });
+-    expect(aeTrackSummary(bare)).toEqual({ now: "Builder chat", more: 0 });
+     expect(plain(aeTrackLabel(full, "en-US", NOW))).toBe(
+       "Progress: 2 of 7 done, about 2:30 PM. Open the timeline",
+     );
+-    expect(aeTrackLabel(bare)).toBe("Progress: no plan yet, 2 of 15 done. Open the timeline");
+   });
+ 
+   it("says how far the finish moved", () => {
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 1386dfa7157f9a755ebdb1f1fc70ece348c730a0..941789024d8c961f93c2d99ee65325edbfe38a6e 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -151,9 +151,9 @@ export function parseAeProgress(raw: unknown): AeProgressView | null {
+   };
+ }
+ 
+-/** The view has something to draw: a record, or at least one server-built row. */
++/** Progress is drawn only for a chat with a record: no list, no progress. */
+ export const aeProgressShows = (view: AeProgressView | null | undefined): view is AeProgressView =>
+-  !!view && (view.hasRecord || view.rows.length > 0);
++  !!view && view.hasRecord;
+ 
+ export function aeProgressSteps(view: AeProgressView): AeProgressCheckpoint[] {
+   return view.asks.flatMap((ask) => ask.checkpoints);
+@@ -302,7 +302,7 @@ export const aeCountText = (view: AeProgressView) => `${view.counts.done} of ${v
+ 
+ /** The middle of the track: the running step, and how many more run beside it. */
+ export function aeTrackSummary(view: AeProgressView): { now: string | null; more: number } {
+-  const steps: AeProgressRow[] = view.hasRecord ? aeProgressSteps(view) : view.rows;
++  const steps: AeProgressRow[] = aeProgressSteps(view);
+   const running = steps.filter((step) => step.state === "running");
+   const more = Math.max(view.counts.running, running.length) - 1;
+   return { now: running[0]?.name ?? null, more: running[0] ? more : 0 };
+@@ -311,10 +311,7 @@ export function aeTrackSummary(view: AeProgressView): { now: string | null; more
+ export function aeTrackLabel(view: AeProgressView, locale?: string, nowMs?: number): string {
+   const count = `${aeCountText(view)} done`;
+   const finish = aeFinishText(view, locale, nowMs);
+-  const told = view.hasRecord
+-    ? [count, finish].filter(Boolean).join(", ")
+-    : `no plan yet, ${count}`;
+-  return `Progress: ${told}. Open the timeline`;
++  return `Progress: ${[count, finish].filter(Boolean).join(", ")}. Open the timeline`;
+ }
+ 
+ export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: number): string | null {
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index f6e72428cc3565c80319899289e712f1ec428159..461b18c14ca0fc5ec82a6be4035575a996eaefe3 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -305,7 +305,6 @@ import { useIsCoarsePointer } from "@/hooks/useIsCoarsePointer";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+ import { ConnectionIndicator } from "./ChatIndicators";
+ import { AeModelChangeBand } from "@/components/AeModelChangeBand";
+-import { AeProgressTrack } from "@/components/aeProgress/AeProgressTrack";
+ import { Transcript } from "@/components/chat/Transcript";
+ import { useForkDialog } from "@/shell/ForkDialogContext";
+ 
+@@ -3685,8 +3684,6 @@ function ComposerImpl(
+           bottom corners when the surface below is at least as wide,
+           otherwise page background shows and the tray floats detached. */}
+       <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
+-        {/* AE: the chat's progress track; draws nothing without a view. */}
+-        <AeProgressTrack sessionId={composerSessionId} />
+         {/* Queued messages — peeks above the workspace bar like the
+             sub-agent tray. Lists follow-ups held while the agent is busy;
+             drains FIFO on idle. Scope to this conversation so a queue held

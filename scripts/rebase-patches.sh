@@ -2,7 +2,7 @@
 # Carry a pull request's fork commits onto the series another PR just merged:
 # rebase them onto the base branch's AE_BRANCH_SHA, re-export patches/ and the
 # lock, and rewrite the PR's old patch numbers to the new ones in the lines the
-# PR itself added to the docs and the justfile.
+# PR itself added to the docs, the justfile and its own changelog fragment.
 #
 # Usage: scripts/rebase-patches.sh [base] [--ci]   (base defaults to origin/main)
 #
@@ -41,7 +41,14 @@ done
 # adds a line to it, and the bot stopped on
 # https://github.com/analyticendeavors/omnigent-ae/pull/199 because it did not
 # count as a doc.
-DOCS=(README.md patches/README.md docs/UPSTREAM-SYNC.md docs/CHANGELOG.md justfile)
+# docs/features/uncited-patches.txt joined 2026-12-16: each patch PR with no feature
+# page adds its line at the end, so two such PRs always conflicted there.
+# The push job in .github/workflows/patch-rebase.yml names the same files.
+DOCS=(README.md patches/README.md docs/UPSTREAM-SYNC.md docs/CHANGELOG.md
+  docs/features/uncited-patches.txt justfile)
+# Since 2026-12-15 a PR's changelog entry is its own file (docs/changelog.d/README.md).
+# Those are renumbered too: a stale number there would merge without any conflict.
+FRAGMENT_DIR=docs/changelog.d
 REPORT="${PATCH_REBASE_REPORT:-/dev/null}"
 report() { printf '%s\n' "$*" >>"$REPORT"; }
 
@@ -147,8 +154,8 @@ if [ "$CI" -eq 1 ]; then
   load_lock
 fi
 
-[ -z "$(git status --porcelain -- "${DOCS[@]}")" ] \
-  || die "${DOCS[*]} have uncommitted changes; commit or stash them first (the renumber edits only lines the branch committed)"
+[ -z "$(git status --porcelain -- "${DOCS[@]}" "$FRAGMENT_DIR")" ] \
+  || die "${DOCS[*]} $FRAGMENT_DIR have uncommitted changes; commit or stash them first (the renumber edits only lines the branch committed)"
 [ ! -d "$(git -C "$UPSTREAM_DIR" rev-parse --path-format=absolute --git-path rebase-merge)" ] \
   || die "a rebase is in progress in upstream/; resolve it, run 'git -C upstream rebase --continue', then rerun"
 [ -z "$(git -C "$UPSTREAM_DIR" status --porcelain)" ] || die "upstream/ has local changes; commit or stash them first"
@@ -156,7 +163,9 @@ fi
 base_lock="$(git show "$BASE:upstream.lock")" || die "$BASE has no upstream.lock"
 base_field() { printf '%s\n' "$base_lock" | sed -n "s/^$1=//p"; }
 base_sha="$(base_field AE_BRANCH_SHA)"
-base_count="$(base_field PATCH_COUNT)"
+# The base's patch count is its patches/ listing, not a lock field (the lock no
+# longer carries PATCH_COUNT; 2026-12-15).
+base_count="$(git ls-tree --name-only "$BASE" patches/ | grep -c '^patches/.*\.patch$' || true)"
 [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || die "$BASE:upstream.lock: AE_BRANCH_SHA is not a 40-character sha"
 [ "$(base_field UPSTREAM_SHA)" = "$UPSTREAM_SHA" ] \
   || die "$BASE pins $(base_field UPSTREAM_TAG) but this branch pins $UPSTREAM_TAG; that is a sync, not a rebase (docs/UPSTREAM-SYNC.md)"
@@ -208,6 +217,7 @@ map=""
 prev=""
 first=1
 after=("$PATCH_DIR"/*.patch)
+fragments=()
 for f in "${after[@]:base_count}"; do
   name="$(basename "$f")"
   new="${name:0:4}"
@@ -237,11 +247,16 @@ done
 if [ -z "$map" ]; then
   note "no patch number changed; nothing to rewrite"
 else
-  # Only lines the branch added since it left $BASE are rewritten, so a number
-  # the base's own docs use for a different patch is never touched. One pass
-  # with the whole map, so a chain like 0110=0111,0111=0112 cannot cascade.
+  # Only lines the branch added or changed since it left $BASE are rewritten, so a
+  # number the base's own docs use for a different patch is never touched. One pass
+  # with the whole map, so a chain like 0110=0111,0111=0112 cannot cascade. A patch
+  # file name keeps its slug, and any number in it: it comes from the commit subject.
   merge_base="$(git merge-base "$BASE" HEAD)"
-  for doc in "${DOCS[@]}"; do
+  # The fragments this branch added; the ones $BASE brought in are not its own.
+  while IFS= read -r doc; do
+    [ "$doc" = "$FRAGMENT_DIR/README.md" ] || fragments+=("$doc")
+  done < <(git diff --name-only --no-renames --diff-filter=AM "$merge_base" HEAD -- "$FRAGMENT_DIR")
+  for doc in "${DOCS[@]}" "${fragments[@]}"; do
     lines="$(git diff -U0 "$merge_base" HEAD -- "$doc" \
       | sed -n 's/^@@ -[0-9,]* +\([0-9]*\)\(,\([0-9]*\)\)\{0,1\} @@.*/\1 \3/p' \
       | awk '{n = ($2 == "") ? 1 : $2; for (i = 0; i < n; i++) printf "%d,", $1 + i}')"
@@ -259,24 +274,30 @@ else
       }
       if ($l{$.}) {
         my $start = $wrap;
-        s{(\bafter\s+`?|^\s*`?(?=\d{4}\b))?\b(\d{4})\b}{
-          my ($p, $n) = ($1 // "", $2);
-          my $pred = defined $1 && ($p =~ /after/ || $start) && $n eq $po;
-          $p . ($pred ? $pn : exists $m{$n} ? $m{$n} : $n)
+        s{(\bae-patch-[\w.-]+)|(\bafter\s+`?|^\s*`?(?=\d{4}\b))?\b(\d{4})\b}{
+          my ($slug, $p, $n) = ($1, $2 // "", $3);
+          my $pred = defined $2 && ($p =~ /after/ || $start) && $n eq $po;
+          $slug // $p . ($pred ? $pn : exists $m{$n} ? $m{$n} : $n)
         }ge;
-        s/\bP(\d+)\b/my $k = sprintf("%04d", $1); exists $m{$k} ? "P" . ($m{$k} + 0) : "P$1"/ge;
+        s{(\bae-patch-[\w.-]+)|\bP(\d+)\b}{
+          my ($slug, $n) = ($1, $2);
+          my $k = sprintf("%04d", $n // 0);
+          $slug // (exists $m{$k} ? "P" . ($m{$k} + 0) : "P$n")
+        }ge;
         $wrap = /\bafter\s*$/;
       } else {
         $wrap = 0;
       }
     ' "$doc"
   done
-  note "renumbered ($map) in the lines this branch added to ${DOCS[*]}"
+  note "renumbered ($map) in the lines this branch added to ${DOCS[*]} ${fragments[*]}"
   [ -z "$prev" ] || note "moved the \"after ${prev%=*}\" note to ${prev#*=} in patches/README.md"
 fi
 
 if [ "$CI" -eq 1 ]; then
-  git add -A -- patches upstream.lock upstream "${DOCS[@]}"
+  docs=()  # git add refuses a path that a branch has deleted
+  for doc in "${DOCS[@]}"; do [ ! -e "$doc" ] || docs+=("$doc"); done
+  git add -A -- patches upstream.lock upstream "${docs[@]}" "${fragments[@]}"
   # status=rebased means the branch has new commits to push: the merge
   # alone counts (main may have moved only its docs).
   if ! git diff --cached --quiet; then
@@ -296,5 +317,5 @@ if [ "$CI" -eq 1 ]; then
 fi
 
 [ -n "$map" ] || exit 0
-note "next: review 'git diff', commit patches/, upstream.lock, the upstream pointer and the docs together,"
+note "next: review 'git diff', commit patches/, upstream.lock, the upstream pointer, the docs and the fragment together,"
 note "force-push the fork topic branch (git -C upstream push --force-with-lease origin HEAD:<topic>), and fix the PR title and body"

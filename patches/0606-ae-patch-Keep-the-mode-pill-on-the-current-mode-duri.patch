@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:09:29 -0800
+Subject: [PATCH] [ae-patch] Keep the mode pill on the current mode during the
+ Away confirm, offer to change Away's end, and say where Away goes back
+
+---
+ .../components/aeRail/AeRailMaster.test.tsx   | 55 +++++++++++++++++++
+ web/src/components/aeRail/AeRailMaster.tsx    | 19 ++++---
+ 2 files changed, 67 insertions(+), 7 deletions(-)
+
+diff --git a/web/src/components/aeRail/AeRailMaster.test.tsx b/web/src/components/aeRail/AeRailMaster.test.tsx
+index e3744df6d3d59ef824daee35c21f9116c12f8045..6f0d3851062e799b2b8fcdca4b8d9082123729ea 100644
+--- a/web/src/components/aeRail/AeRailMaster.test.tsx
++++ b/web/src/components/aeRail/AeRailMaster.test.tsx
+@@ -256,6 +256,61 @@ describe("AeRailMaster", () => {
+     );
+   });
+ 
++  it("keeps the pill on the current mode while Away waits for its confirm", async () => {
++    current = modeBody({ mode: "steer" });
++    renderPanel();
++    const away = await screen.findByRole("radio", { name: "Away" });
++    fireEvent.click(away);
++    expect(screen.getByRole("radio", { name: "Steer" }).getAttribute("aria-checked")).toBe("true");
++    expect(away.getAttribute("aria-checked")).toBe("false");
++    expect(away.getAttribute("data-ae-pending")).toBe("true");
++    expect(away.className).toMatch(/ring-1/);
++    expect(away.className).not.toMatch(/bg-background shadow-sm/);
++  });
++
++  it("in Away, a second click offers to change the end time", async () => {
++    current = modeBody({ mode: "away", away_until: Date.now() / 1000 + 3600, previous: "ask" });
++    renderPanel();
++    const away = await screen.findByRole("radio", { name: "Away" });
++    await waitFor(() => expect(away.getAttribute("aria-checked")).toBe("true"));
++    fireEvent.click(away);
++    expect(away.getAttribute("data-ae-pending")).toBeNull();
++    const handover = screen.getByTestId("ae-rail-master-handover");
++    expect(handover.textContent).toContain("Change the end time to");
++    expect(handover.textContent).not.toContain("Hand over until");
++    expect(handover.textContent).not.toMatch(/\?/);
++    expect(screen.getByRole("button", { name: "Change" })).toBeTruthy();
++    expect(screen.queryByRole("button", { name: "Hand over" })).toBeNull();
++  });
++
++  it("before Away, the confirm still says Hand over, with no bare question mark", async () => {
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Away" }));
++    const handover = screen.getByTestId("ae-rail-master-handover");
++    expect(handover.textContent).toContain("Hand over until");
++    expect(handover.textContent).not.toMatch(/\?/);
++    expect(screen.getByRole("button", { name: "Hand over" })).toBeTruthy();
++  });
++
++  it("in Away, the hint says which mode it goes back to", async () => {
++    const until = Date.now() / 1000 + 3600;
++    current = modeBody({ mode: "away", away_until: until, previous: "off" });
++    const { unmount } = renderPanel();
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-rail-master-mode-hint").textContent).toMatch(
++        /Then back to Off\.$/,
++      ),
++    );
++    unmount();
++    current = modeBody({ mode: "away", away_until: until, previous: "auto" });
++    renderPanel();
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-rail-master-mode-hint").textContent).toMatch(
++        /Then back to Ask first\.$/,
++      ),
++    );
++  });
++
+   it("names the day when the Away end is not today", async () => {
+     renderPanel();
+     fireEvent.click(await screen.findByRole("radio", { name: "Away" }));
+diff --git a/web/src/components/aeRail/AeRailMaster.tsx b/web/src/components/aeRail/AeRailMaster.tsx
+index b840c80f9540b3bcdea72c3331dcd11c515c0a23..e047a8c54ea63f7135ae29103e45acdb73a881b6 100644
+--- a/web/src/components/aeRail/AeRailMaster.tsx
++++ b/web/src/components/aeRail/AeRailMaster.tsx
+@@ -102,10 +102,13 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+   const awayOff = !state.awayAvailable;
+   const awayOffHint =
+     "Away needs the browser sign-in check, which is not installed here. Use Steer.";
++  // The pill stays on the server's mode; an Away still being confirmed is only outlined.
+   const current = handingOver ? "away" : state.mode;
++  const inAway = state.mode === "away";
++  const back = AE_MASTER_MODE_LABELS[state.previous ?? "ask"];
+   const hint =
+-    state.mode === "away" && state.awayUntil !== null && !handingOver
+-      ? `Away until ${aeAwayWhen(state.awayUntil, new Date())} · ${state.merges} of ${state.mergeCap} merges used. Ends early when you write here.`
++    inAway && state.awayUntil !== null && !handingOver
++      ? `Away until ${aeAwayWhen(state.awayUntil, new Date())} · ${state.merges} of ${state.mergeCap} merges used. Ends early when you write here. Then back to ${back}.`
+       : AE_MASTER_MODE_HINTS[current];
+   const isDisabled = (mode: AeMasterMode) => setMode.isPending || (mode === "away" && awayOff);
+   // WAI-ARIA radio group: one Tab stop on the checked mode; arrow keys move and select.
+@@ -133,7 +136,8 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+       >
+         {AE_MASTER_MODES.map((mode) => {
+           const disabled = isDisabled(mode);
+-          const checked = current === mode;
++          const pending = handingOver && mode === "away" && !inAway;
++          const checked = state.mode === mode;
+           return (
+             <button
+               key={mode}
+@@ -143,10 +147,11 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+               type="button"
+               role="radio"
+               aria-checked={checked}
+-              tabIndex={checked ? 0 : -1}
++              tabIndex={current === mode ? 0 : -1}
+               disabled={disabled}
+               title={mode === "away" && awayOff ? awayOffHint : AE_MASTER_MODE_HINTS[mode]}
+               data-ae-mode={mode}
++              data-ae-pending={pending || undefined}
+               onClick={() => pick(mode)}
+               onKeyDown={(event) => {
+                 const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+@@ -158,6 +163,7 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+               className={cn(
+                 "min-h-7 truncate rounded-md px-2 text-xs font-medium text-foreground",
+                 checked ? "bg-background shadow-sm" : "hover:bg-background/60",
++                pending && "ring-1 ring-inset ring-foreground/40",
+                 disabled && "cursor-not-allowed opacity-50",
+               )}
+             >
+@@ -175,7 +181,7 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+           data-testid="ae-rail-master-handover"
+         >
+           <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">
+-            <span>Hand over until</span>
++            <span>{inAway ? "Change the end time to" : "Hand over until"}</span>
+             <Input
+               type="time"
+               value={endAt}
+@@ -184,7 +190,6 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+               title={`Away ends at this time, at most ${AE_AWAY_MAX_HOURS} hours from now.`}
+               className="h-7 w-32"
+             />
+-            <span>?</span>
+           </label>
+           {endPreview !== null && (
+             <AeRailMuted className="py-0" data-testid="ae-rail-master-handover-end">
+@@ -201,7 +206,7 @@ function ModeSwitch({ sessionId }: { sessionId: string }) {
+           <p className="text-xs">{AE_AWAY_NEVER}</p>
+           <div className="flex flex-wrap gap-2">
+             <Button size="sm" onClick={handOver} disabled={setMode.isPending}>
+-              Hand over
++              {inAway ? "Change" : "Hand over"}
+             </Button>
+             <Button
+               size="sm"

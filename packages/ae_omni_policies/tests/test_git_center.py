@@ -6,6 +6,7 @@ Owners are made up (contoso, fabrikam, northwind).
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from urllib.parse import unquote
 import httpx
 import pytest
 
-from ae_omni_policies import git_center
+from ae_omni_policies import community_issues, git_center, git_issues
 from ae_omni_policies.git_center import Settings, in_range, load
 
 TOKEN = "github_pat_never_logged_0123456789"
@@ -123,12 +124,20 @@ class Fake:
         self.graphql_null: set[str] = set()
         self.compare_queries: list[str] = []
         self.runs_body: Any = None
+        # Community searches (2026-12-10): search string to a body, an HTTP status, or absent
+        # for an empty answer. Each search is logged as "POST /graphql search <q>".
+        self.searches: dict[str, dict[str, Any] | int] = {}
+        self.search_variables: list[dict[str, Any]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = request.url
         path = unquote(url.path)
-        self.calls.append(f"{request.method} {path}")
         self.auth.append(request.headers.get("authorization", ""))
+        if request.method == "POST" and path == "/graphql":
+            payload = json.loads(request.content)
+            if payload["query"] == community_issues.SEARCH_QUERY:
+                return self.search(payload["variables"])
+        self.calls.append(f"{request.method} {path}")
         if request.method == "POST" and path == "/graphql":
             variables = json.loads(request.content)["variables"]
             name = f"{variables['owner']}/{variables['name']}"
@@ -175,9 +184,45 @@ class Fake:
             return httpx.Response(200, json={"workflow_runs": self.runs})
         return httpx.Response(404, json={"message": "unexpected"})
 
+    def search(self, variables: dict[str, Any]) -> httpx.Response:
+        self.calls.append(f"POST /graphql search {variables['q']}")
+        self.search_variables.append(variables)
+        found = self.searches.get(variables["q"])
+        if isinstance(found, int):
+            return httpx.Response(found, json={"message": "nope"})
+        if found is None:
+            found = search_body([])
+        return httpx.Response(200, json=found)
+
     @property
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self)
+
+
+def search_body(
+    nodes: list[dict[str, Any]],
+    *,
+    total: int | None = None,
+    repo_open: int | None = None,
+    more: bool = False,
+) -> dict[str, Any]:
+    """A community search answer; the repos' open counts match the search unless told."""
+    count = len(nodes) if total is None else total
+    opened = count if repo_open is None else repo_open
+    repos = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [{"issues": {"totalCount": opened}, "pullRequests": {"totalCount": 0}}],
+    }
+    return {
+        "data": {
+            "search": {
+                "issueCount": count,
+                "pageInfo": {"hasNextPage": more, "endCursor": "c1" if more else None},
+                "nodes": nodes,
+            },
+            "repositoryOwner": {"repositories": repos},
+        }
+    }
 
 
 async def run(fake: Fake, env: dict[str, str]) -> dict[str, Any]:
@@ -429,7 +474,9 @@ async def test_dedupe_case_insensitive_and_archived_skipped() -> None:
     fake.repos["fabrikam/api"] = repo_data(archived=True)
     out = await run(fake, NOW_ENV)
     assert [r["repo"] for r in out["repos"]] == ["contoso/web"]
-    assert sum(c.startswith("POST") for c in fake.calls) == 2
+    # One repo query per repo, then one community search per watched account (2026-12-10).
+    assert sum(c == "POST /graphql" for c in fake.calls) == 2
+    assert sum(c.startswith("POST /graphql search ") for c in fake.calls) == 2
 
 
 async def test_missing_token_means_not_connected_and_no_calls() -> None:
@@ -1062,11 +1109,13 @@ async def test_sweep_runs_of_the_wrong_shape_set_the_sweep_error(body: Any) -> N
     assert out["sweep"]["runs"] == [] and "cannot read" in out["sweep"]["error"]
 
 
-async def test_rate_limited_graphql_reads_as_rate_limited() -> None:
+@pytest.mark.parametrize("kind", ["RATE_LIMITED", "RATE_LIMIT"])
+async def test_rate_limited_graphql_reads_as_rate_limited(kind: str) -> None:
+    # RATE_LIMIT is what an empty hourly budget answers (2026-12-17); it read as a 404 before.
     fake = Fake()
     fake.repos["contoso/web"] = repo_data()
     fake.graphql_null.add("contoso/web")
-    fake.graphql_errors["contoso/web"] = [{"type": "RATE_LIMITED", "message": "API rate limit"}]
+    fake.graphql_errors["contoso/web"] = [{"type": kind, "message": "API rate limit"}]
     out = await run(fake, ONE)
     error = out["repos"][0]["error"]
     assert "ate limited" in error and "404" not in error
@@ -1159,9 +1208,19 @@ async def test_the_query_reads_head_commits_failing_check_names_and_branch_heads
     fake.repos["contoso/web"] = repo_data(prs=[failing, many], refs=[old_ref])
     out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
     facts = out["repos"][0]["_facts"]
-    assert facts["prs"]["5"] == {"sha": "abc123", "failing": ["ci/legacy", "e2e", "unit"]}
+    assert facts["prs"]["5"] == {
+        "sha": "abc123",
+        "failing": ["ci/legacy", "e2e", "unit"],
+        "head": "dependabot/x",
+        "author_type": "",
+    }
     # More than the 20 checks the query reads: the names are unknowable, never a short list.
-    assert facts["prs"]["6"] == {"sha": "def456", "failing": None}
+    assert facts["prs"]["6"] == {
+        "sha": "def456",
+        "failing": None,
+        "head": "dependabot/x",
+        "author_type": "",
+    }
     assert facts["branches"] == {"feature/x": "headsha"}
     assert "_facts" not in json.dumps(git_center.wire(out))
     assert "abc123" not in json.dumps(git_center.wire(out))
@@ -1373,3 +1432,618 @@ async def test_refresh_now_reads_nothing_with_the_git_card_off(
     monkeypatch.setattr(git_center.admin_cards, "all_off", lambda _card: True)
     await git_center.refresh_now("reid")
     assert calls == []
+
+
+def _slow_reread(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, list[str]]:
+    gate = asyncio.Event()
+    calls: list[str] = []
+
+    async def fake_overview(*, scope: str = "company", **_: Any) -> dict[str, Any]:
+        calls.append(scope)
+        await gate.wait()
+        return {}
+
+    monkeypatch.setattr(git_center, "overview", fake_overview)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    return gate, calls
+
+
+async def test_a_slow_reread_is_not_waited_out_and_a_second_press_joins_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate, calls = _slow_reread(monkeypatch)
+    await git_center.refresh_within(None, mine=False, wait_s=0.01)
+    assert git_center.rereading(None, mine=False)
+    await git_center.refresh_within(None, mine=False, wait_s=0.01)
+    await git_center.refresh_within(None, mine=False, wait_s=0.01)
+    assert calls == ["company"]  # joined, no read beside the running one
+    task = next(iter(git_center._pressed.values()))
+    assert not task.cancelled()
+    gate.set()
+    await task
+    assert calls == ["company", "company"]  # one more for both later presses
+    assert not git_center.rereading(None, mine=False)
+    assert git_center._pressed == {}
+    assert git_center._owed == set()
+
+
+async def test_the_mark_stays_until_the_owed_read_is_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gates = [asyncio.Event(), asyncio.Event()]
+    calls: list[int] = []
+
+    async def fake_overview(**_: Any) -> dict[str, Any]:
+        calls.append(len(calls))
+        await gates[calls[-1]].wait()
+        return {}
+
+    monkeypatch.setattr(git_center, "overview", fake_overview)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    await git_center.refresh_within(None, mine=False, wait_s=0.01)
+    await git_center.refresh_within(None, mine=False, wait_s=0.01)
+    task = next(iter(git_center._pressed.values()))
+    gates[0].set()
+    await asyncio.sleep(0.01)
+    assert len(calls) == 2
+    assert git_center.rereading(None, mine=False)
+    gates[1].set()
+    await task
+    assert not git_center.rereading(None, mine=False)
+
+
+async def test_a_failed_background_reread_is_logged_and_clears_the_mark(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def broken(**_: Any) -> dict[str, Any]:
+        await asyncio.sleep(0.02)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(git_center, "overview", broken)
+    monkeypatch.setattr(git_center.Settings, "configured", property(lambda _self: True))
+    await git_center.refresh_within(None, mine=False, wait_s=0.001)
+    await next(iter(git_center._pressed.values()))
+    assert "fresh read failed (RuntimeError)" in caplog.text
+    assert not git_center.rereading(None, mine=False)
+
+
+async def test_a_fast_reread_is_over_when_the_wait_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate, calls = _slow_reread(monkeypatch)
+    gate.set()
+    await git_center.refresh_within(None, mine=False)
+    assert calls == ["company"]
+    assert not git_center.rereading(None, mine=False)
+
+
+# ── GitHub issues (2026-12-09) ────────────────────────────────────────────────────
+
+
+def _issues(total: int, *, more: bool = False) -> dict[str, Any]:
+    nodes = [
+        {
+            "number": n,
+            "title": f"Issue {n}",
+            "url": f"https://github.com/contoso/web/issues/{n}",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "author": {"__typename": "Bot", "login": "github-actions"},
+            "assignees": {"nodes": []},
+            "labels": {"nodes": [{"name": "needs-review"}]},
+            "body": "contact: someone@example.com",
+        }
+        for n in range(1, total + 1)
+    ]
+    return {"totalCount": total, "nodes": nodes, "pageInfo": {"hasNextPage": more}}
+
+
+def _graphql_calls(fake: Fake) -> int:
+    return sum(call == "POST /graphql" for call in fake.calls)
+
+
+async def test_no_open_issues_costs_no_second_call() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = {**repo_data(), "issues": _issues(0)}
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    assert _graphql_calls(fake) == 1
+    assert out["repos"][0]["_facts"]["issues"] == []
+
+
+async def test_open_issues_are_read_parsed_and_never_reach_the_page() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = {**repo_data(), "issues": _issues(2)}
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    assert _graphql_calls(fake) == 2
+    held = out["repos"][0]["_facts"]["issues"]
+    assert [i["number"] for i in held] == [1, 2] and "body" not in held[0]
+    assert "example.com" not in json.dumps(out)  # the body (and its contact data) is dropped
+    assert "_facts" not in json.dumps(git_center.wire(out))
+    assert not out["repos"][0]["_facts"].get("issues_truncated")
+
+
+async def test_a_cut_issue_list_is_marked_truncated() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = {**repo_data(), "issues": _issues(3, more=True)}
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    assert out["repos"][0]["_facts"]["issues_truncated"] is True
+
+
+async def test_an_issues_permission_error_leaves_the_repo_readable() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = {**repo_data(prs=[pr(7)]), "issues": None}
+    fake.graphql_errors["contoso/web"] = [
+        {
+            "type": "FORBIDDEN",
+            "path": ["repository", "issues"],
+            "message": "Resource not accessible",
+        }
+    ]
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    row = out["repos"][0]
+    assert not row.get("error") and [p["number"] for p in row["prs"]] == [7]
+    assert "Issues (read)" in row["_facts"]["issues_error"] and _graphql_calls(fake) == 1
+
+
+class _IssuesFail(Fake):
+    """GitHub answers the repo query, then fails the issue list with a 502."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and json.loads(request.content)["query"] == git_issues.ISSUES_QUERY
+        ):
+            self.calls.append("POST /graphql")
+            return httpx.Response(502, json={"message": "bad gateway"})
+        return super().__call__(request)
+
+
+async def test_a_failed_issue_read_is_an_issue_error_only() -> None:
+    fake = _IssuesFail()
+    fake.repos["contoso/web"] = {**repo_data(), "issues": _issues(2)}
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    row = out["repos"][0]
+    assert not row.get("error") and row["_facts"]["issues"] == []
+    assert "did not answer" in row["_facts"]["issues_error"]
+
+
+class _IssuesRateLimited(Fake):
+    """GitHub answers the repo query, then throttles the issue list (2026-12-17)."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and json.loads(request.content)["query"] == git_issues.ISSUES_QUERY
+        ):
+            self.calls.append("POST /graphql")
+            body = {"errors": [{"type": "RATE_LIMIT", "message": "API rate limit"}]}
+            return httpx.Response(200, json=body)
+        return super().__call__(request)
+
+
+async def test_a_rate_limited_issue_read_says_so() -> None:
+    fake = _IssuesRateLimited()
+    fake.repos["contoso/web"] = {**repo_data(), "issues": _issues(2)}
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    row = out["repos"][0]
+    assert not row.get("error") and row["_facts"]["issues"] == []
+    assert "Rate limited by GitHub" in row["_facts"]["issues_error"]
+
+
+# ── From the community (2026-12-10) ─────────────────────────────────────────────
+
+
+def _outside_issue(number: int, repo: str = "contoso/skins") -> dict[str, Any]:
+    return {
+        "__typename": "Issue",
+        "number": number,
+        "title": "Add a dark skin",
+        "createdAt": "2026-12-08T10:00:00Z",
+        "author": {"__typename": "User", "login": "outside-user"},
+        "repository": {"nameWithOwner": repo, "isPrivate": False, "isArchived": False},
+        "timelineItems": {"filteredCount": 0, "nodes": []},
+    }
+
+
+COMMUNITY_ENV = {
+    "AE_GIT_REPOS": "contoso/web, fabrikam/api, contoso/product-feedback",
+    "AE_GIT_VIEW_ONLY": "northwind/shared",
+    "AE_GITHUB_TOKEN": TOKEN,
+}
+
+
+def _searches(fake: Fake) -> list[str]:
+    return [c.removeprefix("POST /graphql search ") for c in fake.calls if " search " in c]
+
+
+async def test_the_company_load_keeps_community_facts_off_the_page() -> None:
+    fake = Fake()
+    for repo in ("contoso/web", "fabrikam/api", "contoso/product-feedback"):
+        fake.repos[repo] = repo_data()
+    fake.repos["northwind/shared"] = repo_data()
+    fake.searches[community_issues.account_query("contoso")] = search_body([_outside_issue(1)])
+    out = await run(fake, COMMUNITY_ENV)
+    facts = out["_facts"]["community"]
+    assert [t["number"] for t in facts["threads"]] == [1]
+    assert facts["scopes"]["community:account:contoso"]["ok"] is True
+    assert "outside-user" not in json.dumps(git_center.wire(out))
+    assert "_facts" not in json.dumps(git_center.page(out))
+    # One search per watched account and one for the form repo; a view-only owner is never
+    # searched and never trusted.
+    assert sorted(_searches(fake)) == sorted(
+        [
+            community_issues.account_query("contoso"),
+            community_issues.account_query("fabrikam"),
+            community_issues.form_query("contoso/product-feedback", "[diagram]"),
+        ]
+    )
+    assert facts["accounts"] == ["contoso", "fabrikam"]
+
+
+async def test_a_personal_load_makes_no_community_search() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    settings = git_center.PersonalSettings("owner@example.com", [{"repo": "contoso/web"}])
+    out = await load(settings, transport=fake.transport)
+    assert not _searches(fake) and "_facts" not in out
+
+
+async def test_a_missing_token_carries_that_accounts_rows_and_reads_the_other() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    fake.repos["fabrikam/api"] = repo_data()
+    env = {"AE_GIT_REPOS": "contoso/web, fabrikam/api", "AE_GIT_TOKEN_FABRIKAM": TOKEN}
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    before = {
+        "accounts": ["contoso", "fabrikam"],
+        "scopes": {"community:account:contoso": {"ok": True, "read_at": now.timestamp() - 600}},
+        "threads": [
+            community_issues.parse(_outside_issue(4), "community:account:contoso"),
+        ],
+    }
+    git_center._cache._entries["git"] = (0.0, {"repos": [], "_facts": {"community": before}})
+    out = await load(Settings(env), transport=fake.transport, now=now)
+    facts = out["_facts"]["community"]
+    contoso = facts["scopes"]["community:account:contoso"]
+    assert contoso["ok"] is False and "AE_GIT_TOKEN_CONTOSO" in contoso["error"]
+    assert facts["scopes"]["community:account:fabrikam"]["ok"] is True
+    assert [t["number"] for t in facts["threads"]] == [4]
+    assert _searches(fake) == [community_issues.account_query("fabrikam")]
+
+
+async def test_a_rate_limited_search_is_unread_and_carries_rows_forward() -> None:
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    fake.searches[community_issues.account_query("contoso")] = {
+        "data": None,
+        "errors": [{"type": "RATE_LIMITED", "message": "API rate limit"}],
+    }
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    before = {
+        "accounts": ["contoso"],
+        "scopes": {"community:account:contoso": {"ok": True, "read_at": now.timestamp() - 600}},
+        "threads": [community_issues.parse(_outside_issue(2), "community:account:contoso")],
+    }
+    git_center._cache._entries["git"] = (0.0, {"repos": [], "_facts": {"community": before}})
+    out = await load(
+        Settings({"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN}),
+        transport=fake.transport,
+        now=now,
+    )
+    facts = out["_facts"]["community"]
+    scope = facts["scopes"]["community:account:contoso"]
+    assert scope["ok"] is False and "RATE_LIMITED" in scope["error"]
+    assert [t["number"] for t in facts["threads"]] == [2]
+    assert TOKEN not in json.dumps(facts)
+
+
+# ── the GitHub App (2026-12-18) ───────────────────────────────────────────────
+
+
+def _app_answers(monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> list[str]:
+    from ae_omni_policies import github_app
+
+    asked: list[str] = []
+
+    async def fake_token(owner: str, **_kw: Any) -> tuple[str | None, str]:
+        asked.append(owner)
+        if owner in answers:
+            return answers[owner], ""
+        return None, f"the GitHub App is not installed on {owner}"
+
+    monkeypatch.setattr(github_app, "token_for_owner", fake_token)
+    return asked
+
+
+async def test_the_app_token_is_used_for_an_owner_with_no_own_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = _app_answers(monkeypatch, {"contoso": "ghs_app", "fabrikam": "ghs_app2"})
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    fake.repos["fabrikam/api"] = repo_data()
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web,fabrikam/api", "AE_GITHUB_TOKEN": "srv"})
+    assert set(fake.auth) == {"Bearer ghs_app", "Bearer ghs_app2"}
+    assert {a["owner"]: a["token_source"] for a in out["accounts"]} == {
+        "contoso": "app",
+        "fabrikam": "app",
+    }
+    assert sorted(asked) == ["contoso", "fabrikam"]
+
+
+async def test_an_owner_token_still_wins_over_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _app_answers(monkeypatch, {"contoso": "ghs_app"})
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    out = await run(
+        fake,
+        {"AE_GIT_REPOS": "contoso/web", "AE_GIT_TOKEN_CONTOSO": "own", "AE_GITHUB_TOKEN": "fb"},
+    )
+    assert set(fake.auth) == {"Bearer own"} and asked == []
+    assert out["accounts"][0]["token_source"] == "env"
+
+
+async def test_not_installed_falls_back_to_the_server_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _app_answers(monkeypatch, {})
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    out = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": "srv"})
+    assert set(fake.auth) == {"Bearer srv"}
+    assert out["accounts"][0]["token_source"] == "server"
+
+
+async def test_a_personal_load_never_uses_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _app_answers(monkeypatch, {"contoso": "ghs_app"})
+    settings = git_center.PersonalSettings(
+        "me@example.com", [{"repo": "contoso/web", "account": "contoso"}]
+    )
+    monkeypatch.setattr(git_center.git_personal, "token_for", lambda _login, _owner: "mine")
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    out = await load(settings, transport=fake.transport)
+    assert set(fake.auth) == {"Bearer mine"} and asked == []
+    assert out["accounts"][0]["token_source"] == "personal"
+
+
+async def test_the_load_records_what_each_account_was_really_read_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ae_omni_policies import github_app
+
+    _app_answers(monkeypatch, {"contoso": "ghs_app"})
+    seen: list[tuple[str, bool, str]] = []
+    monkeypatch.setattr(
+        github_app,
+        "record_use",
+        lambda owner, ok, reason="", **_kw: seen.append((owner, ok, reason)),
+    )
+    fake = Fake()
+    fake.repos["contoso/web"] = repo_data()
+    fake.repos["fabrikam/api"] = repo_data()
+    await run(fake, {"AE_GIT_REPOS": "contoso/web,fabrikam/api", "AE_GITHUB_TOKEN": "srv"})
+    assert sorted(seen) == [
+        ("contoso", True, ""),
+        ("fabrikam", False, "the GitHub App is not installed on fabrikam"),
+    ]
+
+
+# ── an open Dependabot pull request that already fixes an alerts-fix item ─────
+
+
+def _fix_overview(
+    *,
+    prs: list[tuple[int, str, str]],
+    truncated: bool = False,
+    package: str = "Pillow",
+    eco: str = "PIP",
+    manifest: str = "skills/desktop-recorder/requirements.txt",
+    cross_repo: bool = False,
+    author_type: str = "Bot",
+    checks: str = "SUCCESS",
+    alerts: int = 3,
+) -> dict[str, Any]:
+    """A held answer with *alerts* alerts for one package, then (number, head, author) PRs."""
+    return {
+        "repos": [
+            {
+                "repo": "contoso/web",
+                "default_branch": "main",
+                "prs": [
+                    {
+                        "number": n,
+                        "title": f"Bump {n}`x",
+                        "url": f"https://example.invalid/{n}",
+                        "draft": False,
+                        "merge_state": "BEHIND",
+                        "checks": checks,
+                        "author": author,
+                        "cross_repo": cross_repo,
+                        "updated_at": "2026-12-20T00:00:00Z",
+                    }
+                    for n, _head, author in prs
+                ],
+                "alerts": [
+                    {
+                        "number": i,
+                        "severity": "HIGH",
+                        "package": package,
+                        "ecosystem": eco,
+                        "manifest": manifest,
+                        "bucket": "fix",
+                        "created_at": "2026-12-01T00:00:00Z",
+                    }
+                    for i in range(1, alerts + 1)
+                ],
+                "branches": [],
+                "_facts": {
+                    "prs": {
+                        str(n): {
+                            "sha": "a",
+                            "failing": [],
+                            "head": head,
+                            "author_type": author_type,
+                        }
+                        for n, head, _ in prs
+                    },
+                    "branches": {},
+                    **({"prs_truncated": True} if truncated else {}),
+                },
+            }
+        ],
+        "sweep": None,
+    }
+
+
+def _fix(overview: dict[str, Any]) -> dict[str, Any]:
+    items = git_center.needs(overview, 1_800_000_000.0)
+    return next(i for i in items if i["kind"] == "alerts-fix")
+
+
+_PILLOW = "dependabot/pip/skills/desktop-recorder/pillow-13.0.0"
+
+
+@pytest.mark.parametrize("package", ["Pillow", "pillow"])
+def test_a_matching_dependabot_pr_adds_the_fix_pull_request_line(package: str) -> None:
+    item = _fix(_fix_overview(prs=[(683, _PILLOW, "dependabot")], package=package))
+    assert item["facts"]["lines"] == [
+        "Open fix pull request: https://github.com/contoso/web/pull/683, checks passing, "
+        "covers 3 of 3 alerts"
+    ]
+    assert item["facts"]["fenced"] == ["fix pull request #683 title: Bump 683`x"]
+    assert item["facts"]["fix_prs"] == [
+        {"number": 683, "covers": 3, "total": 3, "checks": "passing"}
+    ]
+
+
+def test_the_fix_pr_line_leaves_state_and_the_item_id_alone() -> None:
+    plain = _fix(_fix_overview(prs=[]))
+    linked = _fix(_fix_overview(prs=[(683, _PILLOW, "dependabot")]))
+    assert "facts" not in plain
+    assert linked["state"] == plain["state"] and linked["id"] == plain["id"]
+    assert linked["kind"] == "alerts-fix"
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "dependabot/pip/skills/other/pillow-13.0.0",  # another directory
+        "dependabot/pip/skills/Desktop-Recorder/pillow-13.0.0",  # directories keep their case
+        "dependabot/pip/skills/desktop-recorder/requests-2.0.0",  # another package
+        "dependabot/pip/skills/desktop-recorder/pillow-heif-0.18.0",  # a longer package name
+        "dependabot/pip/skills/desktop-recorder/pillow-minor-and-patch-abc123",  # a group
+        "dependabot/npm_and_yarn/skills/desktop-recorder/pillow-13.0.0",  # another ecosystem
+        "feature/pillow-13.0.0",
+    ],
+)
+def test_only_an_exact_package_branch_is_the_fix(head: str) -> None:
+    assert "facts" not in _fix(_fix_overview(prs=[(9, head, "dependabot")])), head
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "why"),
+    [
+        ({"author_type": "User"}, "not a bot"),
+        ({"cross_repo": True}, "a fork pull request"),
+    ],
+)
+def test_a_lookalike_author_or_a_fork_pr_is_not_the_fix(kwargs: dict[str, Any], why: str) -> None:
+    overview = _fix_overview(prs=[(5, _PILLOW, "dependabot")], **kwargs)
+    assert "facts" not in _fix(overview), why
+    for login in ("octocat", "dependabot-bot", "dependabot-helper", "Dependabot[bot]"):
+        assert "facts" not in _fix(_fix_overview(prs=[(5, _PILLOW, login)])), login
+    assert "facts" in _fix(_fix_overview(prs=[(5, _PILLOW, "dependabot")]))
+
+
+def test_a_scoped_npm_package_matches_with_the_scope_kept_as_a_path() -> None:
+    kw = {"package": "@types/node", "eco": "NPM", "manifest": "app/package.json"}
+    head = "dependabot/npm_and_yarn/app/types/node-26.6.12"
+    item = _fix(_fix_overview(prs=[(3, head, "dependabot")], **kw))
+    assert item["facts"]["fix_prs"][0]["covers"] == 3
+    for wrong in (
+        "dependabot/npm_and_yarn/App/types/node-26.6.12",
+        "dependabot/npm_and_yarn/app/types/node-types-1.0.0",
+        "dependabot/pip/app/types/node-26.6.12",
+    ):
+        assert "facts" not in _fix(_fix_overview(prs=[(3, wrong, "dependabot")], **kw)), wrong
+
+
+def test_the_whole_manifest_folder_is_compared_not_the_cut_display_path() -> None:
+    deep = "/".join(f"d{n}" for n in range(60))
+    overview = _fix_overview(
+        prs=[(4, f"dependabot/pip/{deep}/pillow-1.0.0", "dependabot")],
+        manifest="…" + deep[-100:] + "/requirements.txt",
+    )
+    overview["repos"][0]["_facts"]["manifests"] = {
+        str(i): f"{deep}/requirements.txt" for i in (1, 2, 3)
+    }
+    assert _fix(overview)["facts"]["fix_prs"][0]["covers"] == 3
+
+
+def test_a_pr_covering_some_alerts_and_failing_checks_say_so() -> None:
+    overview = _fix_overview(prs=[(7, _PILLOW, "dependabot")], checks="FAILURE")
+    overview["repos"][0]["alerts"][2]["package"] = "Other"
+    item = _fix(overview)
+    assert item["facts"]["lines"] == [
+        "Open fix pull request: https://github.com/contoso/web/pull/7, checks failing, "
+        "covers 2 of 3 alerts"
+    ]
+
+
+def test_a_cut_off_pr_list_says_it_was_not_fully_read_only_when_nothing_matched() -> None:
+    item = _fix(_fix_overview(prs=[], truncated=True))
+    assert item["facts"]["lines"] == ["open pull requests not fully read"]
+    assert "fix_prs" in item["facts"] and item["facts"]["fix_prs"] == []
+    found = _fix(_fix_overview(prs=[(683, _PILLOW, "dependabot")], truncated=True))
+    assert found["facts"]["lines"][0].startswith("Open fix pull request: ")
+    # Other cuts (refs, alerts, branch comparisons) do not claim the PR list was cut.
+    other = _fix_overview(prs=[])
+    other["repos"][0]["_facts"]["truncated"] = True
+    assert "facts" not in _fix(other)
+
+
+async def test_the_load_keeps_head_author_type_and_the_full_manifest_in_facts() -> None:
+    fake = Fake()
+    row = pr(4)
+    row["headRefName"] = _PILLOW
+    row["author"] = {"login": "dependabot", "__typename": "Bot"}
+    fake.repos["contoso/web"] = repo_data(
+        prs=[row], alerts=[alert(1, "Pillow", eco="PIP", manifest="skills/x/requirements.txt")]
+    )
+    full = await run(fake, {"AE_GIT_REPOS": "contoso/web", "AE_GITHUB_TOKEN": TOKEN})
+    facts = full["repos"][0]["_facts"]
+    assert facts["prs"]["4"]["head"] == _PILLOW and facts["prs"]["4"]["author_type"] == "Bot"
+    assert facts["manifests"] == {"1": "skills/x/requirements.txt"}
+    assert "prs_truncated" not in facts
+    assert "head" not in json.dumps(git_center.page(full)["repos"][0])
+
+
+@pytest.mark.parametrize(
+    ("eco", "branch_eco"),
+    [
+        ("GO", "go_modules"),
+        ("ERLANG", "hex"),
+        ("RUBYGEMS", "bundler"),
+        ("RUST", "cargo"),
+        ("NUGET", "nuget"),
+        ("MAVEN", "maven"),
+        ("ACTIONS", "github_actions"),
+    ],
+)
+def test_each_confirmed_ecosystem_matches_dependabots_own_branch_name(
+    eco: str, branch_eco: str
+) -> None:
+    kw = {"package": "lib", "eco": eco, "manifest": "svc/manifest"}
+    head = f"dependabot/{branch_eco}/svc/lib-1.2.3"
+    assert _fix(_fix_overview(prs=[(2, head, "dependabot")], **kw))["facts"]["fix_prs"]
+    for old in ("gomod", "mix"):
+        wrong = f"dependabot/{old}/svc/lib-1.2.3"
+        assert "facts" not in _fix(_fix_overview(prs=[(2, wrong, "dependabot")], **kw))
+
+
+@pytest.mark.parametrize("eco", ["COMPOSER", "PUB", "SWIFT"])
+def test_an_unconfirmed_ecosystem_never_links_a_pr(eco: str) -> None:
+    kw = {"package": "lib", "eco": eco, "manifest": "svc/manifest"}
+    for name in ("composer", "pub", "swift"):
+        head = f"dependabot/{name}/svc/lib-1.2.3"
+        assert "facts" not in _fix(_fix_overview(prs=[(2, head, "dependabot")], **kw))

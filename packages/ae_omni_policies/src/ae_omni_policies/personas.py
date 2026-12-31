@@ -189,9 +189,47 @@ BUILTIN_PERSONAS: tuple[Persona, ...] = tuple(
 BUILTIN_IDS: frozenset[str] = frozenset(p.id for p in BUILTIN_PERSONAS)
 
 
+def newest_served(model: str | None) -> str | None:
+    """The newest model the plan serves in *model*'s Claude family, else *model* itself.
+
+    A built-in persona follows its family (2026-12-22): Security, written here as Opus 5.5, runs
+    on Opus 5.6 once the model watch has seen Opus 5.6 answer, with nothing to press. Before,
+    a reviewer slot that took its model from a built-in persona named no model of its own, so
+    Update all in Settings > Roles skipped it and it stayed on the old model. The candidates
+    are the ids the model watch has seen answer (:func:`model_watch.served_ids`) and the known
+    list Update all also offers (:data:`newer_models.KNOWN_CLAUDE_MODELS`; the watch never
+    probes an id already on it). An id that does not parse (a variant such as ``[1m]``, a
+    Codex model) and any failure to read them keep *model* as written.
+    """
+    if not model:
+        return model
+    try:
+        # Imported here: both import modules that import this one.
+        from . import model_watch, newer_models
+
+        mine = model_watch.parse_id(model)
+        if mine is None:
+            return model
+        best, best_version = model, mine[1]
+        for served in (*newer_models.KNOWN_CLAUDE_MODELS, *model_watch.served_ids()):
+            parsed = model_watch.parse_id(served)
+            if parsed is not None and parsed[0] == mine[0] and parsed[1] > best_version:
+                best, best_version = served, parsed[1]
+        return best
+    except Exception:  # noqa: BLE001 (an unreadable watch leaves the model as written)
+        return model
+
+
+def _current(persona: Persona) -> Persona:
+    """A built-in persona on the newest served model of its family."""
+    model = newest_served(persona.model)
+    return persona if model == persona.model else persona.model_copy(update={"model": model})
+
+
 def builtin(persona_id: str) -> Persona | None:
-    """The built-in persona with this id, or ``None``."""
-    return next((p for p in BUILTIN_PERSONAS if p.id == persona_id), None)
+    """The built-in persona with this id, on the newest served model of its family, or ``None``."""
+    found = next((p for p in BUILTIN_PERSONAS if p.id == persona_id), None)
+    return _current(found) if found is not None else None
 
 
 def find(persona_id: str, user_personas: list[Persona] | None) -> Persona | None:
@@ -217,5 +255,6 @@ def check_user_personas(personas: list[Persona]) -> None:
 
 
 def builtin_view() -> list[dict[str, Any]]:
-    """The built-in personas as JSON, in their fixed order, for ``GET /roles``."""
-    return [p.model_dump(exclude_none=True) for p in BUILTIN_PERSONAS]
+    """The built-in personas as JSON, in their fixed order, for ``GET /roles``, each on the
+    newest served model of its family."""
+    return [_current(p).model_dump(exclude_none=True) for p in BUILTIN_PERSONAS]

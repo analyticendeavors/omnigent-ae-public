@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:34:58 -0800
+Subject: [PATCH] [ae-patch] Forecast the waits after the machine finish from
+ on_you_after, mark an unmeasured slim-bar finish and draw later user steps as
+ plain next steps
+
+The machine block's "Then N wait on you" line reads the new on_you_after (every user step the machine work reaches), not the reachable-now count, so it no longer undercounts or vanishes when every user step comes later; an older server's on_you stands in for it. The slim bar's machine finish gains a "+" when machine_unknown is above 0, and its accessible name adds "plus N steps with no time yet". A user step that is not reachable yet loses the amber YOU tag, the dashed amber icon and the amber mini-bar segment, and its sub line says "you, later".
+---
+ .../components/aeProgress/AeProgressSheet.tsx | 39 ++++++++++++-------
+ .../aeProgress/AeProgressTrack.test.tsx       | 35 ++++++++++++++---
+ .../components/aeProgress/aeProgressSample.ts |  1 +
+ web/src/lib/aeProgress.test.ts                | 17 +++++++-
+ web/src/lib/aeProgress.ts                     | 19 +++++++--
+ 5 files changed, 89 insertions(+), 22 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index ed77e051e69df09524346ad0a65a7c5f6db111bb..31bea05a57d48c706ef11fcd38f96d3d64445460 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -26,6 +26,7 @@ import {
+   aeProgressOwner,
+   aeProgressSegments,
+   aeProgressSteps,
++  aeReachable,
+   aeSinceLines,
+   aeStartsAfter,
+   aeStepTime,
+@@ -52,9 +53,14 @@ const LABEL = "text-[11.5px] tracking-wider text-muted-foreground uppercase";
+ const ASKS_SHOWN = 6;
+ 
+ /** The small line under a row, by who runs it. Null when there is nothing to say. */
+-function ownerLine(step: AeProgressRow, startsAfter: string | null): ReactNode | null {
++function ownerLine(
++  step: AeProgressRow,
++  startsAfter: string | null,
++  later = false,
++): ReactNode | null {
+   const owner = aeProgressOwner(step.owner);
+   const parts: ReactNode[] = [];
++  if (later) parts.push("you, later");
+   if (owner.kind === "session") {
+     parts.push(
+       <span key="who" className="min-w-0 truncate">
+@@ -161,17 +167,20 @@ function StepRow({
+   step,
+   time,
+   line,
++  later = false,
+ }: {
+   step: AeProgressRow;
+   time: string;
+   line: ReactNode | null;
++  /** The user's step, not reachable yet: drawn as a plain next step. */
++  later?: boolean;
+ }) {
+   const [unfolded, setUnfolded] = useState(false);
+   const childId = useId();
+   const owner = aeProgressOwner(step.owner);
+   const Chevron = unfolded ? ChevronDownIcon : ChevronRightIcon;
+   const muted = step.state === "done" || step.state === "dropped" || step.state === "parked";
+-  const yours = aeOnYou(step) && !muted;
++  const yours = aeOnYou(step) && !muted && !later;
+   return (
+     <li className="grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-x-2 py-1">
+       <AeProgressMark state={step.state} you={yours} />
+@@ -363,7 +372,7 @@ function MachineFinish({
+         : null;
+   const starts = aeAnswerStarts(view, nowMs);
+   const moved = aeMovedSince(seen, undefined, nowMs);
+-  if (finish === null && plan.onYou === 0 && moved === null) return null;
++  if (finish === null && plan.onYouAfter === 0 && moved === null) return null;
+   return (
+     <section
+       aria-label="Machine finish"
+@@ -383,10 +392,10 @@ function MachineFinish({
+       {unknown !== null && unknown !== "Finish unknown" && (
+         <p className="text-[12.5px] text-muted-foreground">{unknown}</p>
+       )}
+-      {plan.onYou > 0 && (
++      {plan.onYouAfter > 0 && (
+         <div className={cn(LINE, "text-[12.5px] text-muted-foreground")}>
+           <span className="min-w-0">
+-            Then <span className={AE_PROGRESS_WARN_TEXT}>{plan.onYou} wait on you</span>
++            Then <span className={AE_PROGRESS_WARN_TEXT}>{plan.onYouAfter} wait on you</span>
+             {starts !== null && "; each answer starts its next step"}
+           </span>
+           {starts !== null && <span className="whitespace-nowrap">{starts}</span>}
+@@ -500,14 +509,18 @@ function AskRow({
+         <ul id={stepsId} className="pt-1 pl-0.5">
+           {ask.checkpoints
+             .filter((step) => step.state !== "done")
+-            .map((step, position) => (
+-              <StepRow
+-                key={step.id || `step-${position}`}
+-                step={step}
+-                time={aeStepTime(step, nowMs)}
+-                line={ownerLine(step, aeStartsAfter(step, steps))}
+-              />
+-            ))}
++            .map((step, position) => {
++              const later = aeOnYou(step) && !aeReachable(step, steps);
++              return (
++                <StepRow
++                  key={step.id || `step-${position}`}
++                  step={step}
++                  time={aeStepTime(step, nowMs)}
++                  line={ownerLine(step, aeStartsAfter(step, steps), later)}
++                  later={later}
++                />
++              );
++            })}
+         </ul>
+       )}
+     </li>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 6f13d8aec7b011f30445b69563064aa39f86e90a..75de6f109f0bd1acf6f4938a4fe7013a9910b744 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -325,7 +325,7 @@ describe("progress sheet from a newer server", () => {
+     await openSheet();
+     const block = screen.getByTestId("ae-progress-machine");
+     expect(block).toHaveTextContent(/Machine work done\s*about 1:10/);
+-    expect(block).toHaveTextContent("Then 2 wait on you; each answer starts its next step");
++    expect(block).toHaveTextContent("Then 4 wait on you; each answer starts its next step");
+     expect(block).not.toHaveTextContent("with no time yet");
+     expect(block).toHaveTextContent("~45 min more");
+     expect(await within(block).findByText("+38 min (2 asks)")).toHaveClass(...AMBER);
+@@ -342,6 +342,21 @@ describe("progress sheet from a newer server", () => {
+     );
+   });
+ 
++  it("forecasts the waits on the user the machine work reaches, even when none is on them now", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    setup({ ...plan, counts: { ...plan.counts, on_you: 0, on_you_now: 0, waiting: 10 } });
++    await openSheet();
++    expect(screen.getByTestId("ae-progress-machine")).toHaveTextContent("Then 4 wait on you");
++    expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
++  });
++
++  it("marks the slim bar's machine finish when steps have no time yet", async () => {
++    setup(AE_PROGRESS_PLAN_UNMEASURED_SAMPLE);
++    const row = await track();
++    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^machine ~1:10 AM Wed\+$/);
++    expect(row).toHaveAccessibleName(/about 1:10 AM Wed, plus 1 step with no time yet\. Open/);
++  });
++
+   it("says unknown with the count when no measured machine work is left", async () => {
+     setup({ ...AE_PROGRESS_PLAN_SAMPLE, machine_finish_at: null, machine_unknown: 2 });
+     await openSheet();
+@@ -362,7 +377,7 @@ describe("progress sheet from a newer server", () => {
+     setup({ ...plan, asks });
+     await openSheet();
+     const block = screen.getByTestId("ae-progress-machine");
+-    expect(block).toHaveTextContent("Then 2 wait on you");
++    expect(block).toHaveTextContent("Then 4 wait on you");
+     expect(block).not.toHaveTextContent("each answer");
+     expect(block).not.toHaveTextContent("Moved since");
+   });
+@@ -463,9 +478,19 @@ describe("progress sheet from a newer server", () => {
+       rowOf("Regulars PR 346 CI, merge, deploy").getByRole("link", { name: "PR #346" }),
+     ).toHaveAttribute("href", "https://github.com/example/drizzle/pull/346");
+     unfold("Polish audit, top nav");
+-    const vote = rowOf("Vote on the polish changes");
+-    expect(vote.getByText("YOU")).toBeInTheDocument();
+-    expect(vote.getByRole("img", { name: "Next" })).toHaveClass("border-dashed", "border-warning");
++    // Behind the running audit: a plain next step with a muted note, not the amber look.
++    const later = rowOf("Vote on the polish changes");
++    expect(later.queryByText("YOU")).toBeNull();
++    expect(later.getByText("you, later")).toBeInTheDocument();
++    expect(later.getByRole("img", { name: "Next" })).not.toHaveClass("border-warning");
++    unfold("Big group; Follow, On-sale, Access");
++    const group = screen
++      .getAllByTestId("ae-progress-ask")
++      .find((one) => one.textContent?.startsWith("Big group"))!;
++    // The same name is in the Your move strip, so look inside the ask.
++    const now = within(within(group).getByText("Vote on Follow, On-sale, Access").closest("li")!);
++    expect(now.getByText("YOU")).toBeInTheDocument();
++    expect(now.queryByText("you, later")).toBeNull();
+   });
+ 
+   it("bounds a long ask's mini bar so its count keeps room", async () => {
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 95da94b9dcfbe9f61d8dfff7b9b81d99e241e9ab..2e1c701c26dcfbc8eb3e0be527fd27f4cfbb4668 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -226,6 +226,7 @@ export const AE_PROGRESS_PLAN_SAMPLE = {
+   finish_at: pm(1, 55, 9),
+   machine_finish_at: pm(1, 10, 9),
+   machine_unknown: 0,
++  on_you_after: 4,
+   finish_unknown: false,
+   unknown_step: null,
+   waits_on_user: true,
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index fc7710c5a18d605e3353e8fa8ee3902ec306bede..f9b7260180b9a20bb6e0d08b9f061f603f87e207 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -251,15 +251,22 @@ describe("the plan from a newer server", () => {
+       waiting: 8,
+       machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
+       machineUnknown: 0,
++      onYouAfter: 4,
+     });
+     expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 2, waiting: 8 });
+     // An older server counted later waits in on_you: only on_you_now is on the user.
+     const counts = { ...AE_PROGRESS_PLAN_SAMPLE.counts, on_you: 4, waiting: 6 };
+-    const old = { ...AE_PROGRESS_PLAN_SAMPLE, machine_unknown: undefined, counts };
++    const old = {
++      ...AE_PROGRESS_PLAN_SAMPLE,
++      machine_unknown: undefined,
++      on_you_after: undefined,
++      counts,
++    };
+     expect(parseAeProgress(old)!.plan).toMatchObject({
+       onYou: 2,
+       waiting: 8,
+       machineUnknown: null,
++      onYouAfter: 4,
+     });
+     expect(aeLeftText(15)).toBe("15 left");
+     expect(aeLeftText(0)).toBe("All done");
+@@ -337,6 +344,11 @@ describe("the plan from a newer server", () => {
+     };
+     expect(aeMachineFinishText(unmeasured)).toBe("unknown");
+     expect(aeTrackFinish(unmeasured)).toBe("finish unknown");
++    const more = { ...view, plan: { ...view.plan!, machineUnknown: 2 } };
++    expect(plain(aeTrackFinish(more, "en-US", EVENING))).toBe("machine ~1:10 AM Wed+");
++    expect(plain(aeTrackLabel(more, "en-US", EVENING))).toBe(
++      "Progress: 15 left, 2 on you, machine work done about 1:10 AM Wed, plus 2 steps with no time yet. Open the timeline",
++    );
+     // A newer server with nothing unmeasured and no finish has none to tell.
+     const nothing = { ...unmeasured, plan: { ...unmeasured.plan, machineUnknown: 0 } };
+     expect(aeMachineFinishText(nothing)).toBeNull();
+@@ -370,6 +382,9 @@ describe("the plan from a newer server", () => {
+     expect(aeAskFinish(ask("r4"), vote)).toEqual({ text: "on you", yours: true });
+     expect(plain(aeAskFinish(ask("r2"), regulars, "en-US", EVENING)?.text)).toBe("~11:30 PM");
+     expect(aeAskLine(ask("r8"), live).doing).toBe("next: Timeline server build");
++    // A reachable vote is amber; one behind the running audit waits like any other step.
++    expect(vote.segments).toEqual(["done", "you", "waiting", "waiting"]);
++    expect(aeAskLine(ask("r5"), live).segments).toEqual(["running", "waiting", "waiting"]);
+   });
+ 
+   it("names an agent's role, or Helper", () => {
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index de695b682c20e6016b0f351f84b555cf8808637e..18537ab0f1c16e250116b042b191650f9040d7e4 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -76,6 +76,8 @@ export interface AeProgressPlan {
+   machineFinishAt: number | null;
+   /** Reachable machine steps with no measured time, which the finish leaves out; null when old. */
+   machineUnknown: number | null;
++  /** The user's steps the machine work reaches, now or later: the forecast after its finish. */
++  onYouAfter: number;
+ }
+ 
+ export interface AeProgressUnplaced {
+@@ -156,6 +158,8 @@ function parsePlan(counts: Json, raw: Json): AeProgressPlan | null {
+     waiting: (num(counts.waiting) ?? 0) + sent - onYou,
+     machineFinishAt: num(raw.machine_finish_at),
+     machineUnknown,
++    // An older server's on_you counted every open user step, the nearest forecast it sends.
++    onYouAfter: num(raw.on_you_after) ?? sent,
+   };
+ }
+ 
+@@ -350,7 +354,9 @@ export function aeTrackFinish(
+ ): string | null {
+   if (!view.plan) return aeFinishText(view, locale, nowMs);
+   const at = view.plan.machineFinishAt;
+-  if (at !== null) return `machine ~${aeClock(at, locale, nowMs)}`;
++  // "+": steps with no measured time come on top of the measured finish.
++  const more = (view.plan.machineUnknown ?? 0) > 0 ? "+" : "";
++  if (at !== null) return `machine ~${aeClock(at, locale, nowMs)}${more}`;
+   return view.finishUnknown && view.plan.left > 0 ? "finish unknown" : null;
+ }
+ 
+@@ -367,7 +373,9 @@ export function aeTrackLabel(
+       ? aeTrackFinish(view, locale, nowMs)
+       : `machine work done ${aeAboutClock(at, locale, nowMs)}`
+     : aeFinishText(view, locale, nowMs);
+-  const parts = [aeLeftText(aeLeft(view)), onYou > 0 ? `${onYou} on you` : null, finish];
++  const unmeasured = at !== null && view.plan ? aeMachineUnknownText(view.plan) : null;
++  const plus = unmeasured && `plus ${unmeasured.slice(1)}`;
++  const parts = [aeLeftText(aeLeft(view)), onYou > 0 ? `${onYou} on you` : null, finish, plus];
+   return `Progress: ${parts.filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+@@ -587,7 +595,12 @@ export function aeAskLine(ask: AeProgressAsk, steps: AeProgressCheckpoint[]): Ae
+     open: open.length > 0,
+     done: counted.length - open.length,
+     total: counted.length,
+-    segments: sortSegments(counted.map(bucket)),
++    // Only a user step that can be acted on now is amber; a later one waits like any other.
++    segments: sortSegments(
++      counted.map((s) =>
++        isOpen(s) && aeOnYou(s) && !aeReachable(s, steps) ? "waiting" : bucket(s),
++      ),
++    ),
+     doing,
+     running: !!first,
+   };

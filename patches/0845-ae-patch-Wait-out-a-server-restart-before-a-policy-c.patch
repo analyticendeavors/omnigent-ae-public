@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:25:08 -0800
+Subject: [PATCH] [ae-patch] Wait out a server restart before a policy check
+ asks
+
+A deploy leaves the server answering 502 for up to about 50 seconds. The policy hook gave up in about one second and turned the call into an approval card, so every working chat stopped after each deploy. Gateway errors and torn connections are now retried for up to 120 seconds, and the same rules then decide. Without a verdict the call still asks, and a prompt still blocks. The hook also carries its own day-long timeout, so Claude's shorter default can no longer end a check that is still waiting.
+---
+ omnigent/harnesses/claude_native/bridge.py    |  61 ++++++---
+ omnigent/harnesses/claude_native/hook.py      |   2 +
+ omnigent/native/native_policy_hook.py         |  50 +++++---
+ .../test_claude_native_bridge.py              | 119 ++++++++++++++++--
+ tests/test_native_policy_hook.py              |  44 ++++++-
+ 5 files changed, 228 insertions(+), 48 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 23f6031323beb590e9e2d0b43760200b7cb81492..5f199b6987eff1ad87b1b7685b976299cd7f71c4 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -2646,6 +2646,9 @@ def build_hook_settings(
+         evaluate_policy_hook: _JsonObject = {
+             "type": "command",
+             "command": evaluate_policy_command,
++            # As long as the curl above. A hook killed at Claude's shorter default gives
++            # no verdict, so a call still waiting for approval would run ungated.
++            "timeout": 86400,
+         }
+ 
+         # AskUserQuestion needs no PreToolUse forwarder: Claude Code raises its
+@@ -6935,9 +6938,12 @@ def _tool_relay_handler_factory(
+             import httpx
+ 
+             from omnigent.native.native_policy_hook import (
++                _CLAUDE_PROMPT_RETRY_BUDGET_S,
++                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
+                 _EVALUATE_POLICY_RETRY_BUDGET_S,
+                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
+                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
++                _HELD_POLL_SEVER_ERRORS,
+                 evaluation_response_to_hook_output,
+                 fail_ask_hook_output,
+                 hook_payload_to_evaluation_request,
+@@ -6971,7 +6977,12 @@ def _tool_relay_handler_factory(
+             last_error: str | None = None
+             attempts = 0
+             non_connect_failures = 0
+-            deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
++            is_prompt = hook_event == "UserPromptSubmit"
++            budget_s = _EVALUATE_POLICY_RETRY_BUDGET_S
++            if is_prompt:
++                budget_s = min(budget_s, _CLAUDE_PROMPT_RETRY_BUDGET_S)
++            deadline = time.monotonic() + budget_s
++            give_up = time.monotonic() + 86400.0  # the hook's own timeout
+             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+             retry_delay = 0.4
+             while non_connect_failures < 3:
+@@ -6979,6 +6990,7 @@ def _tool_relay_handler_factory(
+                     time.sleep(retry_delay)
+                 attempts += 1
+                 retry_delay = 0.4
++                attempt_started = time.monotonic()
+                 future = asyncio.run_coroutine_threadsafe(
+                     policy_client.post(url, json=request_body), loop
+                 )
+@@ -6986,24 +6998,39 @@ def _tool_relay_handler_factory(
+                     resp = future.result(timeout=86400.0)
+                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
+                     last_error = str(exc).strip() or type(exc).__name__
+-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+-                        # Resolver failures can outlast three quick attempts.
+-                        if time.monotonic() + backoff_s >= deadline:
+-                            break
+-                        retry_delay = backoff_s
+-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
+-                    else:
++                    severed = isinstance(exc, _HELD_POLL_SEVER_ERRORS)
++                    if not severed and not isinstance(
++                        exc, (httpx.ConnectError, httpx.ConnectTimeout)
++                    ):
+                         non_connect_failures += 1
+-                    continue
+-                if resp.status_code != HTTPStatus.OK:
++                        continue
++                else:
++                    if resp.status_code == HTTPStatus.OK:
++                        try:
++                            verdict = json.loads(resp.content)
++                        except (ValueError, TypeError):
++                            last_error = "malformed EvaluationResponse body"
++                        break
+                     last_error = f"server returned HTTP {resp.status_code}"
+-                    non_connect_failures += 1
+-                    continue
+-                try:
+-                    verdict = json.loads(resp.content)
+-                except (ValueError, TypeError):
+-                    last_error = "malformed EvaluationResponse body"
+-                break
++                    # 502/503/504 is what the proxy answers while the server restarts.
++                    severed = resp.status_code in (
++                        HTTPStatus.BAD_GATEWAY,
++                        HTTPStatus.SERVICE_UNAVAILABLE,
++                        HTTPStatus.GATEWAY_TIMEOUT,
++                    )
++                    if not severed:
++                        non_connect_failures += 1
++                        continue
++                # A long-parked approval that gets cut starts a fresh budget.
++                held_s = time.monotonic() - attempt_started
++                if severed and not is_prompt and held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
++                    deadline = min(time.monotonic() + budget_s, give_up)
++                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
++                # Restarts and resolver failures outlast three quick attempts.
++                if time.monotonic() + backoff_s >= deadline:
++                    break
++                retry_delay = backoff_s
++                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
+             if not isinstance(verdict, dict) or not verdict.get("result"):
+                 _logger.warning(
+                     "policy_eval_relay_failure: session=%s hook_event=%s "
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 48ee77436decfe13f51cb72210b7c3c97c9863b9..7f427109dbdd2f5ff443a8659c8629e891101a60 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -1033,6 +1033,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
+         are expressed via the JSON output, not exit codes.
+     """
+     from omnigent.native.native_policy_hook import (
++        _CLAUDE_PROMPT_RETRY_BUDGET_S,
+         evaluation_response_to_hook_output,
+         fail_ask_hook_output,
+         hook_payload_to_evaluation_request,
+@@ -1112,6 +1113,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
+         _EVALUATE_POLICY_TIMEOUT_S,
+         "evaluate-policy hook",
+         reauth=reauth,
++        max_budget_s=_CLAUDE_PROMPT_RETRY_BUDGET_S if hook_event == "UserPromptSubmit" else None,
+     )
+     if resp is None:
+         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
+diff --git a/omnigent/native/native_policy_hook.py b/omnigent/native/native_policy_hook.py
+index 6392de053777c8cace41bf74f40921fdca15afc3..0dd859cfb765ba849d263bf1693baaca7acbb572 100644
+--- a/omnigent/native/native_policy_hook.py
++++ b/omnigent/native/native_policy_hook.py
+@@ -33,12 +33,14 @@ import httpx
+ 
+ from omnigent.util.http_retry import bounded_retry_after_seconds
+ 
+-# How long to keep retrying transient 429 / 5xx / connect errors on the
+-# policy evaluate POST before failing closed. Keeps the pre-execution
+-# gate from blocking long on a sick server while still absorbing brief
+-# hosted-deployment failures. A gateway-severed held poll resets
+-# it — see :func:`post_evaluate_with_retry`.
+-_EVALUATE_POLICY_RETRY_BUDGET_S = 30.0
++# Retry budget for transient errors before failing closed. A deploy leaves the
++# server down for up to about 50 s, so the budget has to outlast that.
++# A gateway-severed held poll resets it (see post_evaluate_with_retry).
++_EVALUATE_POLICY_RETRY_BUDGET_S = 120.0
++# Claude Code's default kills a UserPromptSubmit hook at 30 s and lets the prompt
++# through. A chat started before the hook had its own timeout still has that
++# default, so a prompt gate makes its last try (and then blocks) before it.
++_CLAUDE_PROMPT_RETRY_BUDGET_S = 30.0
+ _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 1.0
+ _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S = 10.0
+ _EVALUATE_POLICY_MAX_RETRY_AFTER_S = 10.0
+@@ -650,12 +652,14 @@ def post_evaluate_with_retry(
+     read_timeout: float,
+     hook_label: str,
+     reauth: Callable[[], dict[str, str] | None] | None = None,
++    max_budget_s: float | None = None,
+ ) -> tuple[httpx.Response, None] | tuple[None, str]:
+     """
+     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
+ 
+     Retries on explicit 429 and 5xx HTTP responses and connection-level errors
+-    (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`) within
++    (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`,
++    :class:`httpx.RemoteProtocolError`, :class:`httpx.ReadError`) within
+     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
+     or ``None`` if the budget is exhausted or a non-retryable error occurs.
+     A 429 ``Retry-After`` hint takes precedence over exponential backoff but
+@@ -702,6 +706,8 @@ def post_evaluate_with_retry(
+         normal failure handling (the caller fails closed). A poll the server
+         held past the floor re-arms the one-shot, so a wait longer than the
+         token lifetime survives every lapse.
++    :param max_budget_s: Cap on the retry budget, for a harness whose own
++        hook timeout is shorter than the shared budget.
+     :returns: ``(response, error)`` — on success, ``(response, None)``; on
+         failure, ``(None, short_error_string)`` describing the last error so
+         callers can surface it in the deny/block reason shown to the user.
+@@ -712,7 +718,10 @@ def post_evaluate_with_retry(
+     # server-side by ``_EVALUATE_HOOK_ELICITATION_ID_RE``.
+     elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
+     request_body = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
+-    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
++    budget_s = _EVALUATE_POLICY_RETRY_BUDGET_S
++    if max_budget_s is not None:
++        budget_s = min(budget_s, max_budget_s)
++    deadline = time.monotonic() + budget_s
+     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+     timeout = httpx.Timeout(read_timeout, connect=_EVALUATE_POLICY_CONNECT_TIMEOUT_S)
+     reauthed = False
+@@ -810,28 +819,33 @@ def post_evaluate_with_retry(
+             )
+         except httpx.HTTPError as exc:
+             last_error = f"request error: {exc}"
+-            # A connection the gateway tore down after holding the poll is a
+-            # sever: the same id re-parks the elicitation. Anything else
+-            # mid-stream (a ReadTimeout means the ask itself timed out) is final.
+-            held_poll_severed = (
+-                isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+-                and time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+-            )
+-            if not held_poll_severed:
++            # A torn connection (restart or gateway) is retried with the same id.
++            # Anything else mid-stream (a ReadTimeout means the ask itself timed
++            # out) is final.
++            if not isinstance(exc, _HELD_POLL_SEVER_ERRORS):
+                 print(
+                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
+                     file=sys.stderr,
+                 )
+                 return None, last_error
++            held_poll_severed = (
++                time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
++            )
+             print(
+-                f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
++                f"omnigent {hook_label}: "
++                + (
++                    "held poll severed by the gateway; re-parking"
++                    if held_poll_severed
++                    else "connection torn down; retrying"
++                )
++                + f": {exc}",
+                 file=sys.stderr,
+             )
+         if held_poll_severed:
+             # The re-park mechanism working as intended, not a transient fault:
+             # the budget and backoff are for fast failures, and the accepted
+             # poll re-arms the one-shot re-mint for the next token lapse.
+-            deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
++            deadline = time.monotonic() + budget_s
+             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+             reauthed = False
+             time.sleep(backoff_s)
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index de7fb99e314692722b00c5e4c5345d656050e483..53a4bdf30c5b3fbaf84a59222e590f17e1228432 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -4100,6 +4100,16 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
+     assert any("evaluate-policy" not in command for command in commands), (
+         "The transcript forwarder's UserPromptSubmit hook must not be replaced."
+     )
++    # Every gate waits as long as its curl: a hook Claude kills first gives no verdict.
++    gates = [
++        hook
++        for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit")
++        for entry in settings["hooks"][event]
++        for hook in entry["hooks"]
++        if "evaluate-policy" in hook["command"]
++    ]
++    assert len(gates) == 3
++    assert all(hook["timeout"] == 86400 for hook in gates)
+ 
+ 
+ def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server(
+@@ -12248,14 +12258,11 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
+             assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "ask"
+         else:
+             assert body == "", "PostToolUse must still fail open"
+-        assert client.calls == 6
+-        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [
+-            1,
+-            2,
+-            4,
+-            8,
+-            10,
+-        ]
++        # A prompt stops at 30 s, ahead of Claude's own hook timeout.
++        tens = 1 if hook_event == "UserPromptSubmit" else 10
++        sleeps = [call.args[0] for call in _policy_retry_clock.sleep.call_args_list]
++        assert sleeps == [1, 2, 4, 8, *[10] * tens]
++        assert client.calls == len(sleeps) + 1
+     finally:
+         relay.close()
+ 
+@@ -12263,7 +12270,7 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     "failure",
+-    [401, 504, httpx.RequestError("no auth token"), httpx.ReadError("torn poll")],
++    [401, 500, httpx.RequestError("no auth token")],
+ )
+ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
+     tmp_path: Path,
+@@ -12271,7 +12278,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
+     _policy_retry_clock: Mock,
+     failure: int | Exception,
+ ) -> None:
+-    """HTTP, auth, and held-poll failures retain the existing three attempts."""
++    """Other HTTP and auth failures retain the existing three attempts."""
+     client = _ScriptedPolicyClient(failure)
+     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+     try:
+@@ -12289,6 +12296,98 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
+         relay.close()
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "failure",
++    [502, 503, 504, httpx.ReadError("torn"), httpx.RemoteProtocolError("torn")],
++)
++@pytest.mark.parametrize(
++    "verdict,expected",
++    [("POLICY_ACTION_ALLOW", None), ("POLICY_ACTION_DENY", "deny")],
++)
++async def test_hook_evaluate_endpoint_rides_out_a_server_restart(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    _policy_retry_clock: Mock,
++    failure: int | Exception,
++    verdict: str,
++    expected: str | None,
++) -> None:
++    """A restarting server is waited for, and its verdict still decides."""
++    client = _ScriptedPolicyClient(*[failure] * 5, {"result": verdict})
++    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
++    try:
++        body = await asyncio.to_thread(
++            _relay_request_raw,
++            bridge_dir,
++            "/hook/claude/evaluate-policy",
++            _PRE_TOOL_USE_PAYLOAD,
++        )
++        if expected is None:
++            assert body == ""
++        else:
++            assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == expected
++        assert client.calls == 6
++        assert len({sent["_omnigent_elicitation_id"] for sent in client.bodies if sent}) == 1
++    finally:
++        relay.close()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("hook_event", ["PreToolUse", "UserPromptSubmit"])
++async def test_hook_evaluate_endpoint_fails_closed_when_restart_outlasts_budget(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, hook_event: str
++) -> None:
++    """A 502 for the whole budget still ends in ask or block, never allow."""
++    client = _ScriptedPolicyClient(502)
++    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
++    try:
++        payload = (
++            _PRE_TOOL_USE_PAYLOAD if hook_event == "PreToolUse" else _USER_PROMPT_SUBMIT_PAYLOAD
++        )
++        output = json.loads(
++            await asyncio.to_thread(
++                _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", payload
++            )
++        )
++        if hook_event == "PreToolUse":
++            assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
++            assert _policy_retry_clock.monotonic.return_value == 115
++        else:
++            assert output["decision"] == "block"
++            assert _policy_retry_clock.monotonic.return_value == 25
++    finally:
++        relay.close()
++
++
++@pytest.mark.asyncio
++async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock
++) -> None:
++    """An approval parked past the budget and then cut is re-attached."""
++
++    class _HeldThenCut(_ScriptedPolicyClient):
++        async def post(self, url: str, json: dict[str, object] | None = None) -> SimpleNamespace:
++            if self.calls == 0:
++                _policy_retry_clock.monotonic.return_value += 300.0
++            return await super().post(url, json)
++
++    client = _HeldThenCut(504, {"result": "POLICY_ACTION_ALLOW"})
++    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
++    try:
++        body = await asyncio.to_thread(
++            _relay_request_raw,
++            bridge_dir,
++            "/hook/claude/evaluate-policy",
++            _PRE_TOOL_USE_PAYLOAD,
++        )
++        assert body == ""
++        assert client.calls == 2
++        assert len({sent["_omnigent_elicitation_id"] for sent in client.bodies if sent}) == 1
++    finally:
++        relay.close()
++
++
+ @pytest.mark.asyncio
+ async def test_curl_evaluate_policy_command_round_trips(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+diff --git a/tests/test_native_policy_hook.py b/tests/test_native_policy_hook.py
+index 726e7a059406e647208e979b224f4871aceed778..ddddf0439edc34f5fa1d790fc5ca29200c95d9b3 100644
+--- a/tests/test_native_policy_hook.py
++++ b/tests/test_native_policy_hook.py
+@@ -698,8 +698,8 @@ def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
+     assert error is not None
+     assert "retry budget exhausted" in error
+     assert "server returned 429" in error
+-    assert sleeps == [1.0, 2.0, 4.0, 8.0, 10.0]
+-    assert len(request_bodies) == 6
++    assert sleeps == [1.0, 2.0, 4.0, 8.0, *[10.0] * 10]
++    assert len(request_bodies) == 15
+     assert len({body["_omnigent_elicitation_id"] for body in request_bodies}) == 1
+ 
+ 
+@@ -933,7 +933,7 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
+ 
+     assert resp is None
+     assert error is not None and "retry budget exhausted" in error
+-    assert 2 <= len(posts) <= 8, "retried within the budget, then gave up"
++    assert 2 <= len(posts) <= 16, "retried within the budget, then gave up"
+ 
+ 
+ def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
+@@ -1194,3 +1194,41 @@ def test_documented_tool_response_takes_precedence() -> None:
+     )
+     assert result is not None
+     assert result["event"]["data"]["result"] == "actual result"
++
++
++@pytest.mark.parametrize("max_budget_s,waited", [(None, 115.0), (30.0, 25.0)])
++def test_post_evaluate_with_retry_budget_covers_a_restart_and_retries_torn_connections(
++    monkeypatch: pytest.MonkeyPatch,
++    max_budget_s: float | None,
++    waited: float,
++) -> None:
++    """A torn connection is retried until the budget, or the caller's cap, is spent."""
++    clock = {"t": 0.0}
++    monkeypatch.setattr(native_policy_hook.time, "monotonic", lambda: clock["t"])
++    monkeypatch.setattr(native_policy_hook.time, "sleep", lambda s: clock.update(t=clock["t"] + s))
++    bodies: list[dict[str, object]] = []
++
++    class _Client:
++        def __init__(self, *, headers: dict[str, str], timeout: object) -> None:
++            del headers, timeout
++
++        def __enter__(self) -> _Client:
++            return self
++
++        def __exit__(self, *args: object) -> None:
++            del args
++
++        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
++            bodies.append(json)
++            raise httpx.ReadError("torn", request=httpx.Request("POST", url))
++
++    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
++
++    resp, error = post_evaluate_with_retry(
++        "https://ap/x", {}, {"event": {}}, 86400.0, "hook", max_budget_s=max_budget_s
++    )
++
++    assert resp is None
++    assert error is not None and "retry budget exhausted" in error
++    assert clock["t"] == waited
++    assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1

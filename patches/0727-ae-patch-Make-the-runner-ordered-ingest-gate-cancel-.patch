@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:21:36 -0800
+Subject: [PATCH] [ae-patch] Make the runner ordered-ingest gate cancel-safe
+
+A handler cancelled while waiting for its ingest ticket (tunnel drop) never
+advanced the serving counter, so every later message for that conversation
+waited forever. The three ticket sites now share ordered_ingest, which marks a
+cancelled unserved ticket as abandoned and skips it when serving advances.
+---
+ omnigent/runner/app.py                        |  35 +-----
+ omnigent/runner/ingest_gate.py                |  64 ++++++++++
+ omnigent/runner/native_controls.py            |  18 +--
+ ...t_app_sessions_native_workflow_messages.py |  54 ++++++++
+ tests/runner/test_ingest_gate.py              | 115 ++++++++++++++++++
+ 5 files changed, 242 insertions(+), 44 deletions(-)
+ create mode 100644 omnigent/runner/ingest_gate.py
+ create mode 100644 tests/runner/test_ingest_gate.py
+
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index b94940aebd5986e193fedbfcfe8fbd19c28aee60..1d927e167eaa0f35ed1af60e69d7a3dfadaa01d9 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -105,6 +105,7 @@ from omnigent.runner.background_titles import (
+ )
+ from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
+ from omnigent.runner.codex.goal import CodexGoalRunner
++from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
+ from omnigent.runner.launch_failure import FailureDiagnosis, classify_terminal_failure
+ from omnigent.runner.mcp_execution_registry import (
+     McpExecutionRegistry,
+@@ -1376,7 +1377,7 @@ def create_runner_app(
+     _author_attribution_sessions: set[str] = set()
+     _ingest_next_seq: dict[str, int] = {}
+     _ingest_now_serving: dict[str, int] = {}
+-    _ingest_cond: dict[str, asyncio.Condition] = {}
++    _ingest_cond: dict[str, IngestCondition] = {}
+     _interrupted_sessions: set[str] = set()
+     app.state.interrupted_sessions = _interrupted_sessions
+     # Desynced conversations; cleared when a fresh turn binds.
+@@ -4247,16 +4248,7 @@ def create_runner_app(
+     async def _check_and_start_next_turn(
+         session_id: str,
+     ) -> None:
+-        _seq = _ingest_next_seq.get(session_id, 0)
+-        _ingest_next_seq[session_id] = _seq + 1
+-        _cond = _ingest_cond.get(session_id)
+-        if _cond is None:
+-            _cond = asyncio.Condition()
+-            _ingest_cond[session_id] = _cond
+-        async with _cond:
+-            while _ingest_now_serving.get(session_id, 0) != _seq:
+-                await _cond.wait()
+-        try:
++        async with ordered_ingest(_ingest_next_seq, _ingest_now_serving, _ingest_cond, session_id):
+             if session_id in _active_turns:
+                 return
+ 
+@@ -4332,10 +4324,6 @@ def create_runner_app(
+                 _background_tasks.discard,
+             )
+             _background_tasks.add(_turn_task)
+-        finally:
+-            async with _cond:
+-                _ingest_now_serving[session_id] = _seq + 1
+-                _cond.notify_all()
+ 
+     app.state.check_and_start_next_turn = _check_and_start_next_turn
+ 
+@@ -6332,16 +6320,9 @@ def create_runner_app(
+             if _is_native_harness(conversation_id):
+                 resource_registry.note_session_turn_started(conversation_id)
+ 
+-            _seq = _ingest_next_seq.get(conversation_id, 0)
+-            _ingest_next_seq[conversation_id] = _seq + 1
+-            _cond = _ingest_cond.get(conversation_id)
+-            if _cond is None:
+-                _cond = asyncio.Condition()
+-                _ingest_cond[conversation_id] = _cond
+-            async with _cond:
+-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
+-                    await _cond.wait()
+-            try:
++            async with ordered_ingest(
++                _ingest_next_seq, _ingest_now_serving, _ingest_cond, conversation_id
++            ):
+                 _raw_content = message_body.get("content")
+                 if isinstance(_raw_content, list):
+                     message_body["content"] = await _resolve_forwarded_message_content(
+@@ -6495,10 +6476,6 @@ def create_runner_app(
+                         "detail": "Turn started.",
+                     },
+                 )
+-            finally:
+-                async with _cond:
+-                    _ingest_now_serving[conversation_id] = _seq + 1
+-                    _cond.notify_all()
+ 
+         if body_type == "interrupt":
+             _cancel_claude_prompt_waiter(conversation_id)
+diff --git a/omnigent/runner/ingest_gate.py b/omnigent/runner/ingest_gate.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..20040e7c65b81b83824da330fcaeac8305f34ee1
+--- /dev/null
++++ b/omnigent/runner/ingest_gate.py
+@@ -0,0 +1,64 @@
++"""Cancel-safe ordered ingest gate for the runner.
++
++Every message-ingest path takes a ticket from a per-conversation counter and
++waits until ``now_serving`` reaches it, so turns start strictly in arrival
++order. A waiter cancelled before its ticket is served (tunnel drop cancels
++in-flight handlers) must not leave a hole: later tickets would wait forever.
++Such a ticket is recorded as abandoned and skipped whenever ``now_serving``
++advances.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import AsyncIterator, MutableMapping
++from contextlib import asynccontextmanager
++
++
++class IngestCondition(asyncio.Condition):
++    """A condition that also remembers abandoned (cancelled) tickets."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.abandoned: set[int] = set()
++
++
++def _advance(
++    now_serving: MutableMapping[str, int], key: str, cond: IngestCondition, seq: int
++) -> None:
++    nxt = seq + 1
++    while nxt in cond.abandoned:
++        cond.abandoned.discard(nxt)
++        nxt += 1
++    now_serving[key] = nxt
++
++
++@asynccontextmanager
++async def ordered_ingest(
++    next_seq: MutableMapping[str, int],
++    now_serving: MutableMapping[str, int],
++    conds: MutableMapping[str, IngestCondition],
++    key: str,
++) -> AsyncIterator[None]:
++    """Hold the ``key`` ingest turn for the body; strictly FIFO by ticket."""
++    seq = next_seq.get(key, 0)
++    next_seq[key] = seq + 1
++    cond = conds.get(key)
++    if cond is None:
++        cond = IngestCondition()
++        conds[key] = cond
++    served = False
++    try:
++        async with cond:
++            while now_serving.get(key, 0) != seq:
++                await cond.wait()
++        served = True
++        yield
++    finally:
++        if not served and now_serving.get(key, 0) != seq:
++            # Not at the head: leave a marker so the head skips this ticket.
++            cond.abandoned.add(seq)
++        else:
++            async with cond:
++                _advance(now_serving, key, cond, seq)
++                cond.notify_all()
+diff --git a/omnigent/runner/native_controls.py b/omnigent/runner/native_controls.py
+index 56fca0613423603a39121313185396fa35b5269d..0c4a7f52ddb5b9b6f98290f4c6f790b68a83c092 100644
+--- a/omnigent/runner/native_controls.py
++++ b/omnigent/runner/native_controls.py
+@@ -30,6 +30,7 @@ from omnigent.runner.app_support import (
+     _client_safe_error_detail,
+     _SpecEntry,
+ )
++from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
+ from omnigent.runner.native import (
+     _AUTO_OPENCODE_SERVERS,
+     _SESSION_METADATA_PARAMS,
+@@ -232,7 +233,7 @@ def build_native_controls(
+     _ensure_comment_relay_started: _EnsureCommentRelayStartedFn,
+     _ensure_native_terminal_for_turn: Callable[[str, str | None], Coroutine[Any, Any, None]],
+     _fetch_session_model_override: Callable[[str], Coroutine[Any, Any, str | None]],
+-    _ingest_cond: dict[str, asyncio.Condition],
++    _ingest_cond: dict[str, IngestCondition],
+     _ingest_next_seq: dict[str, int],
+     _ingest_now_serving: dict[str, int],
+     _load_history_as_input: _LoadHistoryAsInputFn,
+@@ -1933,16 +1934,7 @@ def build_native_controls(
+         # the slot — the two turns then clobber each other's `_active_turns`
+         # entry and race the single live SDK client. Under the gate one reaches
+         # its bind before the other's check, so the loser buffers instead.
+-        _seq = _ingest_next_seq.get(conv_id, 0)
+-        _ingest_next_seq[conv_id] = _seq + 1
+-        _cond = _ingest_cond.get(conv_id)
+-        if _cond is None:
+-            _cond = asyncio.Condition()
+-            _ingest_cond[conv_id] = _cond
+-        async with _cond:
+-            while _ingest_now_serving.get(conv_id, 0) != _seq:
+-                await _cond.wait()
+-        try:
++        async with ordered_ingest(_ingest_next_seq, _ingest_now_serving, _ingest_cond, conv_id):
+             # A turn is already running: buffer so /compact runs as the next turn
+             # rather than racing the live one; the buffer drains via
+             # _check_and_start_next_turn once the active turn ends. The buffered
+@@ -1991,10 +1983,6 @@ def build_native_controls(
+                 _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
+                 raise
+             return Response(status_code=200)
+-        finally:
+-            async with _cond:
+-                _ingest_now_serving[conv_id] = _seq + 1
+-                _cond.notify_all()
+ 
+     async def _handle_claude_native_cost_popup(
+         conv_id: str,
+diff --git a/tests/runner/test_app_sessions_native_workflow_messages.py b/tests/runner/test_app_sessions_native_workflow_messages.py
+index 590534aa49532f349809075271e3badccbf028d5..4ea5dbc75e51dc9a7d455159ee3cd6bc01ab78a3 100644
+--- a/tests/runner/test_app_sessions_native_workflow_messages.py
++++ b/tests/runner/test_app_sessions_native_workflow_messages.py
+@@ -866,6 +866,60 @@ async def test_messages_reach_harness_in_submission_order() -> None:
+     )
+ 
+ 
++@pytest.mark.asyncio
++async def test_cancelled_waiting_message_does_not_block_later_messages() -> None:
++    """A message cancelled while waiting at the ingest gate must not leak its ticket.
++
++    Alpha holds the gate (parked in content resolution), bravo waits behind
++    it and is cancelled (a dropped tunnel cancels in-flight handlers), then
++    charlie is posted. Before the fix bravo's ticket was never consumed, so
++    charlie waited forever.
++    """
++    hc = _ScriptedHarnessClient(
++        [
++            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
++            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
++        ]
++    )
++    pm = _FakeProcessManager(hc)
++    server = _GatedFileServerClient()
++    app = create_runner_app(
++        process_manager=pm,  # type: ignore[arg-type]
++        server_client=server,  # type: ignore[arg-type]
++    )
++    url = "/v1/sessions/ea532aed7642ec833ab31a5649c3495b/events"
++
++    def _plain(text: str) -> dict[str, Any]:
++        return {
++            "type": "message",
++            "role": "user",
++            "model": "test-agent",
++            "content": [{"type": "input_text", "text": text}],
++            "harness": "openai-agents",
++        }
++
++    async with _runner_client(app) as client:
++        alpha_body = _plain("alpha")
++        alpha_body["content"] = [
++            {
++                "type": "input_image",
++                "file_id": "c531a3c97ad5fca15709d73d1f734a0c",
++                "filename": "a.png",
++            }
++        ]
++        alpha = asyncio.create_task(client.post(url, json=alpha_body))
++        await asyncio.wait_for(server.meta_fetch_started.wait(), timeout=5.0)
++        bravo = asyncio.create_task(client.post(url, json=_plain("bravo")))
++        await asyncio.sleep(0.05)
++        bravo.cancel()
++        with contextlib.suppress(asyncio.CancelledError):
++            await bravo
++        server.release.set()
++        assert (await asyncio.wait_for(alpha, timeout=5.0)).status_code == 202
++        charlie = await asyncio.wait_for(client.post(url, json=_plain("charlie")), timeout=5.0)
++        assert charlie.status_code == 202
++
++
+ @pytest.mark.asyncio
+ async def test_forwarded_model_override_reaches_the_harness() -> None:
+     """A routed model rides the forwarded message all the way to the harness.
+diff --git a/tests/runner/test_ingest_gate.py b/tests/runner/test_ingest_gate.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..38eb42e314cc6a0a2475380b0c6d03544d6adf05
+--- /dev/null
++++ b/tests/runner/test_ingest_gate.py
+@@ -0,0 +1,115 @@
++"""Tests for the cancel-safe ordered ingest gate."""
++
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++
++from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
++
++
++class _Gate:
++    """Per-test ingest state plus a recorder of served order."""
++
++    def __init__(self) -> None:
++        self.next_seq: dict[str, int] = {}
++        self.now_serving: dict[str, int] = {}
++        self.conds: dict[str, IngestCondition] = {}
++        self.order: list[str] = []
++
++    async def run(self, name: str, hold: asyncio.Event | None = None) -> None:
++        """Take a ticket, record the name once served, optionally hold the turn."""
++        async with ordered_ingest(self.next_seq, self.now_serving, self.conds, "c1"):
++            self.order.append(name)
++            if hold is not None:
++                await hold.wait()
++
++
++async def _settle() -> None:
++    for _ in range(5):
++        await asyncio.sleep(0)
++
++
++@pytest.mark.asyncio
++async def test_unfinished_waiter_cancelled_does_not_block_later_ticket() -> None:
++    """A holds its turn, B waits and is cancelled, then C still gets through."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    await _settle()
++    b.cancel()
++    await asyncio.gather(b, return_exceptions=True)
++    c = asyncio.create_task(g.run("C"))
++    await _settle()
++    assert g.order == ["A"]
++    release_a.set()
++    await asyncio.wait_for(asyncio.gather(a, c), timeout=1.0)
++    assert g.order == ["A", "C"]
++
++
++@pytest.mark.asyncio
++async def test_cancel_served_and_waiting_tickets_then_next_gets_through() -> None:
++    """Cancelling A (served) and B (waiting) still lets C through."""
++    g = _Gate()
++    a = asyncio.create_task(g.run("A", asyncio.Event()))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    await _settle()
++    c = asyncio.create_task(g.run("C"))
++    await _settle()
++    b.cancel()
++    a.cancel()
++    await asyncio.gather(a, b, return_exceptions=True)
++    await asyncio.wait_for(c, timeout=1.0)
++    assert g.order == ["A", "C"]
++
++
++@pytest.mark.asyncio
++async def test_cancelled_head_waiter_hands_off_to_next_in_line() -> None:
++    """A middle ticket cancelled while it is the one being served is skipped."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    c = asyncio.create_task(g.run("C"))
++    await _settle()
++    release_a.set()
++    b.cancel()
++    await asyncio.gather(a, b, return_exceptions=True)
++    await asyncio.wait_for(c, timeout=1.0)
++    assert g.order[0] == "A"
++    assert g.order[-1] == "C"
++
++
++@pytest.mark.asyncio
++async def test_uncancelled_tickets_run_strictly_in_order() -> None:
++    """A, B, C with no cancellation are served in arrival order."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    tasks = []
++    for name in "ABC":
++        tasks.append(asyncio.create_task(g.run(name, release_a if name == "A" else None)))
++        await _settle()
++    assert g.order == ["A"]
++    release_a.set()
++    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
++    assert g.order == ["A", "B", "C"]
++
++
++@pytest.mark.asyncio
++async def test_body_exception_still_advances() -> None:
++    """A raising body releases its turn like the old finally did."""
++    g = _Gate()
++
++    async def boom() -> None:
++        async with ordered_ingest(g.next_seq, g.now_serving, g.conds, "c1"):
++            raise RuntimeError("x")
++
++    with pytest.raises(RuntimeError):
++        await boom()
++    await asyncio.wait_for(g.run("B"), timeout=1.0)
++    assert g.order == ["B"]

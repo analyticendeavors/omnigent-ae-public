@@ -18,6 +18,7 @@
 // here; what the panels share is in spend.ts. Cost is an estimate at API rates; on a subscription it shows where usage
 // goes, not what the invoice says.
 
+import { aiWorkSection, onOpenFold, publishPresets, startAiWork, stopAiWork } from "./aiWork";
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import {
   AeRequestError,
@@ -53,7 +54,6 @@ export { FOLD_KEY, loadFold } from "./fold";
 import {
   DAYS_KEY,
   DEFAULT_DAYS,
-  flaggedCount,
   loadDays,
   notesText,
   onSpend,
@@ -63,14 +63,13 @@ import {
   syncDays,
   WINDOWS,
 } from "./spend";
-import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
+import { registerRefresh, serverOld, setTile, staleTile, type Tile } from "./tiles";
 
 export { DAYS_KEY, DEFAULT_DAYS, loadDays, WINDOWS };
 
 export const POLL_MS = 60_000;
 /** While the server computes its first answer, so the numbers show in seconds. */
 export const WARMING_POLL_MS = 4_000;
-export const TAB_KEY = "spend.tab";
 export const FALLBACK_NOTE =
   "Detailed run logging is off, so this uses session totals only.";
 /** A server answer older than this means its refresh is failing (it recomputes every 5 min). */
@@ -336,7 +335,9 @@ export function presetsTile(
   return {
     id: "presets",
     value: plural(runs, "run"),
-    summary: `${plural(runs, "run")}, ${money(cost)} in ${days} d`,
+    // No money here: this is the preset runs' share, and the chats' tile beside it names the whole (2026-12-23).
+    summary: plural(runs, "run"),
+    period: `in ${days} days`,
     brief: `${plural(runs, "run")} in ${days} d`,
     note: `${money(cost)} in ${days} days${stale ? " \u00b7 refresh failing" : refreshing ? " \u00b7 refreshing" : ""}`,
     health: stale ? "attention" : "ok",
@@ -376,14 +377,8 @@ interface Parts {
   body: HTMLElement;
   refreshed: HTMLElement;
   toggle: HTMLElement;
-  /** The warning pill on the Families tab, and the header's info icon. */
-  pill: HTMLElement;
+  /** The info icon over the full lists. */
   info: HTMLElement;
-}
-
-/** "3 over today"; empty when no family is over its limit. */
-export function pillText(count: number): string {
-  return count > 0 ? `${count} over today` : "";
 }
 
 function kpi(
@@ -432,7 +427,7 @@ function kpis(view: PresetsAnswer, days: number): HTMLElement | null {
   return el(
     "div",
     { class: "presets-kpis" },
-    kpi("Runs", String(k.runs), plural(k.families, "family", "families")),
+    kpi("Runs", String(k.runs), plural(k.families, "chat with its helpers", "chats with their helpers")),
     usage,
     kpi(
       "Median time to done",
@@ -656,6 +651,7 @@ function suggestionRow(state: State, s: PresetSuggestion): HTMLElement {
                 "a",
                 {
                   href: s.issue_url,
+                  "data-place": "GitHub",
                   target: "_blank",
                   rel: "noopener noreferrer",
                 },
@@ -898,7 +894,7 @@ function drawBody(parts: Parts, state: State): void {
     );
     noted.push(footnote(showOf(view)));
   }
-  if (!state.adminOnly) lines.push(modelWatchFold(state.watch, () => showSuggestions(parts.body)));
+  if (!state.adminOnly) lines.push(modelWatchFold(state.watch, () => showFold(parts.body, "suggestions")));
   setNotes("presets", noted);
   replaceChildren(parts.body, lines);
   if (focusedFold) {
@@ -906,9 +902,9 @@ function drawBody(parts: Parts, state: State): void {
   }
 }
 
-/** Open the Suggestions fold and bring it into view (the New models rows point at it). */
-function showSuggestions(body: HTMLElement): void {
-  const head = body.querySelector<HTMLButtonElement>('.presets-fold-head[data-fold="suggestions"]');
+/** Open one fold and bring it into view (the band's three rows and the New models rows point at them). */
+function showFold(body: HTMLElement, id: string): void {
+  const head = body.querySelector<HTMLButtonElement>(`.presets-fold-head[data-fold="${id}"]`);
   if (!head) return;
   if (head.getAttribute("aria-expanded") !== "true") head.click();
   head.scrollIntoView?.({ block: "start", behavior: "smooth" });
@@ -921,32 +917,36 @@ function drawToggle(
   redraw: () => void,
   reload: () => void,
 ): void {
-  replaceChildren(
-    parts.toggle,
-    WINDOWS.map((days) => {
+  const choices = [...parts.toggle.querySelectorAll<HTMLButtonElement>("button")];
+  const paint = () => {
+    WINDOWS.forEach((days, at) => {
       const on = state.days === days;
-      const choice = el(
-        "button",
-        {
-          type: "button",
-          class: `presets-seg${on ? " is-on" : ""}`,
-          "aria-pressed": String(on),
-        },
-        `${days} d`,
-      );
-      choice.addEventListener("click", () => {
-        if (state.days === days) return;
-        state.days = days;
-        setSpendDays(days);
-        state.answer = null;
-        state.error = null;
-        closePopup(state, false);
-        redraw();
-        reload();
-      });
-      return choice;
-    }),
-  );
+      choices[at]?.classList.toggle("is-on", on);
+      choices[at]?.setAttribute("aria-pressed", String(on));
+    });
+  };
+  // Built once: a poll that built them again would take the focus from the one just pressed.
+  if (!choices.length) {
+    for (const days of WINDOWS) {
+      const choice = el("button", { type: "button", class: "presets-seg" }, `${days} days`);
+      choices.push(choice);
+      parts.toggle.appendChild(choice);
+    }
+  }
+  WINDOWS.forEach((days, at) => {
+    // onclick, not a listener: a page started again hands the buttons to its own state.
+    choices[at]!.onclick = () => {
+      if (state.days === days) return;
+      state.days = days;
+      setSpendDays(days);
+      state.answer = null;
+      state.error = null;
+      closePopup(state, false);
+      redraw();
+      reload();
+    };
+  });
+  paint();
 }
 
 // ── the pop-up ──────────────────────────────────────────────────────────────
@@ -1125,130 +1125,27 @@ function openPopup(state: State, presetId: string, opener: HTMLElement): void {
   close.focus();
 }
 
-// ── remembered choice ───────────────────────────────────────────────────────
-
-export type SpendTab = "presets" | "families";
-export const TABS: readonly { id: SpendTab; label: string }[] = [
-  { id: "presets", label: "Presets" },
-  { id: "families", label: "Families" },
-];
-
-export function loadTab(): SpendTab {
-  try {
-    const raw = window.localStorage.getItem(TAB_KEY);
-    if (raw === "presets" || raw === "families") return raw;
-  } catch {
-    // No storage in this frame: the Presets tab.
-  }
-  return "presets";
-}
-
-function saveTab(tab: SpendTab): void {
-  try {
-    window.localStorage.setItem(TAB_KEY, tab);
-  } catch {
-    // Kept in memory until the page closes.
-  }
-}
-
 // ── the card ────────────────────────────────────────────────────────────────
 
-let tabCounter = 0;
+let sectionCounter = 0;
 
 /**
- * The Spend card's body: a tab bar (Presets | Families) with the one 7 d / 30 d toggle, then a
- * panel per tab. The Families panel is the Family cost card's body (familyCostSection);
- * activatePresets fills the first, activateFamilyCost the second. The tab bar follows the WAI-ARIA
- * tabs pattern: roving tabindex, Left and Right wrap, Home and End jump.
+ * The AI work band's body (aiWork.ts): its boxes, the one 7 and 30 days switch, and closed under them the two
+ * full lists. activatePresets fills the preset page, activateFamilyCost the list of all chats
+ * (familyCostSection). 2026-12-23: the two tabs became the band's two buttons.
  */
 export function presetsSection(): HTMLElement {
-  const uid = ++tabCounter;
-  const chosen = loadTab();
-  const tabs = TABS.map((tab) => {
-    const node = el(
-      "button",
-      {
-        type: "button",
-        role: "tab",
-        class: "spend-tab",
-        id: `spend-${uid}-tab-${tab.id}`,
-        "aria-controls": `spend-${uid}-panel-${tab.id}`,
-        "data-tab": tab.id,
-      },
-      el("span", { class: "spend-tab-label" }, tab.label),
-      tab.id === "families" ? el("span", { class: "spend-tab-pill", hidden: true }) : null,
-    );
-    return node;
-  });
-  const panels = TABS.map((tab) =>
-    el(
-      "div",
-      {
-        role: "tabpanel",
-        class: `spend-panel spend-panel-${tab.id}`,
-        id: `spend-${uid}-panel-${tab.id}`,
-        "aria-labelledby": `spend-${uid}-tab-${tab.id}`,
-        // A panel with no focusable child still takes focus, as the tabs pattern asks.
-        tabindex: "0",
-      },
-      ...(tab.id === "presets"
-        ? [el("div", { class: "page-status presets-status" }), el("div", { class: "presets-body" })]
-        : [familyCostSection()]),
-    ),
-  );
-  const select = (id: SpendTab, focus: boolean) => {
-    TABS.forEach((tab, at) => {
-      const on = tab.id === id;
-      const node = tabs[at]!;
-      node.setAttribute("aria-selected", String(on));
-      node.tabIndex = on ? 0 : -1;
-      node.classList.toggle("is-on", on);
-      panels[at]!.hidden = !on;
-      if (on && focus) node.focus();
-    });
-  };
-  tabs.forEach((node, at) => {
-    node.addEventListener("click", () => {
-      saveTab(TABS[at]!.id);
-      select(TABS[at]!.id, false);
-    });
-    node.addEventListener("keydown", (event) => {
-      const key = (event as KeyboardEvent).key;
-      const to =
-        key === "ArrowRight"
-          ? (at + 1) % TABS.length
-          : key === "ArrowLeft"
-            ? (at + TABS.length - 1) % TABS.length
-            : key === "Home"
-              ? 0
-              : key === "End"
-                ? TABS.length - 1
-                : -1;
-      if (to < 0) return;
-      event.preventDefault();
-      saveTab(TABS[to]!.id);
-      select(TABS[to]!.id, true);
-    });
-  });
-  select(chosen, false);
-  return el(
-    "div",
-    { class: "admin-block admin-presets" },
-    // The card header takes these two (fabric.ts): the info icon beside the title, the time at
-    // the right.
-    el("span", { class: "spend-info" }),
+  const uid = ++sectionCounter;
+  const panel = (id: string, label: string, ...body: HTMLElement[]) =>
+    el("div", { class: `spend-panel spend-panel-${id}`, id: `spend-${uid}-panel-${id}`, role: "region", "aria-label": label }, ...body);
+  return aiWorkSection(
+    {
+      families: panel("families", "All chats", familyCostSection()),
+      presets: panel("presets", "Presets", el("div", { class: "page-status presets-status" }), el("div", { class: "presets-body" })),
+    },
+    el("div", { class: "presets-toggle", role: "group", "aria-label": "Window" }),
     el("p", { class: "meta refreshed presets-refreshed" }),
-    el(
-      "div",
-      { class: "presets-top" },
-      el("div", { class: "spend-tabs", role: "tablist", "aria-label": "Spend" }, ...tabs),
-      el("div", {
-        class: "presets-toggle",
-        role: "group",
-        "aria-label": "Window",
-      }),
-    ),
-    ...panels,
+    el("span", { class: "spend-info" }),
   );
 }
 
@@ -1286,7 +1183,6 @@ export function activatePresets(
     status: find(".presets-status"),
     body: find(".presets-body"),
     toggle: find(".presets-toggle"),
-    pill: find(".spend-tab-pill"),
     info: find(".spend-info"),
     // In the card the header carries the time, so this one may have moved.
     refreshed: root.querySelector<HTMLElement>(".presets-refreshed") ?? el("p"),
@@ -1312,20 +1208,15 @@ export function activatePresets(
     popup: null,
   };
   closeActive = () => closePopup(state, false);
-  // The Families panel reports its flagged count and both panels their footnotes.
+  // Both panels report their footnotes.
   let infoText = "";
-  const paintPill = () => {
-    const text = pillText(flaggedCount());
-    parts.pill.textContent = text;
-    parts.pill.hidden = !text;
-  };
   const paintInfo = () => {
     const text = notesText();
     if (text === infoText) return;
     infoText = text;
     replaceChildren(parts.info, [text ? hint(text, "the cost and token notes") : null]);
   };
-  unsubscribe = [onSpend("flagged", paintPill), onSpend("notes", paintInfo)];
+  unsubscribe = [onSpend("notes", paintInfo)];
   let said = "";
   const draw = () => {
     const message = state.error ? describeError(state.error) : "";
@@ -1340,19 +1231,23 @@ export function activatePresets(
     drawToggle(parts, state, draw, () => void refresh());
     // A pop-up open over a redraw keeps its own copy of the rows; only the table is rebuilt.
     drawBody(parts, state);
-    paintPill();
     paintInfo();
     paintStatus();
   };
+  let readAt = 0;
   // The time shown is the server's `asOf`, never this browser's clock.
   const paintStatus = () => {
     parts.refreshed.textContent = updatedText(state.answer);
     const tile = presetsTile(state.answer, state.error, state.days);
     setTile(
-      state.answer?.state === "ready" ? staleTile(tile, state.error) : tile,
+      serverOld(state.answer?.state === "ready" ? staleTile(tile, state.error) : tile, answerIsStale(state.answer), null),
       answerTime(state.answer) || undefined,
     );
+    const { days, answer, error, adminOnly, suggestions, watch } = state;
+    publishPresets({ days, answer, error, adminOnly, suggestions, watch, at: readAt });
   };
+  startAiWork(root);
+  onOpenFold((id) => showFold(parts.body, id));
   state.redraw = () => {
     if (live()) draw();
   };
@@ -1417,6 +1312,7 @@ export function activatePresets(
           if (!live() || asked !== state.days) return;
           state.answer = answer;
           state.error = null;
+          readAt = Date.now();
         },
         (error: unknown) => {
           if (!live() || asked !== state.days) return;
@@ -1479,5 +1375,6 @@ export function deactivatePresets(): void {
   stop();
   // 2026-10-30: the pill, the flagged count and the footnotes belong to the page that drew them;
   // a reactivated page must not show the last page's.
+  stopAiWork();
   resetSpend();
 }

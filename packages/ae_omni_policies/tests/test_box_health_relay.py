@@ -8,8 +8,9 @@ import io
 import json
 import os
 import re
+import signal
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -576,14 +577,16 @@ def test_failed_units_are_named_only_from_the_allowlist() -> None:
             "  acme-client.service loaded failed failed B\n"
             "  systemd-resolved.service loaded failed failed C\n"
             "  docker.service loaded failed failed D\n"
+            "  app-backup.scope loaded failed failed X\n"
             "  some-repo.timer loaded failed failed E\n",
             "failed_user": "  ae-omnigent-host-container@userb.service loaded failed failed F\n"
-            "  mine.service loaded failed failed G\n",
+            "  mine.service loaded failed failed G\n"
+            "  app-org.chromium.Chromium-1568749.scope loaded failed failed H\n",
         }
     )
     assert relay.read_failed_units(runner) == (
         ["ae-omnigent-limits.service", "systemd-resolved.service", "docker.service"],
-        2,
+        3,
         ["ae-omnigent-host-container@.service"],
         1,
     )
@@ -631,6 +634,73 @@ def test_users_map_parsing() -> None:
     assert bad.bad == 4 and bad.containers == {"ok": "Fine"}
     assert relay.label_of(999, bad) == "System" and relay.label_of(None, bad) == "System"
     assert relay.label_of(1000, users) == "UserA"
+
+
+def fake_gpu(roots: relay.Roots, text: str, card: str = "card0") -> Path:
+    return write(roots.sys / "class" / "drm" / card / "device" / "gpu_busy_percent", text)
+
+
+def gpu_pass(
+    tmp_path: Path, roots: relay.Roots, before_read: Callable[[int], object] = lambda _: None
+) -> tuple[relay.Fast, list[float]]:
+    """The fast pass and its waits; *before_read* gets the number of each read after a wait."""
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        before_read(len(waits) + 1)
+
+    fast = relay.collect_fast(
+        settings_for(tmp_path), runner=FakeRunner(container_answers()), roots=roots, sleep=sleep
+    )
+    return fast, waits
+
+
+@pytest.mark.parametrize("lost", [1, 5])
+def test_the_gpu_is_the_mean_of_the_readings_that_worked(tmp_path: Path, lost: int) -> None:
+    roots = fake_box(tmp_path)
+    fake_gpu(roots, "99", "card0-DP-1")  # a connector folder, never the card
+
+    def text(number: int) -> str:
+        # One reading is lost, the first one too, and one is nonsense: neither counts.
+        return {lost: "", 6: "4000"}.get(number, "20" if number % 2 else "10")
+
+    path = fake_gpu(roots, text(1), "card1")
+    fast, waits = gpu_pass(tmp_path, roots, lambda number: write(path, text(number)))
+    assert len(waits) == 11 and 2.5 <= sum(waits) <= 3.5
+    # 10 five times, 20 five times.
+    assert fast.gpu_busy == 15.0
+    assert relay.assemble(fast, None).gpu_busy_pct == 15.0
+
+
+@pytest.mark.parametrize("text", [None, "", "-1", "101", "busy", "\u00b2"])
+def test_no_gpu_reading_is_none_and_never_a_failed_part(tmp_path: Path, text: str | None) -> None:
+    roots = fake_box(tmp_path)
+    if text is not None:
+        fake_gpu(roots, text)
+    fast, waits = gpu_pass(tmp_path, roots)
+    assert fast.gpu_busy is None and fast.failed == []
+    # Only a card that is there is worth the wait. Its heat still shows.
+    assert len(waits) == (0 if text is None else 11)
+    assert [s.c for s in fast.sensors if s.chip == "amdgpu"] == [80.0]
+
+
+def test_the_gpus_heat_and_power_come_from_the_card_that_is_read(tmp_path: Path) -> None:
+    roots = fake_box(tmp_path)  # its amdgpu chip is hwmon3, at 80C and 112.4 W
+    other = roots.sys / "class" / "hwmon" / "hwmon9"
+    for name, value in {
+        "name": "amdgpu",
+        "temp1_input": "55000",
+        "temp1_label": "edge",
+        "power1_average": "20000000",
+    }.items():
+        write(other / name, value)
+    for card, busy, chip in (("card0", "", "hwmon3"), ("card1", "40", "hwmon9")):
+        fake_gpu(roots, busy, card)
+        write(roots.sys / "class" / "drm" / card / "device" / "hwmon" / chip / "name", "amdgpu")
+    fast, _ = gpu_pass(tmp_path, roots)
+    assert (fast.gpu_busy, fast.gpu_power) == (40.0, 20.0)
+    assert [s.c for s in fast.sensors if s.chip == "amdgpu"] == [55.0]
 
 
 def test_a_bad_users_entry_is_a_failed_part(tmp_path: Path) -> None:
@@ -2097,7 +2167,7 @@ def test_auto_clean_host_runs_each_action_and_survives_a_failure(monkeypatch):
     out = relay.auto_clean_host(settings, relay.SubprocessRunner(), now=0.0, home="/nonexistent")
     assert calls[-2:] == ["claude_scratch", "tmp_litter"]
     assert "docker_prune" not in calls
-    assert out == {"claude_scratch": 2}
+    assert out == {"claude_scratch": 2, "scratch_items": 0}
     assert min(seen) >= 2.0
 
 
@@ -2196,3 +2266,306 @@ def test_the_group_share_reaches_the_scans_and_the_auto_clean(
     settings.cleanup, settings.dry_run = True, False
     relay.auto_clean_host(settings, relay.SubprocessRunner(), now=0.0, home="/nonexistent")
     assert seen["clean"] and set(seen["clean"]) == {2500}
+
+
+# ── orphaned test browsers ──────────────────────────────────────────────────
+
+UPTIME_S = 532000.12  # fake_box's /proc/uptime
+
+
+def fake_process(
+    proc: Path,
+    pid: int,
+    argv: Sequence[str],
+    *,
+    ppid: int = 900,
+    uid: int = ME,
+    hours: float = 26,
+    comm: str = "chrome-headless",
+    state: str = "S",
+    exe: str = "/opt/pw/chrome-headless-shell",
+) -> None:
+    start = int((UPTIME_S - hours * 3600) * os.sysconf("SC_CLK_TCK"))
+    fields = [state, str(ppid), *["0"] * 17, str(start), "0"]
+    write(proc / str(pid) / "stat", f"{pid} ({comm}) {' '.join(fields)}\n")
+    write(proc / str(pid) / "status", f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    write(proc / str(pid) / "comm", f"{comm}\n")
+    write(proc / str(pid) / "cmdline", "".join(f"{a}\0" for a in argv))
+    link = proc / str(pid) / "exe"
+    link.unlink(missing_ok=True)
+    if exe:
+        link.symlink_to(exe)
+
+
+def browser_box(tmp_path: Path) -> tuple[relay.Roots, relay.Settings, str]:
+    roots = fake_box(tmp_path)
+    root = tmp_path / "var-tmp"
+    fake_process(roots.proc, 900, ["/usr/lib/systemd/systemd", "--user"], comm="systemd", ppid=1)
+    settings = settings_for(tmp_path, AE_BOX_HEALTH_BROWSER_ROOT=str(root))
+    return roots, settings, str(root)
+
+
+def browser_argv(profile: str, *extra: str) -> list[str]:
+    return ["/opt/pw/chrome-headless-shell", f"--user-data-dir={profile}", *extra]
+
+
+def start_of(proc: Path, pid: int) -> str | None:
+    try:
+        return (proc / str(pid) / "stat").read_text().rpartition(")")[2].split()[19]
+    except FileNotFoundError:
+        return None
+
+
+class FakePidFds:
+    """A pidfd stays with the process it was opened on: once that one is gone, or its pid has
+    a new owner, a signal raises as the kernel does. A process leaves on *dies_on*."""
+
+    def __init__(
+        self,
+        proc: Path,
+        *,
+        dies_on: signal.Signals = signal.SIGTERM,
+        on_open: Callable[[int], None] | None = None,
+        on_send: Callable[[int, int], None] | None = None,
+    ) -> None:
+        self.proc, self.dies_on = proc, dies_on
+        self.on_open, self.on_send = on_open, on_send
+        self.held: dict[int, tuple[int, str | None]] = {}
+        self.opened: list[int] = []
+        self.closed: list[int] = []
+        self.sent: list[tuple[int, int]] = []
+
+    def open(self, pid: int) -> int:
+        if self.on_open:
+            self.on_open(pid)
+        fd = 1000 + len(self.opened)
+        self.opened.append(fd)
+        self.held[fd] = (pid, start_of(self.proc, pid))
+        return fd
+
+    def send(self, fd: int, sig: int) -> None:
+        pid, start = self.held[fd]
+        if self.on_send:
+            self.on_send(pid, sig)
+        if start_of(self.proc, pid) != start:
+            raise ProcessLookupError
+        self.sent.append((pid, sig))
+        if sig in (self.dies_on, signal.SIGKILL):
+            (self.proc / str(pid) / "stat").unlink()
+
+    def calls(self) -> relay.PidFds:
+        return relay.PidFds(open=self.open, send=self.send, close=self.closed.append)
+
+
+def reap(settings: relay.Settings, roots: relay.Roots, fds: FakePidFds) -> int:
+    count = relay.reap_orphan_browsers(
+        settings, roots.proc, pidfds=fds.calls(), sleep=lambda _s: None
+    )
+    assert fds.closed == fds.opened  # every pidfd is closed
+    return count
+
+
+def test_only_an_old_orphaned_browser_with_a_profile_in_the_root_is_stopped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    proc, good = roots.proc, f"{root}/smoke-ZQX-client-acme"
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    Path(root).mkdir()
+    (Path(root) / "link").symlink_to(outside)
+    fake_process(proc, 1, ["/sbin/init"], comm="systemd", uid=0, ppid=0)
+    fake_process(proc, 901, ["bash"], comm="bash")
+    fake_process(proc, 100, browser_argv(good), hours=1.1)  # the one match, just over an hour
+    fake_process(proc, 101, browser_argv(good), hours=0.9)  # under an hour: kept
+    fake_process(proc, 102, browser_argv(good, "--type=renderer"), ppid=100)
+    fake_process(proc, 103, browser_argv(good, "--type=renderer"))
+    fake_process(proc, 104, browser_argv(f"{outside}/p"))
+    fake_process(proc, 105, browser_argv(f"{root}/../elsewhere/p"))
+    fake_process(proc, 106, browser_argv(f"{root}/link/p"))
+    fake_process(proc, 107, browser_argv(f"{root}-other/p"))
+    fake_process(proc, 108, browser_argv(root))
+    fake_process(proc, 109, browser_argv("relative/p"))
+    fake_process(proc, 110, ["/opt/pw/chrome-headless-shell"])
+    fake_process(proc, 111, browser_argv(good), ppid=901)
+    fake_process(proc, 112, browser_argv(good), ppid=1)  # the system's systemd, not ours
+    fake_process(proc, 113, browser_argv(good), ppid=4242)  # no such parent
+    fake_process(proc, 114, browser_argv(good), uid=ME + 1)
+    fake_process(proc, 115, ["/usr/bin/vim", f"--user-data-dir={good}"])
+    fake_process(proc, 116, browser_argv(good), exe="/usr/bin/python3")  # argv only claims it
+    fake_process(proc, 117, browser_argv(good), exe="")  # exe unreadable
+    fake_process(proc, 118, browser_argv(good, f"--user-data-dir={outside}/p"))
+    fake_process(proc, 119, browser_argv(good))
+    write(proc / "119" / "stat", "119 (chrome-headless) S 900\n")  # cut short
+    fds = FakePidFds(proc)
+    assert reap(settings, roots, fds) == 1
+    assert fds.sent == [(100, signal.SIGTERM)]
+    assert "pid 100, 1.1 hours old" in caplog.text and "ZQX" not in caplog.text
+
+
+HOST = ["/home/u/.venv/bin/python", "-m", "omnigent.host.service_entry"]
+
+
+@pytest.mark.parametrize(
+    ("parent", "stopped"),
+    [
+        (HOST, 1),
+        (["/usr/bin/python3.12", "-u", "-X", "dev", "-m", "omnigent.host.service_entry"], 1),
+        (["/usr/bin/node", "/x/playwright/cli.js", "run-server"], 0),
+        (["/usr/bin/node", "-m", "omnigent.host.service_entry"], 0),
+        (["/usr/bin/python3", "run.py", "-m", "omnigent.host.service_entry"], 0),
+        (["/usr/bin/python3", "-c", "x", "omnigent.host.service_entry"], 0),
+        (["/usr/bin/python3", "-m", "omnigent.host.service_entry_extra"], 0),
+        (["/usr/bin/python3", "-m", "pytest", "omnigent.host.service_entry"], 0),
+    ],
+)
+def test_a_browser_adopted_by_the_host_service_is_stopped_and_other_parents_are_not(
+    tmp_path: Path, parent: list[str], stopped: int
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 700, parent, comm=os.path.basename(parent[0]), ppid=900)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"), ppid=700)
+    assert reap(settings, roots, FakePidFds(roots.proc)) == stopped
+
+
+def test_a_host_service_of_another_user_does_not_adopt(tmp_path: Path) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 700, HOST, comm="python", uid=ME + 1)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"), ppid=700)
+    assert reap(settings, roots, FakePidFds(roots.proc)) == 0
+
+
+def test_a_browser_that_ignores_sigterm_is_killed(tmp_path: Path) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+    fds = FakePidFds(roots.proc, dies_on=signal.SIGKILL)
+    assert reap(settings, roots, fds) == 1
+    assert fds.sent == [(100, signal.SIGTERM), (100, signal.SIGKILL)]
+
+
+@pytest.mark.parametrize("change", [{"hours": 0}, {"exe": "/usr/bin/bash"}])
+def test_a_pid_replaced_before_sigterm_gets_no_signal(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    argv = browser_argv(f"{root}/p")
+    fake_process(roots.proc, 100, argv)
+    fds = FakePidFds(
+        roots.proc,
+        dies_on=signal.SIGKILL,
+        on_open=lambda pid: fake_process(roots.proc, pid, argv, **change),
+    )
+    assert reap(settings, roots, fds) == 0
+    assert fds.sent == []
+
+
+def test_a_pid_replaced_between_the_last_check_and_sigkill_is_not_killed(tmp_path: Path) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+
+    def replace(pid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            fake_process(roots.proc, pid, ["bash"], comm="bash", hours=0)
+
+    fds = FakePidFds(roots.proc, dies_on=signal.SIGKILL, on_send=replace)
+    assert reap(settings, roots, fds) == 1
+    assert fds.sent == [(100, signal.SIGTERM)]
+    assert len(fds.opened) == 1  # SIGKILL reuses the first pidfd, never a fresh one
+
+
+@pytest.mark.parametrize("error", [PermissionError, ProcessLookupError])
+def test_a_refused_sigterm_is_not_counted_or_followed_by_sigkill(
+    tmp_path: Path, error: type[OSError]
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+    tried: list[int] = []
+
+    def refuse(_pid: int, sig: int) -> None:
+        tried.append(sig)
+        raise error
+
+    assert reap(settings, roots, FakePidFds(roots.proc, on_send=refuse)) == 0
+    assert tried == [signal.SIGTERM]
+
+
+def test_a_process_gone_before_its_pidfd_opens_is_skipped(tmp_path: Path) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+
+    def gone(_pid: int) -> None:
+        raise ProcessLookupError
+
+    fds = FakePidFds(roots.proc, on_open=gone)
+    assert reap(settings, roots, fds) == 0
+    assert fds.sent == [] and fds.opened == []
+
+
+@pytest.mark.parametrize(
+    ("exe", "stopped"),
+    [
+        ("/opt/pw/chrome-headless-shell (deleted)", 1),
+        ("/opt/pw/chrome-headless-shell(deleted)", 0),
+        ("/opt/pw/chrome-headless-shell (deleted) (deleted)", 0),
+        ("/opt/pw/other (deleted)", 0),
+    ],
+)
+def test_a_browser_whose_binary_was_removed_is_still_stopped(
+    tmp_path: Path, exe: str, stopped: int
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"), exe=exe)
+    assert reap(settings, roots, FakePidFds(roots.proc)) == stopped
+
+
+def test_a_root_with_a_trailing_slash_matches(tmp_path: Path) -> None:
+    roots, _settings, root = browser_box(tmp_path)
+    settings = settings_for(tmp_path, AE_BOX_HEALTH_BROWSER_ROOT=f"{root}/")
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+    assert reap(settings, roots, FakePidFds(roots.proc)) == 1
+
+
+@pytest.mark.parametrize("switch", ["dry_run", "cleanup_off"])
+def test_a_dry_run_and_cleanup_off_stop_nothing(
+    tmp_path: Path, switch: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+    change = {"dry_run": True} if switch == "dry_run" else {"cleanup": False}
+    fds = FakePidFds(roots.proc)
+    assert reap(dataclasses.replace(settings, **change), roots, fds) == 0
+    assert fds.sent == [] and fds.opened == []
+    said = "would stop 1 orphan test browsers" in caplog.text
+    assert said == (switch == "dry_run")
+
+
+@pytest.mark.parametrize("raw", ["", "relative/folder", "/var/tmp/../..", "/"])
+def test_a_bad_browser_root_falls_back_to_the_default(tmp_path: Path, raw: str) -> None:
+    settings = settings_for(tmp_path, AE_BOX_HEALTH_BROWSER_ROOT=raw)
+    assert settings.browser_root == f"/var/tmp/ae-omnigent-{ME}/"
+
+
+async def test_the_stopped_count_lands_in_the_post(tmp_path: Path) -> None:
+    roots, settings, root = browser_box(tmp_path)
+    fake_process(roots.proc, 100, browser_argv(f"{root}/p"))
+    seen: list[dict[str, Any]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"samples": 1})
+
+    fake_tree(tmp_path)
+    fds = FakePidFds(roots.proc)
+    await relay.run(
+        settings=settings,
+        omni_settings=omni.Settings(server_url="https://omni.test", token="t"),
+        runner=FakeRunner(container_answers()),
+        roots=roots,
+        transport=httpx.MockTransport(accept),
+        out=io.StringIO(),
+        now=NOW,
+        home=str(tmp_path),
+        pidfds=fds.calls(),
+    )
+    assert fds.sent == [(100, signal.SIGTERM)]
+    assert [body["orphan_browsers_stopped"] for body in seen] == [1, 1]

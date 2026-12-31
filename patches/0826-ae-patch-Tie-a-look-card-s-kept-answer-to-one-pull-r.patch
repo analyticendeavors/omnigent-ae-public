@@ -1,0 +1,1297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:45:10 -0800
+Subject: [PATCH] [ae-patch] Tie a look card's kept answer to one pull request
+ at one commit
+
+The review of the look card's kept press found answers that outlived their
+question. A yes answered after the card gave up on it still ran what a success
+does, so it could mark a yes the owner had taken back as merging. Outcomes were
+stored by card alone, so a lost answer on one commit offered Take it back on
+the next, and a push back to an old head showed its old refusal again.
+
+Every outcome now belongs to one pull request at one head and is deleted when
+the card moves on or a newer read shows its cause ended. A late answer changes
+nothing. A press that new commits overtake says so in a toast.
+
+A card that offers no yes no longer watches the shared pull request read: a
+disabled watcher still made the dock stop polling it. A failed read leaves the
+yes on. A recorded look reads Approved on a button that can still close the
+card. A Merge refused after its confirm was closed says why in a toast.
+---
+ web/src/components/AeActionDock.test.tsx      |  89 ++++++
+ web/src/components/AeActionDock.tsx           |   2 +-
+ web/src/components/AeInlinePrCards.test.tsx   |   4 +-
+ web/src/components/AeInlinePrCards.tsx        |   4 +-
+ web/src/components/AePrCards.test.tsx         |   5 +
+ web/src/components/AePrCards.tsx              |  19 +-
+ .../aeProgress/AeLookApprove.test.tsx         | 277 +++++++++++++++++-
+ .../components/aeProgress/AeLookApprove.tsx   | 128 +++++---
+ .../components/aeProgress/AeLookOwnMerge.tsx  |   8 +-
+ web/src/hooks/useAeActionDockItems.ts         |   3 +-
+ web/src/lib/aeLookApprove.ts                  |  11 +-
+ web/src/lib/aeProgressLookPress.ts            | 196 ++++++++-----
+ web/src/lib/aeProgressMergeRefusal.test.ts    |  24 +-
+ web/src/lib/aeProgressMergeRefusal.ts         |  47 +--
+ web/src/lib/aePrs.ts                          |   3 +
+ 15 files changed, 660 insertions(+), 160 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 899cace0a8fa8a40d8e1ffd7b94e50741ea58b25..e79b1cc9af5b81401f9d9905c5f1a15a58bc87be 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -37,6 +37,7 @@ import { resetAeCompactPlans, startAeCompactPlan } from "@/lib/aeCompactPlan";
+ import { aeRevealDock } from "@/lib/aeDockReveal";
+ import { AE_ACCOUNT_FOLLOW_UP_DELAYS_MS } from "@/lib/aeClaudeAccount";
+ import { AeActionDock } from "./AeActionDock";
++import { AeLookApprove } from "./aeProgress/AeLookApprove";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem, type AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_PROGRESS_PLAN_SAMPLE, AE_PROGRESS_SAMPLE } from "./aeProgress/aeProgressSample";
+@@ -481,6 +482,94 @@ describe("AeActionDock", () => {
+     }
+   });
+ 
++  it.each([
++    [
++      "that carries a card still ready",
++      { code: "merge_head_moved", message: "New commits arrived; look again, then merge." },
++      true,
++      "#180 was not merged. New commits arrived; look again, then merge.",
++    ],
++    [
++      "without a card",
++      { code: "merge_refused", message: "GitHub did not merge: try later." },
++      false,
++      "#180 was not merged. GitHub did not merge: try later. Look at the pull request, then press Merge again.",
++    ],
++  ])(
++    "says a refusal %s in a toast once the confirm was closed",
++    async (_name, error, ready, sentence) => {
++      serve({ 180: card(180) });
++      renderDock([`Opened ${url(180)}`]);
++      fireEvent.click(await screen.findByTestId("ae-dock-merge"));
++      let answer: (r: Response) => void = () => {};
++      vi.mocked(authenticatedFetch).mockImplementation(
++        () =>
++          new Promise<Response>((resolve) => {
++            answer = resolve;
++          }),
++      );
++      const seen: unknown[] = [];
++      const listen = (event: Event) => seen.push((event as CustomEvent).detail.content);
++      window.addEventListener("omnigent:toast", listen);
++      try {
++        const confirm = within(screen.getByTestId("ae-dock-confirm"));
++        await act(async () => {
++          fireEvent.click(confirm.getByRole("button", { name: /into main/ }));
++        });
++        fireEvent.keyDown(screen.getByTestId("ae-dock-confirm"), { key: "Escape" });
++        await waitFor(() => expect(screen.queryByTestId("ae-dock-confirm")).toBeNull());
++        const fresh = ready ? { card: card(180, { head_sha: "f".repeat(40) }) } : {};
++        answer(await json({ error: { ...error, ...fresh } }, 409));
++        await waitFor(() => expect(seen).toEqual([sentence]));
++      } finally {
++        window.removeEventListener("omnigent:toast", listen);
++      }
++    },
++  );
++
++  it.each([
++    ["a look card that offers no yes watches nothing, so the dock polls on", false, 95_000],
++    ["a look card that offers the yes polls the pull request itself", true, 95_000],
++    ["a look card that offers the yes keeps the pace of an Update branch", true, 9_000],
++  ])("%s", async (_name, offers, span) => {
++    vi.useFakeTimers({ shouldAdvanceTime: true });
++    try {
++      serve({ 180: card(180) });
++      const rest = vi.mocked(authenticatedFetch).getMockImplementation()!;
++      vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++        String(input).startsWith("/v1/ae/git-mode")
++          ? json({ mode: "ask", ask_reason: "mode", owner_yes: false, head: SHA })
++          : rest(input, init),
++      );
++      const { qc } = renderDock([`Opened ${url(180)}`]);
++      await screen.findByTestId("ae-dock-merge");
++      if (span < 30_000)
++        qc.setQueryData(["ae-pr-branch-update", REPO, 180], { sha: SHA, started: Date.now() });
++      render(
++        <QueryClientProvider client={qc}>
++          <AeLookApprove
++            cardId="card1"
++            binding={{ repo: REPO, number: 180, sha: SHA, title: null }}
++            sessionId="s1"
++            pictures={offers}
++          />
++        </QueryClientProvider>,
++      );
++      if (offers) await screen.findByTestId("ae-q-look-merge");
++      else await screen.findByTestId("ae-q-look-approve");
++      await act(() => vi.advanceTimersByTimeAsync(100));
++      const reads = () =>
++        vi
++          .mocked(authenticatedFetch)
++          .mock.calls.filter(([path]) => /\/prs\/.+\/180(\?|$)/.test(String(path))).length;
++      const before = reads();
++      await act(() => vi.advanceTimersByTimeAsync(span));
++      expect(reads() - before).toBeGreaterThanOrEqual(3);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
+   it("a draft shows with Mark ready, which turns it into the Merge line", async () => {
+     serve({
+       180: card(180, {
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 4419e4683f8d151c8ed6f4106a5c4a8be936326c..7c2d74725f39dee767adcc807c0a24a01c0c7a80 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -719,7 +719,7 @@ function DockConfirm({
+         sessionId={sessionId}
+         onCancel={onDone}
+         onMerged={onDone}
+-        onRefused={(error) => aeShowMergeRefused(error)}
++        onRefused={(error, shown) => aeShowMergeRefused(error, shown, item.number)}
+       />
+     </div>
+   );
+diff --git a/web/src/components/AeInlinePrCards.test.tsx b/web/src/components/AeInlinePrCards.test.tsx
+index a05b209e883351f2cb15e52ff9d44b8cb5ec4351..3bb1715cdfe0ae65b6472df2e6c34a723f6fe6bc 100644
+--- a/web/src/components/AeInlinePrCards.test.tsx
++++ b/web/src/components/AeInlinePrCards.test.tsx
+@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+-import { type AePrCard, aePrUrlsIn } from "@/lib/aePrs";
+-import { AE_PR_POLL_MS, ConfirmMerge } from "./AePrCards";
++import { AE_PR_POLL_MS, type AePrCard, aePrUrlsIn } from "@/lib/aePrs";
++import { ConfirmMerge } from "./AePrCards";
+ import { AeInlinePrCards } from "./AeInlinePrCards";
+ 
+ const SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+diff --git a/web/src/components/AeInlinePrCards.tsx b/web/src/components/AeInlinePrCards.tsx
+index 79dfabc1d405d86ad487d9f62ff1b6f7cb896d4f..f14b07cb3f9bf9aebc5916a5a4143e7e3f776819 100644
+--- a/web/src/components/AeInlinePrCards.tsx
++++ b/web/src/components/AeInlinePrCards.tsx
+@@ -9,10 +9,10 @@
+ 
+ import { useMutationState, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useMemo } from "react";
+-import { AE_PR_POLL_MS, AePrCardView } from "@/components/AePrCards";
++import { AePrCardView } from "@/components/AePrCards";
+ import { type AeFoldedPr, AeMergedPrFold } from "@/components/AeMergedPrFold";
+ import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+-import { type AePrCard, aePrUrlsIn, fetchAePrCard, parseAePrUrl } from "@/lib/aePrs";
++import { AE_PR_POLL_MS, type AePrCard, aePrUrlsIn, fetchAePrCard, parseAePrUrl } from "@/lib/aePrs";
+ import { useParams } from "@/lib/routing";
+ 
+ function Cards({ urls, sessionId }: { urls: string[]; sessionId?: string }) {
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index 8bba0472a197bb9ce17629eccbfdfc9e195243a2..fa99845196b52efdfc9a9430f93bece5c43cc85d 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -599,12 +599,17 @@ describe("AePrCards", () => {
+           )
+         : json(card(10, { merge: { ...card(10).merge, methods: ["squash"] } })),
+     );
++    const toast = vi.fn();
++    window.addEventListener("omnigent:toast", toast);
+     renderCards([{ url: url(10) }]);
+     fireEvent.click(await screen.findByRole("button", { name: "Merge" }));
+     fireEvent.click(screen.getByRole("button", { name: "Squash into main" }));
+     expect((await screen.findByRole("alert")).textContent).toBe(
+       "Not merged: CI is still running: 5 of 6 checks passed, 1 to go.",
+     );
++    window.removeEventListener("omnigent:toast", toast);
++    // The panel keeps the reason on screen, so nothing says it twice.
++    expect(toast).not.toHaveBeenCalled();
+     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+     expect((screen.getByRole("button", { name: "Merge" }) as HTMLButtonElement).disabled).toBe(
+       true,
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 1524d0b1fdf7f6c2864331964f43ce2cba04eb22..f60322be7f65faf549c1fb149becc77f581d3e11 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -65,7 +65,7 @@ import {
+   useQuery,
+   useQueryClient,
+ } from "@tanstack/react-query";
+-import { useEffect, useId, useMemo, useState } from "react";
++import { useEffect, useId, useMemo, useRef, useState } from "react";
+ import remarkBreaks from "remark-breaks";
+ import { defaultRemarkPlugins } from "streamdown";
+ import { MessageResponse } from "@/components/ai-elements/message";
+@@ -98,6 +98,7 @@ import {
+   aeMergeLabel,
+   aeReadyDetail,
+   aeReadyToMerge,
++  AE_PR_POLL_MS,
+   type AeMergeMethod,
+   type AeMergeResult,
+   type AePrCard,
+@@ -127,9 +128,6 @@ const AE_PR_BODY_REMARK_PLUGINS = [...Object.values(defaultRemarkPlugins), remar
+ const AE_PR_BODY_CLASS =
+   "[&_:is(h1,h2,h3,h4)]:mt-3 [&_:is(h1,h2,h3,h4)]:mb-1 [&_:is(h1,h2)]:text-base [&_:is(h3,h4)]:text-sm";
+ 
+-/** How often an open card re-reads (the server caches GitHub for a minute). */
+-export const AE_PR_POLL_MS = 30_000;
+-
+ /** Each tone has its own icon shape, so color is never the only signal. */
+ type Tone = "ok" | "wait" | "warn" | "muted" | "err";
+ 
+@@ -382,8 +380,8 @@ export function ConfirmMerge({
+   sessionId?: string;
+   onCancel: () => void;
+   onMerged: (result: AeMergeResult) => void;
+-  /** A refusal whose fresh card may take this confirm, and its reason, off the screen. */
+-  onRefused?: (error: AePrError) => void;
++  /** Every refusal; `shown` is false once this confirm, which would say why, is gone. */
++  onRefused?: (error: Error, shown: boolean) => void;
+ }) {
+   const queryClient = useQueryClient();
+   const methods = card.merge.methods;
+@@ -393,6 +391,13 @@ export function ConfirmMerge({
+       ? recommended
+       : (card.merge.default_method ?? methods[0]),
+   );
++  const shown = useRef(true);
++  useEffect(() => {
++    shown.current = true;
++    return () => {
++      shown.current = false;
++    };
++  }, []);
+   const merge = useMutation({
+     // Kept for the page's life: the chat's fold leaves a card merged here unfolded.
+     mutationKey: ["ae-pr-merge", card.repo, card.number],
+@@ -403,9 +408,9 @@ export function ConfirmMerge({
+       void queryClient.invalidateQueries({ queryKey: ["ae-pr", card.repo, card.number] });
+     },
+     onError: (error) => {
++      onRefused?.(error, shown.current);
+       // A refused merge (gate shut, head moved) carries the fresh card.
+       if (error instanceof AePrError && error.card) {
+-        onRefused?.(error);
+         queryClient.setQueryData(["ae-pr", card.repo, card.number], error.card);
+       }
+     },
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index ed19b0c45260c64d2d232b7f16a30a3a7736e256..b074d8f1c0440706a802c7afbf8901259b8eae9c 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -673,6 +673,34 @@ describe("AeLookApprove: the owner's own Merge", () => {
+     ).toEqual(["card2"]);
+   });
+ 
++  it("says why a merge was refused in a toast when the card went first", async () => {
++    const merge = held();
++    ownRoutes(prCard());
++    const rest = mocks.fetch.getMockImplementation()!;
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
++      url === `${PR_URL}/merge` ? merge.answer() : rest(url, init),
++    );
++    const toasts = hearToasts();
++    try {
++      const view = renderApprove("sess1", false, { ownPress: "justfile" });
++      const own = screen.getByTestId("ae-q-look-own-merge");
++      await waitFor(() => expect(own).toBeEnabled());
++      fireEvent.click(own);
++      fireEvent.click(screen.getByRole("button", { name: "Squash into main" }));
++      await waitFor(() => expect(calls(`${PR_URL}/merge`)).toHaveLength(1));
++      view.unmount();
++      const message = "GitHub did not merge: the base branch was modified.";
++      merge.release(json(409, { error: { code: "merge_refused", message } }));
++      await waitFor(() =>
++        expect(toasts.seen).toEqual([
++          `#42 was not merged. ${message} Look at the pull request, then press Merge again.`,
++        ]),
++      );
++    } finally {
++      toasts.stop();
++    }
++  });
++
+   it.each([
+     ["in a toast when new commits close the confirm", "e".repeat(40), true],
+     ["in the confirm, with no toast, when it stays", SHA, false],
+@@ -967,7 +995,26 @@ describe("AeLookApprove: a press never looks dead", () => {
+     expect(await screen.findByTestId("ae-q-look-merge")).toBeEnabled();
+     const approve = screen.getByTestId("ae-q-look-approve");
+     expect(approve.textContent).toBe("Approved");
+-    expect(approve).toBeDisabled();
++    // The card is still open, so the button can close it.
++    expect(approve).toBeEnabled();
++    expect(approve.title).toBe("Your approval is recorded. Press to close this card.");
++    fireEvent.click(approve);
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-approve")).toBeDisabled());
++    expect(calls("/v1/ae/cards/card1/approve-look", "POST")).toHaveLength(1);
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approved");
++  });
++
++  it("names the button a merged pull request's card closes with", async () => {
++    const gate = { mode: "ask", ask_reason: "mode", owner_yes: false, head: SHA };
++    routes({ gate: json(200, { ...gate, look_approved: true }) });
++    withPull(() => ({ state: "merged", draft: false }));
++    renderApprove("sess1");
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-look-help").textContent).toBe(
++        "This pull request is already merged, so it needs no yes. Press Approved to close this card.",
++      ),
++    );
++    expect(screen.getByTestId("ae-q-look-approve")).toBeEnabled();
+   });
+ 
+   it("lets a card settled elsewhere go, and says why", async () => {
+@@ -1017,4 +1064,232 @@ describe("AeLookApprove: a press never looks dead", () => {
+     );
+     expect(screen.getByTestId("ae-q-look-approve")).toBeEnabled();
+   });
++
++  const LATE = "The server has not answered for a minute";
++  /** Press, and let the minute the card waits for an answer pass. */
++  async function pressUnanswered(button: HTMLElement) {
++    vi.useFakeTimers();
++    try {
++      fireEvent.click(button);
++      await act(() => vi.advanceTimersByTimeAsync(60_000));
++    } finally {
++      vi.useRealTimers();
++    }
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toContain(LATE);
++  }
++  const YES = { sha: SHA, at: 1_765_500_000, covers_look: true };
++  const show = (client: QueryClient, over: object = {}, props: object = {}) => (
++    <QueryClientProvider client={client}>
++      <AeLookApprove
++        cardId="card1"
++        binding={{ ...BOUND, ...over }}
++        sessionId="sess1"
++        pictures
++        {...props}
++      />
++    </QueryClientProvider>
++  );
++  const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
++
++  it("ignores a yes answered after the card gave up on it and the owner took it back", async () => {
++    const post = held();
++    routes({ post: post.answer });
++    const client = newClient();
++    client.setQueryData(AE_WAITING_QUERY_KEY, listed());
++    const onAnswered = vi.fn();
++    render(show(client, {}, { onAnswered }));
++    await pressUnanswered(await screen.findByTestId("ae-q-look-merge"));
++    fireEvent.click(screen.getByTestId("ae-q-look-take-back"));
++    await waitFor(() => expect(screen.queryByTestId("ae-q-look-take-back")).toBeNull());
++    post.release(json(200, YES));
++    await act(tick);
++    await act(tick);
++    expect(onAnswered).not.toHaveBeenCalled();
++    const list = client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++    expect(list.items.map((i) => i.merging ?? false)).toEqual([false, false]);
++    expect(screen.queryByTestId("ae-q-look-armed")).toBeNull();
++  });
++
++  it("forgets a lost answer and its sentence for good once the card shows another head", async () => {
++    const OTHER = "e".repeat(40);
++    routes({ post: held().answer });
++    const client = newClient();
++    const view = render(show(client));
++    await pressUnanswered(await screen.findByTestId("ae-q-look-merge"));
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++    const showsNothingAt = async (sha: string) => {
++      view.rerender(show(client, { sha }));
++      await act(tick);
++      expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++      expect(screen.queryByTestId("ae-q-look-take-back")).toBeNull();
++    };
++    await showsNothingAt(OTHER);
++    await showsNothingAt(SHA);
++  });
++
++  it("follows a moved head's refusal to the new head, and not back", async () => {
++    const OTHER = "e".repeat(40);
++    routes({ post: refusal("moved", { code: "merge_head_moved", head: OTHER }) });
++    const client = newClient();
++    const view = render(show(client));
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-error");
++    view.rerender(show(client, { sha: OTHER }));
++    await act(tick);
++    expect(screen.getByTestId("ae-q-look-error").textContent).toMatch(/^It moved to eeeeeee/);
++    view.rerender(show(client));
++    await act(tick);
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++  });
++
++  it("says so when new commits overtake a press, and keeps the guard until its answer", async () => {
++    const post = held();
++    routes({ post: post.answer });
++    const client = newClient();
++    const view = render(show(client));
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    view.rerender(show(client, { sha: "e".repeat(40) }));
++    await act(tick);
++    expect(screen.getByTestId("ae-q-look-approve")).toBeDisabled();
++    post.release(refusal("Refused for the old commit."));
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-approve")).toBeEnabled());
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++    expect(toasts.seen).toEqual([
++      "New commits arrived while your press was on its way, so it does not count for them. Look again, then press again.",
++    ]);
++  });
++
++  it("never shows one card's refusal on another card or another pull request", async () => {
++    routes({ post: refusal("Refused here.") });
++    const client = newClient();
++    const view = render(show(client));
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-error");
++    view.rerender(show(client, {}, { cardId: "card2" }));
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++    view.rerender(show(client));
++    expect(screen.getByTestId("ae-q-look-error").textContent).toBe("Refused here.");
++    view.rerender(show(client, { number: 43 }));
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++  });
++
++  it("puts the yes back on when a draft was read once and the next read fails", async () => {
++    let card: object | null = { state: "open", draft: true };
++    routes();
++    withPull(() => card);
++    const { client } = renderApprove("sess1");
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    await waitFor(() => expect(merge).toBeDisabled());
++    card = null;
++    await client.refetchQueries({ queryKey: ["ae-pr"] });
++    await waitFor(() => expect(merge).toBeEnabled());
++    expect(screen.getByTestId("ae-q-look-help").textContent).not.toBe(DRAFT_HELP);
++  });
++
++  it.each([
++    [
++      "closed pull request's",
++      "acme/widgets#42 is not open; nothing was recorded.",
++      { state: "closed", draft: false },
++    ],
++    ["draft's", DRAFT_REFUSAL, { state: "open", draft: true }],
++  ])("ends a %s refusal once its cause ends, and never brings it back", async (_name, why, bad) => {
++    let card: object = { state: "open", draft: false };
++    routes({ post: refusal(why) });
++    withPull(() => card);
++    const { client } = renderApprove("sess1");
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    await waitFor(() => expect(calls(PR_READ_URL)).toHaveLength(1));
++    const reread = async (next: object) => {
++      card = next;
++      await act(tick);
++      await act(() => client.refetchQueries({ queryKey: ["ae-pr"] }));
++    };
++    card = bad;
++    fireEvent.click(merge);
++    await screen.findByTestId("ae-q-look-error");
++    await waitFor(() => expect(merge).toBeDisabled());
++    expect(screen.getByTestId("ae-q-look-error").textContent).toBe(why);
++    await reread({ state: "open", draft: false });
++    await waitFor(() => expect(screen.queryByTestId("ae-q-look-error")).toBeNull());
++    await reread(bad);
++    await waitFor(() => expect(merge).toBeDisabled());
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++  });
++
++  it("keeps the sentence of a Take it back that got no answer, whatever the earlier yes says", async () => {
++    // The gate's read may still be its cache from before the press, so it settles nothing yet.
++    const gate = { mode: "ask", ask_reason: "mode", owner_yes: false, head: SHA };
++    let yes = false;
++    routes({
++      gate: () => Promise.resolve(json(200, { ...gate, owner_yes: yes })),
++      del: held().answer,
++    });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-armed");
++    yes = true;
++    await pressUnanswered(screen.getByTestId("ae-q-look-take-back"));
++    await act(tick);
++    expect(screen.getByTestId("ae-q-look-error").textContent).toContain(LATE);
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeEnabled();
++  });
++
++  it("ends a lost answer's sentence once a later read reports the yes", async () => {
++    let yes = false;
++    routes({
++      gate: () =>
++        Promise.resolve(json(200, { mode: "ask", ask_reason: "mode", owner_yes: yes, head: SHA })),
++      post: () => Promise.reject(new TypeError("Failed to fetch")),
++    });
++    const { client } = renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toBe(
++      "We could not confirm the yes. Take it back to be sure.",
++    );
++    yes = true;
++    await act(tick);
++    await act(() => client.refetchQueries({ queryKey: ["ae-look-gate"] }));
++    await screen.findByTestId("ae-q-look-armed");
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++  });
++
++  it("clears the refusal when a second press succeeds", async () => {
++    routes({ post: refusal("Refused once.") });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-error");
++    routes();
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-merge")).toBeEnabled());
++    fireEvent.click(screen.getByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-armed");
++    expect(screen.queryByTestId("ae-q-look-error")).toBeNull();
++  });
++
++  it.each([
++    ["Approve only", "ae-q-look-approve", "Saving your approval...", "POST"],
++    ["Take it back", "ae-q-look-take-back", "Taking your yes back...", "DELETE"],
++  ])("says %s is on its way and sends it once", async (_name, button, words, method) => {
++    const answer = held();
++    const take = method === "DELETE";
++    routes(take ? { del: answer.answer } : { approve: answer.answer });
++    const client = newClient();
++    const view = render(show(client));
++    await screen.findByTestId("ae-q-look-merge");
++    if (take) {
++      fireEvent.click(screen.getByTestId("ae-q-look-merge"));
++      await screen.findByTestId("ae-q-look-armed");
++    }
++    fireEvent.click(screen.getByTestId(button));
++    expect((await screen.findByTestId("ae-q-look-pending")).textContent).toBe(words);
++    view.unmount();
++    render(show(client));
++    expect(screen.getByTestId("ae-q-look-pending").textContent).toBe(words);
++    expect(screen.getByTestId(button)).toBeDisabled();
++    fireEvent.click(screen.getByTestId(button));
++    answer.release(json(200, {}));
++    await waitFor(() => expect(screen.queryByTestId("ae-q-look-pending")).toBeNull());
++    const url = take ? YES_URL : "/v1/ae/cards/card1/approve-look";
++    expect(calls(url, method)).toHaveLength(1);
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index e441331cbd67393a5849a2f5f2fc348700ec1cc5..ff722f6b8c716c536cd470b38c60bbed838f0785 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -1,8 +1,10 @@
+-import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect } from "react";
++import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { GitMergeIcon, GitPullRequestIcon } from "lucide-react";
+ import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+ import {
+   AE_LOOK_APPROVE_ONLY,
++  AE_LOOK_APPROVED_TITLE,
+   AE_LOOK_MERGE_HELP,
+   AE_LOOK_MERGE_LABEL,
+   AE_LOOK_STALLED_TEXT,
+@@ -26,16 +28,18 @@ import { aeClock } from "@/lib/aeProgress";
+ import {
+   AE_LOOK_PENDING_TEXT,
+   type AeLookAct,
+-  type AeLookPress,
+-  aeLookRefusalText,
++  type AeLookTaken,
++  aeDropLookRefusal,
++  aeLookRefusalOver,
++  aeLookScope,
+   aeRunLookPress,
+   useAeLookPress,
+ } from "@/lib/aeProgressLookPress";
+-import { fetchAePrCard } from "@/lib/aePrs";
++import { type AeBranchUpdate, aeBranchUpdatePending } from "@/lib/aeActionDock";
++import { AE_PR_POLL_MS, type AePrCard, fetchAePrCard } from "@/lib/aePrs";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+ import { aeLookMovedText } from "@/lib/aeLookHead";
+-import { AE_PR_POLL_MS } from "@/components/AePrCards";
+ 
+ /** Past the gate read's 30 s server cache, with a margin. */
+ const GATE_SETTLE_MS = 35_000;
+@@ -95,11 +99,10 @@ export function AeLookApprove({
+   // Each button names the commit it acts on once that is not the pictured one.
+   const at = moved ? ` (${aeLookShortSha(binding)})` : "";
+   const client = useQueryClient();
+-  const press = useAeLookPress(cardId);
+-  const { unsure, actedAt } = press;
++  const press = useAeLookPress(cardId, aeLookScope(binding));
++  const { unsure, actedAt, done, yes: localYes } = press;
+   const busy = press.act !== null;
+-  const done = press.doneSha === binding.sha;
+-  const localYes = press.yes?.sha === binding.sha ? press.yes : null;
++  const pullKey = ["ae-pr", binding.repo, binding.number] as const;
+   const gate = useQuery({
+     queryKey: gateKey(binding),
+     queryFn: () => fetchAeLookGate(binding),
+@@ -108,49 +111,55 @@ export function AeLookApprove({
+     staleTime: 30_000,
+   });
+ 
+-  const run = (act: AeLookAct, work: () => Promise<Partial<AeLookPress>>) =>
+-    void aeRunLookPress(client, { cardId, sha: binding.sha, act }, work, (refused) => {
++  const run = (act: AeLookAct, work: () => Promise<AeLookTaken>) =>
++    void aeRunLookPress(client, { cardId, binding, act }, work, (refused) => {
+       void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+       void client.invalidateQueries({ queryKey: gateKey(binding) });
+       // The step on this card reads the yes too.
+       if (sessionId) void client.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
+-      // The page's own read may be older than what the server just refused on.
++      // The page's own read, even one on its way, may be older than what the server refused on.
+       if (refused && act === "yes")
+-        fetchAePrCard(binding.repo, binding.number, true).then(
+-          (card) => client.setQueryData(["ae-pr", binding.repo, binding.number], card),
+-          () => {},
+-        );
++        client
++          .cancelQueries({ queryKey: pullKey })
++          .then(() =>
++            client.fetchQuery({
++              queryKey: pullKey,
++              queryFn: () => fetchAePrCard(binding.repo, binding.number, true),
++            }),
++          )
++          .catch(() => {});
+     });
+   const approve = () => {
+     if (done || answered) return;
+     run("approve", async () => {
+       await approveAeLook(cardId, binding.sha);
+-      onAnswered?.();
+-      return { doneSha: binding.sha };
++      return { changed: { done: true }, onTaken: onAnswered };
+     });
+   };
+   const merge = () => {
+     if (!sessionId) return;
+     run("yes", async () => {
+       const yes = await sayAeMergeYes(binding, binding.sha, sessionId, true);
+-      onAnswered?.();
+-      try {
+-        aeMarkMerging(
+-          client,
+-          { url: aeLookPrUrl(binding), repo: binding.repo, number: binding.number },
+-          yes,
+-          sessionId,
+-        );
+-      } catch {
+-        // Only the early guess is lost: the refetch after this call takes the card away.
+-      }
+-      return { yes: { at: yes.at, look: yes.coversLook, sha: binding.sha } };
++      const onTaken = () => {
++        onAnswered?.();
++        try {
++          aeMarkMerging(
++            client,
++            { url: aeLookPrUrl(binding), repo: binding.repo, number: binding.number },
++            yes,
++            sessionId,
++          );
++        } catch {
++          // Only the early guess is lost: the refetch after this call takes the card away.
++        }
++      };
++      return { changed: { yes: { at: yes.at, look: yes.coversLook } }, onTaken };
+     });
+   };
+   const takeBack = () =>
+     run("take", async () => {
+       await takeBackAeMergeYes(binding);
+-      return { yes: null, unsure: false };
++      return { changed: { yes: null, unsure: false } };
+     });
+ 
+   const read = gate.data;
+@@ -179,20 +188,44 @@ export function AeLookApprove({
+     aeLookFullSha(binding) &&
+     read?.askMode === true;
+   // A yes on a draft or a pull request that is not open is refused, so the card does not offer it.
+-  const pull = useQuery({
+-    queryKey: ["ae-pr", binding.repo, binding.number],
+-    queryFn: () => fetchAePrCard(binding.repo, binding.number),
+-    enabled: offer,
+-    refetchInterval: AE_PR_POLL_MS,
+-    retry: false,
+-  });
+-  const blocked = offer ? aeLookBlocked(pull.data) : null;
+-  const failure = aeLookRefusalText(
+-    press.failure,
+-    binding.sha,
+-    { draft: pull.data?.draft, readAt: pull.dataUpdatedAt },
+-    yes !== null || readNoYes,
+-  );
++  // A list, so a card that does not offer it watches nothing: the dock leaves the polling to any
++  // other watcher of this read, and so this one also keeps the dock's pace after Update branch.
++  const updating = (head: string | null) =>
++    aeBranchUpdatePending(
++      client.getQueryData<AeBranchUpdate>(["ae-pr-branch-update", binding.repo, binding.number]),
++      head,
++      Date.now(),
++    );
++  const pull = useQueries({
++    queries: (offer ? [pullKey] : []).map((queryKey) => ({
++      queryKey,
++      queryFn: () =>
++        fetchAePrCard(
++          binding.repo,
++          binding.number,
++          updating(client.getQueryData<AePrCard>(queryKey)?.head_sha ?? null),
++        ),
++      refetchInterval: (query: { state: { data?: AePrCard } }) =>
++        updating(query.state.data?.head_sha ?? null) ? 2_000 : AE_PR_POLL_MS,
++      retry: false,
++    })),
++  }).at(0);
++  // A read that fails leaves the yes on, whatever an older one said: the server checks again.
++  const blocked = pull && !pull.isError ? aeLookBlocked(pull.data, lookOk) : null;
++  // A yes read soon after Take it back may be the gate's cache from before it.
++  const yesKnown = readNoYes || (readYes && (settled || press.failure?.lost === "yes"));
++  const over =
++    press.failure !== null &&
++    aeLookRefusalOver(
++      press.failure,
++      { card: pull?.data, readAt: pull?.dataUpdatedAt ?? 0 },
++      yesKnown,
++    );
++  const failure = over ? null : press.failure;
++  const overAt = over ? press.failure!.at : null;
++  useEffect(() => {
++    if (overAt !== null) aeDropLookRefusal(client, cardId, overAt);
++  }, [client, cardId, overAt]);
+   const armedText =
+     yes !== null
+       ? aeLookArmedText(binding, yes.at === null ? null : aeClock(yes.at), lookOk)
+@@ -229,7 +262,8 @@ export function AeLookApprove({
+   const approveButton = (
+     <button
+       type="button"
+-      disabled={busy || lookOk || answered}
++      disabled={busy || done || answered}
++      title={lookOk && !done && !answered ? AE_LOOK_APPROVED_TITLE : undefined}
+       className={cn(AE_BTN, offer || yes !== null ? AE_BTN_OTHER : AE_BTN_MAIN)}
+       onClick={approve}
+       aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
+@@ -335,7 +369,7 @@ export function AeLookApprove({
+           className="mt-1 text-[12.5px] text-red-600 dark:text-red-400"
+           data-testid="ae-q-look-error"
+         >
+-          {failure}
++          {failure.text}
+         </p>
+       )}
+     </div>
+diff --git a/web/src/components/aeProgress/AeLookOwnMerge.tsx b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+index 0e908da38ba216e15000d9c6becbc61c35ff2116..cc7ca13cbb9ee6bcb4e5b1de52c4e0ac7961a22c 100644
+--- a/web/src/components/aeProgress/AeLookOwnMerge.tsx
++++ b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+@@ -1,7 +1,7 @@
+ import { useState } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { GitMergeIcon } from "lucide-react";
+-import { AE_PR_POLL_MS, ConfirmMerge } from "@/components/AePrCards";
++import { ConfirmMerge } from "@/components/AePrCards";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+ import {
+   AE_LOOK_OWN_MERGE_MOVED,
+@@ -11,7 +11,7 @@ import {
+   type AeLookBinding,
+ } from "@/lib/aeLookApprove";
+ import { aeShowMergeRefused } from "@/lib/aeProgressMergeRefusal";
+-import { fetchAePrCard } from "@/lib/aePrs";
++import { AE_PR_POLL_MS, fetchAePrCard } from "@/lib/aePrs";
+ import { aeDropSettled } from "@/lib/aeServerQueue";
+ import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+@@ -74,9 +74,11 @@ export function AeLookOwnMerge({
+           updateWaiting={false}
+           sessionId={sessionId ?? undefined}
+           onCancel={() => setConfirming(false)}
+-          onRefused={(error) =>
++          onRefused={(error, shown) =>
+             aeShowMergeRefused(
+               error,
++              shown,
++              binding.number,
+               (fresh) =>
+                 fresh.state === "open" &&
+                 fresh.merge.allowed &&
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index 117716a9f8305c4c33b86c26645666626763b32a..a3e7cbae8459dbb30e32d96fb46dde0f26845943 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -4,7 +4,6 @@
+ 
+ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+-import { AE_PR_POLL_MS } from "@/components/AePrCards";
+ import { useAeCompactSuggestion } from "@/hooks/useAeCompactSuggestion";
+ import { useAeLimitGate } from "@/hooks/useAeLimitGate";
+ import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+@@ -31,7 +30,7 @@ import {
+   aeDockTrackedPrs,
+ } from "@/lib/aeActionDock";
+ import { type AePrDeploy, aePrDeployQuery } from "@/lib/aePrDeploy";
+-import { type AePrCard, fetchAePrCard } from "@/lib/aePrs";
++import { AE_PR_POLL_MS, type AePrCard, fetchAePrCard } from "@/lib/aePrs";
+ import { aeFamilyPrompts } from "@/lib/aeFamilyPrompts";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+ import { useChatStore } from "@/store/chatStore";
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index 706802da4275a924a4dc524586320d174e56fb87..bfc2018cd5e128307f5b2292411bfb310fb7cd4e 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -75,12 +75,19 @@ export async function approveAeLook(cardId: string, sha: string): Promise<void>
+ export const AE_LOOK_SETTLED_TEXT =
+   "This card was already answered or closed, so nothing was sent and it leaves your list.";
+ 
+-/** Why the server would refuse a yes on this pull request, or null when it can take one (or is not read). */
++/** On a card still open while the look is already recorded: a press closes it. */
++export const AE_LOOK_APPROVED_TITLE = "Your approval is recorded. Press to close this card.";
++
++/**
++ * Why the server would refuse a yes on this pull request, or null when it can take one (or is
++ * not read). `approved` is what the button beside it reads.
++ */
+ export function aeLookBlocked(
+   card: Partial<Pick<AePrCard, "state" | "draft">> | undefined,
++  approved = false,
+ ): string | null {
+   if (card?.state === "merged")
+-    return "This pull request is already merged, so it needs no yes. Press Approve only to close this card.";
++    return `This pull request is already merged, so it needs no yes. Press ${approved ? "Approved" : AE_LOOK_APPROVE_ONLY} to close this card.`;
+   if (card?.state === "closed")
+     return "This pull request is closed, so it cannot take your yes. Reopen it on GitHub, then press again.";
+   if (card?.draft === true)
+diff --git a/web/src/lib/aeProgressLookPress.ts b/web/src/lib/aeProgressLookPress.ts
+index 34a44957611370d9826c7345d8aef3dcb69d60db..d3c443bd1d7fd58cb13dcb1f92356fc3d5412a73 100644
+--- a/web/src/lib/aeProgressLookPress.ts
++++ b/web/src/lib/aeProgressLookPress.ts
+@@ -2,10 +2,13 @@
+ // answered. Kept per card in the query cache, so the sentence of a refusal outlives a card that
+ // is drawn again, and a card drawn again never sends the same press twice.
+ 
+-import { type QueryClient, useQuery } from "@tanstack/react-query";
++import { useEffect } from "react";
++import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { showToast } from "@/components/ui/toast";
++import type { AeLookBinding } from "@/lib/aeLookApprove";
+ import { AeHeadMovedError, aeLookPressAgainText } from "@/lib/aeLookHead";
+ import { AeMergeYesError } from "@/lib/aeMergeForMe";
++import type { AePrCard } from "@/lib/aePrs";
+ import { AeActRefused, aeDropSettled } from "@/lib/aeServerQueue";
+ import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+@@ -14,39 +17,53 @@ export type AeLookAct = "yes" | "approve" | "take";
+ 
+ export interface AeLookRefusal {
+   text: string;
+-  /** The heads it speaks about: the one pressed, and the one the server said it moved to. */
+-  heads: string[];
+-  /** Refused because the pull request is a draft, so it ends with the draft. */
+-  draft: boolean;
+-  /** The answer was lost, so it ends once a read says whether the yes is stored. */
+-  unsure: boolean;
++  /** The question the server said the head moved to: the sentence follows the card there. */
++  movedTo: string | null;
++  /** What the pull request was, when that is the reason: the refusal ends with it. */
++  cause: "draft" | "not open" | null;
++  /** The press on the yes whose answer was lost: a read that settles the yes ends it. */
++  lost: "yes" | "take" | null;
+   at: number;
+ }
+ 
+ export interface AeLookPress {
+-  /** The press the server has not answered yet. */
++  /** The question the outcomes below are about (`aeLookScope`); they never outlive it. */
++  scope: string | null;
++  /** The press the server has not answered yet; it guards the card whatever the scope. */
+   act: AeLookAct | null;
+   /** The last answer, when it was a refusal; a new press keeps it until its own answer. */
+   failure: AeLookRefusal | null;
+   /** The yes this card's own press stored, from the server's answer. */
+-  yes: { at: number; look: boolean; sha: string } | null;
+-  /** The head an Approve given here was saved for. */
+-  doneSha: string | null;
++  yes: { at: number; look: boolean } | null;
++  /** An Approve given here was saved. */
++  done: boolean;
+   /** A press whose answer was lost: a yes may be stored, so Take it back stays. */
+   unsure: boolean;
+   /** When the last call ended: a gate read from before it says nothing about the yes now. */
+   actedAt: number;
+ }
+ 
++/** What a press changes once the server took it, and what to do then. */
++export interface AeLookTaken {
++  changed: Partial<Pick<AeLookPress, "yes" | "done" | "unsure">>;
++  /** Runs only when the answer came in time and the card still asks the same question. */
++  onTaken?: () => void;
++}
++
+ const IDLE: AeLookPress = {
++  scope: null,
+   act: null,
+   failure: null,
+   yes: null,
+-  doneSha: null,
++  done: false,
+   unsure: false,
+   actedAt: 0,
+ };
+ 
++/** The question a press answers: one pull request at one head. */
++export const aeLookScope = (b: Pick<AeLookBinding, "repo" | "number" | "sha">) =>
++  `${b.repo}#${b.number}@${b.sha}`.toLowerCase();
++
+ /** The line a card shows while a press is on its way. */
+ export const AE_LOOK_PENDING_TEXT: Record<AeLookAct, string> = {
+   yes: "Sending your yes...",
+@@ -58,44 +75,64 @@ export const AE_LOOK_PENDING_TEXT: Record<AeLookAct, string> = {
+ export const AE_LOOK_PRESS_TIMEOUT_MS = 60_000;
+ export const AE_LOOK_NO_ANSWER =
+   "The server has not answered for a minute, so this press may or may not have been saved. Reload the page to see, then press again if it was not.";
++/** The card moved to new commits before the answer to a press on the old ones came. */
++export const AE_LOOK_OVERTAKEN =
++  "New commits arrived while your press was on its way, so it does not count for them. Look again, then press again.";
+ 
+ /** A refusal toast stays up this long: the card that would show the sentence is gone. */
+ export const AE_REFUSAL_TOAST_MS = 20_000;
+ 
+ const pressKey = (cardId: string) => ["ae-look-press", cardId] as const;
+ 
+-/** This card's press state, followed. */
+-export function useAeLookPress(cardId: string): AeLookPress {
+-  return (
+-    useQuery({
+-      queryKey: pressKey(cardId),
+-      queryFn: () => IDLE,
+-      enabled: false,
+-      staleTime: Infinity,
+-      gcTime: Infinity,
+-    }).data ?? IDLE
+-  );
++/** `was` for the question `scope`: outcomes about another one go, the press in flight stays. */
++function forScope(was: AeLookPress, scope: string): AeLookPress {
++  if (was.scope === scope) return was;
++  const failure = was.failure?.movedTo === scope ? { ...was.failure, movedTo: null } : null;
++  return { ...IDLE, scope, act: was.act, failure };
++}
++
++/** This card's press state for the question it shows now, followed. */
++export function useAeLookPress(cardId: string, scope: string): AeLookPress {
++  const client = useQueryClient();
++  const stored = useQuery({
++    queryKey: pressKey(cardId),
++    queryFn: () => IDLE,
++    enabled: false,
++    staleTime: Infinity,
++    gcTime: Infinity,
++  }).data;
++  // Dropped from the store, not only hidden: a push back to an old head revives nothing.
++  useEffect(() => {
++    client.setQueryData<AeLookPress>(pressKey(cardId), (was) => was && forScope(was, scope));
++  }, [client, cardId, scope]);
++  return forScope(stored ?? IDLE, scope);
+ }
+ 
+ /**
+- * The refusal to show for head `sha`, or null once its cause ended: the head changed, a later
+- * read says the pull request is no draft, or (`yesKnown`) a read settled a lost answer.
++ * True once a read newer than the refusal shows its cause ended: the draft is ready, the pull
++ * request is open again, or (`yesKnown`) the gate settled an answer that was lost.
+  */
+-export function aeLookRefusalText(
+-  failure: AeLookRefusal | null,
+-  sha: string,
+-  pull: { draft?: boolean; readAt: number },
++export function aeLookRefusalOver(
++  failure: AeLookRefusal,
++  pull: { card?: Partial<Pick<AePrCard, "state" | "draft">>; readAt: number },
+   yesKnown: boolean,
+-): string | null {
+-  if (!failure || !failure.heads.includes(sha.toLowerCase())) return null;
+-  if (failure.draft && pull.draft === false && pull.readAt > failure.at) return null;
+-  if (failure.unsure && yesKnown) return null;
+-  return failure.text;
++): boolean {
++  if (failure.lost) return yesKnown;
++  if (pull.readAt <= failure.at) return false;
++  if (failure.cause === "draft") return pull.card?.draft === false;
++  return failure.cause === "not open" && pull.card?.state === "open";
++}
++
++/** Delete a refusal whose cause ended, unless a later press left another. */
++export function aeDropLookRefusal(client: QueryClient, cardId: string, at: number): void {
++  client.setQueryData<AeLookPress>(pressKey(cardId), (was) =>
++    was?.failure?.at === at ? { ...was, failure: null } : was,
++  );
+ }
+ 
+ class NoAnswerError extends Error {}
+ 
+-function answerInTime(work: Promise<Partial<AeLookPress>>): Promise<Partial<AeLookPress>> {
++function answerInTime<T>(work: Promise<T>): Promise<T> {
+   let timer: ReturnType<typeof setTimeout> | undefined;
+   const late = new Promise<never>((_, reject) => {
+     timer = setTimeout(
+@@ -106,55 +143,72 @@ function answerInTime(work: Promise<Partial<AeLookPress>>): Promise<Partial<AeLo
+   return Promise.race([work, late]).finally(() => clearTimeout(timer));
+ }
+ 
++function refusalOf(error: unknown, act: AeLookAct, binding: AeLookBinding): AeLookRefusal {
++  const moved = error instanceof AeHeadMovedError ? error : null;
++  const text = moved
++    ? aeLookPressAgainText(moved.head)
++    : error instanceof Error
++      ? error.message
++      : String(error);
++  const lost = (error instanceof AeMergeYesError && error.unsure) || error instanceof NoAnswerError;
++  return {
++    text,
++    movedTo: moved?.head ? aeLookScope({ ...binding, sha: moved.head }) : null,
++    // The server's sentence is the only thing that names these causes.
++    cause: /\bstill a draft\b/i.test(text)
++      ? "draft"
++      : /\bis not open\b/i.test(text)
++        ? "not open"
++        : null,
++    lost: lost && act !== "approve" ? act : null,
++    at: Date.now(),
++  };
++}
++
+ /**
+- * Send one press for a card at head `sha`; a press while another is on its way does nothing.
+- * `work` resolves to what the server's yes changed. A refusal is kept for the card, and also
+- * shown as a toast when no card is drawn to show it. `onEnd` runs after either answer.
++ * Send one press for a card; a press while another is on its way does nothing. `work` only
++ * talks to the server: an answer that comes after the press was given up changes nothing here.
++ * A refusal is kept for the card, and also shown as a toast when no card is drawn to show it.
++ * `onEnd` runs after either answer.
+  */
+ export async function aeRunLookPress(
+   client: QueryClient,
+-  press: { cardId: string; sha: string; act: AeLookAct },
+-  work: () => Promise<Partial<AeLookPress>>,
++  press: { cardId: string; binding: AeLookBinding; act: AeLookAct },
++  work: () => Promise<AeLookTaken>,
+   onEnd: (refused: boolean) => void,
+ ): Promise<void> {
+   const key = pressKey(press.cardId);
+-  const patch = (over: Partial<AeLookPress>) =>
+-    client.setQueryData<AeLookPress>(key, (was) => ({ ...(was ?? IDLE), ...over }));
+-  if (client.getQueryData<AeLookPress>(key)?.act) return;
+-  patch({ act: press.act });
++  const scope = aeLookScope(press.binding);
++  const read = () => client.getQueryData<AeLookPress>(key) ?? IDLE;
++  const store = (next: AeLookPress) => client.setQueryData<AeLookPress>(key, next);
++  if (read().act) return;
++  store({ ...forScope(read(), scope), act: press.act });
+   let refused = false;
+   try {
+-    const changed = await answerInTime(work());
+-    patch({ failure: null, ...changed, act: null, actedAt: Date.now() });
++    const { changed, onTaken } = await answerInTime(work());
++    const was = read();
++    if (was.scope === scope) {
++      store({ ...was, failure: null, ...changed, act: null, actedAt: Date.now() });
++      onTaken?.();
++    } else store({ ...was, act: null });
+   } catch (error: unknown) {
+     refused = true;
+-    const moved = error instanceof AeHeadMovedError ? error : null;
+-    const text = moved
+-      ? aeLookPressAgainText(moved.head)
+-      : error instanceof Error
+-        ? error.message
+-        : String(error);
+-    const now = Date.now();
+-    // A press on the yes with no answer may have been stored, so Take it back stays.
+-    const unsure =
+-      (error instanceof AeMergeYesError && error.unsure) ||
+-      (error instanceof NoAnswerError && press.act !== "approve");
+-    patch({
+-      act: null,
+-      actedAt: now,
+-      failure: {
+-        text,
+-        heads: [press.sha, moved?.head].flatMap((head) => (head ? [head.toLowerCase()] : [])),
+-        // The server's sentence is the only thing that names this cause.
+-        draft: /\bstill a draft\b/i.test(text),
+-        unsure,
+-        at: now,
+-      },
+-      ...(unsure ? { unsure } : {}),
+-    });
++    const failure = refusalOf(error, press.act, press.binding);
++    const was = read();
++    const kept = was.scope === scope || was.scope === failure.movedTo;
++    // Stored under the pressed question, then moved on to the one the card shows by now.
++    const said = { ...was, scope, failure, actedAt: failure.at, act: null };
++    store(
++      kept
++        ? forScope({ ...said, unsure: was.unsure || failure.lost !== null }, was.scope ?? scope)
++        : { ...was, act: null },
++    );
+     const settled = error instanceof AeActRefused && error.settled;
+     const drawn = (client.getQueryCache().find({ queryKey: key })?.getObserversCount() ?? 0) > 0;
+-    if (settled || !drawn) showToast(text, { duration: AE_REFUSAL_TOAST_MS });
++    if (settled || !drawn || !kept)
++      showToast(kept || settled ? failure.text : AE_LOOK_OVERTAKEN, {
++        duration: AE_REFUSAL_TOAST_MS,
++      });
+     if (settled) {
+       client.setQueryData<AeWaitingList>(
+         AE_WAITING_QUERY_KEY,
+diff --git a/web/src/lib/aeProgressMergeRefusal.test.ts b/web/src/lib/aeProgressMergeRefusal.test.ts
+index b97d3a27e3783c0da138e39b86fcfb91d350b0c1..07df35f7dc407e20ca2e403cc9a6fa98a79e8ced 100644
+--- a/web/src/lib/aeProgressMergeRefusal.test.ts
++++ b/web/src/lib/aeProgressMergeRefusal.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect, it } from "vitest";
+ import { aeMergeRefusalText } from "./aeProgressMergeRefusal";
+-import type { AePrCard } from "./aePrs";
++import { type AePrCard, AePrError } from "./aePrs";
+ 
+ const card = (over: object = {}) =>
+   ({
+@@ -12,6 +12,8 @@ const card = (over: object = {}) =>
+     ...over,
+   }) as AePrCard;
+ 
++const refused = (code: string, message: string) => new AePrError(409, { error: { code, message } });
++
+ describe("aeMergeRefusalText", () => {
+   it.each([
+     [
+@@ -41,13 +43,29 @@ describe("aeMergeRefusalText", () => {
+     ],
+     ["Already merged.", { state: "merged" }, "#42 is already merged, so this press did nothing."],
+   ])("says why and what to do next: %s", (why, over, text) => {
+-    expect(aeMergeRefusalText({ message: why, code: "merge_blocked" }, card(over))).toBe(text);
++    expect(aeMergeRefusalText(refused("merge_blocked", why), 42, card(over))).toBe(text);
+   });
+ 
+   it("adds no second step to a moved head's sentence", () => {
+     const message = "New commits arrived since the card was read; look again, then merge.";
+-    expect(aeMergeRefusalText({ message, code: "merge_head_moved" }, card())).toBe(
++    expect(aeMergeRefusalText(refused("merge_head_moved", message), 42, card())).toBe(
+       `#42 was not merged. ${message}`,
+     );
+   });
++
++  it("says what to do when the refusal carries no card", () => {
++    const error = refused("merge_refused", "GitHub did not merge: base branch was modified.");
++    expect(aeMergeRefusalText(error, 42, null)).toBe(
++      "#42 was not merged. GitHub did not merge: base branch was modified. Look at the pull request, then press Merge again.",
++    );
++  });
++
++  it.each([
++    ["a lost answer", new TypeError("Failed to fetch"), "Failed to fetch."],
++    ["a server failure", new AePrError(502, null), "Request failed (502)."],
++  ])("does not claim the merge failed on %s", (_name, error, why) => {
++    expect(aeMergeRefusalText(error, 42, null)).toBe(
++      `Your Merge of #42 got no clear answer: ${why} Check the pull request, then press Merge again if it is still open.`,
++    );
++  });
+ });
+diff --git a/web/src/lib/aeProgressMergeRefusal.ts b/web/src/lib/aeProgressMergeRefusal.ts
+index 586e8a462d24379bab05e713390a42f4299c346b..b498b4b64f6b46cf321751e0b6f0e4dd98f80c2e 100644
+--- a/web/src/lib/aeProgressMergeRefusal.ts
++++ b/web/src/lib/aeProgressMergeRefusal.ts
+@@ -1,9 +1,12 @@
+ // A refused Merge (omnigent-ae, 2026-12-21). The refusal carries the fresh card, and storing it
+ // can take the confirm that would show the reason off the screen: the dock lists the pull request
+-// as ready no more. So the reason is said in a toast, with what to do next.
++// as ready no more. The owner can also close the confirm before the answer comes. So the reason
++// is said in a toast then, with what to do next.
+ 
+ import { showToast } from "@/components/ui/toast";
+-import { type AePrCard, type AePrError, aeReadyToMerge } from "@/lib/aePrs";
++import { type AePrCard, AePrError, aeReadyToMerge } from "@/lib/aePrs";
++
++const LOOK_AGAIN = "Look at the pull request, then press Merge again.";
+ 
+ /** What to do about the reason the fresh card gives, in the order the server's gate checks. */
+ function nextStep(card: AePrCard): string {
+@@ -23,35 +26,41 @@ function nextStep(card: AePrCard): string {
+       return "Press Merge again in a minute.";
+     case "clean":
+     case "unstable":
+-      return "Look at the pull request, then press Merge again.";
++      return LOOK_AGAIN;
+     default:
+       return "Open the pull request to see what blocks it, then press Merge again.";
+   }
+ }
+ 
+-/** "#42 was not merged. CI is still running: 8 of 12 checks passed, 4 to go. Press Merge ..." */
+-export function aeMergeRefusalText(
+-  { message, code }: Pick<AePrError, "message" | "code">,
+-  card: AePrCard,
+-): string {
+-  if (card.state === "merged")
+-    return `#${card.number} is already merged, so this press did nothing.`;
+-  const reason = message.trim();
++/**
++ * "#42 was not merged. CI is still running: 8 of 12 checks passed, 4 to go. Press Merge ..."
++ * `fresh` is the card the refusal carries, or null when it carries none.
++ */
++export function aeMergeRefusalText(error: Error, number: number, fresh: AePrCard | null): string {
++  if (fresh?.state === "merged") return `#${number} is already merged, so this press did nothing.`;
++  const reason = error.message.trim();
+   const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`;
+-  const said = `#${card.number} was not merged. ${sentence}`;
++  // A lost answer or a server failure does not say whether GitHub merged it.
++  if (!(error instanceof AePrError) || (error.status >= 500 && !fresh))
++    return `Your Merge of #${number} got no clear answer: ${sentence} Check the pull request, then press Merge again if it is still open.`;
++  const said = `#${number} was not merged. ${sentence}`;
+   // A moved head's own sentence already says to look again, then merge.
+-  return code === "merge_head_moved" ? said : `${said} ${nextStep(card)}`;
++  if (error.code === "merge_head_moved") return said;
++  return `${said} ${fresh ? nextStep(fresh) : LOOK_AGAIN}`;
+ }
+ 
+ /**
+- * Says a refused merge in a toast that stays until it is closed, when the fresh card takes the
+- * confirm away. `confirmStays` is the caller's rule for drawing it; a confirm that stays shows
+- * the reason itself.
++ * Says a refused merge in a toast that stays until it is closed, unless the confirm is on screen
++ * (`shown`) and stays there: then it says the reason itself. `confirmStays` is the caller's rule
++ * for drawing the confirm on the fresh card.
+  */
+ export function aeShowMergeRefused(
+-  error: AePrError,
++  error: Error,
++  shown: boolean,
++  number: number,
+   confirmStays: (card: AePrCard) => boolean = aeReadyToMerge,
+ ): void {
+-  if (error.card && !confirmStays(error.card))
+-    showToast(aeMergeRefusalText(error, error.card), { duration: 0 });
++  const fresh = error instanceof AePrError ? error.card : null;
++  if (shown && (!fresh || confirmStays(fresh))) return;
++  showToast(aeMergeRefusalText(error, number, fresh), { duration: 0 });
+ }
+diff --git a/web/src/lib/aePrs.ts b/web/src/lib/aePrs.ts
+index c860c512d96dac32648655efa5353f0818aa14b8..d0e1c01ae3c3ffd4a762985cb56f94db143812a9 100644
+--- a/web/src/lib/aePrs.ts
++++ b/web/src/lib/aePrs.ts
+@@ -120,6 +120,9 @@ export class AePrError extends Error {
+   }
+ }
+ 
++/** How often an open card re-reads (the server caches GitHub for a minute). */
++export const AE_PR_POLL_MS = 30_000;
++
+ /** The server has no GitHub token: the cards say so once and stay out of the way. */
+ export const AE_PR_NOT_CONFIGURED = "github_not_configured";
+ 

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:39:07 -0800
+Subject: [PATCH] [ae-patch] Scheduled panel wake-ups: always poll, keep a
+ confirmed cancel
+
+---
+ web/src/components/aeRail/AeRailScheduled.test.tsx | 12 ++++++++++++
+ web/src/components/aeRail/AeRailScheduled.tsx      | 14 +++++++++-----
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/web/src/components/aeRail/AeRailScheduled.test.tsx b/web/src/components/aeRail/AeRailScheduled.test.tsx
+index c7ec682e77466b3c171b35606016dbd9fea65adf..5f41550ca39d1f1a6771aa570a5e21d088e91490 100644
+--- a/web/src/components/aeRail/AeRailScheduled.test.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.test.tsx
+@@ -312,6 +312,18 @@ describe("AeRailScheduled", () => {
+     vi.useRealTimers();
+   });
+ 
++  it("keeps a confirmed cancel even when the re-read fails", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () => {
++      wakesAnswer = () => json(503, { error: { code: "unavailable", message: "no route" } });
++      return json(200, { state: "cancelled" });
++    };
++    show();
++    fireEvent.click(await screen.findByRole("button", { name: /Cancel wake-up/ }));
++    expect(await screen.findByText("Cancelled. It will not fire.")).toBeInTheDocument();
++    expect(screen.queryByRole("button", { name: /Cancel wake-up/ })).toBeNull();
++  });
++
+   it("shows why a wake-up did not fire", async () => {
+     wakes = [wake({ state: "failed", reason: "the chat was archived" })];
+     show();
+diff --git a/web/src/components/aeRail/AeRailScheduled.tsx b/web/src/components/aeRail/AeRailScheduled.tsx
+index dafe11667bee1ee0a2ad6e0798d08998f17d1a31..9d33d354d96444bb42750a7a6fbd35f2cbd744f5 100644
+--- a/web/src/components/aeRail/AeRailScheduled.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.tsx
+@@ -53,10 +53,8 @@ export function AeRailScheduled({ sessionId }: AeRailSectionProps) {
+     enabled: active,
+     staleTime: 10_000,
+     refetchOnWindowFocus: true,
+-    refetchInterval: (q) =>
+-      q.state.data?.some((w) => w.state === "pending" || w.state === "posting")
+-        ? AE_WAKEUPS_POLL_MS
+-        : false,
++    // Always re-read while the section is open: a chat can set a wake-up at any time.
++    refetchInterval: AE_WAKEUPS_POLL_MS,
+   });
+   const wakes = wakeQuery.data ?? [];
+   const pendingWakes = wakes.filter((w) => w.state === "pending" || w.state === "posting");
+@@ -234,7 +232,13 @@ function AeWakeupRow({ wake, sessionId, now }: { wake: AeWakeup; sessionId: stri
+     setError(null);
+     setBusy(true);
+     cancelAeWakeup(wake.id)
+-      .then(() => queryClient.invalidateQueries({ queryKey: aeWakeupsKey(sessionId) }))
++      .then(() => {
++        // The server confirmed it: show that now, so a failed re-read cannot bring Cancel back.
++        queryClient.setQueryData<AeWakeup[]>(aeWakeupsKey(sessionId), (old) =>
++          old?.map((w) => (w.id === wake.id ? { ...w, state: "cancelled" } : w)),
++        );
++        return queryClient.invalidateQueries({ queryKey: aeWakeupsKey(sessionId) });
++      })
+       .catch((err: Error) => {
+         // A 404 or 409 is the server's final word (already fired, failed or gone), and the
+         // refetch below shows the row's real state; only a failed call may be retried.

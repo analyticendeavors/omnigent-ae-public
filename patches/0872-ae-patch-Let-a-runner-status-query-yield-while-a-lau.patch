@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:34:23 -0800
+Subject: [PATCH] [ae-patch] Let a runner status query yield while a launch
+ ends
+
+A launch leaves the pending map in a done callback, one loop pass after it
+ends. A status query that arrived in that gap waited on futures that had all
+ended, and asyncio.gather and asyncio.shield then return without yielding, so
+the callback never ran and the loop spun, freezing the host. The wait now
+yields once per pass.
+---
+ omnigent/host/connect.py   |  3 +++
+ tests/host/test_connect.py | 15 +++++++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index 35a14421daa47228a13e4a1e554a21c8705c5272..c94d6d534a7dab49cd8484614df2c382aaa49ab4 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -2407,6 +2407,9 @@ class HostProcess:
+         while pending := self._pending_runner_launches.get(frame.runner_id):
+             # Shield shared completions from a status request's cancellation.
+             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
++            # Launches that already ended make both calls return without yielding: let
++            # _finished drop them, or this loop would spin and freeze the host.
++            await asyncio.sleep(0)
+         handle = self._runners.get(frame.runner_id)
+         if handle is None:
+             status = "unknown"
+diff --git a/tests/host/test_connect.py b/tests/host/test_connect.py
+index b3b7fa888eca296f435d09c1c4e31739c8d44dbd..5fde18658a81099abf130e70c5a5b0f33c9115f2 100644
+--- a/tests/host/test_connect.py
++++ b/tests/host/test_connect.py
+@@ -7322,6 +7322,21 @@ async def test_runner_status_waits_for_pending_launch(
+     assert host._runners[runner_id].proc is proc
+ 
+ 
++@pytest.mark.timeout(10)
++async def test_runner_status_answers_when_the_launch_ended_a_moment_ago() -> None:
++    """An ended launch stays pending for one loop pass; a query in that gap must not spin."""
++    host = _make_host_process()
++    completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
++    host._track_pending_runner_launch("runner_ended", completion)
++    completion.set_result(None)
++    assert host._pending_runner_launches  # ended, its callback has not run yet
++    result = await host._handle_runner_status(
++        HostRunnerStatusFrame(request_id="status", runner_id="runner_ended")
++    )
++    assert result.status == "unknown"
++    assert not host._pending_runner_launches
++
++
+ @pytest.mark.parametrize("outcome", ["refused", "error"])
+ async def test_runner_status_settles_after_unsuccessful_launch(
+     outcome: str,

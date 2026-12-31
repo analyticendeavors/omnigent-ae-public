@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:50:07 -0800
+Subject: [PATCH] [ae-patch] A Merge for me press moves only the open pull
+ request waits and refolds the cached counts
+
+---
+ .../aeProgress/AeMergeForMe.test.tsx          | 85 ++++++++++++++----
+ .../components/aeProgress/AeMergeForMe.tsx    | 88 ++++++++++---------
+ web/src/lib/aeProgress.ts                     | 48 +++++++++-
+ 3 files changed, 163 insertions(+), 58 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeMergeForMe.test.tsx b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+index 1016f41f265300e7be9d4d7cb2a2c2bf15634b50..a52220e80d1c8fbafb71cb68200dd89d72552515 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.test.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+@@ -47,7 +47,7 @@ import { aeCanClear, aeItemMarker } from "@/lib/aeWaitingActions";
+ import { aeWaitingIsCard } from "@/lib/aeWaitingCards";
+ import { useChatStore } from "@/store/chatStore";
+ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+-import type { AeProgressView } from "@/lib/aeProgress";
++import { type AeProgressView, aeWithMerging } from "@/lib/aeProgress";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { AeMergingRow } from "./AeMergeForMe";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+@@ -370,23 +370,43 @@ describe("a merge that merges on its own", () => {
+ 
+ describe("a press leaves Your move at once", () => {
+   const owner = "pr:acme/widgets#378";
++  const cp = (id: string, extra: Record<string, unknown>) => ({
++    id,
++    owner,
++    kind: "wait",
++    state: "needs_you",
++    merging: false,
++    after: [] as string[],
++    ...extra,
++  });
+   const progress = () =>
+     ({
+       asks: [
+         {
+           checkpoints: [
+-            { id: "s7", owner, merging: false },
+-            { id: "s8", owner: "pr:acme/other#1", merging: false },
++            cp("s7", {}),
++            cp("s8", { owner: "pr:acme/other#1" }),
++            cp("s9", { state: "done" }),
++            cp("s10", { kind: "build", state: "running" }),
+           ],
+         },
+       ],
+-      plan: { left: 2, onYou: 2, waiting: 0, merging: 0 },
++      plan: { left: 3, onYou: 2, waiting: 0, merging: 0, onYouAfter: 2 },
+     }) as unknown as AeProgressView;
++  const list = () =>
++    ({
++      items: [
++        { ...step(PR), family_root: "conv_a" },
++        { ...step({ ...PR, url: "https://github.com/acme/other/pull/1" }), id: "x", kind: "task" },
++      ],
++      counts: { task: 2 },
++      total: 2,
++      counts_by_session: { conv_a: 2 },
++      counts_by_family: { conv_a: 2 },
++    }) as unknown as AeWaitingList;
+   function seeded() {
+     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-    client.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, {
+-      items: [step(PR)],
+-    } as unknown as AeWaitingList);
++    client.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, list());
+     client.setQueryData(aeProgressQueryKey("conv_a"), progress());
+     render(
+       <QueryClientProvider client={client}>
+@@ -395,22 +415,54 @@ describe("a press leaves Your move at once", () => {
+     );
+     return client;
+   }
+-  const cachedItem = (client: QueryClient) =>
+-    client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!.items[0]!;
++  const cachedList = (client: QueryClient) =>
++    client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
+ 
+-  it("marks the cached item merging with the yes and moves the step in the counts", async () => {
++  it("marks the item merging with the yes, refolds the counts and moves only the open wait", async () => {
+     fetchMock.mockResolvedValue(json(200, { yes: true, sha: HEAD, at: 100, covers_look: true }));
+     const client = seeded();
+     fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
+-    await waitFor(() => expect(cachedItem(client).merging).toBe(true));
+-    expect((cachedItem(client).pr as { yes: unknown }).yes).toEqual({
++    await waitFor(() => expect(cachedList(client).items[0]!.merging).toBe(true));
++    const cached = cachedList(client);
++    expect((cached.items[0]!.pr as { yes: unknown }).yes).toEqual({
+       at: 100,
+       head: HEAD,
+       covers_look: true,
+     });
++    expect(cached.items[1]!.merging).toBeUndefined();
++    expect(cached.total).toBe(1);
++    expect(cached.counts).toEqual({ task: 1 });
++    expect(cached.counts_by_session).toEqual({ conv_a: 1 });
++    expect(cached.counts_by_family).toEqual({ conv_a: 1 });
+     const view = client.getQueryData<AeProgressView>(aeProgressQueryKey("conv_a"))!;
+-    expect(view.plan).toMatchObject({ onYou: 1, merging: 1 });
+-    expect(view.asks[0]!.checkpoints.map((c) => c.merging)).toEqual([true, false]);
++    expect(view.plan).toMatchObject({ onYou: 1, merging: 1, onYouAfter: 1, waiting: 0 });
++    // The settled step, the other pull request and the build step are left alone.
++    expect(view.asks[0]!.checkpoints.map((c) => c.merging)).toEqual([true, false, false, false]);
++  });
++
++  it("counts a wait behind open work as waiting, not on you", () => {
++    const view = progress();
++    view.asks[0]!.checkpoints[0]!.after = ["s10"];
++    const out = aeWithMerging(view, owner);
++    expect(out.plan).toMatchObject({ onYou: 2, waiting: 0, merging: 1, onYouAfter: 1 });
++    expect(aeWithMerging(out, owner)).toBe(out);
++  });
++
++  it("does not call a stored yes lost when the progress mark throws", async () => {
++    fetchMock.mockResolvedValue(json(200, { yes: true, sha: HEAD, at: 100, covers_look: false }));
++    const client = seeded();
++    client.setQueryData(aeProgressQueryKey("conv_a"), {
++      ...progress(),
++      asks: [{ checkpoints: null }],
++    });
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    await waitFor(() => expect(cachedList(client).items[0]!.merging).toBe(true));
++    await act(async () => {
++      await new Promise<void>((done) => {
++        setTimeout(done, 20);
++      });
++    });
++    expect(screen.queryByTestId("ae-merge-error")).toBeNull();
+   });
+ 
+   it.each([
+@@ -422,8 +474,7 @@ describe("a press leaves Your move at once", () => {
+     const client = seeded();
+     fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
+     await screen.findByTestId("ae-merge-error");
+-    expect(cachedItem(client).merging).toBeUndefined();
+-    const view = client.getQueryData<AeProgressView>(aeProgressQueryKey("conv_a"))!;
+-    expect(view.plan).toMatchObject({ onYou: 2, merging: 0 });
++    expect(cachedList(client)).toEqual(list());
++    expect(client.getQueryData(aeProgressQueryKey("conv_a"))).toEqual(progress());
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 5fd1b7d662034cc1f7e291abcf4dad8f4f6a07e2..6921aa855d339d4614503ce5fe2ac226160f8a08 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -26,7 +26,7 @@ import {
+   takeBackAeMergeYes,
+ } from "@/lib/aeMergeForMe";
+ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+-import { aeClock, type AeProgressView } from "@/lib/aeProgress";
++import { aeClock, type AeProgressView, aeWithMerging } from "@/lib/aeProgress";
+ import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+@@ -120,9 +120,10 @@ export function useAeMergeYesCall(pr: AeMergePr, sessionId: string | null) {
+ 
+ /**
+  * A stored yes (the server answered 200) moves the step out of Your move at once: the cached
+- * waiting list marks the item merging with that yes, and the cached progress view moves the
+- * step from "on you" to "merging" in its counts. The refetches that follow replace the guess.
+- * Never called for a refused or lost press.
++ * waiting list marks the item merging with that yes and refolds its counts the way the server
++ * does (merging items are never counted), and the cached progress view moves the step to
++ * "merging". The refetches that follow replace the guess. Never called for a refused or lost
++ * press; the caller keeps a failure here from reading as a lost yes.
+  */
+ function aeMarkMerging(
+   client: ReturnType<typeof useQueryClient>,
+@@ -130,43 +131,46 @@ function aeMarkMerging(
+   yes: AeOwnerYes,
+   sessionId: string | null,
+ ) {
+-  client.setQueryData<AeWaitingList>(
+-    AE_WAITING_QUERY_KEY,
+-    (list) =>
+-      list && {
+-        ...list,
+-        items: list.items.map((item) => {
+-          const raw = item.pr as Record<string, unknown> | null | undefined;
+-          if (!raw || raw.url !== pr.url) return item;
+-          return {
+-            ...item,
+-            merging: true,
+-            pr: { ...raw, yes: { at: yes.at, head: yes.head, covers_look: yes.coversLook } },
+-          };
+-        }),
+-      },
+-  );
+-  if (!sessionId) return;
+-  const owner = `pr:${aeMergeRef(pr)}`.toLowerCase();
+-  client.setQueryData<AeProgressView | "denied" | null>(aeProgressQueryKey(sessionId), (view) => {
+-    if (!view || view === "denied") return view;
+-    let moved = 0;
+-    const asks = view.asks.map((ask) => ({
+-      ...ask,
+-      checkpoints: ask.checkpoints.map((cp) => {
+-        if (cp.owner.toLowerCase() !== owner || cp.merging) return cp;
+-        moved += 1;
+-        return { ...cp, merging: true };
+-      }),
+-    }));
+-    if (moved === 0) return view;
+-    const plan = view.plan && {
+-      ...view.plan,
+-      onYou: Math.max(0, view.plan.onYou - moved),
+-      merging: (view.plan.merging ?? 0) + moved,
++  client.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
++    if (!list) return list;
++    const items = list.items.map((item) => {
++      const raw = item.pr as Record<string, unknown> | null | undefined;
++      if (!raw || raw.url !== pr.url) return item;
++      return {
++        ...item,
++        merging: true,
++        pr: { ...raw, yes: { at: yes.at, head: yes.head, covers_look: yes.coversLook } },
++      };
++    });
++    const counted = items.filter((item) => !item.merging);
++    const by = (key: "session_id" | "family_root") => {
++      const out: Record<string, number> = {};
++      for (const item of counted) {
++        const id = item.session_id;
++        const name = key === "family_root" ? (item.family_root ?? id) : id;
++        if (id && name) out[name] = (out[name] ?? 0) + 1;
++      }
++      return out;
++    };
++    return {
++      ...list,
++      items,
++      total: counted.length,
++      counts: Object.fromEntries(
++        Object.keys(list.counts).map((kind) => [
++          kind,
++          counted.filter((item) => item.kind === kind).length,
++        ]),
++      ),
++      counts_by_session: by("session_id"),
++      counts_by_family: by("family_root"),
+     };
+-    return { ...view, asks, plan };
+   });
++  if (!sessionId) return;
++  const owner = `pr:${aeMergeRef(pr)}`;
++  client.setQueryData<AeProgressView | "denied" | null>(aeProgressQueryKey(sessionId), (view) =>
++    !view || view === "denied" ? view : aeWithMerging(view, owner),
++  );
+ }
+ 
+ /** The item as the server lists it once its yes is gone: no merging mark, no yes. */
+@@ -285,7 +289,11 @@ export function AeMergeForMe({
+       const yes = await sayAeMergeYes(pr, shownHead, sessionId);
+       aeNoteYes(pr.url, yes.head);
+       setPosted({ yes, atMs: Date.now() });
+-      aeMarkMerging(client, pr, yes, sessionId);
++      try {
++        aeMarkMerging(client, pr, yes, sessionId);
++      } catch {
++        // Only the early guess is lost: the refetch after this call draws the merging row.
++      }
+     });
+   };
+   const takeBack = () => takeBackYes(() => setPosted(null));
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index e4c0e9a04f6f4b94d92ab5d468656e074f181c3e..3b9ac36b98ad690ca6b04f558fdf4c444744970f 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -469,7 +469,13 @@ export function aeTrackLabel(
+     : aeFinishText(view, locale, nowMs);
+   const unmeasured = at !== null && view.plan ? aeMachineUnknownText(view.plan) : null;
+   const plus = unmeasured && `plus ${unmeasured.slice(1)}`;
+-  const parts = [aeLeftText(aeLeft(view)), held, onYou > 0 ? `${onYou} on you` : null, finish, plus];
++  const parts = [
++    aeLeftText(aeLeft(view)),
++    held,
++    onYou > 0 ? `${onYou} on you` : null,
++    finish,
++    plus,
++  ];
+   return `Progress: ${parts.filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+@@ -534,6 +540,46 @@ export function aeReachable(step: AeProgressCheckpoint, steps: AeProgressCheckpo
+   });
+ }
+ 
++/**
++ * The view as the server will draw it once the owner's yes is in for the pull request named by
++ * *owner* (`pr:owner/repo#n`): each open, not yet merging wait on it is marked merging and moves
++ * out of the bucket it was counted in (on you when reachable, else waiting). Anything else is
++ * left as it is; the next read from the server replaces the guess.
++ */
++export function aeWithMerging(view: AeProgressView, owner: string): AeProgressView {
++  const steps = aeProgressSteps(view);
++  const want = owner.toLowerCase();
++  const moved = steps.filter(
++    (step) =>
++      isOpen(step) && step.kind === "wait" && !step.merging && step.owner.toLowerCase() === want,
++  );
++  if (moved.length === 0) return view;
++  const ids = new Set(moved.map((step) => step.id));
++  let onYou = 0;
++  let waiting = 0;
++  let after = 0;
++  for (const step of moved) {
++    const where = bucket(step);
++    if (where === "you") {
++      after += 1;
++      if (aeReachable(step, steps)) onYou += 1;
++      else waiting += 1;
++    } else if (where === "waiting") waiting += 1;
++  }
++  const asks = view.asks.map((ask) => ({
++    ...ask,
++    checkpoints: ask.checkpoints.map((cp) => (ids.has(cp.id) ? { ...cp, merging: true } : cp)),
++  }));
++  const plan = view.plan && {
++    ...view.plan,
++    onYou: Math.max(0, view.plan.onYou - onYou),
++    waiting: Math.max(0, view.plan.waiting - waiting),
++    merging: (view.plan.merging ?? 0) + moved.length,
++    onYouAfter: Math.max(0, view.plan.onYouAfter - after),
++  };
++  return { ...view, asks, plan };
++}
++
+ const sameDay = (epochS: number, nowMs: number) =>
+   new Date(epochS * 1000).toDateString() === new Date(nowMs).toDateString();
+ 

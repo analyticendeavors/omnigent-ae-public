@@ -131,6 +131,19 @@ SONNET = "claude-sonnet-5-5"
 HAIKU = "claude-haiku-5-5"
 FABLE = "claude-fable-5-2"
 
+
+def current_ids() -> dict[str, str]:
+    """The current id per tier alias: each tier's newest served model, else the constant.
+
+    The lead notice names a row by its tier alias (``opus``) only when the row is on this id
+    (2026-12-22). With the constants alone, a row Update moved to Opus 5.6, or a built-in
+    persona that follows its family, read as the full id, although a native subagent takes
+    the alias. See :func:`personas.newest_served`.
+    """
+    tiers = (("fable", FABLE), ("opus", OPUS), ("sonnet", SONNET), ("haiku", HAIKU))
+    return {alias: persona_defs.newest_served(model) or model for alias, model in tiers}
+
+
 # Free text reaches the lead's prompt, one line per preset: no control characters.
 _NO_CONTROL = r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*$"
 # Catalog ids seen so far: "claude-opus-5-5", "gpt-5.6-sol", "anthropic/claude-sonnet-5",
@@ -239,19 +252,13 @@ class AgentReviewer(_Strict):
 
 ReviewerSlot = Annotated[AutoRole | FixedReviewer | AgentReviewer, Field(discriminator="mode")]
 
-# Planner, builder and helper take the same picker as a reviewer minus other agents (the owner,
-# 2026-10-26): Auto, a Claude model, the session's, or a Codex child session. Other agents run
-# outside the family (no slot cap, no ae.role), so a non-Codex agent slot is refused here.
+# Planner, builder and helper take the same picker as a reviewer (2026-10-26): Auto, a Claude
+# model, the session's, or any registered agent run as a child session. Other agents were
+# refused until ``create_session`` could start them (2026-11-30); it now gives them the slot
+# cap, ``ae.orch`` and ``ae.role``, so they are family members like a Claude or Codex child.
 WorkerSetting = Annotated[
     AutoRole | SessionRole | FixedRole | AgentReviewer, Field(discriminator="mode")
 ]
-
-
-def is_codex_agent(slot: object) -> bool:
-    """True when *slot* is an agent slot run by the built-in Codex agent."""
-    return isinstance(slot, AgentReviewer) and (
-        slot.agent_name == CODEX_AGENT_NAME or slot.agent == CODEX_AGENT_ID
-    )
 
 
 _FIRST_REVIEWER_RISKY = (
@@ -297,16 +304,6 @@ class Roles(_Strict):
         for role in ROLES[1:]:
             if isinstance(getattr(self, role), SessionRole):
                 raise ValueError(f"{role} cannot use the session model; only the lead can")
-        return self
-
-    @model_validator(mode="after")
-    def _workers_run_codex_only(self) -> Roles:
-        for role in ("planner", "builder", "helper"):
-            slot = getattr(self, role)
-            if isinstance(slot, AgentReviewer) and not is_codex_agent(slot):
-                raise ValueError(
-                    f"{role} can run on Claude or Codex; other agents are for reviewers only"
-                )
         return self
 
 
@@ -425,10 +422,15 @@ class _PresetList(_Strict):
     # reads as "either".
     family_cost_unit: Literal["tokens", "dollars"] | None = None
     # The master chat's morning brief time (2026-11-28): "HH:MM" on a quarter hour, "off", or
-    # absent for the default 08:00. No page shows it yet; ``PUT /v1/ae/roles`` saves it.
+    # absent for the default 08:00. Settings, General, Master chat shows it and
+    # ``PUT /v1/ae/roles`` saves it.
     master_brief_at: str | None = None
-    # Urgent notes in the master chat (2026-11-28): absent reads as on. No page shows it yet.
+    # Urgent notes in the master chat (2026-11-28): absent reads as on.
+    # Settings, General, Master chat shows it.
     master_alerts: StrictBool | None = None
+    # Cards per tool call of the master chat's walk (2026-11-30): absent reads as all of them in
+    # one call, 1 shows one card per call. Settings, General, Master chat shows it.
+    master_cards_per_call: StrictInt | None = Field(default=None, ge=1, le=1)
     runaway_family_tokens: StrictInt | None = Field(default=None, ge=0, le=MAX_RUNAWAY_TOKENS)
     runaway_family_usd: StrictInt | StrictFloat | None = Field(
         default=None, ge=0, le=MAX_RUNAWAY_USD
@@ -465,6 +467,7 @@ class _PresetList(_Strict):
             "lead_handoff_tokens",
             "master_brief_at",
             "master_alerts",
+            "master_cards_per_call",
             "family_cost_unit",
             "runaway_family_tokens",
             "runaway_family_usd",
@@ -963,6 +966,16 @@ class RolePrefsStore:
         value = state.master_alerts if state is not None else None
         return True if value is None else value
 
+    def master_cards_per_call(self, user: str) -> int | None:
+        """How many cards one ``go_through`` call shows for *user*: ``1``, or ``None`` for all.
+
+        Read by the walk's queue route (:mod:`ae_omni_policies.walk_queue`).
+        """
+        with self._lock:
+            self._load()
+            state = self._states.get(user)
+        return state.master_cards_per_call if state is not None else None
+
     def family_cost_settings(self, user: str) -> FamilyCostPrefs:
         """*user*'s ``(unit, runaway tokens, runaway dollars, flag on)``; defaults when never set.
 
@@ -1058,6 +1071,11 @@ class RolePrefsStore:
                         body.master_alerts
                         if "master_alerts" in body.model_fields_set
                         else current.master_alerts
+                    ),
+                    master_cards_per_call=(
+                        body.master_cards_per_call
+                        if "master_cards_per_call" in body.model_fields_set
+                        else current.master_cards_per_call
                     ),
                     family_cost_unit=(
                         body.family_cost_unit
@@ -1170,6 +1188,7 @@ __all__ = [
     "RolesPut",
     "RolesSaveError",
     "RolesState",
+    "current_ids",
     "find_persona",
     "never_saved",
     "reset_store",

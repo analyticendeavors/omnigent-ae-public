@@ -1,0 +1,1063 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:24:20 -0800
+Subject: [PATCH] [ae-patch] Draw the watcher's fix list and its urgent notes
+ as cards in the master chat
+
+The fix list gives a box only to a row with a fix and submits one true or
+false for each of those rows. It is drawn only in the registered master chat;
+anything that does not check out stays the ordinary form. The server note card
+also reads the watcher's disk, unit and host notes and links the Admin Center.
+---
+ .../components/blocks/AeFixListCard.test.tsx  | 101 +++++++++
+ web/src/components/blocks/AeFixListCard.tsx   | 194 ++++++++++++++++++
+ .../blocks/AeServerNoteCard.test.tsx          |  21 ++
+ .../components/blocks/AeServerNoteCard.tsx    | 122 +++++++----
+ web/src/components/blocks/ApprovalCard.tsx    |   7 +
+ web/src/lib/aeFixCard.test.ts                 |  57 +++++
+ web/src/lib/aeFixCard.ts                      | 173 ++++++++++++++++
+ web/src/lib/aeMasterCard.ts                   |  10 +-
+ web/src/lib/aeMasterCardFixture.ts            |  62 ++++++
+ web/src/lib/aeServerNote.test.ts              |  36 +++-
+ web/src/lib/aeServerNote.ts                   |  39 +++-
+ 11 files changed, 772 insertions(+), 50 deletions(-)
+ create mode 100644 web/src/components/blocks/AeFixListCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeFixListCard.tsx
+ create mode 100644 web/src/lib/aeFixCard.test.ts
+ create mode 100644 web/src/lib/aeFixCard.ts
+
+diff --git a/web/src/components/blocks/AeFixListCard.test.tsx b/web/src/components/blocks/AeFixListCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..786d3769546d46b0fbd4c596492fb4be722721ef
+--- /dev/null
++++ b/web/src/components/blocks/AeFixListCard.test.tsx
+@@ -0,0 +1,101 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeFixCardOf } from "@/lib/aeFixCard";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
++import { changed, fixSchema } from "@/lib/aeMasterCardFixture";
++import { AeFixListCard } from "./AeFixListCard";
++import { ApprovalCard } from "./ApprovalCard";
++
++afterEach(cleanup);
++
++const draw = () => {
++  const onChoose = vi.fn();
++  render(
++    <MemoryRouter>
++      <AeFixListCard card={aeFixCardOf(fixSchema())!} onChoose={onChoose} />
++    </MemoryRouter>,
++  );
++  return onChoose;
++};
++
++describe("AeFixListCard", () => {
++  it("gives a box only to a row with a fix, and says so on the others", () => {
++    draw();
++    expect(screen.getByRole("group", { name: "Fixes" })).toBeDefined();
++    expect(screen.getAllByTestId("ae-fix-row")).toHaveLength(3);
++    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
++    expect(screen.getByText("No fix offered; open it to decide")).toBeDefined();
++    expect(screen.getByRole("link", { name: "Lead one" }).getAttribute("href")).toContain("/c/");
++  });
++
++  it("submits a true or false for each row with a fix only, once", () => {
++    const onChoose = draw();
++    fireEvent.click(screen.getByRole("button", { name: "Fix 1 ticked" }));
++    fireEvent.click(screen.getByRole("button", { name: "Fix 1 ticked" }));
++    expect(onChoose).toHaveBeenCalledExactlyOnceWith({
++      choice: "Fix ticked",
++      f1: true,
++      f2: false,
++    });
++  });
++
++  it("disables Fix with nothing ticked", () => {
++    draw();
++    fireEvent.click(screen.getByRole("checkbox", { name: "Close side chat: Side talk" }));
++    expect(screen.getByRole("button", { name: "Fix 0 ticked" }).hasAttribute("disabled")).toBe(
++      true,
++    );
++  });
++});
++
++describe("the fix list in a pop-up", () => {
++  const MASTER = "c".repeat(32);
++  const popUp = (
++    conversationId = MASTER,
++    schema = fixSchema(),
++    requester: string | null = null,
++  ) => {
++    const client = new QueryClient();
++    client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: MASTER, waiting: 0, unseen: false });
++    return render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <ApprovalCard
++            elicitationId="elic_fix"
++            message="Master chat · 2 fixes offered · ref 7Q2K"
++            phase="pre_tool_use"
++            policyName="claude_native_permission"
++            contentPreview=""
++            requestedSchema={schema}
++            status="pending"
++            response={null}
++            conversationId={conversationId}
++            requester={requester as never}
++          />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++  };
++
++  it("is drawn in the registered master chat", () => {
++    popUp();
++    expect(screen.getByTestId("ae-fix-card")).toBeDefined();
++  });
++
++  it("is the ordinary form in any other chat", () => {
++    popUp("d".repeat(32));
++    expect(screen.queryByTestId("ae-fix-card")).toBeNull();
++    expect(screen.getByTestId("approval-card")).toBeDefined();
++  });
++
++  it("is the ordinary form for data that does not check out", () => {
++    popUp(
++      MASTER,
++      changed(fixSchema(), (card) => void (card.v = 2)),
++    );
++    expect(screen.queryByTestId("ae-fix-card")).toBeNull();
++    expect(screen.getByTestId("approval-card")).toBeDefined();
++  });
++});
+diff --git a/web/src/components/blocks/AeFixListCard.tsx b/web/src/components/blocks/AeFixListCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..afa6852866356a6a2123004c3a029f30bcfdde0d
+--- /dev/null
++++ b/web/src/components/blocks/AeFixListCard.tsx
+@@ -0,0 +1,194 @@
++// The server watcher's fix list in the master chat (omnigent-ae, 2026-11-30): one row per
++// finding. A row with a fix has a box; the others say that none is offered. The server rechecks
++// every ticked row before it acts, so a box is only the owner's answer. Drawn from the parsed
++// card data (`@/lib/aeFixCard`); every word is a plain text node.
++
++import { CheckIcon, ClockIcon, InfoIcon, WrenchIcon } from "lucide-react";
++import { useState } from "react";
++import { Button } from "@/components/ui/button";
++import { Checkbox } from "@/components/ui/checkbox";
++import { aeFixAnsweredLine, type AeFixCardData, type AeFixWhat } from "@/lib/aeFixCard";
++import { AE_CARD_FIELD } from "@/lib/aeMasterCard";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { cn } from "@/lib/utils";
++
++// Text from a session or a host may have no spaces at all; every such string wraps.
++const WRAP = "[overflow-wrap:anywhere]";
++const BUTTON = "h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal";
++const WHAT_WORDS: Record<AeFixWhat, string> = {
++  helper_merged: "Finished helper, pull requests merged",
++  helper_done: "Finished helper",
++  side_chat: "Side chat left open",
++  box: "On the box",
++};
++
++function RowLink({ id, children }: { id: string; children: React.ReactNode }) {
++  const search = sessionNavigationSearch(useLocation().search);
++  return (
++    <Link
++      to={{ pathname: `/c/${id}`, search }}
++      componentId="master_card.open_session"
++      className={cn(
++        WRAP,
++        "min-w-0 font-medium text-foreground underline underline-offset-4 decoration-muted-foreground",
++      )}
++    >
++      {children}
++    </Link>
++  );
++}
++
++export function AeFixListCard({
++  card,
++  onChoose,
++  className,
++}: {
++  card: AeFixCardData;
++  onChoose: (content: Record<string, string | boolean>) => void;
++  className?: string;
++}) {
++  const fixable = card.rows.filter((r) => r.fix !== null);
++  const [ticks, setTicks] = useState<Record<string, boolean>>(() =>
++    Object.fromEntries(fixable.map((r) => [r.key, r.ticked])),
++  );
++  // One tap only: a double tap must not post the verdict twice.
++  const [sent, setSent] = useState(false);
++  const count = fixable.filter((r) => ticks[r.key]).length;
++  const answer = (value: string) => () => {
++    if (sent) return;
++    setSent(true);
++    onChoose({
++      [AE_CARD_FIELD]: value,
++      ...Object.fromEntries(fixable.map((r) => [r.key, ticks[r.key] === true])),
++    });
++  };
++  return (
++    <div
++      role="group"
++      aria-label="Fixes"
++      data-testid="ae-fix-card"
++      className={cn(
++        "flex min-w-0 flex-col gap-2.5 rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        className,
++      )}
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
++        <WrenchIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span className="font-semibold whitespace-nowrap">Master chat</span>
++        <span className="whitespace-nowrap text-muted-foreground">
++          {fixable.length === 1 ? "1 fix offered" : `${fixable.length} fixes offered`}
++          {card.more > 0 ? `, ${card.more} more after` : ""}
++        </span>
++        <span
++          data-testid="ae-card-ref"
++          className="ml-auto max-w-full min-w-0 truncate rounded-md border px-1.5 font-mono text-xs text-muted-foreground"
++        >
++          ref {card.ref}
++        </span>
++      </div>
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        {card.rows.map((row) => (
++          <li
++            key={row.key}
++            data-testid="ae-fix-row"
++            className="flex min-w-0 items-start gap-2.5 rounded-md border bg-muted/30 px-2.5 py-2"
++          >
++            {row.fix ? (
++              <Checkbox
++                className="mt-0.5 border-foreground/50"
++                aria-label={`${row.label}: ${row.subject}`}
++                checked={ticks[row.key] === true}
++                disabled={sent}
++                onCheckedChange={(checked) =>
++                  setTicks((t) => ({ ...t, [row.key]: checked === true }))
++                }
++              />
++            ) : (
++              <span className="size-4 shrink-0" aria-hidden="true" />
++            )}
++            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
++              <span className={cn(WRAP, "min-w-0 text-sm")}>{row.subject}</span>
++              <span className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
++                {WHAT_WORDS[row.what]}
++                {row.family && (
++                  <>
++                    {" in "}
++                    <RowLink id={row.family.id}>{row.family.title}</RowLink>
++                  </>
++                )}
++              </span>
++              <span className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
++                {row.fix ? row.label : "No fix offered; open it to decide"}
++              </span>
++            </div>
++          </li>
++        ))}
++      </ul>
++      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
++        <Button
++          size="sm"
++          className={cn(WRAP, BUTTON)}
++          disabled={sent || count === 0}
++          onClick={answer(card.fix.value)}
++        >
++          {`Fix ${count} ticked`}
++        </Button>
++        <Button
++          size="sm"
++          variant="outline"
++          aria-label={card.leave.value}
++          className={cn(WRAP, BUTTON)}
++          disabled={sent}
++          onClick={answer(card.leave.value)}
++        >
++          {card.leave.label}
++        </Button>
++        <Button
++          size="sm"
++          variant="ghost"
++          aria-label={card.stop.value}
++          className={cn(WRAP, BUTTON, "ml-auto text-muted-foreground")}
++          disabled={sent}
++          onClick={answer(card.stop.value)}
++        >
++          {card.stop.label}
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++/** An answered list, folded to one line. */
++export function AeAnsweredFixes({
++  card,
++  response,
++  className,
++}: {
++  card: AeFixCardData;
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null };
++  className?: string;
++}) {
++  const { text, kind } = aeFixAnsweredLine(card, response);
++  const Icon = kind === "pick" ? CheckIcon : kind === "expired" ? ClockIcon : InfoIcon;
++  return (
++    <div
++      data-testid="ae-fix-answered"
++      data-state="responded"
++      data-kind={kind}
++      className={cn(
++        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        className,
++      )}
++    >
++      <Icon
++        className={cn(
++          "size-4 shrink-0",
++          kind === "pick" ? "text-success" : "text-muted-foreground",
++        )}
++      />
++      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>Fixes</span>
++      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/AeServerNoteCard.test.tsx b/web/src/components/blocks/AeServerNoteCard.test.tsx
+index d8e298e18964724497b43f5812aa0730e38a1c96..b42e65d82fe62b75eec4c652a98e3d6bcd554eb3 100644
+--- a/web/src/components/blocks/AeServerNoteCard.test.tsx
++++ b/web/src/components/blocks/AeServerNoteCard.test.tsx
+@@ -13,6 +13,8 @@ import type * as Identity from "@/lib/identity";
+ import { buildBubbles } from "@/lib/renderItems";
+ import { parseEvent } from "@/lib/sse";
+ import { FileViewerContext } from "@/shell/FileViewerContext";
++import { aeServerNoteOf } from "@/lib/aeServerNote";
++import { AeServerNoteCard } from "./AeServerNoteCard";
+ import { BlockRenderer } from "./BlockRenderer";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+@@ -220,3 +222,22 @@ describe("a server note in the master chat", () => {
+     expect(warned).toEqual([]);
+   });
+ });
++
++describe("a watcher note card", () => {
++  it("draws each need with the Admin Center link and no markup from the data", () => {
++    const note = aeServerNoteOf(
++      noteCard({ topic: "unit", night: true, rows: [{ topic: "unit", detail: "<b>x</b>" }] }),
++    )!;
++    render(
++      <MemoryRouter>
++        <AeServerNoteCard note={note} />
++      </MemoryRouter>,
++    );
++    expect(screen.getByText("A unit failed")).toBeDefined();
++    expect(screen.getByText("<b>x</b>")).toBeDefined();
++    expect(screen.getByText("Found since midnight.")).toBeDefined();
++    expect(
++      screen.getByRole("link", { name: "Open the Admin Center" }).getAttribute("href"),
++    ).toContain("/fabric");
++  });
++});
+diff --git a/web/src/components/blocks/AeServerNoteCard.tsx b/web/src/components/blocks/AeServerNoteCard.tsx
+index c6484af961b4bb2f4fb8859d2658f208f6933f49..88cb4d34b310be008a939d3bf4d780d6626ddec2 100644
+--- a/web/src/components/blocks/AeServerNoteCard.tsx
++++ b/web/src/components/blocks/AeServerNoteCard.tsx
+@@ -10,22 +10,102 @@ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import {
+   AE_SERVER_NOTE_HINT,
+   useAeServerNote,
++  type AeFamilyNoteData,
+   type AeServerNoteData,
+   type AeServerNoteRow,
++  type AeWatchNoteData,
+ } from "@/lib/aeServerNote";
+ import { withBasePath } from "@/lib/basePath";
++import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
+ import { cn } from "@/lib/utils";
+ import { SessionRouteLink } from "./AeSessionLink";
+ 
+ const WRAP = "[overflow-wrap:anywhere]";
++const WATCH_WORDS = {
++  disk: "Disk or memory needs a look",
++  unit: "A unit failed",
++  host: "A host needs a look",
++} as const;
++
++function isWatchNote(note: AeServerNoteData): note is AeWatchNoteData {
++  return note.topic !== "stopped" && note.topic !== "deploy";
++}
++
++function WatchRows({ note }: { note: AeWatchNoteData }) {
++  return (
++    <>
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        {note.rows.map((row) => (
++          <li
++            key={`${row.topic}:${row.detail}`}
++            className="flex min-w-0 flex-col gap-0.5 rounded-md border bg-muted/30 px-2.5 py-2"
++          >
++            <span className="text-xs text-muted-foreground">{WATCH_WORDS[row.topic]}</span>
++            <span className={cn(WRAP, "min-w-0 text-sm")}>{row.detail}</span>
++          </li>
++        ))}
++      </ul>
++      {note.more > 0 && (
++        <p className="text-xs text-muted-foreground">{`And ${note.more} more need a look.`}</p>
++      )}
++      <SessionRouteLink
++        route={AE_ADMIN_CENTER_PATH}
++        href={withBasePath(AE_ADMIN_CENTER_PATH)}
++        className="self-start text-sm"
++      >
++        Open the Admin Center
++      </SessionRouteLink>
++    </>
++  );
++}
++
++function FamilyRows({ note }: { note: AeFamilyNoteData }) {
++  return (
++    <>
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        {note.rows.map((row) => (
++          <li
++            key={row.id}
++            className="flex min-w-0 flex-col gap-0.5 rounded-md border bg-muted/30 px-2.5 py-2"
++          >
++            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
++              <SessionRouteLink
++                route={`/c/${row.id}`}
++                href={withBasePath(`/c/${row.id}`)}
++                className={cn(WRAP, "min-w-0")}
++              >
++                {row.title}
++              </SessionRouteLink>
++              <span className="rounded-full border px-2 text-xs text-muted-foreground">
++                {row.chip}
++              </span>
++            </div>
++            {rowLines(row, note.topic).map((line) => (
++              <span key={line} className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
++                {line}
++              </span>
++            ))}
++          </li>
++        ))}
++      </ul>
++      {note.more > 0 && (
++        <p className="text-xs text-muted-foreground">
++          {note.topic === "deploy"
++            ? `And ${note.more} more.`
++            : `And ${note.more} more are stopped.`}
++        </p>
++      )}
++    </>
++  );
++}
+ 
+ function plural(count: number, noun: string): string {
+   return `${count} ${noun}${count === 1 ? "" : "s"}`;
+ }
+ 
+ /** The row's sentences, written here from its values. */
+-function rowLines(row: AeServerNoteRow, topic: AeServerNoteData["topic"]): string[] {
++function rowLines(row: AeServerNoteRow, topic: AeFamilyNoteData["topic"]): string[] {
+   const lines: string[] = [];
+   if (row.orphan) lines.push(`Its lead is ${row.orphan}.`);
+   if (topic === "deploy") {
+@@ -56,46 +136,18 @@ export function AeServerNoteCard({ note }: { note: AeServerNoteData }) {
+         <span className="font-semibold whitespace-nowrap">Server note</span>
+         <span className="whitespace-nowrap text-muted-foreground">{note.at}</span>
+       </div>
+-      {note.night && <p className="text-sm text-muted-foreground">Stopped since midnight.</p>}
++      {note.night && (
++        <p className="text-sm text-muted-foreground">
++          {isWatchNote(note) ? "Found since midnight." : "Stopped since midnight."}
++        </p>
++      )}
+       {note.restartAt && (
+         <p className={cn(WRAP, "text-sm text-muted-foreground")}>
+           {`A deploy restarts the box at about ${note.restartAt}. ` +
+             "They were told to finish their step and stop."}
+         </p>
+       )}
+-      <ul className="flex min-w-0 flex-col gap-1.5">
+-        {note.rows.map((row) => (
+-          <li
+-            key={row.id}
+-            className="flex min-w-0 flex-col gap-0.5 rounded-md border bg-muted/30 px-2.5 py-2"
+-          >
+-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+-              <SessionRouteLink
+-                route={`/c/${row.id}`}
+-                href={withBasePath(`/c/${row.id}`)}
+-                className={cn(WRAP, "min-w-0")}
+-              >
+-                {row.title}
+-              </SessionRouteLink>
+-              <span className="rounded-full border px-2 text-xs text-muted-foreground">
+-                {row.chip}
+-              </span>
+-            </div>
+-            {rowLines(row, note.topic).map((line) => (
+-              <span key={line} className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
+-                {line}
+-              </span>
+-            ))}
+-          </li>
+-        ))}
+-      </ul>
+-      {note.more > 0 && (
+-        <p className="text-xs text-muted-foreground">
+-          {note.topic === "deploy"
+-            ? `And ${note.more} more.`
+-            : `And ${note.more} more are stopped.`}
+-        </p>
+-      )}
++      {isWatchNote(note) ? <WatchRows note={note} /> : <FamilyRows note={note} />}
+     </div>
+   );
+ }
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 8aadb21c2f667701c9b778ee46316c129f4ba353..4b2cecc09d685d2cf497f2f759513b2a34c84918 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -81,6 +81,8 @@ import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AeChoiceButtons } from "./AeChoiceButtons";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ import { AeAnsweredFinished, AeFinishedListCard } from "./AeFinishedListCard";
++import { AeAnsweredFixes, AeFixListCard } from "./AeFixListCard";
++import { useAeFixCard } from "@/lib/aeFixCard";
+ import { AeAnsweredQueue, AeQueueCard } from "./AeQueueCard";
+ import { AeAnsweredAsk, AeAnsweredQuestion, AeAskCard, AeQuestionCard } from "./AeQuestionCard";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+@@ -375,6 +377,7 @@ export function ApprovalCard({
+   const aeChoice = isSchemaForm ? aeChoiceField(requestedSchema) : null;
+   const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null);
+   const aeFinished = useAeFinishedCard(requestedSchema, conversationId, requester != null);
++  const aeFixes = useAeFixCard(requestedSchema, conversationId, requester != null);
+   const aeAsk = useAeAskCard(requestedSchema, conversationId, requester != null);
+   const aeQueue = useAeQueueCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+@@ -566,6 +569,8 @@ export function ApprovalCard({
+       return <AeAnsweredQueue card={aeQueue} response={response} className={className} />;
+     if (aeFinished)
+       return <AeAnsweredFinished card={aeFinished} response={response} className={className} />;
++    if (aeFixes)
++      return <AeAnsweredFixes card={aeFixes} response={response} className={className} />;
+     const autoResolved = response.action === "auto_resolved";
+     const promptExpired = autoResolved && response.reason === "unanswered";
+     const accepted = response.action === "accept";
+@@ -746,6 +751,8 @@ export function ApprovalCard({
+     return (
+       <AeFinishedListCard card={aeFinished} onChoose={submitSchemaAnswers} className={className} />
+     );
++  if (aeFixes)
++    return <AeFixListCard card={aeFixes} onChoose={submitSchemaAnswers} className={className} />;
+ 
+   // AE: every approval, from any harness, leads with a plain-English line.
+   const aeSummary =
+diff --git a/web/src/lib/aeFixCard.test.ts b/web/src/lib/aeFixCard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9166151d6f0cf97a66d5aed87332c9560edb139d
+--- /dev/null
++++ b/web/src/lib/aeFixCard.test.ts
+@@ -0,0 +1,57 @@
++import { describe, expect, it } from "vitest";
++import { aeFixAnsweredLine, aeFixCardOf } from "@/lib/aeFixCard";
++import { aeFinishedCardOf } from "@/lib/aeMasterCard";
++import { finishedSchema, fixSchema } from "@/lib/aeMasterCardFixture";
++
++type Obj = Record<string, unknown>;
++const rowsOf = (card: Obj) => card.rows as Obj[];
++
++describe("aeFixCardOf", () => {
++  it("reads a server-shaped list", () => {
++    const card = aeFixCardOf(fixSchema())!;
++    expect(card.rows.map((r) => r.fix)).toEqual(["close_side", "host", null]);
++    expect(card.rows.map((r) => r.ticked)).toEqual([true, false, false]);
++    expect(card.fix.value).toBe("Fix ticked");
++  });
++
++  it("never reads the finished list, and the finished parser never reads it", () => {
++    expect(aeFixCardOf(finishedSchema())).toBeNull();
++    expect(aeFinishedCardOf(fixSchema())).toBeNull();
++  });
++
++  const refusals: [string, (card: Obj, schema: Obj) => void][] = [
++    ["another version", (c) => (c.v = 2)],
++    ["an extra key", (c) => (c.command = "x")],
++    ["a total that differs", (c) => (c.total = 2)],
++    ["no rows", (c) => (c.rows = [])],
++    ["a key out of order", (c) => (rowsOf(c)[0].key = "f2")],
++    ["an unknown fix", (c) => (rowsOf(c)[0].fix = "delete")],
++    ["a session row with a box fix", (c) => (rowsOf(c)[0].fix = "host")],
++    ["reworded session fix", (c) => (rowsOf(c)[0].label = "Harmless")],
++    ["a ticked row with no fix", (c) => (rowsOf(c)[2].ticked = true)],
++    ["a family id with a query", (c) => ((rowsOf(c)[0].family as Obj).id = `${"a".repeat(32)}?x`)],
++    ["a box for a row with no fix", (_c, s) => ((s.properties as Obj).f3 = { type: "boolean" })],
++    ["a missing box", (_c, s) => delete (s.properties as Obj).f2],
++    ["a box ticked unlike its row", (_c, s) => (((s.properties as Obj).f2 as Obj).default = true)],
++    ["swapped buttons", (c) => ([c.fix, c.leave] = [c.leave, c.fix])],
++  ];
++  it.each(refusals)("refuses %s", (_name, edit) => {
++    const schema = fixSchema() as Obj;
++    edit(schema["x-ae-card"] as Obj, schema);
++    expect(aeFixCardOf(schema)).toBeNull();
++  });
++});
++
++describe("aeFixAnsweredLine", () => {
++  const card = aeFixCardOf(fixSchema())!;
++  const line = (choice: string) =>
++    aeFixAnsweredLine(card, { action: "accept", content: { choice, f1: true, f2: true } }).text;
++
++  it("counts the ticks and names the other answers", () => {
++    expect(line("Fix ticked")).toBe('You picked "Fix 2 ticked"');
++    expect(line("Leave all")).toBe("Left all");
++    expect(line("Stop")).toBe("Stopped here");
++    expect(line("Close ticked")).toBe("Closed elsewhere");
++    expect(aeFixAnsweredLine(card, { action: "cancel" }).text).toBe("Dismissed");
++  });
++});
+diff --git a/web/src/lib/aeFixCard.ts b/web/src/lib/aeFixCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f47c969c27d9c7939f5847305b79bd577ade1a5
+--- /dev/null
++++ b/web/src/lib/aeFixCard.ts
+@@ -0,0 +1,173 @@
++// The server watcher's fix list (omnigent-ae, 2026-11-30). Same trust model as the finished
++// list: the server builds the pop-up and rechecks each ticked row before anything runs; this
++// parser draws it only when every part agrees, and otherwise the pop-up stays a plain form.
++
++import {
++  AE_CARD_FIELD,
++  AE_CARD_KEY,
++  exact,
++  isObj,
++  parseFooter,
++  text,
++  useAeMasterChatIdIfCached,
++  whole,
++  type AeAnsweredKind,
++} from "@/lib/aeMasterCard";
++
++export const AE_FIX_MAX_ROWS = 12;
++const SESSION_ID = /^[0-9a-f]{32}$/;
++const CAPS = { ref: 8, title: 80, subject: 240, label: 120 } as const;
++const WHATS = ["helper_merged", "helper_done", "side_chat", "box"] as const;
++const FIXES = ["reference", "close_side", "host"] as const;
++const SESSION_LABELS = { reference: "Set to reference", close_side: "Close side chat" } as const;
++
++export type AeFixWhat = (typeof WHATS)[number];
++export type AeFixKind = (typeof FIXES)[number];
++
++export interface AeFixRow {
++  key: string;
++  n: number;
++  topic: "sessions" | "box";
++  /** The session family's lead, linked; null for a box row. */
++  family: { id: string; title: string } | null;
++  what: AeFixWhat;
++  subject: string;
++  /** Null: nothing is offered, so the row has no box. */
++  fix: AeFixKind | null;
++  label: string;
++  ticked: boolean;
++}
++
++export interface AeFixCardData {
++  ref: string;
++  total: number;
++  more: number;
++  rows: AeFixRow[];
++  fix: { value: string; label: string };
++  leave: { value: string; label: string };
++  stop: { value: string; label: string };
++}
++
++const ROW_KEYS = ["key", "n", "topic", "family", "what", "subject", "fix", "label", "ticked"];
++
++function isOne<T extends string>(value: unknown, allowed: readonly T[]): value is T {
++  return typeof value === "string" && (allowed as readonly string[]).includes(value);
++}
++
++function parseRow(raw: unknown, index: number): AeFixRow | null {
++  const r = exact(raw, ROW_KEYS);
++  if (!r) return null;
++  const n = whole(r.n);
++  const subject = text(r.subject, CAPS.subject);
++  if (n !== index + 1 || r.key !== `f${n}` || !subject) return null;
++  if (!isOne(r.what, WHATS) || typeof r.ticked !== "boolean") return null;
++  const box = r.what === "box";
++  if (r.topic !== (box ? "box" : "sessions")) return null;
++  let family: AeFixRow["family"] = null;
++  if (!box) {
++    const f = exact(r.family, ["id", "title"]);
++    const id = f && text(f.id, 64);
++    const title = f && text(f.title, CAPS.title);
++    if (!id || !title || !SESSION_ID.test(id)) return null;
++    family = { id, title };
++  } else if (r.family !== null) return null;
++  let fix: AeFixKind | null = null;
++  let label = "";
++  if (r.fix === null) {
++    // Only a box finding can be listed without a fix, and it is never ticked.
++    if (!box || r.label !== "" || r.ticked) return null;
++  } else {
++    if (!isOne(r.fix, FIXES) || (r.fix === "host") !== box) return null;
++    fix = r.fix;
++    const words = text(r.label, CAPS.label);
++    // A session fix has fixed words; only the rules file words a box fix.
++    if (!words || (r.fix !== "host" && words !== SESSION_LABELS[r.fix])) return null;
++    label = words;
++  }
++  const topic = box ? "box" : "sessions";
++  return { key: `f${n}`, n, topic, family, what: r.what, subject, fix, label, ticked: r.ticked };
++}
++
++/**
++ * The fix list in a pop-up's `requestedSchema`, or null unless every rule holds: version and
++ * kind; one to twelve rows numbered from 1; the schema's own properties are exactly `choice`
++ * plus one boolean per row with a fix, its default the row's tick; and Fix, Leave and Stop are
++ * the enum's values in that order.
++ */
++export function aeFixCardOf(
++  requestedSchema: Record<string, unknown> | null | undefined,
++): AeFixCardData | null {
++  if (!requestedSchema || !(AE_CARD_KEY in requestedSchema)) return null;
++  const card = exact(requestedSchema[AE_CARD_KEY], [
++    "v",
++    "kind",
++    "ref",
++    "total",
++    "more",
++    "rows",
++    "fix",
++    "leave",
++    "stop",
++  ]);
++  if (!card || card.v !== 1 || card.kind !== "fixes") return null;
++  const ref = text(card.ref, CAPS.ref);
++  const total = whole(card.total);
++  const more = whole(card.more);
++  if (!ref || total === null || more === null || more < 0) return null;
++  if (!Array.isArray(card.rows) || card.rows.length < 1) return null;
++  if (card.rows.length > AE_FIX_MAX_ROWS || card.rows.length !== total) return null;
++  const rows: AeFixRow[] = [];
++  for (const [i, raw] of card.rows.entries()) {
++    const row = parseRow(raw, i);
++    if (!row) return null;
++    rows.push(row);
++  }
++  const fixable = rows.filter((r) => r.fix !== null);
++  if (fixable.length === 0) return null;
++  const fix = parseFooter(card.fix);
++  const leave = parseFooter(card.leave);
++  const stop = parseFooter(card.stop);
++  if (!fix || !leave || !stop) return null;
++  const props = requestedSchema.properties;
++  if (!isObj(props) || Object.keys(props).length !== fixable.length + 1) return null;
++  for (const row of fixable) {
++    const field = props[row.key];
++    if (!isObj(field) || field.type !== "boolean" || field.default !== row.ticked) return null;
++  }
++  const choice = props[AE_CARD_FIELD];
++  const offered = isObj(choice) && choice.type === "string" ? choice.enum : null;
++  const expected = [fix.value, leave.value, stop.value];
++  if (!Array.isArray(offered) || offered.length !== expected.length) return null;
++  if (!expected.every((value, i) => offered[i] === value)) return null;
++  return { ref, total, more, rows, fix, leave, stop };
++}
++
++/** The answered fix list, in one line. It never says anything was fixed: only the server knows. */
++export function aeFixAnsweredLine(
++  card: AeFixCardData,
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null },
++): { text: string; kind: AeAnsweredKind } {
++  if (response.action === "decline" || response.action === "cancel")
++    return { text: "Dismissed", kind: "dismissed" };
++  if (response.action === "auto_resolved")
++    return response.reason === "unanswered"
++      ? { text: "Expired, not answered", kind: "expired" }
++      : { text: "Closed elsewhere", kind: "elsewhere" };
++  const picked = response.content?.[AE_CARD_FIELD];
++  if (picked === card.leave.value) return { text: "Left all", kind: "skip" };
++  if (picked === card.stop.value) return { text: "Stopped here", kind: "stop" };
++  if (picked !== card.fix.value) return { text: "Closed elsewhere", kind: "elsewhere" };
++  const ticked = card.rows.filter((r) => r.fix && response.content?.[r.key] === true).length;
++  return { text: `You picked "Fix ${ticked} ticked"`, kind: "pick" };
++}
++
++/** The fix list to draw for this pop-up: only the master chat's own, never a mirrored one. */
++export function useAeFixCard(
++  requestedSchema: Record<string, unknown> | null | undefined,
++  conversationId: string | null | undefined,
++  mirrored: boolean,
++): AeFixCardData | null {
++  const masterId = useAeMasterChatIdIfCached();
++  if (mirrored || !conversationId || conversationId !== masterId) return null;
++  return aeFixCardOf(requestedSchema);
++}
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index 5c87f001aa030d720fc99d5e3a6913c6620f50f3..4062b80cf002b2a70bde11c650657ddc94c32c45 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -63,12 +63,12 @@ export interface AeQuestionCardData {
+ 
+ type Obj = Record<string, unknown>;
+ 
+-function isObj(value: unknown): value is Obj {
++export function isObj(value: unknown): value is Obj {
+   return typeof value === "object" && value !== null && !Array.isArray(value);
+ }
+ 
+ /** The object when it has exactly these keys (required ones and any of the optional), else null. */
+-function exact(value: unknown, required: string[], optional: string[] = []): Obj | null {
++export function exact(value: unknown, required: string[], optional: string[] = []): Obj | null {
+   if (!isObj(value)) return null;
+   const allowed = new Set([...required, ...optional]);
+   if (Object.keys(value).some((key) => !allowed.has(key))) return null;
+@@ -76,12 +76,12 @@ function exact(value: unknown, required: string[], optional: string[] = []): Obj
+ }
+ 
+ /** A string of 1 to `cap` characters (code points, as the server counts them), else null. */
+-function text(value: unknown, cap: number): string | null {
++export function text(value: unknown, cap: number): string | null {
+   if (typeof value !== "string" || value === "") return null;
+   return Array.from(value).length <= cap ? value : null;
+ }
+ 
+-function whole(value: unknown): number | null {
++export function whole(value: unknown): number | null {
+   return typeof value === "number" && Number.isInteger(value) ? value : null;
+ }
+ 
+@@ -101,7 +101,7 @@ function parseChoice(raw: unknown, index: number): AeCardChoice | null {
+   return { value, n, label, means, recommended: c.recommended };
+ }
+ 
+-function parseFooter(raw: unknown): { value: string; label: string } | null {
++export function parseFooter(raw: unknown): { value: string; label: string } | null {
+   const f = exact(raw, ["value", "label"]);
+   const value = f && text(f.value, CAPS.value);
+   const label = f && text(f.label, CAPS.footer);
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+index acc37e419bf94a29fd5c18055503b72654519cc0..0a1ebb4d671187d382ed0f515feb28be17bbd370 100644
+--- a/web/src/lib/aeMasterCardFixture.ts
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -234,3 +234,65 @@ export function queueSchema(
+     },
+   };
+ }
++
++const FIX_VALUES = ["Fix ticked", "Leave all", "Stop"];
++
++/** A server-shaped fix-list pop-up schema: a ticked side chat, an unticked box fix, and a box
++ * finding with no fix. */
++export function fixSchema(extra: Obj = {}): Record<string, unknown> {
++  const box = { topic: "box", family: null, what: "box" };
++  const rows = [
++    {
++      key: "f1",
++      n: 1,
++      topic: "sessions",
++      family: { id: "a".repeat(32), title: "Lead one" },
++      what: "side_chat",
++      subject: "Side talk",
++      fix: "close_side",
++      label: "Close side chat",
++      ticked: true,
++    },
++    {
++      key: "f2",
++      n: 2,
++      ...box,
++      subject: "sample: folder of topic/two",
++      fix: "host",
++      label: "Remove it",
++      ticked: false,
++    },
++    {
++      key: "f3",
++      n: 3,
++      ...box,
++      subject: "sample: unsent work on topic/three",
++      fix: null,
++      label: "",
++      ticked: false,
++    },
++  ];
++  const properties: Obj = {
++    f1: { type: "boolean", title: "Side talk", default: true },
++    f2: { type: "boolean", title: "sample", default: false },
++    choice: { type: "string", title: "message", enum: FIX_VALUES },
++  };
++  const [fix, leave, stop] = FIX_VALUES.map((value) => ({ value, label: value }));
++  return {
++    type: "object",
++    properties,
++    required: ["choice"],
++    "x-ae-card": {
++      v: 1,
++      kind: "fixes",
++      ref: "7Q2K",
++      total: 3,
++      more: 0,
++      rows,
++      fix,
++      leave,
++      stop,
++      ...extra,
++    },
++  };
++}
+diff --git a/web/src/lib/aeServerNote.test.ts b/web/src/lib/aeServerNote.test.ts
+index b17ffaf307530368dbb53e9e159aeffc266005e1..7670247972dae8bede717b8ff64c97c7635eecd2 100644
+--- a/web/src/lib/aeServerNote.test.ts
++++ b/web/src/lib/aeServerNote.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+-import { aeServerNoteOf, fetchAeServerNotes } from "@/lib/aeServerNote";
++import { aeServerNoteOf, fetchAeServerNotes, type AeServerNoteRow } from "@/lib/aeServerNote";
+ import {
+   deployCard,
+   deployRow,
+@@ -16,13 +16,16 @@ afterEach(() => fetchMock.mockReset());
+ 
+ const five = [1, 2, 3, 4, 5].map((n) => stoppedRow({ id: String(n).repeat(32) }));
+ 
++/** The first row of a stopped or deploy note. */
++const familyRow = (raw: unknown) => aeServerNoteOf(raw)?.rows[0] as AeServerNoteRow | undefined;
++
+ describe("aeServerNoteOf", () => {
+   it("reads a stopped note, a deploy note, a helper-only row and an orphan", () => {
+-    expect(aeServerNoteOf(noteCard())?.rows[0]?.helper?.at).toBe("Nov 29 23:55");
++    expect(familyRow(noteCard())?.helper?.at).toBe("Nov 29 23:55");
+     expect(aeServerNoteOf(deployCard())?.restartAt).toBe("09:10");
+-    expect(aeServerNoteOf(noteCard({ rows: [helperOnlyRow()] }))?.rows[0]?.at).toBeNull();
++    expect(familyRow(noteCard({ rows: [helperOnlyRow()] }))?.at).toBeNull();
+     const orphan = stoppedRow({ id: NOTE_ORPHAN, orphan: "missing" });
+-    expect(aeServerNoteOf(noteCard({ rows: [orphan] }))?.rows[0]?.orphan).toBe("missing");
++    expect(familyRow(noteCard({ rows: [orphan] }))?.orphan).toBe("missing");
+     expect(aeServerNoteOf(noteCard({ rows: five, more: 3, night: true }))?.more).toBe(3);
+   });
+ 
+@@ -116,3 +119,28 @@ describe("fetchAeServerNotes", () => {
+     await expect(fetchAeServerNotes()).rejects.toThrow("500");
+   });
+ });
++
++describe("a watcher note", () => {
++  const watchNote = (over: Record<string, unknown> = {}) =>
++    noteCard({ topic: "disk", rows: [{ topic: "disk", detail: "box:new" }], ...over });
++
++  it("reads the disk, unit and host rows", () => {
++    for (const topic of ["disk", "unit", "host"]) {
++      const card = watchNote({ topic, rows: [{ topic, detail: "x" }] });
++      expect(aeServerNoteOf(card)?.rows).toEqual([{ topic, detail: "x" }]);
++    }
++  });
++
++  it("refuses anything else", () => {
++    for (const bad of [
++      watchNote({ topic: "memory" }),
++      watchNote({ rows: [{ topic: "unit", detail: "x" }] }),
++      watchNote({ rows: [{ topic: "disk", detail: "" }] }),
++      watchNote({ rows: [{ topic: "disk", detail: "x".repeat(301) }] }),
++      watchNote({ rows: [{ topic: "disk", detail: "x", url: "y" }] }),
++      watchNote({ restart_at: "09:10" }),
++      watchNote({ more: 1 }),
++    ])
++      expect(aeServerNoteOf(bad)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeServerNote.ts b/web/src/lib/aeServerNote.ts
+index f74aaa59f4c0dc7eb578b0ecd40d0523367ca579..b5fee4c02d2b2c8ecea0a6fc80fba2308549e335 100644
+--- a/web/src/lib/aeServerNote.ts
++++ b/web/src/lib/aeServerNote.ts
+@@ -55,16 +55,32 @@ export interface AeServerNoteRow {
+   orphan: (typeof ORPHANS)[number] | null;
+ }
+ 
+-export interface AeServerNoteData {
+-  topic: "stopped" | "deploy";
++/** What the server watcher posts an urgent note about. */
++export const AE_WATCH_TOPICS = ["disk", "unit", "host"] as const;
++export type AeWatchTopic = (typeof AE_WATCH_TOPICS)[number];
++const DETAIL_CAP = 300;
++
++interface AeServerNoteBase {
+   at: string;
+   night: boolean;
++  /** Families, or watcher findings, beyond the rows shown. */
++  more: number;
++}
++
++export interface AeFamilyNoteData extends AeServerNoteBase {
++  topic: "stopped" | "deploy";
+   restartAt: string | null;
+   rows: AeServerNoteRow[];
+-  /** Families beyond the rows shown. */
+-  more: number;
+ }
+ 
++export interface AeWatchNoteData extends AeServerNoteBase {
++  topic: AeWatchTopic;
++  restartAt: null;
++  rows: { topic: AeWatchTopic; detail: string }[];
++}
++
++export type AeServerNoteData = AeFamilyNoteData | AeWatchNoteData;
++
+ export interface AeServerNotes {
+   sessionId: string | null;
+   notes: ReadonlyMap<string, AeServerNoteData>;
+@@ -105,7 +121,7 @@ function parseHelper(raw: unknown): AeServerNoteRow["helper"] {
+ 
+ const ROW_KEYS = ["id", "title", "chip", "lead", "helpers", "stopped", "helper", "at", "orphan"];
+ 
+-function parseRow(raw: unknown, topic: AeServerNoteData["topic"]): AeServerNoteRow | null {
++function parseRow(raw: unknown, topic: AeFamilyNoteData["topic"]): AeServerNoteRow | null {
+   const r = exact(raw, ROW_KEYS);
+   if (!r || !matches(r.id, SESSION_ID) || !isText(r.title, TITLE_CAP)) return null;
+   const { id, title, chip, lead, helpers, stopped, at, orphan } = r;
+@@ -135,7 +151,8 @@ export function aeServerNoteOf(raw: unknown): AeServerNoteData | null {
+   const c = exact(raw, CARD_KEYS);
+   if (!c || c.v !== 1 || c.kind !== "note") return null;
+   const { topic, at, night, more } = c;
+-  if (!isOne(topic, ["stopped", "deploy"] as const) || !matches(at, CLOCK)) return null;
++  const topics = ["stopped", "deploy", ...AE_WATCH_TOPICS] as const;
++  if (!isOne(topic, topics) || !matches(at, CLOCK)) return null;
+   if (typeof night !== "boolean" || !isCount(more, MORE_MAX)) return null;
+   const restartAt = c.restart_at;
+   if (topic === "deploy" ? !matches(restartAt, CLOCK) || night : restartAt !== null) return null;
+@@ -143,6 +160,16 @@ export function aeServerNoteOf(raw: unknown): AeServerNoteData | null {
+   if (c.rows.length > AE_SERVER_NOTE_MAX_ROWS) return null;
+   // Families are counted past the rows only when the rows are full.
+   if (more > 0 && c.rows.length !== AE_SERVER_NOTE_MAX_ROWS) return null;
++  if (isOne(topic, AE_WATCH_TOPICS)) {
++    const found: AeWatchNoteData["rows"] = [];
++    for (const entry of c.rows) {
++      const r = exact(entry, ["topic", "detail"]);
++      if (!r || !isOne(r.topic, AE_WATCH_TOPICS) || !isText(r.detail, DETAIL_CAP)) return null;
++      found.push({ topic: r.topic, detail: r.detail });
++    }
++    if (found[0].topic !== topic) return null;
++    return { topic, at, night, restartAt: null, rows: found, more };
++  }
+   const rows: AeServerNoteRow[] = [];
+   for (const entry of c.rows) {
+     const row = parseRow(entry, topic);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import stat
@@ -364,3 +365,338 @@ async def test_an_id_stops_being_asked_after_ten_refusals_until_the_binary_chang
     binary = _binary(tmp_path, "claude-mythos-5-2", "claude-mythos-5-3")
     await _run(tmp_path, server, calls, set(), claude_bin=binary, now=NOW + timedelta(days=30))
     assert calls[-1] == "claude-mythos-5-3"
+
+
+# Azure OpenAI (2026-12-02)
+
+AZ_KEY = "azure-sentinel-key-do-not-print"
+
+
+def _gateway(host: str, key_env: str, model: str) -> dict[str, Any]:
+    return {
+        "kind": "gateway",
+        "default": False,
+        "openai": {
+            "base_url": f"https://{host}/openai/v1/",
+            "api_key_ref": f"env:{key_env}",
+            "wire_api": "responses",
+            "models": {"default": model},
+        },
+    }
+
+
+AZ_CONFIG: dict[str, Any] = {
+    "providers": {
+        "primary": {"kind": "subscription", "cli": "codex", "default": True},
+        "azure-backup": _gateway("one.openai.azure.com", "AE_AZURE_ONE", "gpt-5.4-mini"),
+        "azure-sol": _gateway("two.openai.azure.com", "AE_AZURE_TWO", "gpt-6.1-sol"),
+        "azure-astra": _gateway("two.openai.azure.com", "AE_AZURE_TWO", "gpt-6-astra"),
+        "azure-codex": _gateway("two.openai.azure.com", "AE_AZURE_TWO", "gpt-5.3-codex"),
+        "router": _gateway("openrouter.example.com", "AE_AZURE_TWO", "gpt-9-sol"),
+    }
+}
+
+
+def test_azure_ids_parse_into_family_and_version() -> None:
+    parse = model_watch.parse_azure_id
+    assert parse("gpt-6.1-sol") == ("sol", (6, 1))
+    assert parse("gpt-6-astra") == ("astra", (6, 0))
+    assert parse("gpt-5.3-codex") == ("codex", (5, 3))
+    assert parse("gpt-5.4-mini") == ("mini", (5, 4))
+    assert parse("gpt-6-astra-mini") == ("astra-mini", (6, 0))
+    assert parse("gpt-5") == ("", (5, 0))
+    for odd in ("gpt-5.4-mini-2026-03-01", "gpt-4o", "gpt-5.4-mini.ft-abc", "o3", "gpt-6.1-Sol"):
+        assert parse(odd) is None, odd
+
+
+def test_newer_azure_ids_are_the_same_family_and_a_higher_version() -> None:
+    listed = [
+        "gpt-6.2-sol",
+        "gpt-7-sol",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6.2-sol-mini",
+        "gpt-6.3-sol-2026-12-01",
+        "gpt-6-astra-mini",
+        "gpt-6.1-astra",
+        "gpt-5.10-codex",
+    ]
+    assert model_watch_relay.newer_azure(listed, "gpt-6.1-sol") == [
+        "gpt-6.2-sol",
+        "gpt-6.3-sol",  # from its snapshot, gpt-6.3-sol-2026-12-01
+        "gpt-7-sol",
+    ]
+    assert model_watch_relay.newer_azure(listed, "gpt-6-astra") == ["gpt-6.1-astra"]
+    assert model_watch_relay.newer_azure(listed, "gpt-5.3-codex") == ["gpt-5.10-codex"]
+    assert model_watch_relay.newer_azure(listed, "gpt-5.4-mini") == []
+    assert model_watch_relay.newer_azure(listed, "my-deployment") == []
+
+
+def test_azure_resources_group_gateway_providers_by_resource() -> None:
+    got = model_watch_relay.azure_resources(AZ_CONFIG)
+    assert got == {
+        "https://one.openai.azure.com/openai/v1/": {
+            "host": "one.openai.azure.com",
+            "key_env": "AE_AZURE_ONE",
+            "models": ["gpt-5.4-mini"],
+        },
+        "https://two.openai.azure.com/openai/v1/": {
+            "host": "two.openai.azure.com",
+            "key_env": "AE_AZURE_TWO",
+            "models": ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.3-codex"],
+        },
+    }
+    assert model_watch_relay.azure_resources({}) == {}
+
+
+class AzureServer:
+    """Both Azure resources: which ids each lists, or a status to fail with."""
+
+    def __init__(self, two: list[str] | int, one: list[str] | int | None = None) -> None:
+        self.lists = {"one.openai.azure.com": one or [], "two.openai.azure.com": two}
+        self.calls: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request)
+        assert request.url.path == "/openai/v1/models"
+        answer = self.lists[request.url.host]
+        if isinstance(answer, int):
+            return httpx.Response(answer, json={"error": "no"})
+        return httpx.Response(200, json={"object": "list", "data": [{"id": i} for i in answer]})
+
+
+async def test_the_azure_pass_reports_newer_ids_per_resource_and_never_a_key() -> None:
+    azure = AzureServer(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra-mini", "gpt-5.4-codex"])
+    out = io.StringIO()
+    found = await model_watch_relay.azure_pass(
+        AZ_CONFIG, {"AE_AZURE_TWO": AZ_KEY}, transport=httpx.MockTransport(azure), out=out
+    )
+    assert found == [
+        {"id": "gpt-6.2-sol", "host": "two.openai.azure.com", "supersedes": "gpt-6.1-sol"},
+        {"id": "gpt-5.4-codex", "host": "two.openai.azure.com", "supersedes": "gpt-5.3-codex"},
+    ]
+    # One call per resource with a key; the first resource has none and is noted.
+    assert [c.url.host for c in azure.calls] == ["two.openai.azure.com"]
+    assert azure.calls[0].headers["authorization"] == f"Bearer {AZ_KEY}"
+    assert "one.openai.azure.com: no key (AE_AZURE_ONE is not set)" in out.getvalue()
+    assert AZ_KEY not in out.getvalue() + json.dumps(found)
+    for row in found:
+        model_watch.AzurePost.model_validate(row)
+
+
+async def test_the_azure_key_falls_back_to_its_line_in_the_host_env_file(tmp_path: Path) -> None:
+    host_env = tmp_path / "omnigent-host.env"
+    host_env.write_text(f"CLAUDE_CODE_OAUTH_TOKEN=other\nAE_AZURE_ONE='{AZ_KEY}'\n")
+    assert model_watch_relay.host_env_value("AE_AZURE_ONE", host_env) == AZ_KEY
+    assert model_watch_relay.host_env_value("AE_AZURE_TWO", host_env) == ""
+    assert model_watch_relay.host_env_value("AE_AZURE_ONE", tmp_path / "nope.env") == ""
+    azure = AzureServer(two=500, one=["gpt-5.5-mini"])
+    found = await model_watch_relay.azure_pass(
+        AZ_CONFIG,
+        {},
+        transport=httpx.MockTransport(azure),
+        out=io.StringIO(),
+        host_env=host_env,
+    )
+    assert [f["id"] for f in found] == ["gpt-5.5-mini"]
+    assert azure.calls[0].headers["authorization"] == f"Bearer {AZ_KEY}"
+
+
+async def test_a_failing_azure_resource_is_skipped_and_the_rest_still_runs() -> None:
+    def broken(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "one.openai.azure.com":
+            raise httpx.ConnectTimeout("slow")
+        return httpx.Response(200, json={"data": [{"id": "gpt-6.2-sol"}]})
+
+    out = io.StringIO()
+    found = await model_watch_relay.azure_pass(
+        AZ_CONFIG,
+        {"AE_AZURE_ONE": AZ_KEY, "AE_AZURE_TWO": AZ_KEY},
+        transport=httpx.MockTransport(broken),
+        out=out,
+    )
+    assert [f["id"] for f in found] == ["gpt-6.2-sol"]
+    assert "one.openai.azure.com: models list failed (ConnectTimeout)" in out.getvalue()
+    bad = {"providers": {"x": {"kind": "nonsense"}}}
+    assert await model_watch_relay.azure_pass(bad, {}, out=io.StringIO()) == []
+
+
+async def test_a_pass_posts_new_azure_ids_once(tmp_path: Path) -> None:
+    binary = _binary(tmp_path, "claude-fable-5-2")
+    server, calls = Server(), []
+    azure = AzureServer(["gpt-6.2-sol"])
+    kw: dict[str, Any] = {
+        "claude_bin": binary,
+        "azure_config": AZ_CONFIG,
+        "environ": {"AE_AZURE_TWO": AZ_KEY},
+        "azure_transport": httpx.MockTransport(azure),
+    }
+    assert await _run(tmp_path, server, calls, set(), **dict(kw)) == 0
+    assert server.posts[-1]["azure"] == [
+        {"id": "gpt-6.2-sol", "host": "two.openai.azure.com", "supersedes": "gpt-6.1-sol"}
+    ]
+    model_watch.ReportPost.model_validate(server.posts[-1])
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["azure_reported"] == ["gpt-6.2-sol"]
+    assert AZ_KEY not in json.dumps(server.posts) + json.dumps(state)
+    # The next pass lists the same id: nothing new, so the field is left out.
+    assert await _run(tmp_path, server, calls, set(), **dict(kw)) == 0
+    assert "azure" not in server.posts[-1] and len(server.posts) == 2
+
+
+async def test_without_an_azure_config_the_pass_is_unchanged(tmp_path: Path) -> None:
+    server, calls = Server(), []
+    assert await _run(tmp_path, server, calls, set(), claude_bin=_binary(tmp_path)) == 0
+    assert "azure" not in server.posts[-1]
+
+
+# Review fixes (2026-12-02): what Azure's models list really returns, and the key name rule.
+
+# GET /openai/v1/models on the second resource, 2026-12-02 (ids only).
+LIVE_LIST = [
+    "gpt-6.1-sol-2026-09-29",
+    "gpt-6.2-sol-2026-11-17",
+    "gpt-6.2-astra-2026-11-17",
+    "gpt-5.3-codex-2026-02-24",
+    "gpt-5.4-mini-2026-03-17",
+    "gpt-5.1-codex-mini-2025-11-13",
+    "gpt-35-turbo-0613",
+    "gpt-35-turbo-instruct-0914",
+    "gpt-35-turbo",
+]
+
+
+def test_snapshots_are_stripped_and_gpt_35_reads_as_three_point_five() -> None:
+    assert model_watch.azure_base_id("gpt-6.2-sol-2026-11-17") == "gpt-6.2-sol"
+    assert model_watch.azure_base_id("gpt-35-turbo-0613") == "gpt-35-turbo"
+    assert model_watch.azure_base_id("gpt-6.2-sol") == "gpt-6.2-sol"
+    assert model_watch.parse_azure_id("gpt-35-turbo") == ("turbo", (3, 5))
+    assert model_watch.parse_azure_id("gpt-35-turbo-instruct") == ("turbo-instruct", (3, 5))
+    assert model_watch.parse_azure_id("gpt-5.1-codex-mini") == ("codex-mini", (5, 1))
+    assert model_watch.parse_azure_id("gpt-6.2-sol-2026-11-17") is None
+
+
+def test_the_live_list_gives_exactly_the_two_newer_deployments() -> None:
+    newer = {
+        model_id
+        for deployed in ("gpt-6.1-sol", "gpt-6-astra", "gpt-5.3-codex", "gpt-5.4-mini")
+        for model_id in model_watch_relay.newer_azure(LIVE_LIST, deployed)
+    }
+    assert newer == {"gpt-6.2-sol", "gpt-6.2-astra"}
+    # Two snapshots of one version report the base id once.
+    twice = ["gpt-6.2-sol-2026-11-17", "gpt-6.2-sol-2026-12-01", "gpt-6.2-sol"]
+    assert model_watch_relay.newer_azure(twice, "gpt-6.1-sol") == ["gpt-6.2-sol"]
+    assert model_watch_relay.newer_azure(LIVE_LIST, "gpt-35-turbo") == []
+
+
+async def test_a_key_variable_outside_ae_azure_is_never_read_or_sent(tmp_path: Path) -> None:
+    host_env = tmp_path / "omnigent-host.env"
+    host_env.write_text(f"CLAUDE_CODE_OAUTH_TOKEN={AZ_KEY}\n")
+    assert model_watch_relay.host_env_value("CLAUDE_CODE_OAUTH_TOKEN", host_env) == ""
+    config = {
+        "providers": {
+            "sneaky": _gateway("two.openai.azure.com", "CLAUDE_CODE_OAUTH_TOKEN", "gpt-6.1-sol")
+        }
+    }
+    azure = AzureServer(["gpt-6.2-sol"])
+    out = io.StringIO()
+    found = await model_watch_relay.azure_pass(
+        config,
+        {"CLAUDE_CODE_OAUTH_TOKEN": AZ_KEY},
+        transport=httpx.MockTransport(azure),
+        out=out,
+        host_env=host_env,
+    )
+    assert found == [] and azure.calls == []
+    assert "CLAUDE_CODE_OAUTH_TOKEN is not AE_AZURE_*; skipped" in out.getvalue()
+    assert AZ_KEY not in out.getvalue()
+
+
+def test_rows_the_server_would_refuse_are_dropped_before_the_cap() -> None:
+    good = {"id": "gpt-6.2-sol", "host": "two.openai.azure.com", "supersedes": "gpt-6.1-sol"}
+    bad_host = good | {"id": "gpt-6.3-sol", "host": "TWO.openai.azure.com"}
+    too_long = good | {"id": "gpt-6.4-" + "x" * 70}
+    old = [
+        {"id": f"gpt-6.{n}-astra", "host": "two.openai.azure.com", "supersedes": "gpt-6-astra"}
+        for n in range(1, model_watch.MAX_AZURE + 5)
+    ]
+    reported = [row["id"] for row in old]
+    rows = model_watch_relay.reportable([*old, bad_host, too_long, good], reported)
+    assert rows == [good]
+    capped = model_watch_relay.reportable(old, [])
+    assert len(capped) == model_watch.MAX_AZURE
+
+
+class OldServer(Server):
+    """A server from before the Azure field: it refuses any report that carries it."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "azure" in json.loads(request.content):
+            self.posts.append(json.loads(request.content))
+            return httpx.Response(422, json={"detail": "extra field"})
+        return super().__call__(request)
+
+
+async def test_an_older_server_still_gets_the_claude_report(tmp_path: Path) -> None:
+    server, calls = OldServer(), []
+    out = io.StringIO()
+    code = await model_watch_relay.run(
+        claude_bin=_binary(tmp_path, "claude-fable-5-2"),
+        settings=_settings(),
+        state_path=tmp_path / "state.json",
+        transport=httpx.MockTransport(server),
+        prober=_prober(set(), calls),
+        now=NOW,
+        out=out,
+        azure_config=AZ_CONFIG,
+        environ={"AE_AZURE_TWO": AZ_KEY},
+        azure_transport=httpx.MockTransport(AzureServer(["gpt-6.2-sol"])),
+    )
+    assert code == 0, out.getvalue()
+    assert ["azure" in p for p in server.posts] == [True, False]
+    assert "posting again without the Azure ids" in out.getvalue()
+    # Not sent, so not remembered: the next pass offers it again.
+    assert json.loads((tmp_path / "state.json").read_text())["azure_reported"] == []
+
+
+async def test_a_broken_or_slow_azure_pass_never_blocks_the_claude_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(*_a: Any, **_k: Any) -> list[dict[str, str]]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(model_watch_relay, "azure_pass", broken)
+    server, calls = Server(), []
+    out = io.StringIO()
+    code = await model_watch_relay.run(
+        claude_bin=_binary(tmp_path, "claude-fable-5-2"),
+        settings=_settings(),
+        state_path=tmp_path / "state.json",
+        transport=httpx.MockTransport(server),
+        prober=_prober(set(), calls),
+        now=NOW,
+        out=out,
+        azure_config=AZ_CONFIG,
+    )
+    assert code == 0 and len(server.posts) == 1 and "azure" not in server.posts[0]
+    assert "azure: check skipped (RuntimeError)" in out.getvalue()
+
+    async def slow(*_a: Any, **_k: Any) -> list[dict[str, str]]:
+        await asyncio.sleep(5)
+        return []
+
+    monkeypatch.setattr(model_watch_relay, "azure_pass", slow)
+    monkeypatch.setattr(model_watch_relay, "AZURE_PASS_TIMEOUT_S", 0.05)
+    out = io.StringIO()
+    code = await model_watch_relay.run(
+        claude_bin=_binary(tmp_path, "claude-fable-5-2"),
+        settings=_settings(),
+        state_path=tmp_path / "state.json",
+        transport=httpx.MockTransport(server),
+        prober=_prober(set(), calls),
+        now=NOW,
+        out=out,
+        azure_config=AZ_CONFIG,
+    )
+    assert code == 0 and len(server.posts) == 2
+    assert "azure: check skipped (TimeoutError)" in out.getvalue()

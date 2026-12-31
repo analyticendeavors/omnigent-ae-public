@@ -17,24 +17,21 @@
 // it one panel holds: the evidence line, the item's facts in one row of equal boxes, one row of
 // actions (the primary first, Dismiss at the far right) and one hint line. The panel is built as
 // a main column so phase 2 can add a history box beside it without moving anything.
-//
-// The pane (2026-11-18, needsPane.ts): at the wide band a click on an area or source line fills a pane in the
-// wall's place instead of opening rows under the line. The pane's rows are made by this file's own row code
-// (shell and finish, through attention.ts rowNode), so a row looks and acts the same in both places; one
-// message store and one selection serve both.
 
-import type { AttentionItem, AttentionOverview, AttentionSource } from "./api";
+import { notCounted, notForYou, type AttentionItem, type AttentionOverview, type AttentionSource } from "./api";
 import {
+  REREADING_WORDS,
   type Block,
   type Panel,
   type TableHooks,
   comesBackOn,
   countsText,
-  dismissedList,
   draw as redrawPanel,
   emptyText,
   isPhone,
+  fixWord,
   mergeFacts,
+  openLotPage,
   part,
   readCardOf,
   markNewUrgent,
@@ -46,14 +43,19 @@ import {
   slug,
   toolButton,
   trackRowOrder,
+  workingOf,
 } from "./attention";
+import { type ReviewSplit, reviewSplit } from "./needsReviewSplit";
 import { attentionView } from "./attentionView";
-import { setFilter, SOURCE_NAMES } from "./attentionStore";
-import { getCards } from "./cardState";
+import { getFilterRepo, setFilter, SOURCE_NAMES, uncounted } from "./attentionStore";
+import { getGit, itemsByRepo } from "./gitStore";
+import { mergingNode } from "./prs";
+import { cardGone, getCards } from "./cardState";
 import { button, el, notice, replaceChildren } from "./dom";
 import { describeError } from "./api";
 import { rememberedFold, saveFold } from "./fold";
-import { arrowRightIcon, checkIcon, chevronIcon, chevronsDownIcon, chevronsUpIcon, closeIcon, externalLinkIcon, layoutGridIcon, listCheckIcon } from "./icons";
+import { checkIcon, chevronIcon, chevronsDownIcon, chevronsUpIcon, closeIcon, externalLinkIcon, layoutGridIcon, listCheckIcon } from "./icons";
+import { calendarEventIcon, circleDashedIcon, coinIcon, databaseIcon, gaugeIcon, gitBranchIcon, issueIcon, keyIcon, lockIcon, serverIcon, sharedIcon, shieldCheckIcon, tallVideoIcon, usersIcon, youtubeIcon } from "./icons";
 import {
   type AreaGroup,
   type Fact,
@@ -68,14 +70,21 @@ import {
   assignColumns,
   placeLines,
   columnCount,
-  planOpen,
-  planKey,
-  listCost,
+  defaultOpenIds,
   evidenceText,
   factsOf,
   hasSeveralKinds,
+  communityKind,
+  copyOldest,
+  groupUrgent,
   kindName,
+  kindSections,
   rowsShown,
+  type UrgentSource,
+  URGENT_ROWS,
+  urgentFoldId,
+  urgentShown,
+  urgentSummary,
   sourcePreview,
   sourceCounts,
   sourceList,
@@ -83,18 +92,69 @@ import {
   unknownLines,
   unreadSources,
 } from "./needsModel";
-import { createBulkBar, groupPickBox, pickBox, syncPicks, watchPicks } from "./needsBulk";
-import { type Pane, type PaneDeps, type PaneSection, type PaneTarget, type PaneView, sameTarget } from "./needsPane";
-import { closedCopyButton, markStale, skipButton, socialRow } from "./needsPost";
-import { ageText, historyBox, showPost, snoozeBlock, snoozeDropdown, snoozeMenu, snoozedNode, socialPicture } from "./needsMore";
+import { createBulkBar, groupPickBox, pickBox, syncPicks } from "./needsBulk";
+import { closedCopyButton, dbxRow, markStale, skipButton, socialRow } from "./needsPost";
+import { ageText, historyBox, showComments, showPost, snoozeBlock, snoozeDropdown, snoozeMenu, socialPicture } from "./needsMore";
+import { barCount, dismissedBar, snoozedBar } from "./footBars";
+import { homeTz, pruneSnoozeDrafts } from "./snoozeMenu";
 import { assignBlock, assignedElsewhere, assignedOnly, assignedSegment, assignedToMe, assigneeChip, saveAssignedOnly } from "./needsAssign";
 import { keepOnly } from "./needsSelect";
+import { issueActButton, issueChip, issueOpenButton, markAllButton, quietBar, quietShown } from "./needsIssues";
+import { shortsReviewButton } from "./needsShorts";
+import { studioCopyButton, studioPreview } from "./needsStudio";
 import { openOrShow } from "./openLink";
-import { createRowMessages, type RowMessage, type RowMessages } from "./rowMessages";
+import { readerFor, resultSlot, setReaderTail, sweepReaders } from "./issueReader";
+import { createRowMessages, sayInRow, type RowMessage, type RowMessages } from "./rowMessages";
+import { type CardGroup, cardGroups, drawsCards, emptyWords, HEADING_ROWS, keyOf, metaOf, statusOf, titleOf, worstFirst } from "./needsCards";
+import { calmCard, fitCard, kindIcon, undressCard, unfitCard } from "./needsCardNodes";
 import { DOMAINS, type DomainId } from "./tiles";
 
 /** An item with the kind to name before its title, set when its source has several kinds. */
 type TableItem = AttentionItem & { kindPrefix?: string };
+
+/** A row's kind words. A community row (2026-12-10) names itself ("New issue", "No reply for 9 days") on every tab. */
+const rowKind = (item: AttentionItem): string => (item.source === "community" ? communityKind(item) : kindName(item));
+
+/** Where a row is drawn: the list under its line, or the Overview's urgent block (2026-12-09). */
+type RowPlace = "list" | "urgent";
+
+/** Each source's icon on its heading in the grouped Urgent now (2026-12-10), the same icons its card uses. */
+const URGENT_ICONS: Record<AttentionSource, () => SVGElement> = {
+  git: () => gitBranchIcon(15),
+  "git-mine": () => gitBranchIcon(15),
+  box: () => gaugeIcon(),
+  host: serverIcon,
+  home: () => shieldCheckIcon(),
+  secrets: keyIcon,
+  cost: coinIcon,
+  databricks: databaseIcon,
+  vault: () => lockIcon(),
+  accounts: sharedIcon,
+  family: usersIcon,
+  social: calendarEventIcon,
+  // 2026-12-11: the livestream schedule card's own icon (Social tab plan PR 4).
+  streams: () => youtubeIcon(),
+  studio: () => youtubeIcon(),
+  shorts: () => tallVideoIcon(),
+  issues: () => issueIcon(),
+  community: circleDashedIcon,
+};
+
+/** The urgent block's prefix on its rows' focus keys and panel ids: the same item also has a row in the list. */
+const URGENT_PREFIX = "u:";
+
+/** Give every focus key under *root* the urgent block's prefix (once), so a redraw hands the focus back to this copy of the row. */
+function prefixFocus(root: HTMLElement | null): void {
+  if (!root) return;
+  for (const node of root.querySelectorAll<HTMLElement>("[data-focus]")) {
+    const key = node.dataset.focus ?? "";
+    if (!key.startsWith(URGENT_PREFIX)) node.dataset.focus = `${URGENT_PREFIX}${key}`;
+  }
+}
+
+export type NeedsPlace = "needs" | "reports" | "snoozed" | "dismissed";
+export const PLACE_NAMES: Record<NeedsPlace, string> = { needs: "Needs you", reports: "Reports", snoozed: "Snoozed", dismissed: "Dismissed" };
+const NONE_IN: Record<NeedsPlace, string> = { needs: "", reports: "No reports.", snoozed: "Nothing is snoozed.", dismissed: "Nothing is dismissed." };
 
 export interface NeedsTableOptions {
   /** Open an area's tab (the quiet link at the end of an area row). */
@@ -102,29 +162,45 @@ export interface NeedsTableOptions {
   /** True when *area* has a tab of its own (a box admin's page, or a server with four cards or fewer, has none). */
   hasTab: (area: DomainId) => boolean;
   /** Open the card that owns a source (the opened row's "Open card"). */
-  openCard: (card: string, area: DomainId) => void;
+  openCard: (card: string, area: DomainId, url?: string) => void;
   /** The table container's width in px (tests give one; the page measures the element). */
   measure?: (host: HTMLElement) => number;
-  /** True while a line may fill the pane (the Overview at the wide band); false: a line opens its rows in place. */
-  paneWide?: () => boolean;
-  /** The real card of a source's card id when the wall would show it, else null (the pane's foot). */
-  cardNode?: (card: string) => HTMLElement | null;
 }
 
 export interface NeedsTable {
   hooks: TableHooks;
+  /**
+   * The Ship tab's place (2026-12-22, ship/tab.ts): the list alone ("needs"), or one of what the other tabs keep as
+   * bars under it, whole. It holds on the Ship tab only; null (the start) draws the bars there too.
+   */
+  setPlace: (place: NeedsPlace | null) => void;
   /** Limit the table to one area (an area tab), or null for all of them. */
   setArea: (area: DomainId | null) => void;
   /** Draw again (the tabs changed, so the area rows' links to them did too). */
   redraw: () => void;
+  /** Close the phone's opened item, a sheet over the whole page, before the page goes somewhere else. */
+  closeSheet: () => void;
   /** Remove what the table put outside its own element (the phone's sheet). */
   dispose: () => void;
-  /** Give the table the pane it fills (null: none). */
-  attachPane: (pane: Pane | null) => void;
-  /** What the pane needs from the table. */
-  paneDeps: Pick<PaneDeps, "view" | "redraw" | "focusLine" | "onClear">;
-  /** Open the source that holds row *id* in the pane with that row open; false when there is no pane or no such row. */
-  openInPane: (id: string) => boolean;
+  /**
+   * On an area tab: open *source*'s line and close the area's other lines, scroll the line into view and focus it
+   * (the Overview board's rows, 2026-12-11). On a card tab: focus the item *id* (the board's cells, 2026-12-23), or the
+   * source's first item when none is asked for or it has left. Call it after the tab shows; false when not drawn here.
+   */
+  openSource: (source: AttentionSource, id?: string) => boolean;
+  /** The master Review all as the list's last draw built it (null when the list shows none): the board's button. */
+  reviewAll: () => MasterReview | null;
+  /** Call *listener* after every draw of the list; returns the function that stops it. */
+  onDraw: (listener: () => void) => () => void;
+}
+
+/** The master Review all (2026-12-11): what the list's toolbar button does, for the Overview board to offer as well. */
+export interface MasterReview {
+  total: number;
+  /** The button's title: how many chats it opens and what they do. */
+  title: string;
+  /** Start the reviews; a result or failure note goes into *host* when it is not inside the list. */
+  run: (opener: HTMLElement, host: HTMLElement) => Promise<void>;
 }
 
 // ── small parts ─────────────────────────────────────────────────────────────
@@ -147,11 +223,13 @@ function newMarker(): HTMLElement {
   return el("span", { class: "nt-new", role: "img", "aria-label": "new urgent item", title: "New urgent item since you last opened this" });
 }
 
-function pills(urgent: number, review: number, working: number): HTMLElement {
+/** A line's count pills. *hideUrgent* (the Overview's lines, 2026-12-09) drops the urgent pill from sight, as the
+ * urgent block above the lines names every urgent item; the accessible name still counts it. */
+function pills(urgent: number, review: number, working: number, hideUrgent = false): HTMLElement {
   return el(
     "span",
     { class: "nt-pills", "aria-label": countsText(urgent, review, working) || "Nothing counted", role: "img" },
-    urgent ? el("span", { class: "nt-pill nt-pill-urgent" }, `${urgent} urgent`) : null,
+    urgent && !hideUrgent ? el("span", { class: "nt-pill nt-pill-urgent" }, `${urgent} urgent`) : null,
     review ? el("span", { class: "nt-pill nt-pill-review" }, `${review} to review`) : null,
     working ? el("span", { class: "nt-pill nt-pill-chat" }, `${working} with a chat`) : null,
   );
@@ -169,24 +247,67 @@ function areaPills(area: Pick<AreaGroup, "id" | "urgent" | "review" | "working">
   return counts ? [counts.urgent, counts.review, area.working] : [area.urgent, area.review, area.working];
 }
 
-const PRIMARY_ORDER = [":merge", ":cleanup", ":fix", ":review"];
+const PRIMARY_ORDER = [":draft", ":merge", ":update", ":cleanup", ":fix", ":review"];
 const LABELS: Record<string, string> = {
+  draft: "Draft reply",
   merge: "Merge",
+  update: "Update",
   fix: "Fix",
   review: "Review",
   dismiss: "Dismiss",
   skip: "Skip post",
+  take: "Take it on",
 };
 
 function cardOf(source: AttentionSource): string | null {
-  return getCards()?.cards.find((card) => card.sources.includes(source))?.id ?? null;
+  const id = getCards()?.cards.find((card) => card.sources.includes(source))?.id ?? null;
+  // Secrets is a band of its own inside the box card (cardNav.ts).
+  return id === "box" && source === "secrets" ? "secrets" : id;
+}
+
+/**
+ * Where a card of the box is put right (2026-12-23): Renew opens the key's service on the Secrets band, Look goes to
+ * the Box health band. Null for every other item, and when the box card is off or hidden for this viewer.
+ */
+function boxPlace(item: AttentionItem): { word: string; focus: string; name: string; title: string; card: string } | null {
+  if (cardGone("box")) return null;
+  const key = keyOf(item);
+  if (key) return { word: "Renew", focus: `${item.id}:renew`, name: `Renew ${key}: ${item.title}`, title: "Show this key on the Box tab, with its Rotate page", card: `secrets:${key}` };
+  if (item.kind === "host-failed") return { word: "Look", focus: `${item.id}:look`, name: `Look at Box health: ${item.title}`, title: "Show the Box health band", card: "box" };
+  return null;
+}
+
+/** A row whose opened panel reads its GitHub issue (issueReader.ts, 2026-12-11). */
+const readsIssue = (item: AttentionItem): boolean =>
+  (item.source === "community" || item.source === "issues") && item.url.startsWith("https://github.com/");
+
+/**
+ * The one grey line an issue row keeps of its facts (2026-12-11 mockups): when it comes back, how long a dismiss
+ * lasts, and when it was first seen.
+ */
+function aboutLine(item: AttentionItem): HTMLElement | null {
+  const sentence = (text: string): string => (/[.?!]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
+  const seen = item.first_seen ? Date.parse(item.first_seen) : Number.NaN;
+  const days = item.expires_days;
+  const words = [
+    item.dismissible && item.back_if ? sentence(`Comes back if ${item.back_if}`) : "",
+    item.dismissible && days > 0 ? `Dismiss hides it for ${days} ${days === 1 ? "day" : "days"} (to ${comesBackOn(days)}).` : "",
+    item.back ? sentence(`Came back: ${item.back}`) : "",
+    Number.isNaN(seen) ? "" : `First seen ${new Date(seen).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}.`,
+  ].filter(Boolean);
+  return words.length ? el("p", { class: "ir-about" }, words.join(" ")) : null;
 }
 
 // ── the table ───────────────────────────────────────────────────────────────
 
 export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
   let scope: DomainId | null = null;
+  let place: NeedsPlace | null = null;
   let current: Panel | null = null;
+  // Sources whose every row the last draw's "Assigned to me" filter hid (openSource points at the switch for them).
+  let hiddenByMine = new Set<AttentionSource>();
+  // The source filter of the last draw (openSource points at its Show all when it hides the source).
+  let lastFilter: AttentionSource | null = null;
   let lastData: AttentionOverview | null = null;
 
   // The phone's opened item (2026-11-15): a fixed sheet on document.body, outside the page's container
@@ -202,9 +323,12 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     main: HTMLElement;
     /** The row's text, where attention.ts flashes its messages (null when the row has none). */
     rowText: HTMLElement | null;
+    /** Which copy of the row opened it (the list's, or the urgent block's). */
+    place: RowPlace;
   }
   interface SheetLive {
     id: string;
+    place: RowPlace;
     node: HTMLElement;
     msg: HTMLElement;
     title: HTMLElement;
@@ -219,10 +343,16 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
   /** Lines closed with an urgent item not seen open yet (set each draw). */
   let newMarks = new Set<string>();
   let widthWatch: ResizeObserver | null = null;
-  // The open plan (2026-11-16): made at the first draw, and again only when the areas or sources change,
-  // the column count changes, or the list grows past the screen. Dismissing or handing items to a chat never re-folds a group.
-  // One plan per scope (the Overview and each area tab): a tab plans for its own room.
-  const plans = new Map<string, { key: string; cols: number; count: number; map: Map<string, boolean> }>();
+  // The list's Review all with its menu; a redraw replaces it and reopens a menu that was open.
+  let reviewMenu: ReviewSplit | null = null;
+  // An area tab's source lines (2026-12-11): every line starts closed on each page load, whatever was saved before, and
+  // what the viewer opens or closes lasts for the visit (redraws, the re-read, tab switches), never past a reload.
+  const visitOpen = new Map<string, boolean>();
+  let master: MasterReview | null = null;
+  const drawListeners = new Set<() => void>();
+  const drawn = (): void => {
+    for (const listener of [...drawListeners]) listener();
+  };
   // Which column each area sits in, kept per scope while the areas and the column count stay the same
   // (2026-11-16: nothing moves while the owner works); it is made again only when an area appears or leaves,
   // or the column count changes.
@@ -230,46 +360,84 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
   // The bulk bar (needsBulk.ts) keeps one node for the page's life: it is built with the first panel.
   let bulk: ReturnType<typeof createBulkBar> | null = null;
   const dismissedId = `nt-dismissed-${++tableSeq}`;
+  /** The hidden reports this draw found under the GitHub issues line, for the Reports hidden bar. */
+  let quietHere: { total: number; lines: string[] } | null = null;
   const measure = options.measure ?? ((host: HTMLElement) => host.getBoundingClientRect().width);
-  // The pane (needsPane.ts): its own opened row, the rows it shows (a held message paints for those), the
-  // areas of the last draw it reads from, and a flag that says its rows are being built.
-  let pane: Pane | null = null;
-  let stopPicks: (() => void) | null = null;
-  let paneOpen: string | null = null;
-  let paneIds = new Set<string>();
-  let paneBuild = false;
-  let lastAreas: AreaGroup[] = [];
-  /** Whether the last draw was narrowed to Assigned to me (the pane's empty lines say so). */
-  let lastMine = false;
-  const inWide = (): boolean => !scope && !!pane && (options.paneWide?.() ?? false);
+  /** Issue rows whose phone More fold is open, so a redraw keeps it open. */
+  const moreOpen = new Set<string>();
+  // The Overview's urgent block (2026-12-09): its own opened row (the same item also has a row in the list), and a
+  // flag that says its rows are being built.
+  let urgentOpen: string | null = null;
+  let urgentBuild = false;
+  /** The row opened in one place. */
+  const openIn = (p: Panel, place: RowPlace): string | null => (place === "urgent" ? urgentOpen : p.openRow);
+  /** Where the row being built goes. */
+  const building = (): RowPlace => (urgentBuild ? "urgent" : "list");
+  /** Whether row *id* draws open in *place*. */
+  const rowOpen = (p: Panel, place: RowPlace, id: string): boolean => openIn(p, place) === id;
 
   // The row message (rowMessages.ts): the opened row's own message line, or the page's when no row is open.
-  const paintPane = (now: RowMessage | null): void => {
-    const root = pane?.root;
-    if (!root || !pane?.current()) return;
-    root.querySelectorAll<HTMLElement>(".nt-panel-msg, .nt-page-msg").forEach((node) => node.replaceChildren());
-    if (!now || !paneIds.has(now.id)) return;
-    const line = [...root.querySelectorAll<HTMLElement>(".nt-panel-msg")].find((node) => node.dataset.row === now.id) ?? root.querySelector<HTMLElement>(".nt-pane-msg");
-    line?.replaceChildren(now.line.cloneNode(true));
+  /** Whether the user's last click in a row was in the urgent block's copy (where a row message goes). */
+  let actedInUrgent = false;
+  /** Every title drawn so far: a message about a row that has gone still names its item. */
+  const titles = new Map<string, string>();
+  const failed = (held: RowMessage): boolean => held.line.classList.contains("notice-error");
+  /** A copy of the held line for a place that belongs to row *id* (null: no row's): elsewhere it names its item. */
+  const lineFor = (held: RowMessage, id: string | null): HTMLElement => {
+    const copy = held.line.cloneNode(true) as HTMLElement;
+    const name = held.id === id ? undefined : titles.get(held.id);
+    if (name) copy.prepend(`${name}: `);
+    return copy;
+  };
+  const sheetLine = (held: RowMessage, id: string): HTMLElement => {
+    const copy = lineFor(held, id);
+    copy.classList.add("nt-held");
+    return copy;
   };
   const paintMessage = (p: Panel, now: RowMessage | null, left: string | null): void => {
-    paintPane(now);
     p.root.querySelectorAll<HTMLElement>(".nt-panel-msg, .nt-page-msg").forEach((node) => node.replaceChildren());
+    p.root.querySelectorAll(".nt-row-msg").forEach((node) => node.remove());
     // A phone's sheet shows the message of its own row, and (rather than dropping it) of a row behind it.
-    if (sheet && (now || left === sheet.id)) sheet.msg.replaceChildren(...(now ? [now.line.cloneNode(true)] : []));
+    if (sheet) {
+      if (now) sheet.msg.replaceChildren(sheetLine(now, sheet.id));
+      else if (left === sheet.id) sheet.msg.replaceChildren();
+      else sheet.msg.querySelectorAll(".nt-held").forEach((node) => node.remove());
+    }
     if (!now) return;
     if (sheet) return;
-    const row = [...p.root.querySelectorAll<HTMLElement>(".attn-row")].find((r) => r.dataset.id === now.id);
-    const line = row?.querySelector<HTMLElement>(":scope .nt-panel-msg") ?? p.root.querySelector<HTMLElement>(".nt-page-msg");
-    line?.replaceChildren(now.line.cloneNode(true));
+    // The opened copy of the row holds the line (an item may have a row in the urgent block and one in the list).
+    // With both copies open, the line goes to the copy the user last acted in, else to the list's (fix round 1).
+    const open = [...p.root.querySelectorAll<HTMLElement>(".nt-panel-msg")].filter((node) => node.dataset.row === now.id);
+    const best = (nodes: HTMLElement[]): HTMLElement | undefined =>
+      nodes.find((node) => !!node.closest(".nt-urgent") === actedInUrgent) ??
+      nodes.find((node) => !node.closest(".nt-urgent")) ??
+      nodes[0];
+    const panel = best(open);
+    if (panel) {
+      panel.replaceChildren(now.line.cloneNode(true));
+      return;
+    }
+    // A closed row says it inside its own card: the top of a long list is off screen.
+    const row = best(
+      [...p.root.querySelectorAll<HTMLElement>(".nt-row")].filter((node) => node.dataset.id === now.id && !node.closest("[hidden]")),
+    );
+    if (row) {
+      const copy = lineFor(now, now.id);
+      copy.classList.add("flash", "nt-row-msg");
+      row.append(copy);
+      return;
+    }
+    // No row to hold it: the top line, naming the item.
+    p.root.querySelector<HTMLElement>(".nt-page-msg")?.replaceChildren(lineFor(now, null));
   };
   const messages: RowMessages = createRowMessages(paintMessage);
 
   const clearOnAction = (p: Panel, id: string, event: Event): void => {
+    actedInUrgent = !!(event.target as HTMLElement | null)?.closest?.(".nt-urgent");
     if (messages.current()?.id !== id) return;
     const target = event.target as HTMLElement | null;
     // The row's own toggle is not an action: closing the open row keeps its message (it moves to the page line).
-    if (target?.closest(".nt-toggle")) return;
+    if (target?.closest(".nt-toggle, .nt-row-msg")) return;
     if (target?.closest("button, [role='menuitem']")) messages.set(p, id, null);
   };
 
@@ -294,11 +462,11 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
   const syncSheet = (p: Panel): void => {
     const want = pending;
     pending = null;
-    if (!want || p.openRow !== want.id) {
+    if (!want || openIn(p, want.place) !== want.id) {
       removeSheet();
       return;
     }
-    if (sheet && sheet.id === want.id) {
+    if (sheet && sheet.id === want.id && sheet.place === want.place) {
       // The same row stays open: update in place, keep the node, its scroll and its focus.
       const active = document.activeElement as HTMLElement | null;
       const mark = active && sheet.node.contains(active) ? (active.dataset.focus ?? null) : null;
@@ -310,7 +478,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       const current = want.rowText?.querySelector<HTMLElement>(":scope > .flash");
       if (current) sheet.msg.append(current.cloneNode(true));
       const held = messages.current();
-      if (held) sheet.msg.append(held.line.cloneNode(true));
+      if (held) sheet.msg.append(sheetLine(held, want.id));
       sheet.scroller.replaceChildren(...want.main.childNodes);
       if (mark && !sheet.node.contains(document.activeElement)) {
         [...sheet.node.querySelectorAll<HTMLElement>("[data-focus]")].find((n) => n.dataset.focus === mark)?.focus({ preventScroll: true });
@@ -325,7 +493,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     // Where a Fix, Review or Merge error shows while the sheet is open (showSheetMessage).
     const msg = el("div", { class: "nt-sheet-msg", role: "status", "aria-live": "polite" });
     const heldNow = messages.current();
-    if (heldNow) msg.append(heldNow.line.cloneNode(true));
+    if (heldNow) msg.append(sheetLine(heldNow, id));
     const title = el("h2", { class: "nt-sheet-title", id: titleId }, want.title);
     const node = el(
       "div",
@@ -339,10 +507,10 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     node.addEventListener("click", (event) => clearOnAction(p, id, event), true);
     node.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
-        if (p.openRow !== id) return;
+        if (openIn(p, want.place) !== id) return;
         event.preventDefault();
         event.stopPropagation();
-        toggleRow(p, id);
+        toggleRow(p, id, want.place);
         return;
       }
       if (event.key !== "Tab") return;
@@ -361,26 +529,32 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       }
     });
     document.body.append(node);
-    sheet = { id, node, msg, title, scroller: want.main };
+    sheet = { id, place: want.place, node, msg, title, scroller: want.main };
     // A different row opened: focus moves to Close, and only now.
     want.close.focus({ preventScroll: true });
   };
 
-  const toggleRow = (p: Panel, id: string, inPane = false): void => {
-    const closing = (inPane ? paneOpen : p.openRow) === id;
+  const toggleRow = (p: Panel, id: string, place: RowPlace = "list"): void => {
+    const closing = openIn(p, place) === id;
     // Opening a different row clears the message; the same row keeps it, opened or closed by its toggle (it moves between the page line and the panel).
     const held = messages.current();
-    if (held && held.id !== id && !closing) messages.set(p, held.id, null);
-    if (inPane) paneOpen = closing ? null : id;
+    // A failure whose row has gone stays for its own time: it is all that is left of it.
+    const gone = !!held && failed(held) && !p.root.querySelector(`.nt-row[data-id="${CSS.escape(held.id)}"]`);
+    if (held && held.id !== id && !closing && !gone) messages.set(p, held.id, null);
+    if (place === "urgent") urgentOpen = closing ? null : id;
     else p.openRow = closing ? null : id;
     redrawPanel(p, true);
-    // Closing hands the focus back to the row that was open (a sheet's Close is gone by now).
-    if (closing) {
-      const back = [...(inPane ? (pane?.root ?? p.root) : p.root).querySelectorAll<HTMLElement>("[data-focus]")].find((n) => n.dataset.focus === `${id}:toggle`);
-      back?.focus({ preventScroll: true });
-    } else if (inPane) {
-      // Opening a row in the pane moves the focus to its Close, under the rows.
-      [...(pane?.root.querySelectorAll<HTMLElement>("[data-focus]") ?? [])].find((n) => n.dataset.focus === `${id}:dclose`)?.focus({ preventScroll: true });
+    const find = (root: HTMLElement, key: string): HTMLElement | undefined =>
+      [...root.querySelectorAll<HTMLElement>("[data-focus]")].find((n) => n.dataset.focus === key);
+    // Closing hands the focus back to the row that was open (a sheet's Close is gone by now): its toggle, which an
+    // urgent row keeps focusable though it is not seen.
+    if (closing && place === "urgent") {
+      find(p.root, `${URGENT_PREFIX}${id}:toggle`)?.focus({ preventScroll: true });
+    } else if (closing) {
+      find(p.root, `${id}:toggle`)?.focus({ preventScroll: true });
+    } else if (place === "urgent" && !isPhone()) {
+      // Opening an urgent row in place moves the focus to its Close.
+      find(p.root, `${URGENT_PREFIX}${id}:close`)?.focus({ preventScroll: true });
     } else {
       // Opening a phone's sheet moves the focus into it, to Close.
       document.querySelector<HTMLElement>(".nt-sheet .nt-close")?.focus({ preventScroll: true });
@@ -391,8 +565,8 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
 
   const shell: TableHooks["shell"] = (p, item, meta) => {
     const tone = item.tone === "urgent" ? "red" : "amber";
-    const inPane = paneBuild;
-    const open = (inPane ? paneOpen : p.openRow) === item.id;
+    const place = building();
+    const open = rowOpen(p, place, item.id);
     // The panel exists only while the row is open, so aria-controls is set then (finish) and not here.
     // The button's name is the item's own title, so the name holds the words a sighted person reads.
     const toggle = el(
@@ -402,7 +576,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         class: "nt-toggle",
         "aria-expanded": String(open),
         title: open ? "Close this item" : "Open this item",
-        "data-focus": `${item.id}:toggle`,
+        "data-focus": `${place === "urgent" ? URGENT_PREFIX : ""}${item.id}:toggle`,
       },
       chevronIcon(),
       el("span", { class: "sr-only" }, meta ? `${item.title}, ${meta}` : item.title),
@@ -417,12 +591,13 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       "div",
       {
         class: `bh-need attn-row nt-row bh-t-${tone}${open ? " is-open" : ""}`,
-        "data-key": `row:${item.id}`,
+        "data-key": `${place === "urgent" ? "urgent" : "row"}:${item.id}`,
         "data-id": item.id,
         "data-kind": item.kind,
         "data-tone": item.tone,
       },
-      pickBox(item),
+      // The urgent block's rows have no checkbox at all: the selection is the list's, keyed by item id.
+      place === "urgent" ? null : pickBox(item),
       toggle,
       text,
       el(
@@ -442,14 +617,19 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     text.append(el("span", { class: `bh-dot bh-${tone}`, "aria-hidden": "true" }));
     const prefix = (item as TableItem).kindPrefix;
     if (prefix) text.append(el("span", { class: "nt-kind" }, `${prefix} · `));
-    toggle.addEventListener("click", () => toggleRow(p, item.id, inPane));
+    const openRow = (): void => toggleRow(p, item.id, place);
+    toggle.addEventListener("click", openRow);
     // Any action on the row, opened or closed (header buttons, the panel's buttons), starts a new result: the old
     // message goes first (capture, before the action runs).
     row.addEventListener("click", (event) => clearOnAction(p, item.id, event), true);
     row.addEventListener("click", (event) => {
-      const target = event.target as HTMLElement;
-      if (target.closest("a, button, input, label, select, textarea, .menu, .pr-confirm, .nt-panel, .attn-working")) return;
-      toggleRow(p, item.id, inPane);
+      // The path as dispatched: a button that redraws itself on click (the issue reader's Show the whole issue)
+      // has left the page by now, and a closest() on its old node would miss the panel and fold the row.
+      const inside = event
+        .composedPath()
+        .some((node) => node instanceof Element && node.matches("a, button, input, label, select, textarea, .menu, .pr-confirm, .nt-panel, .attn-working"));
+      if (inside) return;
+      openRow();
     });
     // Age and checked again on the second line when their columns are folded (a narrow page).
     if (checked) text.dataset.checked = checked;
@@ -459,16 +639,36 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
   };
 
   const finish: TableHooks["finish"] = (p, row, item, data) => {
-    const inPane = paneBuild;
-    const open = (inPane ? paneOpen : p.openRow) === item.id;
+    if (drawsCards(scope)) unfitCard(row);
+    else undressCard(row);
+    finishRow(p, row, item, data);
+    if (!drawsCards(scope)) return;
+    const work = workingOf(p, item);
+    const status = (merged: boolean) => statusOf(item, { working: !!work && work.status !== "waiting", merged });
+    fitCard(row, item, {
+      open: rowOpen(p, building(), item.id),
+      work,
+      icon: kindIcon(item, URGENT_ICONS[item.source]),
+      title: titleOf(item),
+      meta: metaOf(item, ageText(item), status(false).words),
+      status,
+      openLink: () => void openOrShow(p.context, item.url, row, (line) => messages.set(p, item.id, line)),
+      openCard: cardOf(item.source) ? () => options.openCard(cardOf(item.source)!, AREA_OF[item.source], item.url) : null,
+    });
+  };
+
+  const finishRow: TableHooks["finish"] = (p, row, item, data) => {
+    const place = building();
+    const urgent = place === "urgent";
+    const open = rowOpen(p, place, item.id);
     const cell = row.querySelector<HTMLElement>(":scope > .nt-cell");
     const actions = row.querySelector<HTMLElement>(".attn-actions");
     const toggle = row.querySelector<HTMLButtonElement>(":scope > .nt-toggle");
     if (!cell || !actions || !toggle) return;
     row.classList.toggle("is-open", open);
     toggle.setAttribute("aria-expanded", String(open));
-    // A pane's panel id carries a prefix so no id can collide with a list row's (a row may be in both places).
-    const pid = `${inPane ? "pane-" : ""}nt-p-${slug(item.id)}`;
+    // The urgent block's panel id carries a prefix so no id can collide with a list row's (a row may be in two places).
+    const pid = `${urgent ? "urgent-" : ""}nt-p-${slug(item.id)}`;
     if (open) toggle.setAttribute("aria-controls", pid);
     else toggle.removeAttribute("aria-controls");
     toggle.title = open ? "Close this item" : "Open this item";
@@ -480,9 +680,52 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     row.querySelector(":scope > .attn-text .nt-assignee")?.remove();
     const chip = assigneeChip(item, data.me);
     if (chip) row.querySelector(":scope > .attn-text .attn-title")?.after(chip);
-    row.classList.toggle("is-elsewhere", assignedElsewhere(item, data.me));
+    row.classList.toggle("is-elsewhere", assignedElsewhere(item, data.me) || notForYou(item));
+    // A GitHub issue (2026-12-09): who it is for on GitHub, at the end of the meta line, and its one Open button.
+    row.querySelector(":scope > .attn-text .nt-gh-who")?.remove();
+    const who = item.source === "issues" ? issueChip(item) : null;
+    if (who) (row.querySelector(":scope > .attn-text .attn-meta") ?? row.querySelector(":scope > .attn-text .attn-title"))?.append(who);
+    // A row a chat is working on shows the chip only (2026-12-12); Open issue stays in the opened row, and the in-place
+    // action comes back with the finished line.
+    const working = Boolean(actions.querySelector(".attn-status-working"));
+    if (item.source === "issues" && item.open_url && !(working && !open) && !actions.querySelector('[data-focus$=":open"]')) {
+      actions.insertBefore(
+        issueOpenButton(item, (url) => void openOrShow(p.context, url, row, (line) => messages.set(p, item.id, line))),
+        actions.firstChild,
+      );
+    }
+    // Phase 2: the in-place action (Mark reviewed, Approve, Run prune) goes first and is the closed row's
+    // button; Open issue then waits in the opened row.
+    if (item.source === "issues" && item.act && !working && !actions.querySelector('[data-focus$=":act"]')) {
+      const act = issueActButton(p, item, row);
+      if (act) actions.insertBefore(act, actions.firstChild);
+    }
+    // YouTube Studio (2026-12-10): Copy desktop prompt is the row's action, closed and open.
+    const studio = item.source === "studio";
+    if (studio && !actions.querySelector('[data-focus$=":copy"]')) {
+      actions.insertBefore(studioCopyButton(p, item), actions.firstChild);
+    }
 
-    // The primary action is the first of Merge, a cleanup, Fix, Review that the row offers.
+    // Shorts review (2026-12-19): Review Shorts is the row's one action, closed and open.
+    const shorts = item.source === "shorts";
+    if (shorts && !actions.querySelector('[data-focus$=":review-shorts"]')) {
+      actions.insertBefore(shortsReviewButton(p, item), actions.firstChild);
+    }
+
+    // A card of the box leads to the place on the Box tab where it is put right.
+    const spot = working ? null : boxPlace(item);
+    if (spot && !actions.querySelector('[data-focus$=":renew"], [data-focus$=":look"]')) {
+      const go = el(
+        "button",
+        { type: "button", class: "btn btn-quiet nt-labelled attn-btn", title: spot.title, "aria-label": spot.name, "data-focus": spot.focus },
+        el("span", { class: "nt-label" }, spot.word),
+      );
+      go.addEventListener("click", () => options.openCard(spot.card, "box"));
+      actions.insertBefore(go, actions.firstChild);
+    }
+
+    // The primary action is the first of Draft reply (a community row, 2026-12-11), Merge, a cleanup, Fix, Review that
+    // the row offers.
     // A Social row has no generic Dismiss: it only hides the row, while the Social card counts the post
     // from the plan. The opened row's Skip post (the card's own skip) takes its place; the closed row shows
     // Copy text instead and never Skip post or Posted. Snooze stays on both.
@@ -491,18 +734,21 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       const generic = [...actions.querySelectorAll<HTMLButtonElement>("button[data-focus]")].find((node) => node.dataset.focus?.endsWith(":dismiss"));
       if (generic) {
         generic.replaceWith(open ? skipButton(p, item) : closedCopyButton(p, item));
-        // A closed row marks its post old, so the next opening reads it again.
-        if (!open) markStale(item.slot as string);
+        // A closed row marks its post old, so the next opening reads it again; not while another copy of the row
+        // (the urgent block's or the list's) has it open and shows it.
+        const openSomewhere = [p.openRow, urgentOpen].includes(item.id);
+        if (!open && !openSomewhere) markStale(item.slot as string);
       }
     }
     const buttons = [...actions.querySelectorAll<HTMLButtonElement>("button[data-focus]")];
     const kindOf = (node: HTMLElement) => node.dataset.focus?.slice(node.dataset.focus.lastIndexOf(":")) ?? "";
-    const primary = PRIMARY_ORDER.map((suffix) => buttons.find((node) => kindOf(node) === suffix)).find(Boolean);
+    const go = buttons.find((node) => [":renew", ":look"].includes(kindOf(node)));
+    const primary = go ?? PRIMARY_ORDER.map((suffix) => buttons.find((node) => kindOf(node) === suffix)).find(Boolean);
     for (const node of buttons) {
       const kind = kindOf(node).slice(1);
       node.toggleAttribute("data-primary", node === primary);
       if (!node.querySelector(".nt-label") && !node.classList.contains("attn-clean")) {
-        const word = item.source === "home" && kind === "review" ? "Investigate" : LABELS[kind];
+        const word = item.source === "home" && kind === "review" ? "Investigate" : kind === "fix" ? fixWord(item) : LABELS[kind];
         if (word) {
           node.append(el("span", { class: "nt-label" }, word));
           node.classList.remove("btn-icon");
@@ -510,29 +756,51 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         }
       }
     }
-    if (primary) primary.classList.add("nt-primary");
+    const issueOpen = buttons.find((node) => kindOf(node) === ":act") ?? buttons.find((node) => kindOf(node) === ":open");
+    // Renew and Look only lead somewhere: they keep the quiet style of the vote's drawing.
+    if (primary) primary.classList.toggle("nt-primary", primary !== go);
+    // An issue's action (or else its Open button) is the closed row's button; Dismiss waits in the opened row.
+    // It keeps the quiet outline style, as in the 2026-12-09 mockups.
+    else issueOpen?.toggleAttribute("data-primary", true);
     // A row with no Merge, Clean up, Fix or Review (a box admin's, where chats are off) still has
     // something to do: its Dismiss is the closed row's action, labelled like the others.
-    else {
-      const only = buttons.find((node) => kindOf(node) === ":dismiss" || (social && kindOf(node) === ":copy"));
+    // A community row (2026-12-10) has no other button: Draft reply is its primary for the owner (2026-12-11); for anyone
+    // else its title link is the action, and Dismiss waits in the panel.
+    if (!primary && !issueOpen && item.source !== "community") {
+      const only =
+        (studio ? buttons.find((node) => kindOf(node) === ":copy") : undefined) ??
+        (shorts ? buttons.find((node) => kindOf(node) === ":review-shorts") : undefined) ??
+        buttons.find((node) => kindOf(node) === ":dismiss" || (social && kindOf(node) === ":copy"));
       only?.toggleAttribute("data-primary", true);
+      // A studio row's Copy desktop prompt is its one action, drawn as the primary (2026-12-10 mockup).
+      if (studio || shorts) only?.classList.add("nt-primary");
     }
 
     // Snooze sits in the row's own menu (the opened panel shows its three choices instead, and
     // style.css hides the menu then). Only an item the server can snooze gets one. It always goes
     // last, so the clock sits at the far right on every row, also where Dismiss is the row's action.
-    if (!actions.querySelector(".nt-snooze-menu")) {
+    // A community row keeps its closed line bare (2026-12-10): its three Snooze choices are in the opened panel only.
+    if (!actions.querySelector(".nt-snooze-menu") && item.source !== "community") {
       const menu = snoozeMenu(p, item);
       if (menu) actions.append(menu);
     }
 
     if (!open) {
+      // A closed urgent row shows only its one action: the primary (or the issue's Open, or the only Dismiss), no menus.
+      if (urgent) {
+        // A status chip or a control busy with an action in flight stays; with no primary the row's toggle (kept
+        // focusable, style.css) is its way in (fix round 1).
+        const lead = actions.querySelector<HTMLElement>(":scope > [data-primary]");
+        const keep = (node: Element): boolean => node === lead || node.matches('.attn-status, [role="status"], [aria-busy="true"]');
+        for (const node of [...actions.children]) if (!keep(node)) node.remove();
+        prefixFocus(row);
+      }
       cell.replaceChildren(actions);
       return;
     }
 
     // Open: the actions move into the panel, and the cell holds Close.
-    const close = button("", { title: "Close this item", onClick: () => toggleRow(p, item.id, inPane) });
+    const close = button("", { title: "Close this item", onClick: () => toggleRow(p, item.id, place) });
     close.classList.add("nt-close", "btn-quiet");
     // On a phone the panel is a sheet with its own Close, which is no disclosure of the row; on a
     // desktop the row's Close is the disclosure's control while the panel exists.
@@ -548,7 +816,9 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
 
     const dismiss = buttons.find((node) => kindOf(node) === ":dismiss" || kindOf(node) === ":skip");
     const extras: HTMLElement[] = [];
-    if (item.url.startsWith("https://github.com/") && !actions.querySelector('[data-extra="github"]')) {
+    // An issue whose Open button already goes to the issue needs no second link to it.
+    const sameAsOpen = item.source === "issues" && item.open_url === item.url;
+    if (item.url.startsWith("https://github.com/") && !sameAsOpen && !actions.querySelector('[data-extra="github"]')) {
       const github = button("", { title: "Open this on GitHub in a new tab", onClick: () => void openOrShow(p.context, item.url, row, (line) => messages.set(p, item.id, line)) });
       github.classList.add("nt-labelled");
       github.dataset.extra = "github";
@@ -557,10 +827,10 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       extras.push(github);
     }
     const card = item.source === "social" ? null : cardOf(item.source);
-    if (card && !actions.querySelector('[data-extra="card"]')) {
+    if (card && !go && !actions.querySelector('[data-extra="card"]')) {
       const open = button("", {
         title: `Show the ${SOURCE_NAMES[item.source]} card`,
-        onClick: () => options.openCard(card, AREA_OF[item.source]),
+        onClick: () => options.openCard(card, AREA_OF[item.source], item.url),
       });
       open.classList.add("nt-labelled");
       open.dataset.extra = "card";
@@ -583,9 +853,31 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       post.replaceChildren(layoutGridIcon(16), el("span", { class: "nt-label" }, "Open the post"));
       extras.push(post);
     }
+    if (item.kind === "yt-comments" && !actions.querySelector('[data-extra="comments"]')) {
+      const go = button("", {
+        title: "Open the Social view on its Comments tab",
+        onClick: () => {
+          options.openCard("social", AREA_OF.social);
+          showComments();
+        },
+      });
+      go.classList.add("nt-labelled", "nt-primary");
+      go.toggleAttribute("data-primary", true);
+      go.dataset.extra = "comments";
+      go.dataset.focus = `${item.id}:comments`;
+      go.replaceChildren(layoutGridIcon(16), el("span", { class: "nt-label" }, "Open comments"));
+      extras.push(go);
+    }
     // Social: Copy text, Open on LinkedIn, Posted, Copy picture, Download picture lead the toolbar (the card's
     // own actions), then Open the post, Assign, Snooze, and Skip post last on the right.
     const sr = social ? socialRow(p, item) : null;
+    // An aired Databricks-topic video (2026-12-05): DBX Tracker leads, then Open video.
+    const dr = item.kind === "dbx-live" && item.dbx_slot ? dbxRow(p, item) : null;
+    for (const node of dr?.buttons ?? []) extras.push(node);
+    if (dr) {
+      dr.buttons[0]?.toggleAttribute("data-primary", true);
+      dr.buttons[0]?.classList.add("nt-primary");
+    }
     if (sr) {
       for (const node of sr.buttons) {
         if (dismiss) actions.insertBefore(node, dismiss);
@@ -628,15 +920,41 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       ),
     );
     const hintNode = hint ? el("p", { class: "nt-hint meta" }, hint) : null;
+    const history = historyBox(p.context, item);
+    // An issue row (2026-12-11, option A): the issue itself under the toolbar, the facts down to one grey line.
+    const reads = readsIssue(item);
+    const reader = reads
+      ? readerFor(p.context, item, place, (url) => void openOrShow(p.context, url, row, (line) => messages.set(p, item.id, line)))
+      : null;
+    const result = reads && item.source === "community" ? resultSlot(item.id, () => openLotPage(p, item.id, row)) : null;
     let mainBody: HTMLElement;
-    if (phone) {
+    if (phone && reader) {
+      // The sheet: the result line, the issue stacked, then Assign, Snooze, Open card and the history under one More
+      // fold (closed by default, its state kept per row), and the actions pinned at the bottom.
+      const card = actions.querySelector<HTMLElement>(':scope > [data-extra="card"]');
+      const fold = el(
+        "details",
+        { class: "ir-fold-more", "data-ir-more": item.id },
+        el("summary", { title: "Assign, snooze, open the card or read the history" }, el("b", {}, "More"), el("span", {}, " · assign, snooze, open card, history"), chevronIcon()),
+        el("div", { class: "ir-fold-more-in" }, assignBlock(p, item, data.can_chat, data.me), snoozeBlock(p, item), card, aboutLine(item), history),
+      );
+      fold.open = moreOpen.has(item.id);
+      fold.addEventListener("toggle", () => {
+        if (fold.open) moreOpen.add(item.id);
+        else moreOpen.delete(item.id);
+      });
+      setReaderTail(reader, []);
+      mainBody = el("div", { class: "nt-panel-main nt-panel-ir" }, result, reader, fold, acts);
+    } else if (phone) {
       // The sheet keeps its one column: evidence, facts, the pinned actions, then Assign and Snooze in their own boxes.
       mainBody = el(
         "div",
         { class: "nt-panel-main" },
         evidence,
+        studio ? studioPreview(item) : null,
         sr?.post,
         sr?.picture,
+        dr?.body,
         factsNode,
         acts,
         assignBlock(p, item, data.can_chat, data.me),
@@ -657,7 +975,10 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         else actions.appendChild(node);
       }
       const bar = el("div", { class: "nt-toolbar" }, acts);
-      if (sr) {
+      if (reader) {
+        setReaderTail(reader, [aboutLine(item), history]);
+        mainBody = el("div", { class: "nt-panel-main nt-panel-ir" }, bar, result, reader);
+      } else if (sr) {
         // A Social row (the owner's pick, 2026-11-16): the evidence across the full width, then three columns,
         // the post text, the picture with its buttons, and the facts over the history. Each piece is its own
         // element (nt-post, nt-picbox, nt-facts, nt-hist), so a layout moves them without touching the code.
@@ -671,19 +992,19 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         );
         mainBody = el("div", { class: "nt-panel-main" }, bar, cols);
       } else {
-        const left = el("div", { class: "nt-left" }, evidence, factsNode, hintNode, picture);
+        const left = el("div", { class: "nt-left" }, evidence, studio ? studioPreview(item) : null, dr?.body, factsNode, hintNode, picture);
         mainBody = el("div", { class: "nt-panel-main" }, bar, el("div", { class: "nt-body" }, left));
       }
     }
-    const history = historyBox(p.context, item);
     let panel: HTMLElement | null = null;
     if (phone) {
       // The Merge confirm is built into the row; on a phone it belongs in the sheet, above the actions.
       const confirm = row.querySelector<HTMLElement>(":scope > .pr-confirm");
       if (confirm) mainBody.insertBefore(confirm, acts);
       const rowText = row.querySelector<HTMLElement>(":scope > .attn-text");
-      mainBody.append(history);
-      pending = { id: item.id, tone: item.tone, title: item.title, close, main: mainBody, rowText };
+      if (!reader) mainBody.append(history);
+      if (urgent) prefixFocus(mainBody);
+      pending = { id: item.id, tone: item.tone, title: item.title, close, main: mainBody, rowText, place };
       // attention.ts flashes errors into the row's text, which is behind the sheet: mirror them. One
       // observer at a time; a rebuilt row replaces the one of the row it replaced.
       stopObserving();
@@ -707,31 +1028,109 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       panel = el("div", { class: `nt-panel nt-b${sr ? " nt-panel-social" : ""}`, id: panelId, role: "group", "aria-label": `${item.title}, details` }, mainBody);
     }
     if (panel) row.appendChild(panel);
+    if (urgent) prefixFocus(row);
   };
 
   // ── groups ────────────────────────────────────────────────────────────────
 
+  /** Set a line's open state: for the visit on an area tab, saved per viewer on the Overview. */
+  const setOpen = (id: string, open: boolean): void => {
+    if (scope) visitOpen.set(id, open);
+    else saveFold(id, open);
+  };
   const fold = (p: Panel, id: string, next: boolean): void => {
-    saveFold(id, next);
+    setOpen(id, next);
     redrawPanel(p, true);
   };
 
   /**
-   * A click on an area or source line. At the wide band it fills the pane (a second click on the selected
-   * line closes it) and the line's saved open or closed state is left alone; below it, the line folds as before.
+   * The hidden GitHub issues' rows while the Reports hidden bar is open (2026-12-09; the bar under the lines replaced
+   * the link under the rows on 2026-12-15). Hidden are reports, a review digest the viewer already ticked and a
+   * guest-slot tracker with no slot due (`git_issues.py`), so the rows mix kinds. It notes the count and the lines
+   * the rows sit in, so the bar can open them.
    */
-  const onLine = (p: Panel, target: PaneTarget, id: string, next: boolean): void => {
-    if (!inWide()) {
-      fold(p, id, next);
-      return;
+  function appendQuiet(rows: HTMLElement, data: AttentionOverview, lines: string[], build: (item: AttentionItem) => HTMLElement): void {
+    const quiet = data.quiet ?? [];
+    // `quiet_total` counts the rows the size budget cut too.
+    const total = Math.max(data.quiet_total ?? 0, quiet.length);
+    if (total <= 0) return;
+    quietHere = { total, lines };
+    if (quietShown()) {
+      // Shown, they sit under one Hidden heading (review rounds 1 to 3, 2026-12-12), not under the last kind's rows:
+      // its count is the bar's, as "12 of 15" when the size budget cut rows. It covers several kinds, so rows keep their kind words.
+      rows.appendChild(kindHeading("hidden", "Hidden", total, null, quiet.length));
+      for (const item of quiet) rows.appendChild(build(item));
     }
-    paneOpen = null;
-    if (sameTarget(pane!.current(), target)) pane!.clear(true);
-    else pane!.show(target);
-  };
-  const selected = (target: PaneTarget): boolean => sameTarget(pane?.current() ?? null, target);
+  }
 
-  /** "Show N more" under a source's rows (the list's and the pane's). */
+  /** The Reports hidden bar, when this draw listed the GitHub issues line and it has hidden reports. */
+  function reportsBar(p: Panel): HTMLElement | null {
+    const here = quietHere;
+    if (!here) return null;
+    return quietBar(here.total, () => {
+      // Shown, the rows sit in the GitHub issues line: the line (and its area) open so they can be seen.
+      if (quietShown()) for (const id of here.lines) setOpen(id, true);
+      redrawPanel(p, true);
+    });
+  }
+
+  /** Put each row's kind icon before it. */
+  function addIcons(bars: HTMLElement[], items: AttentionItem[]): void {
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const row of bars.flatMap((bar) => [...bar.querySelectorAll<HTMLElement>("li[data-id]")])) {
+      const item = byId.get(row.dataset.id ?? "");
+      if (item) row.prepend(kindIcon(item, URGENT_ICONS[item.source]));
+    }
+  }
+
+  /** The Reports bar of a card list: it lists the hidden reports itself, as cards. *alone*: the list with no bar. */
+  function reportCards(p: Panel, data: AttentionOverview, alone = false): HTMLElement | null {
+    const quiet = data.quiet ?? [];
+    const total = Math.max(data.quiet_total ?? 0, quiet.length);
+    const rows = quiet.map((item) => rowNode(p, item, data));
+    // No bulk action takes a report, so its card has nothing to tick.
+    for (const row of rows) row.querySelector(":scope > .nt-pick")?.remove();
+    const bar = quietBar(total, () => redrawPanel(p, true), rows, alone);
+    if (bar && (alone || quietShown()) && rows.length && rows.length < total) {
+      bar.append(el("p", { class: "attn-more meta" }, `${total - rows.length} more not shown`));
+    }
+    return bar;
+  }
+
+  /** One group of cards (2026-12-22): its heading when it has one, its cards, and Show N more. */
+  function cardGroupNode(p: Panel, group: CardGroup, data: AttentionOverview): HTMLElement {
+    const mark = group.marks ? markAllButton(p, group.all, (text, reasons, tone) => bulk?.say(text, reasons, tone)) : null;
+    const expanded = p.more.has(group.key);
+    const rest = group.all.length - group.shown.length;
+    let more: HTMLElement | null = null;
+    if (rest > 0 || (expanded && group.all.length > HEADING_ROWS)) {
+      more = el(
+        "button",
+        {
+          type: "button",
+          class: "nc-more",
+          "aria-expanded": String(expanded),
+          title: expanded ? "Show only the first items again" : `Show every item under ${group.name}`,
+          "data-focus": `${group.key}:more`,
+        },
+        expanded ? "Show fewer" : `Show ${rest} more`,
+        chevronIcon(),
+      );
+      more.addEventListener("click", () => {
+        if (expanded) {
+          p.more.delete(group.key);
+          // An open item would keep its group whole, so folding the group closes it.
+          if (group.all.slice(HEADING_ROWS).some((item) => item.id === p.openRow)) p.openRow = null;
+        } else p.more.add(group.key);
+        redrawPanel(p, true);
+      });
+    }
+    const heading = group.name ? kindHeading(group.key, group.name, group.all.length, mark) : null;
+    if (group.urgent) heading?.classList.add("is-urgent");
+    return el("div", { class: "nc-group", "data-group": group.key }, heading, ...group.shown.map((item) => rowNode(p, item, data)), more);
+  }
+
+  /** "Show N more" under a source's rows. */
   function moreNode(p: Panel, block: Block, rest: number, expanded: boolean): HTMLElement {
     const more = el(
       "button",
@@ -752,55 +1151,40 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     return more;
   }
 
-  /** The arrow at a wide source line's right end: decorative, but a click on it is a click on the line. */
-  function opensArrow(line: HTMLElement): HTMLElement {
-    const arrow = el("span", { class: "nt-opens", "aria-hidden": "true" }, arrowRightIcon());
-    arrow.addEventListener("click", () => line.click());
-    return arrow;
+  /**
+   * The GitHub issues rows under a heading per kind (2026-12-12, the approved v2-b mockup): the kind's name and its
+   * row count, then its drawn rows, which drop their kind words (the heading says them). "Mark all N reviewed" sits
+   * on the Your review box heading; its result goes to the bulk result note, as it did on the group line.
+   */
+  function issueSections(p: Panel, block: Block, shown: AttentionItem[], data: AttentionOverview): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    for (const section of kindSections(shown, block.items)) {
+      const mark = section.key === "issue-checklist" ? markAllButton(p, block.items, (text, reasons, tone) => bulk?.say(text, reasons, tone)) : null;
+      // A kind with no name (none today) is headed by the source's name, as the urgent block does.
+      const name = section.name || SOURCE_NAMES[block.source];
+      out.push(kindHeading(section.key, name, section.count, mark));
+      for (const item of section.items) out.push(headed(rowNode(p, item, data)));
+    }
+    return out;
   }
 
-  /** The dismissed link's accessible name, built in one place: "Show 9 dismissed items" or "Hide 1 dismissed item". */
-  const dismissedWords = (n: number, open: boolean): string => `${open ? "Hide" : "Show"} ${n} dismissed ${n === 1 ? "item" : "items"}`;
-
-  /** The "N dismissed" link: a sibling after the counts (never inside the clipped counts span), set by drawTable. */
-  function dismissedLink(p: Panel, n: number): HTMLElement {
-    const link = el("button", {
-      type: "button",
-      class: "nt-dlink",
-      "aria-expanded": String(p.dismissedOpen),
-      "aria-controls": dismissedId,
-      "aria-label": dismissedWords(n, p.dismissedOpen),
-      title: "Items you hid. Restore brings one back.",
-      "data-focus": "dismissed:link",
-    });
-    link.textContent = `${n} dismissed`;
-    link.addEventListener("click", () => setDismissed(p, !p.dismissedOpen, n));
-    return link;
-  }
-
-  function setDismissed(p: Panel, open: boolean, n: number): void {
-    p.dismissedOpen = open;
-    const link = p.root.querySelector<HTMLElement>(".nt-dlink");
-    link?.setAttribute("aria-expanded", String(open));
-    link?.setAttribute("aria-label", dismissedWords(n, open));
-    const box = p.root.querySelector<HTMLElement>(`#${dismissedId}`);
-    if (box) box.hidden = !open;
-  }
-
-  /** The dismissed list at the end of the card: inside the card's padding, no box, Restore on every row. */
-  function dismissedSection(p: Panel, items: AttentionItem[]): HTMLElement | null {
-    if (!items.length) return null;
-    const hide = el("button", { type: "button", class: "nt-dhide", "aria-label": dismissedWords(items.length, true) }, "Hide");
-    hide.addEventListener("click", () => {
-      setDismissed(p, false, items.length);
-      p.root.querySelector<HTMLElement>(".nt-dlink")?.focus();
-    });
+  /** One kind's heading in the GitHub issues rows: its name, its count and, on Your review box, Mark all N reviewed. */
+  function kindHeading(key: string, name: string, count: number, mark: HTMLElement | null, drawn = count): HTMLElement {
+    // "12 of 15" when fewer rows are drawn under it than the count (the size budget cut the hidden rows, review round 3).
+    const cut = drawn < count;
+    const words = cut ? `${drawn} of ${count} items` : `${count} ${count === 1 ? "item" : "items"}`;
     return el(
       "div",
-      { class: "nt-dismissed", id: dismissedId, hidden: !p.dismissedOpen },
-      el("div", { class: "nt-dhead" }, el("span", {}, `Dismissed ${items.length}`), el("span", { class: "nt-dsp" }), hide),
-      dismissedList(p, items, `${dismissedId}-list`, false),
+      { class: "nt-kh", "data-kind": key },
+      el("h3", { class: "nt-kh-hx" }, el("span", { class: "nt-kh-name" }, name), el("span", { class: "nt-kh-n", "aria-label": words, role: "img" }, cut ? `${drawn} of ${count}` : String(count))),
+      mark,
     );
+  }
+
+  /** A row under a kind heading: it drops its kind words (the heading carries them) and, on a phone, floats its dot. */
+  function headed(row: HTMLElement): HTMLElement {
+    row.classList.add("is-headed");
+    return row;
   }
 
   function sourceNode(
@@ -816,7 +1200,6 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     const expanded = p.more.has(block.id);
     const { shown, rest } = rowsShown(block.items, expanded);
     const several = hasSeveralKinds(block.items);
-    const wide = inWide();
     const head = el(
       "button",
       {
@@ -826,40 +1209,38 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         "aria-controls": bodyId,
         "data-focus": `${block.id}:fold`,
       },
-      // At the wide band a source line opens the pane on the right: no chevron (the line keeps its indent) and an
-      // arrow at the line's right end; below it the line folds in place and keeps its chevron (2026-11-18).
-      wide ? null : el("span", { class: "nt-chev", "aria-hidden": "true" }, chevronIcon()),
+      el("span", { class: "nt-chev", "aria-hidden": "true" }, chevronIcon()),
       el("span", { class: "nt-grp-name" }, SOURCE_NAMES[block.source]),
-      pills(...sourcePills(block)),
+      pills(...sourcePills(block), !scope),
       unread ? el("span", { class: "nt-unread", title: `${SOURCE_NAMES[block.source]} could not be read on the last refresh, so its rows may be out of date. It tries again on the next refresh.` }, "?") : null,
       !open && newMarks.has(block.id) ? newMarker() : null,
       open ? null : el("span", { class: "nt-preview" }, sourcePreview(block)),
     );
-    head.addEventListener("click", () => onLine(p, { kind: "source", id: block.source }, block.id, !open));
+    head.addEventListener("click", () => fold(p, block.id, !open));
     const real = block.groups.filter((group) => group.key !== "other");
     const review = reviewAllNode(p, block, { source: block.source }, real.flatMap((group) => group.items), data, "source");
     const rows = el(
       "div",
       { class: "nt-rows", id: bodyId, hidden: !open },
-      ...shown.map((item) => {
-        // The kind prefix is set on a copy, so the shared item stays as the server sent it.
-        const withKind: TableItem = several ? { ...item, kindPrefix: kindName(item) } : item;
-        return rowNode(p, withKind, data);
-      }),
+      ...(block.source === "issues"
+        ? issueSections(p, block, shown, data)
+        : shown.map((item) => {
+            // The kind prefix is set on a copy, so the shared item stays as the server sent it.
+            const withKind: TableItem = several || item.source === "community" ? { ...item, kindPrefix: rowKind(item) } : item;
+            return rowNode(p, withKind, data);
+          })),
     );
     if (block.items.length > shown.length || expanded) rows.appendChild(moreNode(p, block, rest, expanded));
-    const mine = selected({ kind: "source", id: block.source });
-    if (mine) head.setAttribute("aria-current", "true");
+    if (block.source === "issues") appendQuiet(rows, data, [areaFoldId(area.id), block.id], (item) => rowNode(p, { ...item, kindPrefix: kindName(item) } as TableItem, data));
     return el(
       "div",
-      { class: `nt-grp nt-source${mine ? " is-selected" : ""}`, "data-line": block.id, "data-source": block.source, "data-area": area.id },
+      { class: "nt-grp nt-source", "data-line": block.id, "data-source": block.source, "data-area": area.id },
       el(
         "div",
-        { class: `nt-grp-head${wide ? " has-opens" : ""}` },
+        { class: "nt-grp-head" },
         groupPickBox(block.items.map((i) => i.id), SOURCE_NAMES[block.source]),
         head,
-        wide ? el("div", { class: "nt-slot" }, review) : review,
-        wide ? opensArrow(head) : null,
+        review,
       ),
       rows,
     );
@@ -876,26 +1257,24 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     const id = areaFoldId(area.id);
     const bodyId = `nt-b-${slug(id)}`;
     const domain = DOMAINS.find((d) => d.id === area.id)!;
-    // At the wide band the line opens the pane and only the chevron folds, so only the chevron carries the fold state;
-    // below it the line folds too and keeps `aria-expanded` and `aria-controls` (2026-11-18, review).
-    const lineFolds = !inWide();
+    // The line folds too, so it keeps `aria-expanded` and `aria-controls` beside the chevron's (2026-11-18, review).
     const head = el(
       "button",
       {
         type: "button",
         class: "nt-grp-btn",
-        ...(lineFolds ? { "aria-expanded": String(open), "aria-controls": bodyId } : {}),
+        "aria-expanded": String(open),
+        "aria-controls": bodyId,
         "data-focus": `${id}:fold`,
       },
       el("span", { class: "nt-grp-icon", "aria-hidden": "true" }, domain.icon()),
       el("span", { class: "nt-grp-name" }, area.label),
-      pills(...areaPills(area)),
+      pills(...areaPills(area), !scope),
       !open && newMarks.has(id) ? newMarker() : null,
       open ? null : el("span", { class: "nt-preview" }, areaPreview(area)),
     );
-    head.addEventListener("click", () => onLine(p, { kind: "area", id: area.id }, id, !open));
-    // The chevron is its own button (2026-11-18): it folds the area in place at every width, while the rest of
-    // the line keeps its action (the pane at the wide band, a fold below it).
+    head.addEventListener("click", () => fold(p, id, !open));
+    // The chevron is its own button (2026-11-18): it folds the area in place, and so does the rest of the line.
     const chev = el(
       "button",
       {
@@ -910,30 +1289,20 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       chevronIcon(),
     );
     chev.addEventListener("click", () => fold(p, id, !open));
-    const mine = selected({ kind: "area", id: area.id });
-    if (mine) head.setAttribute("aria-current", "true");
-    const go = el(
-      "button",
-      { type: "button", class: "btn btn-secondary nt-go", title: `Open the ${area.label} tab`, "aria-label": `Open the ${area.label} tab` },
-      el("span", { class: "nt-label" }, `${area.label} tab`),
-      // At the wide band the line ends in the shared arrow column instead (2026-11-19), so the button has no icon.
-      inWide() ? null : arrowRightIcon(),
-    );
-    go.addEventListener("click", () => options.openTab(area.id));
+    // The area lines are the Overview's only (an area tab draws its sources flat). Since 2026-12-09 they carry no
+    // "<area> tab" button: the line's arrow and the tab bar already open the area.
     return el(
       "div",
-      { class: `nt-grp nt-area${mine ? " is-selected" : ""}`, "data-line": id, "data-area": area.id },
+      { class: "nt-grp nt-area", "data-line": id, "data-area": area.id },
       el(
         "div",
-        { class: `nt-grp-head${inWide() ? " has-opens" : ""}` },
+        { class: "nt-grp-head" },
         groupPickBox(
           area.sources.flatMap((entry) => entry.block.items.map((i) => i.id)),
           area.label,
         ),
         chev,
         head,
-        inWide() ? el("div", { class: "nt-slot" }, options.hasTab(area.id) ? go : null) : options.hasTab(area.id) ? go : null,
-        inWide() ? opensArrow(head) : null,
       ),
       el(
         "div",
@@ -943,160 +1312,195 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     );
   }
 
-  // ── the pane ──────────────────────────────────────────────────────────────
+  // ── the urgent block (the Overview, 2026-12-09) ───────────────────────────
 
-  const focusLine = (target: PaneTarget): void => {
-    if (!current) return;
-    const root = current.root;
-    const find = (key: string): HTMLElement | undefined =>
-      [...root.querySelectorAll<HTMLElement>("[data-focus]")].find((n) => n.dataset.focus === key && !n.closest("[hidden]"));
-    const sourceLine = target.kind === "source" ? lastAreas.flatMap((area) => area.sources).find((entry) => entry.source === target.id)?.block.id : undefined;
-    const area = target.kind === "area" ? target.id : AREA_OF[target.id];
-    // The line that opened the pane; its area's line when that one is folded away or gone; then the list heading.
-    const node = (sourceLine ? find(`${sourceLine}:fold`) : undefined) ?? find(`${areaFoldId(area)}:fold`);
-    if (node) {
-      node.focus({ preventScroll: true });
-      return;
+  /**
+   * A source in the grouped Urgent now (2026-12-10, the r2 mockup): a heading that folds (icon, name, count, a
+   * one-line summary while folded, and Copy oldest when every row's action is Copy text), then its rows, or a
+   * heading per kind when the level 2 rule says so (groupUrgent). Folds are remembered per heading in fold.ts.
+   */
+  function urgentSource(p: Panel, data: AttentionOverview, group: UrgentSource, build: (item: AttentionItem, prefix?: boolean) => HTMLElement): HTMLElement {
+    const id = urgentFoldId(group.source);
+    const open = rememberedFold(id) ?? true;
+    const bodyId = `${dismissedId}-ug-${slug(group.source)}`;
+    const name = SOURCE_NAMES[group.source];
+    const head = el(
+      "button",
+      { type: "button", class: "nt-ug-btn", "aria-expanded": String(open), "aria-controls": bodyId, "data-focus": `${URGENT_PREFIX}${id}:fold` },
+      el("span", { class: "nt-chev", "aria-hidden": "true" }, chevronIcon()),
+      el("span", { class: "nt-ug-icon", "aria-hidden": "true" }, URGENT_ICONS[group.source]()),
+      el("span", { class: "nt-ug-name" }, name),
+      el("span", { class: "nt-ug-count", "aria-label": `${group.items.length} urgent`, role: "img" }, String(group.items.length)),
+      open ? null : el("span", { class: "nt-ug-sum" }, urgentSummary(group)),
+    );
+    head.addEventListener("click", () => fold(p, id, !open));
+    const oldest = copyOldest(group, data.can_chat);
+    let copy: HTMLButtonElement | null = null;
+    if (oldest) {
+      // The oldest row's own Copy text, with its words: it loads and copies that post's draft and says the result in that row.
+      // With the oldest row drawn its message line says the result; with it folded away the button says it (review
+      // round 1): a short label, and the whole sentence as its title.
+      const sayHere = (text: string, kind: "error" | "info"): void => {
+        const drawn = p.root.querySelector(`.nt-urgent .nt-row[data-id="${CSS.escape(oldest.id)}"]`);
+        if (drawn) {
+          sayInRow(p, oldest.id, text, kind, p.root);
+          return;
+        }
+        const words = copy?.querySelector(".nt-label");
+        if (words) words.textContent = kind === "error" ? "Copy failed" : "No draft yet";
+        if (copy) copy.title = text;
+      };
+      copy = closedCopyButton(p, oldest, sayHere);
+      copy.dataset.focus = `${URGENT_PREFIX}${id}:copy`;
+      copy.title = `Copy the draft of the oldest post: ${oldest.title}`;
+      const label = copy.querySelector(".nt-label");
+      if (label) label.textContent = "Copy oldest";
+      copy.classList.add("nt-ug-copy");
     }
-    const heading = root.querySelector<HTMLElement>("#needs-you-h, .attn-h");
-    if (heading) {
-      heading.tabIndex = -1;
-      heading.focus({ preventScroll: true });
+    const body = el("div", { class: "nt-ug-body", id: bodyId, hidden: !open });
+    // Show more keys of the layout not drawn now (kind headings came or went) are stale: drop them (review round 1).
+    for (const key of [...p.more]) {
+      if (group.headings ? key === id : key.startsWith(`${id}:`)) p.more.delete(key);
     }
-  };
+    if (open) {
+      if (group.headings) {
+        for (const kind of group.kinds) {
+          const kid = urgentFoldId(group.source, kind.key);
+          const kindOpen = rememberedFold(kid) ?? true;
+          const kindBody = `${bodyId}-${slug(kind.key)}`;
+          const kindHead = el(
+            "button",
+            { type: "button", class: "nt-ug-btn", "aria-expanded": String(kindOpen), "aria-controls": kindBody, "data-focus": `${URGENT_PREFIX}${kid}:fold` },
+            el("span", { class: "nt-chev", "aria-hidden": "true" }, chevronIcon()),
+            el("span", { class: "nt-ug-name" }, kind.name || name),
+            el("span", { class: "nt-ug-count is-kind", "aria-label": `${kind.items.length} urgent`, role: "img" }, String(kind.items.length)),
+          );
+          kindHead.addEventListener("click", () => fold(p, kid, !kindOpen));
+          const rows = el("div", { class: "nt-ug-rows", id: kindBody, hidden: !kindOpen });
+          // A kind with no name in GROUPS keeps each row's own kind words.
+          if (kindOpen) urgentRows(p, rows, kind.items, kid, (item) => build(item, !kind.name));
+          body.append(el("div", { class: "nt-ug-kind", "data-kind": kind.key }, el("div", { class: "nt-ug-h nt-ug-h2" }, el("h4", { class: "nt-ug-hx" }, kindHead)), rows));
+        }
+      } else urgentRows(p, body, group.items, id, (item) => build(item));
+    }
+    return el(
+      "div",
+      { class: `nt-ug-src${open ? "" : " is-folded"}`, "data-source": group.source },
+      // The disclosure sits in a real heading (review round 1): level 3 under the card's h2, Copy oldest outside it.
+      el("div", { class: "nt-ug-h" }, el("h3", { class: "nt-ug-hx" }, head), copy),
+      body,
+    );
+  }
 
-  /** The pane's rows for one source: this file's own row code, with the pane's opened row. */
-  function paneSection(p: Panel, data: AttentionOverview, block: Block, heading: boolean, panels: Array<{ item: AttentionItem; panel: HTMLElement }>): { section: PaneSection; review: HTMLElement | null } {
-    const expanded = p.more.has(block.id);
-    const { shown, rest } = rowsShown(block.items, expanded);
-    const several = hasSeveralKinds(block.items);
-    const build = (item: AttentionItem): HTMLElement => {
-      const withKind: TableItem = several ? { ...item, kindPrefix: kindName(item) } : item;
-      const row = rowNode(p, withKind, data);
-      // Stable focus keys for the row's own controls, so a redraw can give the focus back (the title link; the
-      // checkbox and the buttons carry theirs).
-      row.querySelectorAll<HTMLElement>(":scope > .attn-text a:not([data-focus])").forEach((link, i) => (link.dataset.focus = `${item.id}:link${i}`));
-      // The opened row's panel goes under the rows, not inside the row.
-      const panel = row.querySelector<HTMLElement>(":scope > .nt-panel");
-      if (panel && paneOpen === item.id) {
-        panel.remove();
-        panels.push({ item, panel });
+  /** An urgent group's first rows, then "Show N more" naming the next titles (or "Show fewer"), keyed by *key* in p.more. */
+  function urgentRows(p: Panel, host: HTMLElement, items: AttentionItem[], key: string, build: (item: AttentionItem) => HTMLElement): void {
+    // A group that shrank back to URGENT_ROWS or fewer forgets it was expanded, so no "Show fewer" is left over (review round 1).
+    if (items.length <= URGENT_ROWS) p.more.delete(key);
+    const expanded = p.more.has(key);
+    const { shown, rest, next } = urgentShown(items, expanded);
+    host.append(...shown.map(build));
+    if (items.length <= URGENT_ROWS) return;
+    const more = el(
+      "button",
+      {
+        type: "button",
+        class: "nt-ug-more",
+        "aria-expanded": String(expanded),
+        title: expanded ? "Show only the oldest rows again" : "Show every row in this group",
+        "data-focus": `${URGENT_PREFIX}${key}:more`,
+      },
+      el("span", { class: "nt-ug-more-go" }, expanded ? "Show fewer" : `Show ${rest} more`),
+      !expanded && next.length ? el("span", { class: "nt-ug-next" }, ` · ${next.join(", ")}`) : null,
+    );
+    more.addEventListener("click", () => {
+      if (p.more.has(key)) p.more.delete(key);
+      else p.more.add(key);
+      redrawPanel(p, true);
+    });
+    host.append(more);
+  }
+
+
+  /**
+   * "Urgent now": one compact row per listed urgent item, each with its one action, above the area lines. The rows
+   * are this file's own (shell and finish through rowNode), built with the urgent block's place so their panel ids
+   * and focus keys never collide with the same item's row in the list. *hidden* is how many urgent items
+   * the server counted but did not list (its listing was cut to fit).
+   *
+   * "From the community" (2026-12-10) is the same block with its own heading and class, drawn above it: its rows
+   * build in the same urgent place (no checkbox, "u:" focus keys) and their kind words come from communityKind.
+   */
+  function urgentBlock(
+    p: Panel,
+    data: AttentionOverview,
+    items: AttentionItem[],
+    hidden: number,
+    block: { heading: string; cls: string; hid: string; grouped?: boolean } = { heading: "Urgent now", cls: "", hid: "urgent-h", grouped: true },
+  ): HTMLElement | null {
+    if (!items.length && hidden <= 0) return null;
+    // *prefix* false: the row sits under its kind's heading, so it does not name the kind again (2026-12-10).
+    const build = (item: AttentionItem, prefix = true): HTMLElement => {
+      // A studio title already says its kind ("4 Shorts ready to link"), so it is not named twice (2026-12-10 mockup).
+      const withKind: TableItem = prefix && item.source !== "studio" && item.source !== "shorts" ? { ...item, kindPrefix: rowKind(item) } : item;
+      // A merge in flight keeps its one node in the list (prs.ts re-inserts it there): here the row is a plain line.
+      if (item.url && mergingNode(item.url)) {
+        return el(
+          "div",
+          { class: "bh-need attn-row nt-row bh-t-red is-merging", "data-key": `urgent:${item.id}`, "data-id": item.id, "data-tone": item.tone },
+          el(
+            "div",
+            { class: "attn-text" },
+            el("span", { class: "bh-dot bh-red", "aria-hidden": "true" }),
+            withKind.kindPrefix ? el("span", { class: "nt-kind" }, `${withKind.kindPrefix} · `) : null,
+            el("span", { class: "attn-title" }, item.title),
+            el("span", { class: "attn-meta" }, "Merging..."),
+          ),
+          el("div", { class: "nt-cell" }),
+        );
       }
+      const row = rowNode(p, withKind, data);
+      row.querySelectorAll<HTMLElement>(":scope > .attn-text a:not([data-focus])").forEach((link, i) => (link.dataset.focus = `${URGENT_PREFIX}${item.id}:link${i}`));
+      // A grouped row (2026-12-10) shows its age at the end of its one meta line, as the mockup does, instead of the
+      // Age and Checked line; a post's meta already says how late it is.
+      const age = ageText(item);
+      const meta = row.querySelector<HTMLElement>(":scope > .attn-text > .attn-meta");
+      if (block.grouped && age && meta && item.source !== "social") meta.append(` · ${age}`);
       return row;
     };
-    paneBuild = true;
+    urgentBuild = true;
     try {
-      const rows = el("div", { class: "nt-rows" }, ...shown.map(build));
-      // An opened row past the "Show N more" cap keeps its panel (its row stays behind the cap).
-      const hidden = paneOpen ? block.items.find((item) => item.id === paneOpen && !shown.includes(item)) : undefined;
-      if (hidden) build(hidden);
-      for (const item of block.items) paneIds.add(item.id);
-      if (!block.items.length) {
-        const words = lastMine ? `Nothing in ${SOURCE_NAMES[block.source]} is assigned to you` : `Nothing needs you in ${SOURCE_NAMES[block.source]} now`;
-        rows.append(el("p", { class: "attn-empty" }, words));
-      }
-      if (block.items.length > shown.length || expanded) rows.appendChild(moreNode(p, block, rest, expanded));
-      const real = block.groups.filter((group) => group.key !== "other");
-      const review = reviewAllNode(p, block, { source: block.source }, real.flatMap((group) => group.items), data, "source");
-      return {
-        section: { name: heading ? SOURCE_NAMES[block.source] : null, pills: heading ? pills(...sourcePills(block)) : null, review: heading ? review : null, rows },
-        review,
-      };
+      return el(
+        "div",
+        { class: `nt-urgent${block.cls}${block.grouped ? " nt-ug" : ""} nt-table`, role: "group", "aria-labelledby": `${dismissedId}-${block.hid}` },
+        el(
+          "div",
+          { class: "nt-sub nt-urgent-h", id: `${dismissedId}-${block.hid}` },
+          block.heading,
+          block.grouped ? el("span", { class: "nt-ug-order" }, " · oldest first") : null,
+        ),
+        ...(block.grouped ? groupUrgent(items).map((group) => urgentSource(p, data, group, build)) : items.map((item) => build(item))),
+        hidden > 0 ? el("p", { class: "meta nt-urgent-more" }, `${hidden} urgent not shown`) : null,
+      );
     } finally {
-      paneBuild = false;
+      urgentBuild = false;
     }
   }
 
-  const paneView = (target: PaneTarget): PaneView => {
-    paneIds = new Set();
-    const p = current;
-    const data = lastData;
-    const label = target.kind === "source" ? SOURCE_NAMES[target.id] : (DOMAINS.find((d) => d.id === target.id)?.label ?? "");
-    const area = target.kind === "area" ? lastAreas.find((a) => a.id === target.id) : undefined;
-    if (!p || !data) {
-      return { heading: { icon: null, name: label, pills: null, review: null }, sections: [{ name: null, pills: null, review: null, rows: el("p", { class: "meta" }, "Reading...") }], detail: null, card: null };
-    }
-    const panels: Array<{ item: AttentionItem; panel: HTMLElement }> = [];
-    let heading: PaneView["heading"];
-    let sections: PaneSection[];
-    let card: PaneView["card"] = null;
-    if (target.kind === "area") {
-      const domain = DOMAINS.find((d) => d.id === target.id);
-      const sources = area?.sources ?? [];
-      sections = sources.map((entry) => paneSection(p, data, entry.block, true, panels).section);
-      if (!sections.length) {
-        const words = lastMine ? `Nothing in ${label} is assigned to you.` : `Nothing needs you in ${label}.`;
-        sections = [{ name: null, pills: null, review: null, rows: el("p", { class: "attn-empty" }, words) }];
-      }
-      heading = {
-        icon: domain ? domain.icon() : null,
-        name: label,
-        pills: area ? pills(...areaPills(area)) : null,
-        review: null,
-      };
-    } else {
-      const entry = lastAreas.flatMap((a) => a.sources).find((e) => e.source === target.id);
-      const block: Block =
-        entry?.block ?? ({ id: `attn.${target.id}`, source: target.id, items: [], groups: [], urgent: 0, review: 0, working: 0 } as unknown as Block);
-      const built = paneSection(p, data, block, false, panels);
-      sections = [built.section];
-      const cardId = cardOf(target.id);
-      const node = cardId ? (options.cardNode?.(cardId) ?? null) : null;
-      if (cardId && node) {
-        card = { id: cardId, node, label: `${label} card` };
-      }
-      const badge = node?.querySelector<HTMLElement>(".admin-badge")?.cloneNode(true) as Element | null | undefined;
-      badge?.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
-      const domain = DOMAINS.find((d) => d.id === AREA_OF[target.id]);
-      heading = {
-        icon: badge ?? (domain ? domain.icon() : null),
-        name: label,
-        pills: pills(...sourcePills(block)),
-        review: built.review,
-      };
-    }
-    let detail: HTMLElement | null = null;
-    const opened = panels[0];
-    if (opened) {
-      const { item, panel } = opened;
-      const tone = item.tone === "urgent" ? "red" : "amber";
-      const close = button("", { title: "Close this item", onClick: () => toggleRow(p, item.id, true) });
-      close.classList.add("btn-quiet", "nt-close", "nt-detail-close");
-      close.setAttribute("aria-label", `Close ${item.title}`);
-      close.dataset.focus = `${item.id}:dclose`;
-      close.replaceChildren(closeIcon(), el("span", { class: "nt-label" }, "Close"));
-      const prefix = (item as TableItem).kindPrefix;
-      detail = el(
-        "section",
-        { class: `nt-pane-detail bh-t-${tone}`, "aria-label": `${item.title}, opened` },
-        el(
-          "div",
-          { class: "nt-detail-t" },
-          el("span", { class: `bh-dot bh-${tone}`, "aria-hidden": "true" }),
-          el("div", { class: "nt-detail-text" }, el("span", { class: "attn-title" }, prefix ? `${prefix} · ${item.title}` : item.title), item.meta ? el("span", { class: "attn-meta" }, item.meta) : null),
-          close,
-        ),
-        panel,
-      );
-      // The panel's buttons are no longer inside the row, so the row's "any action starts a new result" listener
-      // is set here too (capture, before the action runs).
-      detail.addEventListener("click", (event) => clearOnAction(p, item.id, event), true);
-    }
-    return { heading, sections, detail, card };
-  };
-
-  const paneDeps: NeedsTable["paneDeps"] = {
-    view: paneView,
-    onClear: () => {
-      paneOpen = null;
-    },
-    redraw: () => {
-      if (!current) return false;
-      redrawPanel(current, true);
-      return true;
-    },
-    focusLine,
-  };
+  /**
+   * The header of a card with nothing pending: one row with the title, "Nothing needs you." (with the Checked time)
+   * no tools and no body (the Snoozed and Dismissed bars stay under it, 2026-12-15). It reads nothing of the scope: the
+   * Overview uses it when nothing is pending, and an area tab when it is quiet (2026-12-10, see drawTable).
+   */
+  function emptyHeader(p: Panel, words: string): void {
+    const counts = part(p, ".attn-counts");
+    counts.textContent = "";
+    replaceChildren(part(p, ".attn-tools"), []);
+    const top = p.root.querySelector(":scope > .attn-top");
+    top?.querySelector(":scope > .nt-empty-line")?.remove();
+    const line = el("p", { class: "attn-empty nt-empty-line" }, words);
+    top?.insertBefore(line, part(p, ".attn-tools"));
+    p.root.classList.add("is-empty");
+  }
 
   // ── the composition bar ───────────────────────────────────────────────────
 
@@ -1145,14 +1549,42 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
 
   const drawTable: TableHooks["draw"] = (p, { data, error, filter, phone }) => {
     current = p;
+    // A phone's opened item is a sheet over the page, so a list that does not show has none (Social's own page keeps
+    // its item: its post opens over the sheet).
+    if (phone && scope !== "social" && p.root.closest("[hidden]")) p.openRow = urgentOpen = null;
     lastData = data;
     pending = null;
     drawing = true;
+    quietHere = null;
     const counts = part(p, ".attn-counts");
     const tools = part(p, ".attn-tools");
+    const menuWasOpen = reviewMenu?.popover.isOpen() ?? false;
+    reviewMenu?.popover.close();
+    reviewMenu = null;
     const notes = part(p, ".attn-notes");
     const body = part(p, ".attn-body");
     p.root.classList.add("nt");
+    const cards = drawsCards(scope);
+    p.root.classList.toggle("nt-cards", cards);
+    const at = scope === "ship" ? place : null;
+    if (at) p.root.dataset.place = at;
+    else delete p.root.dataset.place;
+    part(p, ".attn-h").textContent = PLACE_NAMES[at ?? "needs"];
+    // The control in hand in Reports, Snoozed or Dismissed: Restore and Wake take their own row away.
+    // (A pressed button is off while the server answers, and a browser takes the focus from it then.)
+    const active = document.activeElement;
+    const inHandHere =
+      !at || at === "needs"
+        ? null
+        : active && active !== document.body
+          ? p.root.contains(active) ? (active as HTMLElement) : null
+          : p.root.querySelector<HTMLElement>(".nt-fbar-list button:disabled");
+    // The one-row empty header (emptyHeader) is drawn again only while nothing is pending.
+    p.root.classList.remove("is-empty", "is-quiet");
+    p.root.querySelector(":scope > .attn-top > .nt-empty-line")?.remove();
+    // A quiet tab lends the "N chats waiting on you" line to its one row; it goes back under the header after.
+    const lent = p.root.querySelector<HTMLElement>(":scope > .attn-top > .attn-wait");
+    if (lent) p.root.querySelector(":scope > .attn-top")?.after(lent);
     let comp = p.root.querySelector<HTMLElement>(":scope > .nt-comp-slot");
     if (!comp) {
       comp = el("div", { class: "nt-comp-slot" });
@@ -1164,8 +1596,8 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     const top = p.root.querySelector(":scope > .attn-top");
     for (const mount of [bulk.node, bulk.note, bulk.status]) if (!mount.isConnected) top?.appendChild(mount);
     // The dismissed list's id is this table's own, so two tables drawn at once never share one.
-    const hadDismissed = p.root.querySelector<HTMLElement>(`#${dismissedId}`);
-    const focusWasInDismissed = !!hadDismissed && !hadDismissed.hidden && hadDismissed.contains(document.activeElement);
+    const hadDismissed = p.root.querySelector<HTMLElement>('.nt-fbar[data-bar="dismissed"]');
+    const focusWasInDismissed = !!hadDismissed && hadDismissed.contains(document.activeElement);
     const notesList: Array<Node | null> = [];
     if (error) {
       notesList.push(
@@ -1185,8 +1617,14 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       replaceChildren(body, [error ? null : el("p", { class: "meta" }, "Reading...")]);
       drawing = false;
       removeSheet();
+      master = null;
+      // No data: no source is hidden by a filter this draw (fix round 2), so openSource never points at a stale one.
+      hiddenByMine = new Set();
+      lastFilter = null;
+      drawn();
       return;
     }
+    if (p.stopReread) notesList.push(el("p", { class: "attn-rereading meta" }, REREADING_WORDS));
     // An unreadable source keeps today's behavior (its rows keep their last answer and say so);
     // here it is one banner at the top of the table.
     // An area tab shows only the lines about sources in that area; a line about no known source
@@ -1197,17 +1635,27 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         line.words.startsWith("Assignments")
           ? el("p", { class: "nt-banner attn-unknown" }, `${line.words}, so every item counts for you until it can. Reload the page to try again.`)
           : line.source
-          ? el("p", { class: "nt-banner attn-unknown" }, `${line.words} on the last refresh, so its rows may be out of date. It tries again on the next refresh.`)
+          ? el("p", { class: "nt-banner attn-unknown", "data-source": line.source }, `${line.words} on the last refresh, so its rows may be out of date. It tries again on the next refresh.`)
           : el("p", { class: "nt-banner attn-unknown" }, line.words, ". Its rows keep their last answer."),
       );
     }
+    // "N in Needs you" of one repo narrows the source to exactly what it counted (repoPane.ts).
+    const repo = filter ? getFilterRepo() : null;
+    // The pane's own rule (scope, held items, one copy of an item both lists hold), over the whole answer.
+    const counted = repo ? itemsByRepo(attentionView(data).items.filter((item) => !uncounted(item)), getGit().scope) : null;
+    const inPane = new Set(counted?.get(repo?.toLowerCase() ?? "")?.map((item) => item.id));
+    const inRepo = <T extends AttentionItem>(rows: T[]): T[] => (repo ? rows.filter((item) => inPane.has(item.id)) : rows);
+    const repoName = repo ? (repo.split("/")[1] ?? repo) : null;
     if (filter) {
-      const listed = attentionView(data).items;
-      const shownCount = listed.filter((item) => item.source === filter).length;
+      // The total is this tab's own, as its badge and Review all count.
+      const listed = attentionView(data).items.filter((item) => !scope || AREA_OF[item.source] === scope);
+      const matching = inRepo(listed.filter((item) => item.source === filter));
+      const shownCount = matching.length;
+      const what = repo ? `${SOURCE_NAMES[filter]} in ${repoName}` : SOURCE_NAMES[filter];
       // Two filters at once (a source and Assigned to me): one line says what is shown, one Show all clears both.
       const both = !!data.can_chat && assignedOnly(data.me);
-      const mineHere = both ? listed.filter((item) => item.source === filter && assignedToMe(item, data.me)).length : 0;
-      const words = both ? `Assigned to you in ${SOURCE_NAMES[filter]}: ${mineHere || "nothing"}` : `Showing ${shownCount} of ${listed.length}`;
+      const mineHere = both ? matching.filter((item) => assignedToMe(item, data.me)).length : 0;
+      const words = both ? `Assigned to you in ${what}: ${mineHere || "nothing"}` : `Showing ${shownCount} of ${listed.length}`;
       const clear = el(
         "button",
         {
@@ -1215,9 +1663,9 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
           class: "attn-chip",
           "data-focus": "filter:clear",
           title: both ? "Show every source and every assignee again" : "Show every source again",
-          "aria-label": both ? `${words}. Show all` : `${words}, only ${SOURCE_NAMES[filter]}. Show all`,
+          "aria-label": both ? `${words}. Show all` : `${words}, only ${what}. Show all`,
         },
-        both ? `${words} · Show all` : `${words} · ${SOURCE_NAMES[filter]} · Show all`,
+        both ? `${words} · Show all` : `${words} · ${what} · Show all`,
       );
       clear.addEventListener("click", () => {
         if (both) saveAssignedOnly(data.me, false);
@@ -1228,28 +1676,53 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     replaceChildren(notes, notesList);
 
     // Rows keep their place while the page is open: number the whole answer, drop what left.
-    trackRowOrder(attentionView(data).items);
+    // Alerts seen for the first time are numbered worst first; one numbered already never moves.
+    trackRowOrder(worstFirst(attentionView(data).items));
+    for (const item of attentionView(data).items) titles.set(item.id, item.title);
     // "Assigned to me" narrows the table to what is the viewer's; the counts stay the server's.
     const mineOnly = data.can_chat && assignedOnly(data.me);
     const mineOf = <T extends AttentionItem>(rows: T[]): T[] => (mineOnly ? rows.filter((item) => assignedToMe(item, data.me)) : rows);
-    const items = mineOf(attentionView(data).items.filter((item) => !scope || AREA_OF[item.source] === scope));
-    const everyArea = buildAreas(items, {});
-    lastAreas = everyArea;
-    lastMine = !!mineOnly;
-    if (paneOpen && !everyArea.some((area) => area.items.some((item) => item.id === paneOpen))) paneOpen = null;
-    const areas = filter ? buildAreas(items, { only: filter }) : everyArea;
+    lastFilter = filter;
+    const inScope = attentionView(data).items.filter((item) => !scope || AREA_OF[item.source] === scope);
+    const scoped = mineOf(inScope);
+    hiddenByMine = new Set(inScope.filter((item) => !scoped.some((mine) => mine.source === item.source)).map((item) => item.source));
+    // From the community (2026-12-10): on the Overview its rows are a block of their own above "Urgent now", never an
+    // area line; on the Ship tab they are an ordinary source line.
+    const community = scope ? [] : inRepo(scoped.filter((item) => item.source === "community" && (!filter || filter === "community")));
+    const items = scope ? scoped : scoped.filter((item) => item.source !== "community");
+    // Hidden reports keep the GitHub issues line even when no counted issue is left (2026-12-09, review).
+    const keep: AttentionSource[] = data.quiet?.length && (!scope || AREA_OF.issues === scope) ? ["issues"] : [];
+    const everyArea = buildAreas(items, { keep });
+    const areas = filter ? buildAreas(inRepo(items), { only: filter, keep: repo ? [] : keep }) : everyArea;
+    // Report rows shown under "Show them" are listed too: one of them may be the opened row.
+    const revealed = new Set(
+      at || (quietShown() && areas.some((area) => area.sources.some((entry) => entry.source === "issues"))) ? (data.quiet ?? []).map((item) => item.id) : [],
+    );
+    for (const item of community) revealed.add(item.id);
+    const listed = (id: string): boolean => revealed.has(id) || areas.some((area) => area.items.some((item) => item.id === id));
     // The selection follows what is listed here: an item that left, or that this tab or filter does
     // not show, drops out of it, so a bulk action never reaches what the person cannot see.
     // The selection is reconciled against the whole answer, before the tab and filter: switching
     // tab or filtering never unselects an item that still exists, only leaving the list does.
     keepOnly(attentionView(data).items.map((item) => item.id));
     const visible = areas.flatMap((area) => area.items);
-    bulk.update(attentionView(data).items, data.can_chat, new Set(visible.map((item) => item.id)));
-    // A message about a row that is no longer listed goes; it never moves to the page line.
+    // The open item and the one that holds the focus never go behind Show more: their group opens.
+    const focused = document.activeElement?.closest<HTMLElement>(".nc[data-id]");
+    const inHand = [p.openRow, focused && p.root.contains(focused) ? focused.dataset.id : null];
+    if (cards) for (const group of cardGroups(visible, p.more)) if (group.all.some((item) => inHand.includes(item.id) && !group.shown.includes(item))) p.more.add(group.key);
+    const cardList = cards ? cardGroups(visible, p.more) : null;
+    const drawnIds = new Set((cardList?.flatMap((group) => group.shown) ?? visible).map((item) => item.id));
+    const folded = new Set(visible.filter((item) => !drawnIds.has(item.id)).map((item) => item.id));
+    bulk.update(attentionView(data).items, data.can_chat, drawnIds, folded);
+    // A message about a row that is no longer listed goes, unless it says something failed: that one moves to the
+    // page line, naming the item, until its own time is up.
     const heldMsg = messages.current();
-    if (heldMsg && !visibleIds(areas).has(heldMsg.id)) messages.drop();
+    if (heldMsg && !failed(heldMsg) && !visibleIds(areas).has(heldMsg.id) && !revealed.has(heldMsg.id)) messages.drop();
     // An opened row whose item left the list (or the tab's filter) closes.
-    if (p.openRow && !areas.some((area) => area.items.some((item) => item.id === p.openRow))) p.openRow = null;
+    if (p.openRow && !listed(p.openRow)) p.openRow = null;
+    if (urgentOpen && !listed(urgentOpen)) urgentOpen = null;
+    // A phone sheet's More fold starts closed each time its row opens: a row closed by any path forgets its fold.
+    for (const id of [...moreOpen]) if (![p.openRow, urgentOpen].includes(id)) moreOpen.delete(id);
     // Open: every area and source, in the fixed order; the last ones fold only when the list would run
     // past the screen. A person's own open or closed choice always wins.
     // The Overview of a wide page splits its areas into columns; an area tab holds one area, so it never does.
@@ -1261,7 +1734,6 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       });
       widthWatch.observe(body);
     }
-    const budget = Math.max(320, (typeof window === "undefined" ? 900 : window.innerHeight) - 300);
     const scopeKey = scope ?? "overview";
     const flat = scope !== null;
     // Areas are placed across every column the width allows (so a filter that hides areas never changes the
@@ -1300,41 +1772,21 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     }
     const columnOf = (id: DomainId): number => placed.of.get(id) ?? 0;
     const split = areas.length <= 1 ? 1 : Math.max(1, ...areas.map((area) => columnOf(area.id) + 1));
-    const key = planKey(areas);
-    const count = areas.reduce((sum, area) => sum + area.items.length, 0);
-    let plan = plans.get(scopeKey);
-    // The Overview opens areas only (collapsed); an area tab keeps the budgeted plan.
-    const collapsed = !scope;
-    const grew = !collapsed && plan !== undefined && count > plan.count && listCost(areas, wanted, columnOf) > budget;
-    if (!plan || plan.key !== key || plan.cols !== wanted || grew) {
-      const fresh = planOpen(areas, budget, rememberedFold, wanted, columnOf, collapsed);
-      // An automatic re-plan may only open a group, never fold one that is open on screen; a list that
-      // outgrew the screen plans it all again. A person's own choice wins over both (openOf).
-      if (plan && !collapsed && !grew && plan.cols === wanted) for (const [id, was] of plan.map) if (was && fresh.has(id)) fresh.set(id, true);
-      plan = { key, cols: wanted, count, map: fresh };
-      plans.set(scopeKey, plan);
-    } else {
-      plan.count = count;
-    }
-    const defaults = plan.map;
-    const openOf = (id: string) => rememberedFold(id) ?? defaults.get(id) ?? false;
-    // At the wide band a source's rows live only in the pane: its line always draws closed (its saved state is kept
-    // for the narrower bands), and the line the pane shows counts as seen. Area folds open and close in the list.
-    const wide = inWide();
-    const sourceIds = new Set(everyArea.flatMap((area) => area.sources.map((entry) => entry.block.id)));
-    const paneSource = (() => {
-      const t = pane?.current();
-      return t?.kind === "source" ? everyArea.flatMap((area) => area.sources).find((entry) => entry.source === t.id)?.block.id : undefined;
-    })();
-    const drawOpen = (id: string) => (wide && sourceIds.has(id) ? false : openOf(id));
-    const seenOpen = (id: string) => (wide && sourceIds.has(id) ? id === paneSource : openOf(id));
+    // The Overview opens every area and no source, and a viewer's saved choice wins. An area tab starts every source
+    // closed and keeps only this visit's opens and closes (2026-12-11: the owner starts from the parent rows).
+    const defaults = scope ? null : defaultOpenIds(areas);
+    const openOf = cards
+      ? () => true
+      : scope
+      ? (id: string) => visitOpen.get(id) ?? false
+      : (id: string) => rememberedFold(id) ?? defaults?.get(id) ?? false;
     // A closed line with an urgent item not seen open yet gets a "new" marker; nothing reopens.
     newMarks = markNewUrgent(
       [
         ...everyArea.map((area) => ({ id: areaFoldId(area.id), items: area.items })),
         ...everyArea.flatMap((area) => area.sources.map((entry) => ({ id: entry.block.id, items: entry.block.items }))),
       ],
-      seenOpen,
+      openOf,
     );
     const view = attentionView(data);
     const dismissed = mineOf(view.dismissed).filter(
@@ -1352,14 +1804,13 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       const review = area?.review ?? everyArea.reduce((sum, a) => sum + a.review, 0);
       counts.textContent = urgent + review + working ? countsText(urgent, review, working) : "";
     } else {
-      counts.textContent = !view.empty ? countsText(view.urgent, view.review, view.working) : "";
+      // The Overview's card no longer repeats the total (2026-12-09): the page header carries it.
+      counts.textContent = "";
     }
-    // "N dismissed" after the counts opens the dismissed list at the end of the card (2026-11-19): no box, closed on
+    // The dismissed items are the Dismissed bar under the lines (2026-12-15; a "N dismissed" link before), closed on
     // every page load, absent when nothing is dismissed.
-    top?.querySelector(":scope > .nt-dlink")?.remove();
-    if (dismissed.length) counts.after(dismissedLink(p, dismissed.length));
-    else if (p.dismissedOpen) {
-      // The last dismissed item was restored with the list open: the list is gone, so the open state resets and
+    if (!dismissed.length && p.dismissedOpen) {
+      // The last dismissed item was restored with the bar open: the bar is gone, so the open state resets and
       // focus (which sat on the Restore button) goes to the card heading.
       p.dismissedOpen = false;
       const heading = part(p, ".attn-h");
@@ -1369,14 +1820,20 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     const cut = filter ? sourceCut(filter) : scope ? areaCut(scope) : (data.more ?? 0);
     // Expand urgent and Collapse all act on what is listed (the filtered areas), never on a hidden area or source.
     const allIds = (): void => {
+      // The grouped Urgent now's headings that are drawn (review round 1): read from their marks, "u:<key>:fold".
+      for (const node of p.root.querySelectorAll<HTMLElement>(".nt-ug .nt-ug-btn[data-focus]")) {
+        const key = (node.dataset.focus ?? "").replace(URGENT_PREFIX, "").replace(/:fold$/, "");
+        if (key.startsWith("urgent:")) saveFold(key, false);
+      }
       for (const area of areas) {
         saveFold(areaFoldId(area.id), false);
-        if (!inWide()) for (const entry of area.sources) saveFold(entry.block.id, false);
+        for (const entry of area.sources) setOpen(entry.block.id, false);
       }
     };
     // The master Review all: every reviewable item now listed (the Assigned to me and source filters already applied),
     // one chat per safe group (home alone, units alone beside outside text, the rest together).
-    const reviewGroupsNow = data.can_chat ? reviewGroups(reviewable(p, areas.flatMap((area) => area.items))) : [];
+    const listedReviewable = data.can_chat ? reviewable(p, areas.flatMap((area) => area.items)) : [];
+    const reviewGroupsNow = reviewGroups(listedReviewable);
     const reviewTotal = reviewGroupsNow.reduce((sum, group) => sum + group.length, 0);
     const masterReview = reviewTotal
       ? marked(
@@ -1390,46 +1847,69 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
           "tool:review-all",
         )
       : null;
-    replaceChildren(tools, [
-      ...(masterReview ? [masterReview] : []),
-      assignedSegment(attentionView(data).items, data.me, data.can_chat, () => redrawPanel(p, true)),
+    const blocks = cards && data.can_chat ? areas.flatMap((area) => area.sources.map((entry) => entry.block)) : [];
+    reviewMenu = masterReview ? reviewSplit(p, masterReview, listedReviewable, blocks) : null;
+    // The Overview board's Review all (fix round 1, 2026-12-11): the board counts every item, and the list's
+    // "Assigned to me" switch and source filter sit in its hidden holder, so the board's offer is built from the
+    // unfiltered items. The list's own button above keeps following both filters.
+    const boardItems = mineOnly || filter
+      ? buildAreas(scope ? inScope : inScope.filter((item) => item.source !== "community"), { keep }).flatMap((area) => area.items)
+      : areas.flatMap((area) => area.items);
+    const boardGroups = data.can_chat ? reviewGroups(reviewable(p, boardItems)) : [];
+    const boardTotal = boardGroups.reduce((sum, group) => sum + group.length, 0);
+    master = boardTotal
+      ? {
+          total: boardTotal,
+          title:
+            `${boardGroups.length === 1 ? "Opens 1 chat" : `Opens ${boardGroups.length} chats`} that read ${boardTotal} ${boardTotal === 1 ? "item" : "items"} and report one root cause per item. ` +
+            `One chat per safe group: home security items always get their own. It changes nothing.`,
+          run: (opener, host) => reviewEverything(p, boardGroups, opener, host),
+        }
+      : null;
+    const collapseTool = marked(toolButton("Collapse all", chevronsUpIcon(), {
+      title: "Close every area and source",
+      onClick: () => {
+        allIds();
+        redrawPanel(p, true);
+      },
+    }), "tool:collapse");
+    // The Overview's Collapse all is an icon button (same title and name); style.css hides its words there.
+    if (!scope) collapseTool.classList.add("nt-ico");
+    // A card list counts its own tab's items, and offers the filter only when it has some or the filter is on.
+    const offersMine = !cards || assignedOnly(data.me) || inScope.some((item) => assignedToMe(item, data.me));
+    const mine = offersMine ? assignedSegment(cards ? inScope : attentionView(data).items, data.me, data.can_chat, () => redrawPanel(p, true)) : null;
+    if (cards) replaceChildren(tools, [mine, masterReview ? (reviewMenu?.node ?? masterReview) : null]);
+    else replaceChildren(tools, [
+      ...(masterReview ? [reviewMenu?.node ?? masterReview] : []),
+      mine,
       // The same buttons in both modes (2026-11-18): with nothing listed they stay, disabled, so the toolbar never moves.
-      marked(toolButton("Expand urgent", chevronsDownIcon(), {
+      // The Overview has no Expand urgent (2026-12-09): its urgent block already names every urgent item.
+      scope ? marked(toolButton("Expand urgent", chevronsDownIcon(), {
             title: "Open every area that has an urgent item and leave the others as they are",
             onClick: () => {
-              const wideNow = inWide();
+              // An area tab (the only place with this tool since 2026-12-09): in an area with an
+              // urgent item its urgent sources open and the others close (2026-11-18).
               for (const area of areas) {
-                // An area with an urgent item opens, and below wide so do its urgent sources; every other area and
-                // the sources inside it stay exactly as they were (2026-11-18).
                 if (area.urgent <= 0) continue;
                 saveFold(areaFoldId(area.id), true);
-                if (!wideNow) for (const entry of area.sources) saveFold(entry.block.id, entry.block.urgent > 0);
+                for (const entry of area.sources) setOpen(entry.block.id, entry.block.urgent > 0);
               }
-              // At the wide band the first urgent source, in the list's order, fills the pane.
-              const first = wideNow ? areas.flatMap((area) => area.sources).find((entry) => entry.block.urgent > 0) : undefined;
-              if (first) {
-                paneOpen = null;
-                pane!.show({ kind: "source", id: first.source });
-              } else redrawPanel(p, true);
+              redrawPanel(p, true);
             },
-          }), "tool:expand"),
-      marked(toolButton("Collapse all", chevronsUpIcon(), {
-            title: "Close every area and source",
-            onClick: () => {
-              allIds();
-              // At the wide band the pane closes with the areas (its line is folded away).
-              if (inWide() && pane?.current()) pane.clear(false);
-              else redrawPanel(p, true);
-            },
-          }), "tool:collapse"),
+          }), "tool:expand") : null,
+      collapseTool,
     ]);
-    if (!areas.length) for (const b of tools.querySelectorAll<HTMLButtonElement>(".btn")) b.disabled = true;
+    // Opened after it is in the page, so it can sit in the top layer under its arrow.
+    if (menuWasOpen) reviewMenu?.popover.open();
+    if (!cards && !areas.length) for (const b of tools.querySelectorAll<HTMLButtonElement>(".btn")) b.disabled = true;
     // The strip keeps every source while Assigned to me is on: it counts the server's way, not the narrowed rows.
     const stripAreas = mineOnly ? buildAreas(attentionView(data).items.filter((item) => !scope || AREA_OF[item.source] === scope), {}) : everyArea;
-    replaceChildren(comp, [compositionBar(stripAreas, data, filter)]);
+    replaceChildren(comp, [cards ? null : compositionBar(stripAreas, data, filter)]);
 
     let table: HTMLElement | null = null;
-    if (areas.length) {
+    if (cardList) {
+      if (visible.length) table = el("div", { class: "nt-table nc-list", role: "group", "aria-label": "Needs you" }, ...cardList.map((group) => cardGroupNode(p, group, data)));
+    } else if (areas.length) {
       const head = el(
         "div",
         { class: "nt-head", "aria-hidden": "true" },
@@ -1444,7 +1924,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         ? areas.flatMap((area) =>
             area.sources.map((entry) => sourceNode(p, area, entry, openOf(entry.block.id), data, unread.has(entry.source))),
           )
-        : areas.map((area) => areaNode(p, area, openOf(areaFoldId(area.id)), drawOpen, data, unread));
+        : areas.map((area) => areaNode(p, area, openOf(areaFoldId(area.id)), openOf, data, unread));
       if (split > 1) {
         // Each area keeps the column it was placed in (the fewest lines so far when it was placed); every
         // column is its own table section with its own header row, in DOM order column by column.
@@ -1486,6 +1966,17 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
             : `Nothing else needs you, but ${names} could not be read, so ${unreadHere.length > 1 ? "they" : "it"} may be missing items.`,
         );
       }
+      if (cards) {
+        const words = emptyWords({
+          mine: mineOnly && inRepo(inScope).some((item) => !filter || item.source === filter),
+          source: filter,
+          repo: repoName,
+          cut,
+          staleAt: error ? clock(data.read_at) : null,
+          unsure: unknownLines(data).some((line) => !line.source),
+        });
+        return el("p", { class: "attn-empty" }, words);
+      }
       if (mineOnly && !areas.length) return filter ? null : el("p", { class: "attn-empty" }, "Nothing is assigned to you.");
       if (!(view.empty || filter || scope)) return null;
       return el(
@@ -1493,33 +1984,152 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
         { class: "attn-empty" },
         ...(view.empty && !filter && !scope && data.unknown.length === 0
           ? [checkIcon(), emptyText(data.read_at)]
-          : ["Nothing needs you."]),
+          : [repoName ? `Nothing from ${repoName} needs you.` : "Nothing needs you."]),
       );
     };
+    // The Overview (2026-12-09): the urgent block on top, then the area lines under their own label, and one footer
+    // row with "N more not shown" and the dismissed link.
+    // Only what counts for the viewer: an item another admin has, or one a chat is working on, stays in the list below.
+    // A late community row is urgent but sits in its own block, so it is neither repeated nor counted as hidden here.
+    const urgentHere = (item: AttentionItem): boolean => item.tone === "urgent" && item.source !== "community" && !notCounted(item, data.me);
+    const shownUrgent = scope ? [] : visible.filter(urgentHere);
+    const listedUrgent = attentionView(data).items.filter(urgentHere).length;
+    // An older answer has no by_source.
+    const communityUrgent = data.counts.by_source?.community?.urgent ?? 0;
+    const urgentHidden =
+      !scope && !filter && !mineOnly && (data.more ?? 0) > 0 ? Math.max(0, view.urgent - listedUrgent - communityUrgent) : 0;
+    const urgentNode = scope ? null : urgentBlock(p, data, shownUrgent, urgentHidden);
+    const communityNode = community.length
+      ? urgentBlock(p, data, community, 0, { heading: "From the community", cls: " nt-comm", hid: "comm-h", grouped: false })
+      : null;
+    // With no card at all, the empty line itself says how many were left out.
+    const moreLine = cut && !(cards && !visible.length && !unreadHere.length) ? el("p", { class: "attn-more meta" }, `${cut} more not shown`) : null;
+    const foot = !scope && moreLine ? el("div", { class: "nt-foot" }, moreLine) : moreLine;
+    const nothing = !scope && view.empty && !areas.length && !filter && !mineOnly && !unreadHere.length && data.unknown.length === 0;
+    // A quiet area tab (2026-12-10) is one row too, only when nothing could be hiding there: no refresh error, no source
+    // filter, no row of the area even with Assigned to me off (so the row never hides that toggle while it hides rows,
+    // and a row held by a working chat counts as a row), no hidden reports line, no unread source and no unknown-lines
+    // banner for the area, and nothing cut. Otherwise the tab keeps its full card.
+    const quiet =
+      !cards &&
+      !!scope &&
+      !error &&
+      !filter &&
+      !keep.length &&
+      cut === 0 &&
+      !unreadHere.length &&
+      !unknownLines(data).some((line) => !line.source || AREA_OF[line.source] === scope) &&
+      !attentionView(data).items.some((item) => AREA_OF[item.source] === scope);
+    if (nothing || quiet) {
+      emptyHeader(p, nothing ? emptyText(data.read_at) : "Nothing needs you.");
+      if (quiet) {
+        p.root.classList.add("is-quiet");
+        // The chats-waiting line sits in the one row after the words, never on a row of its own.
+        const wait = p.root.querySelector<HTMLElement>(":scope > .attn-wait");
+        if (wait && top) top.insertBefore(wait, part(p, ".attn-tools"));
+      }
+      replaceChildren(comp, []);
+    }
+    // The focus on a grouped urgent control (a kind heading, a Show more line) whose group this answer no longer draws
+    // goes to its source's heading instead of the page body (review round 1).
+    const ugFocus = (document.activeElement as HTMLElement | null)?.closest?.<HTMLElement>(".nt-ug [data-focus]")?.dataset.focus ?? "";
+    // The same for "Mark all N reviewed", which this answer may no longer draw (fewer than two digests left to tick):
+    // the first digest row's own Mark reviewed, else the GitHub issues group button (review round 1, 2026-12-12).
+    const markAllFocus = (document.activeElement as HTMLElement | null)?.dataset?.focus === "issues:mark-all";
+    // The bars under the lines (2026-12-15, q5-A): Reports hidden, Snoozed, Dismissed. A quiet tab or an empty
+    // Overview still draws Snoozed and Dismissed, so Wake and Restore never vanish. The counts are the server's totals
+    // (rows the size budget cut included) when nothing here narrows the list, else the rows drawn.
+    const tz = homeTz();
+    pruneSnoozeDrafts(view.items.map((item) => item.id));
+    const redraw = (): void => redrawPanel(p, true);
+    const allSnoozed = data.snoozed ?? [];
+    const snoozed = mineOf(allSnoozed).filter((item) => (!filter || item.source === filter) && (!scope || AREA_OF[item.source] === scope));
+    const narrowed = !!scope || !!filter || mineOnly;
+    // A card list with nothing pending and nothing that could hide an item: the calm card, and over it only
+    // Assigned to me while it is on.
+    const calm = cards && !visible.length && !error && !filter && cut === 0 && !unreadHere.length && !inScope.length && !unknownLines(data).some((line) => !line.source || AREA_OF[line.source] === scope);
+    if (calm) replaceChildren(tools, [mine]);
+    if (at && at !== "needs") {
+      // Whole lists: neither the source filter nor Assigned to me narrows them, as neither control shows here.
+      const ship = (rows: AttentionItem[]): AttentionItem[] => rows.filter((item) => AREA_OF[item.source] === scope);
+      const rows = at === "reports" ? (data.quiet ?? []) : ship(at === "snoozed" ? allSnoozed : view.dismissed);
+      const list =
+        at === "reports"
+          ? reportCards(p, data, true)
+          : at === "snoozed"
+            ? snoozedBar(p, rows, rows.length, tz, redraw, Date.now(), true)
+            : dismissedBar(p, rows, rows.length, tz, redraw, Date.now(), true);
+      if (list && at !== "reports") addIcons([list], rows);
+      counts.textContent = "";
+      replaceChildren(tools, []);
+      replaceChildren(body, [el("div", { class: "nt-page-msg", role: "status", "aria-live": "polite" }), list ?? el("p", { class: "attn-empty" }, NONE_IN[at])]);
+      bulk.settle();
+      drawing = false;
+      syncSheet(p);
+      sweepReaders();
+      const held = messages.current();
+      if (held && !p.root.querySelector(".nt-panel-msg:not(:empty)") && !sheet) paintMessage(p, held, null);
+      if (inHandHere)
+        queueMicrotask(() => {
+          if (document.activeElement && document.activeElement !== document.body) return;
+          // Its own row's button again, else the heading: never another row's, which Enter would press.
+          const key = inHandHere.dataset.focus;
+          const again = key ? body.querySelector<HTMLElement>(`[data-focus="${CSS.escape(key)}"]`) : null;
+          const heading = part(p, ".attn-h");
+          heading.tabIndex = -1;
+          (again ?? heading).focus({ preventScroll: true });
+        });
+      drawn();
+      return;
+    }
+    const reports = cards && AREA_OF.issues === scope && !repo && (!filter || filter === "issues");
+    const barNodes = at ? [] : [
+      nothing || quiet ? null : reports ? reportCards(p, data) : cards ? null : reportsBar(p),
+      snoozedBar(p, snoozed, barCount(snoozed.length, data.snoozed_total, narrowed), tz, redraw),
+      dismissedBar(p, dismissed, barCount(dismissed.length, data.dismissed_total, narrowed), tz, redraw),
+    ].filter((node): node is HTMLElement => !!node);
+    if (cards) {
+      // The snoozed and dismissed rows wear the card's icon too.
+      addIcons(barNodes, [...snoozed, ...dismissed]);
+    }
+    const bars = barNodes.length ? el("div", { class: "nt-fbars" }, ...barNodes) : null;
     replaceChildren(body, [
       el("div", { class: "nt-page-msg", role: "status", "aria-live": "polite" }),
-      table ?? empty(),
-      cut ? el("p", { class: "attn-more meta" }, `${cut} more not shown`) : null,
-      snoozedNode(
-        p,
-        mineOf(data.snoozed ?? []).filter((item) => (!filter || item.source === filter) && (!scope || AREA_OF[item.source] === scope)),
-      ),
-      dismissedSection(p, dismissed),
+      communityNode,
+      urgentNode,
+      (communityNode || urgentNode) && table ? el("div", { class: "nt-sub nt-lines-h" }, "To review, by area") : null,
+      // The community block alone is not an empty page: no "Nothing needs you" under it, unless a source was unread.
+      nothing || quiet ? null : calm ? calmCard(clock(data.read_at)) : (table ?? (communityNode && !unreadHere.length ? null : empty())),
+      nothing || quiet ? null : foot,
+      bars,
     ]);
-    syncPicks(p.root);
-    // The pane draws from this answer too (never while the table is limited to an area tab).
-    if (pane?.current()) {
-      pane.refresh();
-      syncPicks(pane.root);
+    const ugSource = /^u:urgent:([^:]+):/.exec(ugFocus)?.[1];
+    if (ugSource && !p.root.querySelector(`[data-focus="${CSS.escape(ugFocus)}"]`)) {
+      p.root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(`${URGENT_PREFIX}${urgentFoldId(ugSource as AttentionSource)}:fold`)}"]`)?.focus({ preventScroll: true });
     }
+    if (markAllFocus && !p.root.querySelector('[data-focus="issues:mark-all"]')) {
+      // The Ship tab has no bars, so the heading takes a focus with no card left to go to.
+      const heading = at ? p.root.querySelector<HTMLElement>(".attn-h") : null;
+      if (heading) heading.tabIndex = -1;
+      const issues = p.root.querySelector<HTMLElement>(cards ? ".nc-list" : '.nt-source[data-source="issues"]');
+      (
+        issues?.querySelector<HTMLElement>('.nt-row[data-kind="issue-checklist"] [data-focus$=":act"]') ??
+        issues?.querySelector<HTMLElement>(cards ? ".nt-toggle" : ":scope > .nt-grp-head > .nt-grp-btn") ??
+        (cards ? p.root.querySelector<HTMLElement>('[data-focus="bar:reports"]') : null) ??
+        heading
+      )?.focus({ preventScroll: true });
+    }
+    syncPicks(p.root);
     bulk.settle();
     drawing = false;
     syncSheet(p);
+    // Readers and Take it on result lines of rows that closed or left the list let go (issueReader.ts).
+    sweepReaders();
     // A closed row's message shows in the page's line (an opened row's was drawn with its panel).
     const held = messages.current();
     if (held && !p.root.querySelector(".nt-panel-msg:not(:empty)") && !sheet) paintMessage(p, held, null);
-    else if (held) paintPane(held);
     void phone;
+    drawn();
   };
 
   return {
@@ -1527,29 +2137,92 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     redraw: () => {
       if (current) redrawPanel(current, true);
     },
+    closeSheet: () => {
+      if (!sheet || !current) return;
+      removeSheet();
+      current.openRow = urgentOpen = null;
+      redrawPanel(current, true);
+    },
     dispose: () => {
       messages.stop();
       widthWatch?.disconnect();
       widthWatch = null;
+      reviewMenu?.popover.close();
+      reviewMenu = null;
       bulk?.stop();
       bulk?.node.remove();
       bulk = null;
-      stopPicks?.();
-      stopPicks = null;
       removeSheet();
     },
-    attachPane: (next) => {
-      stopPicks?.();
-      pane = next;
-      stopPicks = next ? watchPicks(next.root) : null;
+    openSource: (source, id) => {
+      if (!scope || AREA_OF[source] !== scope) return false;
+      // No item asked for and the source was not read in full (the Overview's unread cell): the banner explains it.
+      const unread = id === undefined ? current?.root.querySelector<HTMLElement>(`.attn-unknown[data-source="${source}"]`) : null;
+      if (unread) {
+        unread.tabIndex = -1;
+        unread.scrollIntoView?.({ block: "start" });
+        unread.focus({ preventScroll: true });
+        return false;
+      }
+      let asked = false;
+      if (drawsCards(scope) && current) {
+        const host = current.root;
+        const here = (lastData ? attentionView(lastData).items : []).filter((item) => AREA_OF[item.source] === scope);
+        asked = here.some((item) => item.id === id);
+        const items = here.filter((item) => (asked ? item.id === id : item.source === source));
+        const find = (): HTMLElement | undefined =>
+          [...host.querySelectorAll<HTMLElement>(".nc-list .nt-row")].find((row) => items.some((item) => item.id === row.dataset.id));
+        // An asked item behind its heading's "Show N more" opens that heading; one in sight changes nothing.
+        const key = asked
+          ? !find() && cardGroups(here, current.more).find((group) => group.all.some((item) => item.id === id))?.key
+          : find()?.closest<HTMLElement>(".nc-group")?.dataset.group;
+        if (key) {
+          current.more.add(key);
+          redrawPanel(current, true);
+        }
+        const row = find();
+        const target = row?.querySelector<HTMLElement>(".nt-toggle") ?? (source === "issues" && !asked ? host.querySelector<HTMLElement>('[data-focus="bar:reports"]') : null);
+        if (target) {
+          (row ?? target).scrollIntoView?.({ block: asked ? "center" : "start" });
+          // Pressed with a mouse or a finger too, the row shows its focus ring: it says which item was asked for.
+          target.focus({ preventScroll: true, ...(asked ? { focusVisible: true } : {}) });
+          return true;
+        }
+      }
+      for (const other of sourcesOfArea(scope)) visitOpen.set(`attn.${other}`, other === source);
+      if (current) redrawPanel(current, true);
+      const root = current?.root;
+      const line = root?.querySelector<HTMLElement>(`.nt-source[data-source="${source}"]`);
+      const head = line?.querySelector<HTMLElement>(".nt-grp-btn");
+      if (line && head) {
+        line.scrollIntoView?.({ block: "start" });
+        head.focus({ preventScroll: true });
+        return true;
+      }
+      // No line for the source (fix round 1, 2026-12-11): point at what explains it, never leave the focus behind.
+      // "Assigned to me" hiding every row of it (or the asked item), else a source filter showing another source, else its unread
+      // banner, else the list's heading. Nothing here changes a filter.
+      const why =
+        (asked || hiddenByMine.has(source) ? root?.querySelector<HTMLElement>('[data-focus="view:mine"]') : null) ??
+        (lastFilter && lastFilter !== source ? root?.querySelector<HTMLElement>('[data-focus="filter:clear"]') : null) ??
+        root?.querySelector<HTMLElement>(`.attn-unknown[data-source="${source}"]`) ??
+        root?.querySelector<HTMLElement>("#needs-you-h, .attn-h");
+      if (why) {
+        if (!why.matches("button, a, [tabindex]")) why.tabIndex = -1;
+        why.scrollIntoView?.({ block: "start" });
+        why.focus({ preventScroll: true });
+      }
+      return false;
     },
-    paneDeps,
-    openInPane: (id) => {
-      const entry = lastAreas.flatMap((area) => area.sources).find((e) => e.block.items.some((item) => item.id === id));
-      if (!entry || !inWide()) return false;
-      paneOpen = id;
-      pane!.show({ kind: "source", id: entry.source });
-      return true;
+    reviewAll: () => master,
+    onDraw: (listener) => {
+      drawListeners.add(listener);
+      return () => drawListeners.delete(listener);
+    },
+    setPlace: (next) => {
+      if (place === next) return;
+      place = next;
+      if (current && scope === "ship") redrawPanel(current, true);
     },
     setArea: (area) => {
       if (scope === area) return;

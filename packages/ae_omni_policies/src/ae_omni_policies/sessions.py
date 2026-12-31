@@ -13,22 +13,35 @@ into a context variable before routing (``omnigent/server/app.py``,
 the thread a sync policy callable runs on. Both request-phase entry points are
 session routes: ``POST /v1/sessions/{id}/policies/evaluate`` (native hooks) and
 ``POST /v1/sessions/{id}/events`` (web and sub-agent messages).
+
+Quiet chats rest (2026-12-17): a ``working`` chat with nothing happening for
+:func:`quiet_s` in it, its family or its background jobs keeps its status and stops
+counting (:func:`split_working`). Its next message makes it count again.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from omnigent.debug_logging import current_session_id
 from omnigent.entities.conversation import Conversation
 from omnigent.runtime import get_conversation_store
-from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    runner_seen_is_fresh,
+)
 
 from ae_omni_policies import labels, master_chat
+from ae_omni_policies.question_shape import (
+    format_elapsed,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -45,6 +58,15 @@ IDLE = "idle"
 # A helper started this recently still counts as busy when it reads idle: the row has not
 # reported its first turn yet, and a burst of creates must not slip past the family cap.
 FRESH_HELPER_S = 60
+#: Minutes of quiet before a working chat rests; ``0`` turns resting off.
+QUIET_ENV = "AE_SLOT_QUIET_MINUTES"
+QUIET_DEFAULT_MINUTES = 60.0
+# Nothing rests this long after a start, while the server relearns what is running.
+GRACE_S = 600
+_STARTED_AT = time.time()
+_warned_quiet = False
+SUB_AGENTS_WARN_EVERY_S = 600
+_sub_agents_warned_at: float | None = None
 
 
 def list_top_level(
@@ -291,12 +313,106 @@ def is_failed(conv: Conversation) -> bool:
     return conv.live_status == FAILED
 
 
-def working_sessions(rows: Sequence[Conversation]) -> list[Conversation]:
-    """The rows that hold a slot: ``ae.status=working``, not blocked, not failed, oldest first.
+def quiet_s() -> float:
+    """Seconds of quiet before a working chat rests, read on each call; ``0`` is never."""
+    global _warned_quiet
+    raw = os.environ.get(QUIET_ENV)
+    if raw is None:
+        return QUIET_DEFAULT_MINUTES * 60
+    try:
+        minutes = float(raw)
+    except ValueError:
+        minutes = -1.0
+    if not math.isfinite(minutes) or minutes < 0:
+        if not _warned_quiet:
+            _warned_quiet = True
+            _logger.warning(
+                "%s must be a number of minutes, 0 or more; got %r. Using %d.",
+                QUIET_ENV,
+                raw,
+                QUIET_DEFAULT_MINUTES,
+            )
+        minutes = QUIET_DEFAULT_MINUTES
+    return minutes * 60
 
-    The master chat never holds one (2026-11-27): the server's registry of master chat ids
-    (:mod:`ae_omni_policies.master_chat`) is asked by session id, here, which is the one place
-    the slot cap, the family counts and ``GET /v1/ae/capacity`` all read.
+
+def last_moved(conv: Conversation) -> int:
+    """The newer of the row's last item (``updated_at``) and its slot claim."""
+    return max(int(conv.updated_at or 0), started_at(conv))
+
+
+def _signals(row: Conversation, now: float, quiet: float) -> bool:
+    """Whether the row's own columns show work: a recent item or claim, or, on a live
+    runner, a running turn or a background shell."""
+    # Late: background_shells imports modules that import this one.
+    from ae_omni_policies.background_shells import pending as has_shells
+
+    if now - last_moved(row) < quiet:
+        return True
+    return runner_seen_is_fresh(row.runner_last_seen, int(now)) and (
+        row.live_status in ("running", "waiting") or has_shells(row)
+    )
+
+
+def _warn_sub_agents_unread() -> None:
+    """The traceback once per process, then one short line at most every 10 minutes: every
+    message, count and capacity read comes through here."""
+    global _sub_agents_warned_at
+    now = time.monotonic()
+    first = _sub_agents_warned_at is None
+    if first or now - _sub_agents_warned_at >= SUB_AGENTS_WARN_EVERY_S:
+        _sub_agents_warned_at = now
+        _logger.warning("Could not read sub-agents; counting the quiet chats", exc_info=first)
+
+
+def _sub_agents_busy(groups: Mapping[str, list[Conversation]], store: Any | None) -> set[str]:
+    """The keys of *groups* a busy upstream sub-agent keeps at work, from one child query.
+
+    A query that fails counts them all as at work: asking one question too many is the
+    safe side.
+    """
+    try:
+        from omnigent.server.routes._sessions.ae_session_activity import (
+            session_active_child_count,
+        )
+
+        store = store if store is not None else get_conversation_store()
+        children = store.list_child_conversation_ids_by_parent(
+            [row.id for group in groups.values() for row in group], include_archived=False
+        )
+        return {
+            key
+            for key, group in groups.items()
+            if session_active_child_count(
+                [child for row in group for child in children.get(row.id, [])]
+            )
+        }
+    except Exception:  # noqa: BLE001 - an unreadable signal counts the chat
+        _warn_sub_agents_unread()
+        return set(groups)
+
+
+def activity_groups(rows: Sequence[Conversation]) -> dict[str, list[Conversation]]:
+    """Each row's group, by row id: a helper is itself, a lead is every row of its family."""
+    by_id = {row.id: row for row in rows}
+    keys = family_keys(rows)
+    families: dict[str, list[Conversation]] = {}
+    for row in rows:
+        families.setdefault(keys[row.id], []).append(row)
+    return {row.id: [row] if is_helper(row, by_id) else families[keys[row.id]] for row in rows}
+
+
+def split_working(
+    rows: Sequence[Conversation], now: float | None = None, *, store: Any | None = None
+) -> tuple[list[Conversation], list[Conversation]]:
+    """The ``working`` rows as ``(at_work, resting)``, each oldest start first.
+
+    Waiting on the human and failed rows are in neither, and the master chat never holds
+    a slot (2026-11-27): the server's registry of master chat ids
+    (:mod:`ae_omni_policies.master_chat`) is asked by session id, here, which is the one
+    place the slot cap, the family counts and ``GET /v1/ae/capacity`` all read.
+    A row rests when nothing in its group (:func:`activity_groups`) moved for
+    :func:`quiet_s`, nothing runs on a live runner and no sub-agent is busy.
     """
     working = [
         row
@@ -307,7 +423,28 @@ def working_sessions(rows: Sequence[Conversation]) -> list[Conversation]:
         and not is_failed(row)
     ]
     working.sort(key=started_at)
-    return working
+    now = time.time() if now is None else now
+    quiet = quiet_s()
+    if not quiet or now - _STARTED_AT < GRACE_S:
+        return working, []
+    groups = activity_groups(rows)
+    quiet_groups = {
+        row.id: groups[row.id]
+        for row in working
+        if not any(_signals(member, now, quiet) for member in groups[row.id])
+    }
+    if not quiet_groups:
+        return working, []
+    resting = set(quiet_groups) - _sub_agents_busy(quiet_groups, store)
+    return (
+        [row for row in working if row.id not in resting],
+        [row for row in working if row.id in resting],
+    )
+
+
+def working_sessions(rows: Sequence[Conversation]) -> list[Conversation]:
+    """The rows that hold a slot: the at-work half of :func:`split_working`."""
+    return split_working(rows)[0]
 
 
 # How far up the ae.orch chain a family root is looked for: a lead's children
@@ -402,6 +539,27 @@ def slots_held(
     return len(held_keys(working, helpers_count=helpers_count, by_id=by_id))
 
 
+class SlotCount(NamedTuple):
+    """Who holds slots among some rows: the at-work rows, the held ids, the number used and
+    the quiet ``working`` rows that hold none."""
+
+    working: list[Conversation]
+    held: set[str]
+    used: int
+    resting: list[Conversation]
+
+
+def slot_count(rows: Sequence[Conversation], *, helpers_count: bool = False) -> SlotCount:
+    """The one count of chats at work (2026-12-17), over every top-level row in *rows*.
+
+    ``GET /v1/ae/capacity``, ``GET /v1/ae/sessions`` and ``create_session``'s ``slots_full``
+    all answer from this; the slot cap calls the same two helpers under its own lock.
+    """
+    working, resting = split_working(rows)
+    held = held_keys(working, helpers_count=helpers_count, by_id={row.id: row for row in rows})
+    return SlotCount(working, held, len(held), resting)
+
+
 def family_children_working(
     family: str,
     working: Sequence[Conversation],
@@ -437,21 +595,6 @@ def started_at(conv: Conversation) -> int:
 def display_title(conv: Conversation) -> str:
     """The row's title, its task summary, or the id's first eight characters."""
     return (conv.title or "").strip() or (conv.task_summary or "").strip() or conv.id[:8]
-
-
-def format_elapsed(seconds: float) -> str:
-    """``2h 10m`` style: days and hours, hours and minutes, or minutes."""
-    total = max(0, int(seconds))
-    days, rest = divmod(total, 86_400)
-    hours, rest = divmod(rest, 3_600)
-    minutes = rest // 60
-    if days:
-        return f"{days}d {hours}h"
-    if hours:
-        return f"{hours}h {minutes}m"
-    if minutes:
-        return f"{minutes}m"
-    return "under a minute"
 
 
 @dataclass(frozen=True)
@@ -506,8 +649,11 @@ __all__ = [
     "IDLE",
     "MAX_ROWS",
     "PAGE_SIZE",
+    "QUIET_ENV",
     "ScanTooLong",
     "SessionSummary",
+    "SlotCount",
+    "activity_groups",
     "children_of",
     "current_conversation_id",
     "display_title",
@@ -521,11 +667,15 @@ __all__ = [
     "is_failed",
     "is_helper",
     "is_top_level",
+    "last_moved",
     "list_every_row",
     "list_since",
     "list_top_level",
     "own_row",
+    "quiet_s",
+    "slot_count",
     "slots_held",
+    "split_working",
     "started_at",
     "summarize",
     "working_sessions",

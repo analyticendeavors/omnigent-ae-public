@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:46:36 -0800
+Subject: [PATCH] [ae-patch] Browser pane: a screenshot shows the agent tab
+ first, rejected captures get a clear error, tool text names the Agent tab
+
+A screenshot of the chat on screen selects the agent tab, waits two frames (one
+retry after 300 ms) and captures; a rejected capture and a chat that is not on
+screen return an error that says what to do. The browser tool descriptions say
+the tools act only on the Agent tab and how to reload it after a sign-in
+elsewhere. Issue 370 (the snapshot walk is out of scope).
+---
+ omnigent/tools/builtins/browser.py            | 13 ++-
+ .../builtins/test_browser_agent_tab_note.py   | 19 +++++
+ web/src/hooks/useBrowserAgentRelay.test.tsx   | 37 ++++++--
+ web/src/hooks/useBrowserAgentRelay.ts         | 17 +++-
+ web/src/hooks/useBrowserTabs.test.tsx         | 20 +++++
+ web/src/hooks/useBrowserTabs.ts               |  4 +
+ web/src/lib/aeBrowserRevealAgentTab.test.ts   | 70 ++++++++++++++++
+ web/src/lib/aeBrowserRevealAgentTab.ts        | 84 +++++++++++++++++++
+ 8 files changed, 253 insertions(+), 11 deletions(-)
+ create mode 100644 tests/tools/builtins/test_browser_agent_tab_note.py
+ create mode 100644 web/src/lib/aeBrowserRevealAgentTab.test.ts
+ create mode 100644 web/src/lib/aeBrowserRevealAgentTab.ts
+
+diff --git a/omnigent/tools/builtins/browser.py b/omnigent/tools/builtins/browser.py
+index 4345a1aea675b3ccf54d023810f7b7f275678631..b1a848462bdce0af95a4e14f987583955c50e3f1 100644
+--- a/omnigent/tools/builtins/browser.py
++++ b/omnigent/tools/builtins/browser.py
+@@ -38,6 +38,13 @@ BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
+     }
+ )
+ 
++# AE (issue 370): every browser tool acts on one fixed tab; say so in each description.
++AGENT_TAB_NOTE = (
++    " These tools act only on this chat's Agent tab. The owner's other browser tabs "
++    "share its sign-in, but the Agent tab keeps showing its old page after the owner "
++    "signs in elsewhere: call browser_navigate in the Agent tab to reload it."
++)
++
+ 
+ class BrowserNavigateTool(Tool):
+     """Open or navigate the embedded browser pane to a URL (schema only)."""
+@@ -55,7 +62,7 @@ class BrowserNavigateTool(Tool):
+             "browser pane to a URL. Auto-opens the pane if it isn't "
+             "open yet. Requires the Omnigent desktop window to be "
+             "running — fails cleanly otherwise. After a load settles, "
+-            "call browser_snapshot to inspect what's on the page."
++            "call browser_snapshot to inspect what's on the page." + AGENT_TAB_NOTE
+         )
+ 
+     def get_schema(self) -> dict[str, Any]:
+@@ -106,7 +113,7 @@ class BrowserSnapshotTool(Tool):
+             "renderer can detect when the snapshot has been superseded "
+             "by a newer one or invalidated by navigation. Refs are "
+             "dramatically more stable than CSS selectors against "
+-            "generated class names and Shadow DOM."
++            "generated class names and Shadow DOM." + AGENT_TAB_NOTE
+         )
+ 
+     def get_schema(self) -> dict[str, Any]:
+@@ -287,7 +294,7 @@ class BrowserScreenshotTool(Tool):
+             "browser_snapshot for picking elements to act on, since "
+             "screenshots can't carry ref ids and you can't click a "
+             "pixel location. Use this when you need to verify what "
+-            "something looks like, not to plan an interaction."
++            "something looks like, not to plan an interaction." + AGENT_TAB_NOTE
+         )
+ 
+     def get_schema(self) -> dict[str, Any]:
+diff --git a/tests/tools/builtins/test_browser_agent_tab_note.py b/tests/tools/builtins/test_browser_agent_tab_note.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..49e28dbda56a824d4d14d09bc422db6dba803fde
+--- /dev/null
++++ b/tests/tools/builtins/test_browser_agent_tab_note.py
+@@ -0,0 +1,19 @@
++"""AE (issue 370): browser tool text names the Agent tab and the reload step."""
++
++from __future__ import annotations
++
++import pytest
++
++from omnigent.tools.builtins.browser import (
++    BrowserNavigateTool,
++    BrowserScreenshotTool,
++    BrowserSnapshotTool,
++)
++
++
++@pytest.mark.parametrize("tool", [BrowserNavigateTool, BrowserSnapshotTool, BrowserScreenshotTool])
++def test_description_names_agent_tab_and_reload(tool: type) -> None:
++    text = tool.description()
++    assert "Agent tab" in text
++    assert "browser_navigate" in text
++    assert "sign" in text
+diff --git a/web/src/hooks/useBrowserAgentRelay.test.tsx b/web/src/hooks/useBrowserAgentRelay.test.tsx
+index d7ca8be973e15c4a13d3aba81d65aed5daa22e0b..4f6c8decc976912c788fe30c5666f831188d14a5 100644
+--- a/web/src/hooks/useBrowserAgentRelay.test.tsx
++++ b/web/src/hooks/useBrowserAgentRelay.test.tsx
+@@ -26,6 +26,11 @@ import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+ import type { BrowserActionRequestEvent } from "@/lib/events";
+ import { SNAPSHOT_JS, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+ import { AE_DESKTOP_WALK_NOTE } from "@/lib/aeBrowserTypedAction";
++import {
++  AE_AGENT_TAB_HIDDEN_ERROR,
++  AE_OTHER_CHAT_ON_SCREEN_ERROR,
++} from "@/lib/aeBrowserRevealAgentTab";
++import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+ const CONV = "conv_relay";
+ const renderRelay = (visibleId: string | null | undefined = CONV, client = new QueryClient()) => {
+@@ -224,7 +229,7 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
+     expect(resultUrl).toContain(`/v1/sessions/${BACKGROUND}/browser/action_result/`);
+   });
+ 
+-  it("completes the source session's screenshot when the visible session changes mid-claim", async () => {
++  it("AE: refuses the source session's screenshot with a clear error when another chat is on screen", async () => {
+     const bridge = installBridge();
+     let resolveClaim!: (response: Response) => void;
+     authenticatedFetch
+@@ -241,12 +246,9 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
+     hook.rerender({ id: "conv_visible_B" });
+     resolveClaim(WON);
+     await vi.waitFor(() =>
+-      expect(postedResult().result).toEqual({
+-        ok: true,
+-        data_url: "data:image/png;base64,AAA",
+-      }),
++      expect(postedResult().result).toEqual({ ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR }),
+     );
+-    expect(bridge.browserScreenshot).toHaveBeenCalledWith("conv_background_A");
++    expect(bridge.browserScreenshot).not.toHaveBeenCalled();
+     expect(authenticatedFetch.mock.calls[0][0]).toContain(
+       "/v1/sessions/conv_background_A/browser/action_claim/",
+     );
+@@ -793,6 +795,29 @@ describe("useBrowserAgentRelay — action dispatch", () => {
+     expect(result.error).toMatch(/Browser pane/);
+   });
+ 
++  it("AE: screenshot selects the agent tab first when the pane shows another tab", async () => {
++    writeSessionWorkspaceState(CONV, {
++      openBrowsers: ["agent-browser", "t2"],
++      selectedBrowserId: "t2",
++    });
++    const bridge = installBridge();
++    await runAction(actionEvent("screenshot"));
++    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV);
++    expect(postedResult().result).toEqual({ ok: true, data_url: "data:image/png;base64,AAA" });
++    writeSessionWorkspaceState(CONV, { openBrowsers: [], selectedBrowserId: null });
++  });
++
++  it("AE: a rejected capture names the hidden agent tab", async () => {
++    writeSessionWorkspaceState(CONV, {
++      openBrowsers: ["agent-browser", "t2"],
++      selectedBrowserId: "t2",
++    });
++    installBridge({ browserScreenshot: vi.fn().mockRejectedValue(new Error("UnknownVizError")) });
++    await runAction(actionEvent("screenshot"));
++    expect(postedResult().result).toEqual({ ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR });
++    writeSessionWorkspaceState(CONV, { openBrowsers: [], selectedBrowserId: null });
++  });
++
+   // The real v0.21.0 shell returns `result` as the snapshot script's JSON string
+   // (browserIpc.js stringifies anything that is not already a string).
+   const DESKTOP_021_SNAPSHOT = JSON.stringify({
+diff --git a/web/src/hooks/useBrowserAgentRelay.ts b/web/src/hooks/useBrowserAgentRelay.ts
+index c38d1959feaa1de35c814d9d906303299c17f92c..a1db0a57c740bf0395fbbe7c4b1c8cb02e53794b 100644
+--- a/web/src/hooks/useBrowserAgentRelay.ts
++++ b/web/src/hooks/useBrowserAgentRelay.ts
+@@ -8,7 +8,9 @@
+  *  nothing and actions time out cleanly (no headless fallback). An older
+  *  desktop build that predates the `browser*` bridge is treated as unsupported,
+  *  so the relay never claims an action it couldn't fulfill. */
+-import { useEffect } from "react";
++import { useEffect, useRef } from "react";
++import { aeCaptureAgentTab } from "@/lib/aeBrowserRevealAgentTab";
++import { AGENT_BROWSER_TAB_ID } from "@/hooks/useBrowserTabs";
+ import {
+   AE_BLANK_CAPTURE_ERROR,
+   AE_DESKTOP_WALK_NOTE,
+@@ -274,6 +276,7 @@ async function dispatch(
+   sourceHostId: string | null,
+   rememberedArcaHostId: string | null,
+   sourceIsArcaHost: boolean,
++  mountedConversationId?: string | null,
+ ): Promise<ActionResult> {
+   try {
+     switch (action) {
+@@ -308,7 +311,14 @@ async function dispatch(
+         if (!desktop.browserScreenshot) {
+           return { ok: false, error: "this desktop shell does not support the browser pane" };
+         }
+-        const r = await desktop.browserScreenshot(conversationId);
++        // AE: show the agent tab first and turn a rejected capture into a clear error.
++        const shoot = desktop.browserScreenshot;
++        const r = await aeCaptureAgentTab(
++          () => shoot(conversationId),
++          conversationId,
++          mountedConversationId,
++          AGENT_BROWSER_TAB_ID,
++        );
+         if (!r?.ok || !r.dataUrl) return { ok: false, error: r?.error ?? "No browser open" };
+         if (aeIsBlankCapture(r.dataUrl)) return { ok: false, error: AE_BLANK_CAPTURE_ERROR };
+         return { ok: true, data_url: r.dataUrl };
+@@ -428,6 +438,8 @@ async function postResult(
+ export function useBrowserAgentRelay(conversationId: string | null | undefined): void {
+   const relayEnabled = !!conversationId;
+   const queryClient = useQueryClient();
++  const mountedRef = useRef(conversationId);
++  mountedRef.current = conversationId;
+   useEffect(() => {
+     if (!relayEnabled) return;
+     if (!supportsBrowser()) return;
+@@ -488,6 +500,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
+             sourceHostId,
+             rememberedArcaHostId,
+             sourceIsArcaHost,
++            mountedRef.current,
+           );
+       await postResult(sourceConversationId, evt.actionId, claimToken, result);
+     };
+diff --git a/web/src/hooks/useBrowserTabs.test.tsx b/web/src/hooks/useBrowserTabs.test.tsx
+index f5ecbe6ccfe9c1cb4e3ea5725bd61c2c5f1655bb..6c43cca978cc5d43d4e6831d76ef487839dc9583 100644
+--- a/web/src/hooks/useBrowserTabs.test.tsx
++++ b/web/src/hooks/useBrowserTabs.test.tsx
+@@ -1,5 +1,6 @@
+ import { act, cleanup, renderHook } from "@testing-library/react";
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeCaptureAgentTab } from "@/lib/aeBrowserRevealAgentTab";
+ import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+ import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ import {
+@@ -157,6 +158,25 @@ describe("browser soft tabs", () => {
+     expect(result.current.agentBrowser).toBe(true);
+   });
+ 
++  it("AE: a screenshot request selects the agent tab of its own session only", async () => {
++    const { result } = renderHook(() => useBrowserTabs("session-a"));
++    act(() => result.current.add());
++    const selected = result.current.selected;
++    await act(async () => {
++      await aeCaptureAgentTab(async () => ({ ok: true }), "session-b", null, AGENT_BROWSER_TAB_ID);
++    });
++    expect(result.current.selected).toBe(selected);
++    await act(async () => {
++      await aeCaptureAgentTab(
++        async () => ({ ok: true }),
++        "session-a",
++        "session-a",
++        AGENT_BROWSER_TAB_ID,
++      );
++    });
++    expect(result.current.selected).toBe(AGENT_BROWSER_TAB_ID);
++  });
++
+   it("closes and later recreates the agent browser soft tab", async () => {
+     const browserClose = vi.fn().mockResolvedValue({ ok: true });
+     Object.assign(window, { omnigentDesktop: { browserClose } });
+diff --git a/web/src/hooks/useBrowserTabs.ts b/web/src/hooks/useBrowserTabs.ts
+index e58e25a02dc2d18f737c4c8c366e90381311800f..d6281dd8c0ddea4c676165009f488935e240ffbe 100644
+--- a/web/src/hooks/useBrowserTabs.ts
++++ b/web/src/hooks/useBrowserTabs.ts
+@@ -1,4 +1,5 @@
+ import { useCallback, useEffect, useState } from "react";
++import { onAgentTabRevealRequest } from "@/lib/aeBrowserRevealAgentTab";
+ import { onBrowserActionRequest } from "@/lib/browserActionBus";
+ import { onInAppLinkOpen } from "@/lib/openLinkInApp";
+ import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+@@ -97,7 +98,10 @@ export function useBrowserTabs(conversationId: string) {
+       }
+     });
+     const unsubscribeLink = onInAppLinkOpen(selectAgentBrowser);
++    // AE: a screenshot of this chat selects the agent tab first (aeBrowserRevealAgentTab).
++    const unsubscribeReveal = onAgentTabRevealRequest(selectAgentBrowser);
+     return () => {
++      unsubscribeReveal();
+       unsubscribeAction();
+       unsubscribeLink();
+     };
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..30fbca9a869a9c6321a5dbf9c09687f6ad371a30
+--- /dev/null
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -0,0 +1,70 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  AE_AGENT_TAB_HIDDEN_ERROR,
++  AE_OTHER_CHAT_ON_SCREEN_ERROR,
++  aeCaptureAgentTab,
++  onAgentTabRevealRequest,
++} from "./aeBrowserRevealAgentTab";
++import { writeSessionWorkspaceState } from "./sessionWorkspaceState";
++
++const AGENT = "agent-browser";
++const ok = { ok: true, dataUrl: "data:image/png;base64,AAAA" };
++
++describe("aeCaptureAgentTab", () => {
++  beforeEach(() => {
++    localStorage.clear();
++    vi.stubGlobal("requestAnimationFrame", (cb: () => void) => setTimeout(cb, 0));
++  });
++  afterEach(() => vi.unstubAllGlobals());
++
++  it("captures without switching when the agent tab is shown", async () => {
++    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT], selectedBrowserId: AGENT });
++    const reveal = vi.fn();
++    const off = onAgentTabRevealRequest(reveal);
++    const capture = vi.fn().mockResolvedValue(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual(ok);
++    expect(reveal).not.toHaveBeenCalled();
++    off();
++  });
++
++  it("selects the agent tab first when the pane shows another tab", async () => {
++    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
++    const order: string[] = [];
++    const off = onAgentTabRevealRequest((id) => order.push(`reveal:${id}`));
++    const capture = vi.fn(async () => {
++      order.push("capture");
++      return ok;
++    });
++    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual(ok);
++    expect(order).toEqual(["reveal:c1", "capture"]);
++    off();
++  });
++
++  it("retries once, then names the hidden agent tab", async () => {
++    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
++    const capture = vi.fn().mockRejectedValue(new Error("UnknownVizError"));
++    const r = await aeCaptureAgentTab(capture, "c1", "c1", AGENT);
++    expect(capture).toHaveBeenCalledTimes(2);
++    expect(r).toEqual({ ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR });
++  });
++
++  it("returns a clear error for a chat that is not on screen, with no switch", async () => {
++    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
++    const reveal = vi.fn();
++    const off = onAgentTabRevealRequest(reveal);
++    const capture = vi.fn();
++    const r = await aeCaptureAgentTab(capture, "c1", "c2", AGENT);
++    expect(r).toEqual({ ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR });
++    expect(capture).not.toHaveBeenCalled();
++    expect(reveal).not.toHaveBeenCalled();
++    off();
++  });
++
++  it("passes a plain failure through when no switch was needed", async () => {
++    const capture = vi.fn().mockResolvedValue({ ok: false, error: "No browser open" });
++    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual({
++      ok: false,
++      error: "No browser open",
++    });
++  });
++});
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f78bfc95d4fadb403d7c45bea0c02b70dfb46d01
+--- /dev/null
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -0,0 +1,84 @@
++/**
++ * AE: show the agent tab before a screenshot (issue 370, 2026-12-14).
++ *
++ * The desktop app captures the chat's agent view. When the pane shows another
++ * browser tab, that view is hidden and does not paint, so the capture fails with
++ * `UnknownVizError`. A screenshot call on the chat that is on screen therefore
++ * selects the agent tab first, waits for its bounds (two animation frames, one
++ * retry after `AE_REVEAL_RETRY_MS`) and then captures. Other actions and chats
++ * that are not on screen never switch tabs.
++ */
++import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
++
++export const AE_REVEAL_RETRY_MS = 300;
++
++export const AE_OTHER_CHAT_ON_SCREEN_ERROR =
++  "Another chat is on screen, so this chat's agent tab cannot be captured. Ask the user to " +
++  "switch to this chat, then call browser_screenshot again.";
++
++export const AE_AGENT_TAB_HIDDEN_ERROR =
++  "The pane is showing another tab; the agent tab was not visible. Retry, or open the Agent tab.";
++
++const listeners = new Set<(conversationId: string) => void>();
++
++/** `useBrowserTabs` subscribes: select the agent tab of this conversation. */
++export function onAgentTabRevealRequest(listener: (conversationId: string) => void): () => void {
++  listeners.add(listener);
++  return () => void listeners.delete(listener);
++}
++
++export interface AeCaptureResult {
++  ok: boolean;
++  dataUrl?: string;
++  error?: string;
++}
++
++const nextFrame = () =>
++  new Promise<void>((resolve) => {
++    requestAnimationFrame(() => resolve());
++  });
++const sleep = (ms: number) =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, ms);
++  });
++
++/** True when the pane of this chat has another browser tab selected. */
++export function aePaneShowsOtherTab(conversationId: string, agentTabId: string): boolean {
++  const selected = readSessionWorkspaceState(conversationId).selectedBrowserId;
++  return !!selected && selected !== agentTabId;
++}
++
++/** Capture the agent view, selecting the agent tab first when the pane shows
++ *  another one. `mountedConversationId` is the chat on screen. Never throws. */
++export async function aeCaptureAgentTab(
++  capture: () => Promise<AeCaptureResult>,
++  sourceConversationId: string,
++  mountedConversationId: string | null | undefined,
++  agentTabId: string,
++): Promise<AeCaptureResult> {
++  if (mountedConversationId && mountedConversationId !== sourceConversationId) {
++    return { ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR };
++  }
++  const revealed = aePaneShowsOtherTab(sourceConversationId, agentTabId);
++  const attempt = async (): Promise<AeCaptureResult> => {
++    try {
++      const r = await capture();
++      if (r?.ok) return r;
++      return { ok: false, error: r?.error ?? "No browser open" };
++    } catch (e) {
++      return { ok: false, error: (e as Error).message };
++    }
++  };
++  if (revealed) {
++    for (const listener of listeners) listener(sourceConversationId);
++    await nextFrame();
++    await nextFrame();
++  }
++  let result = await attempt();
++  if (!result.ok && revealed) {
++    await sleep(AE_REVEAL_RETRY_MS);
++    result = await attempt();
++  }
++  if (!result.ok && revealed) return { ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR };
++  return result;
++}

@@ -14,6 +14,8 @@ set -euo pipefail
 #      Center page is on (deploy_held, below), the pass records on-hold and
 #      stops. Nothing is fetched, deployed or rebuilt. It asks again just
 #      before step 8 writes the new tag.
+#   Then, since 2026-12-11: a dead server is started again on the running tag
+#      and the pass ends (heal_if_down, below).
 #   0. A host rebuild left pending by an earlier pass ($STATE_DIR/host-pending)
 #      is retried first on every pass, before the fetch and any fast-forward,
 #      and only while the checkout's host code matches the running tag.
@@ -50,6 +52,8 @@ set -euo pipefail
 # A pass also waits while a session is mid-turn (wait_for_quiet, below):
 # after the checks of steps 4 and 5 and before the fast-forward, again just
 # before step 8 writes the new tag, and before the host retry in step 0.
+# A pass that leaves the host up (only the server restarts) waits only for
+# sessions held on an approval; running turns survive it (2026-12-04).
 # Nothing moves, it records result=deferred, the next pass asks again, and
 # two hours ($MAX_DEFER seconds) after the first wait on the running tag it
 # goes ahead anyway. Wall time since the wait began counts toward the two
@@ -85,6 +89,13 @@ DUMP_CMD="${AE_AUTO_UPDATE_DUMP:-}"
 GIT_TRIES="${AE_AUTO_UPDATE_GIT_TRIES:-5}"
 GIT_RETRY_DELAY="${AE_AUTO_UPDATE_GIT_RETRY_DELAY:-2}"
 BUSY_CMD="${AE_AUTO_UPDATE_BUSY:-}"
+# The Draft reply launch gate (2026-12-11): the host's skills: none agents refuse to start
+# unless DRAFTER_CHECK reads ok for the CLI and SDK about to run (AE_SKILLS_NONE_CHECK_FILE in
+# deploy/systemd/ae-omnigent-host.service). DRAFTER_SCRIPT proves the context empty and writes
+# ok or fail; empty skips it. DRAFTER_PY is the host venv's python, which imports omnigent.
+DRAFTER_CHECK="$STATE_DIR/drafter-check"
+DRAFTER_SCRIPT="${AE_AUTO_UPDATE_DRAFTER_SCRIPT-$ROOT/deploy/drafter-context-check.py}"
+DRAFTER_PY="${AE_AUTO_UPDATE_DRAFTER_PY:-${AE_HOST_VENV:-$HOME/.omnigent-host/venv}/bin/python}"
 MAX_DEFER="${AE_AUTO_UPDATE_MAX_DEFER:-7200}"
 # Half an hour of silence between two passes is a pause (three timer periods
 # when the timer ran every ten minutes; thirty since it runs every minute,
@@ -164,8 +175,40 @@ code_moved() {
   ! git -C "$REPO" diff --quiet "refs/tags/$FROM^{commit}" "refs/tags/$TO^{commit}" -- "$@"
 }
 
+# host_moved: whether the host process or its runners load anything that changed
+# between FROM and TO. code_moved is the cheap first check: nothing under
+# HOST_PATHS differing means not moved, with no helper call. Added 2026-12-02:
+# a difference there used to mean moved, and nearly every release bumps the
+# upstream pointer, so nearly every deploy restarted the host and killed every
+# session, child session, subagent and background shell on the box (31 of the
+# 35 bumps between ae-v0.18.0.400 and .441 changed only web/, omnigent/server/,
+# docs, tests or markdown). deploy/host-code-moved.py reads the two commits and
+# exits 10 and prints a first line starting "host not moved:" only when it is
+# sure the host loads none of the change. Review fix 2026-12-02: the first
+# version trusted exit 1, but Python also exits 1 on a startup failure (a bad
+# PYTHONHOME, a SyntaxError or ImportError at load, an exception before main's
+# try), and that read as "the host stays up". Now every other result (0, 1, 2,
+# 124 from timeout, 127 for a missing file, a signal, empty output, a wrong
+# first line) counts as moved, the old behavior. The reason line goes to the log
+# when the host stays up. AE_AUTO_UPDATE_HOST_CODE_MOVED swaps the helper (a
+# command run with REPO FROM TO), the way AE_AUTO_UPDATE_HOST_REBUILD swaps the
+# rebuild; the tests use it.
+HOST_NOT_MOVED_RC=10
+HOST_MOVED_HELPER="${AE_AUTO_UPDATE_HOST_CODE_MOVED-}"
 host_moved() {
-  code_moved "${HOST_PATHS[@]}"
+  code_moved "${HOST_PATHS[@]}" || return 1
+  local why first rc=0
+  if [ -n "$HOST_MOVED_HELPER" ]; then
+    why="$(timeout 300 "$HOST_MOVED_HELPER" "$REPO" "refs/tags/$FROM^{commit}" "refs/tags/$TO^{commit}" 2>/dev/null)" || rc=$?
+  else
+    why="$(timeout 300 python3 "$(dirname "${BASH_SOURCE[0]}")/host-code-moved.py" "$REPO" "refs/tags/$FROM^{commit}" "refs/tags/$TO^{commit}" 2>/dev/null)" || rc=$?
+  fi
+  first="${why%%$'\n'*}"
+  if [ "$rc" -eq "$HOST_NOT_MOVED_RC" ] && [[ "$first" == "host not moved:"* ]]; then
+    note "the host stays up for $TO: $first"
+    return 1
+  fi
+  return 0
 }
 
 # upstream_of TAG: the upstream part of ae-vX.Y.Z.N (X.Y.Z), empty for a tag
@@ -244,14 +287,26 @@ read_deploy_hold() {
 # were no hold, with a note, so a broken hold (or a server that is down, or
 # an image from before the hold existed, which is the first deploy of this
 # change) never blocks a release.
+#
+# 2026-12-11: a chat hold (a chat held deploys for itself; the server ends it when that chat
+# goes idle, closes or fails) prints `chat <session id>` on the line BEFORE the last line.
+# HOLD_KIND is then `chat` and HOLD_SESSION the id; otherwise `owner`. A pass that sees a chat
+# hold still fetches, and lets a server-only release through (see CHAT_HOLD below). Only an
+# exact `chat <id>` line counts, so stray import output never turns an owner hold into one.
 HOLD_UNTIL=""
 HOLD_BY=""
+HOLD_KIND="owner"
+HOLD_SESSION=""
 deploy_held() {
-  local out="" rc=0 last now reason held_re='^held ([0-9]{1,12}) ([^[:space:]]+)$'
+  local out="" rc=0 last prev now reason held_re='^held ([0-9]{1,12}) ([^[:space:]]+)$'
+  local chat_re='^chat ([^[:space:]]+)$'
   HOLD_UNTIL=""
   HOLD_BY=""
+  HOLD_KIND="owner"
+  HOLD_SESSION=""
   out="$(read_deploy_hold)" || rc=$?
   last="$(printf '%s\n' "$out" | tail -n 1)"
+  prev="$(printf '%s\n' "$out" | tail -n 2 | head -n 1)"
   if [ "$rc" -ne 0 ]; then
     reason="exit $rc"
     [ "$rc" -ne 124 ] || reason="no answer in ${BUSY_TIMEOUT}s"
@@ -271,6 +326,10 @@ deploy_held() {
   fi
   HOLD_UNTIL="$((10#${BASH_REMATCH[1]}))"
   HOLD_BY="${BASH_REMATCH[2]}"
+  if [[ "$prev" =~ $chat_re ]]; then
+    HOLD_KIND=chat
+    HOLD_SESSION="${BASH_REMATCH[1]}"
+  fi
   return 0
 }
 
@@ -285,7 +344,9 @@ REQUEST_CMD="${AE_AUTO_UPDATE_DEPLOY_REQUEST:-}"
 REQUEST_TAKEN=""
 
 # request_call ARGS...: the server's request CLI (deploy_request.py), reached the way
-# read_deploy_hold reaches the hold. The gate verb is `omnigent deploy-request peek|take TAG`.
+# read_deploy_hold reaches the hold. The gate verb is `omnigent deploy-request peek|take TAG`;
+# since 2026-12-04 `take` also carries the pass rule (restart|stays), which the verb has to
+# pass through before the cutover (a refused call reads as no request).
 request_call() {
   if [ -n "$REQUEST_CMD" ]; then
     timeout "$BUSY_TIMEOUT" "$REQUEST_CMD" "$@"
@@ -358,6 +419,12 @@ status() {
     noop | waiting | skipped | held | deferred | on-hold) ;;
     *) printf '%s\n' "$line" >>"$STATE_DIR/log" ;;
   esac
+  # last-ok: the newest deploy that really finished (the server's fleet snapshot reads it to
+  # tell which merged pull requests no release holds; `previous` is written before the deploy
+  # runs and `log` is not mounted into the server).
+  if [ "$1" = ok ]; then
+    printf '%s\n' "$line" >"$STATE_DIR/last-ok.tmp" && mv "$STATE_DIR/last-ok.tmp" "$STATE_DIR/last-ok"
+  fi
   note "$line"
 }
 
@@ -428,31 +495,156 @@ healthy() {
     "http://127.0.0.1:$PORT/health"
 }
 
+# heal_if_down: added 2026-12-11. After a reboot the system unit failed to start
+# the server (compose ran with no HOME), and every pass after it said noop for
+# hours: the running tag was the newest, so nothing looked at whether the
+# server answered. Every pass now checks, right after the deploy hold and before
+# the host retry and the fetch, and starts a dead server again on the running
+# tag, records `restarted` and ends the pass (a newer tag deploys on the next).
+# It acts only when all of these hold, else it changes nothing:
+#   - /health does not answer one quick request;
+#   - $SERVER_UNIT is active or failed: a stopped unit (`sudo systemctl stop
+#     ae-omnigent`, the way to keep the server down on purpose), one still
+#     starting, or a machine without the unit is left alone;
+#   - `docker ps` answers and lists no omnigent container that is running,
+#     restarting or paused (such a one is starting, migrating, crash-looping or
+#     stuck, and up -d would not change it). Under the root gate this user has
+#     no docker access, so the check never acts there;
+#   - the checkout's compose files (compose.sh, the overlay, _lib.sh, the
+#     upstream pointer) match the running tag's: a rolled-back tag or a pass
+#     that waited for an image leaves the checkout ahead of the server;
+#   - no restart failed in the last FAIL_BACKOFF seconds ($RESTART_FAILED's
+#     time). During that backoff the pass goes on, so a newer tag still deploys;
+#     a pass that then deploys nothing exits 1 and keeps restart-failed in `last`.
+# A restart from a failed unit leaves the unit failed: `sudo systemctl restart
+# ae-omnigent` hands the stack back to it, and only then does `systemctl stop`
+# run its compose down. The Admin Center hold cannot keep a dead server down:
+# it is read from the server itself, so with the server down it reads as no hold.
+# AE_AUTO_UPDATE_SERVER_UNIT="" turns this off (the tests do, apart from its own).
+SERVER_UNIT="${AE_AUTO_UPDATE_SERVER_UNIT-ae-omnigent.service}"
+RESTART_FAILED="$STATE_DIR/restart-failed"
+COMPOSE_PATHS=(deploy/compose.sh deploy/docker-compose.override.yml scripts/_lib.sh upstream)
+# Set when this pass found the server down inside the restart backoff (finish reads it).
+SERVER_DOWN=""
+heal_if_down() {
+  local unit_state running age unit_note="" rc=0
+  [ -n "$SERVER_UNIT" ] || return 0
+  if curl --silent --output /dev/null --max-time 5 --fail "http://127.0.0.1:$PORT/health"; then
+    rm -f "$RESTART_FAILED"
+    return 0
+  fi
+  unit_state="$(systemctl is-active "$SERVER_UNIT" 2>/dev/null || true)"
+  case "$unit_state" in
+    active | failed) ;;
+    *)
+      note "/health does not answer, but $SERVER_UNIT is ${unit_state:-unknown}; not starting the server"
+      return 0
+      ;;
+  esac
+  if ! running="$(docker ps -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-omnigent}" \
+    --filter label=com.docker.compose.service=omnigent \
+    --filter status=running --filter status=restarting --filter status=paused 2>/dev/null)"; then
+    note "/health does not answer, but docker ps failed, so whether the server runs is unknown; not starting it"
+    return 0
+  fi
+  if [ -n "$running" ]; then
+    note "/health does not answer, but an omnigent container is running, restarting or paused; up -d would not change it"
+    return 0
+  fi
+  if ! git -C "$REPO" rev-parse --verify --quiet "refs/tags/$FROM^{commit}" >/dev/null \
+    || ! git -C "$REPO" diff --quiet "refs/tags/$FROM^{commit}" HEAD -- "${COMPOSE_PATHS[@]}" \
+    || ! git -C "$REPO" diff --quiet --ignore-submodules=dirty HEAD -- "${COMPOSE_PATHS[@]}"; then
+    note "/health does not answer, but the checkout's compose files differ from $FROM's; not starting the server on them"
+    return 0
+  fi
+  if [ -e "$RESTART_FAILED" ] && [ "$FAIL_BACKOFF" -gt 0 ]; then
+    age=$((PASS_START - $(stat -c %Y "$RESTART_FAILED" 2>/dev/null || echo 0)))
+    if [ "$age" -ge 0 ] && [ "$age" -lt "$FAIL_BACKOFF" ]; then
+      printf 'AUTO-UPDATE backing off: the server is down on %s and a restart failed %ss ago; the next try is %ss after it (AE_AUTO_UPDATE_FAIL_BACKOFF=0 retries now)\n' \
+        "$FROM" "$age" "$FAIL_BACKOFF" >&2
+      SERVER_DOWN=1
+      return 0
+    fi
+  fi
+  printf 'AUTO-UPDATE: the server is down on %s (%s is %s); starting it again\n' "$FROM" "$SERVER_UNIT" "$unit_state" >&2
+  "$COMPOSE" up -d --remove-orphans || rc=$?
+  if [ "$rc" -eq 0 ] && healthy; then
+    rm -f "$RESTART_FAILED"
+    [ "$unit_state" != failed ] || unit_note="; $SERVER_UNIT still shows failed until root runs: systemctl restart ae-omnigent"
+    status restarted "the server was down on $FROM and answers again after up -d$unit_note"
+    exit 0
+  fi
+  touch "$RESTART_FAILED"
+  fail restart-failed "the server is down on $FROM and up -d did not bring it back healthy (deploy/compose.sh logs omnigent for why); the next try is ${FAIL_BACKOFF}s after this"
+}
+
 # rebuild_host: the host venv and a restart of the host unit; clears
 # host-pending on success. Callers write host-pending first, so a pass killed
 # halfway (the unit's timeout) still leaves the retry behind.
 rebuild_host() {
-  "$HOST_REBUILD" && systemctl --user restart ae-omnigent-host.service && rm -f "$HOST_PENDING" "$DEFERRED_HOST"
+  "$HOST_REBUILD" && systemctl --user restart ae-omnigent-host.service && rm -f "$HOST_PENDING" "$DEFERRED_HOST" \
+    && drafter_check rebuilt
+}
+
+# drafter_check [rebuilt]: write stale to DRAFTER_CHECK and run the drafter context check when
+# the CLI, the SDK or the confined agent list differs from what the file's ok or fail line names
+# (agents= since 2026-12-12, so a new agent reruns the check), when the check script itself
+# differs from the one that wrote the line (its hash, kept in DRAFTER_CHECK.script since
+# 2026-12-16; no hash counts as differing), or always after a host rebuild.
+# Two agents launch one after the other, so the run gets 900 seconds. Draft reply and the
+# issues Review are off from the stale line until the check writes ok. A failed check
+# never fails the pass: the line says why, and the next such change or rebuild runs it again.
+drafter_check() {
+  local now="" last script
+  if [ -z "$DRAFTER_SCRIPT" ]; then
+    return 0
+  fi
+  script="$(sha256sum "$DRAFTER_SCRIPT" 2>/dev/null | cut -d' ' -f1 || true)"
+  if [ "${1:-}" != rebuilt ]; then
+    if ! now="$(timeout 120 "$DRAFTER_PY" "$DRAFTER_SCRIPT" --versions 2>/dev/null)" || [ -z "$now" ]; then
+      note "drafter check: could not read the CLI and SDK versions with $DRAFTER_PY; not run"
+      return 0
+    fi
+    last="$(sed -n -E '1s/^(ok|fail) (cli=[^ ]+ sdk=[^ ]+( agents=[^ ]+)?) .*/\2/p' "$DRAFTER_CHECK" 2>/dev/null || true)"
+    if [ "$now" = "$last" ] && [ "$script" = "$(cat "$DRAFTER_CHECK.script" 2>/dev/null || true)" ]; then
+      return 0
+    fi
+  fi
+  printf 'stale at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DRAFTER_CHECK.tmp" && mv -f "$DRAFTER_CHECK.tmp" "$DRAFTER_CHECK"
+  if timeout 900 "$DRAFTER_PY" "$DRAFTER_SCRIPT" --check-file "$DRAFTER_CHECK" >/dev/null 2>"$STATE_DIR/drafter-check.log"; then
+    note "drafter check passed (${now:-after the host rebuild}); Draft reply is on"
+  else
+    note "drafter check failed; Draft reply stays off: $(head -c 400 "$DRAFTER_CHECK" 2>/dev/null)"
+  fi
+  # After the run, pass or fail: a pass killed before here runs the check again.
+  printf '%s\n' "$script" >"$DRAFTER_CHECK.script"
+  return 0
 }
 
 # checkout_matches_running: whether the checkout would build the host the
 # running tag needs: the tag exists here, HEAD has the same host code as it,
 # and the working tree (the checked-out submodule included) matches HEAD.
+# It keeps the raw diff of HOST_PATHS on purpose (2026-12-02): it guards a retry
+# that would build the checkout's host, and being conservative there only defers
+# the retry, so it does not use host_moved's narrower answer.
 checkout_matches_running() {
   git -C "$REPO" rev-parse --verify --quiet "refs/tags/$FROM^{commit}" >/dev/null || return 1
   git -C "$REPO" diff --quiet "refs/tags/$FROM^{commit}" HEAD -- "${HOST_PATHS[@]}" || return 1
   git -C "$REPO" diff --quiet --ignore-submodules=dirty HEAD -- "${HOST_PATHS[@]}"
 }
 
-# busy_count: how many sessions are mid-turn, on stdout. A session counts
-# when its last relay-observed live_status is running or waiting (2 and 3 in
+# busy_count: the sessions mid-turn, on stdout. A session counts when its
+# last relay-observed live_status is running or waiting (2 and 3 in
 # upstream's enum_codecs.SESSION_LIVE_STATUS; waiting is a turn held on an
-# approval prompt, which a restart ends too) and its runner checked in within
-# five minutes, so a row left running by a runner that died does not hold
-# every deploy. Read through compose.sh exec, like run_dump, and given
-# BUSY_TIMEOUT seconds, so a postgres that hangs costs half a minute, not the
-# unit's twenty. The single quotes are deliberate: the variables expand
-# inside the container.
+# approval prompt) and its runner checked in within five minutes, so a row
+# left running by a runner that died does not hold every deploy. Read through
+# compose.sh exec, like run_dump, and given BUSY_TIMEOUT seconds, so a
+# postgres that hangs costs half a minute, not the unit's twenty. The single
+# quotes are deliberate: the variables expand inside the container.
+# Changed 2026-12-04: the query prints one row per session, `STATUS|\xID`
+# (psql's bytea hex), so read_busy can tell running from waiting turns and
+# knows which sessions they are. A bare whole number (the root gate's verb,
+# below) is still read, as a count of sessions that hold every deploy.
 busy_count() {
   if [ -n "$BUSY_CMD" ]; then
     timeout "$BUSY_TIMEOUT" "$BUSY_CMD"
@@ -460,12 +652,47 @@ busy_count() {
   fi
   # Root hardening: with the root-owned gate installed this is its `omnigent busy` verb (the
   # query is fixed in the gate). The direct call below is removed after the cutover.
+  # Follow-up: the verb prints a bare count, so on this path a running turn still holds a
+  # server-only deploy (read_busy); the verb needs the per-row answer to lift that.
   if [ -x "$AE_GATE" ]; then
     timeout "$BUSY_TIMEOUT" sudo -n "$AE_GATE" omnigent busy
     return
   fi
   # shellcheck disable=SC2016
-  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T postgres sh -c 'exec psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM omnigent_conversation_metadata WHERE live_status IN (2, 3) AND runner_last_seen >= extract(epoch from now())::bigint - 300"'
+  timeout "$BUSY_TIMEOUT" "$COMPOSE" exec -T postgres sh -c 'exec psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT live_status, id FROM omnigent_conversation_metadata WHERE live_status IN (2, 3) AND runner_last_seen >= extract(epoch from now())::bigint - 300"'
+}
+
+# read_busy: run busy_count and set BUSY_TOTAL (sessions mid-turn),
+# BUSY_WAITING (those waiting on an approval), BUSY_IDS (their ids as bare
+# lowercase hex, space separated) and BUSY_EXACT (1 when the answer named
+# each session). Returns 1, with the raw answer in BUSY_RAW, when the count
+# failed or a line is in neither shape. A bare whole number names no
+# statuses, so all of it counts as waiting too: it holds a server-only pass
+# as it did before 2026-12-04.
+BUSY_TOTAL=0
+BUSY_WAITING=0
+BUSY_IDS=""
+BUSY_EXACT=""
+BUSY_RAW=""
+read_busy() {
+  local line state id
+  BUSY_TOTAL=0 BUSY_WAITING=0 BUSY_IDS="" BUSY_EXACT=1 BUSY_RAW=""
+  BUSY_RAW="$(busy_count)" || return 1
+  if [[ "$BUSY_RAW" =~ ^[0-9]+$ ]]; then
+    BUSY_TOTAL="$((10#$BUSY_RAW))" BUSY_WAITING="$((10#$BUSY_RAW))" BUSY_EXACT=""
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    state="${line%%|*}"
+    id="${line#*|}"
+    id="${id#\\x}"
+    [[ "$state" =~ ^[23]$ ]] && [[ "$id" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+    BUSY_TOTAL=$((BUSY_TOTAL + 1))
+    [ "$state" != 3 ] || BUSY_WAITING=$((BUSY_WAITING + 1))
+    BUSY_IDS="$BUSY_IDS ${id,,}"
+  done <<<"$BUSY_RAW"
+  return 0
 }
 
 # background_shell_count: added 2026-11-23. How many runner-launched Claude
@@ -484,12 +711,24 @@ busy_count() {
 # "procStart" (Claude writes the process start time in clock ticks) must equal
 # field 22 of /proc/<pid>/stat; a file without procStart counts only when it
 # was written after that process started.
+# Added 2026-12-04, background subagents: a turn that ends with an Agent
+# tool run_in_background still running leaves the file at "busy" (never
+# "idle") until the subagent finishes, while the server row reads idle. Such
+# a file counts too, unless its session (the launch variable's value) is
+# already among read_busy's mid-turn rows, so no session counts twice. When
+# read_busy got a bare count (no ids), every such file counts.
 background_shell_count() {
-  local f pid n=0 stat rest start want tick btime
+  local f pid n=0 stat rest start want tick btime launch kind
   local -a fields
   for f in "$CLAUDE_SESSIONS"/*.json; do
     [ -r "$f" ] || continue
-    grep -Eq '"status" *: *"shell"' "$f" || continue
+    if grep -Eq '"status" *: *"shell"' "$f"; then
+      kind=shell
+    elif grep -Eq '"status" *: *"busy"' "$f"; then
+      kind=busy
+    else
+      continue
+    fi
     pid="$(basename "$f" .json)"
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     if grep -Eq '"pid" *: *[0-9]' "$f" && ! grep -Eq "\"pid\" *: *$pid([^0-9]|\$)" "$f"; then
@@ -509,8 +748,18 @@ background_shell_count() {
       [[ "$btime" =~ ^[0-9]+$ ]] || continue
       [ "$(stat -c %Y "$f")" -ge $((btime + start / tick)) ] || continue
     fi
-    grep -qz '^OMNIGENT_TERMINAL_LAUNCH_SESSION_ID=' <"$PROC_ROOT/$pid/environ" 2>/dev/null \
+    launch="$(grep -azom1 '^OMNIGENT_TERMINAL_LAUNCH_SESSION_ID=[^[:cntrl:]]*' <"$PROC_ROOT/$pid/environ" 2>/dev/null | tr -d '\0')" \
       || continue
+    [ -n "$launch" ] || continue
+    if [ "$kind" = busy ] && [ -n "$BUSY_EXACT" ]; then
+      launch="${launch#*=}"
+      launch="${launch#conv_}"
+      launch="${launch//-/}"
+      launch="${launch,,}"
+      case " $BUSY_IDS " in
+        *" $launch "*) continue ;;
+      esac
+    fi
     n=$((n + 1))
   done
   printf '%s\n' "$n"
@@ -546,19 +795,28 @@ host_restart_due() {
 # failed pull or rebuild) does not buy busy sessions another two hours. A
 # count that fails or is not a number goes ahead as before, with a note: a
 # broken query must not stall every release. With a third argument `host`
-# (the pass restarts the host), sessions waiting on a background shell count
-# too (background_shell_count).
+# (the pass restarts the host), sessions waiting on a background shell or
+# subagent count too (background_shell_count). Without it (changed
+# 2026-12-04: a server-only restart leaves the host and its runners up, and
+# on that day ae-v0.18.0.454 deployed over a running turn that kept going),
+# only sessions waiting on an approval hold the pass; running turns do not.
+# A bare count from busy_count names no statuses and holds either pass.
 DEFER_DETAIL=""
 wait_for_quiet() {
-  local file="$1" key="$2" count now since held_key="" held_since="" held_limit="" limit first="" shells=0 shell_note="" wrap_note="" request_note=""
-  if ! count="$(busy_count)" || ! [[ "$count" =~ ^[0-9]+$ ]]; then
-    note "could not count the sessions mid-turn (got: ${count:-nothing}); going ahead as before the wait existed"
+  local file="$1" key="$2" count now since held_key="" held_since="" held_limit="" limit first="" shells=0 shell_note="" wrap_note="" request_note="" what="mid-turn"
+  if ! read_busy; then
+    note "could not count the sessions mid-turn (got: ${BUSY_RAW:-nothing}); going ahead as before the wait existed"
     return 0
   fi
+  count="$BUSY_TOTAL"
   if [ "${3:-}" = host ]; then
     shells="$(background_shell_count)"
     count=$((count + shells))
-    [ "$shells" -eq 0 ] || shell_note=" ($shells of them waiting on a background shell the host restart would kill)"
+    [ "$shells" -eq 0 ] || shell_note=" ($shells of them waiting on a background shell or subagent the host restart would kill)"
+  elif [ -n "$BUSY_EXACT" ]; then
+    count="$BUSY_WAITING"
+    what="waiting on an approval"
+    shell_note="; running turns do not hold a server-only deploy"
   fi
   [ ! -r "$file" ] || read -r held_key held_since held_limit <"$file" || true
   limit="$MAX_DEFER"
@@ -580,13 +838,17 @@ wait_for_quiet() {
     if [ -n "$REQUEST_TAKEN" ]; then
       return 0
     fi
-    case "$(request_last take "$TO" 2>/dev/null || true)" in
+    # The pass's own host verdict goes with the take (review fix 2026-12-04): a request the
+    # owner approved for a server-only restart named only the turns waiting on an approval, so
+    # a pass that restarts the host must not take it (`narrower`; the CLI drops it).
+    case "$(request_last take "$TO" "$([ "${3:-}" = host ] && echo restart || echo stays)" 2>/dev/null || true)" in
       deploy)
-        note "a deploy was requested from the master chat; $count session(s) mid-turn are cut, going ahead with $TO"
+        note "a deploy was requested from the master chat; $count session(s) $what are cut, going ahead with $TO"
         REQUEST_TAKEN=1
         return 0
         ;;
       stale) request_note="a deploy request named another release and was dropped" ;;
+      narrower) request_note="a deploy request approved for a server-only restart was dropped: this pass restarts the host, which would cut turns the pop-up did not name" ;;
       *) request_note="" ;;
     esac
     [ -z "$request_note" ] || note "$request_note"
@@ -616,10 +878,10 @@ wait_for_quiet() {
   fi
   [ "$limit" -eq "$MAX_DEFER" ] || wrap_note=" (wrap-up call, $((limit / 60)) minutes)"
   if [ $((now - since)) -ge "$limit" ]; then
-    note "$count session(s) still mid-turn$shell_note after $(((now - since) / 60)) minutes of waiting on $key; going ahead anyway"
+    note "$count session(s) still $what$shell_note after $(((now - since) / 60)) minutes of waiting on $key; going ahead anyway"
     return 0
   fi
-  DEFER_DETAIL="$count session(s) mid-turn$shell_note; waiting since $(date -u -d "@$since" +%H:%MZ) on $key, and it goes ahead anyway at $(date -u -d "@$((since + limit))" +%H:%MZ)$wrap_note"
+  DEFER_DETAIL="$count session(s) $what$shell_note; waiting since $(date -u -d "@$since" +%H:%MZ) on $key, and it goes ahead anyway at $(date -u -d "@$((since + limit))" +%H:%MZ)$wrap_note"
   return 1
 }
 
@@ -747,6 +1009,10 @@ checkout_busy() {
 }
 
 finish() {
+  if [ -n "$SERVER_DOWN" ]; then
+    note "no deploy this pass ($1); the server is still down, so restart-failed stays the record"
+    exit 1
+  fi
   if [ -n "$HOST_RETRY_FAILED" ]; then
     note "no deploy this pass ($1); failing the unit for the host rebuild"
     exit 1
@@ -825,13 +1091,26 @@ PORT="${PORT:-8010}"
 # The deploy hold, first: before the host retry, the fetch and any
 # fast-forward, so a held box changes nothing at all. Both wait files go, so
 # the two-hour busy wait starts fresh when the hold ends.
+#
+# 2026-12-11: a chat hold does not end the pass here. It is set aside in CHAT_HOLD, the host
+# retry is skipped (it restarts the host), and the pass fetches; a server-only release goes
+# ahead below, any release that moves host code ends the pass on-hold, naming the chat.
+CHAT_HOLD=""
 if deploy_held; then
-  wrapup_report held
-  rm -f "$DEFERRED" "$DEFERRED_HOST"
-  finish on-hold "deploys are held until $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) by $HOLD_BY (Admin Center, Deploys); nothing was fetched, deployed or rebuilt"
+  if [ "$HOLD_KIND" = chat ]; then
+    CHAT_HOLD=1
+    note "chat $HOLD_SESSION holds deploys until $(date -u -d "@$HOLD_UNTIL" +%H:%MZ); a server-only release still goes ahead"
+  else
+    wrapup_report held
+    rm -f "$DEFERRED" "$DEFERRED_HOST"
+    finish on-hold "deploys are held until $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) by $HOLD_BY (Admin Center, Deploys); nothing was fetched, deployed or rebuilt"
+  fi
 fi
 
-retry_host_pending
+heal_if_down
+
+[ -n "$CHAT_HOLD" ] || retry_host_pending
+drafter_check
 
 run_git fetch --quiet --tags origin \
   || fail fetch-failed "git fetch origin failed in $REPO: $GIT_ERROR (ssh -T git@github.com as the deploy user tests the deploy key)"
@@ -878,6 +1157,22 @@ fi
 RESTARTS_HOST=""
 if host_restart_due; then
   RESTARTS_HOST=host
+fi
+# Added 2026-12-04: the verdict for this pair of tags, for the master chat's deploy-now pop-up
+# (ae_omni_policies.deploy_now), which cannot ask host_moved itself. `restart` or `stays`; a
+# reader that finds other tags, or no file, assumes a restart.
+printf '%s %s %s\n' "$FROM" "$TO" "$([ -n "$RESTARTS_HOST" ] && echo restart || echo stays)" \
+  >"$STATE_DIR/host-verdict.tmp" && mv "$STATE_DIR/host-verdict.tmp" "$STATE_DIR/host-verdict"
+# 2026-12-11: a chat hold stops a release that moves host code, using the verdict just computed
+# (the 2026-12-04 rule: the verdict the wait uses is never asked again). A server-only release
+# never cuts a chat's turn, so it goes ahead.
+if [ -n "$CHAT_HOLD" ]; then
+  if [ -n "$RESTARTS_HOST" ]; then
+    wrapup_report held
+    rm -f "$DEFERRED" "$DEFERRED_HOST"
+    finish on-hold "$TO moves host code and chat $HOLD_SESSION holds deploys until $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) (the hold ends when that chat goes idle); the server stays on $FROM"
+  fi
+  note "chat hold $HOLD_SESSION skipped: $TO is a server-only release"
 fi
 if ! wait_for_quiet "$DEFERRED" "$FROM" "$RESTARTS_HOST"; then
   finish deferred "$DEFER_DETAIL"
@@ -930,9 +1225,17 @@ fi
 # earlier in this pass, and a stale one would let the next pass rebuild the
 # host over busy sessions at once.
 if deploy_held; then
-  wrapup_report held
-  rm -f "$DEFERRED" "$DEFERRED_HOST"
-  finish on-hold "$TO deploys after the hold set by $HOLD_BY ends at $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) (Admin Center, Deploys); the server stays on $FROM"
+  if [ "$HOLD_KIND" = chat ] && [ -z "$RESTARTS_HOST" ]; then
+    [ -n "$CHAT_HOLD" ] || note "chat hold $HOLD_SESSION skipped: $TO is a server-only release"
+  elif [ "$HOLD_KIND" = chat ]; then
+    wrapup_report held
+    rm -f "$DEFERRED" "$DEFERRED_HOST"
+    finish on-hold "$TO deploys after chat $HOLD_SESSION's hold ends (at the latest $(date -u -d "@$HOLD_UNTIL" +%H:%MZ)); the server stays on $FROM"
+  else
+    wrapup_report held
+    rm -f "$DEFERRED" "$DEFERRED_HOST"
+    finish on-hold "$TO deploys after the hold set by $HOLD_BY ends at $(date -u -d "@$HOLD_UNTIL" +%H:%MZ) (Admin Center, Deploys); the server stays on $FROM"
+  fi
 fi
 
 printf '%s\n' "$FROM" >"$STATE_DIR/previous"
@@ -956,7 +1259,10 @@ if [ "$deploy_rc" -eq 0 ] && healthy; then
   # Decided before the rm below: the file is how a pass whose busy count failed knows a call is out.
   wrapup_detect
   rm -f "$STATE_DIR/failed" "$DEFERRED"
-  if [ -n "$HOST_REBUILD" ] && { [ -e "$HOST_PENDING" ] || host_moved; }; then
+  # The verdict the wait used, never asked again (review fix 2026-12-04): a second host_moved
+  # that timed out or answered otherwise would restart the host over the running turns a
+  # server-only wait let through. A first call that failed already said restart.
+  if [ -n "$RESTARTS_HOST" ]; then
     note "the host's code moved between $FROM and $TO (or a rebuild was pending); rebuilding the host to match the server"
     printf '%s\n' "$TO" >"$HOST_PENDING"
     # The wrap-up ends only after the host restart: the woken turns would otherwise be cut by it.

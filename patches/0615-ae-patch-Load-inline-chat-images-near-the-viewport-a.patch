@@ -1,0 +1,424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:28:45 -0800
+Subject: [PATCH] [ae-patch] Load inline chat images near the viewport and
+ share their reads
+
+---
+ .../blocks/AeChatWorkspaceImage.tsx           | 96 +++++++++++++------
+ .../blocks/ChatMarkdown.inlineImages.test.tsx | 84 ++++++++++++++++
+ web/src/lib/aeChatImageCache.test.ts          | 71 ++++++++++++++
+ web/src/lib/aeChatImageCache.ts               | 80 ++++++++++++++++
+ 4 files changed, 303 insertions(+), 28 deletions(-)
+ create mode 100644 web/src/lib/aeChatImageCache.test.ts
+ create mode 100644 web/src/lib/aeChatImageCache.ts
+
+diff --git a/web/src/components/blocks/AeChatWorkspaceImage.tsx b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+index 28f816ec9ab2d10c69094d09fe299a49b7027bba..445217afc3c35bd2eea7cfb24e23059f1ae11354 100644
+--- a/web/src/components/blocks/AeChatWorkspaceImage.tsx
++++ b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+@@ -7,6 +7,7 @@
+ import { useEffect, useState } from "react";
+ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
++import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import {
+   useFileViewer,
+@@ -25,40 +26,65 @@ function rasterType(path: string): string | null {
+   return `image/${ext === "jpg" ? "jpeg" : ext}`;
+ }
+ 
+-type ImageState =
+-  { kind: "loading" } | { kind: "ready"; src: string } | { kind: "too-large" } | { kind: "failed" };
++type ImageState = { kind: "loading" } | ChatImageResult;
+ 
+-/** Reads the file's bytes into a blob URL, revoked when the path changes. */
+-function useWorkspaceImage(conversationId: string | null, path: string | null): ImageState {
++// Reads start when the placeholder comes this close to the viewport.
++const NEAR_VIEWPORT_MARGIN = "400px";
++
++/** Whether `element` is near the viewport; true at once where there is no observer. */
++function useNearViewport(element: Element | null): boolean {
++  const [near, setNear] = useState(false);
++  useEffect(() => {
++    if (near) return;
++    if (typeof IntersectionObserver === "undefined") {
++      setNear(true);
++      return;
++    }
++    if (!element) return;
++    const observer = new IntersectionObserver(
++      (records) => {
++        if (records.some((record) => record.isIntersecting)) setNear(true);
++      },
++      { rootMargin: NEAR_VIEWPORT_MARGIN },
++    );
++    observer.observe(element);
++    return () => observer.disconnect();
++  }, [element, near]);
++  return near;
++}
++
++/** Reads the file's bytes into a blob URL; typed from the checked extension. */
++async function loadImage(conversationId: string, path: string): Promise<ChatImageResult> {
++  const data = await fetchFileContent(conversationId, path);
++  if (data.truncated || data.bytes > MAX_CHAT_IMAGE_BYTES) return { kind: "too-large" };
++  const type = rasterType(path);
++  if (!type) return { kind: "failed" };
++  return {
++    kind: "ready",
++    src: URL.createObjectURL(fileContentToBlob({ ...data, content_type: type })),
++  };
++}
++
++/** The image's state, reading it through the shared cache once `enabled`. */
++function useWorkspaceImage(
++  conversationId: string | null,
++  path: string | null,
++  enabled: boolean,
++): ImageState {
+   const [state, setState] = useState<ImageState>({ kind: "loading" });
+   useEffect(() => {
+     setState({ kind: conversationId && path ? "loading" : "failed" });
+-    if (!conversationId || !path) return;
+-    let objectUrl: string | null = null;
++    if (!conversationId || !path || !enabled) return;
+     let cancelled = false;
+-    fetchFileContent(conversationId, path)
+-      .then((data) => {
+-        if (cancelled) return;
+-        if (data.truncated || data.bytes > MAX_CHAT_IMAGE_BYTES) {
+-          setState({ kind: "too-large" });
+-          return;
+-        }
+-        const type = rasterType(path);
+-        if (!type) {
+-          setState({ kind: "failed" });
+-          return;
+-        }
+-        objectUrl = URL.createObjectURL(fileContentToBlob({ ...data, content_type: type }));
+-        setState({ kind: "ready", src: objectUrl });
+-      })
+-      .catch(() => {
+-        if (!cancelled) setState({ kind: "failed" });
+-      });
++    const use = acquireChatImage(conversationId, path, () => loadImage(conversationId, path));
++    void use.promise.then((result) => {
++      if (!cancelled) setState(result);
++    });
+     return () => {
+       cancelled = true;
+-      if (objectUrl) URL.revokeObjectURL(objectUrl);
++      use.release();
+     };
+-  }, [conversationId, path]);
++  }, [conversationId, path, enabled]);
+   return state;
+ }
+ 
+@@ -76,7 +102,9 @@ export function AeChatWorkspaceImage({
+   const { root, home } = useWorkspacePaths();
+   const resolved = resolveChatFilePath(path, root, home)?.path ?? null;
+   const sessionId = conversationId && !isTempConvId(conversationId) ? conversationId : null;
+-  const state = useWorkspaceImage(sessionId, resolved);
++  const [placeholder, setPlaceholder] = useState<HTMLSpanElement | null>(null);
++  const near = useNearViewport(placeholder);
++  const state = useWorkspaceImage(sessionId, resolved, near);
+   const [broken, setBroken] = useState<string | null>(null);
+   const label = alt || path;
+   const open = openFile && resolved ? () => openFile(resolved) : null;
+@@ -93,7 +121,19 @@ export function AeChatWorkspaceImage({
+       </button>
+     );
+   }
+-  // Unresolved, loading, missing, unreadable or too large: the alt text, as a refused image shows.
++  // A fixed-height box while the image waits to load, so scrolling does not jump.
++  if (state.kind === "loading") {
++    return (
++      <span
++        ref={setPlaceholder}
++        className="my-1 flex h-48 max-w-full items-center rounded-md bg-muted/40 px-3 text-muted-foreground"
++        title={path}
++      >
++        {label}
++      </span>
++    );
++  }
++  // Unresolved, missing, unreadable or too large: the alt text, as a refused image shows.
+   if (state.kind !== "ready" || broken === state.src) {
+     return (
+       <span className="text-muted-foreground" title={path}>
+diff --git a/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+index c6ae045a751f2e3c198ef6a09142ec8ad45fc5dd..1dd05f50dc4456aaacd9657da1e0aa1f80fe2714 100644
+--- a/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+@@ -5,6 +5,8 @@
+ 
+ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { act } from "react";
++import { resetChatImageCache } from "@/lib/aeChatImageCache";
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
+@@ -12,7 +14,43 @@ const fetchMock = vi.fn();
+ const createObjectURL = vi.fn((_blob: Blob) => "blob:http://localhost/img-1");
+ const revokeObjectURL = vi.fn();
+ 
++// An observer the test drives: `autoVisible` reports every target as near the
++// viewport on observe; otherwise `reveal()` does it later.
++let autoVisible = true;
++const observers: ControlledObserver[] = [];
++class ControlledObserver {
++  readonly callback: IntersectionObserverCallback;
++  readonly options: IntersectionObserverInit | undefined;
++  targets: Element[] = [];
++  constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
++    this.callback = callback;
++    this.options = options;
++    observers.push(this);
++  }
++  observe(target: Element) {
++    this.targets.push(target);
++    if (autoVisible) this.reveal();
++  }
++  reveal() {
++    const records = this.targets.map(
++      (target) => ({ isIntersecting: true, target }) as IntersectionObserverEntry,
++    );
++    this.callback(records, this as unknown as IntersectionObserver);
++  }
++  unobserve() {}
++  disconnect() {
++    this.targets = [];
++  }
++  takeRecords(): IntersectionObserverEntry[] {
++    return [];
++  }
++}
++
+ beforeEach(() => {
++  autoVisible = true;
++  observers.length = 0;
++  resetChatImageCache();
++  vi.stubGlobal("IntersectionObserver", ControlledObserver);
+   fetchMock.mockReset();
+   createObjectURL.mockClear();
+   revokeObjectURL.mockClear();
+@@ -129,6 +167,52 @@ describe("inline chat images", () => {
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
++  it("reads nothing until the placeholder comes near the viewport", async () => {
++    autoVisible = false;
++    fetchMock.mockResolvedValue(fileResponse(PNG_FILE));
++    renderMarkdown("![contact sheet](out/sheet.png)");
++
++    await waitFor(() => expect(observers).toHaveLength(1));
++    expect(observers[0].options?.rootMargin).toBe("400px");
++    expect(fetchMock).not.toHaveBeenCalled();
++    expect(screen.getByText("contact sheet")).toBeTruthy();
++
++    act(() => observers[0].reveal());
++    expect(await screen.findByRole("img", { name: "contact sheet" })).toBeTruthy();
++    expect(fetchedUrls()).toEqual([`${FS_ROUTE}/out/sheet.png`]);
++  });
++
++  it("reads the same image once when it is shown twice", async () => {
++    fetchMock.mockResolvedValue(fileResponse(PNG_FILE));
++    renderMarkdown("![one](out/sheet.png) ![two](/home/u/ws/out/sheet.png)");
++
++    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(2));
++    expect(fetchedUrls()).toEqual([`${FS_ROUTE}/out/sheet.png`]);
++    expect(createObjectURL).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps a shared blob until its last image unmounts and the cache evicts it", async () => {
++    fetchMock.mockResolvedValue(fileResponse(PNG_FILE));
++    renderMarkdown("![one](out/sheet.png)");
++    await screen.findByRole("img", { name: "one" });
++    cleanup();
++    expect(revokeObjectURL).not.toHaveBeenCalled();
++
++    renderMarkdown("![again](out/sheet.png)");
++    await screen.findByRole("img", { name: "again" });
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    resetChatImageCache();
++    expect(revokeObjectURL).toHaveBeenCalledWith("blob:http://localhost/img-1");
++  });
++
++  it("reads at once where there is no IntersectionObserver", async () => {
++    vi.stubGlobal("IntersectionObserver", undefined);
++    fetchMock.mockResolvedValue(fileResponse(PNG_FILE));
++    renderMarkdown("![contact sheet](out/sheet.png)");
++
++    expect(await screen.findByRole("img", { name: "contact sheet" })).toBeTruthy();
++  });
++
+   it("renders a raster data URL inline", async () => {
+     const src = "data:image/png;base64,AAAA";
+     renderMarkdown(`![dot](${src})`);
+diff --git a/web/src/lib/aeChatImageCache.test.ts b/web/src/lib/aeChatImageCache.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc5efcf5067c727bb1eed93f72c752f9754b129d
+--- /dev/null
++++ b/web/src/lib/aeChatImageCache.test.ts
+@@ -0,0 +1,71 @@
++// The shared inline-image cache: one read per (conversation, path), blob URLs
++// revoked only once unused and evicted, at most CHAT_IMAGE_CACHE_LIMIT idle entries.
++
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++  acquireChatImage,
++  CHAT_IMAGE_CACHE_LIMIT,
++  type ChatImageResult,
++  resetChatImageCache,
++} from "./aeChatImageCache";
++
++const revokeObjectURL = vi.fn();
++vi.stubGlobal("URL", Object.assign(URL, { revokeObjectURL }));
++
++afterEach(() => {
++  resetChatImageCache();
++  revokeObjectURL.mockClear();
++});
++
++const ready = (src: string) => () => Promise.resolve<ChatImageResult>({ kind: "ready", src });
++
++/** Reads and releases images `0.png` to `count - 1.png` one after another, in order. */
++function readIdle(count: number): Promise<void> {
++  return Array.from({ length: count }, (_, i) => i).reduce(
++    (previous, i) =>
++      previous.then(async () => {
++        const use = acquireChatImage("conv_1", `${i}.png`, ready(`blob:${i}`));
++        await use.promise;
++        use.release();
++      }),
++    Promise.resolve(),
++  );
++}
++
++describe("acquireChatImage", () => {
++  it("shares one read between users of the same path", async () => {
++    const load = vi.fn(ready("blob:a"));
++    const first = acquireChatImage("conv_1", "a.png", load);
++    const second = acquireChatImage("conv_1", "a.png", load);
++    expect(await first.promise).toEqual(await second.promise);
++    expect(load).toHaveBeenCalledTimes(1);
++    acquireChatImage("conv_2", "a.png", load);
++    expect(load).toHaveBeenCalledTimes(2);
++  });
++
++  it("never evicts an image still in use", async () => {
++    const held = acquireChatImage("conv_1", "held.png", ready("blob:held"));
++    await held.promise;
++    await readIdle(CHAT_IMAGE_CACHE_LIMIT + 1);
++    expect(revokeObjectURL).not.toHaveBeenCalledWith("blob:held");
++    expect(revokeObjectURL).toHaveBeenCalledWith("blob:0");
++  });
++
++  it("keeps at most the limit of idle entries, least recently used first", async () => {
++    await readIdle(CHAT_IMAGE_CACHE_LIMIT + 2);
++    expect(revokeObjectURL.mock.calls.map(([url]) => url)).toEqual(["blob:0", "blob:1"]);
++  });
++
++  it("retries a failed read on the next use", async () => {
++    const failing = vi.fn(() => Promise.reject(new Error("503")));
++    const first = acquireChatImage("conv_1", "a.png", failing);
++    expect(await first.promise).toEqual({ kind: "failed" });
++    first.release();
++    const load = vi.fn(ready("blob:a"));
++    expect(await acquireChatImage("conv_1", "a.png", load).promise).toEqual({
++      kind: "ready",
++      src: "blob:a",
++    });
++    expect(load).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/web/src/lib/aeChatImageCache.ts b/web/src/lib/aeChatImageCache.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d588705e7afbf3d1cf9b3f8688979a9d8a92349
+--- /dev/null
++++ b/web/src/lib/aeChatImageCache.ts
+@@ -0,0 +1,80 @@
++// Shared reads for inline chat images, keyed by conversation and resolved path,
++// so the same image shown twice is read once. Each entry counts its mounted
++// users; a blob URL is revoked only when its entry is evicted, and an entry is
++// evicted only once no image uses it, least recently used first.
++
++export type ChatImageResult =
++  { kind: "ready"; src: string } | { kind: "too-large" } | { kind: "failed" };
++
++interface Entry {
++  promise: Promise<ChatImageResult>;
++  result: ChatImageResult | null;
++  users: number;
++}
++
++export const CHAT_IMAGE_CACHE_LIMIT = 50;
++
++const entries = new Map<string, Entry>();
++
++function cacheKey(conversationId: string, path: string): string {
++  return `${conversationId}\u0000${path}`;
++}
++
++function drop(key: string, entry: Entry): void {
++  entries.delete(key);
++  if (entry.result?.kind === "ready") URL.revokeObjectURL(entry.result.src);
++}
++
++function evictIdle(): void {
++  for (const [key, entry] of entries) {
++    if (entries.size <= CHAT_IMAGE_CACHE_LIMIT) return;
++    if (entry.users === 0 && entry.result) drop(key, entry);
++  }
++}
++
++/**
++ * Takes a use of the image at (conversationId, path), starting `load` only
++ * when no read is cached or in flight. Call the returned release on unmount.
++ */
++export function acquireChatImage(
++  conversationId: string,
++  path: string,
++  load: () => Promise<ChatImageResult>,
++): { promise: Promise<ChatImageResult>; release: () => void } {
++  const key = cacheKey(conversationId, path);
++  let entry = entries.get(key);
++  if (entry) {
++    entries.delete(key); // re-insert as most recently used
++  } else {
++    const created: Entry = { promise: Promise.resolve({ kind: "failed" }), result: null, users: 0 };
++    created.promise = load()
++      .catch((): ChatImageResult => ({ kind: "failed" }))
++      .then((result) => {
++        created.result = result;
++        // A failed read is not kept, so a later mount tries again.
++        if (result.kind === "failed" && entries.get(key) === created) entries.delete(key);
++        else if (created.users === 0 && entries.get(key) !== created) drop(key, created);
++        evictIdle();
++        return result;
++      });
++    entry = created;
++  }
++  entries.set(key, entry);
++  entry.users += 1;
++  const used = entry;
++  let released = false;
++  return {
++    promise: used.promise,
++    release: () => {
++      if (released) return;
++      released = true;
++      used.users -= 1;
++      evictIdle();
++    },
++  };
++}
++
++/** Empties the cache, revoking every blob URL. For tests. */
++export function resetChatImageCache(): void {
++  for (const [key, entry] of entries) drop(key, entry);
++}

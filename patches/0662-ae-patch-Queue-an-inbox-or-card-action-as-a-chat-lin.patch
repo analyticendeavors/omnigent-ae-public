@@ -1,0 +1,2929 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:56:47 -0800
+Subject: [PATCH] [ae-patch] Queue an inbox or card action as a chat line first
+ and write it to the server only when that line sends
+
+Review round 1 on the waiting work. A row or card action now builds its chat line on the client, with the server's words and marker, and queues it carrying the matching server write. The write is posted only when the queue actually sends the line, in the foreground or background; a line that is deleted, edited or left on Retry never writes. Ticks come only from an eligible queued line or the server's answered_pending. The Undo window lives in React state and is dropped on pagehide or unmount. The background flush forgets a chat's fetched status when it takes the head. A run card shows its prompt, cleaned of invisible format characters, in a read-only block before Copy prompt. Focus returns to the toast's Undo after a reason pick and to the row's x after Undo, Keep or Escape.
+---
+ web/src/components/AeActionDock.test.tsx      |  19 +-
+ .../aeProgress/AeQuestionCards.test.tsx       | 275 +++++++---------
+ .../components/aeProgress/AeQuestionCards.tsx | 163 ++++------
+ .../aeProgress/AeQuestionPane.stories.tsx     |   4 +
+ .../aeProgress/AeWaitingInbox.test.tsx        | 261 +++++++++++-----
+ .../components/aeProgress/AeWaitingInbox.tsx  | 293 +++++++++++-------
+ web/src/lib/aeQueueFlushStatus.ts             |  25 +-
+ web/src/lib/aeQueuePersist.test.ts            |  35 +++
+ web/src/lib/aeQueuePersist.ts                 |   6 +
+ web/src/lib/aeQueuedActions.test.ts           | 110 +++++++
+ web/src/lib/aeQueuedActions.ts                | 158 ++++++++++
+ web/src/lib/aeWaitingActions.test.ts          |  96 +++---
+ web/src/lib/aeWaitingActions.ts               | 184 ++++++-----
+ web/src/lib/aeWaitingCards.ts                 |   3 +-
+ web/src/lib/aeWaitingInbox.ts                 | 129 ++++----
+ web/src/lib/aeWaitingKey.ts                   |   4 +
+ web/src/store/chatStore.test.ts               | 147 +++++++++
+ web/src/store/chatStore.ts                    |  32 +-
+ 18 files changed, 1252 insertions(+), 692 deletions(-)
+ create mode 100644 web/src/lib/aeQueuedActions.test.ts
+ create mode 100644 web/src/lib/aeQueuedActions.ts
+ create mode 100644 web/src/lib/aeWaitingKey.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index b866d17146b8ebde7130f7d534c33d590288ba77..9b6a100e9e00683e39bb260d3ec8d48212dee86c 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2104,16 +2104,12 @@ describe("the dock with this chat's open questions", () => {
+     expect(within(sheet).queryAllByTestId("ae-progress-ask")).toEqual([]);
+   });
+ 
+-  it("with no progress record, keeps the tray open on a refused card until Dismiss", async () => {
+-    // Every route the dock does not know, the answer route included, says 404 (card removed).
++  it("with no progress record, keeps the tray open on a card answered elsewhere until Dismiss", async () => {
+     const view = renderWithQuestions(null, [ask()]);
+     pressQuietly(await screen.findByTestId("ae-progress-track"));
+     const tray = within(screen.getByTestId("ae-dock-tray"));
+-    pressQuietly(tray.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(tray.getByTestId("ae-q-note")).toHaveTextContent("This question is gone"),
+-    );
+-    // The refetch drops the card: the refusal stays readable in the open tray.
++    fireEvent.change(tray.getByTestId("ae-q-reply"), { target: { value: "half typed" } });
++    // The refetch drops the card under a typed reply: it stays readable in the open tray.
+     act(() => {
+       view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
+         items: [],
+@@ -2125,20 +2121,17 @@ describe("the dock with this chat's open questions", () => {
+     // Dismiss shows only once the list has dropped the card.
+     const dismiss = await screen.findByTestId("ae-q-dismiss");
+     const still = within(screen.getByTestId("ae-dock-tray"));
+-    expect(still.getByTestId("ae-q-note")).toHaveTextContent("This question is gone");
++    expect(still.getByTestId("ae-q-note")).toHaveTextContent("Answered elsewhere");
+     expect(still.getByText("Waiting on you · 1")).toBeTruthy();
+     pressQuietly(dismiss);
+     await waitFor(() => expect(screen.queryByTestId("ae-action-dock")).toBeNull());
+   });
+ 
+-  it("with no progress record, closing the tray on a kept refusal leaves no empty bar", async () => {
++  it("with no progress record, closing the tray on a kept card leaves no empty bar", async () => {
+     const view = renderWithQuestions(null, [ask()]);
+     pressQuietly(await screen.findByTestId("ae-progress-track"));
+     const tray = within(screen.getByTestId("ae-dock-tray"));
+-    pressQuietly(tray.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(tray.getByTestId("ae-q-note")).toHaveTextContent("This question is gone"),
+-    );
++    fireEvent.change(tray.getByTestId("ae-q-reply"), { target: { value: "half typed" } });
+     act(() => {
+       view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
+         items: [],
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index eb66170b9e078bb2c5d2c2956290c71c9379e1cc..a79ddebf994c158fe41516139d73f14eb2898c4e 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+@@ -8,24 +8,33 @@ const navigateMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/routing", () => ({ useNavigate: () => navigateMock }));
+ // A picture read that never settles: the card shows its caption while it loads.
+ const fileReads = vi.hoisted(() => vi.fn());
+-// Counts the card's own calls; the module's guard would hide a second one from the route.
+-vi.mock("@/lib/aeWaitingCards", async (importOriginal) => {
+-  const real = await importOriginal<typeof waitingCards>();
+-  return { ...real, answerAeCardOnce: vi.fn(real.answerAeCardOnce) };
+-});
+-// The chat's queue: every line the card hands the chat lands here.
+-const enqueued = vi.hoisted(() => [] as { sessionId: string; text: string }[]);
+-vi.mock("@/store/chatStore", () => {
+-  const state = {
++// The chat's queue, live: every line the card hands the chat lands here and re-renders it.
++vi.mock("@/store/chatStore", async () => {
++  const { create } = await import("zustand");
++  interface Queued {
++    queueId: string;
++    conversationId: string;
++    text: string;
++    requiresRetry?: boolean;
++    aeAction?: unknown;
++  }
++  let seq = 0;
++  const useChatStore = create<{
++    queuedMessages: Queued[];
++    enqueueFor: (conversationId: string, text: string, aeAction?: unknown) => void;
++  }>()((set) => ({
+     queuedMessages: [],
+-    enqueueFor: (sessionId: string, text: string) => enqueued.push({ sessionId, text }),
+-  };
+-  const useChatStore = Object.assign((select: (s: typeof state) => unknown) => select(state), {
+-    getState: () => state,
+-  });
++    enqueueFor: (conversationId, text, aeAction) =>
++      set((st) => ({
++        queuedMessages: [
++          ...st.queuedMessages,
++          { queueId: `q_${++seq}`, conversationId, text, ...(aeAction ? { aeAction } : {}) },
++        ],
++      })),
++  }));
+   return { useChatStore };
+ });
+-const copyMock = vi.hoisted(() => vi.fn(async () => {}));
++const copyMock = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+ vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
+ vi.mock("@/hooks/useFileContent", () => ({
+   fetchFileContent: fileReads,
+@@ -33,7 +42,8 @@ vi.mock("@/hooks/useFileContent", () => ({
+ }));
+ 
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+-import * as waitingCards from "@/lib/aeWaitingCards";
++import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
++import { useChatStore } from "@/store/chatStore";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ 
+ const SID = "conv_q";
+@@ -58,43 +68,21 @@ const TASK = item({
+   url: `/c/${SID}?message=resp_2`,
+ });
+ 
+-let answerStatus = 200;
+-let answerMessage = "that question was already answered or closed";
+-// A gate the answer route waits on, for an answer still in flight.
+-let answerGate: Promise<void> | null = null;
+-const answers: { url: string; body: string }[] = [];
+-
+-function respond(body: unknown, status = 200) {
+-  return { ok: status < 300, status, json: async () => body } as Response;
+-}
++const queue = () => useChatStore.getState().queuedMessages;
++const texts = () => queue().map((m) => m.text);
++const LINE = (answer: string, id = "card_budget", q = item({}).text) =>
++  `Answer to your question "${q}": ${answer} [card ${id}]`;
+ 
+ beforeEach(() => {
+-  answerStatus = 200;
+-  answerMessage = "that question was already answered or closed";
+-  answerGate = null;
+-  answers.length = 0;
+-  enqueued.length = 0;
+-  vi.mocked(waitingCards.answerAeCardOnce).mockClear();
++  useChatStore.setState({ queuedMessages: [] });
++  aeResetActionsInFlight();
+   navigateMock.mockReset();
+   fileReads.mockReset();
+   fileReads.mockReturnValue(new Promise(() => {}));
++  copyMock.mockClear();
+   fetchMock.mockReset();
+-  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+-    if (url.endsWith("/answer")) {
+-      answers.push({ url, body: String(init?.body) });
+-      if (answerGate) await answerGate;
+-      return respond(
+-        answerStatus === 200
+-          ? { ok: true, message: `Answer to your question: ${JSON.parse(String(init?.body)).answer} [card x]` }
+-          : { error: { message: answerMessage } },
+-        answerStatus,
+-      );
+-    }
+-    if (url.endsWith("/explain")) {
+-      answers.push({ url, body: String(init?.body) });
+-      return respond({ ok: true, message: "Explain your question more. [card x]" });
+-    }
+-    return respond({ items: [], counts: {}, total: 0, degraded: [] });
++  fetchMock.mockImplementation(async () => {
++    throw new Error("the card posts nothing itself");
+   });
+ });
+ afterEach(cleanup);
+@@ -133,19 +121,24 @@ describe("AeQuestionCards", () => {
+     expect(within(rows[0]).getByTestId("ae-q-kind").textContent).toBe("TASK");
+   });
+ 
+-  it("posts a choice once and disables the card", async () => {
++  it("queues a choice once with its answer write, and disables the card", () => {
+     renderCards([item({})]);
+     fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
+-    expect(answers).toEqual([
+-      { url: "/v1/ae/cards/card_budget/answer", body: JSON.stringify({ answer: "$10 a month", deliver: "client" }) },
++    expect(queue()).toEqual([
++      expect.objectContaining({
++        conversationId: SID,
++        text: LINE("$10 a month"),
++        aeAction: { kind: "answer", itemId: "card_budget", sessionId: SID, answer: "$10 a month" },
++      }),
+     ]);
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, in your queue (1st)");
+     for (const choice of screen.getAllByTestId("ae-q-choice")) {
+       expect((choice as HTMLButtonElement).disabled).toBe(true);
+     }
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+-  it("posts once for two Enters in the same tick", async () => {
++  it("queues once for two Enters in the same tick", () => {
+     renderCards([item({})]);
+     const reply = screen.getByTestId("ae-q-reply");
+     fireEvent.change(reply, { target: { value: "Keep $5" } });
+@@ -153,45 +146,41 @@ describe("AeQuestionCards", () => {
+       fireEvent.keyDown(reply, { key: "Enter" });
+       fireEvent.keyDown(reply, { key: "Enter" });
+     });
+-    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
+-    expect(waitingCards.answerAeCardOnce).toHaveBeenCalledTimes(1);
+-    expect(answers).toHaveLength(1);
++    expect(texts()).toEqual([LINE("Keep $5")]);
+   });
+ 
+-  it("posts the reply box's text on Enter", async () => {
++  it("queues the reply box's text on Enter and empties the box", () => {
+     renderCards([item({})]);
+     const reply = screen.getByTestId("ae-q-reply");
+     fireEvent.change(reply, { target: { value: "  Keep $5 until January  " } });
+     fireEvent.keyDown(reply, { key: "Enter" });
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    expect(answers[0].body).toBe(JSON.stringify({ answer: "Keep $5 until January", deliver: "client" }));
+-    await waitFor(() => expect((reply as HTMLInputElement).value).toBe(""));
++    expect(texts()).toEqual([LINE("Keep $5 until January")]);
++    expect((reply as HTMLInputElement).value).toBe("");
+   });
+ 
+-  it("shows the refusal on a 409 and keeps the card", async () => {
+-    answerStatus = 409;
+-    answerMessage =
+-      "Wall deploy is archived, so it takes no new messages from you; nothing was posted. Tell the user, who can reopen it.";
+-    const view = renderCards([item({})]);
++  it("is answerable again once its queued answer is deleted, and never ticks on a failed send", () => {
++    renderCards([item({})]);
+     fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(screen.getByTestId("ae-q-note").textContent).toBe(
+-        "Wall deploy is archived, so it takes no new messages from you; nothing was posted.",
+-      ),
++    expect(screen.getAllByTestId("ae-q-choice")[1]).toBeDisabled();
++    act(() => useChatStore.setState({ queuedMessages: [] }));
++    expect(screen.queryByTestId("ae-q-note")).toBeNull();
++    expect(screen.getAllByTestId("ae-q-choice")[1]).not.toBeDisabled();
++    act(() =>
++      useChatStore.setState({
++        queuedMessages: [
++          { queueId: "q_r", conversationId: SID, text: LINE("Keep $5"), requiresRetry: true },
++        ],
++      }),
+     );
+-    // The refetch drops the card; the refusal stays readable on it.
+-    view.rerender([]);
+-    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
+-    expect(screen.getByTestId("ae-q-note").textContent).toContain("archived");
++    expect(screen.getAllByTestId("ae-q-choice")[1]).not.toBeDisabled();
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
++    expect(texts()).toEqual([LINE("Keep $5"), LINE("$20 a month")]);
+   });
+ 
+-  it("says Already answered on a settled card's 409", async () => {
+-    answerStatus = 409;
+-    renderCards([item({})]);
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(screen.getByTestId("ae-q-note").textContent).toBe("Already answered"),
+-    );
++  it("shows a delivered answer from the server's answered_pending", () => {
++    renderCards([item({ answered_pending: true })]);
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, the chat reads it next");
++    expect(screen.getAllByTestId("ae-q-choice")[0]).toBeDisabled();
+   });
+ 
+   it("jumps to the card's message, and a row's Jump to its own", () => {
+@@ -235,51 +224,6 @@ describe("AeQuestionCards", () => {
+     expect(screen.queryByTestId("ae-q-dismiss")).toBeNull();
+   });
+ 
+-  it("drops a kept refusal on Dismiss once the list no longer has it", async () => {
+-    answerStatus = 404;
+-    const view = renderCards([item({})]);
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(screen.getByTestId("ae-q-note").textContent).toBe("This question is gone"),
+-    );
+-    view.rerender([]);
+-    fireEvent.click(screen.getByTestId("ae-q-dismiss"));
+-    expect(screen.queryByTestId("ae-questions")).toBeNull();
+-  });
+-
+-  it("keeps a settled card's controls off after Already answered", async () => {
+-    answerStatus = 409;
+-    renderCards([item({})]);
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() =>
+-      expect(screen.getByTestId("ae-q-note").textContent).toBe("Already answered"),
+-    );
+-    for (const choice of screen.getAllByTestId("ae-q-choice")) {
+-      expect((choice as HTMLButtonElement).disabled).toBe(true);
+-    }
+-    expect((screen.getByTestId("ae-q-reply") as HTMLInputElement).disabled).toBe(true);
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
+-    expect(answers).toHaveLength(1);
+-  });
+-
+-  it("keeps an answer's result when the reader leaves the card while it is out", async () => {
+-    let open!: () => void;
+-    answerGate = new Promise<void>((resolve) => {
+-      open = resolve;
+-    });
+-    renderCards([item({}), TASK]);
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    fireEvent.click(screen.getByTestId("ae-q-answer"));
+-    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
+-    await act(async () => open());
+-    fireEvent.click(screen.getByTestId("ae-q-answer"));
+-    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
+-    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
+-    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
+-    expect(answers).toHaveLength(1);
+-  });
+-
+   it("starts over when the chat changes", () => {
+     const view = renderCards([item({}), TASK]);
+     fireEvent.click(screen.getByTestId("ae-q-answer"));
+@@ -340,30 +284,21 @@ describe("AeQuestionCards", () => {
+     expect(card.dataset.item).toBe("card_owners");
+     expect(within(card).getByTestId("ae-q-text").textContent).toBe(long);
+     expect(within(card).getByTestId("ae-q-text").className).not.toContain("line-clamp");
+-    expect(answers).toHaveLength(0);
++    expect(queue()).toHaveLength(0);
+   });
+ 
+-  it("keeps Sent and the choices off when the pane closes or the chat changes while posting", async () => {
+-    let open!: () => void;
+-    answerGate = new Promise<void>((resolve) => {
+-      open = resolve;
+-    });
+-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-    const first = renderCards([item({}), TASK], SID, client);
++  it("keeps the answered state when the pane closes or the chat changes, from the queue", () => {
++    const first = renderCards([item({}), TASK]);
+     fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    // The pane closes while the answer is out, and the answer lands with no card on screen.
+     first.unmount();
+-    await act(async () => open());
+-    const again = renderCards([item({}), TASK], SID, client);
+-    expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent");
++    const again = renderCards([item({}), TASK]);
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, in your queue (1st)");
+     for (const choice of screen.getAllByTestId("ae-q-choice")) expect(choice).toBeDisabled();
+-    // Off to another chat and back: the outcome is kept by card id, not by chat.
+     again.rerender([item({ id: "card_elsewhere", session_id: "conv_other" })], "conv_other");
+     again.rerender([item({}), TASK], SID);
+-    expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent");
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, in your queue (1st)");
+     fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
+-    expect(answers).toHaveLength(1);
++    expect(queue()).toHaveLength(1);
+   });
+ });
+ 
+@@ -387,8 +322,7 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     const explain = screen.getByTestId("ae-q-explain");
+     expect(tiles.compareDocumentPosition(explain) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+     fireEvent.click(choices[0]!);
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    expect(enqueued).toEqual([{ sessionId: SID, text: "Answer to your question: $10 a month [card x]" }]);
++    expect(texts()).toEqual([LINE("$10 a month")]);
+   });
+ 
+   it("opens the stored words at once, with Still unclear asking the chat", async () => {
+@@ -397,23 +331,32 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     const more = screen.getByTestId("ae-q-more");
+     expect(more).toHaveTextContent("More from the chat");
+     expect(within(more).getByText("Second reason.")).toBeTruthy();
+-    expect(answers).toEqual([]);
++    expect(queue()).toEqual([]);
+     expect(screen.getByTestId("ae-q-explain")).toHaveTextContent("Show less");
+     fireEvent.click(within(more).getByTestId("ae-q-ask-chat"));
+-    await waitFor(() =>
+-      expect(within(screen.getByTestId("ae-q-more")).getByText("Asked the chat to explain")).toBeTruthy(),
+-    );
+-    expect(answers).toEqual([{ url: "/v1/ae/cards/card_budget/explain", body: "{}" }]);
+-    expect(enqueued).toEqual([{ sessionId: SID, text: "Explain your question more. [card x]" }]);
++    expect(
++      within(screen.getByTestId("ae-q-more")).getByText("Asked the chat to explain"),
++    ).toBeTruthy();
++    expect(queue()).toEqual([
++      expect.objectContaining({
++        text: expect.stringMatching(/^Explain more about your question ".*\[card card_budget\]$/),
++        aeAction: { kind: "explain", itemId: "card_budget", sessionId: SID },
++      }),
++    ]);
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+   it("with no stored words asks the chat, then shows the status", async () => {
+     renderCards([item({})]);
+     fireEvent.click(screen.getByTestId("ae-q-explain"));
+-    expect(await screen.findByTestId("ae-q-explain-status")).toHaveTextContent(
++    expect(screen.getByTestId("ae-q-explain-status")).toHaveTextContent(
+       "Asked the chat to explain",
+     );
+-    expect(enqueued).toHaveLength(1);
++    expect(queue()).toHaveLength(1);
++    // The explain line is no answer: the card stays answerable, and deleting it asks again.
++    expect(screen.getAllByTestId("ae-q-choice")[0]).not.toBeDisabled();
++    act(() => useChatStore.setState({ queuedMessages: [] }));
++    expect(screen.getByTestId("ae-q-explain")).toHaveTextContent("Explain more");
+   });
+ 
+   it("keeps the status when the server says the chat was already asked", () => {
+@@ -434,23 +377,35 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     fireEvent.click(screen.getByTestId("ae-q-paste-vote"));
+     fireEvent.change(screen.getByLabelText("Vote line"), { target: { value: "1B 2A" } });
+     fireEvent.click(screen.getByText("Send vote"));
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    expect(JSON.parse(answers[0]!.body)).toEqual({ answer: "1B 2A", deliver: "client" });
++    expect(queue()[0]!.aeAction).toEqual({
++      kind: "answer",
++      itemId: "card_vote",
++      sessionId: SID,
++      answer: "1B 2A",
++    });
+   });
+ 
+-  it("gives a desktop run card Copy prompt and Paste results, with Done for nothing to paste", async () => {
++  it("shows a desktop run card's prompt above Copy prompt, and copies only those words", async () => {
+     renderCards([
+-      item({ id: "card_run", kind: "run", choices: [], more: "Open EverOut and list Jan 16" }),
++      item({
++        id: "card_run",
++        kind: "run",
++        choices: [],
++        more: "Open EverOut\u2066 and list\u{E0041} Jan 16\uFEFF",
++      }),
+     ]);
+     expect(screen.getByTestId("ae-q-kind")).toHaveTextContent("DESKTOP");
+     // A run card's words are its prompt, so no Explain more opens them.
+     expect(screen.queryByTestId("ae-q-more")).toBeNull();
+-    fireEvent.click(screen.getByTestId("ae-q-copy-prompt"));
+-    expect(copyMock).toHaveBeenCalledWith("Open EverOut and list Jan 16");
+-    expect(await screen.findByText("Copied")).toBeTruthy();
++    const prompt = screen.getByTestId("ae-q-prompt");
++    expect(prompt.textContent).toBe("Open EverOut and list Jan 16");
++    const copy = screen.getByTestId("ae-q-copy-prompt");
++    expect(prompt.compareDocumentPosition(copy) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    await act(async () => fireEvent.click(copy));
++    expect(copyMock).toHaveBeenCalledWith(prompt.textContent);
++    expect(screen.getByText("Copied")).toBeTruthy();
+     fireEvent.click(screen.getByTestId("ae-q-paste-results"));
+     fireEvent.click(screen.getByText("Done, nothing to paste"));
+-    await waitFor(() => expect(answers).toHaveLength(1));
+-    expect(JSON.parse(answers[0]!.body).answer).toMatch(/^Done/);
++    expect(queue()[0]!.aeAction).toMatchObject({ kind: "answer", answer: "Done" });
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index d8b22e6401462ee2220f34cfcb0988837af9a4b2..aee59561045e0951d9a0dbc2b83c07d094c1c05e 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -1,34 +1,36 @@
+ // This chat's open questions, answered in place: the newest as a full card (kind, time, words,
+ // pictures, choices, a reply box, Jump), every other one as an "Also waiting" row whose Answer
+-// opens it as the full card. An answer posts into the chat; the waiting list then refetches.
++// opens it as the full card. An answer is queued in the chat as its line; the server records it
++// when the line sends, and the waiting list then refetches.
+ 
+-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
++import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useRef, useState } from "react";
+ import type { ChatImageResult } from "@/lib/aeChatImageCache";
+ import {
+   AE_CARD_ANSWER_MAX,
+-  AE_WAITING_QUERY_KEY,
+-  type AeCardOutcome,
+   type AeWaitingItem,
+   type AeWaitingPicture,
+-  AeCardAnswerError,
+   aeAcquireWaitingPicture,
+-  aeCardAnswerPending,
+   aeQuestionParts,
+   aeSetCardHold,
+   aeSetCardOutcome,
+   aeWaitingKindLabel,
+   aeWaitingPictureName,
+   aeWaitingWhen,
+-  answerAeCardOnce,
+   useAeCardOutcome,
+ } from "@/lib/aeWaitingCards";
+ import { showToast } from "@/components/ui/toast";
+-import { AePasteBox, type Box } from "@/components/aeProgress/AeWaitingInbox";
+-import { explainAeCard } from "@/lib/aeWaitingActions";
+-import { aeAnswerItem, aeDeliver } from "@/lib/aeWaitingInbox";
++import {
++  AeCopyPrompt,
++  AePasteBox,
++  AePromptBlock,
++  type Box,
++} from "@/components/aeProgress/AeWaitingInbox";
++import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
++import { aeOrdinal, aeQueuedExplain, aeQueuedPosition } from "@/lib/aeWaitingActions";
++import { aeAnswerItem, aeExplainItem } from "@/lib/aeWaitingInbox";
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+-import { copyText } from "@/lib/clipboard";
++import { useChatStore } from "@/store/chatStore";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ 
+@@ -175,7 +177,6 @@ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessio
+         focus={focusId === full.id}
+         reply={drafts[full.id] ?? ""}
+         onReply={(text) => setDraft(full.id, text)}
+-        onKeep={() => setKept(full.id)}
+         onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
+       />
+@@ -210,7 +211,6 @@ export function QuestionCard({
+   focus = false,
+   reply,
+   onReply,
+-  onKeep,
+   onDismiss,
+   onJump,
+ }: {
+@@ -221,81 +221,43 @@ export function QuestionCard({
+   focus?: boolean;
+   reply: string;
+   onReply: (text: string) => void;
+-  /** Keep this card on screen with its refusal after the list drops it. */
+-  onKeep: () => void;
+   /** Drop a gone card and its typed reply. */
+   onDismiss: () => void;
+   onJump: () => void;
+ }) {
+-  const queryClient = useQueryClient();
++  const queued = useChatStore((st) => st.queuedMessages);
++  useAeActionsInFlight();
+   const outcome = useAeCardOutcome(item.id);
+-  // Written to the cache, not to this card, which may be gone when the answer settles.
+-  const onOutcome = (next: AeCardOutcome | null) => aeSetCardOutcome(queryClient, item.id, next);
+   const replyRef = useRef<HTMLInputElement>(null);
+   const [moreOpen, setMoreOpen] = useState(false);
+-  // Explain more with no words on file asks the chat: the server stamps it and hands back the line.
+-  const explain = useMutation({
+-    mutationKey: ["ae-card-explain", item.id],
+-    mutationFn: async () => {
+-      const line = await explainAeCard(item.id);
+-      if (item.session_id) aeDeliver(item.session_id, line);
+-    },
+-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY }),
+-    onError: (error) =>
+-      showToast(error instanceof Error ? error.message : "Could not ask the chat; try again."),
+-  });
+-  // Set on the tap itself: a second tap before the next render must not start a second post.
+-  const sending = useRef(false);
+   useEffect(() => {
+     if (focus) replyRef.current?.focus();
+   }, [focus]);
+-  // Skipped posts resolve as "skipped" so they neither clear the reply nor show an error. The
+-  // callbacks write to the section and the cache, which outlive this card.
+-  const answer = useMutation({
+-    mutationKey: ["ae-card-answer", item.id],
+-    mutationFn: async (text: string) => {
+-      // The answer route hands back the chat's line, sent through the chat's own queue.
+-      const post = answerAeCardOnce(item.id, text, () => aeAnswerItem(item, text));
+-      if (!post) return "skipped" as const;
+-      await post;
+-      return "posted" as const;
+-    },
+-    onSuccess: (result) => {
+-      if (result !== "posted") return;
+-      onReply("");
+-      onOutcome({ sent: true });
+-      void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-    },
+-    onError: (error) => {
+-      const refused =
+-        error instanceof AeCardAnswerError && (error.status === 409 || error.status === 404);
+-      onOutcome({
+-        note:
+-          error instanceof AeCardAnswerError
+-            ? error.message
+-            : "Could not post the answer; try again.",
+-        answered: error instanceof AeCardAnswerError && error.answered,
+-      });
+-      // Keep the card only for a refusal that stands (a parked or archived chat, a removed
+-      // card); a server or network error may be retried and must not pin it.
+-      if (refused && !error.answered) onKeep();
+-      if (refused) void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-    },
+-    onSettled: () => {
+-      sending.current = false;
+-    },
+-  });
+-  // An answer to this card still out from an earlier mount keeps this one busy too.
+-  const elsewhere = useIsMutating({ mutationKey: ["ae-card-answer", item.id] }) > 0;
+-  const done = Boolean(outcome?.sent || outcome?.answered);
++  // Answered while a line carrying its marker waits in the chat's queue, while that line is
++  // sending, or once the server reports the chat has it; deleting the queued line undoes it.
++  const queuedAt = aeQueuedPosition(item, queued);
++  const sending = aeActionInFlight(item.id);
++  const done = Boolean(
++    queuedAt || item.answered_pending || sending?.kind === "answer" || outcome?.answered,
++  );
++  // Set on the tap itself, so a second tap before the queue re-renders the card queues nothing;
++  // cleared once the card is answerable again (its queued line deleted).
++  const queuedRef = useRef(false);
++  useEffect(() => {
++    if (!done) queuedRef.current = false;
++  }, [done]);
+   const send = (text: string) => {
+     const clean = text.trim();
+-    if (!clean || gone || done || sending.current || aeCardAnswerPending(item.id)) return;
+-    sending.current = true;
+-    onOutcome(null);
+-    answer.mutate(clean);
++    if (!clean || gone || done || queuedRef.current) return;
++    try {
++      aeAnswerItem(item, clean);
++      queuedRef.current = true;
++      onReply("");
++    } catch (error) {
++      showToast(error instanceof Error ? error.message : "Could not queue the answer; try again.");
++    }
+   };
+-  const busy = gone || done || elsewhere || answer.isPending;
++  const busy = gone || done;
+   const note = outcome?.note ?? null;
+   const when = aeWaitingWhen(item.asked_at);
+   const words = aeQuestionParts(item.text);
+@@ -303,11 +265,18 @@ export function QuestionCard({
+   const choiceKeys = repeatKeys(choices);
+   const details = choices.map((_, index) => item.choice_details?.[index]?.trim() ?? "");
+   const tiles = details.some(Boolean);
+-  // A run card's `more` is its desktop prompt (Copy prompt), never the More block.
++  // A run card's `more` is its desktop prompt (shown above Copy prompt), never the More block.
+   const hasMore = Boolean(item.more?.trim()) && item.kind !== "run";
+-  const explained = Boolean(item.explain_asked || explain.isSuccess);
++  const explained = Boolean(
++    item.explain_asked || aeQueuedExplain(item, queued) || sending?.kind === "explain",
++  );
+   const askChat = () => {
+-    if (!explain.isPending && !explained) explain.mutate();
++    if (explained) return;
++    try {
++      aeExplainItem(item);
++    } catch (error) {
++      showToast(error instanceof Error ? error.message : "Could not ask the chat; try again.");
++    }
+   };
+   const explainControl = gone || done ? null : hasMore ? (
+     <button
+@@ -330,13 +299,7 @@ export function QuestionCard({
+       Asked the chat to explain
+     </span>
+   ) : (
+-    <button
+-      type="button"
+-      className={EXPLAIN}
+-      disabled={explain.isPending}
+-      onClick={askChat}
+-      data-testid="ae-q-explain"
+-    >
++    <button type="button" className={EXPLAIN} onClick={askChat} data-testid="ae-q-explain">
+       <ExplainMark />
+       Explain more
+     </button>
+@@ -471,7 +434,12 @@ export function QuestionCard({
+           className={cn("mt-1.5 text-xs", gone || note ? AMBER_TEXT : "text-muted-foreground")}
+           data-testid="ae-q-note"
+         >
+-          {note ?? (gone ? "Answered elsewhere" : outcome?.sent ? "Sent" : "Sending…")}
++          {note ??
++            (gone
++              ? "Answered elsewhere"
++              : queuedAt
++                ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
++                : "Answered, the chat reads it next")}
+         </p>
+       )}
+     </article>
+@@ -628,7 +596,7 @@ function VoteExtras({
+   );
+ }
+ 
+-/** A desktop run card: copy its prompt, then paste what the run gave back. */
++/** A desktop run card: its prompt in full, Copy prompt, then paste what the run gave back. */
+ function RunExtras({
+   item,
+   busy,
+@@ -639,23 +607,14 @@ function RunExtras({
+   onSend: (text: string) => void;
+ }) {
+   const [box, setBox] = useState<Box>(null);
+-  const [copied, setCopied] = useState(false);
++  const prompt = item.more?.trim();
+   return (
+     <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+-      {item.more && (
+-        <button
+-          type="button"
+-          className={EXTRA_BTN}
+-          onClick={() =>
+-            void copyText(item.more!).then(
+-              () => setCopied(true),
+-              () => showToast("Could not copy the prompt; open the chat and copy it there."),
+-            )
+-          }
+-          data-testid="ae-q-copy-prompt"
+-        >
+-          {copied ? "Copied" : "Copy prompt"}
+-        </button>
++      {prompt && (
++        <>
++          <AePromptBlock prompt={prompt} testId="ae-q-prompt" />
++          <AeCopyPrompt prompt={prompt} className={EXTRA_BTN} testId="ae-q-copy-prompt" />
++        </>
+       )}
+       {box ? (
+         <AePasteBox box="results" busy={busy} onSend={onSend} onClose={() => setBox(null)} />
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index 3ea5ccda814ada452fcd7e3b8ebd43e23fd428b6..e53387f3c68ad359550ddffb36dfdc7534225f54 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -241,6 +241,10 @@ export const PageOpen: Story = {
+ export const ChoiceTilesOpen: Story = {
+   args: { answer: null, questions: [BUDGET_DETAILED, VOTE_HERE, RUN_HERE], open: true },
+ };
++/** A desktop run card shows its prompt, read-only, above Copy prompt. */
++export const RunPromptOpen: Story = {
++  args: { answer: null, questions: [RUN_HERE], open: true },
++};
+ /** A chat with nothing of its own: only the Your move pill for the other chats. */
+ export const QuietChatPill: Story = { args: { answer: null, questions: ELSEWHERE } };
+ /** The pill opens the tray at the inbox, grouped by chat, the stopped chat first. */
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 199a3aaee666b7f90b1f455c79ad4ea24c8134e9..c76e3d23cfef018ffa0e4c768a492a0d0829b3fd 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+@@ -13,28 +13,39 @@ vi.mock("@/lib/routing", () => ({
+     </a>
+   ),
+ }));
+-const copyMock = vi.hoisted(() => vi.fn(async () => {}));
++const copyMock = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+ vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
+-// The chat's queue: every line the inbox hands a chat lands here.
+-const chat = vi.hoisted(() => ({
+-  queuedMessages: [] as { conversationId: string; text: string; requiresRetry?: boolean }[],
+-  enqueued: [] as { sessionId: string; text: string }[],
+-}));
+-vi.mock("@/store/chatStore", () => {
+-  const state = {
+-    get queuedMessages() {
+-      return chat.queuedMessages;
+-    },
+-    enqueueFor: (sessionId: string, text: string) => chat.enqueued.push({ sessionId, text }),
+-  };
+-  const useChatStore = Object.assign((select: (s: typeof state) => unknown) => select(state), {
+-    getState: () => state,
+-  });
++// The chat's queue, live: every line the inbox hands a chat lands here and re-renders the rows.
++vi.mock("@/store/chatStore", async () => {
++  const { create } = await import("zustand");
++  interface Queued {
++    queueId: string;
++    conversationId: string;
++    text: string;
++    requiresRetry?: boolean;
++    aeAction?: unknown;
++  }
++  let seq = 0;
++  const useChatStore = create<{
++    queuedMessages: Queued[];
++    enqueueFor: (conversationId: string, text: string, aeAction?: unknown) => void;
++  }>()((set) => ({
++    queuedMessages: [],
++    enqueueFor: (conversationId, text, aeAction) =>
++      set((s) => ({
++        queuedMessages: [
++          ...s.queuedMessages,
++          { queueId: `q_${++seq}`, conversationId, text, ...(aeAction ? { aeAction } : {}) },
++        ],
++      })),
++  }));
+   return { useChatStore };
+ });
+ 
++import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+-import { aeInboxGroups, aeInboxItems, aeResetRowMarks } from "@/lib/aeWaitingInbox";
++import { aeInboxGroups, aeInboxItems } from "@/lib/aeWaitingInbox";
++import { useChatStore } from "@/store/chatStore";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+@@ -64,7 +75,7 @@ const RUN = item({
+   kind: "run",
+   text: "Run the desktop prompt and paste the EverOut list",
+   choices: [],
+-  more: "Open EverOut and list Jan 16",
++  more: "Open EverOut\u200B and list Jan 16\u202E",
+   session_id: "conv_b",
+   session_title: "Drizzle collector",
+ });
+@@ -78,12 +89,9 @@ const STEP = item({
+   step_id: "s4",
+ });
+ 
+-function respond(body: unknown, status = 200) {
+-  return { ok: status < 300, status, json: async () => body } as Response;
+-}
+-
+-const posts = () =>
+-  fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body ?? "{}"))]);
++const queue = () => useChatStore.getState().queuedMessages;
++const setQueue = (queuedMessages: ReturnType<typeof queue>) =>
++  act(() => useChatStore.setState({ queuedMessages }));
+ 
+ function renderInbox(items: AeWaitingItem[], sessionId: string | null = "conv_x") {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+@@ -93,19 +101,16 @@ function renderInbox(items: AeWaitingItem[], sessionId: string | null = "conv_x"
+     </QueryClientProvider>,
+   );
+ }
+-const row = (id: string) =>
+-  screen.getAllByTestId("ae-progress-move").find((el) => el.dataset.item === id)!;
++const findRow = (id: string) =>
++  screen.queryAllByTestId("ae-progress-move").find((el) => el.dataset.item === id) ?? null;
++const row = (id: string) => findRow(id)!;
+ 
+ beforeEach(() => {
+-  aeResetRowMarks();
+-  chat.queuedMessages = [];
+-  chat.enqueued.length = 0;
++  useChatStore.setState({ queuedMessages: [] });
++  aeResetActionsInFlight();
+   navigateMock.mockReset();
+   copyMock.mockClear();
+   fetchMock.mockReset();
+-  fetchMock.mockImplementation(async (url: string) =>
+-    respond({ ok: true, message: `line for ${url}` }),
+-  );
+ });
+ afterEach(() => {
+   cleanup();
+@@ -131,8 +136,7 @@ describe("the inbox", () => {
+     expect(vote.getByText("Paste vote line")).toBeTruthy();
+     const run = within(row("card_run"));
+     expect(run.getByTestId("ae-kind-tag")).toHaveTextContent("DESKTOP");
+-    fireEvent.click(run.getByText("Copy prompt"));
+-    expect(copyMock).toHaveBeenCalledWith("Open EverOut and list Jan 16");
++    expect(run.getByText("Show prompt")).toBeTruthy();
+     expect(within(row("step:conv_b:s4")).getByText("Done")).toBeTruthy();
+     const decide = within(row("card_x")).getByTestId("ae-row-choice");
+     expect(decide).toHaveTextContent("Add top 6");
+@@ -143,49 +147,84 @@ describe("the inbox", () => {
+     );
+   });
+ 
+-  it("sends a desktop run's results through the answer route and the chat's queue", async () => {
++  it("shows a run's prompt before it is copied, and copies only the words on screen", async () => {
++    renderInbox([RUN]);
++    const run = within(row("card_run"));
++    expect(run.queryByTestId("ae-row-prompt")).toBeNull();
++    fireEvent.click(run.getByText("Show prompt"));
++    expect(run.getByTestId("ae-row-prompt").textContent).toBe("Open EverOut and list Jan 16");
++    fireEvent.click(run.getByText("Hide prompt"));
++    expect(run.queryByTestId("ae-row-prompt")).toBeNull();
++    // Copy puts the prompt on screen as it copies, cleaned of invisible format characters.
++    await act(async () => fireEvent.click(run.getByText("Copy prompt")));
++    const shown = run.getByTestId("ae-row-prompt").textContent;
++    expect(shown).toBe("Open EverOut and list Jan 16");
++    expect(copyMock).toHaveBeenCalledWith(shown);
++    expect(run.getByText("Copied")).toBeTruthy();
++  });
++
++  it("queues a run's results with the answer write beside the line, and posts nothing", () => {
+     renderInbox([RUN]);
+     fireEvent.click(within(row("card_run")).getByText("Paste results"));
+     fireEvent.change(screen.getByLabelText("Results"), { target: { value: "31 missing" } });
+     fireEvent.click(screen.getByText("Send results"));
+-    await waitFor(() =>
+-      expect(within(row("card_run")).getByTestId("ae-row-tick")).toHaveTextContent(
+-        "Results sent, chat reads them next",
+-      ),
+-    );
+-    expect(posts()).toEqual([
+-      ["/v1/ae/cards/card_run/answer", { answer: "31 missing", deliver: "client" }],
+-    ]);
+-    expect(chat.enqueued).toEqual([
+-      { sessionId: "conv_b", text: "line for /v1/ae/cards/card_run/answer" },
++    expect(queue()).toEqual([
++      expect.objectContaining({
++        conversationId: "conv_b",
++        text: 'Answer to your question "Run the desktop prompt and paste the EverOut list": 31 missing [card card_run]',
++        aeAction: { kind: "answer", itemId: "card_run", sessionId: "conv_b", answer: "31 missing" },
++      }),
+     ]);
++    expect(within(row("card_run")).getByTestId("ae-row-tick")).toHaveTextContent(
++      "✓ Answered, in your queue (1st)",
++    );
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("makes the row answerable again when its queued line is deleted", () => {
++    renderInbox([item({})]);
++    fireEvent.click(within(row("card_x")).getByTestId("ae-row-choice"));
++    expect(within(row("card_x")).getByTestId("ae-row-tick")).toBeTruthy();
++    setQueue([]);
++    expect(within(row("card_x")).queryByTestId("ae-row-tick")).toBeNull();
++    expect(within(row("card_x")).getByTestId("ae-row-choice")).toBeTruthy();
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+-  it("marks a plain step done with no route: its line goes to the queue", async () => {
++  it("marks a plain step done with no write: its line goes to the queue alone", () => {
+     renderInbox([STEP]);
+     fireEvent.click(within(row("step:conv_b:s4")).getByText("Paste results"));
+     fireEvent.click(screen.getByText("Done, nothing to paste"));
+-    await waitFor(() =>
+-      expect(chat.enqueued).toEqual([
+-        { sessionId: "conv_b", text: "Done: Reid answers coverage cards. [step s4]" },
+-      ]),
+-    );
++    expect(queue()).toEqual([
++      expect.objectContaining({
++        conversationId: "conv_b",
++        text: "Done: Reid answers coverage cards. [step s4]",
++      }),
++    ]);
++    expect(queue()[0]).not.toHaveProperty("aeAction");
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+-  it("ticks a row whose answer waits in the queue, but never for a failed send", () => {
+-    chat.queuedMessages = [
+-      { conversationId: "conv_a", text: "hi" },
+-      { conversationId: "conv_a", text: "Two rows. [vote holiday-nav]" },
+-    ];
++  it("ticks from queued lines that can still go, counting only those", () => {
++    setQueue([
++      { queueId: "q_a", conversationId: "conv_a", text: "stuck", requiresRetry: true },
++      { queueId: "q_b", conversationId: "conv_a", text: "hi" },
++      // An edited line goes back as typed: no write, but its marker still ticks the row.
++      { queueId: "q_c", conversationId: "conv_a", text: "Two rows. [vote holiday-nav]" },
++    ]);
+     const { unmount } = renderInbox([VOTE]);
+     expect(within(row("card_vote")).getByTestId("ae-row-tick")).toHaveTextContent(
+       "✓ Answered, in your queue (2nd)",
+     );
+     unmount();
+-    chat.queuedMessages = [
+-      { conversationId: "conv_a", text: "Two rows. [vote holiday-nav]", requiresRetry: true },
+-    ];
++    setQueue([
++      {
++        queueId: "q_d",
++        conversationId: "conv_a",
++        text: "Two rows. [vote holiday-nav]",
++        requiresRetry: true,
++      },
++    ]);
+     renderInbox([VOTE]);
+     expect(within(row("card_vote")).queryByTestId("ae-row-tick")).toBeNull();
+   });
+@@ -199,63 +238,127 @@ describe("the inbox", () => {
+ });
+ 
+ describe("clearing a row", () => {
+-  it("opens the reason chips as a labelled group, and Keep closes them", () => {
++  it("opens the reason chips as a labelled group; Keep and Escape hand the focus back to x", () => {
+     renderInbox([STEP]);
+-    fireEvent.click(screen.getByRole("button", { name: "Clear: Reid answers coverage cards" }));
++    const x = () => screen.getByRole("button", { name: "Clear: Reid answers coverage cards" });
++    expect(x()).not.toHaveAttribute("aria-expanded");
++    fireEvent.click(x());
+     const group = screen.getByRole("group", { name: /Why clear it\?/ });
+     expect(
+       within(group)
+         .getAllByRole("button")
+         .map((b) => b.textContent),
+     ).toEqual(["Already done", "Not needed", "Ask was wrong", "Keep"]);
++    expect(document.activeElement).toHaveTextContent("Already done");
+     fireEvent.click(within(group).getByText("Keep"));
+     expect(screen.queryByRole("group")).toBeNull();
++    expect(document.activeElement).toBe(x());
++    fireEvent.click(x());
++    fireEvent.keyDown(screen.getByRole("group"), { key: "Escape" });
++    expect(screen.queryByRole("group")).toBeNull();
++    expect(document.activeElement).toBe(x());
+   });
+ 
+-  it("hides the row with an Undo toast, and sends the clear after 8 seconds", async () => {
++  it("hides the row with an Undo toast, then queues the clear once, after 8 seconds", async () => {
+     vi.useFakeTimers();
+     renderInbox([STEP, VOTE]);
+     fireEvent.click(within(row("step:conv_b:s4")).getByTestId("ae-row-x"));
+     fireEvent.click(screen.getByText("Already done"));
+-    expect(screen.queryByText("Reid answers coverage cards")).toBeNull();
++    expect(findRow("step:conv_b:s4")).toBeNull();
+     expect(screen.getByRole("status")).toHaveTextContent(
+       "Cleared as already done; the chat is told",
+     );
++    expect(document.activeElement).toBe(screen.getByText("Undo"));
+     await act(async () => vi.advanceTimersByTimeAsync(7_900));
+-    expect(fetchMock).not.toHaveBeenCalled();
++    expect(queue()).toEqual([]);
+     await act(async () => vi.advanceTimersByTimeAsync(200));
+-    expect(posts()).toEqual([
+-      ["/v1/ae/steps/dismiss", { session_id: "conv_b", step_id: "s4", reason: "already_done" }],
++    expect(queue()).toEqual([
++      expect.objectContaining({
++        conversationId: "conv_b",
++        text:
++          'The user cleared the step "Reid answers coverage cards": already done. ' +
++          "Mark it done or dropped in set_progress. [step s4]",
++        aeAction: {
++          kind: "step-dismiss",
++          itemId: "step:conv_b:s4",
++          sessionId: "conv_b",
++          stepId: "s4",
++          stepName: "Reid answers coverage cards",
++          reason: "already_done",
++        },
++      }),
+     ]);
+-    await act(async () => {});
+-    expect(chat.enqueued).toEqual([{ sessionId: "conv_b", text: "line for /v1/ae/steps/dismiss" }]);
++    await act(async () => vi.advanceTimersByTimeAsync(10_000));
++    expect(queue()).toHaveLength(1);
+     expect(screen.queryByRole("status")).toBeNull();
++    // Hidden while its clear waits in the queue; deleting that line brings the row back.
++    expect(findRow("step:conv_b:s4")).toBeNull();
++    setQueue([]);
++    expect(findRow("step:conv_b:s4")).not.toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+-  it("Undo brings the row back and sends nothing", async () => {
++  it("queues an earlier clear once when a second clear replaces its toast", async () => {
++    vi.useFakeTimers();
++    renderInbox([STEP, VOTE]);
++    fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Not needed"));
++    fireEvent.click(within(row("step:conv_b:s4")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Ask was wrong"));
++    expect(queue().map((m) => m.text)).toEqual([
++      'The user cleared your question "Reid votes on holiday navigation": not needed. [card card_vote]',
++    ]);
++    await act(async () => vi.advanceTimersByTimeAsync(9_000));
++    expect(queue()).toHaveLength(2);
++    expect(queue()[0]!.aeAction).toEqual({
++      kind: "dismiss",
++      itemId: "card_vote",
++      sessionId: "conv_a",
++      reason: "not_needed",
++    });
++  });
++
++  it("Undo brings the row back with the focus on its x, and queues nothing", async () => {
+     vi.useFakeTimers();
+     renderInbox([VOTE]);
+     fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
+     fireEvent.click(screen.getByText("Not needed"));
+     fireEvent.click(screen.getByText("Undo"));
+     expect(row("card_vote")).toBeTruthy();
++    expect(document.activeElement).toBe(within(row("card_vote")).getByTestId("ae-row-x"));
++    await act(async () => vi.advanceTimersByTimeAsync(10_000));
++    expect(queue()).toEqual([]);
++  });
++
++  it("drops a clear waiting on Undo when the page hides, so a restored page shows the row", async () => {
++    vi.useFakeTimers();
++    renderInbox([RUN]);
++    fireEvent.click(within(row("card_run")).getByTestId("ae-row-x"));
++    fireEvent.click(screen.getByText("Not needed"));
++    act(() => {
++      window.dispatchEvent(new Event("pagehide"));
++    });
++    // A back-forward cache restore wakes the same page: the row is back, with no stale Undo.
++    act(() => {
++      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
++    });
++    expect(row("card_run")).toBeTruthy();
++    expect(screen.queryByRole("status")).toBeNull();
+     await act(async () => vi.advanceTimersByTimeAsync(10_000));
++    expect(queue()).toEqual([]);
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+-  it("sends a clear at once when the box closes or the page hides", async () => {
++  it("drops a clear waiting on Undo when the box closes", async () => {
++    vi.useFakeTimers();
+     const first = renderInbox([VOTE]);
+     fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
+     fireEvent.click(screen.getByText("Ask was wrong"));
+     first.unmount();
+-    expect(posts()).toEqual([["/v1/ae/cards/card_vote/dismiss", { reason: "wrong_ask" }]]);
+-    fetchMock.mockClear();
+-    aeResetRowMarks();
+-    renderInbox([RUN]);
+-    fireEvent.click(within(row("card_run")).getByTestId("ae-row-x"));
+-    fireEvent.click(screen.getByText("Not needed"));
+-    window.dispatchEvent(new Event("pagehide"));
+-    expect(posts()).toEqual([["/v1/ae/cards/card_run/dismiss", { reason: "not_needed" }]]);
++    await act(async () => vi.advanceTimersByTimeAsync(10_000));
++    expect(queue()).toEqual([]);
++    renderInbox([VOTE]);
++    expect(row("card_vote")).toBeTruthy();
+   });
+ });
+ 
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 79cd1e45ed06fb73167cf11d2a9508e5537521bd..781689ac0e908bdbda606c9f0e15ea40b7e4d189 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -1,39 +1,33 @@
+ // Everything waiting on the user, as one list of rows (omnigent-ae, 2026-12-10). The same row
+ // draws in the tray's Your move box for every chat: a kind tag, the buttons that fit its kind
+-// (Open page and Paste vote line on a vote, Copy prompt and Paste results on a desktop run, the
+-// first choice on a decision, Done on a task), x to clear it with a reason, and Jump. Every line
+-// the chat must read goes through the chat's own queue (`aeDeliver`).
++// (Open page and Paste vote line on a vote, Show and Copy prompt and Paste results on a desktop
++// run, the first choice on a decision, Done on a task), x to clear it with a reason, and Jump.
++// Every line the chat must read is queued in the chat (`aeDeliver`); the server hears of it only
++// when the line sends, so a line deleted from the queue leaves the row answerable.
+ 
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+-import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useId, useRef, useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { aeClock } from "@/lib/aeProgress";
++import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
+   AE_DISMISS_REASONS,
+   AE_UNDO_MS,
+   type AeDismissReason,
++  aeCanClear,
+   aeClearedText,
+   aeOrdinal,
++  aeQueuedClear,
+   aeQueuedPosition,
+-  dismissAeItem,
++  aeStripFormatChars,
+ } from "@/lib/aeWaitingActions";
+-import {
+-  AE_WAITING_QUERY_KEY,
+-  AeCardAnswerError,
+-  type AeWaitingItem,
+-  aeWaitingKindLabel,
+-} from "@/lib/aeWaitingCards";
++import { type AeWaitingItem, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
+ import {
+   type AeInboxGroup,
+   aeAnswerItem,
+-  aeDeliver,
+-  aeForgetGoneRows,
++  aeClearItem,
+   aeInboxGroups,
+   aeInboxTitle,
+-  aeMarkRow,
+-  aeRowMark,
+-  useAeRowMarks,
+ } from "@/lib/aeWaitingInbox";
+ import { copyText } from "@/lib/clipboard";
+ import { Link, useNavigate } from "@/lib/routing";
+@@ -71,17 +65,18 @@ export type Box = "vote" | "results" | null;
+ /** The buttons a row's kind takes, before its x and Jump. */
+ function KindButtons({
+   item,
+-  busy,
++  promptOpen,
+   onAnswer,
+   onBox,
++  onPrompt,
+ }: {
+   item: AeWaitingItem;
+-  busy: boolean;
++  promptOpen: boolean;
+   onAnswer: (text: string) => void;
+   onBox: (box: Box) => void;
++  onPrompt: (open: boolean) => void;
+ }) {
+   const navigate = useNavigate();
+-  const [copied, setCopied] = useState(false);
+   const isStep = item.id.startsWith("step:");
+   if (item.kind === "merge" || item.kind === "stopped") return null;
+   if (item.kind === "vote") {
+@@ -104,7 +99,6 @@ function KindButtons({
+         <button
+           type="button"
+           className={SMALL_BTN}
+-          disabled={busy}
+           onClick={() => onBox("vote")}
+           data-testid="ae-row-paste-vote"
+         >
+@@ -116,25 +110,28 @@ function KindButtons({
+   if (item.kind === "run") {
+     return (
+       <span className="inline-flex flex-wrap gap-[5px]">
+-        {item.more && (
+-          <button
+-            type="button"
+-            className={SMALL_BTN}
+-            onClick={() =>
+-              void copyText(item.more!).then(
+-                () => setCopied(true),
+-                () => showToast("Could not copy the prompt; open the chat and copy it there."),
+-              )
+-            }
+-            data-testid="ae-row-copy-prompt"
+-          >
+-            {copied ? "Copied" : "Copy prompt"}
+-          </button>
++        {item.more?.trim() && (
++          <>
++            <button
++              type="button"
++              className={cn(SMALL_BTN, QUIET_BTN)}
++              aria-expanded={promptOpen}
++              onClick={() => onPrompt(!promptOpen)}
++              data-testid="ae-row-show-prompt"
++            >
++              {promptOpen ? "Hide prompt" : "Show prompt"}
++            </button>
++            <AeCopyPrompt
++              prompt={item.more}
++              className={SMALL_BTN}
++              onCopy={() => onPrompt(true)}
++              testId="ae-row-copy-prompt"
++            />
++          </>
+         )}
+         <button
+           type="button"
+           className={SMALL_BTN}
+-          disabled={busy}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -149,7 +146,6 @@ function KindButtons({
+         <button
+           type="button"
+           className={SMALL_BTN}
+-          disabled={busy}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -158,7 +154,6 @@ function KindButtons({
+         <button
+           type="button"
+           className={SMALL_BTN}
+-          disabled={busy}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -173,7 +168,6 @@ function KindButtons({
+         <button
+           type="button"
+           className={SMALL_BTN}
+-          disabled={busy}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -197,7 +191,6 @@ function KindButtons({
+     <button
+       type="button"
+       className={cn(SMALL_BTN, PRIMARY_BTN, "max-w-[14rem] truncate")}
+-      disabled={busy}
+       title={item.choice_details?.[0] || first}
+       onClick={() => onAnswer(first)}
+       data-testid="ae-row-choice"
+@@ -317,6 +310,54 @@ function ReasonChips({
+   );
+ }
+ 
++/**
++ * A desktop run's prompt, read-only and in full, cleaned of invisible format characters: Copy
++ * prompt copies exactly these words, so nothing reaches the desktop that was not on screen.
++ */
++export function AePromptBlock({ prompt, testId }: { prompt: string; testId: string }) {
++  return (
++    <pre
++      aria-label="Desktop prompt"
++      className="max-h-48 basis-full overflow-auto rounded-lg border border-border bg-black/[0.04] px-2.5 py-1.5 font-mono text-[12px] leading-snug whitespace-pre-wrap wrap-anywhere text-foreground dark:border-[#4a4d57] dark:bg-black/[0.22] dark:text-[#d6d8de]"
++      data-testid={testId}
++    >
++      {aeStripFormatChars(prompt)}
++    </pre>
++  );
++}
++
++/** Copy prompt: copies the cleaned prompt, the same words its prompt block shows. */
++export function AeCopyPrompt({
++  prompt,
++  className,
++  onCopy,
++  testId,
++}: {
++  prompt: string;
++  className: string;
++  /** Called before the copy, so the caller puts the prompt block on screen. */
++  onCopy?: () => void;
++  testId: string;
++}) {
++  const [copied, setCopied] = useState(false);
++  return (
++    <button
++      type="button"
++      className={className}
++      onClick={() => {
++        onCopy?.();
++        void copyText(aeStripFormatChars(prompt)).then(
++          () => setCopied(true),
++          () => showToast("Could not copy the prompt; open the chat and copy it there."),
++        );
++      }}
++      data-testid={testId}
++    >
++      {copied ? "Copied" : "Copy prompt"}
++    </button>
++  );
++}
++
+ /** One waiting item: tag, words, kind buttons, x, time and Jump; tight, about 4 px a side. */
+ export function AeWaitingRow({
+   item,
+@@ -331,43 +372,40 @@ export function AeWaitingRow({
+   /** Clear it with a reason (the inbox holds it for Undo). */
+   onClear: (reason: AeDismissReason) => void;
+ }) {
+-  const queryClient = useQueryClient();
+-  useAeRowMarks();
+-  const mark = aeRowMark(item.id);
++  useAeActionsInFlight();
+   const [box, setBox] = useState<Box>(null);
+   const [asking, setAsking] = useState(false);
+-  const [busy, setBusy] = useState(false);
+-  const clearable = item.kind !== "merge" && item.kind !== "stopped";
+-  const sent = mark && "sent" in mark ? mark.sent : null;
++  const [promptOpen, setPromptOpen] = useState(false);
++  const xRef = useRef<HTMLButtonElement>(null);
++  // Keep or Escape on the reason chips hands the focus back to x once it is drawn again.
++  const [refocusX, setRefocusX] = useState(false);
++  useEffect(() => {
++    if (!refocusX || asking) return;
++    xRef.current?.focus();
++    setRefocusX(false);
++  }, [refocusX, asking]);
++  const clearable = aeCanClear(item);
++  // A line the queue took and is sending still counts as answered until the list is read again.
++  const sending = aeActionInFlight(item.id)?.kind === "answer";
+   const tick = queuedAt
+     ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
+-    : sent
+-      ? sent
+-      : item.answered_pending
+-        ? "Answered, the chat reads it next"
+-        : null;
++    : item.answered_pending || sending
++      ? "Answered, the chat reads it next"
++      : null;
+   const answer = (text: string) => {
+-    if (busy) return;
+-    setBusy(true);
+-    aeAnswerItem(item, text)
+-      .then(() => {
+-        setBox(null);
+-        aeMarkRow(
+-          item.id,
+-          { sent: item.kind === "run" || text.length > 40 ? "Results sent, chat reads them next" : "Sent, the chat reads it next" },
+-        );
+-        void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-      })
+-      .catch((error: unknown) => {
+-        if (error instanceof AeCardAnswerError && error.answered) {
+-          void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-          return;
+-        }
+-        showToast(error instanceof Error ? error.message : "Could not send it; try again.");
+-      })
+-      .finally(() => setBusy(false));
++    try {
++      aeAnswerItem(item, text);
++      setBox(null);
++    } catch (error) {
++      showToast(error instanceof Error ? error.message : "Could not queue it; try again.");
++    }
++  };
++  const keep = () => {
++    setAsking(false);
++    setRefocusX(true);
+   };
+   const when = item.asked_at ? aeClock(item.asked_at, undefined, nowMs) : "";
++  const prompt = item.kind === "run" ? item.more?.trim() : undefined;
+   return (
+     <li
+       className={cn(
+@@ -389,22 +427,25 @@ export function AeWaitingRow({
+         {item.text}
+       </span>
+       {tick ? (
+-        <span
+-          className={cn("text-[12.5px] whitespace-nowrap", sent && !queuedAt ? "text-emerald-600 dark:text-emerald-400" : AMBER)}
+-          data-testid="ae-row-tick"
+-        >
++        <span className={cn("text-[12.5px] whitespace-nowrap", AMBER)} data-testid="ae-row-tick">
+           ✓ {tick}
+         </span>
+       ) : (
+         <>
+           {!asking && (
+-            <KindButtons item={item} busy={busy} onAnswer={answer} onBox={setBox} />
++            <KindButtons
++              item={item}
++              promptOpen={promptOpen}
++              onAnswer={answer}
++              onBox={setBox}
++              onPrompt={setPromptOpen}
++            />
+           )}
+           {clearable && !asking && (
+             <button
++              ref={xRef}
+               type="button"
+               aria-label={`Clear: ${item.text}`}
+-              aria-expanded={false}
+               className="shrink-0 cursor-pointer rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+               onClick={() => {
+                 setBox(null);
+@@ -419,6 +460,9 @@ export function AeWaitingRow({
+             <span className={cn("text-[13px] whitespace-nowrap", AMBER)}>since {when}</span>
+           )}
+           {!asking && item.url && <RowJump item={item} />}
++          {prompt && promptOpen && !asking && (
++            <AePromptBlock prompt={prompt} testId="ae-row-prompt" />
++          )}
+           {asking && (
+             <ReasonChips
+               item={item}
+@@ -426,11 +470,11 @@ export function AeWaitingRow({
+                 setAsking(false);
+                 onClear(reason);
+               }}
+-              onKeep={() => setAsking(false)}
++              onKeep={keep}
+             />
+           )}
+           {box && !asking && (
+-            <AePasteBox box={box} busy={busy} onSend={answer} onClose={() => setBox(null)} />
++            <AePasteBox box={box} busy={false} onSend={answer} onClose={() => setBox(null)} />
+           )}
+         </>
+       )}
+@@ -458,27 +502,21 @@ interface PendingClear {
+   item: AeWaitingItem;
+   reason: AeDismissReason;
+   timer: number;
++  /** Set once the clear is queued, so a late timer or a second commit cannot queue it twice. */
++  done: boolean;
+ }
+ 
+-/** Send a clear now: the server records it and hands back the line for the chat. */
+-function sendClear({ item, reason }: { item: AeWaitingItem; reason: AeDismissReason }) {
+-  const post = dismissAeItem(item, reason);
+-  if (!post || !item.session_id) return;
+-  const sessionId = item.session_id;
+-  void post.then(
+-    (line) => aeDeliver(sessionId, line),
+-    (error: unknown) => {
+-      if (error instanceof AeCardAnswerError && error.answered) return;
+-      aeMarkRow(item.id, null);
+-      showToast(error instanceof Error ? error.message : "Could not clear it; try again.");
+-    },
+-  );
++/** Focus a row's x, found by its item id (the row was drawn again after Undo). */
++function focusRowX(root: HTMLElement | null, itemId: string) {
++  const rows = root?.querySelectorAll<HTMLElement>('[data-testid="ae-progress-move"]') ?? [];
++  const row = [...rows].find((el) => el.dataset.item === itemId);
++  row?.querySelector<HTMLButtonElement>('[data-testid="ae-row-x"]')?.focus();
+ }
+ 
+ /**
+  * The inbox: every waiting item by chat, stopped chats first with a red mark. A clear hides its
+- * row and shows a toast with Undo for 8 seconds, then is sent; leaving the page or closing the
+- * box sends it at once.
++ * row and shows a toast with Undo for 8 seconds, held only here; then its line is queued in the
++ * chat. Leaving the page or closing the box drops a clear still waiting on Undo.
+  */
+ export function AeWaitingInbox({
+   items,
+@@ -489,53 +527,65 @@ export function AeWaitingInbox({
+   sessionId?: string | null;
+   nowMs: number;
+ }) {
+-  const queryClient = useQueryClient();
+   const queued = useChatStore((s) => s.queuedMessages);
+-  useAeRowMarks();
++  useAeActionsInFlight();
+   const [pending, setPending] = useState<PendingClear | null>(null);
+   const pendingRef = useRef<PendingClear | null>(null);
+-  pendingRef.current = pending;
+-  const ids = new Set(items.map((item) => item.id));
+-  const idsKey = [...ids].join("\n");
+-  useEffect(() => {
+-    aeForgetGoneRows(new Set(idsKey ? idsKey.split("\n") : []));
+-  }, [idsKey]);
++  const sectionRef = useRef<HTMLElement>(null);
++  const undoRef = useRef<HTMLButtonElement>(null);
++  const [refocus, setRefocus] = useState<string | null>(null);
+   const commit = (clear: PendingClear | null) => {
+-    if (!clear) return;
++    if (!clear || clear.done) return;
++    clear.done = true;
+     window.clearTimeout(clear.timer);
+-    sendClear(clear);
+-    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    aeClearItem(clear.item, clear.reason);
+   };
+-  const commitRef = useRef(commit);
+-  commitRef.current = commit;
+-  // Leaving the page or closing the box sends a clear still waiting on Undo.
++  // Leaving the page (a back-forward cache stores it as it is) or closing the box drops a clear
++  // still waiting on Undo: nothing is queued, and a restored page shows the row with no toast.
+   useEffect(() => {
+-    const flush = () => {
+-      commitRef.current(pendingRef.current);
++    const drop = () => {
++      const was = pendingRef.current;
++      if (!was) return;
++      was.done = true;
++      window.clearTimeout(was.timer);
+       pendingRef.current = null;
++      setPending(null);
+     };
+-    window.addEventListener("pagehide", flush);
++    window.addEventListener("pagehide", drop);
+     return () => {
+-      window.removeEventListener("pagehide", flush);
+-      flush();
++      window.removeEventListener("pagehide", drop);
++      drop();
+     };
+   }, []);
+-  const visible = items.filter((item) => {
+-    const mark = aeRowMark(item.id);
+-    return !(mark && "cleared" in mark);
+-  });
++  // A reason pick moves the focus to the toast's Undo.
++  useEffect(() => {
++    if (pending) undoRef.current?.focus();
++  }, [pending]);
++  // Undo hands the focus to the restored row's x.
++  useEffect(() => {
++    if (!refocus) return;
++    focusRowX(sectionRef.current, refocus);
++    setRefocus(null);
++  }, [refocus]);
++  const visible = items.filter(
++    (item) =>
++      item.id !== pending?.item.id &&
++      !aeQueuedClear(item, queued) &&
++      !/dismiss$/.test(aeActionInFlight(item.id)?.kind ?? ""),
++  );
+   const groups = aeInboxGroups(visible, sessionId);
+   const clear = (item: AeWaitingItem, reason: AeDismissReason) => {
+     commit(pendingRef.current);
+-    aeMarkRow(item.id, { cleared: true });
+     const next: PendingClear = {
+       item,
+       reason,
++      done: false,
+       timer: window.setTimeout(() => {
+-        if (pendingRef.current !== next) return;
+         commit(next);
+-        pendingRef.current = null;
+-        setPending(null);
++        if (pendingRef.current === next) {
++          pendingRef.current = null;
++          setPending(null);
++        }
+       }, AE_UNDO_MS),
+     };
+     pendingRef.current = next;
+@@ -544,15 +594,17 @@ export function AeWaitingInbox({
+   const undo = () => {
+     const was = pendingRef.current;
+     if (!was) return;
++    was.done = true;
+     window.clearTimeout(was.timer);
+-    aeMarkRow(was.item.id, null);
+     pendingRef.current = null;
+     setPending(null);
++    setRefocus(was.item.id);
+   };
+   if (visible.length === 0 && !pending) return null;
+   const many = groups.length > 1 || groups.some((g) => !g.current);
+   return (
+     <section
++      ref={sectionRef}
+       aria-label="Your move"
+       data-testid="ae-progress-your-move"
+       className="mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[6px] dark:border-[#e8a23a]/50 dark:bg-[#e8a23a]/[0.07]"
+@@ -585,6 +637,7 @@ export function AeWaitingInbox({
+         >
+           <span className="flex-1">{aeClearedText(pending.reason)}</span>
+           <button
++            ref={undoRef}
+             type="button"
+             className="cursor-pointer font-semibold text-link hover:underline focus-visible:underline focus-visible:outline-none"
+             onClick={undo}
+diff --git a/web/src/lib/aeQueueFlushStatus.ts b/web/src/lib/aeQueueFlushStatus.ts
+index f186d62971f5eef73bc37653656454d20ee13a97..27bdcf110aa85c6cd234617fe9ff0a9857a64dbf 100644
+--- a/web/src/lib/aeQueueFlushStatus.ts
++++ b/web/src/lib/aeQueueFlushStatus.ts
+@@ -11,6 +11,8 @@ export const AE_STATUS_FRESH_MS = 5_000;
+ 
+ const read = new Map<string, { status: string | undefined; at: number }>();
+ const reading = new Set<string>();
++// Bumped when a chat's status is forgotten, so a read already out cannot bring it back.
++const generation = new Map<string, number>();
+ 
+ /** A status read here within the last few seconds; undefined when none. */
+ export function aeFetchedStatus(sessionId: string, now = Date.now()): string | undefined {
+@@ -33,20 +35,39 @@ export function aeReadMissingStatuses(
+     const hit = read.get(id);
+     if (reading.has(id) || (hit && now - hit.at < AE_STATUS_FRESH_MS)) continue;
+     reading.add(id);
++    const started = generation.get(id) ?? 0;
++    let stale = false;
+     void fetchStatus(id)
+       .then((status) => {
++        stale = (generation.get(id) ?? 0) !== started;
++        if (stale) return;
+         read.set(id, { status, at: Date.now() });
+         onRead();
+       })
+       .catch(() => {
+-        read.set(id, { status: undefined, at: Date.now() });
++        stale = (generation.get(id) ?? 0) !== started;
++        if (!stale) read.set(id, { status: undefined, at: Date.now() });
+       })
+-      .finally(() => reading.delete(id));
++      .finally(() => {
++        reading.delete(id);
++        // A read that started before the chat's status was forgotten is read again.
++        if (stale) onRead();
++      });
+   }
+ }
+ 
++/**
++ * Forget a chat's status once a queued line is taken for it: the status was read before that
++ * line started a turn, so the next line waits for a fresh read.
++ */
++export function aeForgetFetchedStatus(sessionId: string): void {
++  read.delete(sessionId);
++  generation.set(sessionId, (generation.get(sessionId) ?? 0) + 1);
++}
++
+ /** Test seam: forget every read. */
+ export function aeResetFetchedStatuses(): void {
+   read.clear();
+   reading.clear();
++  generation.clear();
+ }
+diff --git a/web/src/lib/aeQueuePersist.test.ts b/web/src/lib/aeQueuePersist.test.ts
+index c88731fa34bacf4bdf35c8df666717a6ab3006da..b0c3ed9b36bbd4ddd05e349f5995fbe65344e0d5 100644
+--- a/web/src/lib/aeQueuePersist.test.ts
++++ b/web/src/lib/aeQueuePersist.test.ts
+@@ -265,6 +265,41 @@ describe("restore", () => {
+     expect(queue()[0]?.replyDraft).toEqual({ version: 1, ...draft });
+   });
+ 
++  it("keeps an inbox line's server write through a reload, and drops a malformed one", async () => {
++    const action = { kind: "dismiss", itemId: "c1", sessionId: CONV, reason: "not_needed" };
++    await install();
++    useChatStore.setState({
++      queuedMessages: [
++        {
++          queueId: "q_line",
++          text: 'The user cleared your question "Ship it?": not needed. [card c1]',
++          conversationId: CONV,
++          stableId: "a".repeat(32),
++          aeAction: action as never,
++        },
++      ],
++    });
++    expect(stored()[0]).toMatchObject({ aeAction: action });
++    persist.reset({ lockWaitMs: 20 });
++    setChat();
++    await install();
++    expect(queue()[0]?.aeAction).toEqual(action);
++
++    persist.reset({ lockWaitMs: 20 });
++    setChat();
++    seed([
++      {
++        text: "x [card c2]",
++        conversationId: CONV,
++        firstSeenAt: Date.now(),
++        aeAction: { kind: "dismiss", itemId: "c2", sessionId: CONV },
++      },
++    ]);
++    await install();
++    expect(queue()[0]?.text).toBe("x [card c2]");
++    expect(queue()[0]).not.toHaveProperty("aeAction");
++  });
++
+   it("restores once when installed twice", async () => {
+     seed([entry("a")]);
+     const stop = await install();
+diff --git a/web/src/lib/aeQueuePersist.ts b/web/src/lib/aeQueuePersist.ts
+index c7d09155b73d49b0655a6c6f22a16f20ebfef869..09613e95c3daaee6857abe7a83fc354c3acffa6c 100644
+--- a/web/src/lib/aeQueuePersist.ts
++++ b/web/src/lib/aeQueuePersist.ts
+@@ -24,6 +24,7 @@ import { isAeSplitPane } from "@/lib/aeSplitLayout";
+ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
+ import { randomUUID } from "@/lib/randomUUID";
+ import { readComposerDraft } from "@/lib/replyDraft";
++import { type AeQueuedAction, aeReadQueuedAction } from "@/lib/aeQueuedActions";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import { useChatStore, type QueuedMessage } from "@/store/chatStore";
+ 
+@@ -56,6 +57,7 @@ interface StoredEntry {
+   command?: "compact";
+   replyDraft?: QueuedMessage["replyDraft"];
+   requiresRetry?: boolean;
++  aeAction?: AeQueuedAction;
+   fileNames?: string[];
+   /** When this page first saw the note; stamped once per note and never refreshed. */
+   firstSeenAt: number;
+@@ -129,6 +131,8 @@ function readEntry(raw: unknown): StoredEntry | null {
+   const replyDraft = readComposerDraft({ text, replyDraft: raw.replyDraft })?.replyDraft;
+   if (replyDraft !== undefined) entry.replyDraft = replyDraft;
+   if (raw.requiresRetry === true) entry.requiresRetry = true;
++  const aeAction = aeReadQueuedAction(raw.aeAction);
++  if (aeAction) entry.aeAction = aeAction;
+   if (Array.isArray(raw.fileNames)) {
+     const names = raw.fileNames.filter((n): n is string => typeof n === "string");
+     if (names.length > 0) entry.fileNames = names;
+@@ -174,6 +178,7 @@ function toStored(message: QueuedMessage, now: number): StoredEntry {
+   if (message.command !== undefined) entry.command = message.command;
+   if (message.replyDraft !== undefined) entry.replyDraft = message.replyDraft;
+   if (message.requiresRetry === true) entry.requiresRetry = true;
++  if (message.aeAction !== undefined) entry.aeAction = message.aeAction;
+   const names = (message.files ?? []).map((f) => f.name);
+   const lost = lostFileNames.get(key);
+   if (names.length > 0) entry.fileNames = names;
+@@ -380,6 +385,7 @@ async function restore(): Promise<void> {
+       ...(entry.agentId !== undefined ? { agentId: entry.agentId } : {}),
+       ...(entry.command !== undefined ? { command: entry.command } : {}),
+       ...(entry.replyDraft !== undefined ? { replyDraft: entry.replyDraft } : {}),
++      ...(entry.aeAction !== undefined ? { aeAction: entry.aeAction } : {}),
+       ...(sendsItself ? {} : { requiresRetry: true }),
+     });
+   }
+diff --git a/web/src/lib/aeQueuedActions.test.ts b/web/src/lib/aeQueuedActions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..64fab4b0abc5d7288d1b9e6948bd01b5fb70f391
+--- /dev/null
++++ b/web/src/lib/aeQueuedActions.test.ts
+@@ -0,0 +1,110 @@
++import { QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++import {
++  type AeQueuedAction,
++  aeActionInFlight,
++  aeActionNotSent,
++  aeActionSending,
++  aeQueuedSent,
++  aeReadQueuedAction,
++  aeResetActionsInFlight,
++} from "@/lib/aeQueuedActions";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++
++function respond(status = 200) {
++  return { ok: status < 300, status, json: async () => ({}) } as Response;
++}
++
++const ANSWER: AeQueuedAction = { kind: "answer", itemId: "c1", sessionId: "s1", answer: "Yes" };
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  aeResetActionsInFlight();
++});
++
++describe("the write a sent line carries", () => {
++  it("posts each kind to its route with its body", async () => {
++    fetchMock.mockResolvedValue(respond());
++    await aeQueuedSent(ANSWER, null);
++    await aeQueuedSent({ kind: "explain", itemId: "c1", sessionId: "s1" }, null);
++    await aeQueuedSent({ kind: "dismiss", itemId: "c1", sessionId: "s1", reason: "not_needed" }, null);
++    await aeQueuedSent(
++      {
++        kind: "step-dismiss",
++        itemId: "step:s1:s7",
++        sessionId: "s1",
++        stepId: "s7",
++        stepName: "Run the tests",
++        reason: "wrong_ask",
++      },
++      null,
++    );
++    expect(fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
++      ["/v1/ae/cards/c1/answer", { answer: "Yes", deliver: "client" }],
++      ["/v1/ae/cards/c1/explain", {}],
++      ["/v1/ae/cards/c1/dismiss", { reason: "not_needed" }],
++      ["/v1/ae/steps/dismiss", { session_id: "s1", step_id: "s7", reason: "wrong_ask" }],
++    ]);
++  });
++
++  it("takes a 409 or 404 quietly and refreshes the waiting list", async () => {
++    const client = new QueryClient();
++    const refresh = vi.spyOn(client, "invalidateQueries");
++    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
++    fetchMock.mockResolvedValueOnce(respond(409)).mockResolvedValueOnce(respond(404));
++    await aeQueuedSent(ANSWER, client);
++    await aeQueuedSent(ANSWER, client);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    expect(refresh).toHaveBeenCalledWith({ queryKey: AE_WAITING_QUERY_KEY });
++    expect(debug).toHaveBeenCalledTimes(2);
++    debug.mockRestore();
++  });
++
++  it("retries a network failure once, then leaves it", async () => {
++    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
++    fetchMock.mockRejectedValue(new TypeError("offline"));
++    await aeQueuedSent(ANSWER, null);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    fetchMock.mockReset();
++    fetchMock.mockRejectedValueOnce(new TypeError("offline")).mockResolvedValueOnce(respond());
++    await aeQueuedSent(ANSWER, null);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    debug.mockRestore();
++  });
++
++  it("holds the item from the send until the list is read again", async () => {
++    let finish: (r: Response) => void = () => {};
++    fetchMock.mockReturnValue(
++      new Promise<Response>((resolve) => {
++        finish = resolve;
++      }),
++    );
++    aeActionSending(ANSWER);
++    expect(aeActionInFlight("c1")).toBe(ANSWER);
++    const done = aeQueuedSent(ANSWER, null);
++    finish(respond());
++    await done;
++    expect(aeActionInFlight("c1")).toBeNull();
++    // A send that fails lets the row go back to answerable.
++    aeActionSending(ANSWER);
++    aeActionNotSent(ANSWER);
++    expect(aeActionInFlight("c1")).toBeNull();
++  });
++});
++
++describe("a stored action", () => {
++  it("reads back only a whole, known action", () => {
++    expect(aeReadQueuedAction(JSON.parse(JSON.stringify(ANSWER)))).toEqual(ANSWER);
++    expect(aeReadQueuedAction({ kind: "answer", itemId: "c1", sessionId: "s1" })).toBeUndefined();
++    expect(aeReadQueuedAction({ kind: "dismiss", itemId: "c", sessionId: "s" })).toBeUndefined();
++    expect(
++      aeReadQueuedAction({ kind: "step-dismiss", itemId: "x", sessionId: "s", reason: "not_needed" }),
++    ).toBeUndefined();
++    expect(aeReadQueuedAction({ kind: "nuke", itemId: "c", sessionId: "s" })).toBeUndefined();
++    expect(aeReadQueuedAction("answer")).toBeUndefined();
++  });
++});
+diff --git a/web/src/lib/aeQueuedActions.ts b/web/src/lib/aeQueuedActions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9da21f20bff87882b01157e4966c9b67b4c03b5c
+--- /dev/null
++++ b/web/src/lib/aeQueuedActions.ts
+@@ -0,0 +1,158 @@
++// What a queued line does on the server once it is sent (omnigent-ae, 2026-12-10). An answer,
++// a clear or an Explain more is queued as the chat's line with the action beside it; the action
++// is posted only when the queue actually sends the line. A line the user deletes, edits or that
++// fails to send never posts, so the item stays open on the server and the row stays answerable.
++// This file imports no card or store module: the chat store calls it from its send paths.
++
++import { useSyncExternalStore } from "react";
++import type { QueryClient } from "@tanstack/react-query";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { authenticatedFetch } from "@/lib/identity";
++
++export type AeDismissReason = "already_done" | "not_needed" | "wrong_ask";
++
++/** The server write a queued line carries; it survives a reload with the line. */
++export interface AeQueuedAction {
++  kind: "answer" | "dismiss" | "explain" | "step-dismiss";
++  itemId: string;
++  sessionId: string;
++  stepId?: string;
++  stepName?: string;
++  reason?: AeDismissReason;
++  answer?: string;
++}
++
++const KINDS = new Set(["answer", "dismiss", "explain", "step-dismiss"]);
++const REASONS = new Set(["already_done", "not_needed", "wrong_ask"]);
++
++/** A stored action read back, or undefined when it is not one. */
++export function aeReadQueuedAction(raw: unknown): AeQueuedAction | undefined {
++  if (typeof raw !== "object" || raw === null) return undefined;
++  const r = raw as Record<string, unknown>;
++  if (typeof r.kind !== "string" || !KINDS.has(r.kind)) return undefined;
++  if (typeof r.itemId !== "string" || typeof r.sessionId !== "string") return undefined;
++  const action: AeQueuedAction = {
++    kind: r.kind as AeQueuedAction["kind"],
++    itemId: r.itemId,
++    sessionId: r.sessionId,
++  };
++  if (typeof r.stepId === "string") action.stepId = r.stepId;
++  if (typeof r.stepName === "string") action.stepName = r.stepName;
++  if (typeof r.reason === "string" && REASONS.has(r.reason)) {
++    action.reason = r.reason as AeDismissReason;
++  }
++  if (typeof r.answer === "string") action.answer = r.answer;
++  if ((action.kind === "dismiss" || action.kind === "step-dismiss") && !action.reason) return undefined;
++  if (action.kind === "step-dismiss" && !action.stepId) return undefined;
++  if (action.kind === "answer" && !action.answer) return undefined;
++  return action;
++}
++
++function routeOf(action: AeQueuedAction): { path: string; body: unknown } {
++  const card = (verb: string) => `/v1/ae/cards/${encodeURIComponent(action.itemId)}/${verb}`;
++  switch (action.kind) {
++    case "answer":
++      return { path: card("answer"), body: { answer: action.answer, deliver: "client" } };
++    case "explain":
++      return { path: card("explain"), body: {} };
++    case "dismiss":
++      return { path: card("dismiss"), body: { reason: action.reason } };
++    case "step-dismiss":
++      return {
++        path: "/v1/ae/steps/dismiss",
++        body: { session_id: action.sessionId, step_id: action.stepId, reason: action.reason },
++      };
++  }
++}
++
++// ── actions taken from the queue but not yet settled in the list, by item id ──
++
++/** How long a send may hold its item before the hold lapses (a send that never reports). */
++const SENDING_MAX_MS = 120_000;
++
++const inFlight = new Map<string, AeQueuedAction>();
++const listeners = new Set<() => void>();
++let version = 0;
++
++function changed() {
++  version += 1;
++  for (const listener of listeners) listener();
++}
++
++/** The action of a line the queue took for sending, until the list has been read again. */
++export function aeActionInFlight(itemId: string): AeQueuedAction | null {
++  return inFlight.get(itemId) ?? null;
++}
++
++function subscribe(listener: () => void) {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++/** Re-renders when an action starts or ends posting. */
++export function useAeActionsInFlight(): number {
++  return useSyncExternalStore(subscribe, () => version);
++}
++
++/** Test seam. */
++export function aeResetActionsInFlight(): void {
++  inFlight.clear();
++  changed();
++}
++
++/** The queue took the line carrying *action* to send it: its row stays answered meanwhile. */
++export function aeActionSending(action: AeQueuedAction): void {
++  inFlight.set(action.itemId, action);
++  changed();
++  setTimeout(() => aeActionNotSent(action), SENDING_MAX_MS);
++}
++
++/** The send failed or was refused: the row is answerable again (the line may wait to retry). */
++export function aeActionNotSent(action: AeQueuedAction): void {
++  if (inFlight.get(action.itemId) !== action) return;
++  inFlight.delete(action.itemId);
++  changed();
++}
++
++async function post(action: AeQueuedAction): Promise<Response> {
++  const { path, body } = routeOf(action);
++  return authenticatedFetch(path, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
++  });
++}
++
++/**
++ * The queue sent a line that carries *action*: record it on the server. The answer route's
++ * line is ignored (the chat already has it). A refusal (409 settled, 404 gone) is fine; a
++ * network failure retries once, then is left: the chat has the line, and the server's
++ * `answered_pending` keeps the row ticked.
++ */
++export async function aeQueuedSent(
++  action: AeQueuedAction,
++  queryClient: QueryClient | null,
++): Promise<void> {
++  inFlight.set(action.itemId, action);
++  changed();
++  try {
++    const attempt = async () => {
++      const res = await post(action);
++      if (!res.ok) {
++        console.debug("[ae-queued-action] server refused", action.kind, action.itemId, res.status);
++      }
++    };
++    try {
++      await attempt();
++    } catch {
++      // One retry for a network failure; after that the server's answered_pending takes over.
++      await attempt().catch((error: unknown) =>
++        console.debug("[ae-queued-action] could not post", action.kind, action.itemId, error),
++      );
++    }
++    await queryClient?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  } finally {
++    if (inFlight.get(action.itemId) === action) inFlight.delete(action.itemId);
++    changed();
++  }
++}
+diff --git a/web/src/lib/aeWaitingActions.test.ts b/web/src/lib/aeWaitingActions.test.ts
+index f26fe46587850ad8b44239aef83ef88129a5fe4d..c36f0e6b72407bff447f90a6761ec87cb5640ef5 100644
+--- a/web/src/lib/aeWaitingActions.test.ts
++++ b/web/src/lib/aeWaitingActions.test.ts
+@@ -1,22 +1,23 @@
+-import { beforeEach, describe, expect, it, vi } from "vitest";
+-
+-const fetchMock = vi.hoisted(() => vi.fn());
+-vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++import { describe, expect, it } from "vitest";
+ 
+ import {
++  aeAnswerLine,
+   aeAnswerName,
++  aeCardClearedLine,
+   aeClearedText,
++  aeExplainLine,
+   aeItemMarkers,
+   aeMarkersIn,
+   aeOrdinal,
+   aeQueuedAnswers,
++  aeQueuedClear,
++  aeQueuedExplain,
+   aeQueuedPosition,
++  aeStepClearedLine,
+   aeStepDoneLine,
++  aeStripFormatChars,
+   aeStripMarkers,
+   aeWithMarker,
+-  answerAeCardForClient,
+-  dismissAeItem,
+-  explainAeCard,
+ } from "@/lib/aeWaitingActions";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ 
+@@ -35,12 +36,6 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+ });
+ const STEP = item({ id: "step:conv_a:s7", kind: "task", text: "Run the tests", tag: null });
+ 
+-function respond(body: unknown, status = 200) {
+-  return { ok: status < 300, status, json: async () => body } as Response;
+-}
+-
+-beforeEach(() => fetchMock.mockReset());
+-
+ describe("markers", () => {
+   it("names a card by id, a vote also by tag, and a step by its own id", () => {
+     expect(aeItemMarkers(item({}))).toEqual([
+@@ -105,39 +100,56 @@ describe("the queue match", () => {
+   });
+ });
+ 
+-describe("the write routes", () => {
+-  it("answers with deliver client and returns the line", async () => {
+-    fetchMock.mockResolvedValue(respond({ ok: true, message: "Answer ... [card card_nav]" }));
+-    await expect(answerAeCardForClient("card_nav", "1B")).resolves.toBe(
+-      "Answer ... [card card_nav]",
+-    );
+-    const [url, init] = fetchMock.mock.calls[0]!;
+-    expect(url).toBe("/v1/ae/cards/card_nav/answer");
+-    expect(init.headers).toEqual({ "Content-Type": "application/json" });
+-    expect(JSON.parse(init.body)).toEqual({ answer: "1B", deliver: "client" });
++describe("the queue match counts only lines that can still go", () => {
++  it("counts the position over eligible messages, skipping a failed send ahead of it", () => {
++    const queued = [
++      { conversationId: "conv_a", text: "stuck", requiresRetry: true },
++      { conversationId: "conv_a", text: "first" },
++      { conversationId: "conv_a", text: "Yes [card card_nav]" },
++    ];
++    expect(aeQueuedPosition(item({}), queued)).toBe(2);
+   });
+ 
+-  it("posts explain, card dismiss and step dismiss with their bodies", async () => {
+-    fetchMock.mockResolvedValue(respond({ ok: true, message: "line" }));
+-    await explainAeCard("card_nav");
+-    await dismissAeItem(item({}), "not_needed");
+-    await dismissAeItem(STEP, "wrong_ask");
+-    expect(fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
+-      ["/v1/ae/cards/card_nav/explain", {}],
+-      ["/v1/ae/cards/card_nav/dismiss", { reason: "not_needed" }],
+-      ["/v1/ae/steps/dismiss", { session_id: "conv_a", step_id: "s7", reason: "wrong_ask" }],
+-    ]);
+-    expect(dismissAeItem(item({ id: "stopped:conv_a", kind: "stopped" }), "not_needed")).toBeNull();
++  it("never reads a clear or an Explain more line as an answer", () => {
++    const card = item({ kind: "decision", tag: null });
++    const clear = { conversationId: "conv_a", text: aeCardClearedLine(card, "not_needed") };
++    const explain = { conversationId: "conv_a", text: aeExplainLine(card) };
++    expect(aeQueuedPosition(card, [clear, explain])).toBeNull();
++    expect(aeQueuedAnswers(clear, [card])).toBeNull();
++    expect(aeQueuedClear(card, [clear])).toBe(true);
++    expect(aeQueuedExplain(card, [explain])).toBe(true);
++    expect(aeQueuedClear(card, [{ ...clear, requiresRetry: true }])).toBe(false);
+   });
++});
+ 
+-  it("says a settled item is already answered, and a gone one is gone", async () => {
+-    fetchMock.mockResolvedValueOnce(
+-      respond({ error: { message: "that question was already answered or closed" } }, 409),
++describe("the chat's lines match the server's words", () => {
++  const card = item({ kind: "decision", text: 'Ship "v2" with C:\\temp?', tag: null });
++
++  it("writes the answer, Explain more and clear lines with the question quoted", () => {
++    expect(aeAnswerLine(card, "Yes")).toBe(
++      'Answer to your question "Ship \\"v2\\" with C:\\\\temp?": Yes [card card_nav]',
++    );
++    expect(aeExplainLine(card)).toBe(
++      'Explain more about your question "Ship \\"v2\\" with C:\\\\temp?": the user asked from the ' +
++        "card. File it again with ask_later with more words, then close this one with " +
++        "close_card. [card card_nav]",
++    );
++    expect(aeCardClearedLine(card, "wrong_ask")).toBe(
++      'The user cleared your question "Ship \\"v2\\" with C:\\\\temp?": the ask was wrong. ' +
++        "[card card_nav]",
++    );
++    expect(aeStepClearedLine("Run the tests", "s7", "already_done")).toBe(
++      'The user cleared the step "Run the tests": already done. Mark it done or dropped in ' +
++        "set_progress. [step s7]",
+     );
+-    await expect(explainAeCard("c")).rejects.toMatchObject({ status: 409, answered: true });
+-    fetchMock.mockResolvedValueOnce(respond({}, 404));
+-    await expect(explainAeCard("c")).rejects.toMatchObject({ message: "This question is gone" });
+-    fetchMock.mockResolvedValueOnce(respond({ ok: true }));
+-    await expect(explainAeCard("c")).rejects.toThrow(/no line for the chat/);
++  });
++});
++
++describe("invisible format characters", () => {
++  it("strips every Cf range the prompt block guards against, and nothing else", () => {
++    const hidden = "a\u200Bb\u200Fc\u202Ad\u202Ee\u2060f\u2064g\u2066h\u2069i\uFEFFj";
++    expect(aeStripFormatChars(hidden)).toBe("abcdefghij");
++    expect(aeStripFormatChars("run\u{E0001}\u{E0041}\u{E007F} it")).toBe("run it");
++    expect(aeStripFormatChars("café ✓ 日本\n\ttab")).toBe("café ✓ 日本\n\ttab");
+   });
+ });
+diff --git a/web/src/lib/aeWaitingActions.ts b/web/src/lib/aeWaitingActions.ts
+index 696e306cb9cacc9a786158419d9f4528fc1746af..18ea30c0d2f0d375d17377b4128b5383f6110f0e 100644
+--- a/web/src/lib/aeWaitingActions.ts
++++ b/web/src/lib/aeWaitingActions.ts
+@@ -1,13 +1,12 @@
+ // What the user does to a waiting item from the inbox or a card (omnigent-ae, 2026-12-10): the
+-// server only records it (explain, dismiss, an answer with `deliver: "client"`) and answers with
+-// the line the chat must read; that line goes into the chat through its own queue, so it keeps
+-// its place behind messages already waiting there. Every line ends with the item's marker, which
+-// lets the server tick the item once the chat has it and the client tick it while it is queued.
++// chat's line is built here, word for word as the server builds it, and queued in the chat with
++// the server write beside it (see aeQueuedActions). Every line ends with the item's marker, which
++// lets the client tick the item while the line is queued and the server once the chat has it.
+ 
+-import { AeCardAnswerError, type AeWaitingItem, aeWaitingIsCard } from "@/lib/aeWaitingCards";
+-import { authenticatedFetch } from "@/lib/identity";
++import type { AeDismissReason } from "@/lib/aeQueuedActions";
++import { type AeWaitingItem, aeWaitingIsCard } from "@/lib/aeWaitingCards";
+ 
+-export type AeDismissReason = "already_done" | "not_needed" | "wrong_ask";
++export type { AeDismissReason } from "@/lib/aeQueuedActions";
+ 
+ /** The reason chips, in the order the row shows them. */
+ export const AE_DISMISS_REASONS: readonly { reason: AeDismissReason; label: string }[] = [
+@@ -85,43 +84,76 @@ export interface AeQueuedLike {
+   requiresRetry?: boolean;
+ }
+ 
++/** How the lines that carry a marker but are not an answer start, as the server reads them. */
++const EXPLAIN_LEAD = "Explain more about your question ";
++const CLEARED_LEAD = "The user cleared ";
++
++type LineKind = "answer" | "explain" | "cleared";
++
++function lineKind(text: string): LineKind {
++  if (text.startsWith(EXPLAIN_LEAD)) return "explain";
++  if (text.startsWith(CLEARED_LEAD)) return "cleared";
++  return "answer";
++}
++
++function carries(item: AeWaitingItem, text: string): boolean {
++  const markers = aeItemMarkers(item);
++  return aeMarkersIn(text).some((k) => markers.some((x) => x.type === k.type && x.value === k.value));
++}
++
++/** The chat's queued messages that can still go: same chat, not waiting on a Retry. */
++function eligible(item: AeWaitingItem, queued: readonly AeQueuedLike[]): AeQueuedLike[] {
++  return queued.filter((m) => m.conversationId === item.session_id && !m.requiresRetry);
++}
++
+ /**
+- * Where an item's answer sits in its chat's queue, 1-based; null when no queued message carries
+- * one of its markers. A failed send (`requiresRetry`) never counts: it may never go.
++ * Where an item's answer sits in its chat's queue, 1-based over the messages that can still go;
++ * null when none of them answers it. A failed send (`requiresRetry`) never counts: it may never go.
+  */
+ export function aeQueuedPosition(
+   item: AeWaitingItem,
+   queued: readonly AeQueuedLike[],
+ ): number | null {
+-  if (!item.session_id) return null;
+-  const markers = aeItemMarkers(item);
+-  if (markers.length === 0) return null;
+-  const own = queued.filter((m) => m.conversationId === item.session_id);
+-  const at = own.findIndex(
+-    (m) =>
+-      !m.requiresRetry &&
+-      aeMarkersIn(m.text).some((k) => markers.some((x) => x.type === k.type && x.value === k.value)),
+-  );
++  if (!item.session_id || aeItemMarkers(item).length === 0) return null;
++  const own = eligible(item, queued);
++  const at = own.findIndex((m) => lineKind(m.text) === "answer" && carries(item, m.text));
+   return at === -1 ? null : at + 1;
+ }
+ 
++/** Whether a clear of this item waits in its chat's queue (its row is hidden meanwhile). */
++export function aeQueuedClear(item: AeWaitingItem, queued: readonly AeQueuedLike[]): boolean {
++  if (!item.session_id) return false;
++  return eligible(item, queued).some((m) => lineKind(m.text) === "cleared" && carries(item, m.text));
++}
++
++/** Whether an Explain more for this card waits in its chat's queue. */
++export function aeQueuedExplain(item: AeWaitingItem, queued: readonly AeQueuedLike[]): boolean {
++  if (!item.session_id) return false;
++  return eligible(item, queued).some((m) => lineKind(m.text) === "explain" && carries(item, m.text));
++}
++
+ /** The item a queued message answers, among the waiting items of its chat. */
+ export function aeQueuedAnswers(
+   message: AeQueuedLike,
+   items: readonly AeWaitingItem[] | undefined,
+ ): AeWaitingItem | null {
+-  if (!items || message.requiresRetry) return null;
+-  const found = aeMarkersIn(message.text);
+-  if (found.length === 0) return null;
++  if (!items || message.requiresRetry || lineKind(message.text) !== "answer") return null;
++  if (aeMarkersIn(message.text).length === 0) return null;
+   return (
+     items.find(
+-      (item) =>
+-        item.session_id === message.conversationId &&
+-        aeItemMarkers(item).some((x) => found.some((k) => k.type === x.type && k.value === x.value)),
++      (item) => item.session_id === message.conversationId && carries(item, message.text),
+     ) ?? null
+   );
+ }
+ 
++// Unicode format characters (category Cf) that can hide words from a reader.
++const FORMAT_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
++
++/** The text without invisible format characters, so what is copied is what is shown. */
++export function aeStripFormatChars(text: string): string {
++  return text.replace(FORMAT_CHARS, "");
++}
++
+ /** "1st", "2nd", "3rd", "11th". */
+ export function aeOrdinal(n: number): string {
+   const tens = n % 100;
+@@ -143,87 +175,49 @@ export function aeStepDoneLine(item: AeWaitingItem, pasted = ""): string {
+   return aeWithMarker(line, aeItemMarker(item));
+ }
+ 
+-// ── the write routes ─────────────────────────────────────────────────────
+-
+-async function readJson(res: Response): Promise<unknown> {
+-  try {
+-    return await res.json();
+-  } catch {
+-    return null;
+-  }
+-}
+-
+-const SETTLED_409 = "already answered or closed";
+-const AGENT_TAIL = / Tell the user\b.*$/s;
+-
+-/** POST a write route and return the line the chat must read. */
+-async function postForLine(path: string, body: unknown, what: string): Promise<string> {
+-  const res = await authenticatedFetch(path, {
+-    method: "POST",
+-    headers: { "Content-Type": "application/json" },
+-    body: JSON.stringify(body),
+-  });
+-  const json = (await readJson(res)) as {
+-    message?: unknown;
+-    error?: { message?: string };
+-    detail?: unknown;
+-  } | null;
+-  if (res.ok) {
+-    if (typeof json?.message === "string" && json.message.trim()) return json.message;
+-    throw new AeCardAnswerError(res.status, `The server sent no line for the chat; ${what} again.`);
+-  }
+-  const said = json?.error?.message ?? (typeof json?.detail === "string" ? json.detail : null);
+-  if (res.status === 409 && (!said || said.includes(SETTLED_409))) {
+-    throw new AeCardAnswerError(409, "Already answered", true);
+-  }
+-  throw new AeCardAnswerError(
+-    res.status,
+-    res.status === 404
+-      ? "This question is gone"
+-      : (said?.replace(AGENT_TAIL, "") ?? `Could not ${what} (${res.status}); try again.`),
+-  );
++// ── the chat's lines, as the server words them ──────────────────────────
++
++/** The text in double quotes, a backslash or a quote inside escaped, as the server quotes it. */
++export function aeQuoted(text: string): string {
++  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+ }
+ 
+-const cardPath = (cardId: string, action: string) =>
+-  `/v1/ae/cards/${encodeURIComponent(cardId)}/${action}`;
++/** The words a clear's reason reads as in the chat's line. */
++const REASON_WORDS: Record<AeDismissReason, string> = {
++  already_done: "already done",
++  not_needed: "not needed",
++  wrong_ask: "the ask was wrong",
++};
+ 
+-/** Answer a card and get its line back; the server posts nothing itself. */
+-export function answerAeCardForClient(cardId: string, answer: string): Promise<string> {
+-  return postForLine(cardPath(cardId, "answer"), { answer, deliver: "client" }, "send the answer");
++/** "Answer to your question "<q>": <answer> [card <id>]". */
++export function aeAnswerLine(item: AeWaitingItem, answer: string): string {
++  return `Answer to your question ${aeQuoted(item.text)}: ${answer} [card ${item.id}]`;
+ }
+ 
+-/** Stamp the card's explain ask and get the line that asks the chat. */
+-export function explainAeCard(cardId: string): Promise<string> {
+-  return postForLine(cardPath(cardId, "explain"), {}, "ask the chat");
++/** The Explain more line, which asks the chat to file the question again with more words. */
++export function aeExplainLine(item: AeWaitingItem): string {
++  return (
++    `Explain more about your question ${aeQuoted(item.text)}: the user asked from the card. ` +
++    `File it again with ask_later with more words, then close this one with close_card. ` +
++    `[card ${item.id}]`
++  );
+ }
+ 
+-/** Settle a card as cleared by the user, with the reason. */
+-export function dismissAeCard(cardId: string, reason: AeDismissReason): Promise<string> {
+-  return postForLine(cardPath(cardId, "dismiss"), { reason }, "clear it");
++/** The line a cleared card sends. */
++export function aeCardClearedLine(item: AeWaitingItem, reason: AeDismissReason): string {
++  return `The user cleared your question ${aeQuoted(item.text)}: ${REASON_WORDS[reason]}. [card ${item.id}]`;
+ }
+ 
+-/** Keep a step out of the list until its id or name changes. */
+-export function dismissAeStep(
+-  sessionId: string,
+-  stepId: string,
+-  reason: AeDismissReason,
+-): Promise<string> {
+-  return postForLine(
+-    "/v1/ae/steps/dismiss",
+-    { session_id: sessionId, step_id: stepId, reason },
+-    "clear it",
++/** The line a cleared step sends. */
++export function aeStepClearedLine(name: string, stepId: string, reason: AeDismissReason): string {
++  return (
++    `The user cleared the step ${aeQuoted(name)}: ${REASON_WORDS[reason]}. ` +
++    `Mark it done or dropped in set_progress. [step ${stepId}]`
+   );
+ }
+ 
+-/** Clear any waiting item; null for one that cannot be cleared (a merge, a stopped chat). */
+-export function dismissAeItem(
+-  item: AeWaitingItem,
+-  reason: AeDismissReason,
+-): Promise<string> | null {
+-  if (item.id.startsWith("step:")) {
+-    if (!item.session_id) return null;
+-    return dismissAeStep(item.session_id, aeStepIdOf(item), reason);
+-  }
+-  if (!aeWaitingIsCard(item)) return null;
+-  return dismissAeCard(item.id, reason);
++/** Whether a clear can be sent for this item: never for a merge or a stopped chat. */
++export function aeCanClear(item: AeWaitingItem): boolean {
++  if (!item.session_id) return false;
++  return item.id.startsWith("step:") || aeWaitingIsCard(item);
+ }
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index cdb294c690e65fedf2613bc6059f2e4d06fc6430..521db2a1dc9e6a3221e5b5b601c8b1bd7a040111 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -10,6 +10,7 @@ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import { aeYourMoves, type AeProgressCheckpoint, type AeProgressView } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ 
+ export type AeWaitingKind = "decide" | "task" | "look" | "vote" | "run" | "merge" | "stopped";
+ 
+@@ -56,7 +57,7 @@ export interface AeWaitingList {
+   degraded: string[];
+ }
+ 
+-export const AE_WAITING_QUERY_KEY = ["ae", "cards-waiting"] as const;
++export { AE_WAITING_QUERY_KEY };
+ /** The dock's own cadence for its pull request cards (AE_PR_POLL_MS); never faster. */
+ export const AE_WAITING_POLL_MS = 30_000;
+ /** A notification's body is cut here, like the approval toast's line. */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index c2e1c0700120fefda5e2ff85a6303c8912637218..a75b7c095b793ae1421df0421ba830cc7bd447be 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -1,10 +1,8 @@
+ // The inbox of everything waiting on the user, across chats (omnigent-ae, 2026-12-10): built
+ // from the shared waiting list, grouped by chat with stopped chats first. A chat's own question
+ // cards show in full above it, so they are left out; this chat's steps the list has not read yet
+-// come from its progress record. What the user just did to a row (a clear waiting on Undo, a
+-// line sent) is kept here by item id, so a remount or a poll does not bring the row back early.
++// come from its progress record. What the user does to a row is queued as the chat's line.
+ 
+-import { useSyncExternalStore } from "react";
+ import type { AeProgressCheckpoint, AeProgressView } from "@/lib/aeProgress";
+ import {
+   AE_CARD_ANSWER_MAX,
+@@ -14,11 +12,16 @@ import {
+   aeStepMessageUrl,
+   aeWaitingIsCard,
+ } from "@/lib/aeWaitingCards";
++import type { AeQueuedAction } from "@/lib/aeQueuedActions";
+ import {
+-  aeItemMarker,
++  type AeDismissReason,
++  aeAnswerLine,
++  aeCanClear,
++  aeCardClearedLine,
++  aeExplainLine,
++  aeStepClearedLine,
+   aeStepDoneLine,
+-  aeWithMarker,
+-  answerAeCardForClient,
++  aeStepIdOf,
+ } from "@/lib/aeWaitingActions";
+ import { useChatStore } from "@/store/chatStore";
+ 
+@@ -108,84 +111,60 @@ export function aeInboxTitle(count: number, chats: number): string {
+   return chats > 1 ? `Your move · ${count} across ${chats} chats` : `Your move · ${count}`;
+ }
+ 
+-// ── what the user did to a row, by item id ─────────────────────────────
++// ── what the user does to a row or a card ──────────────────────────────
+ 
+-/** A row's own state: hidden while its clear waits on Undo, or the line it sent. */
+-export type AeRowMark = { cleared: true } | { sent: string };
+-
+-const marks = new Map<string, AeRowMark>();
+-const listeners = new Set<() => void>();
+-let version = 0;
+-
+-function changed() {
+-  version += 1;
+-  for (const listener of listeners) listener();
+-}
+-
+-export function aeMarkRow(id: string, mark: AeRowMark | null): void {
+-  if (mark) marks.set(id, mark);
+-  else marks.delete(id);
+-  changed();
+-}
+-
+-export function aeRowMark(id: string): AeRowMark | null {
+-  return marks.get(id) ?? null;
+-}
+-
+-/** Drop marks for rows the list no longer has: the server settled them. */
+-export function aeForgetGoneRows(ids: ReadonlySet<string>): void {
+-  let any = false;
+-  for (const id of marks.keys()) {
+-    if (!ids.has(id)) {
+-      marks.delete(id);
+-      any = true;
+-    }
+-  }
+-  if (any) changed();
+-}
+-
+-/** Test seam. */
+-export function aeResetRowMarks(): void {
+-  marks.clear();
+-  changed();
+-}
+-
+-function subscribe(listener: () => void) {
+-  listeners.add(listener);
+-  return () => listeners.delete(listener);
+-}
+-
+-/** Re-renders on any row mark; returns the version so callers read marks fresh. */
+-export function useAeRowMarks(): number {
+-  return useSyncExternalStore(subscribe, () => version);
+-}
+-
+-/** Send a line into a chat through its own queue, behind what already waits there. */
+-export function aeDeliver(sessionId: string, line: string): void {
+-  useChatStore.getState().enqueueFor(sessionId, line);
+-}
+-
+-/** A card's question, the part before its first "? ". */
+-function questionOf(item: AeWaitingItem): string {
+-  const at = item.text.indexOf("? ");
+-  return at < 0 ? item.text : item.text.slice(0, at + 1);
++/** Queue a line into a chat, behind what already waits there; *action* posts once it sends. */
++export function aeDeliver(sessionId: string, line: string, action?: AeQueuedAction): void {
++  useChatStore.getState().enqueueFor(sessionId, line, action);
+ }
+ 
+ /**
+- * Answer a card or report on a step, and queue the chat's line. A card's answer goes through
+- * the answer route (`deliver: "client"`), which settles it and hands back the line; results too
+- * long for that route go to the chat as they are, with the card's marker.
++ * Answer a card or report on a step: the chat's line is queued, and a card's answer is recorded
++ * on the server only when that line sends. Results too long for the answer route go as the line
++ * alone; its marker still ticks the card once the chat has it.
+  */
+-export async function aeAnswerItem(item: AeWaitingItem, text: string): Promise<void> {
+-  if (!item.session_id) throw new Error("This item names no chat.");
++export function aeAnswerItem(item: AeWaitingItem, text: string): void {
++  const sessionId = item.session_id;
++  if (!sessionId) throw new Error("This item names no chat.");
+   if (!aeWaitingIsCard(item)) {
+-    aeDeliver(item.session_id, aeStepDoneLine(item, text === "Done" ? "" : text));
++    aeDeliver(sessionId, aeStepDoneLine(item, text === "Done" ? "" : text));
+     return;
+   }
++  const line = aeAnswerLine(item, text);
+   if (text.length > AE_CARD_ANSWER_MAX) {
+-    const line = `Results for your question "${questionOf(item)}": ${text}`;
+-    aeDeliver(item.session_id, aeWithMarker(line, aeItemMarker(item)));
++    aeDeliver(sessionId, line);
++    return;
++  }
++  aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, answer: text });
++}
++
++/** Ask the chat to explain a card more; the card's explain stamp is posted when the line sends. */
++export function aeExplainItem(item: AeWaitingItem): void {
++  const sessionId = item.session_id;
++  if (!sessionId) throw new Error("This item names no chat.");
++  aeDeliver(sessionId, aeExplainLine(item), { kind: "explain", itemId: item.id, sessionId });
++}
++
++/** Clear a card or a step with a reason; a merge or a stopped chat cannot be cleared. */
++export function aeClearItem(item: AeWaitingItem, reason: AeDismissReason): void {
++  const sessionId = item.session_id;
++  if (!sessionId || !aeCanClear(item)) return;
++  if (item.id.startsWith("step:")) {
++    const stepId = aeStepIdOf(item);
++    aeDeliver(sessionId, aeStepClearedLine(item.text, stepId, reason), {
++      kind: "step-dismiss",
++      itemId: item.id,
++      sessionId,
++      stepId,
++      stepName: item.text,
++      reason,
++    });
+     return;
+   }
+-  aeDeliver(item.session_id, await answerAeCardForClient(item.id, text));
++  aeDeliver(sessionId, aeCardClearedLine(item, reason), {
++    kind: "dismiss",
++    itemId: item.id,
++    sessionId,
++    reason,
++  });
+ }
+diff --git a/web/src/lib/aeWaitingKey.ts b/web/src/lib/aeWaitingKey.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..675504f8a797463b8e4e44f0556a9c12aeb9e1e7
+--- /dev/null
++++ b/web/src/lib/aeWaitingKey.ts
+@@ -0,0 +1,4 @@
++// The waiting list's query key, in a file of its own so the chat store's queue code can refresh
++// the list without importing the card module (omnigent-ae, 2026-12-10).
++
++export const AE_WAITING_QUERY_KEY = ["ae", "cards-waiting"] as const;
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index 048df9a053d975297315028a6b7ab6e480a86f57..b43c3586e83649fad049463cc6bbd138cd7c056a 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -18099,6 +18099,153 @@ describe("chatStore — background cross-session flush", () => {
+     // Busy chat: the line waits its turn.
+     expect(eventPosts()).toEqual([]);
+   });
++
++  describe("an inbox line's server write posts only when the line sends", () => {
++    const ACTION = { kind: "answer" as const, itemId: "c1", sessionId: "conv_bg", answer: "Yes" };
++    const LINE = 'Answer to your question "Ship it?": Yes [card c1]';
++    /** Every call in order, as "events <id>" or "ae <path>", so the order can be read. */
++    const calls = () =>
++      fetchMock.mock.calls
++        .map(([u, init]) => [String(u), (init as RequestInit | undefined)?.method ?? "GET"])
++        .filter(([, method]) => method === "POST")
++        .map(([u]) =>
++          u.startsWith("/v1/ae/") ? `ae ${u}` : (/\/v1\/sessions\/([^/]+)\/events$/.exec(u)?.[1] ?? u),
++        )
++        .filter((c) => c.startsWith("ae ") || c.startsWith("conv_"));
++    const routeAe = (eventsFail = false) =>
++      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++        const url = typeof input === "string" ? input : input.toString();
++        if (url.startsWith("/v1/ae/")) return mockResponse({ ok: true, message: LINE });
++        if (eventsFail && /\/events$/.test(url) && init?.method === "POST") {
++          return Promise.reject(new Error("Host disconnected"));
++        }
++        return defaultFetchHandler(input, init);
++      });
++
++    it("posts the answer after a background send lands, with its body", async () => {
++      routeAe();
++      seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
++      useChatStore.setState({ conversationId: "conv_active", queuedMessages: [] });
++      useChatStore.getState().enqueueFor("conv_bg", LINE, ACTION);
++      await vi.waitFor(() => expect(calls()).toEqual(["conv_bg", "ae /v1/ae/cards/c1/answer"]));
++      const answer = fetchMock.mock.calls.find(([u]) => String(u) === "/v1/ae/cards/c1/answer")!;
++      expect(JSON.parse((answer[1] as RequestInit).body as string)).toEqual({
++        answer: "Yes",
++        deliver: "client",
++      });
++    });
++
++    it("posts nothing while the line waits, or after it is deleted from the queue", async () => {
++      routeAe();
++      seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "running")]);
++      useChatStore.setState({ conversationId: "conv_active", queuedMessages: [] });
++      useChatStore.getState().enqueueFor("conv_bg", LINE, ACTION);
++      await tick();
++      expect(calls()).toEqual([]);
++      expect(useChatStore.getState().queuedMessages[0]!.aeAction).toEqual(ACTION);
++      const queueId = useChatStore.getState().queuedMessages[0]!.queueId;
++      useChatStore.getState().dequeueMessage(queueId);
++      seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
++      useChatStore.getState().flushBackgroundQueues();
++      await tick();
++      expect(calls()).toEqual([]);
++    });
++
++    it("never posts for a line waiting on Retry, nor for a background send that fails", async () => {
++      routeAe(true);
++      seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
++      useChatStore.setState({
++        conversationId: "conv_active",
++        queuedMessages: [
++          { queueId: "q_r", text: LINE, conversationId: "conv_bg", requiresRetry: true, aeAction: ACTION },
++        ],
++      });
++      useChatStore.getState().flushBackgroundQueues();
++      await tick();
++      expect(calls()).toEqual([]);
++      useChatStore.setState({
++        queuedMessages: [{ queueId: "q_f", text: LINE, conversationId: "conv_bg", aeAction: ACTION }],
++      });
++      useChatStore.getState().flushBackgroundQueues();
++      await tick();
++      await tick();
++      expect(calls()).toEqual(["conv_bg"]);
++      // The failed line is back in the queue with its write, still unposted.
++      expect(useChatStore.getState().queuedMessages[0]!.aeAction).toEqual(ACTION);
++    });
++
++    it("drops the write when the line is edited: the edit goes back as a plain message", async () => {
++      seedSession("conv_ed", []);
++      await useChatStore.getState().switchTo("conv_ed");
++      useChatStore.setState({ status: "streaming", sessionStatus: "running" });
++      useChatStore.getState().enqueueFor("conv_ed", LINE, { ...ACTION, sessionId: "conv_ed" });
++      const [queuedLine] = useChatStore.getState().queuedMessages;
++      expect(queuedLine!.aeAction).toBeDefined();
++      // The strip's edit: the line leaves the queue for the composer, which queues what is sent.
++      useChatStore.getState().dequeueMessage(queuedLine!.queueId);
++      useChatStore.getState().enqueueMessage(`${LINE} (edited)`);
++      expect(useChatStore.getState().queuedMessages).toEqual([
++        expect.not.objectContaining({ aeAction: expect.anything() }),
++      ]);
++    });
++
++    it("posts after a foreground send is accepted, and not when it fails", async () => {
++      seedSession("conv_fg", []);
++      await useChatStore.getState().switchTo("conv_fg");
++      const fg = { ...ACTION, sessionId: "conv_fg" };
++      routeAe(true);
++      useChatStore.getState().enqueueFor("conv_fg", LINE, fg);
++      await tick();
++      await tick();
++      expect(calls()).toEqual(["conv_fg"]);
++      expect(useChatStore.getState().queuedMessages).toEqual([
++        expect.objectContaining({ text: LINE, requiresRetry: true, aeAction: fg }),
++      ]);
++      fetchMock.mockClear();
++      routeAe();
++      useChatStore.getState().steerMessage(useChatStore.getState().queuedMessages[0]!.queueId);
++      await vi.waitFor(() => expect(calls()).toEqual(["conv_fg", "ae /v1/ae/cards/c1/answer"]));
++    });
++  });
++
++  it("sends one line per fresh idle read to a chat missing from the sidebar cache", async () => {
++    aeResetFetchedStatuses();
++    let farStatus = "idle";
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      const url = typeof input === "string" ? input : input.toString();
++      if (url.split("?")[0] === "/v1/sessions/conv_far" && (init?.method ?? "GET") === "GET") {
++        const read = farStatus;
++        farStatus = "running"; // the first line starts a turn
++        return mockResponse({ id: "conv_far", agent_id: "agent_xyz", status: read, created_at: 0 });
++      }
++      return defaultFetchHandler(input, init);
++    });
++    seedConversationsCache([conv("conv_active", "running")]);
++    useChatStore.setState({
++      conversationId: "conv_active",
++      queuedMessages: [
++        { queueId: "q_1", text: "far one", conversationId: "conv_far" },
++        { queueId: "q_2", text: "far two", conversationId: "conv_far" },
++      ],
++    });
++    useChatStore.getState().flushBackgroundQueues();
++    await vi.waitFor(() => expect(eventPosts()).toEqual([{ id: "conv_far", text: "far one" }]));
++    // A second trigger right after must not reuse the idle read the first line spent.
++    useChatStore.getState().flushBackgroundQueues();
++    await tick();
++    await tick();
++    expect(eventPosts()).toEqual([{ id: "conv_far", text: "far one" }]);
++    // A fresh read that says idle again lets the next line go.
++    farStatus = "idle";
++    aeResetFetchedStatuses();
++    useChatStore.getState().flushBackgroundQueues();
++    await vi.waitFor(() =>
++      expect(eventPosts()).toEqual([
++        { id: "conv_far", text: "far one" },
++        { id: "conv_far", text: "far two" },
++      ]),
++    );
++  });
+ });
+ 
+ describe("chatStore — attributing pre-turn blocks to the turn", () => {
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 6126bc0519827a38a90fc426b105db3da8d640c4..6ba5ea0c7dd24200db1ac2193859604fd9bbd7f7 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -63,8 +63,15 @@ import { aeFetchBindSnapshot } from "@/lib/aeBindSnapshot";
+ import {
+   AE_FLUSHABLE_STATUSES,
+   aeFetchedStatus,
++  aeForgetFetchedStatus,
+   aeReadMissingStatuses,
+ } from "@/lib/aeQueueFlushStatus";
++import {
++  type AeQueuedAction,
++  aeActionNotSent,
++  aeActionSending,
++  aeQueuedSent,
++} from "@/lib/aeQueuedActions";
+ import { itemsToBlocks } from "@/lib/itemsToBlocks";
+ import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+ import { buildBubbles } from "@/lib/renderItems";
+@@ -207,6 +214,8 @@ export interface SendOptions {
+    * status still settles.
+    */
+   onError?: (message: string) => void;
++  /** Called once the server has accepted the message (not when policy denies it). */
++  onPosted?: () => void;
+ }
+ 
+ /**
+@@ -595,6 +604,8 @@ export interface QueuedMessage {
+   stableId?: string;
+   /** A failed send stays queued until the user explicitly retries or edits it. */
+   requiresRetry?: boolean;
++  /** The server write an inbox line carries, posted only once the line is sent. */
++  aeAction?: AeQueuedAction;
+ }
+ 
+ /**
+@@ -1172,7 +1183,7 @@ export interface ChatActions {
+    */
+   enqueueMessage: (text: string, files?: File[], replyDraft?: StoredReplyDraft) => void;
+   /** Queue a line for any chat (the inbox's answers and clears); the composer is untouched. */
+-  enqueueFor: (conversationId: string, text: string) => void;
++  enqueueFor: (conversationId: string, text: string, aeAction?: AeQueuedAction) => void;
+   /** Remove a queued message by id (the strip's per-row delete). */
+   dequeueMessage: (queueId: string) => void;
+   /**
+@@ -1985,13 +1996,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     get().maybeFlushQueuedHead();
+   },
+ 
+-  enqueueFor: (conversationId, text) => {
++  enqueueFor: (conversationId, text, aeAction) => {
+     queueSeq += 1;
+     const message: QueuedMessage = {
+       queueId: `q_${queueSeq}`,
+       text,
+       stableId: randomUUID().replace(/-/g, ""),
+       conversationId,
++      ...(aeAction ? { aeAction } : {}),
+     };
+     setActive((s) => ({ queuedMessages: [...s.queuedMessages, message] }));
+     if (conversationId === get().conversationId) get().maybeFlushQueuedHead();
+@@ -2190,6 +2202,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+ 
+       // Remove BEFORE the work starts so a re-entrant trigger can't double-send.
+       backgroundFlushInFlight.add(conversationId);
++      // The status read before this send is spent: the next line waits for a fresh idle.
++      aeForgetFetchedStatus(conversationId);
++      if (head.aeAction) aeActionSending(head.aeAction);
+       setActive((st) => ({
+         queuedMessages: st.queuedMessages.filter((m) => m.queueId !== head.queueId),
+       }));
+@@ -2229,12 +2244,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           ...fileBlocks,
+           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
+         ];
+-        await postEvent(conversationId, {
++        const posted = await postEvent(conversationId, {
+           type: "message",
+           data: { role: "user", content, stable_id: head.stableId },
+         });
++        if (!head.aeAction) return;
++        if (posted.denied) aeActionNotSent(head.aeAction);
++        else void aeQueuedSent(head.aeAction, queryClient);
+       })()
+         .catch(() => {
++          if (head.aeAction) aeActionNotSent(head.aeAction);
+           backgroundFlushCooldownUntil.set(
+             conversationId,
+             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
+@@ -2253,6 +2272,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         })
+         .finally(() => {
+           backgroundFlushInFlight.delete(conversationId);
++          aeForgetFetchedStatus(conversationId);
+           // Hand the chain to the next POST (foreground or background) so it
+           // can start its own network work in submission order.
+           releaseSend();
+@@ -2567,6 +2587,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           return patch;
+         });
+       } else {
++        opts?.onPosted?.();
+         // POST accepted: the server can now account for this message
+         // (native: pending_inputs replay until the round-trip commits it;
+         // non-native: already persisted). Mark the bubble settled — that is
+@@ -3494,12 +3515,17 @@ function queuedSendOptions(
+   batchOrder?: ReadonlyMap<string, number>,
+ ): SendOptions {
+   const stableId = message.stableId ?? randomUUID().replace(/-/g, "");
++  // Built as the queue hands the line to send(): its row stays answered until the send reports.
++  const action = message.aeAction;
++  if (action) aeActionSending(action);
+   return {
+     command: message.command,
+     replyDraft: message.replyDraft,
+     stableId,
+     pinnedConversationId: message.conversationId,
++    ...(action ? { onPosted: () => void aeQueuedSent(action, queryClient) } : {}),
+     onError: (error) => {
++      if (action) aeActionNotSent(action);
+       setActive((s) => {
+         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
+         // Keep failed sends in batch order, ahead of newly queued messages.

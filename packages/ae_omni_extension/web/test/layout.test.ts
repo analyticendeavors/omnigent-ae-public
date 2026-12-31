@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import css from "../src/style.css?raw";
+import services from "../src/cardsPanel.css?raw";
 
 // jsdom does no layout, so the phone overflow bug (2026-09-25: the "no GitHub
 // token" notice, a never-wrapping .meta, dragged the page sideways at 375px)
@@ -296,6 +297,20 @@ describe("the Admin Center page", () => {
     expect(css).toContain(':root[data-theme="dark"] .nt-sheet {');
   });
 
+  it("spans an inline opened panel and a merge confirmation across the narrow two-column row", () => {
+    const at = css.indexOf("@container admin (max-width: 520px) {\n  .nt-head,");
+    expect(at).toBeGreaterThanOrEqual(0);
+    const narrow = css.slice(at, css.indexOf("\n}\n\n", at));
+    expect(narrow).toContain("grid-template-columns: 40px minmax(0, 1fr);");
+    // A frame between 521 and about 570 px opens no sheet: the panel is drawn inline, and the wide rule's
+    // `grid-column: 3 / -1` names a column this layout does not have.
+    expect(narrow).toMatch(/\.nt-row > \.nt-panel,\n\s*\.nt-row > \.pr-confirm \{\n\s*grid-column: 1 \/ -1;/);
+    expect(narrow).toMatch(/\.nt-row > \.flash \{\n\s*grid-column: 2 \/ -1;/);
+    // Its action bar wraps; the closed row's own actions stay on one line.
+    expect(narrow).toMatch(/\.nt-row > \.nt-panel \.attn-actions \{\n\s*flex-wrap: wrap;/);
+    expect(narrow).toMatch(/\.nt-row \.attn-actions \{\n\s*display: flex;\n\s*flex-wrap: nowrap;/);
+  });
+
   it("drops the checkboxes, the selection bar and the composition bar on a phone page, and shows Snooze's word", () => {
     const at = css.indexOf("@container admin (max-width: 520px) {\n  .nt-head,");
     const phone = css.slice(at, css.indexOf("\n}\n\n", at));
@@ -350,10 +365,27 @@ describe("the Admin Center page", () => {
     expect(block(`${laned} > .admin-card`)).toContain("position: absolute");
     expect(block(`${laned} > .admin-card`)).toContain("left: calc(var(--lane, 0) * (100% + 14px) / var(--lanes, 1))");
     expect(css).not.toContain(".as-board .admin-col {");
-    expect(css).toContain(".ae-cards-page .ae-card-cells {");
+    expect(services).toContain("grid-template-columns: 18px 176px minmax(0, 1fr) auto auto 16px");
     // Only where there is no wall (2026-11-17): under 760 px, and on a server with four cards or fewer.
     expect(block('.as-ov.is-quiet:not([data-wall="wide"], [data-wall="stack"]) .as-tiles')).toContain("display: grid");
     expect(block(".as-tiles")).toContain("display: none");
+  });
+
+  it("keeps the Services tab's phone rules: the intro, two lines of words, Close, and a quiet Save", () => {
+    const rule = (selector: string) => {
+      const start = services.indexOf(`${selector} {`);
+      expect(start, selector).toBeGreaterThanOrEqual(0);
+      return services.slice(start, services.indexOf("}", start));
+    };
+    // One tap acts for everyone, so the sentence that says it shows at every width.
+    expect(services.match(/\.ae-cards-intro \{[^}]*\}/g)!.join()).not.toContain("display: none");
+    expect(rule(".cs-row:not([data-open]) .cs-doing")).toContain("-webkit-line-clamp: 2");
+    const phone = services.slice(services.indexOf("@container bands (max-width: 619px)"));
+    expect(phone).toMatch(/\.ae-card-setup > \.cs-close \{\s*display: inline-flex/);
+    const save = rule(".ae-cards-page .ae-card-save:disabled");
+    expect(save).toContain("background: var(--inner)");
+    expect(save).toContain("opacity: 1");
+    expect(save).not.toMatch(/padding|font|width/);
   });
 
   it("holds the light theme's pills and small labels at 4.5:1 or better (measured in the round 2 report)", () => {
@@ -395,6 +427,13 @@ describe("the Admin Center page", () => {
     expect(css).toContain(".nt-row:not(.is-open) .attn-actions > button[data-focus]:not([data-primary])");
     expect(css).toContain(".nt-panel:has(> .nt-panel-side)");
   });
+
+  it("H2 and M5: a coarse pointer gives the Done list 44 px; the phone sheet's Snooze is quiet and Close has a hover", () => {
+    expect(css).toContain("@media (pointer: coarse) {\n  .done-h .done-all {");
+    expect(css).toContain("height: var(--ctl-h, 44px)");
+    expect(css).toContain(".nt-sheet .btn.nt-snooze-btn,\n.nt-sheet .btn.nt-dismiss,\n.nt-sheet .btn.nt-close {");
+    expect(css).toContain(".nt-sheet .btn.nt-close:hover {");
+  });
 });
 
 describe("the status chip beside the action buttons (2026-11-18)", () => {
@@ -423,5 +462,48 @@ describe("the status chip beside the action buttons (2026-11-18)", () => {
 
   it("insets the empty text like the header, banners and strip", () => {
     expect(ruleAt(".attn.nt > .attn-body > .attn-empty")).toContain("padding: 0 18px");
+  });
+});
+
+describe("the urgent-first sizes (fix round 1, items C and D)", () => {
+  it("keeps 44 px area lines for a coarse pointer after the 36 px Overview rule", () => {
+    const fine = css.indexOf("#as-panel-overview .nt-grp-btn,\n#as-panel-overview .nt-fold {\n  height: 36px;");
+    const coarse = css.indexOf("@media (pointer: coarse) {\n  #as-panel-overview .nt-grp-btn,");
+    expect(fine).toBeGreaterThan(0);
+    expect(coarse).toBeGreaterThan(fine);
+    expect(css.slice(coarse, coarse + 200)).toContain("min-height: 44px");
+  });
+
+  it("gives a Social stat tile a minimum height, never a fixed one", () => {
+    const at = css.lastIndexOf("\n.social-stat {");
+    const rule = css.slice(at, css.indexOf("}", at));
+    expect(rule).toContain("min-height: 58px");
+    expect(rule).not.toMatch(/[^-]height:/);
+  });
+
+  it("shows eight tabs as two rows of four where one line cannot hold them, and never hides one", () => {
+    const at = css.indexOf("@container admin (max-width: 860px) {");
+    const block = css.slice(at, css.indexOf("\n}\n", at));
+    expect(block).toContain('.as-tabs[data-grid="many"] {');
+    expect(block).toContain("grid-template-columns: repeat(var(--as-cols), minmax(0, 1fr));");
+    expect(block).toContain("overflow: visible;");
+    expect(css).not.toContain(".as-tab[data-chip]");
+  });
+
+  // 2026-12-23: these were 44 px only under a 520 px page, so a tablet's finger missed them.
+  it("gives Box, Cloud and Spend controls 44 px for a finger at every width", () => {
+    // Each `(pointer: coarse)` block on its own, so a mouse-only or width-bound rule cannot pass.
+    const coarse = css.split("@media (pointer: coarse) {\n").slice(1).map((part) => part.slice(0, part.indexOf("\n}\n")));
+    for (const selector of [
+      '.admin-board:not([data-columns="1"]) .admin-card-toggle',
+      ".admin-card .ae-hint-btn",
+      ".vault-tab",
+      ".vault-edit",
+      ".azure-targets-head",
+    ]) {
+      const rules = coarse.filter((block) => block.startsWith(`  ${selector} {`));
+      expect(rules, selector).toHaveLength(1);
+      expect(rules[0], selector).toMatch(/(min-height|\bheight): 44px;/);
+    }
   });
 });

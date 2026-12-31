@@ -43,6 +43,8 @@ class Rig:
         self.now = 1000.0
         self.accept = True
         self.shared: set[str] = set()
+        self.ownerless: set[str] = set()
+        self.can_act_asked: list[str] = []
         self.state = StateFile(path)
         self.sweeper = Sweeper(
             store=self,
@@ -53,6 +55,7 @@ class Rig:
             live=self._live,
             clock=lambda: self.now,
             shared=lambda session_id: session_id in self.shared,
+            can_act=self._can_act,
         )
 
     def add(self, conv: Conv) -> Conv:
@@ -85,6 +88,10 @@ class Rig:
 
     async def _live(self, _store: Any, conv: Conv) -> str:
         return self.live.get(conv.id, "idle")
+
+    async def _can_act(self, session_id: str) -> bool:
+        self.can_act_asked.append(session_id)
+        return session_id not in self.ownerless
 
     async def _archive(self, session_id: str) -> bool:
         if not self.accept:
@@ -708,3 +715,99 @@ async def test_the_walk_goes_down_through_a_busy_or_archived_child() -> None:
     await rig.sweep()
     assert set(rig.archived) == {"under-mid", "under-mid2", "member"}
     assert not rig.convs["mid"].archived
+
+
+async def test_a_chat_typed_back_to_life_is_archived_again_ten_minutes_after_the_next_close() -> (
+    None
+):
+    rig = Rig()
+    conv = rig.add(Conv("a"))
+    await rig.sweep()
+    assert await rig.sweep(WAIT) == ["a"]
+    # The owner types into it: unarchived and working in one write (archived_return).
+    conv.archived = False
+    conv.labels = {labels.STATUS: labels.WORKING}
+    assert await rig.sweep(WAIT * 3) == []  # working: never archived
+    assert rig.sweeper.archived_by_sweep == set() and "a" not in rig.sweeper.since
+    conv.labels = {labels.STATUS: labels.REFERENCE}  # closed again
+    assert await rig.sweep(60) == []  # first sight starts a fresh clock
+    assert await rig.sweep(WAIT - 1) == []
+    assert await rig.sweep(1) == ["a"]
+
+
+async def test_a_child_with_no_owner_is_skipped_quietly_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 2026-12-18: native sub-agent rows have no owner grant; each logged three warnings a restart.
+    rig = Rig()
+    rig.add(Conv("lead", archived=True))
+    rig.add(Conv("member", {labels.STATUS: labels.WORKING, labels.ORCH: "lead"}))
+    rig.add(Conv("mirror", {}, parent_conversation_id="lead", kind="sub_agent"))
+    rig.add(Conv("under-mirror", {}, parent_conversation_id="mirror", kind="sub_agent"))
+    rig.ownerless.add("mirror")
+    caplog.set_level(logging.WARNING, logger=auto_archive.__name__)
+    await rig.sweep()
+    assert set(rig.archived) == {"member", "under-mirror"}
+    assert not rig.convs["mirror"].archived
+    for _ in range(4):
+        await rig.sweep(60)
+    assert not rig.convs["mirror"].archived
+    assert rig.can_act_asked.count("mirror") == 1
+    assert caplog.text == ""
+
+
+class OwnerOnly:
+    def __init__(self, store: Any, anonymous: dict[str, str] | None) -> None:
+        self._store = store
+        self._anonymous = anonymous
+        self.minted: list[str | None] = []
+
+    def _permission_store(self) -> Any:
+        return self._store
+
+    async def headers_for_user(self, user_id: str | None) -> dict[str, str] | None:
+        self.minted.append(user_id)
+        return self._anonymous if user_id is None else {"authorization": "x"}
+
+
+class Grants:
+    def __init__(self, owner: str | None = None, fail: bool = False) -> None:
+        self.owner = owner
+        self.fail = fail
+        self.reads = 0
+
+    def list_for_session(self, _session_id: str, limit: int) -> Any:
+        self.reads += 1
+        if self.fail:
+            raise RuntimeError("database is locked")
+        grants = [SimpleNamespace(user_id=self.owner, level=4)] if self.owner else []
+        return grants, None
+
+
+async def test_can_act_as_owner() -> None:
+    owned = OwnerOnly(Grants("reid"), None)
+    assert await auto_archive.can_act_as_owner(owned, "s") is True  # type: ignore[arg-type]
+    assert owned.minted == [None]  # asked only whether no identity is needed; no token minted
+    # No owner grant: only where the server needs no identity.
+    assert await auto_archive.can_act_as_owner(OwnerOnly(Grants(), None), "s") is False  # type: ignore[arg-type]
+    # Where no identity is needed the store is not read at all.
+    open_server = Grants(fail=True)
+    assert await auto_archive.can_act_as_owner(OwnerOnly(open_server, {}), "s") is True  # type: ignore[arg-type]
+    assert open_server.reads == 0
+
+
+async def test_a_failed_owner_lookup_is_not_remembered_as_no_owner() -> None:
+    grants = Grants("reid", fail=True)
+    identity = OwnerOnly(grants, None)
+    assert await auto_archive.can_act_as_owner(identity, "s") is True  # type: ignore[arg-type]
+    rig = Rig()
+    rig.sweeper._can_act = lambda sid: auto_archive.can_act_as_owner(identity, sid)  # type: ignore[arg-type,assignment]
+    rig.add(Conv("lead", archived=True))
+    rig.add(Conv("kid", {}, parent_conversation_id="lead", kind="sub_agent"))
+    rig.accept = False  # the archive fails while the store is down
+    await rig.sweep()
+    assert not rig.convs["kid"].archived
+    grants.fail = False
+    rig.accept = True
+    await rig.sweep(60)
+    assert rig.convs["kid"].archived

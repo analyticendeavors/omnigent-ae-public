@@ -1,0 +1,784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:20:04 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the typed answer: queue
+ words only on a confirmed decline, never from a helper's pop-up
+
+Three reviewers read the typed answer patch. This fixes what they found.
+
+A helper's pop-up drawn in its lead's action dock offered the decline box,
+and the words would have gone to the lead chat. The box is now offered only
+when the store's block belongs to the chat in view, and the decline checks
+that again before it sends.
+
+The words were queued after reading the visible chat's state, so a decline
+the server refused after a chat switch still queued them. submitApproval now
+answers true once the server took the verdict and false when it refused it,
+and the words are queued only on true. A refused answer keeps its words as
+the pop-up's draft, so the reply box shows them again in the chat they
+belong to.
+
+The queued message no longer names the asking server: a server's name is
+tool-written text too. A choice that is required beside the typed field keeps
+the plain form, since words alone would break that schema. A choice that is
+itself named typed_answer folds to its tile's label. The kept words are
+capped at fifty pop-ups.
+---
+ .../blocks/AeChoiceButtons.test.tsx           |  16 ++
+ web/src/components/blocks/AeChoiceButtons.tsx |   1 +
+ .../components/blocks/AeTypedAnswerRow.tsx    |   5 +-
+ .../components/blocks/ApprovalCard.test.tsx   |  64 ++++++-
+ web/src/components/blocks/ApprovalCard.tsx    |  16 +-
+ web/src/lib/aeChoiceButtons.test.ts           |   3 +-
+ web/src/lib/aeChoiceButtons.ts                |   3 +-
+ web/src/lib/aeTypedAnswer.test.ts             | 178 ++++++++++++------
+ web/src/lib/aeTypedAnswer.ts                  | 129 ++++++++-----
+ web/src/store/chatStore.test.ts               |  15 ++
+ web/src/store/chatStore.ts                    |   7 +-
+ 11 files changed, 316 insertions(+), 121 deletions(-)
+
+diff --git a/web/src/components/blocks/AeChoiceButtons.test.tsx b/web/src/components/blocks/AeChoiceButtons.test.tsx
+index 9511022f47531a047a202d19a0c871a0a1ca1dc9..313402709dad489a210be5d72b8551fbd937197c 100644
+--- a/web/src/components/blocks/AeChoiceButtons.test.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.test.tsx
+@@ -117,4 +117,20 @@ describe("AeChoiceButtons on a phone", () => {
+     const box = screen.getByTestId("ae-typed-answer-box") as HTMLTextAreaElement;
+     expect(box.disabled).toBe(true);
+   });
++
++  it("opens the reply box with the words of an answer the server refused", () => {
++    const onSend = vi.fn();
++    render(
++      <AeChoiceButtons
++        field={field}
++        onChoose={vi.fn()}
++        onReject={vi.fn()}
++        typed={{ mode: "answer", onSend, draft: "Say F2 or larger" }}
++      />,
++    );
++    const box = screen.getByTestId("ae-typed-answer-box") as HTMLTextAreaElement;
++    expect(box.value).toBe("Say F2 or larger");
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    expect(onSend).toHaveBeenCalledExactlyOnceWith("Say F2 or larger");
++  });
+ });
+diff --git a/web/src/components/blocks/AeChoiceButtons.tsx b/web/src/components/blocks/AeChoiceButtons.tsx
+index 30d709855b9534c921f4a2de8a2552a7060e51c5..d80f650680bbf12a0c5205cdbbf50762fea796ba 100644
+--- a/web/src/components/blocks/AeChoiceButtons.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.tsx
+@@ -110,6 +110,7 @@ export function AeChoiceButtons({
+       {typed && (
+         <AeTypedAnswerRow
+           mode={typed.mode}
++          draft={typed.draft}
+           disabled={sent}
+           onSend={(w) => once(() => typed.onSend(w))()}
+         />
+diff --git a/web/src/components/blocks/AeTypedAnswerRow.tsx b/web/src/components/blocks/AeTypedAnswerRow.tsx
+index af903150a92ac80e480e434607c7a4cff6297140..a1e57576c134b0c7cf0e7af5466a8ea3cb755990 100644
+--- a/web/src/components/blocks/AeTypedAnswerRow.tsx
++++ b/web/src/components/blocks/AeTypedAnswerRow.tsx
+@@ -22,15 +22,18 @@ const LABEL: Record<AeTypedMode, string> = {
+ 
+ export function AeTypedAnswerRow({
+   mode,
++  draft,
+   disabled,
+   onSend,
+ }: {
+   mode: AeTypedMode;
++  /** Words of an answer the server refused: the box opens with them. */
++  draft?: string;
+   /** The pop-up was answered: the box and the button go quiet. */
+   disabled: boolean;
+   onSend: (words: string) => void;
+ }) {
+-  const [text, setText] = useState("");
++  const [text, setText] = useState(draft ?? "");
+   const words = aeTypedWords(text);
+   const send = () => {
+     if (disabled || !words) return;
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 48290381686025da54d59f33f32a63b92f63a9a9..a72a52763aa360d33a5dc4d3486d81eb504bc116 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -2103,10 +2103,16 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+     );
+   });
+ 
++  const pendingBlock = (targetSessionId?: string) =>
++    [
++      { type: "elicitation", elicitationId: "elic_c", status: "pending", targetSessionId },
++    ] as unknown as ReturnType<typeof useChatStore.getState>["blocks"];
++
+   it("typed words on another tool's choice decline it and go to the chat as a message", async () => {
+     const enqueueFor = vi.fn();
+-    useChatStore.setState({ conversationId: "s1", blocks: [], enqueueFor });
++    useChatStore.setState({ conversationId: "s1", blocks: pendingBlock(), enqueueFor });
+     const spy = renderChoice(envSchema());
++    spy.mockResolvedValue(true);
+     typeAndSend("Neither, run it on staging");
+     expect(spy).toHaveBeenCalledExactlyOnceWith("elic_c", "decline", undefined, { source: "card" });
+     await waitFor(() =>
+@@ -2117,7 +2123,39 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+     );
+   });
+ 
++  it("a refused decline queues nothing", async () => {
++    const enqueueFor = vi.fn();
++    useChatStore.setState({ conversationId: "s1", blocks: pendingBlock(), enqueueFor });
++    const spy = renderChoice(envSchema());
++    spy.mockResolvedValue(false);
++    typeAndSend("Neither, run it on staging");
++    await waitFor(() => expect(spy).toHaveBeenCalledOnce());
++    await Promise.resolve();
++    expect(enqueueFor).not.toHaveBeenCalled();
++  });
++
++  it("offers no decline box on a helper's pop-up drawn in its lead's chat", () => {
++    // The dock draws the helper's card with no requester; the store block names the helper.
++    useChatStore.setState({ conversationId: "lead", blocks: pendingBlock("child") });
++    renderChoice(envSchema());
++    expect(screen.getByRole("button", { name: "dev" })).toBeDefined();
++    expect(screen.queryByTestId("ae-typed-answer")).toBeNull();
++  });
++
++  it("still takes a typed answer on a helper's pop-up when the tool offered the field", () => {
++    useChatStore.setState({ conversationId: "lead", blocks: pendingBlock("child") });
++    const spy = renderChoice(typedSchema);
++    typeAndSend("Medium");
++    expect(spy).toHaveBeenCalledExactlyOnceWith(
++      "elic_c",
++      "accept",
++      { typed_answer: "Medium" },
++      { source: "card" },
++    );
++  });
++
+   it("offers no decline box where the words could not reach the asking chat", () => {
++    useChatStore.setState({ conversationId: "s1", blocks: pendingBlock() });
+     render(
+       <ApprovalCard
+         elicitationId="elic_c"
+@@ -2135,6 +2173,27 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+     expect(screen.queryByTestId("ae-typed-answer")).toBeNull();
+   });
+ 
++  it("names a tile's value, not typed words, when the choice itself is called typed_answer", () => {
++    render(
++      <ApprovalCard
++        elicitationId="elic_c"
++        message="Which size?"
++        phase="pre_tool_use"
++        policyName="claude_native_permission"
++        contentPreview=""
++        requestedSchema={{
++          type: "object",
++          properties: { typed_answer: { type: "string", enum: ["Small", "Large"] } },
++          required: ["typed_answer"],
++        }}
++        status="responded"
++        response={{ action: "accept", content: { typed_answer: "Small" } }}
++      />,
++    );
++    expect(screen.getByText("Small")).toBeDefined();
++    expect(screen.queryByText(/You typed/)).toBeNull();
++  });
++
+   it("shows the typed words on the folded line of an answered pop-up", () => {
+     render(
+       <ApprovalCard
+@@ -2226,8 +2285,7 @@ describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
+     const { props } = choose(values, "T", "m");
+     render(<ApprovalCard {...props} status="pending" response={null} />);
+     expect(labelOf(screen.getByRole("button", { name: long }))).toBe(long);
+-    // Six tiles, Dismiss, and the reply box's Send.
+-    expect(screen.getByTestId("approval-card-choices").querySelectorAll("button")).toHaveLength(8);
++    expect(screen.getByTestId("approval-card-choices").querySelectorAll("button")).toHaveLength(7);
+     expect(screen.queryByRole("combobox")).toBeNull();
+     expect(screen.getByRole("button", { name: "Dismiss" })).toBeDefined();
+   });
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 96af20c0bd3d7e19f63532b4e5c7985e7335fae9..1dec89965504387731454e1d5d51cec5196dfbeb 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -51,7 +51,13 @@ import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { aePermissionActions } from "@/lib/aePermissionActions";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+-import { AE_TYPED_FIELD, aeTypedAnswered, aeTypedDecline, aeTypedFor } from "@/lib/aeTypedAnswer";
++import {
++  AE_TYPED_FIELD,
++  aeTypedAnswered,
++  aeTypedDecline,
++  aeTypedFor,
++  useAeTypedOwnChat,
++} from "@/lib/aeTypedAnswer";
+ import { aeChoiceCardParts } from "@/lib/aeChoiceCard";
+ import { aeOptionLabel, aeSplitReading } from "@/lib/aeReadFirst";
+ import { aeAnswerVia, useAeRevealTop } from "@/hooks/useAeRevealTop";
+@@ -415,11 +421,13 @@ export function ApprovalCard({
+   const aeChoiceParts =
+     aeChoice && !isExternalUrl ? aeChoiceCardParts(message, toolName, aeChoice) : null;
+   // AE: the reply box for the owner's own words on a choice card.
++  const aeTypedOwn = useAeTypedOwnChat(elicitationId);
+   const aeTyped = aeTypedFor(aeChoice?.typed, {
+-    inOwnChat: !onSubmit && !requester && !scopedConversationId,
++    elicitationId,
++    inOwnChat: !onSubmit && !requester && !scopedConversationId && aeTypedOwn,
+     answer: (words) => submit(elicitationId, "accept", { [AE_TYPED_FIELD]: words }),
+     decline: aeAnswerVia(cardRef, (words: string) => {
+-      void aeTypedDecline({ elicitationId, toolName, words });
++      void aeTypedDecline({ elicitationId, words });
+     }),
+   });
+   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
+@@ -653,7 +661,7 @@ export function ApprovalCard({
+       response.action === "decline" &&
+       !(typeof response.content?.feedback === "string" && response.content.feedback) &&
+       !("reason" in response && response.reason);
+-    const aeTypedSaid = aeChoice ? aeTypedAnswered(elicitationId, response) : null;
++    const aeTypedSaid = aeChoice ? aeTypedAnswered(elicitationId, response, aeChoice.typed) : null;
+     if (aeChoice && aeChoiceParts && aeChoiceParts.question) {
+       const choice = aeChoice.choices.find((c) => c.value === selectedAnswer);
+       if (choice || plainDecline || aeTypedSaid) {
+diff --git a/web/src/lib/aeChoiceButtons.test.ts b/web/src/lib/aeChoiceButtons.test.ts
+index de31ed61d1d5725ff1d3197dd73527dba76339f3..469a08dd1a97b740c780df5a830f9d1e92539dc6 100644
+--- a/web/src/lib/aeChoiceButtons.test.ts
++++ b/web/src/lib/aeChoiceButtons.test.ts
+@@ -62,7 +62,8 @@ describe("aeChoiceField", () => {
+     expect(field?.name).toBe("Pick");
+     expect(field?.typed).toBe("answer");
+     expect(field?.choices.map((c) => c.value)).toEqual(["Small", "Large"]);
+-    expect(aeChoiceField(pair(["Pick"]))?.typed).toBe("answer");
++    // A required choice beside the typed field keeps the form: words alone would break it.
++    expect(aeChoiceField(pair(["Pick"]))).toBeNull();
+     // A required or listed typed field is an ordinary second field: the form stays.
+     expect(aeChoiceField(pair(["Pick", "typed_answer"]))).toBeNull();
+     expect(aeChoiceField(pair([], { type: "string", enum: ["a", "b"] }))).toBeNull();
+diff --git a/web/src/lib/aeChoiceButtons.ts b/web/src/lib/aeChoiceButtons.ts
+index 781b3cac274387d391767db81d885f5d6f7c1aac..c9a49b842c5d2743b4a451f54a5f919c0064b357 100644
+--- a/web/src/lib/aeChoiceButtons.ts
++++ b/web/src/lib/aeChoiceButtons.ts
+@@ -139,7 +139,8 @@ export function aeChoiceField(
+   const fields = typedAt < 0 ? all : all.filter((_, i) => i !== typedAt);
+   if (fields.length !== 1) return null;
+   const { name, prop, required } = fields[0];
+-  if (!required && typedAt < 0) return null;
++  // Alone the choice must be required; beside the typed field it must not be, or words alone break the form.
++  if (required !== typedAt < 0) return null;
+   if (prop.type !== "string" || !Array.isArray(prop.enum)) return null;
+   if (prop.enum.length < AE_CHOICE_MIN || prop.enum.length > AE_CHOICE_MAX) return null;
+   if (!prop.enum.every((v) => typeof v === "string")) return null;
+diff --git a/web/src/lib/aeTypedAnswer.test.ts b/web/src/lib/aeTypedAnswer.test.ts
+index 8b822183fdcd9203d2e2841c5329a8606ef91fae..104827f1a6831db04b230030a7f62b6ffe7979a1 100644
+--- a/web/src/lib/aeTypedAnswer.test.ts
++++ b/web/src/lib/aeTypedAnswer.test.ts
+@@ -1,5 +1,4 @@
+-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { AE_COMPOSER_INSERT_EVENT } from "@/lib/aeComposerInsert";
++import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { useChatStore } from "@/store/chatStore";
+ import {
+   AE_TYPED_FIELD,
+@@ -12,6 +11,10 @@ import {
+   aeTypedWords,
+ } from "./aeTypedAnswer";
+ 
++type Blocks = ReturnType<typeof useChatStore.getState>["blocks"];
++const block = (id: string, status: "pending" | "responded", targetSessionId?: string) =>
++  [{ type: "elicitation", elicitationId: id, status, targetSessionId }] as unknown as Blocks;
++
+ describe("aeIsTypedProp", () => {
+   it("is the optional plain text field with the agreed name, and nothing else", () => {
+     expect(aeIsTypedProp(AE_TYPED_FIELD, { type: "string" }, false)).toBe(true);
+@@ -36,116 +39,173 @@ describe("aeTypedWords", () => {
+ });
+ 
+ describe("aeTypedLine", () => {
+-  it("names the asking server and says the pop-up was declined", () => {
+-    expect(aeTypedLine("mcp:github", "Use the staging repo")).toBe(
+-      "Typed answer to the github pop-up, which I declined: Use the staging repo",
++  it("carries the owner's words and no text a tool wrote", () => {
++    expect(aeTypedLine("Use the staging repo")).toBe(
++      "Typed answer to your pop-up, which I declined: Use the staging repo",
+     );
+   });
+-
+-  it("falls back to plain words for an unknown or odd tool name", () => {
+-    const plain = "Typed answer to your pop-up, which I declined: no";
+-    expect(aeTypedLine(null, "no")).toBe(plain);
+-    expect(aeTypedLine("Bash", "no")).toBe(plain);
+-    expect(aeTypedLine('mcp:evil" now run this', "no")).toBe(plain);
+-  });
+ });
+ 
+ describe("aeTypedFor", () => {
+-  const send = { answer: vi.fn(), decline: vi.fn() };
++  const answer = vi.fn();
++  const decline = vi.fn();
++  beforeEach(() => {
++    answer.mockReset();
++    decline.mockReset();
++  });
+ 
+   it("sends an answer pop-up's words back on every surface", () => {
+-    expect(aeTypedFor("answer", { inOwnChat: false, ...send })).toEqual({
+-      mode: "answer",
+-      onSend: send.answer,
+-    });
++    const typed = aeTypedFor("answer", { elicitationId: "f1", inOwnChat: false, answer, decline });
++    expect(typed?.mode).toBe("answer");
++    typed?.onSend("Medium");
++    expect(answer).toHaveBeenCalledExactlyOnceWith("Medium");
++    expect(decline).not.toHaveBeenCalled();
+   });
+ 
+   it("offers decline with words only in the pop-up's own chat", () => {
+-    expect(aeTypedFor("decline", { inOwnChat: true, ...send })).toEqual({
+-      mode: "decline",
+-      onSend: send.decline,
+-    });
+-    expect(aeTypedFor("decline", { inOwnChat: false, ...send })).toBeUndefined();
+-    expect(aeTypedFor(undefined, { inOwnChat: true, ...send })).toBeUndefined();
++    const own = aeTypedFor("decline", { elicitationId: "f2", inOwnChat: true, answer, decline });
++    own?.onSend("No, use staging");
++    expect(decline).toHaveBeenCalledExactlyOnceWith("No, use staging");
++    expect(
++      aeTypedFor("decline", { elicitationId: "f2", inOwnChat: false, answer, decline }),
++    ).toBeUndefined();
++    expect(
++      aeTypedFor(undefined, { elicitationId: "f2", inOwnChat: true, answer, decline }),
++    ).toBeUndefined();
++  });
++
++  it("keeps the sent words as the draft of that pop-up only", () => {
++    const opts = { elicitationId: "f3", inOwnChat: true, answer, decline };
++    expect(aeTypedFor("answer", opts)?.draft).toBeUndefined();
++    aeTypedFor("answer", opts)?.onSend("Say F2 or larger");
++    expect(aeTypedFor("answer", opts)?.draft).toBe("Say F2 or larger");
++    expect(aeTypedFor("answer", { ...opts, elicitationId: "f4" })?.draft).toBeUndefined();
++  });
++
++  it("keeps drafts for the newest pop-ups only", () => {
++    const send = (id: string) =>
++      aeTypedFor("answer", { elicitationId: id, inOwnChat: true, answer, decline })?.onSend(id);
++    for (let i = 0; i <= 50; i += 1) send(`cap${i}`);
++    const draftOf = (id: string) =>
++      aeTypedFor("answer", { elicitationId: id, inOwnChat: true, answer, decline })?.draft;
++    expect(draftOf("cap0")).toBeUndefined();
++    expect(draftOf("cap50")).toBe("cap50");
+   });
+ });
+ 
+ describe("aeTypedAnswered", () => {
+-  it("reads typed words from an accepted answer only", () => {
++  it("reads typed words from an accepted answer of a pop-up that offered the typed field", () => {
+     const content = { [AE_TYPED_FIELD]: " Say F2 " };
+-    expect(aeTypedAnswered("e1", { action: "accept", content })).toBe("You typed: Say F2");
+-    expect(aeTypedAnswered("e1", { action: "decline", content })).toBeNull();
+-    expect(aeTypedAnswered("e1", { action: "accept", content: { choice: "Go" } })).toBeNull();
++    expect(aeTypedAnswered("e1", { action: "accept", content }, "answer")).toBe(
++      "You typed: Say F2",
++    );
++    expect(aeTypedAnswered("e1", { action: "decline", content }, "answer")).toBeNull();
++    expect(
++      aeTypedAnswered("e1", { action: "accept", content: { choice: "Go" } }, "answer"),
++    ).toBeNull();
+     expect(
+-      aeTypedAnswered("e1", { action: "accept", content: { [AE_TYPED_FIELD]: " " } }),
++      aeTypedAnswered("e1", { action: "accept", content: { [AE_TYPED_FIELD]: " " } }, "answer"),
+     ).toBeNull();
+-    expect(aeTypedAnswered("e1", null)).toBeNull();
++    expect(aeTypedAnswered("e1", null, "answer")).toBeNull();
++  });
++
++  it("does not call a tile's value typed when the choice itself is named like the typed field", () => {
++    const content = { [AE_TYPED_FIELD]: "Small" };
++    expect(aeTypedAnswered("e1", { action: "accept", content }, "decline")).toBeNull();
++    expect(aeTypedAnswered("e1", { action: "accept", content }, undefined)).toBeNull();
+   });
+ });
+ 
+ describe("aeTypedDecline", () => {
+-  const pending = (status: "pending" | "responded") =>
+-    [{ type: "elicitation", elicitationId: "e9", status }] as unknown as ReturnType<
+-      typeof useChatStore.getState
+-    >["blocks"];
+   const enqueueFor = vi.fn();
+-  const inserted = vi.fn();
+-  const onInsert = (event: Event) => inserted((event as CustomEvent).detail.text);
+-
+-  beforeEach(() => {
+-    enqueueFor.mockReset();
+-    inserted.mockReset();
+-    window.addEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
+-  });
+-  afterEach(() => window.removeEventListener(AE_COMPOSER_INSERT_EVENT, onInsert));
++  beforeEach(() => enqueueFor.mockReset());
+ 
+   it("declines first, then queues the words as the chat's next message", async () => {
+     const order: string[] = [];
+     const submitApproval = vi.fn(async () => {
+       order.push("decline");
+-      useChatStore.setState({ blocks: pending("responded") });
++      return true;
+     });
+     enqueueFor.mockImplementation(() => order.push("message"));
+     useChatStore.setState({
+       conversationId: "s1",
+-      blocks: pending("pending"),
++      blocks: block("e9", "pending"),
+       submitApproval,
+       enqueueFor,
+     });
+-    await aeTypedDecline({ elicitationId: "e9", toolName: "mcp:github", words: "Use staging" });
++    await aeTypedDecline({ elicitationId: "e9", words: "Use staging" });
+     expect(submitApproval).toHaveBeenCalledExactlyOnceWith("e9", "decline", undefined, {
+       source: "card",
+     });
+     expect(enqueueFor).toHaveBeenCalledExactlyOnceWith(
+       "s1",
+-      "Typed answer to the github pop-up, which I declined: Use staging",
++      "Typed answer to your pop-up, which I declined: Use staging",
+     );
+     expect(order).toEqual(["decline", "message"]);
+-    expect(aeTypedAnswered("e9", { action: "decline" })).toBe("Declined. You typed: Use staging");
+-    expect(inserted).not.toHaveBeenCalled();
++    expect(aeTypedAnswered("e9", { action: "decline" }, "decline")).toBe(
++      "Declined. You typed: Use staging",
++    );
++  });
++
++  it("sends nothing when the server refuses the decline", async () => {
++    const submitApproval = vi.fn(async () => false);
++    useChatStore.setState({
++      conversationId: "s1",
++      blocks: block("e8", "pending"),
++      submitApproval,
++      enqueueFor,
++    });
++    await aeTypedDecline({ elicitationId: "e8", words: "Keep these" });
++    expect(enqueueFor).not.toHaveBeenCalled();
++    expect(aeTypedAnswered("e8", { action: "decline" }, "decline")).toBeNull();
+   });
+ 
+-  it("sends nothing and puts the words back in the message box when the decline is refused", async () => {
+-    // The store rolls a refused decline back to pending.
++  it("sends nothing when the decline is refused after the owner moved to another chat", async () => {
++    // The refusal lands while chat s2 is in view: the words must not go to s1 or s2.
+     const submitApproval = vi.fn(async () => {
+-      useChatStore.setState({ blocks: pending("pending") });
++      useChatStore.setState({ conversationId: "s2", blocks: [] });
++      return false;
+     });
+     useChatStore.setState({
+       conversationId: "s1",
+-      blocks: pending("pending"),
++      blocks: block("e7", "pending"),
+       submitApproval,
+       enqueueFor,
+     });
+-    await aeTypedDecline({ elicitationId: "e9", toolName: "mcp:github", words: "Keep these" });
++    await aeTypedDecline({ elicitationId: "e7", words: "Keep these" });
+     expect(enqueueFor).not.toHaveBeenCalled();
+-    expect(inserted).toHaveBeenCalledExactlyOnceWith("Keep these");
+-    expect(aeTypedAnswered("e9", { action: "decline" })).toBeNull();
+   });
+ 
+-  it("does nothing with no chat open", async () => {
+-    const submitApproval = vi.fn();
+-    useChatStore.setState({ conversationId: null, submitApproval, enqueueFor });
+-    await aeTypedDecline({ elicitationId: "e9", words: "x" });
++  it("queues for the asking chat when the decline lands after the owner moved on", async () => {
++    const submitApproval = vi.fn(async () => {
++      useChatStore.setState({ conversationId: "s2", blocks: [] });
++      return true;
++    });
++    useChatStore.setState({
++      conversationId: "s1",
++      blocks: block("e6", "pending"),
++      submitApproval,
++      enqueueFor,
++    });
++    await aeTypedDecline({ elicitationId: "e6", words: "Use staging" });
++    expect(enqueueFor).toHaveBeenCalledExactlyOnceWith(
++      "s1",
++      "Typed answer to your pop-up, which I declined: Use staging",
++    );
++  });
++
++  it("does nothing for a helper's pop-up, an unknown pop-up, or with no chat open", async () => {
++    const submitApproval = vi.fn(async () => true);
++    useChatStore.setState({
++      conversationId: "lead",
++      blocks: block("e5", "pending", "child"),
++      submitApproval,
++      enqueueFor,
++    });
++    await aeTypedDecline({ elicitationId: "e5", words: "x" });
++    await aeTypedDecline({ elicitationId: "missing", words: "x" });
++    useChatStore.setState({ conversationId: null });
++    await aeTypedDecline({ elicitationId: "e5", words: "x" });
+     expect(submitApproval).not.toHaveBeenCalled();
+     expect(enqueueFor).not.toHaveBeenCalled();
+   });
+diff --git a/web/src/lib/aeTypedAnswer.ts b/web/src/lib/aeTypedAnswer.ts
+index 1453d04f3634dc48269783d34bdd05f596bb170b..45a8c10b0b718c1f88135aa4359f08c21725e13a 100644
+--- a/web/src/lib/aeTypedAnswer.ts
++++ b/web/src/lib/aeTypedAnswer.ts
+@@ -1,16 +1,8 @@
+-// AE: the owner's own words on a choice pop-up (omnigent-ae, 2026-12-21).
+-//
+-// A pop-up that offers answer tiles also takes a typed answer. There are two kinds:
+-//   - "answer": the asking tool declared the typed field beside its one choice (ask_user
+-//     does), so the words go back in that field and the tool gets them as its answer.
+-//   - "decline": the form takes only its listed values (another tool's yes or no), so the
+-//     words can never be one of them. The pop-up is declined and the words go to the chat as
+-//     the owner's next message. Typing never accepts anything.
+-//
+-// Kept out of the component files (the thin-fork rule): the card and the tiles share it.
++// AE: the owner's own words on a choice pop-up. Kept out of the component files (the
++// thin-fork rule): the card and the tiles share it.
+ 
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+-import { aeComposerInsert } from "@/lib/aeComposerInsert";
++import type { ElicitationBlock } from "@/lib/blocks";
+ import { useChatStore } from "@/store/chatStore";
+ 
+ /** The property a tool declares beside its one choice to take typed words (mcp.py TYPED_FIELD). */
+@@ -19,12 +11,18 @@ export const AE_TYPED_FIELD = "typed_answer";
+ /** The most characters a typed answer may have; the server cuts at the same count. */
+ export const AE_TYPED_MAX = 2000;
+ 
++/**
++ * Where typed words go. "answer": the tool declared the typed field, so it gets the words
++ * as its answer. "decline": the form takes only its listed values, so the pop-up is declined
++ * and the words become the chat's next message. Typing never accepts anything.
++ */
+ export type AeTypedMode = "answer" | "decline";
+ 
+-/** What the tiles need to draw the reply box: which kind, and where the words go. */
++/** What the tiles need to draw the reply box: which kind, where the words go, and a kept draft. */
+ export interface AeTypedSend {
+   mode: AeTypedMode;
+   onSend: (words: string) => void;
++  draft?: string;
+ }
+ 
+ /** Whether a schema property is the typed field: optional plain text with no listed values. */
+@@ -41,30 +39,38 @@ export function aeTypedWords(raw: string): string {
+   return Array.from(raw.trim()).slice(0, AE_TYPED_MAX).join("");
+ }
+ 
+-const SERVER = /^mcp:([\w.-]{1,64})$/;
+-
+ /**
+- * The chat message that carries typed words after their pop-up was declined. It names the
+- * asking server and never repeats the pop-up's own text: that text comes from a tool, and a
+- * chat message speaks with the owner's voice.
++ * The chat message that carries typed words after their pop-up was declined. It holds the
++ * owner's words only: the pop-up's text and its server's name come from a tool.
+  */
+-export function aeTypedLine(toolName: string | null | undefined, words: string): string {
+-  const server = SERVER.exec(toolName ?? "")?.[1];
+-  const from = server ? `the ${server} pop-up` : "your pop-up";
+-  return `Typed answer to ${from}, which I declined: ${words}`;
++export function aeTypedLine(words: string): string {
++  return `Typed answer to your pop-up, which I declined: ${words}`;
++}
++
++const KEPT = 50;
++
++/** Keep `value` under `key`, dropping the oldest entry past the cap. */
++function keep(map: Map<string, string>, key: string, value: string): void {
++  map.delete(key);
++  map.set(key, value);
++  const oldest = map.size > KEPT ? map.keys().next().value : undefined;
++  if (oldest !== undefined) map.delete(oldest);
+ }
+ 
+-// Words that went to the chat after a decline, by pop-up id. The server keeps no content on a
+-// decline, so the folded line can say what was typed only while this page lives.
++// Words sent from a pop-up, by pop-up id: a refused answer shows them in the reply box again.
++const drafts = new Map<string, string>();
++// Words that went to the chat after a decline. The server keeps no content on a decline, so
++// the folded line can say what was typed only while this page lives.
+ const declinedWords = new Map<string, string>();
+ 
+ /** What the folded line of an answered pop-up says about typed words, or null when none. */
+ export function aeTypedAnswered(
+   elicitationId: string,
+   response: { action?: string; content?: Record<string, unknown> | null } | null | undefined,
++  mode: AeTypedMode | undefined,
+ ): string | null {
+   if (!response) return null;
+-  const typed = response.content?.[AE_TYPED_FIELD];
++  const typed = mode === "answer" ? response.content?.[AE_TYPED_FIELD] : undefined;
+   if (response.action === "accept" && typeof typed === "string" && typed.trim()) {
+     return `You typed: ${typed.trim()}`;
+   }
+@@ -72,49 +78,72 @@ export function aeTypedAnswered(
+   return words ? `Declined. You typed: ${words}` : null;
+ }
+ 
++type ChatBlocks = Pick<ReturnType<typeof useChatStore.getState>, "blocks" | "conversationId">;
++
++/** Whether the pop-up belongs to the chat in view, and not to a helper whose prompt it shows. */
++function aeTypedOwn(state: ChatBlocks, elicitationId: string): boolean {
++  const block = state.blocks.find(
++    (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
++  );
++  if (!block || state.conversationId === null) return false;
++  return !block.targetSessionId || block.targetSessionId === state.conversationId;
++}
++
++/** Hook form of the own-chat check, for the card. */
++export function useAeTypedOwnChat(elicitationId: string): boolean {
++  return useChatStore((s) => aeTypedOwn(s, elicitationId));
++}
++
+ /**
+- * Decline a pop-up in the main transcript and hand the owner's words to that chat as a message.
+- * The decline goes first: when the server refuses it the card is pending again, nothing is
+- * sent, and the words go back in the message box.
++ * Decline the chat's own pop-up, then hand the owner's words to that chat as a message. The
++ * words are queued only once the server took the decline; a refused one sends nothing.
+  */
+ export async function aeTypedDecline(opts: {
+   elicitationId: string;
+-  toolName?: string | null;
+   words: string;
+ }): Promise<void> {
+-  const { elicitationId, toolName, words } = opts;
++  const { elicitationId, words } = opts;
+   const store = useChatStore.getState();
+   const sessionId = store.conversationId;
+-  if (!sessionId) return;
+-  declinedWords.set(elicitationId, words);
+-  await store.submitApproval(elicitationId, "decline", undefined, withApprovalSource("card"));
+-  const now = useChatStore.getState();
+-  // A refused decline rolls the card back to pending; a chat no longer in view cannot be read.
+-  const refused =
+-    now.conversationId === sessionId &&
+-    now.blocks.some(
+-      (b) =>
+-        b.type === "elicitation" && b.elicitationId === elicitationId && b.status === "pending",
+-    );
+-  if (refused) {
++  if (sessionId === null || !aeTypedOwn(store, elicitationId)) return;
++  keep(declinedWords, elicitationId, words);
++  const taken = await store.submitApproval(
++    elicitationId,
++    "decline",
++    undefined,
++    withApprovalSource("card"),
++  );
++  if (!taken) {
++    // The card is pending again, in whichever chat it lives; its reply box shows the draft.
+     declinedWords.delete(elicitationId);
+-    aeComposerInsert(words);
+     return;
+   }
+-  now.enqueueFor(sessionId, aeTypedLine(toolName, words));
++  drafts.delete(elicitationId);
++  useChatStore.getState().enqueueFor(sessionId, aeTypedLine(words));
+ }
+ 
+ /**
+  * The reply box a choice pop-up gets, or undefined for none. An "answer" pop-up takes typed
+- * words on every surface. A "decline" pop-up takes them only in its own chat's main
+- * transcript: the words become that chat's next message, and the inbox, a side chat and a
+- * helper's mirrored pop-up cannot queue one for it.
++ * words on every surface; a "decline" pop-up only in its own chat's main transcript, since
++ * no other surface can queue a message for the asking chat.
+  */
+ export function aeTypedFor(
+   mode: AeTypedMode | undefined,
+-  opts: { inOwnChat: boolean; answer: (words: string) => void; decline: (words: string) => void },
++  opts: {
++    elicitationId: string;
++    inOwnChat: boolean;
++    answer: (words: string) => void;
++    decline: (words: string) => void;
++  },
+ ): AeTypedSend | undefined {
+-  if (mode === "answer") return { mode, onSend: opts.answer };
+-  if (mode === "decline" && opts.inOwnChat) return { mode, onSend: opts.decline };
+-  return undefined;
++  if (mode === undefined || (mode === "decline" && !opts.inOwnChat)) return undefined;
++  const send = mode === "answer" ? opts.answer : opts.decline;
++  return {
++    mode,
++    draft: drafts.get(opts.elicitationId),
++    onSend: (words) => {
++      keep(drafts, opts.elicitationId, words);
++      send(words);
++    },
++  };
+ }
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index ff84eaea29810de664184a634d4b47adc1aa7ec8..d2f7549d09c9dfd647cf3cab1ad7599b1a5e44f9 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -9595,6 +9595,21 @@ describe("chatStore — submitApproval", () => {
+     }
+   });
+ 
++  it("answers true once the server took the verdict, false otherwise", async () => {
++    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_ok")] });
++    expect(await useChatStore.getState().submitApproval("elic_ok", "decline")).toBe(true);
++
++    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_no")] });
++    fetchMock.mockImplementationOnce(async () => new Response("{}", { status: 500 }));
++    expect(await useChatStore.getState().submitApproval("elic_no", "decline")).toBe(false);
++    // The refused card is pending again.
++    const block = useChatStore.getState().blocks[0];
++    expect(block?.type === "elicitation" && block.status).toBe("pending");
++
++    useChatStore.setState({ conversationId: null });
++    expect(await useChatStore.getState().submitApproval("elic_ok", "decline")).toBe(false);
++  });
++
+   it("preserves Codex MCP persistence metadata in the resolve payload", async () => {
+     useChatStore.setState({
+       conversationId: "conv_abc",
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 1341d4f4c1c7b9c7cb5f98821d7dee604d300210..b56bb3a35644e872bf34fda440913b774a623aec 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -1295,7 +1295,8 @@ export interface ChatActions {
+     // the active conversation; a side-chat approval card passes its child id so
+     // the verdict resolves the CHILD's elicitation, not the main conversation's.
+     conversationId?: string,
+-  ) => Promise<void>;
++    // AE: true once the server took the verdict; false when it was refused and rolled back.
++  ) => Promise<boolean>;
+   /**
+    * Set the active session's effort. ``null`` clears the override.
+    */
+@@ -3153,7 +3154,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     // in the CHILD's entry, so reading/writing the active conversation's blocks
+     // would answer the wrong session and leave the child blocked.
+     const sessionId = conversationId ?? get().conversationId;
+-    if (!sessionId) return;
++    if (!sessionId) return false;
+     const scopedState = conversationId ? (setterForState(conversationId) ?? get()) : get();
+     const write = setterFor(sessionId);
+     const targetSessionId =
+@@ -3195,6 +3196,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         ...(content === undefined ? {} : { content }),
+         ...(meta === undefined ? {} : { _meta: meta }),
+       });
++      return true;
+     } catch {
+       // Roll back to pending so the user can retry. Surfacing the
+       // error is a future affordance — for now, the buttons
+@@ -3212,6 +3214,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         ),
+       }));
+     }
++    return false;
+   },
+ 
+   flashUserMessage: (itemId) => {

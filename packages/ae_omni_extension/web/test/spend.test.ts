@@ -16,9 +16,7 @@ import {
   COST_NOTE,
   deactivatePresets,
   footnote,
-  pillText,
   presetsSection,
-  TAB_KEY,
   TOKENS_NOTE,
 } from "../src/presets";
 import { activateFamilyCost } from "../src/familyCost";
@@ -122,10 +120,6 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
   return node;
 }
 
-const tabs = (node: HTMLElement) => [...node.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-const panels = (node: HTMLElement) => [...node.querySelectorAll<HTMLElement>('[role="tabpanel"]')];
-const key = (target: HTMLElement, name: string) =>
-  target.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
 
 beforeEach(() => {
   document.body.replaceChildren();
@@ -148,85 +142,28 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("the tab bar", () => {
-  it("follows the ARIA tabs pattern", async () => {
+describe("the two lists", () => {
+  const button = (node: HTMLElement, part: string) => node.querySelector<HTMLButtonElement>(`[data-part="${part}"]`)!;
+  const panel = (node: HTMLElement, part: string) => node.querySelector<HTMLElement>(`.spend-panel-${part}`)!;
+
+  it("start closed, open under the band one at a time, and close on a second press", async () => {
     const node = await mount(stub().context);
-    const list = node.querySelector('[role="tablist"]')!;
-    expect(list.getAttribute("aria-label")).toBe("Spend");
-    const [presets, families] = tabs(node);
-    expect(tabs(node).map((t) => t.querySelector(".spend-tab-label")?.textContent)).toEqual([
-      "Presets",
-      "Families",
-    ]);
-    expect(presets!.getAttribute("aria-selected")).toBe("true");
-    expect(families!.getAttribute("aria-selected")).toBe("false");
-    // Roving tabindex: only the chosen tab is in the tab order.
-    expect(presets!.tabIndex).toBe(0);
-    expect(families!.tabIndex).toBe(-1);
-    const [first, second] = panels(node);
-    expect(presets!.getAttribute("aria-controls")).toBe(first!.id);
-    expect(families!.getAttribute("aria-controls")).toBe(second!.id);
-    expect(first!.getAttribute("aria-labelledby")).toBe(presets!.id);
-    expect(second!.getAttribute("aria-labelledby")).toBe(families!.id);
-    expect(first!.hidden).toBe(false);
-    expect(second!.hidden).toBe(true);
-    // A panel takes focus even when nothing in it can.
-    expect(first!.getAttribute("tabindex")).toBe("0");
-    expect(second!.getAttribute("tabindex")).toBe("0");
-  });
-
-  it("switches on click and remembers the tab", async () => {
-    const node = await mount(stub().context);
-    tabs(node)[1]!.click();
-    expect(tabs(node)[1]!.getAttribute("aria-selected")).toBe("true");
-    expect(panels(node)[0]!.hidden).toBe(true);
-    expect(panels(node)[1]!.hidden).toBe(false);
-    expect(window.localStorage.getItem(TAB_KEY)).toBe("families");
-    expect(presetsSection().querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain(
-      "Families",
-    );
-  });
-
-  it("moves with Left, Right, Home and End, wrapping at the ends", async () => {
-    const node = await mount(stub().context);
-    const [presets, families] = tabs(node);
-    presets!.focus();
-    key(presets!, "ArrowRight");
-    expect(document.activeElement).toBe(families);
-    expect(families!.getAttribute("aria-selected")).toBe("true");
-    expect(panels(node)[1]!.hidden).toBe(false);
-    key(families!, "ArrowRight");
-    expect(document.activeElement).toBe(presets);
-    key(presets!, "ArrowLeft");
-    expect(document.activeElement).toBe(families);
-    key(families!, "Home");
-    expect(document.activeElement).toBe(presets);
-    key(presets!, "End");
-    expect(document.activeElement).toBe(families);
-    expect(window.localStorage.getItem(TAB_KEY)).toBe("families");
-  });
-});
-
-describe("the warning pill", () => {
-  it("tells the Presets tab how many families are over today", async () => {
-    const node = await mount(stub(2).context);
-    const pill = node.querySelector<HTMLElement>(".spend-tab-pill")!;
-    expect(pill.hidden).toBe(false);
-    expect(pill.textContent).toBe("2 over today");
-    expect(pill.closest('[role="tab"]')).toBe(tabs(node)[1]);
-    expect(pillText(0)).toBe("");
-  });
-
-  it("stays hidden when no family is over", async () => {
-    const node = await mount(stub(0).context);
-    expect(node.querySelector<HTMLElement>(".spend-tab-pill")!.hidden).toBe(true);
+    const more = node.querySelector<HTMLElement>(".sp-more")!;
+    expect(more.hidden).toBe(true);
+    button(node, "families").click();
+    expect(more.hidden).toBe(false);
+    expect([panel(node, "families").hidden, panel(node, "presets").hidden]).toEqual([false, true]);
+    button(node, "presets").click();
+    expect([panel(node, "families").hidden, panel(node, "presets").hidden]).toEqual([true, false]);
+    expect(button(node, "families").getAttribute("aria-expanded")).toBe("false");
+    button(node, "presets").click();
+    expect(more.hidden).toBe(true);
   });
 });
 
 describe("a deactivated page", () => {
-  it("leaves no pill or footnote behind for the next one", async () => {
-    const first = await mount(stub(2).context);
-    expect(first.querySelector<HTMLElement>(".spend-tab-pill")!.hidden).toBe(false);
+  it("leaves no footnote behind for the next one", async () => {
+    await mount(stub(2).context);
     deactivatePresets();
     deactivateFamilyCost();
     expect(notesText()).toBe("");
@@ -238,7 +175,6 @@ describe("a deactivated page", () => {
     const again = presetsSection();
     root.appendChild(again);
     activatePresets({ view: "fabric", server: { request: () => new Promise(() => {}) } } as never, again);
-    expect(again.querySelector<HTMLElement>(".spend-tab-pill")!.hidden).toBe(true);
     expect(again.querySelector(".spend-info [data-hint]")).toBeNull();
   });
 });
@@ -254,7 +190,7 @@ describe("the one window", () => {
     ]);
     expect(node.querySelectorAll('[aria-label="Window"]')).toHaveLength(1);
     const seven = [...node.querySelectorAll<HTMLButtonElement>(".presets-seg")].find(
-      (b) => b.textContent === "7 d",
+      (b) => b.textContent === "7 days",
     );
     seven!.click();
     await flush();

@@ -10,6 +10,8 @@
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { describeError, markSocialPosted, type SocialSlot, type SocialView } from "./api";
 import { button, el, notice, replaceChildren } from "./dom";
+import { maybeDone, RequestTimeout, withTimeout } from "./requestTimeout";
+import { isBusy, once } from "./social/postLock";
 import { siteName } from "./socialWords";
 
 /** A return later than this after the tap asks nothing. */
@@ -66,10 +68,12 @@ export function showNow(slotId: string, armed: number): void {
   notify();
 }
 
-/** Forget a tap (the host refused the link, so nothing was opened); drops its banner too. */
-export function forgetPost(slotId: string, at: number): void {
-  pending = pending.filter((p) => !(p.slotId === slotId && p.at === at));
-  if (active && active.slotId === slotId && active.at === at) {
+/** Forget a tap (the host refused the link, so nothing was opened), or without *at* every tap on the post (it is
+ *  marked posted); drops the banner too. */
+export function forgetPost(slotId: string, at?: number): void {
+  const same = (p: Pending) => p.slotId === slotId && (at === undefined || p.at === at);
+  pending = pending.filter((p) => !same(p));
+  if (active && same(active)) {
     active = null;
     notify();
   }
@@ -90,7 +94,7 @@ export function noteReturn(now: number): boolean {
 }
 
 /** The banner to show for *view*, or null; a post that is no longer planned drops it. */
-export function activeBanner(view: SocialView | null): { slotId: string; platform: SocialSlot["platform"] } | null {
+export function activeBanner(view: SocialView | null): { slotId: string; platform: SocialSlot["platform"]; at: number } | null {
   if (!active || !view) return null;
   const slot = view.slots.find((s) => s.id === active?.slotId);
   if (!slot || slot.state !== "planned") {
@@ -114,8 +118,9 @@ export interface BannerOptions {
   title: string;
   /** Read the card again after the post was marked. */
   refresh: () => Promise<void>;
-  /** Runs after the post was marked and the card was read again. */
-  posted?: () => void;
+  /** The post is open on this surface: its own Posted action, which saves the text first and opens the next late
+   *  post. null: it is not open. */
+  open?: () => Promise<void> | null;
 }
 
 /** The banner: the question, "Yes, mark posted" and "Not yet". */
@@ -126,15 +131,18 @@ export function bannerNode(options: BannerOptions): HTMLElement {
     title: "Mark this post as posted, without a link",
     onClick: async () => {
       replaceChildren(status, []);
-      try {
-        await markSocialPosted(options.context, options.slotId);
-      } catch (error) {
-        replaceChildren(status, [notice(`Could not mark it posted (${describeError(error)}). Nothing changed; try again.`, "error")]);
-        return;
-      }
-      dismissBanner();
-      await options.refresh();
-      options.posted?.();
+      await (options.open?.() ??
+        once(options.slotId, async () => {
+          try {
+            await withTimeout(markSocialPosted(options.context, options.slotId));
+          } catch (error) {
+            const words = error instanceof RequestTimeout ? maybeDone("mark it posted") : `Could not mark it posted (${describeError(error)}). Nothing changed; try again.`;
+            replaceChildren(status, [notice(words, "error")]);
+            return;
+          }
+          dismissBanner();
+          await withTimeout(options.refresh()).catch(() => undefined); // it is posted, also when the card cannot be read now
+        }));
     },
   });
   const no = button("Not yet", { title: "Ask no more about this tap", onClick: () => dismissBanner() });
@@ -146,4 +154,21 @@ export function bannerNode(options: BannerOptions): HTMLElement {
     el("div", { class: "sv-banner-row" }, yes, no),
     status,
   );
+}
+
+/**
+ * One surface's banner, kept while it asks about the same tap (*at*) on the same post, so a new question starts
+ * without the last one's line: a redraw gets the same node, so the line a failed or
+ * unanswered "Yes, mark posted" writes stays, whenever it comes. null forgets it (nothing is asked any more).
+ */
+export function bannerKeeper(): (options: (BannerOptions & { at: number }) | null) => HTMLElement | null {
+  let kept: { slotId: string; at: number; node: HTMLElement } | null = null;
+  return (options) => {
+    if (!options) kept = null;
+    // While its "Yes, mark posted" is still out the node stays, with the new tap's time: a second press on a new
+    // node would be dropped, and the first one's failure would be written on a node nobody sees.
+    else if (kept?.slotId === options.slotId && isBusy(options.slotId)) kept.at = options.at;
+    else if (kept?.slotId !== options.slotId || kept.at !== options.at) kept = { slotId: options.slotId, at: options.at, node: bannerNode(options) };
+    return kept?.node ?? null;
+  };
 }

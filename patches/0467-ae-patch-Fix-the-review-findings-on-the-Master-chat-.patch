@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:57:11 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the Master chat
+ settings card
+
+The two columns now follow the card's own width, so a narrow desktop window with the sidebar open no longer clips the select. A stored time that is not on the list shows as one extra checked option after Off. The time list is private to the component.
+---
+ .../settings/AeMasterChatSettings.test.tsx    |  41 +++++--
+ .../pages/settings/AeMasterChatSettings.tsx   | 115 +++++++++---------
+ 2 files changed, 93 insertions(+), 63 deletions(-)
+
+diff --git a/web/src/pages/settings/AeMasterChatSettings.test.tsx b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+index 9cc56b7cf1ba3831c8fcced9b13ac74332b0a7ea..0561a479c6190c5588cfd5523c916fc9878b3149 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.test.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+@@ -9,7 +9,7 @@ import { showToast } from "@/components/ui/toast";
+ import { aeRolesDoc } from "@/lib/aeRoles";
+ import { AE_HINT_MAX, AE_SETTING_HINTS } from "@/lib/aeSettingHints";
+ import { authenticatedFetch } from "@/lib/identity";
+-import { AE_BRIEF_TIMES, AeMasterChatSettings } from "./AeMasterChatSettings";
++import { AeMasterChatSettings } from "./AeMasterChatSettings";
+ 
+ const STATE = {
+   revision: 3,
+@@ -120,15 +120,42 @@ describe("AeMasterChatSettings", () => {
+   });
+ 
+   it("lists Off, then every quarter hour from 05:00 to 21:45 and nothing else", async () => {
+-    expect(AE_BRIEF_TIMES[0]).toBe("05:00");
+-    expect(AE_BRIEF_TIMES.at(-1)).toBe("21:45");
+-    expect(AE_BRIEF_TIMES).toHaveLength(68);
+-    for (const time of AE_BRIEF_TIMES) expect(time).toMatch(/^(0[5-9]|1\d|2[01]):(00|15|30|45)$/);
+     vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
+     mount();
+     openSelect(await ready());
+-    const options = (await screen.findAllByRole("option")).map((o) => o.textContent);
+-    expect(options).toEqual(["Off", ...AE_BRIEF_TIMES]);
++    const options = (await screen.findAllByRole("option")).map((o) => o.textContent ?? "");
++    expect(options[0]).toBe("Off");
++    expect(options[1]).toBe("05:00");
++    expect(options.at(-1)).toBe("21:45");
++    expect(options).toHaveLength(69);
++    for (const time of options.slice(1)) expect(time).toMatch(/^(0[5-9]|1\d|2[01]):(00|15|30|45)$/);
++  });
++
++  it("shows a stored time that is off the list as one extra checked option after Off", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_brief_at: "04:00" }),
++    );
++    mount();
++    const select = await ready();
++    expect(select.textContent).toBe("04:00");
++    openSelect(select);
++    const options = await screen.findAllByRole("option");
++    expect(options.map((o) => o.textContent).slice(0, 3)).toEqual(["Off", "04:00", "05:00"]);
++    expect(options.at(-1)!.textContent).toBe("21:45");
++    expect(options).toHaveLength(70);
++    expect(options.filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(1);
++    expect(options[1]).toHaveAttribute("aria-selected", "true");
++  });
++
++  it("does not send the stored off-list time when the switch is flipped", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_brief_at: "04:00" }),
++    );
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0]).toMatchObject({ master_brief_at: "04:00", master_alerts: false });
+   });
+ 
+   it("saves a picked time as master_brief_at", async () => {
+diff --git a/web/src/pages/settings/AeMasterChatSettings.tsx b/web/src/pages/settings/AeMasterChatSettings.tsx
+index 2a302e942b442287e7e3616816ec5b1c49413874..5cb98edf0822e3c15c838b289103bc28d1968d7e 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.tsx
+@@ -26,7 +26,7 @@ const DEFAULT_BRIEF_AT = "08:00";
+ const HASH = "#master-chat";
+ 
+ /** Every quarter hour from 05:00 to 21:45, the window the server accepts. */
+-export const AE_BRIEF_TIMES: string[] = Array.from({ length: (22 - 5) * 4 }, (_, i) => {
++const BRIEF_TIMES: string[] = Array.from({ length: (22 - 5) * 4 }, (_, i) => {
+   const minutes = 5 * 60 + i * 15;
+   const pad = (n: number) => String(n).padStart(2, "0");
+   return `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+@@ -73,63 +73,66 @@ function Card() {
+ 
+   const briefAt = state?.master_brief_at ?? DEFAULT_BRIEF_AT;
+   return (
+-    <div
+-      ref={card}
+-      id="master-chat"
+-      className="grid grid-cols-1 divide-y divide-border sm:grid-cols-2 sm:divide-x sm:divide-y-0"
+-      data-testid="ae-master-chat"
+-    >
+-      <div className={CELL} data-testid="ae-master-brief">
+-        <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+-        <span id={briefLabel} className="text-ui font-medium">
+-          {AE_SETTING_HINTS["master.brief"].label}
+-        </span>
+-        <AeHint id="master.brief" />
+-        <span className="flex-1" />
+-        <Select
+-          value={briefAt}
+-          disabled={!loaded || saving}
+-          onValueChange={(next) => void write({ master_brief_at: next })}
+-          componentId="settings.general.master_brief_at"
+-          valueHasNoPii
+-        >
+-          <SelectTrigger
+-            ref={trigger}
+-            size="sm"
+-            aria-labelledby={briefLabel}
+-            data-testid="ae-master-brief-select"
+-            className="shrink-0"
++    // Two columns only when the card itself is wide enough for both cells on one line: from a
++    // 768 px window up the settings sit beside the sidebar, so the viewport width says little.
++    <div ref={card} id="master-chat" className="@container" data-testid="ae-master-chat">
++      <div className="grid grid-cols-1 divide-y divide-border @min-[640px]:grid-cols-2 @min-[640px]:divide-x @min-[640px]:divide-y-0">
++        <div className={CELL} data-testid="ae-master-brief">
++          <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++          <span id={briefLabel} className="text-ui font-medium">
++            {AE_SETTING_HINTS["master.brief"].label}
++          </span>
++          <AeHint id="master.brief" />
++          <span className="flex-1" />
++          <Select
++            value={briefAt}
++            disabled={!loaded || saving}
++            onValueChange={(next) => void write({ master_brief_at: next })}
++            componentId="settings.general.master_brief_at"
++            valueHasNoPii
+           >
+-            <SelectValue>{briefAt === "off" ? "Off" : briefAt}</SelectValue>
+-          </SelectTrigger>
+-          <SelectContent>
+-            <SelectItem value="off" data-testid="ae-master-brief-off">
+-              Off
+-            </SelectItem>
+-            {AE_BRIEF_TIMES.map((time) => (
+-              <SelectItem key={time} value={time}>
+-                {time}
++            <SelectTrigger
++              ref={trigger}
++              size="sm"
++              aria-labelledby={briefLabel}
++              data-testid="ae-master-brief-select"
++              className="shrink-0"
++            >
++              <SelectValue>{briefAt === "off" ? "Off" : briefAt}</SelectValue>
++            </SelectTrigger>
++            <SelectContent>
++              <SelectItem value="off" data-testid="ae-master-brief-off">
++                Off
+               </SelectItem>
+-            ))}
+-          </SelectContent>
+-        </Select>
+-      </div>
+-      <div className={CELL} data-testid="ae-master-alerts">
+-        <BellIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+-        <span id={alertsLabel} className="text-ui font-medium">
+-          {AE_SETTING_HINTS["master.alerts"].label}
+-        </span>
+-        <AeHint id="master.alerts" />
+-        <span className="flex-1" />
+-        <Switch
+-          aria-labelledby={alertsLabel}
+-          checked={state?.master_alerts !== false}
+-          disabled={!loaded || saving}
+-          onCheckedChange={(next) => void write({ master_alerts: next })}
+-          data-testid="ae-master-alerts-toggle"
+-          className="shrink-0"
+-          componentId="settings.general.master_alerts"
+-        />
++              {/* The server accepts any quarter hour up to 21:45, so a stored 04:00 stays pickable. */}
++              {briefAt !== "off" && !BRIEF_TIMES.includes(briefAt) && (
++                <SelectItem value={briefAt}>{briefAt}</SelectItem>
++              )}
++              {BRIEF_TIMES.map((time) => (
++                <SelectItem key={time} value={time}>
++                  {time}
++                </SelectItem>
++              ))}
++            </SelectContent>
++          </Select>
++        </div>
++        <div className={CELL} data-testid="ae-master-alerts">
++          <BellIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++          <span id={alertsLabel} className="text-ui font-medium">
++            {AE_SETTING_HINTS["master.alerts"].label}
++          </span>
++          <AeHint id="master.alerts" />
++          <span className="flex-1" />
++          <Switch
++            aria-labelledby={alertsLabel}
++            checked={state?.master_alerts !== false}
++            disabled={!loaded || saving}
++            onCheckedChange={(next) => void write({ master_alerts: next })}
++            data-testid="ae-master-alerts-toggle"
++            className="shrink-0"
++            componentId="settings.general.master_alerts"
++          />
++        </div>
+       </div>
+     </div>
+   );

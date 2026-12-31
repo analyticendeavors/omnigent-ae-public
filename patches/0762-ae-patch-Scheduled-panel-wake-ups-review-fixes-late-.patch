@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:35:54 -0800
+Subject: [PATCH] [ae-patch] Scheduled panel wake-ups: review fixes (late
+ cancel, posting poll, query key)
+
+---
+ .../aeRail/AeRailScheduled.test.tsx           | 45 ++++++++++++++++++-
+ web/src/components/aeRail/AeRailScheduled.tsx | 38 ++++++++++++----
+ web/src/lib/aeWakeups.ts                      |  5 ++-
+ 3 files changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/web/src/components/aeRail/AeRailScheduled.test.tsx b/web/src/components/aeRail/AeRailScheduled.test.tsx
+index be3c0725a4a4fd9b63037119283808473025169d..c7ec682e77466b3c171b35606016dbd9fea65adf 100644
+--- a/web/src/components/aeRail/AeRailScheduled.test.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.test.tsx
+@@ -3,11 +3,12 @@
+ // empty and error states.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { ChildSessionInfo } from "@/hooks/useChildSessions";
+ import { useAeSessionRailStore } from "@/lib/aeSessionRail";
+ import { useChatStore } from "@/store/chatStore";
++import { AE_WAKEUPS_POLL_MS } from "@/lib/aeWakeups";
+ 
+ const mocks = vi.hoisted(() => ({
+   fetch: vi.fn(),
+@@ -119,6 +120,7 @@ beforeEach(() => {
+ 
+ afterEach(() => {
+   cleanup();
++  vi.useRealTimers();
+   mocks.fetch.mockReset();
+ });
+ 
+@@ -269,6 +271,47 @@ describe("AeRailScheduled", () => {
+     );
+   });
+ 
++  it("does not tell the owner to retry a cancel that came too late", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () =>
++      json(409, {
++        error: {
++          code: "conflict",
++          message: "It already fired, so there is nothing to cancel.",
++          state: "fired",
++        },
++      });
++    show();
++    fireEvent.click(await screen.findByRole("button", { name: /Cancel wake-up/ }));
++    const alert = await screen.findByRole("alert");
++    expect(alert).toHaveTextContent("Could not cancel it: It already fired");
++    expect(alert).not.toHaveTextContent("Try again");
++  });
++
++  it("does not tell the owner to retry a cancel the server does not know", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () => json(404, { error: { code: "not_found", message: "no wake-up w1" } });
++    show();
++    fireEvent.click(await screen.findByRole("button", { name: /Cancel wake-up/ }));
++    expect(await screen.findByRole("alert")).not.toHaveTextContent("Try again");
++  });
++
++  it("keeps polling while the only wake-up is being posted", async () => {
++    vi.useFakeTimers({ shouldAdvanceTime: true });
++    wakes = [wake({ state: "posting" })];
++    show();
++    const button = await screen.findByRole("button", { name: /Cancel wake-up/ });
++    expect(button).toBeDisabled();
++    const calls = () =>
++      mocks.fetch.mock.calls.filter(([url]) => String(url).endsWith("/wakeups")).length;
++    const before = calls();
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(AE_WAKEUPS_POLL_MS + 1000);
++    });
++    expect(calls()).toBeGreaterThan(before);
++    vi.useRealTimers();
++  });
++
+   it("shows why a wake-up did not fire", async () => {
+     wakes = [wake({ state: "failed", reason: "the chat was archived" })];
+     show();
+diff --git a/web/src/components/aeRail/AeRailScheduled.tsx b/web/src/components/aeRail/AeRailScheduled.tsx
+index ba12df1e0754c34d11c01a8927d54d5892d0b3fd..dafe11667bee1ee0a2ad6e0798d08998f17d1a31 100644
+--- a/web/src/components/aeRail/AeRailScheduled.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.tsx
+@@ -18,6 +18,7 @@ import {
+ import {
+   AE_WAKEUPS_POLL_MS,
+   AE_WAKEUP_CANCELLED_TEXT,
++  AE_WAKEUP_POSTING_TEXT,
+   type AeWakeup,
+   aeWakeupsKey,
+   cancelAeWakeup,
+@@ -26,6 +27,7 @@ import {
+ } from "@/lib/aeWakeups";
+ import { type AeRailSectionProps, useAeRailSectionActive } from "@/lib/aeSessionRail";
+ import { listScheduledTasks, type ScheduledTask } from "@/lib/scheduledTasksApi";
++import { ApiError } from "@/lib/sessionsApi";
+ import { splitAgentSections } from "@/shell/aeAgentsPaneModel";
+ import { AeRailSection } from "./AeRailSection";
+ import { useAeRailLoadedBlocks } from "./aeRailSessionData";
+@@ -52,7 +54,9 @@ export function AeRailScheduled({ sessionId }: AeRailSectionProps) {
+     staleTime: 10_000,
+     refetchOnWindowFocus: true,
+     refetchInterval: (q) =>
+-      q.state.data?.some((w) => w.state === "pending") ? AE_WAKEUPS_POLL_MS : false,
++      q.state.data?.some((w) => w.state === "pending" || w.state === "posting")
++        ? AE_WAKEUPS_POLL_MS
++        : false,
+   });
+   const wakes = wakeQuery.data ?? [];
+   const pendingWakes = wakes.filter((w) => w.state === "pending" || w.state === "posting");
+@@ -70,7 +74,10 @@ export function AeRailScheduled({ sessionId }: AeRailSectionProps) {
+         settledWakes={settledWakes}
+         wakeError={wakeQuery.error}
+         activeCount={activeCount}
+-        loading={query.isPending && query.fetchStatus !== "idle"}
++        loading={
++          (query.isPending && query.fetchStatus !== "idle") ||
++          (wakeQuery.isPending && wakeQuery.fetchStatus !== "idle")
++        }
+         error={query.error}
+       />
+     </AeRailSection>
+@@ -122,13 +129,13 @@ function AeScheduledBody({
+             <AeScheduleRow key={task.id} task={task} now={now} />
+           ))}
+           {pendingWakes.map((wake) => (
+-            <AeWakeupRow key={wake.id} wake={wake} now={now} />
++            <AeWakeupRow key={wake.id} wake={wake} sessionId={sessionId} now={now} />
+           ))}
+           {others.map((task) => (
+             <AeScheduleRow key={task.id} task={task} now={now} />
+           ))}
+           {settledWakes.map((wake) => (
+-            <AeWakeupRow key={wake.id} wake={wake} now={now} />
++            <AeWakeupRow key={wake.id} wake={wake} sessionId={sessionId} now={now} />
+           ))}
+         </>
+       )}
+@@ -203,7 +210,7 @@ function AeScheduleRow({ task, now }: { task: ScheduledTask; now: Date }) {
+   );
+ }
+ 
+-function AeWakeupRow({ wake, now }: { wake: AeWakeup; now: Date }) {
++function AeWakeupRow({ wake, sessionId, now }: { wake: AeWakeup; sessionId: string; now: Date }) {
+   const queryClient = useQueryClient();
+   const [error, setError] = useState<string | null>(null);
+   const [busy, setBusy] = useState(false);
+@@ -217,7 +224,9 @@ function AeWakeupRow({ wake, now }: { wake: AeWakeup; now: Date }) {
+   if (wake.state === "failed") {
+     return (
+       <div data-testid="ae-wakeup-row" className="py-1">
+-        <AeRailMuted>Did not fire: {wake.reason ?? "no reason was recorded"}.</AeRailMuted>
++        <AeRailMuted>
++          Did not fire: {(wake.reason ?? "no reason was recorded").replace(/\.$/, "")}.
++        </AeRailMuted>
+       </div>
+     );
+   }
+@@ -225,10 +234,21 @@ function AeWakeupRow({ wake, now }: { wake: AeWakeup; now: Date }) {
+     setError(null);
+     setBusy(true);
+     cancelAeWakeup(wake.id)
+-      .then(() => queryClient.invalidateQueries({ queryKey: aeWakeupsKey(wake.sessionId) }))
++      .then(() => queryClient.invalidateQueries({ queryKey: aeWakeupsKey(sessionId) }))
+       .catch((err: Error) => {
+-        setError(`Could not cancel it: ${err.message}. Try again; until then it will still fire.`);
+-        void queryClient.invalidateQueries({ queryKey: aeWakeupsKey(wake.sessionId) });
++        // A 404 or 409 is the server's final word (already fired, failed or gone), and the
++        // refetch below shows the row's real state; only a failed call may be retried.
++        const final =
++          err.message === AE_WAKEUP_POSTING_TEXT ||
++          (err instanceof ApiError && (err.status === 404 || err.status === 409));
++        setError(
++          err.message === AE_WAKEUP_POSTING_TEXT
++            ? err.message
++            : final
++              ? `Could not cancel it: ${err.message}`
++              : `Could not cancel it: ${err.message}. Try again; until then it will still fire.`,
++        );
++        void queryClient.invalidateQueries({ queryKey: aeWakeupsKey(sessionId) });
+       })
+       .finally(() => setBusy(false));
+   };
+diff --git a/web/src/lib/aeWakeups.ts b/web/src/lib/aeWakeups.ts
+index a8fed9f83269d6052de32ecfd9e5bb9c72e97481..1379787ac8699ae4aeadb5d9a5d6d3b6ec7d2494 100644
+--- a/web/src/lib/aeWakeups.ts
++++ b/web/src/lib/aeWakeups.ts
+@@ -65,7 +65,10 @@ export async function cancelAeWakeup(id: string): Promise<void> {
+   if (res.ok) return;
+   if (res.status === 409) {
+     // The server answers {"error": {"code", "message", "state"}} (omnigent-ae router _error).
+-    const body = (await res.json().catch(() => ({}))) as { error?: { state?: unknown } };
++    const body = (await res
++      .clone()
++      .json()
++      .catch(() => ({}))) as { error?: { state?: unknown } };
+     if (body.error?.state === "posting") throw new Error(AE_WAKEUP_POSTING_TEXT);
+   }
+   throw await apiErrorFromResponse(res);

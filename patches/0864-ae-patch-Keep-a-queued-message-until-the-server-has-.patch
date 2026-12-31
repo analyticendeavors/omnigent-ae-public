@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:19:26 -0800
+Subject: [PATCH] [ae-patch] Keep a queued message until the server has it
+
+A queued message left the page's stored queue before its send. A reload in
+between lost it, and a policy refusal in a chat out of view dropped it
+without a word. It now stays stored until the server answered. After a
+reload it waits for Retry, since the server may have it, and a refused one
+goes back to its queue with a notice.
+---
+ web/src/lib/aeQueuePersist.test.ts | 86 ++++++++++++++++++++++++++++++
+ web/src/lib/aeQueuePersist.ts      | 28 +++++++++-
+ web/src/lib/aeQueueSending.ts      | 38 +++++++++++++
+ web/src/store/chatStore.test.ts    | 58 ++++++++++++++++++++
+ web/src/store/chatStore.ts         | 61 ++++++++++++++-------
+ 5 files changed, 252 insertions(+), 19 deletions(-)
+ create mode 100644 web/src/lib/aeQueueSending.ts
+
+diff --git a/web/src/lib/aeQueuePersist.test.ts b/web/src/lib/aeQueuePersist.test.ts
+index fcf00184f3f2f2a2408c7ef49c9a28f93e6dccf6..eb10a3bedd5a8ad88914f824c6c0d787e916d0be 100644
+--- a/web/src/lib/aeQueuePersist.test.ts
++++ b/web/src/lib/aeQueuePersist.test.ts
+@@ -117,6 +117,11 @@ function seed(entries: unknown[], extra: Record<string, unknown> = {}) {
+   sessionStorage.setItem(AE_QUEUE_STORAGE_KEY, JSON.stringify({ v: 1, entries, ...extra }));
+ }
+ 
++const tick = () =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, 0);
++  });
++
+ const queue = (): QueuedMessage[] => useChatStore.getState().queuedMessages;
+ 
+ async function install() {
+@@ -451,10 +456,91 @@ describe("restore", () => {
+       expect.objectContaining({ stableId: "sid_a", pinnedConversationId: CONV }),
+     );
+     expect(queue()).toEqual([]);
++    await tick();
+     expect(sessionStorage.getItem(AE_QUEUE_STORAGE_KEY)).toBeNull();
+   });
+ });
+ 
++describe("a note being sent", () => {
++  /** A send that hangs until `end` runs. */
++  function hangingSend() {
++    let end = () => {};
++    send.mockImplementation(
++      () =>
++        new Promise<void>((resolve) => {
++          end = resolve;
++        }),
++    );
++    return () => {
++      end();
++      return tick();
++    };
++  }
++  const line = (n: number): QueuedMessage => ({
++    queueId: `q_${n}`,
++    text: `note ${n}`,
++    conversationId: CONV,
++    stableId: `sid_${n}`,
++  });
++
++  it.each([
++    ["the flush", () => useChatStore.getState().maybeFlushQueuedHead()],
++    ["Send now", () => useChatStore.getState().steerMessage("q_1")],
++    ["send all", () => useChatStore.getState().steerAllQueuedMessages(CONV)],
++  ])("stays stored through %s until the send ends", async (_name, go) => {
++    const end = hangingSend();
++    await install();
++    setChat({ sessionStatus: "idle", queuedMessages: [line(1)] });
++    go();
++    expect(queue()).toEqual([]);
++    expect(stored()).toMatchObject([{ text: "note 1", stableId: "sid_1", sending: true }]);
++    await end();
++    expect(stored()).toEqual([]);
++  });
++
++  it("comes back after a reload as a Retry that says it may have arrived", async () => {
++    seed([entry("a", { sending: true }), entry("b")]);
++    await install();
++    expect(queue().map((m) => [m.text, m.stableId, m.requiresRetry])).toEqual([
++      ["a", "sid_a", true],
++      ["b", "sid_b", undefined],
++    ]);
++    expect(toasts).toHaveLength(1);
++    expect(toasts[0]).toContain("1 was being sent as the page reloaded and may have arrived");
++    // A second reload keeps the Retry, and no longer calls it on its way.
++    expect(stored()[0]).toMatchObject({ requiresRetry: true });
++    expect(stored()[0]).not.toHaveProperty("sending");
++  });
++
++  it("stays marked when its send ended without an answer and it waits in the queue", async () => {
++    await install();
++    setChat({ queuedMessages: [{ ...line(1), aeMayHaveArrived: true }] });
++    expect(stored()).toMatchObject([{ text: "note 1", sending: true }]);
++  });
++
++  it("is stored once when its failed send puts it back in the queue", async () => {
++    let fail = () => {};
++    send.mockImplementation(
++      () =>
++        new Promise<void>((resolve) => {
++          fail = () => {
++            useChatStore.setState({ queuedMessages: [{ ...line(1), requiresRetry: true }] });
++            expect(stored()).toHaveLength(1);
++            resolve();
++          };
++        }),
++    );
++    await install();
++    setChat({ sessionStatus: "idle", queuedMessages: [line(1)] });
++    useChatStore.getState().maybeFlushQueuedHead();
++    fail();
++    await tick();
++    expect(stored()).toHaveLength(1);
++    expect(stored()[0]).toMatchObject({ requiresRetry: true });
++    expect(stored()[0]).not.toHaveProperty("sending");
++  });
++});
++
+ describe("identity", () => {
+   function deferred() {
+     let resolve: (value: string | null) => void = () => {};
+diff --git a/web/src/lib/aeQueuePersist.ts b/web/src/lib/aeQueuePersist.ts
+index c87adefa4879776450ca4c9578e0dbd19d70e900..cdfc462b789957a5bac360190ff7aeb478548e4b 100644
+--- a/web/src/lib/aeQueuePersist.ts
++++ b/web/src/lib/aeQueuePersist.ts
+@@ -18,6 +18,9 @@
+ //
+ // Kept out: attachments (File objects cannot be stored; their names come back and the note waits
+ // for Retry), notes older than an hour (they wait for Retry), and anything across devices.
++//
++// A note being sent has left the queue but is stored until the server answered (2026-12-23); a
++// reload in between brings it back as a Retry (aeQueueSending.ts).
+ 
+ import { showToast } from "@/components/ui/toast";
+ import { isAeSplitPane } from "@/lib/aeSplitLayout";
+@@ -25,6 +28,7 @@ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
+ import { randomUUID } from "@/lib/randomUUID";
+ import { readComposerDraft } from "@/lib/replyDraft";
+ import { type AeQueuedAction, aeReadQueuedAction } from "@/lib/aeQueuedActions";
++import { aeOnQueueSendingChange, aeQueueSending } from "@/lib/aeQueueSending";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import { useChatStore, type QueuedMessage } from "@/store/chatStore";
+ 
+@@ -57,6 +61,8 @@ interface StoredEntry {
+   command?: "compact";
+   replyDraft?: QueuedMessage["replyDraft"];
+   requiresRetry?: boolean;
++  /** A send of it had no answer: the server may have it, so a reload never sends it again. */
++  sending?: boolean;
+   aeAction?: AeQueuedAction;
+   fileNames?: string[];
+   /** When this page first saw the note; stamped once per note and never refreshed. */
+@@ -133,6 +139,7 @@ function readEntry(raw: unknown): StoredEntry | null {
+   const replyDraft = readComposerDraft({ text, replyDraft: raw.replyDraft })?.replyDraft;
+   if (replyDraft !== undefined) entry.replyDraft = replyDraft;
+   if (raw.requiresRetry === true) entry.requiresRetry = true;
++  if (raw.sending === true) entry.sending = true;
+   const aeAction = aeReadQueuedAction(raw.aeAction);
+   if (aeAction) entry.aeAction = aeAction;
+   if (Array.isArray(raw.fileNames)) {
+@@ -180,6 +187,7 @@ function toStored(message: QueuedMessage, now: number): StoredEntry {
+   if (message.command !== undefined) entry.command = message.command;
+   if (message.replyDraft !== undefined) entry.replyDraft = message.replyDraft;
+   if (message.requiresRetry === true) entry.requiresRetry = true;
++  if (message.aeMayHaveArrived === true) entry.sending = true;
+   if (message.aeAction !== undefined) entry.aeAction = message.aeAction;
+   const names = (message.files ?? []).map((f) => f.name);
+   const lost = lostFileNames.get(key);
+@@ -194,12 +202,17 @@ function writeQueue(queue: readonly QueuedMessage[]): void {
+   const live = queue.filter((m) => !isTempConvId(m.conversationId));
+   // A note that left the queue gets a fresh first-seen time if it ever comes back.
+   const liveKeys = new Set(live.map(noteKey));
++  const sending = aeQueueSending().filter(
++    (m) => !isTempConvId(m.conversationId) && !liveKeys.has(noteKey(m)),
++  );
++  for (const m of sending) liveKeys.add(noteKey(m));
+   for (const key of firstSeen.keys()) {
+     if (!liveKeys.has(key)) firstSeen.delete(key);
+   }
+   const candidates: StoredEntry[] = [
+     ...pendingEntries,
+     ...carriedEntries,
++    ...sending.map((m) => ({ ...toStored(m, now), sending: true })),
+     ...live.map((m) => toStored(m, now)),
+   ];
+   // Notes already stored always stay; new ones join only while there is room.
+@@ -362,6 +375,7 @@ async function restore(): Promise<void> {
+   let cardFiles = 0;
+   let tooOld = 0;
+   let wasRetry = 0;
++  let wasSending = 0;
+   let unknownOwner = 0;
+   for (const entry of usable) {
+     const stableId = entry.stableId ?? randomUUID().replace(/-/g, "");
+@@ -374,7 +388,13 @@ async function restore(): Promise<void> {
+     const old = now - entry.firstSeenAt >= AE_QUEUE_AUTO_SEND_MAX_AGE_MS;
+     const ownerUnknown = entry.userId === null && userId !== null;
+     const sendsItself =
+-      ownership === "owned" && !hasFiles && !old && !ownerUnknown && entry.requiresRetry !== true;
++      ownership === "owned" &&
++      !hasFiles &&
++      !old &&
++      !ownerUnknown &&
++      entry.requiresRetry !== true &&
++      entry.sending !== true;
++    if (entry.sending === true) wasSending += 1;
+     if (sendsItself) auto += 1;
+     else if (hasFiles) {
+       withFiles += 1;
+@@ -434,6 +454,11 @@ async function restore(): Promise<void> {
+     return;
+   }
+   const reasons: string[] = [];
++  if (wasSending > 0)
++    reasons.push(
++      `${plural(wasSending, "was", "were")} being sent as the page reloaded and may have arrived ` +
++        "(look in the chat first)",
++    );
+   if (ownership === "no-locks") {
+     reasons.push("this browser cannot tell whether another tab already holds them");
+   } else {
+@@ -485,6 +510,7 @@ export function installAeQueuePersist(): () => void {
+     if (state.queuedMessages !== prev.queuedMessages) writeQueue(state.queuedMessages);
+   });
+   unsubscribe = stop;
++  aeOnQueueSendingChange(() => writeQueue(useChatStore.getState().queuedMessages));
+   return () => {
+     stop();
+     if (unsubscribe === stop) unsubscribe = null;
+diff --git a/web/src/lib/aeQueueSending.ts b/web/src/lib/aeQueueSending.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4a63700570e6b7ad78f8d38edbfde0f2bcd8b04
+--- /dev/null
++++ b/web/src/lib/aeQueueSending.ts
+@@ -0,0 +1,38 @@
++// A queued message leaves the queue before its POST, so nothing else can send it too. Until the
++// server answered, only this page's memory held it: a reload in between lost it without a word
++// (omnigent-ae, 2026-12-23). The lines on their way are listed here, and the stored copy of the
++// queue (aeQueuePersist.ts) keeps them. After a reload such a line waits for Retry: the server may
++// have it, and a terminal chat forgets a message's id once it is in the transcript, so sending it
++// again unasked could run it twice. The reload itself aborts the POST, and the page may still run
++// that failure, so a line put back after a send without an answer (`aeMayHaveArrived`) counts too.
++
++import type { QueuedMessage } from "@/store/chatStore";
++
++const sending = new Set<QueuedMessage>();
++let onChange: (() => void) | null = null;
++
++/** The queued messages whose send has no answer yet, oldest first. */
++export const aeQueueSending = (): readonly QueuedMessage[] => [...sending];
++
++/** Called after a send ended, so the stored copy drops its line. */
++export function aeOnQueueSendingChange(listener: (() => void) | null): void {
++  onChange = listener;
++}
++
++/**
++ * List `message` as on its way. Call it before the message leaves the queue, and the result once
++ * its send ended and a failed one is back in the queue.
++ */
++export function aeQueueSendStarts(message: QueuedMessage): () => void {
++  sending.add(message);
++  return () => {
++    if (sending.delete(message)) onChange?.();
++  };
++}
++
++/** The notice for a queued message a policy refused in a chat the user is not looking at. */
++export function aeDeniedText(text: string): string {
++  const line = text.trim().replace(/\s+/g, " ");
++  const start = line.length > 60 ? `${line.slice(0, 57)}...` : line;
++  return `Not sent, a policy blocked it: "${start}". It waits in its chat for Retry.`;
++}
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index d2f7549d09c9dfd647cf3cab1ad7599b1a5e44f9..296d6e7b48e440c0617146a564a6252538171452 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -15,6 +15,7 @@
+ // Session metadata and item pages are shimmed through `seedSession`
+ // helpers so tests can model capped snapshots and full transcripts.
+ 
++import { aeQueueSending } from "@/lib/aeQueueSending";
+ import { aeQueueStartOn, aeTakeStartOn } from "@/lib/aeStartOnApply";
+ import type * as IdentityModule from "@/lib/identity";
+ 
+@@ -17650,6 +17651,63 @@ describe("chatStore — background cross-session flush", () => {
+     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["mine"]);
+   });
+ 
++  it("keeps a background message a policy refused for Retry, and says so", async () => {
++    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
++    useChatStore.setState({
++      conversationId: "conv_active",
++      queuedMessages: [
++        { queueId: "q_1", text: "not allowed", conversationId: "conv_bg" },
++        { queueId: "q_2", text: "after", conversationId: "conv_bg" },
++      ],
++    });
++    fetchMock.mockImplementation(() =>
++      Promise.resolve(mockResponse({ queued: false, denied: true })),
++    );
++    const toasts: string[] = [];
++    const listen = (event: Event) => toasts.push(String((event as CustomEvent).detail.content));
++    window.addEventListener("omnigent:toast", listen);
++
++    useChatStore.getState().flushBackgroundQueues();
++    expect(aeQueueSending().map((m) => m.text)).toEqual(["not allowed"]);
++    await tick();
++    useChatStore.getState().flushBackgroundQueues();
++    await tick();
++    window.removeEventListener("omnigent:toast", listen);
++
++    expect(
++      useChatStore.getState().queuedMessages.map((m) => [m.text, m.requiresRetry ?? false]),
++    ).toEqual([
++      ["not allowed", true],
++      ["after", false],
++    ]);
++    expect(eventPosts()).toHaveLength(1);
++    expect(toasts).toEqual([
++      'Not sent, a policy blocked it: "not allowed". It waits in its chat for Retry.',
++    ]);
++    expect(aeQueueSending()).toEqual([]);
++  });
++
++  it.each([
++    ["no answer", () => Promise.reject(new TypeError("Failed to fetch")), true],
++    ["a coded refusal", () =>
++      Promise.resolve(
++        mockResponse(
++          { error: { code: "runner_unavailable", message: "No runner" } },
++          { ok: false, status: 409 },
++        ),
++      ), undefined],
++  ])("remembers whether a failed background send may have arrived: %s", async (_n, post, may) => {
++    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
++    useChatStore.setState({
++      conversationId: "conv_active",
++      queuedMessages: [{ queueId: "q_1", text: "bg", conversationId: "conv_bg" }],
++    });
++    fetchMock.mockImplementation(post);
++    useChatStore.getState().flushBackgroundQueues();
++    await tick();
++    expect(useChatStore.getState().queuedMessages.map((m) => m.aeMayHaveArrived)).toEqual([may]);
++  });
++
+   it("leaves a message queued when its background POST fails", async () => {
+     seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+     useChatStore.setState({
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 249e434652aedd1037d7f6488444520df0693027..35620ec6141234c1f9b21d6d582b3fc44be1dbb8 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -146,6 +146,8 @@ import {
+   type ConversationsInfiniteData,
+ } from "@/lib/sessionListCache";
+ import { AE_FIX_JOIN_MS, aeNextToSend, aeQueueFix } from "@/lib/aeFixJoin";
++import { aeDeniedText, aeQueueSendStarts } from "@/lib/aeQueueSending";
++import { showToast } from "@/components/ui/toast";
+ import { recordOptimisticTitle } from "@/lib/optimisticTitles";
+ import { getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+ import { isSideChatCommand, usesNativeSideChatFork } from "@/lib/sideChat";
+@@ -635,6 +637,8 @@ export interface QueuedMessage {
+   aeAction?: AeQueuedAction;
+   /** [ae] A fix line waits until then (epoch ms) for another to join it (aeFixJoin.ts). */
+   aeHoldUntil?: number;
++  /** [ae] A send of it ended without an answer: the server may have it (aeQueueSending.ts). */
++  aeMayHaveArrived?: boolean;
+ }
+ 
+ /**
+@@ -2107,8 +2111,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     if (target === undefined || agentId === null) return;
+     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
+     // Remove BEFORE the POST so a concurrent flush can't also send it.
++    const aeSendEnded = aeQueueSendStarts(target);
+     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId) });
+-    void s.send(target.text, agentId, target.files, queuedSendOptions(target));
++    void s.send(target.text, agentId, target.files, queuedSendOptions(target)).finally(aeSendEnded);
+   },
+ 
+   steerAllQueuedMessages: (conversationId) => {
+@@ -2128,6 +2133,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     const batch = compactIndex < 0 ? own : own.slice(0, compactIndex);
+     if (batch.some((m) => (m.agentId ?? s.boundAgentId) === null)) return;
+     const batchOrder = new Map(batch.map((m, index) => [m.queueId, index]));
++    const aeSendEnded = new Map(batch.map((m) => [m, aeQueueSendStarts(m)]));
+     // Remove BEFORE the POSTs so a concurrent flush can't also send one.
+     setActive({
+       queuedMessages: s.queuedMessages.filter((m) => !batchOrder.has(m.queueId)),
+@@ -2135,7 +2141,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     for (const m of batch) {
+       const agentId = m.agentId ?? s.boundAgentId;
+       if (agentId === null) continue;
+-      void s.send(m.text, agentId, m.files, queuedSendOptions(m, batchOrder));
++      void s
++        .send(m.text, agentId, m.files, queuedSendOptions(m, batchOrder))
++        .finally(aeSendEnded.get(m));
+     }
+   },
+ 
+@@ -2182,8 +2190,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     const head = aeNextToSend(s.queuedMessages, s.conversationId);
+     if (head === undefined || head.requiresRetry) return;
+     // Remove it BEFORE the POST so a re-entrant flush can't double-send.
++    const aeSendEnded = aeQueueSendStarts(head);
+     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== head.queueId) });
+-    void s.send(head.text, head.agentId ?? s.boundAgentId, head.files, queuedSendOptions(head));
++    void s
++      .send(head.text, head.agentId ?? s.boundAgentId, head.files, queuedSendOptions(head))
++      .finally(aeSendEnded);
+   },
+ 
+   flushBackgroundQueues: () => {
+@@ -2260,14 +2271,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       // The status read before this send is spent: the next line waits for a fresh idle.
+       aeForgetFetchedStatus(conversationId);
+       if (head.aeAction) aeActionSending(head.aeAction);
++      const aeSendEnded = aeQueueSendStarts(head);
+       setActive((st) => ({
+         queuedMessages: st.queuedMessages.filter((m) => m.queueId !== head.queueId),
+       }));
+       if (head.command === "compact") {
+         conversationRegistry.acquire(conversationId);
+-        void s
+-          .send(head.text, compactAgentId!, head.files, queuedSendOptions(head))
+-          .finally(() => backgroundFlushInFlight.delete(conversationId));
++        void s.send(head.text, compactAgentId!, head.files, queuedSendOptions(head)).finally(() => {
++          backgroundFlushInFlight.delete(conversationId);
++          aeSendEnded();
++        });
+         continue;
+       }
+       // Join the SAME send chain the foreground path uses for this
+@@ -2291,6 +2304,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       // head (preserving this conversation's FIFO order) and set a cooldown so
+       // the next trigger backs off instead of hammering a failing runner.
+       let aeFlushAgain = false;
++      let posting = false;
++      const requeue = (line: QueuedMessage) =>
++        setActive((st) => {
++          const idx = st.queuedMessages.findIndex((m) => m.conversationId === conversationId);
++          const at = idx === -1 ? st.queuedMessages.length : idx;
++          return {
++            queuedMessages: [
++              ...st.queuedMessages.slice(0, at),
++              { ...line, aeHoldUntil: undefined },
++              ...st.queuedMessages.slice(at),
++            ],
++          };
++        });
+       void (async () => {
+         await waitForPrior();
+         // Reuse prior successful uploads so cooldown-paced retries do not
+@@ -2300,33 +2326,31 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           ...fileBlocks,
+           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
+         ];
++        posting = true;
+         const posted = await postEvent(conversationId, {
+           type: "message",
+           data: { role: "user", content, stable_id: head.stableId },
+         });
+         // The limit saved it: nothing started, so no status change would flush the next line.
+         if (posted.held) aeFlushAgain = true;
++        // Refused by a policy, and nobody is looking at that chat: keep the line, and say so.
++        if (posted.denied) {
++          requeue({ ...head, requiresRetry: true });
++          showToast(aeDeniedText(head.text));
++        }
+         if (!head.aeAction) return;
+         if (posted.denied || posted.held) aeActionNotSent(head.aeAction);
+         else void aeQueuedSent(head.aeAction, queryClient);
+       })()
+-        .catch(() => {
++        .catch((err: unknown) => {
+           if (head.aeAction) aeActionNotSent(head.aeAction);
+           backgroundFlushCooldownUntil.set(
+             conversationId,
+             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
+           );
+-          setActive((st) => {
+-            const idx = st.queuedMessages.findIndex((m) => m.conversationId === conversationId);
+-            const at = idx === -1 ? st.queuedMessages.length : idx;
+-            return {
+-              queuedMessages: [
+-                ...st.queuedMessages.slice(0, at),
+-                { ...head, aeHoldUntil: undefined },
+-                ...st.queuedMessages.slice(at),
+-              ],
+-            };
+-          });
++          // A reload aborts the POST and lands here too, so only a coded refusal is a clear no.
++          const refused = err instanceof ApiError && err.code !== null;
++          requeue(posting && !refused ? { ...head, aeMayHaveArrived: true } : head);
+         })
+         .finally(() => {
+           backgroundFlushInFlight.delete(conversationId);
+@@ -2334,6 +2358,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           // Hand the chain to the next POST (foreground or background) so it
+           // can start its own network work in submission order.
+           releaseSend();
++          aeSendEnded();
+           if (aeFlushAgain) get().flushBackgroundQueues();
+         });
+     }

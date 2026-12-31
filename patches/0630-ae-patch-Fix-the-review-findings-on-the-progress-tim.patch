@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:52:57 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the progress timeline
+ rework
+
+An ask's mini bar is bounded to 30 percent of its row (at most 120 px) and its segments shrink, so a long ask keeps its count. Finished today counts a live ask only when one of its steps finished today. With nothing finished today the fold reads Fewer asks and draws no empty list; the fold button points at the list it opens. Nothing left reads All done on the bar and in the header. The band's title is a paragraph, not a heading above the tray's own, and its clock uses the sheet's now.
+---
+ .../components/aeProgress/AeProgressSheet.tsx | 34 +++++++----
+ .../aeProgress/AeProgressTrack.stories.tsx    |  4 ++
+ .../aeProgress/AeProgressTrack.test.tsx       | 61 +++++++++++++++++++
+ .../components/aeProgress/AeProgressTrack.tsx |  3 +-
+ .../components/aeProgress/aeProgressSample.ts | 21 +++++++
+ web/src/lib/aeProgress.test.ts                | 25 ++++++++
+ web/src/lib/aeProgress.ts                     | 11 +++-
+ 7 files changed, 145 insertions(+), 14 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 44ccf75215c6eb8f7a90b1987247e75b1978c0e1..bd785e72e5111d1d9bc8fb6b5df4eb434b59b28c 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -9,6 +9,7 @@ import {
+   aeAnswerStarts,
+   aeAskFinish,
+   aeAskLine,
++  aeLeftText,
+   aeBucketCounts,
+   aeClock,
+   aeCountText,
+@@ -230,7 +231,7 @@ function StepRow({
+ }
+ 
+ /** The blue band on top: what happened since the user last opened this timeline. */
+-function SinceBand({ seen }: { seen: AeProgressSeen | null }) {
++function SinceBand({ seen, nowMs }: { seen: AeProgressSeen | null; nowMs: number }) {
+   const lines = aeSinceLines(seen?.since ?? null);
+   if (lines.length === 0) return null;
+   const when = seen?.since?.from ?? null;
+@@ -240,9 +241,11 @@ function SinceBand({ seen }: { seen: AeProgressSeen | null }) {
+       data-testid="ae-progress-since"
+       className="mt-1 mb-2.5 rounded-xl border border-info/35 bg-info/10 px-[11px] py-2 text-[13px]"
+     >
+-      <h3 className={cn(LABEL, "mb-0.5 font-normal text-info")}>
+-        {when === null ? "Since you last looked" : `Since you looked at ${aeClock(when)}`}
+-      </h3>
++      <p className={cn(LABEL, "mb-0.5 font-normal text-info")}>
++        {when === null
++          ? "Since you last looked"
++          : `Since you looked at ${aeClock(when, undefined, nowMs)}`}
++      </p>
+       <ul>
+         {lines.map((line, index) => (
+           <li
+@@ -290,7 +293,9 @@ function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   return (
+     <>
+       <div className="mt-1.5 flex items-baseline justify-between gap-2.5">
+-        <h3 className="text-[22px] leading-tight font-bold tracking-tight">{plan.left} left</h3>
++        <h3 className="text-[22px] leading-tight font-bold tracking-tight">
++          {aeLeftText(plan.left)}
++        </h3>
+         {done > 0 && (
+           <span className="text-xs whitespace-nowrap text-success">{done} done today</span>
+         )}
+@@ -473,7 +478,10 @@ function AskRow({
+           <AeProgressBar
+             segments={line.segments}
+             testId="ae-progress-ask-bar"
+-            className="w-auto shrink-0 [&>span]:h-[5px] [&>span]:w-[9px] [&>span]:flex-none [&>span]:rounded-xs"
++            className={cn(
++              "max-w-[min(30%,120px)] shrink-0 [&>span]:h-[5px] [&>span]:w-[9px] [&>span]:flex-initial [&>span]:rounded-xs",
++              line.segments.length > 20 && "gap-px",
++            )}
+           />
+           <span className="min-w-0 truncate">
+             {`${line.done} of ${line.total}`}
+@@ -499,9 +507,9 @@ function AskRow({
+   );
+ }
+ 
+-function FinishedList({ done, nowMs }: { done: AeDoneStep[]; nowMs: number }) {
++function FinishedList({ id, done, nowMs }: { id: string; done: AeDoneStep[]; nowMs: number }) {
+   return (
+-    <ul aria-label="Finished today" className="pb-1">
++    <ul id={id} aria-label="Finished today" className="pb-1">
+       {done.map((step, index) => (
+         <li
+           key={step.id || `done-${index}`}
+@@ -528,6 +536,7 @@ function FinishedList({ done, nowMs }: { done: AeDoneStep[]; nowMs: number }) {
+ /** The open asks, a row each; past six, five show and the rest fold with what finished today. */
+ function Asks({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   const [unfolded, setUnfolded] = useState(false);
++  const listId = useId();
+   const steps = aeProgressSteps(view);
+   const open = view.asks.filter((ask) => aeAskLine(ask, steps).open);
+   const shown = open.length > ASKS_SHOWN && !unfolded ? open.slice(0, ASKS_SHOWN - 1) : open;
+@@ -560,15 +569,18 @@ function Asks({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+         <button
+           type="button"
+           aria-expanded={unfolded}
++          aria-controls={unfolded && done.length > 0 ? listId : undefined}
+           data-testid="ae-progress-fold"
+           onClick={() => setUnfolded((was) => !was)}
+           className="flex w-full items-center justify-between gap-2 rounded border-t border-border/60 pt-[7px] pb-0.5 text-left text-[13px] text-foreground/70 focus-visible:ring-2 focus-visible:ring-ring"
+         >
+-          <span className="min-w-0 truncate">{unfolded ? "Finished today" : summary}</span>
++          <span className="min-w-0 truncate">
++            {unfolded ? (done.length > 0 ? "Finished today" : "Fewer asks") : summary}
++          </span>
+           <span className="shrink-0 text-muted-foreground">{unfolded ? "hide ‹" : "show ›"}</span>
+         </button>
+       )}
+-      {unfolded && <FinishedList done={done} nowMs={nowMs} />}
++      {unfolded && done.length > 0 && <FinishedList id={listId} done={done} nowMs={nowMs} />}
+     </>
+   );
+ }
+@@ -631,7 +643,7 @@ export function AeProgressSheet({
+       data-testid="ae-progress-sheet"
+       className="pb-2 text-sm"
+     >
+-      {view.plan && <SinceBand seen={seen} />}
++      {view.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+       {heading}
+       {view.plan ? (
+         <>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index 63d8cc4c7f440f83183e35f30a4fdc5871aa8c65..3bd8dfc8a91f13268637401286d2e9314e9a5df7 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -10,6 +10,7 @@ import type { AePrCard } from "@/lib/aePrs";
+ import { useChatStore } from "@/store/chatStore";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
++  AE_PROGRESS_LONG_ASK_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -215,3 +216,6 @@ export const PlanOpen: Story = {
+ export const PlanFirstLookOpen: Story = {
+   args: { ...PLAN, seen: { seen_at: null, since: null }, open: "timeline" },
+ };
++export const PlanLongAskOpen: Story = {
++  args: { ...PLAN, answer: AE_PROGRESS_LONG_ASK_SAMPLE, open: "timeline" },
++};
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index c549b74a1ba5c9cb9fe1aa9bf8a705d66f8cac65..2b4bc51d69e123cb070ec37c4a917f62ec1a90ea 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -10,6 +10,7 @@ import { AeActionDock } from "@/components/AeActionDock";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
++  AE_PROGRESS_LONG_ASK_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -363,6 +364,8 @@ describe("progress sheet from a newer server", () => {
+     const sheet = await openSheet();
+     const band = await within(sheet).findByTestId("ae-progress-since");
+     expect(band).toHaveTextContent(/Since you looked at 9:51/);
++    // The band's title is no heading: the tray's h2 heads the card.
++    expect(within(band).queryByRole("heading")).toBeNull();
+     expect(
+       within(band)
+         .getAllByRole("listitem")
+@@ -445,6 +448,64 @@ describe("progress sheet from a newer server", () => {
+     expect(vote.getByRole("img", { name: "Next" })).toHaveClass("border-dashed", "border-warning");
+   });
+ 
++  it("bounds a long ask's mini bar so its count keeps room", async () => {
++    setup(AE_PROGRESS_LONG_ASK_SAMPLE);
++    const sheet = await openSheet();
++    const [long] = within(sheet).getAllByTestId("ae-progress-ask");
++    const bar = within(long!).getByTestId("ae-progress-ask-bar");
++    expect(bar.children).toHaveLength(60);
++    expect(bar.className).toContain("max-w-[min(30%,120px)]");
++    expect(bar.className).toContain("gap-px");
++    expect(bar.className).not.toContain("flex-none");
++    expect(long).toHaveTextContent("30 of 60");
++  });
++
++  it("says All done once nothing is left", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    const finished = plan.asks.map((ask) => ({
++      ...ask,
++      checkpoints: ask.checkpoints.map((c) => ({ ...c, state: "done", ended_at: c.ended_at ?? 1 })),
++    }));
++    setup({
++      ...plan,
++      counts: { ...plan.counts, left: 0, on_you: 0, on_you_now: 0, waiting: 0, running: 0 },
++      asks: finished,
++    });
++    const row = await track();
++    expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("All done");
++    expect(row).toHaveAccessibleName(/^Progress: All done/);
++    const sheet = await openSheet();
++    expect(within(sheet).getByRole("heading", { level: 3, name: "All done" })).toBeInTheDocument();
++    expect(sheet).not.toHaveTextContent("0 left");
++  });
++
++  it("names the fold Fewer asks when nothing finished today", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    const asks = plan.asks.map((ask) => ({
++      ...ask,
++      checkpoints: ask.checkpoints.filter((c) => c.state !== "done"),
++    }));
++    setup({ ...plan, asks, finished: [] });
++    const sheet = await openSheet();
++    const fold = screen.getByTestId("ae-progress-fold");
++    expect(fold).toHaveTextContent("+3 more open asks");
++    expect(fold).not.toHaveTextContent("finished");
++    fireEvent.click(fold);
++    expect(fold).toHaveTextContent(/^Fewer askshide/);
++    expect(fold).not.toHaveAttribute("aria-controls");
++    expect(within(sheet).queryByRole("list", { name: "Finished today" })).toBeNull();
++  });
++
++  it("points the fold at the finished list it opens", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    const sheet = await openSheet();
++    const fold = screen.getByTestId("ae-progress-fold");
++    fireEvent.click(fold);
++    const list = within(sheet).getByRole("list", { name: "Finished today" });
++    expect(fold).toHaveAttribute("aria-controls", list.id);
++    expect(fold).toHaveAttribute("aria-expanded", "true");
++  });
++
+   it("folds finished work alone when every open ask fits", async () => {
+     const plan = AE_PROGRESS_PLAN_SAMPLE;
+     setup({ ...plan, asks: plan.asks.slice(0, 5) });
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 3acce0313f7227a20a005238d4474742ccfaebf1..4d0731eba3207ff95223151e0c7764b2c5415d4d 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -5,6 +5,7 @@ import { forwardRef, useEffect, useState } from "react";
+ import {
+   AE_PROGRESS_WARN_TEXT,
+   aeLeft,
++  aeLeftText,
+   aeProgressSegments,
+   aeTrackFinish,
+   aeTrackLabel,
+@@ -35,7 +36,7 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+         />
+       )}
+       <span data-testid="ae-progress-left" className="shrink-0 font-semibold text-foreground">
+-        {aeLeft(view)} left
++        {aeLeftText(aeLeft(view))}
+       </span>
+       {onYou > 0 && (
+         <span
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 2327fab2d0d0ed7462a62359fd46e104bedd8a30..3dcd7ead640fd167df373197bf0a133c870768d2 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -494,3 +494,24 @@ export const AE_PROGRESS_SEEN_SAMPLE = {
+     moved_min: 38,
+   },
+ };
++
++/** The plan sample with a 60-step first ask, for the mini bar's width bound. */
++export const AE_PROGRESS_LONG_ASK_SAMPLE = {
++  ...AE_PROGRESS_PLAN_SAMPLE,
++  asks: [
++    {
++      ...AE_PROGRESS_PLAN_SAMPLE.asks[0]!,
++      title: "Sixty-step migration",
++      checkpoints: Array.from({ length: 60 }, (_, i) =>
++        i < 30
++          ? done(`l${i}`, "r2", `Migrate table ${i + 1}`, pm(20, i))
++          : plan(`l${i}`, "r2", `Migrate table ${i + 1}`, i === 30 ? "running" : "next", {
++              owner: "agent:Builder: migration",
++              owner_label: "Builder: migration",
++              started_at: i === 30 ? pm(21, 30) : null,
++            }),
++      ),
++    },
++    ...AE_PROGRESS_PLAN_SAMPLE.asks.slice(1),
++  ],
++};
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index e323e1134db81fd64a5ea7fabd0b559042055cb9..b7cd6e3351e97bf8d7713de1e5ba38ddbdce17b5 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -18,6 +18,7 @@ import {
+   aeFinishedAsks,
+   aeFinishText,
+   aeLeft,
++  aeLeftText,
+   aeMachineFinishText,
+   aeMovedSince,
+   aeMovedText,
+@@ -251,6 +252,8 @@ describe("the plan from a newer server", () => {
+       machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
+     });
+     expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 4, waiting: 6 });
++    expect(aeLeftText(15)).toBe("15 left");
++    expect(aeLeftText(0)).toBe("All done");
+     expect(view.finished).toHaveLength(5);
+     expect(ask("r4")).toMatchObject({ waitsOnYou: true, finishAt: null });
+     expect(live.find((s) => s.id === "s11")).toMatchObject({
+@@ -270,6 +273,28 @@ describe("the plan from a newer server", () => {
+     expect(aeFinishedAsks(view, done)).toBe(3);
+     const again = { ...view, finished: [...view.finished, { ...view.finished[0]!, id: "s4" }] };
+     expect(aeDoneToday(again, EVENING)).toHaveLength(10);
++    // A live ask that finished on an earlier day is not one finished today.
++    const old = (EVENING - 86_400_000) / 1000;
++    const stale = {
++      ...view.asks[0]!,
++      id: "old",
++      checkpoints: view.asks[0]!.checkpoints.map((step) => ({
++        ...step,
++        id: `old-${step.id}`,
++        state: "done" as const,
++        endedAt: old,
++      })),
++    };
++    const withStale = { ...view, asks: [...view.asks, stale] };
++    expect(aeFinishedAsks(withStale, aeDoneToday(withStale, EVENING))).toBe(3);
++    const fresh = {
++      ...stale,
++      checkpoints: stale.checkpoints.map((step, i) =>
++        i === 0 ? { ...step, endedAt: null } : step,
++      ),
++    };
++    const withFresh = { ...view, asks: [...view.asks, fresh] };
++    expect(aeFinishedAsks(withFresh, aeDoneToday(withFresh, EVENING))).toBe(4);
+   });
+ 
+   it("sorts the bar: done today, running, on you, waiting", () => {
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index ed04a3d2a15e45c28b036f86f111f447f67fd6bc..caae5a5de4a91e29201001e8c0fbef9a91f2d953 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -362,7 +362,7 @@ export function aeTrackLabel(
+       ? aeTrackFinish(view, locale, nowMs)
+       : `machine work done ${aeAboutClock(at, locale, nowMs)}`
+     : aeFinishText(view, locale, nowMs);
+-  const parts = [`${aeLeft(view)} left`, onYou > 0 ? `${onYou} on you` : null, finish];
++  const parts = [aeLeftText(aeLeft(view)), onYou > 0 ? `${onYou} on you` : null, finish];
+   return `Progress: ${parts.filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+@@ -457,8 +457,10 @@ export function aeDoneToday(view: AeProgressView, nowMs: number): AeDoneStep[] {
+ /** Asks with every counted step done, live or only in the finished list. */
+ export function aeFinishedAsks(view: AeProgressView, done: AeDoneStep[]): number {
+   const live = new Set(view.asks.map((ask) => ask.id));
++  const today = new Set(done.map((step) => step.ask));
++  // A live ask with nothing open counts only when one of its steps finished today.
+   const whole = view.asks.filter(
+-    (ask) => ask.checkpoints.some(isCounted) && !ask.checkpoints.some(isOpen),
++    (ask) => ask.checkpoints.some(isCounted) && !ask.checkpoints.some(isOpen) && today.has(ask.id),
+   ).length;
+   const gone = new Set(done.map((step) => step.ask).filter((ask) => ask && !live.has(ask)));
+   return whole + gone.size;
+@@ -482,6 +484,11 @@ export const aeLeft = (view: AeProgressView) =>
+   view.plan?.left ?? aeProgressSteps(view).filter(isOpen).length;
+ 
+ /** "5 running", "4 on you", "6 waiting to start": the header's second line. */
++/** "15 left", or "All done" once nothing is left. */
++export function aeLeftText(left: number): string {
++  return left === 0 ? "All done" : `${left} left`;
++}
++
+ export function aeBucketCounts(plan: AeProgressPlan) {
+   return {
+     running: Math.max(0, plan.left - plan.onYou - plan.waiting),

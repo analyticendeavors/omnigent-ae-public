@@ -48,12 +48,18 @@ const sample = () => [
 ];
 
 describe("the area of each source", () => {
-  it("puts git and git-mine in Ship, box, host, home and secrets in Box, cost, databricks and vault in Cloud, accounts and family in Accounts", () => {
+  it("puts git and git-mine in Ship, box, host, home and secrets in Box, vault in Cloud, cost, databricks, accounts and family in Spend", () => {
     const area = (ids: string[]) => ids.map((id) => AREA_OF[id as keyof typeof AREA_OF]);
     expect(area(["git", "git-mine"])).toEqual(["ship", "ship"]);
     expect(area(["box", "host", "home", "secrets"])).toEqual(["box", "box", "box", "box"]);
-    expect(area(["cost", "databricks", "vault"])).toEqual(["cloud", "cloud", "cloud"]);
-    expect(area(["accounts", "family"])).toEqual(["money", "money"]);
+    expect(area(["vault"])).toEqual(["cloud"]);
+    expect(area(["cost", "databricks", "accounts", "family"])).toEqual(["money", "money", "money", "money"]);
+  });
+
+  it("puts social posts and livestreams in the Social area, and keeps issues and the community in Ship", () => {
+    const area = (ids: string[]) => ids.map((id) => AREA_OF[id as keyof typeof AREA_OF]);
+    expect(area(["social", "streams"])).toEqual(["social", "social"]);
+    expect(area(["issues", "community"])).toEqual(["ship", "ship"]);
   });
 });
 
@@ -158,28 +164,34 @@ describe("the tab rule", () => {
 
   it("gives a server with four connected cards or fewer no area tabs", () => {
     expect(AREA_TAB_MIN_CARDS).toBe(4);
-    expect(tabsFor(connected({ ship: 2, box: 1, cloud: 1, money: 0 })).map((t) => t.id)).toEqual(["overview", "services"]);
-    expect(tabsFor(connected({ ship: 0, box: 0, cloud: 0, money: 0 })).map((t) => t.id)).toEqual(["overview", "services"]);
+    expect(tabsFor(connected({ ship: 2, social: 0, box: 1, cloud: 1, money: 0 })).map((t) => t.id)).toEqual(["overview", "services"]);
+    expect(tabsFor(connected({ ship: 0, social: 0, box: 0, cloud: 0, money: 0 })).map((t) => t.id)).toEqual(["overview", "services"]);
   });
 
   it("gives five or more connected cards a tab for each area that has one, between Overview and Services", () => {
-    expect(tabsFor(connected({ ship: 3, box: 2, cloud: 0, money: 1 })).map((t) => t.id)).toEqual([
+    expect(tabsFor(connected({ ship: 3, social: 0, box: 2, cloud: 0, money: 1 })).map((t) => t.id)).toEqual([
       "overview", "ship", "box", "money", "services",
     ]);
-    expect(tabsFor(connected({ ship: 3, box: 2, cloud: 5, money: 2 })).map((t) => t.label)).toEqual([
-      "Overview", "Ship", "Box", "Cloud", "Accounts", "Services",
+    // The Social tab sits between Ship and Box.
+    expect(tabsFor(connected({ ship: 2, social: 2, box: 2, cloud: 0, money: 0 })).map((t) => t.id)).toEqual([
+      "overview", "ship", "social", "box", "services",
+    ]);
+    expect(tabsFor(connected({ ship: 3, social: 1, box: 2, cloud: 5, money: 2 })).map((t) => t.label)).toEqual([
+      "Overview", "Ship", "Social", "Box", "Cloud", "Spend", "Services",
     ]);
   });
 
   it("counts a card as connected unless it is off, hidden or not set up", () => {
-    expect(connectedCards("cloud")).toEqual(["compute", "credit", "azure", "vault", "decision"]);
+    expect(connectedCards("cloud")).toEqual(["compute", "vault", "decision"]);
+    expect(connectedCards("money")).toEqual(["accounts", "presets", "azure", "credit"]);
     setTile({ id: "vault", value: "Not set up", note: "", health: "idle", notSetUp: true });
     expect(connectedCards("cloud")).not.toContain("vault");
     setHidden(["compute"]);
     expect(connectedCards("cloud")).not.toContain("compute");
     setTile({ id: "credit", value: "Not set up", note: "", health: "idle", notSetUp: true });
-    expect(connectedCards("cloud")).not.toContain("credit");
-    expect(connectedCards("cloud")).toEqual(["azure", "decision"]);
+    expect(connectedCards("money")).not.toContain("credit");
+    expect(connectedCards("cloud")).toEqual(["decision"]);
+    expect(connectedCards("money")).toEqual(["accounts", "presets", "azure"]);
   });
 });
 
@@ -218,57 +230,30 @@ describe("the words in a row", () => {
   });
 });
 
-import { areaCut, assignColumns, columnCount, listCost, placeLines, planOpen, sourceList, unknownLines } from "../src/needsModel";
+import { areaCut, assignColumns, columnCount, placeLines, sourceList, unknownLines } from "../src/needsModel";
 
-describe("the open plan (2026-11-15)", () => {
+// 2026-12-11: the budgeted open plan is gone. It opened an area tab's lines that fit the screen or held an urgent
+// item; the owner now starts every tab at the parent rows and opens what he picks (needsTable.test.ts covers the
+// tab's start-closed rule). The Overview's first-sight rule stays, in defaultOpenIds.
+
+describe("the open plan (2026-11-15, area tabs changed 2026-12-11)", () => {
   const areas = () => buildAreas([...many(7, "pr-failing"), item("v1", { source: "vault", kind: "vault-soon", tone: "review", url: "" }), item("a1", { source: "accounts", kind: "account-full", tone: "review", url: "" })]);
 
-  it("opens everything when it fits", () => {
-    const open = planOpen(areas(), 5000);
-    expect([...open.values()].every(Boolean)).toBe(true);
-    expect(buildAreas(sample()).map((a) => a.id)[0]).toBe("ship");
-  });
-
-  it("folds the least urgent areas when the list would overflow, and never one holding an urgent item", () => {
-    const open = planOpen(areas(), 500);
-    expect(open.get(areaFoldId("ship"))).toBe(true);
-    expect(open.get("attn.git")).toBe(true);
-    expect(open.get(areaFoldId("cloud"))).toBe(false);
-    expect(open.get(areaFoldId("money"))).toBe(false);
-  });
-
-  it("collapsed (the Overview): every area open, every source closed, whatever the budget or urgency, a saved choice wins", () => {
-    const open = planOpen(areas(), 0, () => null, 1, undefined, true);
+  it("opens every area and closes every source on the Overview, urgent or not, whatever the list's length", () => {
+    const open = defaultOpenIds(areas());
     expect(open.get(areaFoldId("ship"))).toBe(true);
     expect(open.get("attn.git")).toBe(false); // urgent, still closed
     expect(open.get(areaFoldId("cloud"))).toBe(true);
     expect(open.get("attn.vault")).toBe(false);
-    const touched = (id: string) => (id === "attn.vault" ? true : id === areaFoldId("ship") ? false : null);
-    const mine = planOpen(areas(), 0, touched, 1, undefined, true);
-    expect(mine.get("attn.vault")).toBe(true);
-    expect(mine.get(areaFoldId("ship"))).toBe(false);
-    expect(mine.get("attn.git")).toBe(false);
+    expect(buildAreas(sample()).map((a) => a.id)[0]).toBe("ship");
   });
 
-  it("an area tab keeps the budgeted plan: the same call without collapsed folds the least urgent when it overflows", () => {
-    const open = planOpen(areas(), 500);
-    expect(open.get("attn.git")).toBe(true); // urgent stays open in the budgeted plan
-    expect(open.get(areaFoldId("money"))).toBe(false);
-  });
-
-  it("lets a person's own choice win over the plan, open or closed", () => {
-    const touched = (id: string) => (id === areaFoldId("money") ? true : id === areaFoldId("ship") ? false : null);
-    const open = planOpen(areas(), 500, touched);
-    expect(open.get(areaFoldId("money"))).toBe(true);
-    expect(open.get(areaFoldId("ship"))).toBe(false);
-  });
-
-  it("keeps the page's order whatever is urgent: an urgent Cloud item does not move Cloud above Ship", () => {
+  it("keeps the page's order whatever is urgent: an urgent Spend item does not move Spend above Ship", () => {
     const listed = buildAreas([
       item("c1", { source: "cost", kind: "cost-over", tone: "urgent", url: "" }),
       item("g1", { kind: "pr-failing", tone: "review" }),
     ]);
-    expect(listed.map((a) => a.id)).toEqual(["ship", "cloud"]);
+    expect(listed.map((a) => a.id)).toEqual(["ship", "money"]);
   });
 
   it("keeps an area's sources in their fixed order when a later one is urgent", () => {
@@ -344,27 +329,6 @@ describe("rows keep their place (2026-11-16)", () => {
   });
 });
 
-describe("the plan's columns and cost (2026-11-16)", () => {
-  const two = () => buildAreas([...many(7, "pr-failing"), item("v1", { source: "vault", kind: "vault-soon", tone: "review", url: "" }), item("a1", { source: "accounts", kind: "account-full", tone: "review", url: "" })]);
-
-  it("costs the tallest column, not the sum of them all", () => {
-    const areas = two();
-    const one = listCost(areas, 1);
-    const cols = listCost(areas, 2);
-    expect(cols).toBeLessThan(one);
-    expect(cols).toBeGreaterThan(0);
-  });
-
-  it("places an area where columnOf says, not where the row counts would put it", () => {
-    const areas = two();
-    const left = planOpen(areas, 400, () => null, 2, () => 0);
-    const split = planOpen(areas, 400, () => null, 2);
-    // Everything forced into column 0 runs out of room sooner than the greedy placement.
-    expect([...left.values()].filter(Boolean).length).toBeLessThanOrEqual([...split.values()].filter(Boolean).length);
-    expect(listCost(areas, 2, () => 0)).toBeGreaterThan(listCost(areas, 2));
-  });
-});
-
 describe("unread lines and a cut list", () => {
   it("matches each line to its source, and lists names in a sentence", () => {
     expect(unknownLines({ unknown: ["Git repos could not be read", "Something else"] })).toEqual([
@@ -404,22 +368,96 @@ describe("columns", () => {
     expect(assignColumns([3, 9], 1)).toEqual([0, 0]);
   });
 
-  it("estimates the fold from the tallest column, not the sum of every area", () => {
-    const areas = buildAreas(
-      [
-        ...many(5, "pr-failing"),
-        ...[1, 2, 3].map((n) => item(`v-${n}`, { source: "vault", kind: "vault-soon", tone: "review", url: "", title: `k${n}`, actions: ["review"] })),
-        ...[1, 2].map((n) => item(`a-${n}`, { source: "accounts", kind: "account-full", tone: "review", url: "", title: `w${n}`, actions: ["review"] })),
-      ],
-      {},
-    );
-    const nothing = () => null;
-    const single = planOpen(areas, 700, nothing, 1);
-    const two = planOpen(areas, 700, nothing, 2);
-    const folded = (m: Map<string, boolean>) => areas.filter((a) => !m.get(areaFoldId(a.id))).map((a) => a.id);
-    expect(folded(single).length).toBeGreaterThan(0);
-    expect(folded(two).length).toBeLessThan(folded(single).length);
-    // The placement count ignores folds: the same whether the area is open or closed.
+  it("counts an area's placement lines whether its lines are open or closed", () => {
+    const areas = buildAreas(many(5, "pr-failing"), {});
     expect(placeLines(areas[0]!)).toBe(1 + 1 + 5);
+  });
+});
+
+describe("communityKind (2026-12-10)", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  it("names the four kinds a community row can carry", async () => {
+    const { communityKind } = await import("../src/needsModel");
+    expect(communityKind({ kind: "community-new", url: "https://github.com/contoso/skins/issues/3" }, now)).toBe("New issue");
+    expect(communityKind({ kind: "community-new", url: "https://github.com/contoso/skins/pull/4" }, now)).toBe("New pull request");
+    expect(communityKind({ kind: "community-reply", url: "" }, now)).toBe("They replied");
+    expect(communityKind({ kind: "community-late", url: "", since: "2026-11-30T12:00:00Z" }, now)).toBe("No reply for 10 days");
+    // Never fewer than seven days, even when the clock disagrees, and seven when the time is unreadable.
+    expect(communityKind({ kind: "community-late", url: "", since: "2026-12-09T12:00:00Z" }, now)).toBe("No reply for 7 days");
+    expect(communityKind({ kind: "community-late", url: "" }, now)).toBe("No reply for 7 days");
+  });
+});
+
+import { copyIsPrimary, copyOldest, groupUrgent, kindHeadings, shortTitle, urgentFoldId, urgentShown, urgentSummary } from "../src/needsModel";
+
+describe("the grouped Urgent now (2026-12-10)", () => {
+  const at = (iso: string) => ({ first_seen: iso });
+  const post = (id: string, iso: string, fields: Parameters<typeof item>[1] = {}) =>
+    item(id, { source: "social", kind: "post-overdue", url: "", slot: `ae-2026-12-${id}`, actions: ["dismiss"], title: `Post ${id}`, ...at(iso), ...fields });
+
+  it("orders sources by their oldest item and items oldest first, untimed items last in the server's order", () => {
+    const groups = groupUrgent([
+      post("a", "2026-12-09T10:00:00Z"),
+      item("g-1", { kind: "alerts-fix", ...at("2026-11-18T10:00:00Z") }),
+      post("b", "2026-12-07T10:00:00Z"),
+      item("i-1", { source: "issues", kind: "issue-sentinel", ...at("2026-12-01T10:00:00Z") }),
+      post("c", ""),
+      post("d", "2026-12-08T10:00:00Z"),
+    ]);
+    expect(groups.map((g) => g.source)).toEqual(["git", "issues", "social"]);
+    expect(groups[2]!.items.map((i) => i.id)).toEqual(["b", "d", "a", "c"]);
+  });
+
+  it("gives kind headings only to a source with several kinds or one kind of more than three items", () => {
+    expect(kindHeadings([{ items: many(3, "x") }])).toBe(false);
+    expect(kindHeadings([{ items: many(4, "x") }])).toBe(true);
+    expect(kindHeadings([{ items: many(1, "x") }, { items: many(1, "y") }])).toBe(true);
+    const [social] = groupUrgent([post("a", "2026-12-09T10:00:00Z"), post("b", "2026-12-08T10:00:00Z", { kind: "post-today" })]);
+    expect(social!.headings).toBe(true);
+    expect(social!.kinds.map((k) => [k.key, k.name])).toEqual([
+      ["post-today", "Posts due today"],
+      ["post-overdue", "Posts past their slot"],
+    ]);
+    const [git] = groupUrgent(many(3, "pr-failing"));
+    expect(git!.headings).toBe(false);
+  });
+
+  it("shows three rows, then Show N more naming the next titles; twenty items read Show 17 more", () => {
+    const twenty = Array.from({ length: 20 }, (_, n) => item(`r${n}`, { title: `Row ${n}` }));
+    const closed = urgentShown(twenty, false);
+    expect(closed.shown).toHaveLength(3);
+    expect(closed.rest).toBe(17);
+    expect(closed.next).toEqual(["Row 3", "Row 4", "Row 5"]);
+    expect(urgentShown(twenty, true)).toMatchObject({ rest: 0, next: [] });
+    expect(urgentShown(twenty.slice(0, 3), false).rest).toBe(0);
+  });
+
+  it("cuts a title for that line before a colon, then at a word", () => {
+    expect(shortTitle("Skins & Tools for Power BI: a free mod")).toBe("Skins & Tools for Power BI");
+    expect(shortTitle("How to Skin Power BI Desktop and Tidy Model View")).toBe("How to Skin Power BI Desktop");
+    expect(shortTitle("Short one")).toBe("Short one");
+  });
+
+  it("keys folds by source and by source and kind", () => {
+    expect(urgentFoldId("social")).toBe("urgent:social");
+    expect(urgentFoldId("social", "post-overdue")).toBe("urgent:social:post-overdue");
+  });
+
+  it("sums up a folded source by its oldest item's kind, title and age", () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const [issues] = groupUrgent([item("i-1", { source: "issues", kind: "issue-sentinel", title: "build.yml", ...at("2026-12-07T12:00:00Z") })]);
+    expect(urgentSummary(issues!, now)).toBe("Workflow failing · build.yml · 3 d");
+  });
+
+  it("offers Copy oldest only when every row's one action is Copy text, for the oldest row", () => {
+    const posts = groupUrgent([post("a", "2026-12-09T10:00:00Z"), post("b", "2026-12-07T10:00:00Z")]);
+    expect(copyOldest(posts[0]!, true)?.id).toBe("b");
+    expect(copyIsPrimary(post("r", "", { actions: ["review", "dismiss"] }), true)).toBe(false);
+    // Without chats, Review is not drawn, so Copy text is the row's action again.
+    expect(copyIsPrimary(post("r", "", { actions: ["review", "dismiss"] }), false)).toBe(true);
+    expect(copyIsPrimary(post("n", "", { slot: undefined }), true)).toBe(false);
+    const mixed = groupUrgent([post("a", "2026-12-09T10:00:00Z"), post("w", "2026-12-08T10:00:00Z", { working: { session_id: "s", title: "t", path: "/x", status: "working" } })]);
+    expect(copyOldest(mixed[0]!, true)).toBeNull();
+    expect(copyOldest(groupUrgent(many(2, "pr-failing"))[0]!, true)).toBeNull();
   });
 });

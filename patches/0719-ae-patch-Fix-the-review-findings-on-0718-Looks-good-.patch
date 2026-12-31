@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:27:46 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0718: Looks good, merge
+ for me only on a card with pictures, the look shown as the gate reports it,
+ and Take it back kept while a yes may exist
+
+---
+ .../aeProgress/AeLookApprove.test.tsx         | 139 +++++++++++++++++-
+ .../components/aeProgress/AeLookApprove.tsx   |  95 ++++++++----
+ .../components/aeProgress/AeQuestionCards.tsx |   1 +
+ web/src/lib/aeLookApprove.ts                  |  23 ++-
+ web/src/lib/aeMergeForMe.ts                   |   3 +-
+ 5 files changed, 226 insertions(+), 35 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index b4e3085e54aa25810fbb0277beedc80e9a23db8c..c4e099ee0fced10ce57561d50d23a8f1ddef0d25 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -24,13 +24,23 @@ function json(status: number, body: unknown): Response {
+   });
+ }
+ 
+-function renderApprove(sessionId: string | null = null, answered = false) {
++function renderApprove(
++  sessionId: string | null = null,
++  answered = false,
++  opts: { pictures?: boolean; sha?: string } = {},
++) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-  const binding = aeLookBinding(BOUND);
++  const binding = aeLookBinding({ ...BOUND, sha: opts.sha ?? SHA });
+   if (!binding) throw new Error("binding");
+   return render(
+     <QueryClientProvider client={client}>
+-      <AeLookApprove cardId="card1" binding={binding} sessionId={sessionId} answered={answered} />
++      <AeLookApprove
++        cardId="card1"
++        binding={binding}
++        sessionId={sessionId}
++        pictures={opts.pictures ?? true}
++        answered={answered}
++      />
+     </QueryClientProvider>,
+   );
+ }
+@@ -182,11 +192,13 @@ describe("AeLookApprove: Looks good, merge for me", () => {
+     expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
+   });
+ 
+-  it("keeps today's Answered on an answered card and does not read the gate", () => {
++  it("keeps today's Answered on an answered card and offers no merge button", async () => {
+     routes();
+     renderApprove("sess1", true);
++    await waitFor(() => expect(calls(GATE_URL)).toHaveLength(1));
++    await tick();
+     expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Answered");
+-    expect(calls(GATE_URL)).toHaveLength(0);
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
+   });
+ 
+   it("sends one cookie POST with covers_look, the bound sha and the card's chat, then shows the green box", async () => {
+@@ -229,7 +241,15 @@ describe("AeLookApprove: Looks good, merge for me", () => {
+   });
+ 
+   it("shows the after state on load when a yes is stored for this head", async () => {
+-    routes({ gate: json(200, { mode: "ask", ask_reason: "mode", owner_yes: true, head: SHA }) });
++    routes({
++      gate: json(200, {
++        mode: "ask",
++        ask_reason: "mode",
++        owner_yes: true,
++        look_approved: true,
++        head: SHA,
++      }),
++    });
+     renderApprove("sess1");
+     const box = await screen.findByTestId("ae-q-look-armed");
+     expect(box.textContent).toContain("Your look and your yes are in");
+@@ -285,4 +305,111 @@ describe("AeLookApprove: Looks good, merge for me", () => {
+     expect((screen.getByTestId("ae-q-look-approve") as HTMLButtonElement).disabled).toBe(true);
+     expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
+   });
++
++  it("offers only Approve on a card that draws no pictures", async () => {
++    routes();
++    renderApprove("sess1", false, { pictures: false });
++    await waitFor(() => expect(calls(GATE_URL)).toHaveLength(1));
++    await tick();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-help")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
++  });
++
++  it("offers no merge button on a card bound to a short head", async () => {
++    routes();
++    renderApprove("sess1", false, { sha: SHA.slice(0, 7) });
++    await waitFor(() => expect(calls(GATE_URL)).toHaveLength(1));
++    await tick();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
++  });
++
++  it("matches a stored yes to the bound head whatever the case", async () => {
++    routes({
++      gate: json(200, {
++        mode: "ask",
++        ask_reason: "mode",
++        owner_yes: true,
++        look_approved: true,
++        head: SHA.toUpperCase(),
++      }),
++    });
++    renderApprove("sess1");
++    expect((await screen.findByTestId("ae-q-look-armed")).textContent).toContain(
++      "Your look and your yes are in",
++    );
++  });
++
++  it("says the look is not approved for a plain yes, and keeps Approve only and Take it back", async () => {
++    routes({
++      gate: json(200, {
++        mode: "ask",
++        ask_reason: "mode",
++        owner_yes: true,
++        look_approved: false,
++        head: SHA,
++      }),
++    });
++    renderApprove("sess1");
++    const box = await screen.findByTestId("ae-q-look-armed");
++    expect(box.textContent).toContain("Your yes is in; the look is not approved yet.");
++    expect(box.textContent).not.toContain("Your look and your yes");
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve only");
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++  });
++
++  it("takes covers_look from the server's answer, not from the press", async () => {
++    routes({ post: json(200, { sha: SHA, at: 1_765_500_000, covers_look: false }) });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    expect((await screen.findByTestId("ae-q-look-armed")).textContent).toContain(
++      "Your yes is in; the look is not approved yet.",
++    );
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve only");
++  });
++
++  it("keeps the green box and Take it back when a later read is no longer an Ask by mode", async () => {
++    let gate = { mode: "ask", ask_reason: "mode", owner_yes: false, head: SHA as string | null };
++    routes({ gate: () => Promise.resolve(json(200, gate)) });
++    renderApprove("sess1");
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    // The read the press starts answers with a GitHub failure.
++    gate = { mode: "ask", ask_reason: "github", owner_yes: false, head: null };
++    fireEvent.click(merge);
++    await screen.findByTestId("ae-q-look-armed");
++    await waitFor(() => expect(calls(GATE_URL)).toHaveLength(2));
++    await tick();
++    await tick();
++    expect(screen.getByTestId("ae-q-look-armed")).toBeTruthy();
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++  });
++
++  it("keeps Take it back after a lost press and then a failed take back", async () => {
++    routes({
++      post: () => Promise.reject(new TypeError("offline")),
++      del: () => Promise.reject(new TypeError("offline")),
++    });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    fireEvent.click(await screen.findByTestId("ae-q-look-take-back"));
++    await waitFor(() => expect(calls(YES_URL, "DELETE")).toHaveLength(1));
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toMatch(
++      /^Could not reach the server, so the yes was not taken back/,
++    );
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++  });
++
++  it("keeps Take it back after a lost press and then Approve only", async () => {
++    routes({ post: () => Promise.resolve(json(503, {})) });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    await screen.findByTestId("ae-q-look-error");
++    fireEvent.click(screen.getByTestId("ae-q-look-approve"));
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approved"),
++    );
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 7a47d77f79a91b031084646af9f07be14d638cd3..42ec2dbf0ed20a9c77304382958aaa974a779ddb 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -7,7 +7,9 @@ import {
+   AE_LOOK_MERGE_HELP,
+   AE_LOOK_MERGE_LABEL,
+   aeLookArmedText,
++  aeLookFullSha,
+   aeLookRef,
++  aeLookSameHead,
+   aeLookShortSha,
+   approveAeLook,
+   fetchAeLookGate,
+@@ -23,6 +25,9 @@ import { aeClock } from "@/lib/aeProgress";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+ 
++/** Past the gate read's 30 s server cache, with a margin. */
++const GATE_SETTLE_MS = 35_000;
++
+ const gateKey = (b: AeLookBinding) => ["ae-look-gate", b.repo, b.number] as const;
+ 
+ /**
+@@ -36,25 +41,32 @@ export function AeLookApprove({
+   cardId,
+   binding,
+   sessionId = null,
++  pictures = false,
+   answered = false,
+ }: {
+   cardId: string;
+   binding: AeLookBinding;
+   /** The card's chat, which the yes is given in; without one only Approve shows. */
+   sessionId?: string | null;
++  /** The card draws pictures, so a press can honestly cover a look; without them only Approve. */
++  pictures?: boolean;
+   answered?: boolean;
+ }) {
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [done, setDone] = useState(false);
+-  const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
+-  const [yesAt, setYesAt] = useState<number | null>(null);
+-  const [takenBack, setTakenBack] = useState(false);
++  const [failure, setFailure] = useState<string | null>(null);
++  // The yes this card's own press stored, from the server's answer.
++  const [localYes, setLocalYes] = useState<{ at: number; look: boolean } | null>(null);
++  // A press whose answer was lost: a yes may be stored, so Take it back stays.
++  const [unsure, setUnsure] = useState(false);
++  // When the last call ended: a gate read from before it says nothing about the yes now.
++  const [actedAt, setActedAt] = useState(0);
+   const inFlight = useRef(false);
+   const gate = useQuery({
+     queryKey: gateKey(binding),
+     queryFn: () => fetchAeLookGate(binding),
+-    enabled: !answered && Boolean(sessionId),
++    enabled: Boolean(sessionId),
+     retry: false,
+     staleTime: 30_000,
+   });
+@@ -65,16 +77,16 @@ export function AeLookApprove({
+     setBusy(true);
+     setFailure(null);
+     work()
+-      .catch((error: unknown) =>
+-        setFailure({
+-          text: error instanceof Error ? error.message : String(error),
+-          unsure: error instanceof AeMergeYesError && error.unsure,
+-        }),
+-      )
++      .catch((error: unknown) => {
++        if (error instanceof AeMergeYesError && error.unsure) setUnsure(true);
++        setFailure(error instanceof Error ? error.message : String(error));
++      })
+       .finally(() => {
+         inFlight.current = false;
+         setBusy(false);
++        setActedAt(Date.now());
+         void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++        void client.invalidateQueries({ queryKey: gateKey(binding) });
+       });
+   };
+   const approve = () => {
+@@ -88,24 +100,43 @@ export function AeLookApprove({
+     if (!sessionId) return;
+     run(async () => {
+       const yes = await sayAeMergeYes(binding, binding.sha, sessionId, true);
+-      setTakenBack(false);
+-      setYesAt(yes.at);
++      setLocalYes({ at: yes.at, look: yes.coversLook });
+     });
+   };
+   const takeBack = () =>
+     run(async () => {
+       await takeBackAeMergeYes(binding);
+-      setYesAt(null);
+-      setTakenBack(true);
+-      void client.invalidateQueries({ queryKey: gateKey(binding) });
++      setLocalYes(null);
++      setUnsure(false);
+     });
+ 
+   const read = gate.data;
+-  const twoButtons = !answered && !done && Boolean(sessionId) && read?.askMode === true;
+-  // A yes stored for this head before the card rendered shows the after state on load.
+-  const storedYes = !takenBack && read?.ownerYes === true && read.head === binding.sha;
+-  const armed = twoButtons && (yesAt !== null || storedYes);
+-  const armedText = armed ? aeLookArmedText(binding, yesAt === null ? null : aeClock(yesAt)) : null;
++  const fresh = read !== undefined && gate.dataUpdatedAt > actedAt;
++  // Only a read taken past the gate's 30 s cache after the last call can say no yes is stored:
++  // a cached events read from before a press answers no.
++  const settled = read !== undefined && gate.dataUpdatedAt > actedAt + GATE_SETTLE_MS;
++  const readNoYes = settled && read.head !== null && !read.ownerYes;
++  const readYes = fresh && read.ownerYes && aeLookSameHead(binding, read.head);
++  const yes = readNoYes
++    ? null
++    : (localYes ?? (readYes ? { at: null as number | null, look: read.lookApproved } : null));
++  const lookOk =
++    done ||
++    (yes?.look ?? false) ||
++    (fresh && read.lookApproved && aeLookSameHead(binding, read.head));
++  const mayHaveYes = yes !== null || (unsure && !readNoYes);
++  const offer =
++    !answered &&
++    !done &&
++    yes === null &&
++    pictures &&
++    Boolean(sessionId) &&
++    aeLookFullSha(binding) &&
++    read?.askMode === true;
++  const armedText =
++    yes !== null
++      ? aeLookArmedText(binding, yes.at === null ? null : aeClock(yes.at), lookOk)
++      : null;
+   const url = `https://github.com/${binding.repo}/pull/${binding.number}`;
+   const prLine = (
+     <a
+@@ -139,17 +170,27 @@ export function AeLookApprove({
+     <button
+       type="button"
+       disabled={busy || done || answered}
+-      className={cn(AE_BTN, twoButtons ? AE_BTN_OTHER : AE_BTN_MAIN)}
++      className={cn(AE_BTN, offer || yes !== null ? AE_BTN_OTHER : AE_BTN_MAIN)}
+       onClick={approve}
+       aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
+       data-testid="ae-q-look-approve"
+     >
+-      {done ? "Approved" : answered ? "Answered" : twoButtons ? AE_LOOK_APPROVE_ONLY : "Approve"}
++      {done
++        ? "Approved"
++        : answered
++          ? "Answered"
++          : offer || yes !== null
++            ? AE_LOOK_APPROVE_ONLY
++            : "Approve"}
+     </button>
+   );
+ 
+   return (
+-    <div className="mt-1.5 mb-2" data-testid="ae-q-look" data-form={twoButtons ? "merge" : "plain"}>
++    <div
++      className="mt-1.5 mb-2"
++      data-testid="ae-q-look"
++      data-form={yes !== null ? "armed" : offer ? "merge" : "plain"}
++    >
+       {armedText ? (
+         <>
+           <div
+@@ -164,11 +205,12 @@ export function AeLookApprove({
+             </div>
+           </div>
+           <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
++            {!lookOk && !answered && approveButton}
+             {takeBackButton}
+             {prLine}
+           </div>
+         </>
+-      ) : twoButtons ? (
++      ) : offer ? (
+         <>
+           <div className="flex flex-wrap items-center gap-1.5">
+             <button
+@@ -183,7 +225,7 @@ export function AeLookApprove({
+               {AE_LOOK_MERGE_LABEL}
+             </button>
+             {approveButton}
+-            {failure?.unsure && takeBackButton}
++            {mayHaveYes && takeBackButton}
+           </div>
+           <div className="mt-1.5 flex">{prLine}</div>
+           <p className="mt-1 mb-0 text-[12.5px] text-muted-foreground" data-testid="ae-q-look-help">
+@@ -193,6 +235,7 @@ export function AeLookApprove({
+       ) : (
+         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+           {approveButton}
++          {mayHaveYes && takeBackButton}
+           {prLine}
+         </div>
+       )}
+@@ -202,7 +245,7 @@ export function AeLookApprove({
+           className="mt-1 text-[12.5px] text-red-600 dark:text-red-400"
+           data-testid="ae-q-look-error"
+         >
+-          {failure.text}
++          {failure}
+         </p>
+       )}
+     </div>
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 33cedb5d3753cce463512c5b5a7edde06fc1d65c..1a2c0ae9290670954f9c140a44a7cbf74da7ad08 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -565,6 +565,7 @@ export function QuestionCard({
+           cardId={item.id}
+           binding={lookBinding}
+           sessionId={item.session_id}
++          pictures={stripPictures.length > 0 || choicePictures !== null}
+           answered={done}
+         />
+       )}
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index cad14682688feee42373b77cd3a4e59672199746..ef17c7f1fc26fffeb8b54af92273c34bfcafb0f3 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -58,34 +58,53 @@ export const AE_LOOK_APPROVE_ONLY = "Approve only";
+ export const AE_LOOK_MERGE_HELP =
+   "One time, for this commit only. It still waits for green checks and the recorded review.";
+ 
+-/** The green box once the look and the yes are in; `clock` is null for a yes read on load. */
++/**
++ * The green box once a yes is in: `clock` is null for a yes read on load, and `look` says
++ * whether the look is approved too (a plain Merge for me yes from the merge-wait row is not).
++ */
+ export function aeLookArmedText(
+   b: AeLookBinding,
+   clock: string | null,
++  look: boolean,
+ ): { title: string; body: string } {
++  if (!look)
++    return {
++      title: "Your yes is in; the look is not approved yet.",
++      body: `Commit ${aeLookShortSha(b)} still needs your look before it merges.`,
++    };
+   return {
+     title: clock ? `Your look and your yes, given ${clock}` : "Your look and your yes are in",
+     body: `Commit ${aeLookShortSha(b)} merges once all checks pass and the review is recorded.`,
+   };
+ }
+ 
++/** The yes route takes only a full head; a card bound to a shorter one offers Approve only. */
++export const aeLookFullSha = (b: AeLookBinding) => /^[0-9a-f]{40}$/i.test(b.sha);
++
++/** GitHub's head and the card's bound head name the same commit (case aside). */
++export const aeLookSameHead = (b: AeLookBinding, head: string | null) =>
++  head !== null && head.toLowerCase() === b.sha.toLowerCase();
++
+ /** What the gate's read says about the card's pull request, as far as the card needs it. */
+ export interface AeLookGate {
+   /** The pull request merges on Ask me to merge because of a chat's mode (not a read failure). */
+   askMode: boolean;
+   /** A yes is stored and valid for GitHub's head now. */
+   ownerYes: boolean;
++  /** A look approval is stored for GitHub's head now. */
++  lookApproved: boolean;
+   head: string | null;
+ }
+ 
+ /** The gate read's answer for the card, or null when it is not one. */
+ export function aeLookGate(raw: unknown): AeLookGate | null {
+   if (typeof raw !== "object" || raw === null) return null;
+-  const { mode, ask_reason, owner_yes, head } = raw as Record<string, unknown>;
++  const { mode, ask_reason, owner_yes, look_approved, head } = raw as Record<string, unknown>;
+   if (typeof mode !== "string") return null;
+   return {
+     askMode: mode === "ask" && ask_reason === "mode",
+     ownerYes: owner_yes === true,
++    lookApproved: look_approved === true,
+     head: typeof head === "string" && /^[0-9a-f]{40}$/i.test(head) ? head : null,
+   };
+ }
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index c7fbd7f04c439f433a234c5b67183e19207cdb20..7073955c435f37fa92956bb1b0e549563f5346c5 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -289,7 +289,8 @@ export async function sayAeMergeYes(
+     yesOf({ at: row.at, head: row.sha, covers_look: row.covers_look }) ?? {
+       at: Date.now() / 1000,
+       head: sha,
+-      coversLook,
++      // Only the server's answer says the look was written too.
++      coversLook: false,
+     }
+   );
+ }

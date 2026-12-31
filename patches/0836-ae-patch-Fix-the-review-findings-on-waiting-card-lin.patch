@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:22:21 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on waiting-card links:
+ always name the real site, and keep quotes out of the address
+
+A `[words](url)` link now adds the site it opens after its words, since the words could name
+another site. A long page is cut from its end and a long site from its start, so the real domain
+always shows, and the hover drops a user name. Smart quotes and an ellipsis end an address, a
+closing square bracket stays when it opened there, a markdown address may hold brackets, and a
+chat's own `/c/<id>` path is a link. A question mark inside link words no longer ends the
+question.
+---
+ .../aeProgress/AeLinkedText.test.tsx          | 63 ++++++++++++++++---
+ .../components/aeProgress/AeLinkedText.tsx    |  4 +-
+ .../aeProgress/AeQuestionCards.test.tsx       | 13 ++++
+ .../aeProgress/AeWaitingInbox.test.tsx        |  8 +++
+ web/src/lib/aeLinkLabel.ts                    | 51 +++++++++++----
+ web/src/lib/aeWaitingCards.ts                 |  6 +-
+ 6 files changed, 120 insertions(+), 25 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeLinkedText.test.tsx b/web/src/components/aeProgress/AeLinkedText.test.tsx
+index 4ad7fd32ea7cc670acee3322ad12a95b809db91a..21a8e859500150598868d07f7f2c4c208abae3f6 100644
+--- a/web/src/components/aeProgress/AeLinkedText.test.tsx
++++ b/web/src/components/aeProgress/AeLinkedText.test.tsx
+@@ -1,10 +1,16 @@
+-import { cleanup, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it } from "vitest";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { MemoryRouter, useLocation } from "react-router-dom";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { aeLinkLabel, aeLinkParts } from "@/lib/aeLinkLabel";
+ import { AeLinkedText } from "./AeLinkedText";
+ 
++const getSessionSlim = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/sessionsApi", () => ({ getSessionSlim }));
++const Where = () => <i data-testid="where">{useLocation().pathname}</i>;
++
+ afterEach(cleanup);
+ 
++const CHAT = "0f0e59ed993446efa42135a5e80b95a1";
+ const GH = "https://github.com/acme/widgets";
+ 
+ describe("aeLinkLabel", () => {
+@@ -27,8 +33,16 @@ describe("aeLinkLabel", () => {
+     ["https://example.com/%E0%A4%A", "example.com - %E0%A4%A"],
+   ])("names %s", (href, label) => expect(aeLinkLabel(href)).toBe(label));
+ 
+-  it("cuts a very long name and refuses what is not a web link", () => {
+-    expect(aeLinkLabel(`https://example.com/${"a".repeat(200)}`)).toHaveLength(60);
++  it("cuts a long page from its end and a long site from its start, so the real site shows", () => {
++    expect(aeLinkLabel(`https://example.com/${"a".repeat(200)}`)).toBe(
++      `example.com - ${"a".repeat(39)}…`,
++    );
++    const label = aeLinkLabel("https://github.com.acme.widgets.actions.workflows.evil.example/x");
++    expect(label).toMatch(/^….*\.evil\.example - x$/);
++    expect(label).not.toContain("github.com");
++  });
++
++  it("refuses what is not a web link", () => {
+     expect(aeLinkLabel("javascript:alert(1)")).toBeNull();
+     expect(aeLinkLabel("https://")).toBeNull();
+   });
+@@ -45,17 +59,29 @@ describe("aeLinkParts", () => {
+       { href: `${GH}/issues/2`, label: "widgets - issue 2" },
+       { text: "), done" },
+     ]);
+-    expect(hrefs("https://en.wikipedia.org/wiki/Star_(glyph).")).toEqual([
+-      "https://en.wikipedia.org/wiki/Star_(glyph)",
+-    ]);
++    const glyph = "https://en.wikipedia.org/wiki/Star_(glyph)";
++    expect(hrefs(`${glyph}.`)).toEqual([glyph]);
++    expect(hrefs(`[the star](${glyph})`)).toEqual([glyph]);
++    expect(hrefs(`“${GH}” and ${GH}… or ‘${GH}’`)).toEqual([GH, GH, GH]);
++    expect(hrefs("[see http://[::1]]")).toEqual(["http://[::1]"]);
+   });
+ 
+-  it("keeps a markdown link's own words", () => {
++  it("keeps a markdown link's own words and adds the site it opens", () => {
+     expect(aeLinkParts(`Read [the notes](${GH}/pull/1) first`)).toEqual([
+       { text: "Read " },
+-      { href: `${GH}/pull/1`, label: "the notes" },
++      { href: `${GH}/pull/1`, label: "the notes (github.com)" },
+       { text: " first" },
+     ]);
++    const label = (text: string) => aeLinkParts(text).flatMap((p) => ("href" in p ? p.label : []));
++    expect(label("[github.com/settings/tokens](https://evil.example/x)")).toEqual([
++      "github.com/settings/tokens (evil.example)",
++    ]);
++    expect(label("[https://github.com](https://evil.example/x)")).toEqual(["evil.example - x"]);
++  });
++
++  it("links another chat's own path, and no other path", () => {
++    expect(hrefs(`see /c/${CHAT}, then [Build](/c/${CHAT})`)).toEqual([`/c/${CHAT}`, `/c/${CHAT}`]);
++    expect(hrefs(`src/c/${CHAT} /c/short [x](/c/short) /srv/a`)).toEqual([]);
+   });
+ 
+   it("passes text with no web link through whole", () => {
+@@ -80,4 +106,23 @@ describe("AeLinkedText", () => {
+     expect(link).toHaveAttribute("rel", "noreferrer");
+     expect(container.textContent).toBe("open widgets - release.yml signed in");
+   });
++
++  it("leaves a user name out of the address on hover", () => {
++    render(<AeLinkedText text="https://github.com@evil.example/o/r" />);
++    expect(screen.getByRole("link")).toHaveAttribute("title", "https://evil.example/o/r");
++  });
++
++  it("shows a chat's title for its address and opens it in the app", async () => {
++    getSessionSlim.mockResolvedValue({ title: "Builder: decks" });
++    render(
++      <MemoryRouter>
++        <AeLinkedText text={`Look at /c/${CHAT}.`} />
++        <Where />
++      </MemoryRouter>,
++    );
++    const link = await screen.findByRole("link", { name: "Builder: decks" });
++    expect(link).not.toHaveAttribute("target");
++    fireEvent.click(link);
++    expect(screen.getByTestId("where").textContent).toBe(`/c/${CHAT}`);
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeLinkedText.tsx b/web/src/components/aeProgress/AeLinkedText.tsx
+index a8a603350cbe266780e8a40a4c058da5ba679372..135aa0ff6643f849e9584811d995d20664040d83 100644
+--- a/web/src/components/aeProgress/AeLinkedText.tsx
++++ b/web/src/components/aeProgress/AeLinkedText.tsx
+@@ -1,6 +1,6 @@
+ import { Fragment, useMemo } from "react";
+ import { SessionAwareAnchor } from "@/components/blocks/AeSessionLink";
+-import { aeLinkParts } from "@/lib/aeLinkLabel";
++import { aeLinkParts, aeLinkTitle } from "@/lib/aeLinkLabel";
+ 
+ /**
+  * A card's plain words with its web links live: each shows its page's name, the full address on
+@@ -12,7 +12,7 @@ export function AeLinkedText({ text }: { text: string }) {
+   return parts.map((part, index) =>
+     "href" in part ? (
+       // oxlint-disable-next-line no-array-index-key -- parts of one fixed text, never reordered
+-      <SessionAwareAnchor key={index} href={part.href} title={part.href}>
++      <SessionAwareAnchor key={index} href={part.href} title={aeLinkTitle(part.href)}>
+         {part.label}
+       </SessionAwareAnchor>
+     ) : (
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 73a651230c77e131174a6dc31bd29fe132e38cca..ec903caad437cd7f435a226eb784bc903a4d79ef 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -218,6 +218,19 @@ describe("AeQuestionCards", () => {
+     expect(within(rows[0]).getByTestId("ae-q-kind").textContent).toBe("TASK");
+   });
+ 
++  it("keeps a link whole when its words hold a question mark, and links the detail line", () => {
++    const notes = "https://github.com/acme/widgets/pull/1";
++    renderCards([item({ text: `Read [Ready? Notes](${notes}) now? Then see ${notes}.` })]);
++    const card = screen.getByTestId("ae-q-card");
++    expect(within(card).getByTestId("ae-q-text").textContent).toBe(
++      "Read Ready? Notes (github.com) now?",
++    );
++    expect(within(card).getByRole("link", { name: "widgets - PR 1" })).toHaveAttribute(
++      "href",
++      notes,
++    );
++  });
++
+   it("posts a choice once to the server's queue, and moves the card to queued", async () => {
+     const client = seeded([item({})]);
+     renderCards([item({})], SID, client);
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 1b85f9614259ca49706324a2a1004e68d9ae34e6..653c0718a3afecae89f1f6f3d238f96d63e7f2c9 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -169,6 +169,14 @@ afterEach(() => {
+ });
+ 
+ describe("the inbox", () => {
++  it("draws a web link in a card's words as a named link", () => {
++    const run = "https://github.com/acme/widgets/actions/workflows/release.yml";
++    renderInbox([item({ text: `Start ${run} now?` })]);
++    const link = screen.getByRole("link", { name: "widgets - release.yml" });
++    expect(link).toHaveAttribute("href", run);
++    expect(link).toHaveAttribute("target", "_blank");
++  });
++
+   it("groups by chat, stopped chats first with a red mark, under one count", () => {
+     renderInbox([RUN, STEP, VOTE, item({})]);
+     expect(screen.getByRole("heading")).toHaveTextContent("Your move · 4 across 2 chats");
+diff --git a/web/src/lib/aeLinkLabel.ts b/web/src/lib/aeLinkLabel.ts
+index f376884b091ae907f4a142ea59ec16cf11978454..b0ad5514a233553468f8dc69f37c72b02ba4cc9d 100644
+--- a/web/src/lib/aeLinkLabel.ts
++++ b/web/src/lib/aeLinkLabel.ts
+@@ -6,15 +6,18 @@ import { aeStripFormatChars } from "@/lib/aeWaitingActions";
+ 
+ export type AeTextPart = { text: string } | { href: string; label: string };
+ 
+-// `[words](url)`, or a bare http(s) address up to the next space, quote or angle bracket.
+-const LINK = /\[([^[\]\n]+)\]\((https?:\/\/[^\s()<>]+)\)|https?:\/\/[^\s<>"`]+/gi;
++// `[words](url)`, or a bare address up to the next space, quote or angle bracket. An address is
++// http(s), or another chat's own `/c/<id>` path.
++const LINK =
++  /\[([^[\]\n]+)\]\(((?:https?:\/\/|\/c\/)(?:[^\s()<>]|\([^\s()<>]*\))+)\)|(?:https?:\/\/|(?<![\w/.:-])\/c\/(?=[0-9a-f]{32}))[^\s<>"`“”«»…]+/gi;
+ // First path steps on github.com that are GitHub's own pages, not an owner's name.
+ const GITHUB_PAGES = new Set(
+   "apps codespaces enterprises login marketplace notifications organizations orgs search settings sponsors topics users".split(
+     " ",
+   ),
+ );
+-const LABEL_MAX = 60;
++const SITE_MAX = 40;
++const PAGE_MAX = 40;
+ 
+ function decoded(step: string): string {
+   try {
+@@ -36,6 +39,24 @@ function githubPage(steps: string[]): string {
+   return last;
+ }
+ 
++/** The host with its end always in view: `github.com.evil.example` never reads as github.com. */
++function siteName(url: URL): string {
++  const site = url.host.replace(/^www\./, "");
++  return site.length > SITE_MAX ? `…${site.slice(1 - SITE_MAX)}` : site;
++}
++
++/** The full address for the hover, without a user name that could pass for the site. */
++export function aeLinkTitle(href: string): string {
++  try {
++    const url = new URL(href);
++    url.username = "";
++    url.password = "";
++    return url.href;
++  } catch {
++    return href;
++  }
++}
++
+ /**
+  * The words for a link: "repo - page" on github.com ("widgets - release.yml"), "site - page"
+  * anywhere else, so a link off GitHub always names the site it opens. Null when not a web link.
+@@ -49,7 +70,7 @@ export function aeLinkLabel(href: string): string | null {
+   }
+   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+   const steps = url.pathname.split("/").filter(Boolean).map(decoded);
+-  let site = url.host.replace(/^www\./, "");
++  let site = siteName(url);
+   let page: string;
+   if (site === "github.com" && steps.length > 1 && !GITHUB_PAGES.has(steps[0].toLowerCase())) {
+     site = steps[1];
+@@ -59,8 +80,8 @@ export function aeLinkLabel(href: string): string | null {
+     const hash = url.hash.startsWith("#/") ? url.hash.slice(2).split(/[/?]/).filter(Boolean) : [];
+     page = decoded(hash.at(-1) ?? "") || (steps.at(-1) ?? "");
+   }
+-  const label = page ? `${site} - ${page}` : site;
+-  return label.length > LABEL_MAX ? `${label.slice(0, LABEL_MAX - 1)}…` : label;
++  if (page.length > PAGE_MAX) page = `${page.slice(0, PAGE_MAX - 1)}…`;
++  return page ? `${site} - ${page}` : site;
+ }
+ 
+ /** A bare address without the sentence's own punctuation after it. */
+@@ -68,16 +89,17 @@ function trimmed(address: string): string {
+   let end = address.length;
+   for (; end > 0; end -= 1) {
+     const last = address[end - 1];
+-    if (/[.,;:!?'*\]}]/.test(last)) continue;
++    if (/[.,;:!?'’*}]/.test(last)) continue;
+     // A closing bracket belongs to the address only when it opened there.
+     const inside = address.slice(0, end);
+-    if (last === ")" && inside.split(")").length > inside.split("(").length) continue;
++    const open = last === ")" ? "(" : last === "]" ? "[" : null;
++    if (open && inside.split(last).length > inside.split(open).length) continue;
+     break;
+   }
+   return address.slice(0, end);
+ }
+ 
+-/** `text` cut into plain words and links, in order; joined back it reads as written. */
++/** `text` cut into plain words and links, in order; the words between links are kept as written. */
+ export function aeLinkParts(text: string): AeTextPart[] {
+   const parts: AeTextPart[] = [];
+   let from = 0;
+@@ -85,11 +107,16 @@ export function aeLinkParts(text: string): AeTextPart[] {
+     const named = match[1]?.trim();
+     const href = match[2] ?? trimmed(match[0]);
+     // A chat's address stays whole: the session anchor puts the chat's title in its place.
+-    const label = sessionLinkRoute(href) ? href : aeLinkLabel(href);
++    const chat = sessionLinkRoute(href) !== null;
++    const label = chat ? href : aeLinkLabel(href);
+     if (!label) continue;
+     if (match.index > from) parts.push({ text: text.slice(from, match.index) });
+-    // Link words that are themselves an address get the page's name too.
+-    parts.push({ href, label: named && !/^https?:/i.test(named) ? named : label });
++    // The card's own words never stand alone: they could name a site the link does not open.
++    const words = named && !/^https?:/i.test(named) ? named : null;
++    parts.push({
++      href,
++      label: words === null ? label : chat ? words : `${words} (${siteName(new URL(href))})`,
++    });
+     from = match.index + (match[2] ? match[0].length : href.length);
+   }
+   if (from < text.length) parts.push({ text: text.slice(from) });
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 2b1ee0ce783c6643be18541abd6a010a35b55134..8e6208664b03ca1997365e983f2ba99c4d94ce86 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -446,8 +446,10 @@ export function aeStepMessageUrl(
+  * split is after the first "?" that more words follow; otherwise it is all question.
+  */
+ export function aeQuestionParts(text: string): { question: string; detail: string } {
+-  const at = text.indexOf("? ");
+-  if (at < 0) return { question: text, detail: "" };
++  // A "? " inside a `[words](url)` link is the link's, not the end of the question.
++  const end = [...text.matchAll(/\[[^[\]\n]+\]\(\S+\)|\? /g)].find((m) => m[0] === "? ");
++  if (!end) return { question: text, detail: "" };
++  const at = end.index;
+   const detail = text.slice(at + 2).trim();
+   return detail ? { question: text.slice(0, at + 1), detail } : { question: text, detail: "" };
+ }

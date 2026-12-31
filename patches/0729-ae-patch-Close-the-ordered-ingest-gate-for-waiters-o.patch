@@ -1,0 +1,748 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:23:48 -0800
+Subject: [PATCH] [ae-patch] Close the ordered-ingest gate for waiters orphaned
+ by session teardown
+
+---
+ omnigent/runner/app.py             | 425 +++++++++++++++--------------
+ omnigent/runner/ingest_gate.py     |  19 +-
+ omnigent/runner/native_controls.py | 109 ++++----
+ tests/runner/test_ingest_gate.py   |  62 ++++-
+ 4 files changed, 364 insertions(+), 251 deletions(-)
+
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index 1d927e167eaa0f35ed1af60e69d7a3dfadaa01d9..064175becb4facc650dd1923c581ba31dab10573 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -105,7 +105,12 @@ from omnigent.runner.background_titles import (
+ )
+ from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
+ from omnigent.runner.codex.goal import CodexGoalRunner
+-from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
++from omnigent.runner.ingest_gate import (
++    IngestCondition,
++    IngestGateClosed,
++    close_ingest_gate,
++    ordered_ingest,
++)
+ from omnigent.runner.launch_failure import FailureDiagnosis, classify_terminal_failure
+ from omnigent.runner.mcp_execution_registry import (
+     McpExecutionRegistry,
+@@ -3336,7 +3341,8 @@ def create_runner_app(
+         _native_interrupt_runner.clear_pending_interrupt(session_id)
+         _ingest_next_seq.pop(session_id, None)
+         _ingest_now_serving.pop(session_id, None)
+-        _ingest_cond.pop(session_id, None)
++        _closed_ingest_cond = _ingest_cond.pop(session_id, None)
++        await close_ingest_gate(_closed_ingest_cond)
+         _codex_terminal_ensure_locks.pop(session_id, None)
+         _claude_terminal_ensure_locks.pop(session_id, None)
+         _pi_terminal_ensure_locks.pop(session_id, None)
+@@ -4248,82 +4254,88 @@ def create_runner_app(
+     async def _check_and_start_next_turn(
+         session_id: str,
+     ) -> None:
+-        async with ordered_ingest(_ingest_next_seq, _ingest_now_serving, _ingest_cond, session_id):
+-            if session_id in _active_turns:
+-                return
+-
+-            buf = _session_message_buffers.get(session_id)
+-            if not buf:
+-                _rewake_parent_if_inbox_stranded(session_id)
+-                return
++        try:
++            async with ordered_ingest(
++                _ingest_next_seq, _ingest_now_serving, _ingest_cond, session_id
++            ):
++                if session_id in _active_turns:
++                    return
+ 
+-            pending_bridge_dir = await _pending_claude_prompt_bridge_dir(session_id)
+-            # Stop/delete can clear the queue while the pane inspection is in flight.
+-            buf = _session_message_buffers.get(session_id)
+-            if not buf:
+-                return
+-            if pending_bridge_dir is not None:
+-                _start_claude_prompt_waiter(session_id, pending_bridge_dir)
+-                return
++                buf = _session_message_buffers.get(session_id)
++                if not buf:
++                    _rewake_parent_if_inbox_stranded(session_id)
++                    return
+ 
+-            # A buffered claude-sdk /compact must dispatch as its OWN turn: the
+-            # SDK runs native compaction only when /compact is the turn prompt,
+-            # but the default non-native drain coalesces the whole buffer and
+-            # dispatches only the last body — burying a /compact behind a later
+-            # message and silently no-opping it (the runner already returned 200,
+-            # so the server won't fall back). Drain one at a time (like native)
+-            # whenever a /compact is buffered, so each lands as its own turn.
+-            if _is_native_harness(session_id) or any(_is_sdk_compact_body(b) for b in buf):
+-                next_body = buf.pop(0)
++                pending_bridge_dir = await _pending_claude_prompt_bridge_dir(session_id)
++                # Stop/delete can clear the queue while the pane inspection is in flight.
++                buf = _session_message_buffers.get(session_id)
+                 if not buf:
+-                    _session_message_buffers.pop(session_id, None)
+-                _session_histories.setdefault(session_id, []).append(
+-                    {
+-                        "type": "message",
+-                        "role": next_body.get("role", "user"),
+-                        "content": next_body.get("content", []),
+-                    }
+-                )
+-            else:
+-                all_bodies = list(buf)
+-                buf.clear()
+-                _session_message_buffers.pop(session_id, None)
++                    return
++                if pending_bridge_dir is not None:
++                    _start_claude_prompt_waiter(session_id, pending_bridge_dir)
++                    return
+ 
+-                for body in all_bodies:
++                # A buffered claude-sdk /compact must dispatch as its OWN turn: the
++                # SDK runs native compaction only when /compact is the turn prompt,
++                # but the default non-native drain coalesces the whole buffer and
++                # dispatches only the last body — burying a /compact behind a later
++                # message and silently no-opping it (the runner already returned 200,
++                # so the server won't fall back). Drain one at a time (like native)
++                # whenever a /compact is buffered, so each lands as its own turn.
++                if _is_native_harness(session_id) or any(_is_sdk_compact_body(b) for b in buf):
++                    next_body = buf.pop(0)
++                    if not buf:
++                        _session_message_buffers.pop(session_id, None)
+                     _session_histories.setdefault(session_id, []).append(
+                         {
+                             "type": "message",
+-                            "role": body.get("role", "user"),
+-                            "content": body.get("content", []),
++                            "role": next_body.get("role", "user"),
++                            "content": next_body.get("content", []),
+                         }
+                     )
+-                next_body = all_bodies[-1]
+-
+-            if _is_sdk_compact_body(next_body):
+-                # This buffered /compact now dispatches as its own turn. Mirror the
+-                # idle path: publish the spinner up front AND set the flag, so
+-                # (a) the relay swallows the executor's own duplicate in_progress
+-                # (single spinner), and (b) _on_proxy_stream_end publishes `failed`
+-                # if the turn ends without a `response.compaction.completed` (a real
+-                # executor path — the compaction-complete event can be None) rather
+-                # than stranding the spinner. The prior turn has ended, so showing
+-                # "Compacting…" now is accurate.
+-                _publish_event(
+-                    session_id,
+-                    {"type": "response.compaction.in_progress", "task_id": session_id},
++                else:
++                    all_bodies = list(buf)
++                    buf.clear()
++                    _session_message_buffers.pop(session_id, None)
++
++                    for body in all_bodies:
++                        _session_histories.setdefault(session_id, []).append(
++                            {
++                                "type": "message",
++                                "role": body.get("role", "user"),
++                                "content": body.get("content", []),
++                            }
++                        )
++                    next_body = all_bodies[-1]
++
++                if _is_sdk_compact_body(next_body):
++                    # This buffered /compact now dispatches as its own turn. Mirror the
++                    # idle path: publish the spinner up front AND set the flag, so
++                    # (a) the relay swallows the executor's own duplicate in_progress
++                    # (single spinner), and (b) _on_proxy_stream_end publishes `failed`
++                    # if the turn ends without a `response.compaction.completed` (a real
++                    # executor path — the compaction-complete event can be None) rather
++                    # than stranding the spinner. The prior turn has ended, so showing
++                    # "Compacting…" now is accurate.
++                    _publish_event(
++                        session_id,
++                        {"type": "response.compaction.in_progress", "task_id": session_id},
++                    )
++                    _sdk_compact_inprogress.add(session_id)
++                _begin_turn_slot(session_id)
++                _publish_turn_status(session_id, "running")
++                _turn_task = asyncio.create_task(
++                    _run_turn_bg(next_body, session_id),
++                    name=f"turn-cont-{session_id}",
+                 )
+-                _sdk_compact_inprogress.add(session_id)
+-            _begin_turn_slot(session_id)
+-            _publish_turn_status(session_id, "running")
+-            _turn_task = asyncio.create_task(
+-                _run_turn_bg(next_body, session_id),
+-                name=f"turn-cont-{session_id}",
+-            )
+-            _active_turns[session_id] = _turn_task
+-            _turn_task.add_done_callback(
+-                _background_tasks.discard,
+-            )
+-            _background_tasks.add(_turn_task)
++                _active_turns[session_id] = _turn_task
++                _turn_task.add_done_callback(
++                    _background_tasks.discard,
++                )
++                _background_tasks.add(_turn_task)
++        except IngestGateClosed:
++            _logger.info("ingest gate closed before next turn start: session=%s", session_id)
++            return
+ 
+     app.state.check_and_start_next_turn = _check_and_start_next_turn
+ 
+@@ -6320,160 +6332,171 @@ def create_runner_app(
+             if _is_native_harness(conversation_id):
+                 resource_registry.note_session_turn_started(conversation_id)
+ 
+-            async with ordered_ingest(
+-                _ingest_next_seq, _ingest_now_serving, _ingest_cond, conversation_id
+-            ):
+-                _raw_content = message_body.get("content")
+-                if isinstance(_raw_content, list):
+-                    message_body["content"] = await _resolve_forwarded_message_content(
+-                        _raw_content,
+-                        session_id=conversation_id,
+-                        server_client=server_client,
+-                    )
+-
+-                if conversation_id in _active_turns:
+-                    _native = _is_native_harness(conversation_id)
+-                    _awaiting_approval = pending_approvals.has_pending(conversation_id)
+-                    _can_forward = (
+-                        not _native
+-                        and not _awaiting_approval
+-                        and conversation_id in _live_response_id
+-                    )
+-                    if _can_forward:
+-                        message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
+-                    _logger.info(
+-                        "post_session_events: buffering message for active turn conv=%s "
+-                        "native=%s awaiting_approval=%s",
+-                        conversation_id,
+-                        _native,
+-                        _awaiting_approval,
+-                        extra={"session_id": conversation_id},
+-                    )
+-                    _session_message_buffers.setdefault(
+-                        conversation_id,
+-                        [],
+-                    ).append(message_body)
+-                    if _can_forward and process_manager is not None:
+-                        try:
+-                            _hc = await process_manager.get_client(conversation_id, "any")
+-                            _injection_resp = await _hc.post(
+-                                f"/v1/sessions/{conversation_id}/events",
+-                                json=message_body,
+-                                timeout=5.0,
+-                            )
+-                            if _injection_resp.status_code >= 400:
+-                                _logger.warning(
+-                                    "post_session_events: mid-turn injection forward rejected "
+-                                    "conv=%s status=%s body=%s",
+-                                    conversation_id,
+-                                    _injection_resp.status_code,
+-                                    _response_body_preview(_injection_resp),
+-                                    extra={"session_id": conversation_id},
+-                                )
+-                            else:
+-                                _logger.debug(
+-                                    "post_session_events: mid-turn injection forward accepted "
+-                                    "conv=%s status=%s",
+-                                    conversation_id,
+-                                    _injection_resp.status_code,
+-                                    extra={"session_id": conversation_id},
+-                                )
+-                        except (httpx.HTTPError, RuntimeError, asyncio.TimeoutError):
+-                            _logger.debug(
+-                                "mid-turn injection forward failed for %s; "
+-                                "LLM will see message on next turn",
+-                                conversation_id,
+-                                exc_info=True,
+-                                extra={"session_id": conversation_id},
+-                            )
+-                    return JSONResponse(
+-                        status_code=202,
+-                        content={
+-                            "status": "buffered",
+-                            "detail": ("Message buffered; active turn will process it."),
+-                        },
+-                    )
+-
+-                if _session_harness_name(conversation_id) == "claude-native":
+-                    pending_bridge_dir = None
+-                    has_queued_messages = bool(_session_message_buffers.get(conversation_id))
+-                    if not has_queued_messages:
+-                        pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
+-                            conversation_id
++            try:
++                async with ordered_ingest(
++                    _ingest_next_seq, _ingest_now_serving, _ingest_cond, conversation_id
++                ):
++                    _raw_content = message_body.get("content")
++                    if isinstance(_raw_content, list):
++                        message_body["content"] = await _resolve_forwarded_message_content(
++                            _raw_content,
++                            session_id=conversation_id,
++                            server_client=server_client,
+                         )
+-                    if has_queued_messages or pending_bridge_dir is not None:
+-                        if conversation_id not in _session_histories:
+-                            _session_histories[conversation_id] = await _load_history_as_input(
+-                                conversation_id,
+-                                drop_item_id=message_body.get("persisted_item_id"),
+-                            )
+-                        _session_message_buffers.setdefault(conversation_id, []).append(
+-                            message_body
++
++                    if conversation_id in _active_turns:
++                        _native = _is_native_harness(conversation_id)
++                        _awaiting_approval = pending_approvals.has_pending(conversation_id)
++                        _can_forward = (
++                            not _native
++                            and not _awaiting_approval
++                            and conversation_id in _live_response_id
+                         )
+-                        _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
++                        if _can_forward:
++                            message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
+                         _logger.info(
+-                            "post_session_events: buffering message for pending Claude prompt "
+-                            "conv=%s",
++                            "post_session_events: buffering message for active turn conv=%s "
++                            "native=%s awaiting_approval=%s",
+                             conversation_id,
++                            _native,
++                            _awaiting_approval,
+                             extra={"session_id": conversation_id},
+                         )
++                        _session_message_buffers.setdefault(
++                            conversation_id,
++                            [],
++                        ).append(message_body)
++                        if _can_forward and process_manager is not None:
++                            try:
++                                _hc = await process_manager.get_client(conversation_id, "any")
++                                _injection_resp = await _hc.post(
++                                    f"/v1/sessions/{conversation_id}/events",
++                                    json=message_body,
++                                    timeout=5.0,
++                                )
++                                if _injection_resp.status_code >= 400:
++                                    _logger.warning(
++                                        "post_session_events: mid-turn injection forward rejected "
++                                        "conv=%s status=%s body=%s",
++                                        conversation_id,
++                                        _injection_resp.status_code,
++                                        _response_body_preview(_injection_resp),
++                                        extra={"session_id": conversation_id},
++                                    )
++                                else:
++                                    _logger.debug(
++                                        "post_session_events: mid-turn injection forward accepted "
++                                        "conv=%s status=%s",
++                                        conversation_id,
++                                        _injection_resp.status_code,
++                                        extra={"session_id": conversation_id},
++                                    )
++                            except (httpx.HTTPError, RuntimeError, asyncio.TimeoutError):
++                                _logger.debug(
++                                    "mid-turn injection forward failed for %s; "
++                                    "LLM will see message on next turn",
++                                    conversation_id,
++                                    exc_info=True,
++                                    extra={"session_id": conversation_id},
++                                )
+                         return JSONResponse(
+                             status_code=202,
+                             content={
+                                 "status": "buffered",
+-                                "detail": "Message buffered until the pending prompt is resolved.",
++                                "detail": ("Message buffered; active turn will process it."),
+                             },
+                         )
+ 
+-                new_item = {
+-                    "type": "message",
+-                    "role": message_body.get("role", "user"),
+-                    "content": message_body.get("content", []),
+-                }
+-                if conversation_id in _session_histories:
+-                    _session_histories[conversation_id].append(new_item)
+-                else:
+-                    persisted_item_id = message_body.get("persisted_item_id")
+-                    loaded = await _load_history_as_input(
++                    if _session_harness_name(conversation_id) == "claude-native":
++                        pending_bridge_dir = None
++                        has_queued_messages = bool(_session_message_buffers.get(conversation_id))
++                        if not has_queued_messages:
++                            pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
++                                conversation_id
++                            )
++                        if has_queued_messages or pending_bridge_dir is not None:
++                            if conversation_id not in _session_histories:
++                                _session_histories[conversation_id] = await _load_history_as_input(
++                                    conversation_id,
++                                    drop_item_id=message_body.get("persisted_item_id"),
++                                )
++                            _session_message_buffers.setdefault(conversation_id, []).append(
++                                message_body
++                            )
++                            _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
++                            _logger.info(
++                                "post_session_events: buffering message for pending Claude prompt "
++                                "conv=%s",
++                                conversation_id,
++                                extra={"session_id": conversation_id},
++                            )
++                            return JSONResponse(
++                                status_code=202,
++                                content={
++                                    "status": "buffered",
++                                    "detail": (
++                                        "Message buffered until the pending prompt is resolved."
++                                    ),
++                                },
++                            )
++
++                    new_item = {
++                        "type": "message",
++                        "role": message_body.get("role", "user"),
++                        "content": message_body.get("content", []),
++                    }
++                    if conversation_id in _session_histories:
++                        _session_histories[conversation_id].append(new_item)
++                    else:
++                        persisted_item_id = message_body.get("persisted_item_id")
++                        loaded = await _load_history_as_input(
++                            conversation_id,
++                            drop_item_id=persisted_item_id,
++                        )
++                        loaded.append(new_item)
++                        _session_histories[conversation_id] = loaded
++
++                    _begin_turn_slot(conversation_id)
++                    _logger.info(
++                        "post_session_events: starting background turn conv=%s",
+                         conversation_id,
+-                        drop_item_id=persisted_item_id,
++                        extra={"session_id": conversation_id},
+                     )
+-                    loaded.append(new_item)
+-                    _session_histories[conversation_id] = loaded
+-
+-                _begin_turn_slot(conversation_id)
+-                _logger.info(
+-                    "post_session_events: starting background turn conv=%s",
+-                    conversation_id,
+-                    extra={"session_id": conversation_id},
+-                )
+ 
+-                _publish_turn_status(conversation_id, "running")
++                    _publish_turn_status(conversation_id, "running")
+ 
+-                if stream:
+-                    response = await _stream_message_to_harness(message_body, conversation_id)
+-                    if not isinstance(response, StreamingResponse):
+-                        _on_proxy_stream_end(
+-                            conversation_id,
+-                            error=_harness_error_response_error(response),
+-                        )
+-                    return response
++                    if stream:
++                        response = await _stream_message_to_harness(message_body, conversation_id)
++                        if not isinstance(response, StreamingResponse):
++                            _on_proxy_stream_end(
++                                conversation_id,
++                                error=_harness_error_response_error(response),
++                            )
++                        return response
+ 
+-                _turn_task = asyncio.create_task(
+-                    _run_turn_bg(message_body, conversation_id),
+-                    name=f"turn-{conversation_id}",
+-                )
+-                _active_turns[conversation_id] = _turn_task
+-                _turn_task.add_done_callback(
+-                    _background_tasks.discard,
+-                )
+-                _background_tasks.add(_turn_task)
++                    _turn_task = asyncio.create_task(
++                        _run_turn_bg(message_body, conversation_id),
++                        name=f"turn-{conversation_id}",
++                    )
++                    _active_turns[conversation_id] = _turn_task
++                    _turn_task.add_done_callback(
++                        _background_tasks.discard,
++                    )
++                    _background_tasks.add(_turn_task)
+ 
++                    return JSONResponse(
++                        status_code=202,
++                        content={
++                            "status": "accepted",
++                            "detail": "Turn started.",
++                        },
++                    )
++            except IngestGateClosed:
+                 return JSONResponse(
+-                    status_code=202,
++                    status_code=409,
+                     content={
+-                        "status": "accepted",
+-                        "detail": "Turn started.",
++                        "error": "session_closed",
++                        "detail": "The session was closed while this message waited.",
+                     },
+                 )
+ 
+diff --git a/omnigent/runner/ingest_gate.py b/omnigent/runner/ingest_gate.py
+index 3c29cbe3b0eb58a2a7b936960af564fdf7201295..8c0fa4686c038f09dcdee93af5910a28eab35b7a 100644
+--- a/omnigent/runner/ingest_gate.py
++++ b/omnigent/runner/ingest_gate.py
+@@ -15,6 +15,10 @@ from collections.abc import AsyncIterator, MutableMapping
+ from contextlib import asynccontextmanager
+ 
+ 
++class IngestGateClosed(RuntimeError):
++    """The session was torn down while this ticket was still waiting."""
++
++
+ class IngestCondition(asyncio.Condition):
+     """A condition that also remembers abandoned (cancelled) tickets."""
+ 
+@@ -50,7 +54,13 @@ async def ordered_ingest(
+     served = False
+     try:
+         async with cond:
+-            while now_serving.get(key, 0) != seq:
++            while True:
++                if conds.get(key) is not cond:
++                    # Teardown dropped this generation; never run beside the
++                    # recreated session's tickets.
++                    raise IngestGateClosed(key)
++                if now_serving.get(key, 0) == seq:
++                    break
+                 await cond.wait()
+         served = True
+         yield
+@@ -66,3 +76,10 @@ async def ordered_ingest(
+                 if current:
+                     _advance(now_serving, key, cond, seq)
+                 cond.notify_all()
++
++
++async def close_ingest_gate(cond: IngestCondition | None) -> None:
++    """Wake waiters on a popped condition so they see the key is gone."""
++    if cond is not None:
++        async with cond:
++            cond.notify_all()
+diff --git a/omnigent/runner/native_controls.py b/omnigent/runner/native_controls.py
+index 0c4a7f52ddb5b9b6f98290f4c6f790b68a83c092..89a7172db544de7f5309209e335582209f750972 100644
+--- a/omnigent/runner/native_controls.py
++++ b/omnigent/runner/native_controls.py
+@@ -30,7 +30,7 @@ from omnigent.runner.app_support import (
+     _client_safe_error_detail,
+     _SpecEntry,
+ )
+-from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
++from omnigent.runner.ingest_gate import IngestCondition, IngestGateClosed, ordered_ingest
+ from omnigent.runner.native import (
+     _AUTO_OPENCODE_SERVERS,
+     _SESSION_METADATA_PARAMS,
+@@ -1934,55 +1934,68 @@ def build_native_controls(
+         # the slot — the two turns then clobber each other's `_active_turns`
+         # entry and race the single live SDK client. Under the gate one reaches
+         # its bind before the other's check, so the loser buffers instead.
+-        async with ordered_ingest(_ingest_next_seq, _ingest_now_serving, _ingest_cond, conv_id):
+-            # A turn is already running: buffer so /compact runs as the next turn
+-            # rather than racing the live one; the buffer drains via
+-            # _check_and_start_next_turn once the active turn ends. The buffered
+-            # compact's own in_progress comes from the executor when it later runs
+-            # — publishing an up-front spinner here would show "Compacting…" while
+-            # the prior turn is still working, so only the idle path does that.
+-            if conv_id in _active_turns:
+-                _session_message_buffers.setdefault(conv_id, []).append(compact_body)
++        try:
++            async with ordered_ingest(
++                _ingest_next_seq, _ingest_now_serving, _ingest_cond, conv_id
++            ):
++                # A turn is already running: buffer so /compact runs as the next turn
++                # rather than racing the live one; the buffer drains via
++                # _check_and_start_next_turn once the active turn ends. The buffered
++                # compact's own in_progress comes from the executor when it later runs
++                # — publishing an up-front spinner here would show "Compacting…" while
++                # the prior turn is still working, so only the idle path does that.
++                if conv_id in _active_turns:
++                    _session_message_buffers.setdefault(conv_id, []).append(compact_body)
++                    return Response(status_code=200)
++
++                # Publish the compaction spinner up front so the UI shows "Compacting
++                # conversation…" immediately, like the native handlers — the executor's
++                # own in_progress fires only once the SDK PreCompact hook hits (mid-turn),
++                # by which point the generic running status has shown "Working…". The
++                # relay swallows the executor's later duplicate; `completed` (or the
++                # turn-end `failed` fallback in _on_proxy_stream_end) clears the spinner.
++                _publish_event(
++                    conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id}
++                )
++                _sdk_compact_inprogress.add(conv_id)
++                try:
++                    new_item: _JsonObject = {
++                        "type": "message",
++                        "role": "user",
++                        "content": compact_body["content"],
++                    }
++                    if conv_id in _session_histories:
++                        _session_histories[conv_id].append(new_item)
++                    else:
++                        loaded = await _load_history_as_input(conv_id)
++                        loaded.append(new_item)
++                        _session_histories[conv_id] = loaded
++
++                    _begin_turn_slot(conv_id)
++                    _publish_turn_status(conv_id, "running")
++                    _turn_task = asyncio.create_task(
++                        _run_turn_bg(compact_body, conv_id),
++                        name=f"compact-{conv_id}",
++                    )
++                    _active_turns[conv_id] = _turn_task
++                    _turn_task.add_done_callback(_background_tasks.discard)
++                    _background_tasks.add(_turn_task)
++                except Exception:
++                    # Never strand the spinner if the turn fails to start.
++                    _sdk_compact_inprogress.discard(conv_id)
++                    _publish_event(
++                        conv_id, {"type": "response.compaction.failed", "task_id": conv_id}
++                    )
++                    raise
+                 return Response(status_code=200)
+-
+-            # Publish the compaction spinner up front so the UI shows "Compacting
+-            # conversation…" immediately, like the native handlers — the executor's
+-            # own in_progress fires only once the SDK PreCompact hook hits (mid-turn),
+-            # by which point the generic running status has shown "Working…". The
+-            # relay swallows the executor's later duplicate; `completed` (or the
+-            # turn-end `failed` fallback in _on_proxy_stream_end) clears the spinner.
+-            _publish_event(
+-                conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id}
++        except IngestGateClosed:
++            return JSONResponse(
++                status_code=409,
++                content={
++                    "error": "session_closed",
++                    "detail": "The session was closed while this message waited.",
++                },
+             )
+-            _sdk_compact_inprogress.add(conv_id)
+-            try:
+-                new_item: _JsonObject = {
+-                    "type": "message",
+-                    "role": "user",
+-                    "content": compact_body["content"],
+-                }
+-                if conv_id in _session_histories:
+-                    _session_histories[conv_id].append(new_item)
+-                else:
+-                    loaded = await _load_history_as_input(conv_id)
+-                    loaded.append(new_item)
+-                    _session_histories[conv_id] = loaded
+-
+-                _begin_turn_slot(conv_id)
+-                _publish_turn_status(conv_id, "running")
+-                _turn_task = asyncio.create_task(
+-                    _run_turn_bg(compact_body, conv_id),
+-                    name=f"compact-{conv_id}",
+-                )
+-                _active_turns[conv_id] = _turn_task
+-                _turn_task.add_done_callback(_background_tasks.discard)
+-                _background_tasks.add(_turn_task)
+-            except Exception:
+-                # Never strand the spinner if the turn fails to start.
+-                _sdk_compact_inprogress.discard(conv_id)
+-                _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
+-                raise
+-            return Response(status_code=200)
+ 
+     async def _handle_claude_native_cost_popup(
+         conv_id: str,
+diff --git a/tests/runner/test_ingest_gate.py b/tests/runner/test_ingest_gate.py
+index 18b4dc3a6b3e8ffb069b926bd2fbb4e18d32524e..cbf65ea8108603ec5bd6cc8d5f509af85b1e5bdf 100644
+--- a/tests/runner/test_ingest_gate.py
++++ b/tests/runner/test_ingest_gate.py
+@@ -6,7 +6,12 @@ import asyncio
+ 
+ import pytest
+ 
+-from omnigent.runner.ingest_gate import IngestCondition, ordered_ingest
++from omnigent.runner.ingest_gate import (
++    IngestCondition,
++    IngestGateClosed,
++    close_ingest_gate,
++    ordered_ingest,
++)
+ 
+ 
+ class _Gate:
+@@ -178,3 +183,58 @@ async def test_teardown_does_not_poison_recreated_session(cancel_a: bool) -> Non
+     await asyncio.gather(a, return_exceptions=True)
+     await asyncio.wait_for(g.run("fresh"), timeout=1.0)
+     assert g.order == ["A", "fresh"]
++
++
++def _tear_down(g: _Gate) -> IngestCondition:
++    """Pop the per-key state like session teardown and return the old condition."""
++    g.next_seq.pop("c1", None)
++    g.now_serving.pop("c1", None)
++    return g.conds.pop("c1")
++
++
++@pytest.mark.asyncio
++async def test_teardown_wakes_waiter_which_raises_closed() -> None:
++    """A waiter on the old condition raises instead of sleeping forever."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    await _settle()
++    old = _tear_down(g)
++    await close_ingest_gate(old)
++    with pytest.raises(IngestGateClosed):
++        await asyncio.wait_for(b, timeout=1.0)
++    release_a.set()
++    await a
++    await asyncio.wait_for(g.run("fresh"), timeout=1.0)
++    assert g.order == ["A", "fresh"]
++    assert g.now_serving == {"c1": 1}
++    assert g.next_seq == {"c1": 1}
++    assert not g.conds["c1"].abandoned
++
++
++@pytest.mark.asyncio
++async def test_closed_waiter_never_runs_beside_new_generation() -> None:
++    """Even once the new generation reaches seq 1, the old waiter must not run."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    await _settle()
++    old = _tear_down(g)
++    # New generation takes ticket 0 and finishes, so now_serving is 1 (B's seq).
++    await asyncio.wait_for(g.run("fresh0"), timeout=1.0)
++    assert g.now_serving == {"c1": 1}
++    new_hold = asyncio.Event()
++    fresh1 = asyncio.create_task(g.run("fresh1", new_hold))
++    await _settle()
++    await close_ingest_gate(old)
++    with pytest.raises(IngestGateClosed):
++        await asyncio.wait_for(b, timeout=1.0)
++    new_hold.set()
++    release_a.set()
++    await asyncio.gather(a, fresh1)
++    assert g.order == ["A", "fresh0", "fresh1"]
++    assert g.now_serving == {"c1": 2}

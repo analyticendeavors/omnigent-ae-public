@@ -289,6 +289,9 @@ _PLAIN_AGGREGATE = {
     "review_findings": 0,
     "review_fixed": 0,
     "reviews_reported": 0,
+    "review_rounds": 0,
+    "review_rounds_with_tokens": 0,
+    "cost_per_fixed_finding_by_reviewer_kind": {},
 }
 
 
@@ -440,6 +443,9 @@ def test_stats_sum_cost_wall_tokens_raises_step_downs_hangs_and_review(
             "review_findings": 4,
             "review_fixed": 3,
             "reviews_reported": 1,
+            "review_rounds": 0,
+            "review_rounds_with_tokens": 0,
+            "cost_per_fixed_finding_by_reviewer_kind": {},
         }
     ]
 
@@ -745,3 +751,76 @@ def test_next_review_after_refuses_a_start_that_is_not_a_monday() -> None:
             "weekly",
             LA,
         )
+
+
+def test_cost_per_fixed_finding_by_reviewer_kind() -> None:
+    """Only reviewers with tokens count; a null-token native reviewer is left out of the ratio."""
+    detail = [
+        {"kind": "codex", "tokens": 1000, "cost_usd": 0.5, "findings_fixed": 2},
+        {"kind": "claude", "tokens": 3000, "cost_usd": 1.5, "findings_fixed": 1},
+        {"kind": "native", "tokens": None, "cost_usd": None, "findings_fixed": 4},
+    ]
+    runs = [
+        {
+            "review_rounds": [
+                {"reviewers": detail, "mismatch": False},
+                {"reviewers": [], "mismatch": False},
+            ]
+        },
+        {},
+    ]
+    rounds, with_tokens, by_kind = preset_review._by_reviewer_kind(runs)
+    assert (rounds, with_tokens) == (2, 1)
+    assert by_kind["codex"] == {"fixed": 2, "tokens_per_fixed": 500, "usd_per_fixed": 0.25}
+    assert by_kind["claude"]["tokens_per_fixed"] == 3000
+    assert "native" not in by_kind
+
+
+def _rounds(*reviewers: dict[str, Any], mismatch: bool = False) -> dict[str, Any]:
+    return {"review_rounds": [{"reviewers": list(reviewers), "mismatch": mismatch}]}
+
+
+def test_unpriced_reviewers_never_read_as_zero_dollars() -> None:
+    def rev(cost: float | None, fixed: int) -> dict[str, Any]:
+        return {"kind": "claude", "tokens": 100, "cost_usd": cost, "findings_fixed": fixed}
+
+    none = preset_review._by_reviewer_kind([_rounds(rev(None, 2))])[2]["claude"]
+    assert none["usd_per_fixed"] is None and none["tokens_per_fixed"] == 50
+    mixed = preset_review._by_reviewer_kind([_rounds(rev(None, 2), rev(1.0, 1))])[2]["claude"]
+    assert mixed["usd_per_fixed"] == 1.0  # priced cost over priced fixes only
+    assert mixed["tokens_per_fixed"] == round(200 / 3)
+
+
+def test_a_kind_that_fixed_nothing_and_a_mismatched_round_give_no_ratio() -> None:
+    zero = {"kind": "codex", "tokens": 100, "cost_usd": 1.0, "findings_fixed": 0}
+    out = preset_review._by_reviewer_kind([_rounds(zero), _rounds(zero, mismatch=True)])
+    assert out[0] == 2 and out[2]["codex"] == {
+        "fixed": 0,
+        "tokens_per_fixed": None,
+        "usd_per_fixed": None,
+    }
+    assert preset_review._by_reviewer_kind([_rounds(zero, mismatch=True)])[2] == {}
+
+
+def test_an_old_row_without_reviewer_detail_flows_through_the_aggregate() -> None:
+    from ae_omni_policies import preset_stats
+
+    line = {"review": {"reported": True, "rounds": [{"round": 1, "findings_fixed": 1}]}}
+    run = preset_stats.run_from_line(line)
+    assert preset_review._by_reviewer_kind([run]) == (1, 0, {})
+
+
+async def test_find_tasks_matches_the_name_as_the_server_compares_it() -> None:
+    rows = [
+        {"id": "a", "name": " preset REVIEW check ", "owner_user_id": "local"},
+        {"id": "b", "name": "Preset review check 2", "owner_user_id": "local"},
+    ]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"scheduled_tasks": rows})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as http:
+        found = await preset_review.find_tasks(http)
+    assert [row["id"] for row in found] == ["a"]

@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:15:59 -0800
+Subject: [PATCH] [ae-patch] Offer Looks good, merge for me on a look card
+ whose pull request merges on Ask me to merge
+
+---
+ .../aeProgress/AeLookApprove.test.tsx         | 206 +++++++++++++++-
+ .../components/aeProgress/AeLookApprove.tsx   | 222 ++++++++++++++----
+ .../components/aeProgress/AeQuestionCards.tsx |   7 +-
+ web/src/lib/aeLookApprove.ts                  |  52 ++++
+ web/src/lib/aeMergeForMe.ts                   |   2 +-
+ 5 files changed, 436 insertions(+), 53 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index f2d0274e88506b878aaddccfac02facec552c5e9..b4e3085e54aa25810fbb0277beedc80e9a23db8c 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -1,6 +1,8 @@
+ // Tests for a look card's Approve: it shows the pull request the server bound to the card (repo,
+ // number, title, short head SHA), posts with the browser's cookie and no body fields, and shows
+-// the server's refusal sentence.
++// the server's refusal sentence. On a pull request that merges on Ask me to merge it offers
++// "Looks good, merge for me" (2026-12-12): one cookie POST on the yes route with covers_look,
++// a green box with Take it back (a DELETE), and today's card in every other case.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+@@ -22,17 +24,49 @@ function json(status: number, body: unknown): Response {
+   });
+ }
+ 
+-function renderApprove() {
++function renderApprove(sessionId: string | null = null, answered = false) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   const binding = aeLookBinding(BOUND);
+   if (!binding) throw new Error("binding");
+   return render(
+     <QueryClientProvider client={client}>
+-      <AeLookApprove cardId="card1" binding={binding} />
++      <AeLookApprove cardId="card1" binding={binding} sessionId={sessionId} answered={answered} />
+     </QueryClientProvider>,
+   );
+ }
+ 
++const GATE_URL = `/v1/ae/git-mode?${new URLSearchParams({ pr: "https://github.com/acme/widgets/pull/42" })}`;
++const YES_URL = "/v1/ae/prs/acme/widgets/42/yes";
++
++type Answer = Response | (() => Promise<Response>);
++/** Route the mocked fetch: the gate read, the yes route (by method) and the Approve route. */
++function routes(over: { gate?: Answer; post?: Answer; del?: Answer; approve?: Answer } = {}) {
++  const gate = { mode: "ask", ask_reason: "mode", owner_yes: false, head: SHA };
++  mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
++    const pick = (a: Answer | undefined, fallback: () => Response) =>
++      a === undefined
++        ? Promise.resolve(fallback())
++        : typeof a === "function"
++          ? a()
++          : Promise.resolve(a.clone());
++    if (url === GATE_URL) return pick(over.gate, () => json(200, gate));
++    if (url === YES_URL && init?.method === "POST")
++      return pick(over.post, () => json(200, { sha: SHA, at: 1_765_500_000, covers_look: true }));
++    if (url === YES_URL && init?.method === "DELETE") return pick(over.del, () => json(200, {}));
++    return pick(over.approve, () => json(200, {}));
++  });
++}
++
++const tick = () =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, 0);
++  });
++
++const calls = (url: string, method?: string) =>
++  mocks.fetch.mock.calls.filter(
++    ([u, init]) => u === url && (method === undefined || (init as RequestInit)?.method === method),
++  );
++
+ describe("aeLookBinding", () => {
+   it("reads the server's binding and refuses anything malformed", () => {
+     expect(aeLookBinding(BOUND)).toEqual(BOUND);
+@@ -86,3 +120,169 @@ describe("AeLookApprove", () => {
+     expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
+   });
+ });
++
++describe("AeLookApprove: Looks good, merge for me", () => {
++  beforeEach(() => mocks.fetch.mockReset());
++  afterEach(cleanup);
++
++  it("shows both buttons and the help line when the pull request merges on Ask me to merge", async () => {
++    routes();
++    renderApprove("sess1");
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    expect(merge.textContent).toBe("Looks good, merge for me");
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve only");
++    expect(screen.getByTestId("ae-q-look-help").textContent).toBe(
++      "One time, for this commit only. It still waits for green checks and the recorded review.",
++    );
++    expect(screen.getByTestId("ae-q-look-pr").textContent).toBe(
++      "acme/widgets#42Fix the widget menu0123456",
++    );
++    const [, init] = calls(GATE_URL)[0] as [string, RequestInit];
++    expect(init.credentials).toBe("same-origin");
++  });
++
++  it.each([
++    ["Merge when ready", { mode: "ready", ask_reason: null, owner_yes: false, head: SHA }],
++    ["Through to main", { mode: "main", ask_reason: null, owner_yes: false, head: SHA }],
++    [
++      "an ask from a GitHub failure",
++      { mode: "ask", ask_reason: "github", owner_yes: false, head: null },
++    ],
++    ["an untracked ask", { mode: "ask", ask_reason: "untracked", owner_yes: false, head: SHA }],
++  ])("shows today's card on %s", async (_name, body) => {
++    routes({ gate: json(200, body) });
++    renderApprove("sess1");
++    await waitFor(() => expect(calls(GATE_URL)).toHaveLength(1));
++    await tick();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-help")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
++  });
++
++  it("shows today's card while the read loads and when it fails", async () => {
++    let release: (r: Response) => void = () => {};
++    routes({
++      gate: () =>
++        new Promise<Response>((r) => {
++          release = r;
++        }),
++    });
++    renderApprove("sess1");
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    release(json(503, { error: { message: "store down" } }));
++    await waitFor(() => expect(screen.getByTestId("ae-q-look").dataset.form).toBe("plain"));
++    await tick();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    cleanup();
++    routes({ gate: () => Promise.reject(new TypeError("offline")) });
++    renderApprove("sess1");
++    await waitFor(() => expect(calls(GATE_URL).length).toBeGreaterThan(1));
++    await tick();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++  });
++
++  it("keeps today's Answered on an answered card and does not read the gate", () => {
++    routes();
++    renderApprove("sess1", true);
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Answered");
++    expect(calls(GATE_URL)).toHaveLength(0);
++  });
++
++  it("sends one cookie POST with covers_look, the bound sha and the card's chat, then shows the green box", async () => {
++    routes();
++    renderApprove("sess1");
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    fireEvent.click(merge);
++    fireEvent.click(merge);
++    const box = await screen.findByTestId("ae-q-look-armed");
++    expect(calls(YES_URL, "POST")).toHaveLength(1);
++    const [, init] = calls(YES_URL, "POST")[0] as [string, RequestInit];
++    expect(JSON.parse(init.body as string)).toEqual({
++      sha: SHA,
++      session_id: "sess1",
++      covers_look: true,
++    });
++    expect(init.credentials).toBe("same-origin");
++    expect(new Headers(init.headers).has("Authorization")).toBe(false);
++    expect(box.textContent).toMatch(/^Your look and your yes, given /);
++    expect(box.textContent).toContain(
++      "Commit 0123456 merges once all checks pass and the review is recorded.",
++    );
++    expect(screen.getByTestId("ae-q-look-take-back").textContent).toBe("Take it back");
++    expect(screen.getByTestId("ae-q-look-pr")).toBeTruthy();
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-approve")).toBeNull();
++  });
++
++  it("Take it back sends DELETE and returns the card to its before state", async () => {
++    routes();
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    fireEvent.click(await screen.findByTestId("ae-q-look-take-back"));
++    await screen.findByTestId("ae-q-look-merge");
++    expect(calls(YES_URL, "DELETE")).toHaveLength(1);
++    const [, init] = calls(YES_URL, "DELETE")[0] as [string, RequestInit];
++    expect(init.credentials).toBe("same-origin");
++    expect(screen.queryByTestId("ae-q-look-armed")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve only");
++  });
++
++  it("shows the after state on load when a yes is stored for this head", async () => {
++    routes({ gate: json(200, { mode: "ask", ask_reason: "mode", owner_yes: true, head: SHA }) });
++    renderApprove("sess1");
++    const box = await screen.findByTestId("ae-q-look-armed");
++    expect(box.textContent).toContain("Your look and your yes are in");
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++  });
++
++  it("does not show a stored yes for a different head", async () => {
++    const other = "f".repeat(40);
++    routes({ gate: json(200, { mode: "ask", ask_reason: "mode", owner_yes: true, head: other }) });
++    renderApprove("sess1");
++    await screen.findByTestId("ae-q-look-merge");
++    expect(screen.queryByTestId("ae-q-look-armed")).toBeNull();
++  });
++
++  it("shows the server's sentence in red on a refusal and records nothing", async () => {
++    routes({
++      post: json(409, {
++        error: { message: "The pull request moved to a new commit; press again." },
++      }),
++    });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toBe(
++      "The pull request moved to a new commit; press again.",
++    );
++    expect(screen.queryByTestId("ae-q-look-armed")).toBeNull();
++    expect(screen.queryByTestId("ae-q-look-take-back")).toBeNull();
++    expect(screen.getByTestId("ae-q-look-merge")).toBeTruthy();
++  });
++
++  it.each([
++    ["no connection", () => Promise.reject(new TypeError("offline"))],
++    ["a 5xx", () => Promise.resolve(json(502, {}))],
++  ])("keeps Take it back after a lost answer (%s)", async (_name, post) => {
++    routes({ post });
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toBe(
++      "We could not confirm the yes. Take it back to be sure.",
++    );
++    expect(screen.getByTestId("ae-q-look-take-back")).toBeTruthy();
++  });
++
++  it("Approve only behaves as today's Approve", async () => {
++    routes();
++    renderApprove("sess1");
++    fireEvent.click(await screen.findByTestId("ae-q-look-approve"));
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approved"),
++    );
++    expect(calls("/v1/ae/cards/card1/approve-look", "POST")).toHaveLength(1);
++    expect(calls(YES_URL)).toHaveLength(0);
++    expect((screen.getByTestId("ae-q-look-approve") as HTMLButtonElement).disabled).toBe(true);
++    expect(screen.queryByTestId("ae-q-look-merge")).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 84870bdb3e045a8aa098b3946a7e1ff20654b83b..7a47d77f79a91b031084646af9f07be14d638cd3 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -1,82 +1,208 @@
+-import { useState } from "react";
+-import { useQueryClient } from "@tanstack/react-query";
+-import { GitPullRequestIcon } from "lucide-react";
+-import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+-import { aeLookRef, aeLookShortSha, approveAeLook, type AeLookBinding } from "@/lib/aeLookApprove";
++import { useRef, useState } from "react";
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { GitMergeIcon, GitPullRequestIcon } from "lucide-react";
++import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
++import {
++  AE_LOOK_APPROVE_ONLY,
++  AE_LOOK_MERGE_HELP,
++  AE_LOOK_MERGE_LABEL,
++  aeLookArmedText,
++  aeLookRef,
++  aeLookShortSha,
++  approveAeLook,
++  fetchAeLookGate,
++  type AeLookBinding,
++} from "@/lib/aeLookApprove";
++import {
++  AE_MERGE_FOR_ME_TAKE_BACK,
++  AeMergeYesError,
++  sayAeMergeYes,
++  takeBackAeMergeYes,
++} from "@/lib/aeMergeForMe";
++import { aeClock } from "@/lib/aeProgress";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+ 
++const gateKey = (b: AeLookBinding) => ["ae-look-gate", b.repo, b.number] as const;
++
+ /**
+  * A look card's Approve beside the pull request it approves, as the server read it from GitHub:
+  * owner/repo#number, title and short head SHA. Approving records the look for that head only.
+- * A card already answered (here or queued) keeps the pull request row but no live Approve.
++ * When the pull request merges on Ask me to merge, the card also offers "Looks good, merge for
++ * me": one press records the look and a one-time yes for that head. A card already answered
++ * (here or queued) keeps the pull request row but no live Approve.
+  */
+ export function AeLookApprove({
+   cardId,
+   binding,
++  sessionId = null,
+   answered = false,
+ }: {
+   cardId: string;
+   binding: AeLookBinding;
++  /** The card's chat, which the yes is given in; without one only Approve shows. */
++  sessionId?: string | null;
+   answered?: boolean;
+ }) {
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [done, setDone] = useState(false);
+-  const [failure, setFailure] = useState<string | null>(null);
+-  const approve = () => {
+-    if (busy || done || answered) return;
++  const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
++  const [yesAt, setYesAt] = useState<number | null>(null);
++  const [takenBack, setTakenBack] = useState(false);
++  const inFlight = useRef(false);
++  const gate = useQuery({
++    queryKey: gateKey(binding),
++    queryFn: () => fetchAeLookGate(binding),
++    enabled: !answered && Boolean(sessionId),
++    retry: false,
++    staleTime: 30_000,
++  });
++
++  const run = (work: () => Promise<void>) => {
++    if (inFlight.current) return;
++    inFlight.current = true;
+     setBusy(true);
+     setFailure(null);
+-    approveAeLook(cardId)
+-      .then(
+-        () => {
+-          setDone(true);
+-          void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-        },
+-        (error: unknown) => setFailure(error instanceof Error ? error.message : String(error)),
++    work()
++      .catch((error: unknown) =>
++        setFailure({
++          text: error instanceof Error ? error.message : String(error),
++          unsure: error instanceof AeMergeYesError && error.unsure,
++        }),
+       )
+-      .finally(() => setBusy(false));
++      .finally(() => {
++        inFlight.current = false;
++        setBusy(false);
++        void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++      });
+   };
++  const approve = () => {
++    if (done || answered) return;
++    run(async () => {
++      await approveAeLook(cardId);
++      setDone(true);
++    });
++  };
++  const merge = () => {
++    if (!sessionId) return;
++    run(async () => {
++      const yes = await sayAeMergeYes(binding, binding.sha, sessionId, true);
++      setTakenBack(false);
++      setYesAt(yes.at);
++    });
++  };
++  const takeBack = () =>
++    run(async () => {
++      await takeBackAeMergeYes(binding);
++      setYesAt(null);
++      setTakenBack(true);
++      void client.invalidateQueries({ queryKey: gateKey(binding) });
++    });
++
++  const read = gate.data;
++  const twoButtons = !answered && !done && Boolean(sessionId) && read?.askMode === true;
++  // A yes stored for this head before the card rendered shows the after state on load.
++  const storedYes = !takenBack && read?.ownerYes === true && read.head === binding.sha;
++  const armed = twoButtons && (yesAt !== null || storedYes);
++  const armedText = armed ? aeLookArmedText(binding, yesAt === null ? null : aeClock(yesAt)) : null;
+   const url = `https://github.com/${binding.repo}/pull/${binding.number}`;
++  const prLine = (
++    <a
++      href={url}
++      target="_blank"
++      rel="noreferrer"
++      className="flex min-w-0 flex-1 basis-56 items-center gap-1.5 text-[12.5px] text-muted-foreground hover:text-foreground"
++      title={binding.title ?? undefined}
++      data-testid="ae-q-look-pr"
++    >
++      <GitPullRequestIcon className="size-3.5 shrink-0" aria-hidden />
++      <span className="min-w-0 truncate font-semibold text-foreground">{aeLookRef(binding)}</span>
++      {binding.title && <span className="min-w-0 truncate">{binding.title}</span>}
++      <code className="shrink-0 rounded bg-muted px-1 font-mono text-[11.5px]">
++        {aeLookShortSha(binding)}
++      </code>
++    </a>
++  );
++  const takeBackButton = (
++    <button
++      type="button"
++      disabled={busy}
++      className={cn(AE_BTN, AE_BTN_OTHER)}
++      onClick={takeBack}
++      data-testid="ae-q-look-take-back"
++    >
++      {AE_MERGE_FOR_ME_TAKE_BACK}
++    </button>
++  );
++  const approveButton = (
++    <button
++      type="button"
++      disabled={busy || done || answered}
++      className={cn(AE_BTN, twoButtons ? AE_BTN_OTHER : AE_BTN_MAIN)}
++      onClick={approve}
++      aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
++      data-testid="ae-q-look-approve"
++    >
++      {done ? "Approved" : answered ? "Answered" : twoButtons ? AE_LOOK_APPROVE_ONLY : "Approve"}
++    </button>
++  );
++
+   return (
+-    <div className="mt-1.5 mb-2" data-testid="ae-q-look">
+-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+-        <button
+-          type="button"
+-          disabled={busy || done || answered}
+-          className={cn(AE_BTN, AE_BTN_MAIN)}
+-          onClick={approve}
+-          aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
+-          data-testid="ae-q-look-approve"
+-        >
+-          {done ? "Approved" : answered ? "Answered" : "Approve"}
+-        </button>
+-        <a
+-          href={url}
+-          target="_blank"
+-          rel="noreferrer"
+-          className="flex min-w-0 flex-1 basis-56 items-center gap-1.5 text-[12.5px] text-muted-foreground hover:text-foreground"
+-          title={binding.title ?? undefined}
+-          data-testid="ae-q-look-pr"
+-        >
+-          <GitPullRequestIcon className="size-3.5 shrink-0" aria-hidden />
+-          <span className="min-w-0 truncate font-semibold text-foreground">
+-            {aeLookRef(binding)}
+-          </span>
+-          {binding.title && <span className="min-w-0 truncate">{binding.title}</span>}
+-          <code className="shrink-0 rounded bg-muted px-1 font-mono text-[11.5px]">
+-            {aeLookShortSha(binding)}
+-          </code>
+-        </a>
+-      </div>
++    <div className="mt-1.5 mb-2" data-testid="ae-q-look" data-form={twoButtons ? "merge" : "plain"}>
++      {armedText ? (
++        <>
++          <div
++            role="status"
++            className="flex gap-2.5 rounded-lg border border-emerald-600/50 bg-emerald-500/10 px-3 py-2 text-[13px] leading-[1.45] text-foreground dark:border-emerald-500/40 dark:bg-emerald-500/[0.08] dark:text-[#f1f1f3]"
++            data-testid="ae-q-look-armed"
++          >
++            <span aria-hidden className="mt-[5px] size-2 shrink-0 rounded-full bg-emerald-500" />
++            <div className="min-w-0">
++              <p className="m-0 font-semibold">{armedText.title}</p>
++              <p className="m-0">{armedText.body}</p>
++            </div>
++          </div>
++          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
++            {takeBackButton}
++            {prLine}
++          </div>
++        </>
++      ) : twoButtons ? (
++        <>
++          <div className="flex flex-wrap items-center gap-1.5">
++            <button
++              type="button"
++              disabled={busy}
++              className={cn(AE_BTN, AE_BTN_MAIN, "inline-flex items-center gap-1.5")}
++              onClick={merge}
++              aria-label={`${AE_LOOK_MERGE_LABEL}: ${aeLookRef(binding)} at commit ${aeLookShortSha(binding)}`}
++              data-testid="ae-q-look-merge"
++            >
++              <GitMergeIcon className="size-3.5 shrink-0" aria-hidden />
++              {AE_LOOK_MERGE_LABEL}
++            </button>
++            {approveButton}
++            {failure?.unsure && takeBackButton}
++          </div>
++          <div className="mt-1.5 flex">{prLine}</div>
++          <p className="mt-1 mb-0 text-[12.5px] text-muted-foreground" data-testid="ae-q-look-help">
++            {AE_LOOK_MERGE_HELP}
++          </p>
++        </>
++      ) : (
++        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
++          {approveButton}
++          {prLine}
++        </div>
++      )}
+       {failure && (
+         <p
+           role="alert"
+           className="mt-1 text-[12.5px] text-red-600 dark:text-red-400"
+           data-testid="ae-q-look-error"
+         >
+-          {failure}
++          {failure.text}
+         </p>
+       )}
+     </div>
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index ce243ea23ac81d3e31d54324e8e83400e1dd2a00..33cedb5d3753cce463512c5b5a7edde06fc1d65c 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -561,7 +561,12 @@ export function QuestionCard({
+         </div>
+       )}
+       {item.kind === "look" && lookBinding && !gone && (
+-        <AeLookApprove cardId={item.id} binding={lookBinding} answered={done} />
++        <AeLookApprove
++          cardId={item.id}
++          binding={lookBinding}
++          sessionId={item.session_id}
++          answered={done}
++        />
+       )}
+       {prompt && (
+         <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index 59aff11967e73e11cf2055cd14a811aced3c04b2..cad14682688feee42373b77cd3a4e59672199746 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -51,3 +51,55 @@ export async function approveAeLook(cardId: string): Promise<void> {
+     );
+   }
+ }
++
++/** The two-button form's words (the look card on a pull request that merges on Ask me to merge). */
++export const AE_LOOK_MERGE_LABEL = "Looks good, merge for me";
++export const AE_LOOK_APPROVE_ONLY = "Approve only";
++export const AE_LOOK_MERGE_HELP =
++  "One time, for this commit only. It still waits for green checks and the recorded review.";
++
++/** The green box once the look and the yes are in; `clock` is null for a yes read on load. */
++export function aeLookArmedText(
++  b: AeLookBinding,
++  clock: string | null,
++): { title: string; body: string } {
++  return {
++    title: clock ? `Your look and your yes, given ${clock}` : "Your look and your yes are in",
++    body: `Commit ${aeLookShortSha(b)} merges once all checks pass and the review is recorded.`,
++  };
++}
++
++/** What the gate's read says about the card's pull request, as far as the card needs it. */
++export interface AeLookGate {
++  /** The pull request merges on Ask me to merge because of a chat's mode (not a read failure). */
++  askMode: boolean;
++  /** A yes is stored and valid for GitHub's head now. */
++  ownerYes: boolean;
++  head: string | null;
++}
++
++/** The gate read's answer for the card, or null when it is not one. */
++export function aeLookGate(raw: unknown): AeLookGate | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const { mode, ask_reason, owner_yes, head } = raw as Record<string, unknown>;
++  if (typeof mode !== "string") return null;
++  return {
++    askMode: mode === "ask" && ask_reason === "mode",
++    ownerYes: owner_yes === true,
++    head: typeof head === "string" && /^[0-9a-f]{40}$/i.test(head) ? head : null,
++  };
++}
++
++export const aeLookPrUrl = (b: AeLookBinding) => `https://github.com/${b.repo}/pull/${b.number}`;
++
++/** `GET /v1/ae/git-mode?pr=` for the card's pull request. Throws when it cannot be read. */
++export async function fetchAeLookGate(b: AeLookBinding): Promise<AeLookGate> {
++  const res = await authenticatedFetch(
++    `/v1/ae/git-mode?${new URLSearchParams({ pr: aeLookPrUrl(b) })}`,
++    { credentials: "same-origin" },
++  );
++  if (!res.ok) throw new Error(`The gate read failed (${res.status}).`);
++  const gate = aeLookGate(await res.json().catch(() => null));
++  if (!gate) throw new Error("The gate read gave no answer.");
++  return gate;
++}
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index f74ab91942d5b51bdaebc5dbbd17c097044d923f..c7fbd7f04c439f433a234c5b67183e19207cdb20 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -263,7 +263,7 @@ async function send(
+  * Throws the server's sentence, or an unsure error when the answer was lost.
+  */
+ export async function sayAeMergeYes(
+-  pr: AeMergePr,
++  pr: AeYesTarget,
+   sha: string,
+   sessionId: string,
+   coversLook = false,

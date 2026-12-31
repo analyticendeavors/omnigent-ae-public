@@ -1,7 +1,7 @@
 // Copy picture and Download picture (2026-11-16): the clipboard takes only image/png, so a JPEG or WebP is
 // drawn onto a canvas first; the write starts inside the click with the PNG still being made.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DOWNLOAD_URL_MS, PNG_TIMEOUT_MS, canCopyPicture, copyPicture, downloadPicture, revokePictureUrls, showPictureUrl } from "../src/socialVisual";
+import { DOWNLOAD_URL_MS, PNG_TIMEOUT_MS, canCopyPicture, copyPicture, downloadPicture, revokePictureUrls, showPictureUrl, visualFile } from "../src/socialVisual";
 
 class FakeItem {
   constructor(public readonly parts: Record<string, Blob | Promise<Blob>>) {}
@@ -180,5 +180,24 @@ describe("downloadPicture", () => {
   it("returns false where the page cannot make a blob URL", () => {
     URL.createObjectURL = undefined as never;
     expect(downloadPicture(new Blob(["j"], { type: "image/jpeg" }), "x")).toBe(false);
+  });
+});
+
+describe("a GIF (Motion, 2026-12-01)", () => {
+  it("is named .gif and handed over as the same bytes, never drawn to a canvas", async () => {
+    const gif = new Blob(["GIF89a;"], { type: "image/gif" });
+    const file = visualFile(gif, "My title");
+    expect([file.name, file.type, file.size]).toEqual(["my-title.gif", "image/gif", gif.size]);
+    URL.createObjectURL = vi.fn(() => "blob:gif");
+    URL.revokeObjectURL = vi.fn();
+    let saved = "";
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved = this.download;
+    });
+    expect(downloadPicture(gif, "My title")).toBe(true);
+    expect(saved).toBe("my-title.gif");
+    expect(URL.createObjectURL).toHaveBeenCalledWith(gif);
+    expect(createImageBitmap).not.toHaveBeenCalled();
+    click.mockRestore();
   });
 });

@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:11:28 -0800
+Subject: [PATCH] [ae-patch] Remind leads to keep the progress record and say
+ how many messages are unplaced
+
+---
+ omnigent/harnesses/claude_native/hook.py      | 14 ++++--
+ omnigent/inner/ae_roles.py                    | 43 ++++++++++++++++++-
+ .../test_framework_context_gate.py            | 34 +++++++++++++++
+ tests/inner/test_ae_roles.py                  | 36 +++++++++++++++-
+ tests/server/integration/test_ae_team.py      | 38 +++++++++++++++-
+ 5 files changed, 158 insertions(+), 7 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index f3ed7e81e06c936fc87d1cbc2e064ce458bac6eb..9bb2378d74feeb519ad47e5e513424fd15188d9a 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -1132,6 +1132,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
+ 
+ 
+ _LEAD_LINE = re.compile(r"^- Lead: .*$\n?", re.MULTILINE)
++# The whole opening, so a user's preset titled "Progress" stays in the hash.
++_PROGRESS_LINE = re.compile(
++    r"^- (Progress: \d+ new messages? (?:is|are) not placed in the record; .*)$\n?", re.MULTILINE
++)
+ _INTERRUPT_MARK = b"[Request interrupted by user"
+ NOTICE_WITHDRAWN = "Omnigent notice withdrawn: auto collaboration is off for this chat."
+ # A full send older than this no longer counts as "this turn" (Stop never fired).
+@@ -1157,8 +1161,10 @@ def _split_notice(text: str) -> tuple[str, str]:
+ 
+ 
+ def _notice_hash(notice: str) -> str:
+-    """Hash of *notice* without its per-turn ``- Lead:`` line (routing changes that one)."""
+-    return hashlib.sha256(_LEAD_LINE.sub("", notice).encode("utf-8")).hexdigest()
++    """Hash of *notice* without its per-turn lines: ``- Lead:`` (routing changes that one)
++    and ``- Progress:`` (the count of unplaced messages)."""
++    stable = _PROGRESS_LINE.sub("", _LEAD_LINE.sub("", notice))
++    return hashlib.sha256(stable.encode("utf-8")).hexdigest()
+ 
+ 
+ def _preset_name(notice: str) -> str | None:
+@@ -1177,7 +1183,9 @@ def _notice_marker(notice: str, digest: str) -> str:
+     preset_part = f"; preset {preset}" if preset else ""
+     lead = re.search(r"^- Lead: (.*?)\.?$", notice, re.MULTILINE)
+     lead_part = f"; Lead: {lead.group(1)}." if lead else "."
+-    return f"Omnigent notice v{digest[:8]} still in force{preset_part}{lead_part}"
++    progress = _PROGRESS_LINE.search(notice)
++    progress_part = f" {progress.group(1)}" if progress else ""
++    return f"Omnigent notice v{digest[:8]} still in force{preset_part}{lead_part}{progress_part}"
+ 
+ 
+ def _read_framework_state(bridge_dir: Path) -> dict[str, object]:
+diff --git a/omnigent/inner/ae_roles.py b/omnigent/inner/ae_roles.py
+index 050d2330d36f995ffae7b123b42699b3672a5b8b..b055465d1267e315ae8e9e4402ca88315fa9806f 100644
+--- a/omnigent/inner/ae_roles.py
++++ b/omnigent/inner/ae_roles.py
+@@ -345,6 +345,9 @@ def with_roles(
+         _logger.warning("ae roles: could not resolve the preset; using Balanced", exc_info=True)
+         roles = {"preset": _summary(BALANCED), "custom": False}
+     roles = {**roles, "lead_session": _lead_session(conv)}
++    unplaced = _progress_unplaced(store, conv.id)
++    if unplaced > 0:
++        roles["progress_unplaced"] = unplaced
+     return {**effective_mode(notice, roles), "ae_roles": roles}
+ 
+ 
+@@ -564,6 +567,38 @@ _REPORT_REVIEW = (
+ )
+ 
+ 
++# Feeds the session progress record (packages/ae_omni_policies/progress.py).
++_PROGRESS_RECORD = (
++    "For work of three or more steps, keep the progress record with set_progress: one ask "
++    "per user request, each checkpoint tied to its helper, child session or pull request. "
++    "Update it as steps start and end, and answer status questions from get_progress."
++)
++
++
++def _progress_unplaced(store: ConversationStore, session_id: str) -> int:
++    """User messages the lead has not filed in its progress record (0 without a record)."""
++    try:
++        from ae_omni_policies import progress
++
++        return int(progress.unplaced_count(store, session_id))
++    except Exception:  # noqa: BLE001 (a missing or broken record must never block a turn)
++        return 0
++
++
++def _progress_line(count: object) -> str | None:
++    """The per-turn reminder line; the hook leaves it out of the notice hash."""
++    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
++        return None
++    if count == 1:
++        what, how = "message is", "file it"
++    else:
++        what, how = "messages are", "file each"
++    return (
++        f"- Progress: {count} new {what} not placed in the record; {how} as an ask or a "
++        "reply with set_progress."
++    )
++
++
+ def _advisor_available(owner: str) -> bool:
+     """Whether the Decision-1 advisor is on for this owner (server side: the host has no env)."""
+     try:
+@@ -600,7 +635,7 @@ def _tools(roles: dict[str, Any]) -> str:
+     base = _TOOLS_OTHER if isinstance(session, dict) and session.get("claude") is False else _TOOLS
+     # Native subagents apply under "own" too; create_session does not.
+     named = [_SUBAGENT_ROLE] if helpers_of(roles) == OWN else [_SESSION_ROLE, _SUBAGENT_ROLE]
+-    return " ".join([base, *named, _REPORT_REVIEW])
++    return " ".join([base, *named, _REPORT_REVIEW, _PROGRESS_RECORD])
+ 
+ 
+ def render_roles(roles: object) -> str | None:
+@@ -609,6 +644,8 @@ def render_roles(roles: object) -> str | None:
+         return None
+     current = roles.get("current")
+     tools = _tools(roles)
++    # Never the block's last line: stripping it must leave the hashed text unchanged.
++    progress = _progress_line(roles.get("progress_unplaced"))
+     if roles.get("lead_picks") is True:
+         presets = [p for p in roles.get("presets") or [] if isinstance(p, dict)]
+         if not presets:
+@@ -622,6 +659,8 @@ def render_roles(roles: object) -> str | None:
+             "which in one line, then name a role for each helper you start and give a "
+             f"native subagent that role's model and effort. {tools}"
+         )
++        if progress:
++            lines.append(progress)
+         for preset in presets[:LEAD_PICKS_SHOWN]:
+             setting = preset.get("roles") if isinstance(preset.get("roles"), dict) else {}
+             parts = [
+@@ -667,6 +706,8 @@ def render_roles(roles: object) -> str | None:
+         f"subagent that role's model and effort. {tools}"
+     ]
+     lines.append(_lead_line(setting.get("lead"), roles.get("lead_session"), current))
++    if progress:
++        lines.append(progress)
+     for role in ROLES[1:]:
+         if role == "reviewer":
+             lines += ae_reviewers.reviewer_lines(
+diff --git a/tests/harnesses/claude_native/test_framework_context_gate.py b/tests/harnesses/claude_native/test_framework_context_gate.py
+index 4d8114704fb201629948bc9ec5d5348ac8f5ac4b..e5915b32904eda526854ddc35735cc871f98b7a5 100644
+--- a/tests/harnesses/claude_native/test_framework_context_gate.py
++++ b/tests/harnesses/claude_native/test_framework_context_gate.py
+@@ -395,3 +395,37 @@ def test_an_interrupt_just_before_the_boundary_gets_the_refresh(
+     with log.open("a") as handle:
+         handle.write(json.dumps({"uuid": "b", "text": "[Request interrupted by user]"}) + "\n")
+     assert _prompt(monkeypatch, capsys, tmp_path, transcript=log) == BODY
++
++
++def test_a_changing_progress_count_never_resends_the_notice(monkeypatch, capsys, tmp_path) -> None:
++    from tests.inner.test_ae_roles import BALANCED, CURRENT
++
++    def notice(count: int, picks: bool = False) -> str:
++        roles: dict = {"preset": BALANCED, "custom": False, "current": CURRENT}
++        if picks:
++            summary = {"title": "Progress", "when_to_use": "Always.", "roles": {}, "rules": {}}
++            roles = {"lead_picks": True, "presets": [summary], "current": CURRENT}
++        if count:
++            roles["progress_unplaced"] = count
++        return render_team_notice({"ae_team": {"mode": "auto", "members": []}, "ae_roles": roles})
++
++    for picks in (False, True):
++        bridge = tmp_path / str(picks)
++        bridge.mkdir()
++        full = notice(0, picks)
++        assert _prompt(monkeypatch, capsys, bridge, full) == full
++        for count, shown in (
++            (1, "Progress: 1 new message is not placed"),
++            (2, "Progress: 2 new messages are not placed"),
++            (0, None),
++        ):
++            marker = _prompt(monkeypatch, capsys, bridge, notice(count, picks))
++            assert _is_marker(marker), marker
++            if shown:
++                assert shown in marker and marker.endswith("with set_progress."), marker
++            else:
++                assert "Progress:" not in marker
++    # A preset that happens to be titled "Progress" still counts in the hash.
++    changed = notice(0, True).replace("- Progress: Always.", "- Progress: Never.")
++    assert changed != notice(0, True)
++    assert _is_marker(_prompt(monkeypatch, capsys, tmp_path / "True", changed)) is False
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index aff74ed3b3a4d3b9e7da862b66cfee6a908a3cf7..014bae64532dcad60157d95b1bbeb3cb2af058b1 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -471,7 +471,9 @@ def test_balanced_wording_matches_the_contract(prefs: dict[str, Any]) -> None:
+         + " "
+         + ae_roles._SUBAGENT_ROLE
+         + " "
+-        + ae_roles._REPORT_REVIEW,
++        + ae_roles._REPORT_REVIEW
++        + " "
++        + ae_roles._PROGRESS_RECORD,
+         "- Lead: you, on the session model.",
+         "- Planner (design, architecture, unknown root cause): opus, high.",
+         "- Reviewer (reviews, verifying a finding, fix checks): sonnet, medium.",
+@@ -751,7 +753,8 @@ def test_a_single_agent_reviewer_gets_one_line() -> None:
+         "goes to an existing session." in text
+     )
+     assert "sys_session_create" not in text
+-    assert "child session" not in text
++    # The first line is the standing tools text, whose progress sentence names child sessions.
++    assert "child session" not in text.split("\n", 1)[1]
+     assert "dual-review" not in text
+ 
+ 
+@@ -1277,3 +1280,32 @@ def test_the_roles_block_never_carries_the_judge_line(prefs: dict[str, Any]) ->
+         assert "judge" not in roles
+         assert "ask_judge" not in (render_roles(roles) or "")
+         assert "ask_judge" not in (render_roles({**roles, "judge": True}) or "")
++
++
++def test_unplaced_messages_add_one_progress_line_for_a_lead_only(
++    prefs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
++) -> None:
++    def block(count: int, labels: dict[str, str] | None = None, **kw: Any) -> list[str]:
++        monkeypatch.setattr(ae_roles, "_progress_unplaced", lambda store, sid: count)
++        notice = team_notice(conversation(labels, **kw), owner_store())
++        return (render_team_notice(notice) or "").splitlines()
++
++    assert not [ln for ln in block(0) if ln.startswith("- Progress:")]
++    one, three = block(1), block(3)
++    expected = (
++        "- Progress: 1 new message is not placed in the record; file it as an ask or a reply "
++        "with set_progress."
++    )
++    assert one[one.index(expected) - 1].startswith("- Lead:")
++    assert (
++        "- Progress: 3 new messages are not placed in the record; file each as an ask or a "
++        "reply with set_progress."
++    ) in three
++    picks = block(1, team_label(roles={"preset": "lead-picks"}))
++    assert expected in picks and picks[-1] != expected
++    assert expected not in block(1, labels={"ae.orch": "conv_lead"})
++
++
++def test_a_broken_progress_module_never_blocks_the_notice(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setitem(sys.modules, "ae_omni_policies", None)
++    assert ae_roles._progress_unplaced(owner_store(), "conv") == 0
+diff --git a/tests/server/integration/test_ae_team.py b/tests/server/integration/test_ae_team.py
+index eb0ee2f516fbf8aeef5943d63cd9a5f3bffc7577..c9df5440186eae9d31697d690c0bab504fee5e71 100644
+--- a/tests/server/integration/test_ae_team.py
++++ b/tests/server/integration/test_ae_team.py
+@@ -5,8 +5,9 @@ import json
+ import httpx
+ import pytest
+ 
++from omnigent.inner import ae_roles
+ from omnigent.inner.ae_roles import HELPER_NOTICE, NOTICE_PREFIX
+-from omnigent.inner.ae_team import TEAM_LABEL
++from omnigent.inner.ae_team import TEAM_LABEL, codex_team_context
+ from omnigent.inner.native_attachments import framework_notices
+ from omnigent.server.routes._sessions import orchestration
+ from omnigent.server.schemas import SessionEventInput
+@@ -112,3 +113,38 @@ async def test_native_child_session_gets_the_helper_notice(
+             runner, child.id, conv, event, conversation_store=store
+         )
+     assert framework_notices(sent[-1]["content"]) == [f"{NOTICE_PREFIX} {HELPER_NOTICE}"]
++
++
++async def test_a_codex_leads_context_carries_the_progress_reminder(
++    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(ae_roles, "_progress_unplaced", lambda store, session_id: 2)
++    agent = await create_test_agent(client, name="codex-lead")
++    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
++    assert created.status_code == 201
++    store = SqlAlchemyConversationStore(db_uri)
++    lead_id = created.json()["id"]
++    store.set_labels(lead_id, {"omnigent.ui": "terminal", "omnigent.wrapper": "codex-native-ui"})
++    lead = store.get_conversation(lead_id)
++    assert lead is not None
++    content = [{"type": "input_text", "text": "Where are we?"}]
++    event = SessionEventInput(type="message", data={"role": "user", "content": content})
++    sent: list[dict] = []
++
++    def capture(request: httpx.Request) -> httpx.Response:
++        sent.append(json.loads(request.content))
++        return httpx.Response(202, json={"queued": True})
++
++    async with httpx.AsyncClient(
++        base_url="http://runner.test", transport=httpx.MockTransport(capture)
++    ) as runner:
++        await orchestration._forward_native_terminal_message(
++            runner, lead_id, lead, event, conversation_store=store
++        )
++    # Every turn renders it afresh: Codex gets no once-per-session marker.
++    for _ in range(2):
++        context = codex_team_context(sent[-1]["content"])
++        assert context is not None
++        text = context["omnigent.team"]["value"]
++        assert ae_roles._PROGRESS_RECORD in text
++        assert "\n- Progress: 2 new messages are not placed in the record;" in text

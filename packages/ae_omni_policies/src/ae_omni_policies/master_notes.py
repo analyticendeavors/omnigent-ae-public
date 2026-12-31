@@ -19,8 +19,11 @@ and the state file holds no ``brief_date`` of today. Then, in order:
    ``_single_user`` key and saves the file.
 2. A master chat created at or after the brief time gets no brief from here (it gives its own on
    its first turn): ``brief_date`` is recorded with the result ``own brief``.
-3. The host must be connected (a runner seen within ``release.RUNNER_FRESH_S``, the freshness the
-   deploy code uses) and the chat must not be mid-turn. Running, waiting on a pop-up or host
+3. The host must be connected and the chat must not be mid-turn. Connected means the server's
+   host registry holds the chat's host, the registry the events route uses to start a runner for
+   a posted message. The chat's own runner may be offline, as an idle chat's is after a restart
+   (2026-11-30). A chat with no host has nothing to start a runner on, so it needs its own runner
+   seen within ``release.RUNNER_FRESH_S``. Running, waiting on a pop-up or host
    away: nothing this tick; the reason is remembered and, when the window ends, recorded as
    ``skipped: host away``, ``skipped: chat busy`` or ``skipped: pop-up open``.
 4. ``brief_date`` and ``tries`` are written, then the prompt is posted. So a restart between the
@@ -29,14 +32,16 @@ and the state file holds no ``brief_date`` of today. Then, in order:
 Outcomes: a 2xx that is not a policy refusal is ``posted``. A definite refusal (status 400 or
 more, or a 2xx body with ``denied`` true) clears ``brief_date`` and tries again on a later tick,
 at most :data:`MAX_TRIES` a day, then records ``refused: <reason>``. No answer at all (status 0)
-keeps ``brief_date``: the brief may be lost that day.
+keeps ``brief_date``: the brief may be lost that day. The post waits :data:`POST_TIMEOUT_S`; when
+the HTTP loopback still times out, whether the turn then runs is not known.
 
 The state file is ``/data/ae-master-notes.json`` (``AE_MASTER_NOTES_FILE`` overrides; memory only
 when ``/data`` is missing): ``{"version": 1, "users": {"<user key>": {"brief_date", "brief_result",
 "tries", "tries_date", "tried_at"}}}`` plus the urgent notes' fields
 (:mod:`ae_omni_policies.master_alerts`: ``notified``, ``named``, ``sent``, ``deploy``,
-``note_at``, ``retry``), which the brief's own writes keep. The loop is its only writer (temp
-file plus rename); a missing, empty, oversized or broken file reads as empty.
+``note_at``, ``retry``, and the watcher's ``watch``), which the brief's own writes keep.
+The loop is its only writer (temp file plus rename); a missing, empty, oversized or broken
+file reads as empty.
 """
 
 from __future__ import annotations
@@ -85,6 +90,10 @@ WINDOW = timedelta(hours=2)
 MAX_TRIES = 3
 #: Seconds between two tries of one day, so three tries do not go in one minute.
 RETRY_GAP_S = 600.0
+#: The brief's loopback timeout. For a chat whose runner is offline the events route can wait
+#: about 50 s before it answers (10 s for the old runner, 10 s for the host's launch result,
+#: 30 s for the new runner to connect).
+POST_TIMEOUT_S = 60.0
 
 _memory: dict[str, dict[str, Any]] = {}
 _skips: dict[str, tuple[str, str]] = {}  # user key to (date, reason) seen while waiting
@@ -147,9 +156,17 @@ def _brief_start(today: date, hhmm: str, tz: ZoneInfo) -> datetime:
     return datetime(today.year, today.month, today.day, hour, minute, tzinfo=tz)
 
 
+def _host_away(conv: Any) -> bool:
+    """Whether a posted prompt has nowhere to run (see point 3 of the module docstring)."""
+    if not conv.host_id:
+        return time.time() - (conv.runner_last_seen or 0) > RUNNER_FRESH_S
+    registry = getattr(getattr(_app, "state", None), "host_registry", None)
+    return registry is None or registry.get(conv.host_id) is None
+
+
 def _busy_reason(conv: Any) -> str | None:
     """Why *conv* cannot take the prompt now, or ``None`` when it can."""
-    if time.time() - (conv.runner_last_seen or 0) > RUNNER_FRESH_S:
+    if _host_away(conv):
         return "host away"
     if deploy_wrapup.session_state(conv) == "busy":
         return "pop-up open" if (conv.pending_elicitation_count or 0) > 0 else "chat busy"
@@ -185,7 +202,9 @@ async def _post(session_id: str) -> tuple[str, str]:
         "type": "message",
         "data": {"role": "user", "content": [{"type": "input_text", "text": MORNING_BRIEF_TEXT}]},
     }
-    status, detail = await compact_queue.post_event(_app, _identity, session_id, body)
+    status, detail = await compact_queue.post_event(
+        _app, _identity, session_id, body, timeout=POST_TIMEOUT_S
+    )
     if status == 0:
         return "no answer", detail
     if 200 <= status < 300:
@@ -241,6 +260,14 @@ async def _one(key: str, session_id: str, now: datetime, tz: ZoneInfo, path: Pat
         users[key] = row
         _write(path, users)
 
+    from ae_omni_policies import master_mode
+
+    if await asyncio.to_thread(master_mode.off, key):
+        # Off (2026-12-03): today's brief is skipped, not held back for when Off ends.
+        _skips.pop(key, None)
+        await asyncio.to_thread(record, "skipped: off")
+        _logger.info("master notes: brief for %s skipped: the master chat is Off", session_id)
+        return
     if now >= start + WINDOW:
         seen = _skips.pop(key, None)
         if seen is not None and seen[0] == iso:
@@ -304,6 +331,19 @@ async def tick(*, now: datetime | None = None) -> None:
             _logger.warning(
                 "master notes: the urgent-note scan for %s failed", session_id, exc_info=True
             )
+        try:
+            from ae_omni_policies import master_mode
+
+            await master_mode.away_tick(key, session_id, moment.timestamp(), path, tz)
+        except Exception:  # noqa: BLE001 (the Away pass must not stop the loop either)
+            _logger.warning("master notes: the away pass for %s failed", session_id, exc_info=True)
+    try:
+        from ae_omni_policies import quiet_runs
+
+        if _app is not None and _identity is not None:
+            await quiet_runs.tick(registry, app=_app, identity=_identity)
+    except Exception:  # noqa: BLE001 (the quiet runs pass must not stop the loop either)
+        _logger.warning("master notes: the quiet runs pass failed", exc_info=True)
     master_alerts.forget_except(registry)
 
 

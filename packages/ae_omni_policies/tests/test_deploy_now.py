@@ -40,7 +40,9 @@ def _clean(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     deploy_hold.reset_store(DeployHoldStore())
     deploy_request.reset_store(DeployRequestStore())
     monkeypatch.setattr(
-        deploy_now, "_cut_rows", lambda *, now=None: (list(BUSY), {r.id: r for r in BUSY})
+        deploy_now,
+        "_cut_rows",
+        lambda *, now=None, host_restart=True: (list(BUSY), {r.id: r for r in BUSY}),
     )
     BUSY.clear()
     yield
@@ -402,6 +404,8 @@ async def test_an_old_untaken_request_views_as_expired(client: httpx.AsyncClient
 
 HOLD = "/v1/ae/deploy/hold"
 RESUME = "/v1/ae/deploy/resume"
+#: What the web page's same-origin fetch carries; resume takes nothing less.
+BROWSER = {"Sec-Fetch-Site": "same-origin"}
 VIA = {"via": "master_chat"}
 
 
@@ -424,7 +428,7 @@ async def test_resume_with_via_refuses_and_points_at_the_pop_up(
 ) -> None:
     await _master(client)
     await client.post(HOLD, json={"hours": 2, **VIA})
-    refused = await client.post(RESUME, json=VIA)
+    refused = await client.post(RESUME, json=VIA, headers=BROWSER)
     assert refused.status_code == 409 and "pop-up" in refused.text
     assert deploy_hold.store().read().hold is not None, "the hold stays"
 
@@ -451,11 +455,13 @@ async def test_without_via_both_hold_routes_behave_as_before(client: httpx.Async
     assert done.status_code == 200 and "changed" not in done.json()
     held = deploy_hold.store().read().hold
     assert held is not None and held.via is None
-    shorter = (await client.post(HOLD, json={"hours": 1})).json()
-    assert shorter["remaining_s"] <= 3600, "the plain route still replaces with a shorter hold"
-    assert (await client.post(RESUME, json={"anything": 1})).json()["held"] is False
+    shorter = await client.post(HOLD, json={"hours": 1})
+    assert shorter.status_code == 409, "the plain route only extends"
+    assert deploy_hold.store().read().hold == held
+    any_body = await client.post(RESUME, json={"anything": 1}, headers=BROWSER)
+    assert any_body.json()["held"] is False
     await client.post(HOLD, json={"hours": 1})
-    assert (await client.post(RESUME, json={"via": "x"})).json()["held"] is False
+    assert (await client.post(RESUME, json={"via": "x"}, headers=BROWSER)).json()["held"] is False
     assert (await client.post(HOLD, json={"hours": 1, "via": "x"})).status_code == 422
 
 
@@ -623,6 +629,103 @@ async def test_a_sub_agent_that_turns_busy_after_the_pop_up_gives_busy_grew(
     refused = await _confirm(client, answer["id"])
     assert refused.status_code == 409 and refused.json()["error"]["busy_grew"] is True
     assert deploy_request.store().read() is None
+
+
+# ── a release that leaves the host up (2026-12-04) ──────────────────────
+
+
+def _mixed_rows() -> list[Any]:
+    return [
+        _row("run", "Running one", status="running"),
+        _row("wait", "Waiting one", status="waiting"),
+        _row("shell", "Shelling", labels={"ae.bg_shells": "1"}),
+        _row("old", "Stale wait", status="waiting", seen=time.time() - 3600),
+    ]
+
+
+async def test_a_server_only_release_names_only_turns_waiting_on_an_approval(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _master(client)
+    _real_rows(monkeypatch, _mixed_rows())
+    answer = await _prepare(client, host_restart=False)
+    line = answer["message"].split("\n")[1]
+    assert line == (
+        "Only the server restarts, so running turns keep going. "
+        'It cuts these turns waiting on an approval: "Waiting one".'
+    )
+    assert _ticket(answer).data["ids"] == ["wait"]
+    assert _ticket(answer).data["host_restart"] is False
+
+
+async def test_a_server_only_release_with_only_running_turns_needs_no_ticket(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _master(client)
+    _real_rows(monkeypatch, [_row("run", "Running one", status="running")])
+    answer = await _prepare(client, backoff=False, host_restart=False)
+    assert answer["ticket"] is False
+    assert answer["message"].startswith("Nothing else is waiting on an approval")
+
+
+async def test_without_a_verdict_the_pop_up_assumes_a_host_restart(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _master(client)
+    _real_rows(monkeypatch, _mixed_rows())
+    answer = await _prepare(client)  # no host_restart in the body
+    message = answer["message"]
+    assert message.split("\n")[1].startswith("The restart cuts these turns: ")
+    assert all(name in message for name in ('"Running one"', '"Waiting one"', '"Shelling"'))
+    assert sorted(_ticket(answer).data["ids"]) == ["run", "shell", "wait"]
+    assert _ticket(answer).data["host_restart"] is True
+
+
+async def test_confirm_checks_with_the_rule_prepare_used(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = await _master(client)
+    rows = _mixed_rows()
+    _real_rows(monkeypatch, rows)
+    answer = await _prepare(client, host_restart=False)
+    _click(master, _ticket(answer), _ticket(answer).options[0])
+    rows.append(_row("run2", "Another running one", status="running"))
+    # A new running turn is not cut by a server-only restart, so it does not grow the list.
+    response = await _confirm(client, answer["id"])
+    assert response.status_code == 200, response.text
+    request = deploy_request.store().read()
+    # The request carries the rule, so a pass that restarts the host does not take it.
+    assert request is not None and request.host == deploy_request.STAYS
+
+
+async def test_a_restart_ticket_writes_a_restart_request(client: httpx.AsyncClient) -> None:
+    master, answer = await _ready(client)
+    _click(master, _ticket(answer), _ticket(answer).options[0])
+    assert (await _confirm(client, answer["id"])).status_code == 200
+    assert deploy_request.store().read().host == deploy_request.RESTART  # type: ignore[union-attr]
+
+
+async def test_confirm_on_a_server_only_ticket_still_refuses_a_new_approval_wait(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = await _master(client)
+    rows = _mixed_rows()
+    _real_rows(monkeypatch, rows)
+    answer = await _prepare(client, host_restart=False)
+    _click(master, _ticket(answer), _ticket(answer).options[0])
+    rows.append(_row("wait2", "Another wait", status="waiting"))
+    refused = await _confirm(client, answer["id"])
+    assert refused.status_code == 409 and refused.json()["error"]["busy_grew"] is True
+
+
+def test_waiting_on_an_approval_needs_a_fresh_runner_too() -> None:
+    now = 1_000_000
+    fresh = _row("a", "t", status="waiting", seen=now - release.RUNNER_FRESH_S)
+    stale = _row("b", "t", status="waiting", seen=now - release.RUNNER_FRESH_S - 1)
+    running = _row("c", "t", status="running", seen=now)
+    assert release.is_waiting_on_approval(fresh, now=now)
+    assert not release.is_waiting_on_approval(stale, now=now)
+    assert not release.is_waiting_on_approval(running, now=now)
 
 
 def test_the_script_and_the_server_agree_on_what_mid_turn_means() -> None:
@@ -924,3 +1027,66 @@ async def test_the_three_ticket_kinds_refuse_each_other(
         assert (await client.post(deliver.format(foreign))).status_code in (404, 409)
     assert deploy_hold.store().read().hold is not None
     assert deploy_request.store().read() is None
+
+
+async def test_a_deploy_answer_without_a_click_changes_nothing(
+    client: httpx.AsyncClient, browser_check: None
+) -> None:
+    master, answer = await _ready(client)
+    deploy_hold.store().set(1, "someone")
+    ticket = _ticket(answer)
+    _click(master, ticket, ticket.options[0])
+    refused = await _confirm(client, answer["id"])
+    assert refused.status_code == 409 and "no browser click recorded" in refused.text
+    assert deploy_request.store().read() is None and deploy_hold.store().read().hold is not None
+    assert ticket.state() == "closed"
+
+
+async def test_an_end_hold_answer_without_a_click_keeps_the_hold(
+    client: httpx.AsyncClient, browser_check: None
+) -> None:
+    master, answer, ticket = await _end_ready(client)
+    _click(master, ticket, ticket.options[0])
+    refused = await client.post(f"{END}/{answer['id']}")
+    assert refused.status_code == 409 and "no browser click recorded" in refused.text
+    assert deploy_hold.store().read().hold is not None and ticket.state() == "closed"
+
+
+@pytest.mark.parametrize("kind", ["deploy", "hold_end"])
+async def test_an_early_confirm_waits_for_the_observer(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    if kind == "deploy":
+        master, answer = await _ready(client)
+        path, ticket = f"/v1/ae/deploy/now/{answer['id']}", _ticket(answer)
+    else:
+        master, answer, ticket = await _end_ready(client)
+        path = f"{END}/{answer['id']}"
+    monkeypatch.setattr(
+        owner_confirm.time, "sleep", lambda _s: _click(master, ticket, ticket.options[0])
+    )
+    done = await client.post(path)
+    assert done.status_code == 200, done.text
+
+
+async def test_resume_refuses_a_bearer_caller_and_takes_a_browser(
+    client: httpx.AsyncClient,
+) -> None:
+    deploy_hold.store().set(2, "someone")
+    bearer = {**BROWSER, "Authorization": "Bearer cli-token"}
+    for headers in ({}, bearer):
+        refused = await client.post(RESUME, json={}, headers=headers)
+        assert refused.status_code == 403, refused.text
+        assert deploy_hold.store().read().hold is not None
+    done = await client.post(RESUME, json={}, headers=BROWSER)
+    assert done.status_code == 200 and done.json()["held"] is False
+
+
+async def test_a_plain_hold_only_extends(client: httpx.AsyncClient) -> None:
+    longer = deploy_hold.store().set(2, "someone")
+    refused = await client.post(HOLD, json={"hours": 1})
+    assert refused.status_code == 409 and "nothing changed" in refused.text
+    assert deploy_hold.store().read().hold == longer
+    extended = await client.post(HOLD, json={"hours": 3})
+    assert extended.status_code == 200, extended.text
+    assert deploy_hold.store().read().hold.until > longer.until

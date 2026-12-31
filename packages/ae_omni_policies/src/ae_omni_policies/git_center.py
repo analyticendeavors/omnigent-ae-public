@@ -41,6 +41,7 @@ costs no lockfile calls on the next load.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -56,7 +57,19 @@ from urllib.parse import quote
 
 import httpx
 
-from ae_omni_policies import admin_cards, card_config, card_secrets, git_personal, github
+from ae_omni_policies import (
+    admin_cards,
+    card_config,
+    card_secrets,
+    community_issues,
+    gh_calls,
+    git_issues,
+    git_personal,
+    github,
+    github_app,
+    github_budget,
+    github_callers,
+)
 from ae_omni_policies.swr import SwrCache
 
 _logger = logging.getLogger(__name__)
@@ -64,6 +77,10 @@ _logger = logging.getLogger(__name__)
 TTL_S = 300.0
 REQUEST_TIMEOUT_S = github.REQUEST_TIMEOUT_S
 GRAPHQL_TIMEOUT_S = 25.0
+#: GraphQL error types that mean GitHub is throttling the token. The hourly budget running out
+#: answers ``RATE_LIMIT`` (code ``graphql_rate_limit``), seen on the box 2026-12-17; matching only
+#: ``RATE_LIMITED`` showed every throttled repo as "could not find (404)".
+RATE_LIMIT_TYPES = frozenset({"RATE_LIMIT", "RATE_LIMITED"})
 CONCURRENCY = 6
 MAX_LOCKFILE_BYTES = 20 * 1024 * 1024
 TITLE_MAX = 120
@@ -111,7 +128,7 @@ query($owner: String!, $name: String!) {
     pullRequests(states: OPEN, first: 50) {
       pageInfo { hasNextPage }
       nodes {
-        number title url isDraft mergeStateStatus author { login } updatedAt headRefName
+        number title url isDraft mergeStateStatus author { login __typename } updatedAt headRefName
         isCrossRepository authorAssociation
         commits(last: 1) {
           nodes {
@@ -150,6 +167,7 @@ query($owner: String!, $name: String!) {
         associatedPullRequests(first: 5, states: [OPEN, MERGED]) { totalCount }
       }
     }
+    issues(states: OPEN) { totalCount }
     vulnerabilityAlerts(states: OPEN, first: 100) {
       pageInfo { hasNextPage }
       nodes {
@@ -234,20 +252,30 @@ class Settings:
         """Whose credential reads *repo*: ``company``, or ``user/<login>/<account>`` (personal)."""
         return "company"
 
-    def token_for(self, owner: str) -> str:
-        """The company token for *owner*: its environment variable, then the one saved in the
-        Cards panel, then ``AE_GITHUB_TOKEN``."""
+    def token_with_source(self, owner: str) -> tuple[str, str]:
+        """``(token, source)`` before the App: ``env``, ``saved``, ``server`` or ``none``."""
         own = (self._env.get(owner_env_name(owner)) or "").strip()
         if own:
-            return own
+            return own, "env"
         if self._saved_ok:
             try:
                 saved = card_secrets.get_token(card_secrets.company_id(owner))
             except card_secrets.CardSecretsError:
                 saved = None
             if saved:
-                return saved
-        return (self._env.get(github.TOKEN_ENV) or "").strip()
+                return saved, "saved"
+        server = (self._env.get(github.TOKEN_ENV) or "").strip()
+        return (server, "server") if server else ("", "none")
+
+    def token_for(self, owner: str) -> str:
+        """The company token for *owner*: its environment variable, then the one saved in the
+        Cards panel, then ``AE_GITHUB_TOKEN``."""
+        return self.token_with_source(owner)[0]
+
+    @property
+    def app_reads(self) -> bool:
+        """Whether this scope may read with the GitHub App's installation tokens (company only)."""
+        return True
 
     def no_token_note(self, owner: str) -> str:
         return (
@@ -306,6 +334,14 @@ class PersonalSettings(Settings):
         """The login's own token for GitHub account *owner* (here the account, not the owner)."""
         return git_personal.token_for(self.login or "", owner) if owner else ""
 
+    def token_with_source(self, owner: str) -> tuple[str, str]:
+        token = self.token_for(owner)
+        return (token, "personal") if token else ("", "none")
+
+    @property
+    def app_reads(self) -> bool:
+        return False
+
     def no_token_note(self, owner: str) -> str:
         return (
             f"No token saved for {owner or 'this repo'}: connect it again in the Cards panel "
@@ -317,6 +353,13 @@ class PersonalSettings(Settings):
 # to set a company variable. A ContextVar because the repo reads run as separate tasks.
 _personal_load: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ae_git_personal_load", default=False
+)
+
+
+# Set around a load nobody pressed for: it stops while the bot's last GraphQL calls are kept for
+# merges and buttons, and the held answer stays (2026-12-23).
+_background: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ae_git_background_load", default=False
 )
 
 
@@ -839,7 +882,7 @@ async def _load_repo(
             data = (body.get("data") or {}).get("repository")
             errors = [e for e in body.get("errors") or [] if isinstance(e, dict)]
             if data is None:
-                if any(e.get("type") == "RATE_LIMITED" for e in errors):
+                if any(e.get("type") in RATE_LIMIT_TYPES for e in errors):
                     return _repo_error(row, f"Rate limited by GitHub for {repo}; try again later.")
                 return _repo_error(row, _status_note(404, repo, owner))
             if any("vulnerabilityAlerts" in _path_of(e) for e in errors) or (
@@ -850,6 +893,12 @@ async def _load_repo(
                     f"The token cannot read Dependabot alerts for {repo}: add the Dependabot "
                     f"alerts (read) permission to {_token_name(owner)}.",
                 )
+            # Issues have their own permission: a token without it leaves only the issues
+            # unknown (2026-12-09), never the whole repo.
+            issue_errors = [e for e in errors if _path_of(e).startswith("repository.issues")]
+            errors = [e for e in errors if e not in issue_errors]
+            if issue_errors:
+                data["issues"] = None
             if errors:
                 return _repo_error(row, f"GitHub reported an error reading {repo}; try again.")
             if data.get("isArchived"):
@@ -890,6 +939,10 @@ async def _fill_repo(
         for name in ("pullRequests", "refs", "vulnerabilityAlerts")
     ):
         facts["truncated"] = True
+    # Only the pull request list's own cut (more than the 50 the query reads) is reported as
+    # "open pull requests not fully read"; refs, alerts and branch comparisons are separate.
+    if ((data.get("pullRequests") or {}).get("pageInfo") or {}).get("hasNextPage"):
+        facts["prs_truncated"] = True
     for node in (data.get("pullRequests") or {}).get("nodes") or []:
         if not node:
             continue
@@ -900,6 +953,9 @@ async def _fill_repo(
         facts["prs"][str(node.get("number"))] = {
             "sha": str(commit.get("oid") or ""),
             "failing": failing,
+            "head": str(node.get("headRefName") or ""),
+            # The GraphQL author type: only the real bot (a Bot named "dependabot") counts.
+            "author_type": str((node.get("author") or {}).get("__typename") or ""),
         }
         prs.append(
             {
@@ -1009,7 +1065,65 @@ async def _fill_repo(
         if committed:
             alert["waiting_since"] = max(str(alert["created_at"] or ""), committed) or None
     row["alerts"] = alerts
+    # Issues (2026-12-09): company repos only, for the Needs you list's "GitHub issues".
+    if not isinstance(settings, PersonalSettings):
+        await _read_issues(client, settings, row, data, token, owner)
     return row
+
+
+async def _read_issues(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    row: dict[str, Any],
+    data: dict[str, Any],
+    token: str,
+    owner: str,
+) -> None:
+    """Fill ``_facts["issues"]`` (parsed, bodies dropped); a second call only when any are open.
+
+    A failed read sets ``issues_error`` and a cut one ``issues_truncated``: either leaves the
+    repo's issue scope unclean, and neither touches the repo's own error.
+    """
+    facts = row["_facts"]
+    repo = row["repo"]
+    held = data.get("issues")
+    if held is None:
+        facts["issues"] = []
+        facts["issues_error"] = (
+            f"The token cannot read issues for {repo}: add the Issues (read) permission to "
+            f"{_token_name(owner)}."
+        )
+        return
+    if not int(held.get("totalCount") or 0):
+        facts["issues"] = []
+        return
+    name = repo.partition("/")[2]
+    try:
+        response = await client.post(
+            settings.graphql_url,
+            headers=_headers(token),
+            json={"query": git_issues.ISSUES_QUERY, "variables": {"owner": owner, "name": name}},
+            timeout=GRAPHQL_TIMEOUT_S,
+        )
+        body = response.json() if response.status_code == 200 else {}
+    except (httpx.HTTPError, ValueError) as exc:
+        body = {}
+        _logger.warning("git card: issues of %s not read (%s)", repo, type(exc).__name__)
+    found = ((body.get("data") or {}).get("repository") or {}).get("issues")
+    if not isinstance(found, dict) or body.get("errors"):
+        facts["issues"] = []
+        errors = [e for e in body.get("errors") or [] if isinstance(e, dict)]
+        if any(e.get("type") in RATE_LIMIT_TYPES for e in errors):
+            facts["issues_error"] = (
+                f"Rate limited by GitHub for the issues of {repo}; try again later."
+            )
+        else:
+            facts["issues_error"] = f"GitHub did not answer for the issues of {repo}; try again."
+        return
+    parsed = [git_issues.parse(node, repo) for node in found.get("nodes") or [] if node]
+    facts["issues"] = [p for p in parsed if p is not None]
+    if (found.get("pageInfo") or {}).get("hasNextPage"):
+        facts["issues_truncated"] = True
 
 
 def _surfaceable(repo: dict[str, Any], when: float) -> list[dict[str, Any]]:
@@ -1203,10 +1317,72 @@ async def load(
             "scope": settings.scope,
         }
     marker = _personal_load.set(settings.scope == SCOPE_MINE)
+    named = github_callers.labelled(github_callers.GIT_CARD)
     try:
-        return await _load_configured(settings, stamp, transport, now)
+        return await named(_load_configured)(settings, stamp, transport, now)
     finally:
         _personal_load.reset(marker)
+
+
+async def _tokens_for(
+    settings: Settings,
+    owners: Mapping[str, str],
+    transport: httpx.AsyncBaseTransport | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The token and where it came from, per owner key.
+
+    Order: the owner's environment token, the one saved in the Cards panel, the GitHub App's
+    installation token (company scope only), then ``AE_GITHUB_TOKEN``. The App has its own
+    rate budget, so the Git card's reads stop sharing the server user's.
+    """
+    found = {key: settings.token_with_source(owner) for key, owner in owners.items()}
+    tokens = {key: token for key, (token, _) in found.items()}
+    sources = {key: source for key, (_, source) in found.items()}
+    if settings.app_reads:
+        wanted = [key for key, source in sources.items() if source in ("server", "none")]
+        results = await asyncio.gather(
+            *(
+                github_app.token_for_owner(
+                    owners[key],
+                    api_url=settings.api_url,
+                    environ=settings._env,
+                    transport=transport,
+                )
+                for key in wanted
+            )
+        )
+        for key, (app_token, reason) in zip(wanted, results, strict=True):
+            if app_token:
+                tokens[key], sources[key] = app_token, "app"
+            # What this load really used, for the setup screen's tag (not the install cache).
+            github_app.record_use(
+                owners[key],
+                bool(app_token),
+                reason,
+                api_url=settings.api_url,
+                environ=settings._env,
+            )
+    return tokens, sources
+
+
+def _most_graphql(
+    settings: Settings, pairs: Sequence[tuple[str, bool]], sources: Mapping[str, str]
+) -> int:
+    """The most GraphQL calls a load can make with the server's own token: two a repo, and the
+    community searches (:func:`_read_community`), up to three pages an account and a form."""
+
+    def ours(repo: str) -> bool:
+        return sources[settings.group_of(repo).lower()] == "server"
+
+    asks = 2 * sum(ours(repo) for repo, _ in pairs)
+    if isinstance(settings, PersonalSettings):
+        return asks
+    watched = [repo for repo, view_only in pairs if not view_only]
+    accounts = {settings.group_of(repo).lower() for repo in watched if ours(repo)}
+    form = community_issues.form_repo_of(watched)
+    if form is not None and ours(form):
+        asks += community_issues.most_searches(form)
+    return asks + community_issues.MAX_PAGES * len(accounts)
 
 
 async def _load_configured(
@@ -1216,13 +1392,41 @@ async def _load_configured(
     now: datetime | None,
 ) -> dict[str, Any]:
     sem = asyncio.Semaphore(CONCURRENCY)
-    async with httpx.AsyncClient(transport=transport) as client:
+    bot = (settings._env.get(github.TOKEN_ENV) or "").strip()
+    accounts: dict[str, str] = {}  # an App token to its account's stable name
+
+    async def heard(response: httpx.Response) -> None:
+        token = response.request.headers.get("authorization", "").removeprefix("Bearer ")
+        github_callers.answered(
+            accounts.get(token, token), response.status_code, response.headers, app=token != bot
+        )
+
+    async with (
+        contextlib.AsyncExitStack() as ending,
+        httpx.AsyncClient(transport=transport, event_hooks={"response": [heard]}) as client,
+    ):
         sweep, config_repos, catch_up, config_error = await _load_sweep(client, settings)
         pairs = _dedupe(settings, config_repos)
         owners: dict[str, str] = {}
         for repo, _ in pairs:
             owners.setdefault(settings.group_of(repo).lower(), settings.group_of(repo))
-        tokens = {key: settings.token_for(owner) for key, owner in owners.items()}
+        tokens, sources = await _tokens_for(settings, owners, transport)
+        for key, source in sources.items():
+            if source == "app":
+                name = github_app.reader_name(tokens[key], owners[key])
+                accounts[tokens[key]] = name or tokens[key]
+        # Claimed first, so loads that start together see each other. A person's refresh is
+        # claimed too and never held back.
+        asks = _most_graphql(settings, pairs, sources)
+        if bot and asks:
+            github_budget.claim(bot, asks, "graphql")
+            ending.callback(github_budget.release, bot, asks, "graphql")
+            if _background.get():  # only a background load can be held back
+                await github.read_rate_limit(bot, settings.api_url, transport=transport, wait=True)
+            await asyncio.to_thread(gh_calls.refresh)
+            waits = github_callers.held_back(bot) if _background.get() else None
+            if waits is not None:
+                raise github.HeldBack(waits)
 
         async def run(repo: str, view_only: bool) -> dict[str, Any]:
             token = tokens[settings.group_of(repo).lower()]
@@ -1256,7 +1460,10 @@ async def _load_configured(
         for r in rows:
             for alert in r["alerts"]:
                 alert.pop("_full_package", None)
-                alert.pop("_full_manifest", None)
+                # The display path is cut; the fix pull request match needs the whole folder.
+                r.setdefault("_facts", {}).setdefault("manifests", {})[
+                    str(alert.get("number"))
+                ] = alert.pop("_full_manifest", None) or ""
         # Compare calls are bounded per load, oldest branches first (the list is oldest first).
         # Only branches the Needs you list would show are compared.
         when = (now or datetime.now(UTC)).timestamp()
@@ -1285,6 +1492,9 @@ async def _load_configured(
         for r in rows:
             for branch in r["branches"]:
                 branch.pop("_full_name", None)
+        community = None
+        if not isinstance(settings, PersonalSettings):
+            community = await _read_community(client, settings, pairs, tokens, when, config_error)
 
     accounts = []
     for key, owner in owners.items():
@@ -1294,6 +1504,7 @@ async def _load_configured(
                 "owner": owner,
                 "repos": count_all,
                 "connected": bool(tokens[key]),
+                "token_source": sources[key],
                 "note": None if tokens[key] else settings.no_token_note(owner),
             }
         )
@@ -1308,7 +1519,46 @@ async def _load_configured(
         "sweep": sweep,
         "scope": settings.scope,
     }
+    if community is not None:
+        payload["_facts"] = {"community": community}
     return payload
+
+
+async def _read_community(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    pairs: Sequence[tuple[str, bool]],
+    tokens: Mapping[str, str],
+    now: float,
+    config_error: str | None = None,
+) -> dict[str, Any]:
+    """The company load's community facts (2026-12-10, :mod:`community_issues`).
+
+    Watched accounts are the owners of repos that are not view-only: a view-only repo can belong
+    to someone else's org, which must never be searched or trusted. The last held answer's facts
+    let a failed scope keep its rows for a while.
+    """
+    watched: dict[str, str] = {}
+    for repo, view_only in pairs:
+        if not view_only:
+            owner = settings.group_of(repo)
+            watched.setdefault(owner.lower(), owner)
+    accounts = [
+        (owner, tokens.get(key, ""), settings.no_token_note(owner))
+        for key, owner in watched.items()
+    ]
+    form = community_issues.form_repo_of([r for r, view_only in pairs if not view_only])
+    form_repo = None
+    if form is not None:
+        owner = settings.group_of(form)
+        form_repo = (form, tokens.get(owner.lower(), ""), settings.no_token_note(owner))
+    held = _cache.peek("git")
+    previous = ((held or {}).get("_facts") or {}).get("community")
+    # A sweep configuration that could not be read takes its repos (and maybe whole owners) out
+    # of this load; the read keeps the scopes it can no longer see as failed (review round 1).
+    return await community_issues.read(
+        client, settings.graphql_url, accounts, form_repo, previous, now, config_error
+    )
 
 
 # The paged copy of the last answer handed to :func:`page`, per cache key. The held answer keeps
@@ -1388,8 +1638,8 @@ class _AllFailed(Exception):
 
 
 def _describe(exc: BaseException) -> str:
-    # _AllFailed carries only page-safe notes; other errors report the class name only.
-    return str(exc) if isinstance(exc, _AllFailed) else type(exc).__name__
+    # These two carry only page-safe notes; other errors report the class name only.
+    return str(exc) if isinstance(exc, _AllFailed | github.HeldBack) else type(exc).__name__
 
 
 _cache = SwrCache[str, dict[str, Any]]("git repos", TTL_S, describe=_describe)
@@ -1506,7 +1756,11 @@ async def overview(
         return await loaded(settings)
 
     async def do_load() -> dict[str, Any]:
-        answer = await loaded(settings)
+        marker = _background.set(not fresh)
+        try:
+            answer = await loaded(settings)
+        finally:
+            _background.reset(marker)
         # A load that read repos and got an error from every one is an outage, not news:
         # raise so the cache keeps the last good answer.
         if answer["repos"] and all(r["error"] for r in answer["repos"]):
@@ -1519,8 +1773,16 @@ async def overview(
         if time.monotonic() - failed[0] < FAILED_MEMORY_S:
             return failed[1]
         _failed.pop(key, None)
+    joined = fresh and _cache.refreshing(key)
     try:
-        value = await _cache.get(key, do_load, fresh=fresh)
+        try:
+            value = await _cache.get(key, do_load, fresh=fresh)
+        except github.HeldBack:
+            if not joined:
+                raise
+            # The press had joined a background load, and the reserve stopped that one. A
+            # press is never held back, so it reads for itself.
+            value = await _cache.get(key, do_load, fresh=True)
     except Exception as exc:  # noqa: BLE001 - the card answers with an error line instead
         _logger.warning("git card: load failed (%s)", type(exc).__name__)
         held = _cache.peek(key)
@@ -1540,7 +1802,9 @@ async def overview(
             accounts=[],
             repos=[],
             sweep=None,
-            error=f"The Git repos read failed ({type(exc).__name__}); try again.",
+            error=str(exc)
+            if isinstance(exc, github.HeldBack)
+            else f"The Git repos read failed ({type(exc).__name__}); try again.",
         )
         return answer
     if epoch == _epoch_of(key):
@@ -1827,22 +2091,25 @@ def needs(
             worst = next(
                 (lvl for lvl in _SEVERITIES if any(a.get("severity") == lvl for a in fix)), None
             )
-            head.append(
-                item(
-                    "alerts-fix",
-                    "urgent",
-                    repo["repo"],
-                    scope,
-                    title=_alerts_title(fix),
-                    meta=f"{name} · worst is {worst.lower()}" if worst else name,
-                    url=f"https://github.com/{repo['repo']}/security/dependabot",
-                    state={
-                        "repo": repo["repo"],
-                        "alerts": sorted(int(a.get("number") or 0) for a in fix),
-                        "severity": worst,
-                    },
-                )
+            fix_item = item(
+                "alerts-fix",
+                "urgent",
+                repo["repo"],
+                scope,
+                title=_alerts_title(fix),
+                meta=f"{name} · worst is {worst.lower()}" if worst else name,
+                url=f"https://github.com/{repo['repo']}/security/dependabot",
+                state={
+                    "repo": repo["repo"],
+                    "alerts": sorted(int(a.get("number") or 0) for a in fix),
+                    "severity": worst,
+                },
             )
+            # Brief facts only, never state: the item id and any snooze stay as they were.
+            fix_facts = _fix_pr_facts(repo, fix, facts)
+            if fix_facts:
+                fix_item["facts"] = fix_facts
+            head.append(fix_item)
         stuck: list[dict[str, Any]] = []
         for alert in (a for a in alerts if a.get("bucket") == "waiting"):
             since = _stamp(alert.get("waiting_since") or alert.get("created_at"))
@@ -2011,6 +2278,136 @@ def _is_dependabot(pr: Mapping[str, Any]) -> bool:
     return str(pr.get("author") or "").lower().startswith("dependabot")
 
 
+_DEPENDABOT_HEAD = "dependabot/"
+_VERSION_AFTER = re.compile(r"^-\d")
+_CHECK_WORDS = {
+    "SUCCESS": "passing",
+    "FAILURE": "failing",
+    "ERROR": "failing",
+    "PENDING": "running",
+    "EXPECTED": "running",
+}
+#: Dependabot's branch name for each alert ecosystem, checked 2026-12-21 against real
+#: ``dependabot/<name>/`` branches on GitHub. An ecosystem not seen there (composer, pub, swift)
+#: stays unmapped, so it never links a pull request.
+_BRANCH_ECOSYSTEM = {
+    "PIP": "pip",
+    "NPM": "npm_and_yarn",
+    "MAVEN": "maven",
+    "NUGET": "nuget",
+    "RUBYGEMS": "bundler",
+    "GO": "go_modules",
+    "RUST": "cargo",
+    "ERLANG": "hex",
+    "ACTIONS": "github_actions",
+}
+#: Fix pull request lines one alerts-fix item lists.
+MAX_FIX_PRS = 3
+
+
+def _is_dependabot_bot(pr: Mapping[str, Any], fact: Mapping[str, Any]) -> bool:
+    """The real Dependabot, opened in this repository (2026-12-21).
+
+    Stricter than :func:`_is_dependabot` on purpose: a stranger's login such as
+    ``dependabot-helper``, or a fork pull request from a branch named ``dependabot/...``, must
+    never be read as the fix, since the line it makes tells the owner to merge it.
+    """
+    return (
+        pr.get("author") == "dependabot"
+        and fact.get("author_type") == "Bot"
+        and pr.get("cross_repo") is False
+    )
+
+
+def _alert_branch_path(alert: Mapping[str, Any], manifest: str) -> tuple[str, str] | None:
+    """(branch ecosystem, ``<directory>/<package>`` as Dependabot spells them in a branch).
+
+    The directory is the manifest's full folder, case kept. Dependabot drops the ``@`` of an npm
+    scope and keeps the slash (``@types/node`` in ``app`` is ``app/types/node-1.2.3``), so the
+    package key is a path suffix. Pip names are compared normalized (Pillow is pillow).
+    """
+    eco = str(alert.get("ecosystem") or "").upper()
+    branch_eco = _BRANCH_ECOSYSTEM.get(eco)
+    package = str(alert.get("package") or "")
+    if not branch_eco or not package:
+        return None
+    key = normalize_pip(package) if eco == "PIP" else package.lower()
+    folder = manifest.rpartition("/")[0].strip("/")
+    return branch_eco, f"{folder}/{key.lstrip('@')}" if folder else key.lstrip("@")
+
+
+def _branch_matches(path: str, wanted: str, *, pip: bool) -> bool:
+    """Whether the branch path after the ecosystem is ``wanted`` followed by ``-<version>``."""
+    folder, _, key = wanted.rpartition("/")
+    prefix = f"{folder}/" if folder else ""
+    if not path.startswith(prefix):
+        return False  # directories compare exactly, case kept
+    tail = path[len(prefix) :]
+    # A scoped npm package keeps its slash inside the key, so the key is the wanted suffix.
+    tail = normalize_pip(tail) if pip else tail.lower()
+    return tail.startswith(key) and bool(_VERSION_AFTER.match(tail[len(key) :]))
+
+
+def _fix_pr_facts(
+    repo: Mapping[str, Any], fix: Sequence[Mapping[str, Any]], facts: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Brief facts naming the open Dependabot pull request that already fixes an alerts-fix item.
+
+    A Dependabot branch reads ``dependabot/<ecosystem>/<directory>/<package>-<version>``. A pull
+    request is linked only on an exact package match: same ecosystem, same directory (full path,
+    case kept) and the package followed by ``-`` and a version. A grouped branch names no
+    package and is never linked. Only the real bot, opened in this repository, counts
+    (:func:`_is_dependabot_bot`). The lines are built here; the title goes in the fenced data
+    block. No new API call: this reads the open pull requests the load already holds. A cut-off
+    pull request list with no match says so.
+    """
+    manifests = facts.get("manifests") or {}
+    wanted = []
+    for alert in fix:
+        manifest = str(manifests.get(str(alert.get("number"))) or alert.get("manifest") or "")
+        wanted.append(
+            (_alert_branch_path(alert, manifest), str(alert.get("ecosystem") or "").upper())
+        )
+    lines: list[str] = []
+    fenced: list[str] = []
+    structured: list[dict[str, Any]] = []
+    for pr in repo.get("prs") or []:
+        if len(lines) >= MAX_FIX_PRS:
+            break
+        fact = (facts.get("prs") or {}).get(str(pr.get("number"))) or {}
+        if not _is_dependabot_bot(pr, fact) or not isinstance(pr.get("number"), int):
+            continue
+        branch = str(fact.get("head") or "")
+        if not branch.startswith(_DEPENDABOT_HEAD):
+            continue
+        parts = branch[len(_DEPENDABOT_HEAD) :].split("/", 1)
+        if len(parts) < 2:
+            continue
+        covered = sum(
+            1
+            for found, eco in wanted
+            if found is not None
+            and found[0] == parts[0]
+            and _branch_matches(parts[1], found[1], pip=eco == "PIP")
+        )
+        if not covered:
+            continue
+        word = _CHECK_WORDS.get(str(pr.get("checks") or ""), "none")
+        lines.append(
+            f"Open fix pull request: https://github.com/{repo.get('repo')}/pull/{pr['number']}, "
+            f"checks {word}, covers {covered} of {len(fix)} alerts"
+        )
+        fenced.append(f"fix pull request #{pr['number']} title: {pr.get('title') or ''}")
+        structured.append(
+            {"number": pr["number"], "covers": covered, "total": len(fix), "checks": word}
+        )
+    if not lines and facts.get("prs_truncated"):
+        lines.append("open pull requests not fully read")
+    if not lines:
+        return None
+    return {"lines": lines, "fenced": fenced, "fix_prs": structured}
+
+
 def scope_ids(overview: Mapping[str, Any], login: str | None = None) -> list[dict[str, Any]]:
     """The reads behind :func:`needs`: ``{id, ok}`` per repo, the accounts and the sweep.
 
@@ -2066,6 +2463,65 @@ async def refresh_due(scope: str = SCOPE_COMPANY, login: str | None = None) -> b
 
 _kicked: set[asyncio.Task[Any]] = set()
 
+# How long the refresh icon's request waits for the reread. The app holding the page gives every
+# request 10 seconds and a reread of every repo took 9.9 (2026-12-23), so the answer goes out
+# from the held lists and the reread goes on.
+REFRESH_WAIT_S = 4.0
+
+# Every refresh_now now reading, as (login, company, mine): what `rereading` answers from.
+_reading: list[tuple[str | None, bool, bool]] = []
+# The reread a refresh press waits on, one per (login, company, mine): a second press joins it.
+_pressed: dict[tuple[str | None, bool, bool], asyncio.Task[None]] = {}
+# Keys pressed again while their reread ran: each is owed one more read, never more.
+_owed: set[tuple[str | None, bool, bool]] = set()
+
+
+def rereading(login: str | None = None, *, company: bool = True, mine: bool = True) -> bool:
+    """Whether a :func:`refresh_now` is still reading one of these scopes."""
+    return any(
+        (company and their_company) or (mine and their_mine and who == login)
+        for who, their_company, their_mine in _reading
+    )
+
+
+async def refresh_within(
+    login: str | None = None,
+    *,
+    company: bool = True,
+    mine: bool = True,
+    wait_s: float | None = None,
+) -> None:
+    """:func:`refresh_now`, waited for at most :data:`REFRESH_WAIT_S`; never raises.
+
+    The reread is never cancelled by the wait: it goes on and fills the held lists. A call
+    while one runs for the same login and scopes joins it instead of starting another. The
+    running read may have passed a change made since, so one more follows it.
+    """
+    key = (login if mine else None, company, mine)
+    task = _pressed.get(key)
+    if task is None or task.done():
+
+        async def run() -> None:
+            while True:
+                _owed.discard(key)
+                await refresh_now(login, company=company, mine=mine)
+                if key not in _owed:
+                    return
+
+        task = asyncio.create_task(run())
+        _pressed[key] = task  # also the strong reference that keeps it running
+
+        def done(finished: asyncio.Task[None]) -> None:
+            if _pressed.get(key) is finished:
+                del _pressed[key]
+                _owed.discard(key)
+
+        task.add_done_callback(done)
+    else:
+        _owed.add(key)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(task), REFRESH_WAIT_S if wait_s is None else wait_s)
+
 
 async def refresh_now(
     login: str | None = None, *, company: bool = True, mine: bool = True
@@ -2093,8 +2549,16 @@ async def refresh_now(
             jobs.append(reread(SCOPE_COMPANY, None))
         if mine and login and _settings_for(SCOPE_MINE, login).configured:
             jobs.append(reread(SCOPE_MINE, login))
-        if jobs:
-            await asyncio.gather(*jobs, return_exceptions=True)
+        if not jobs:
+            return
+        entry = (login, company, bool(mine and login))
+        _reading.append(entry)
+        try:
+            for result in await asyncio.gather(*jobs, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    _logger.warning("git needs: fresh read failed (%s)", type(result).__name__)
+        finally:
+            _reading.remove(entry)
     except Exception as exc:  # noqa: BLE001 (a refresh never raises into a route)
         _logger.warning("git needs: fresh read failed (%s)", type(exc).__name__)
 
@@ -2125,6 +2589,7 @@ def _kick(scope: str = SCOPE_COMPANY, login: str | None = None) -> None:
 
 
 __all__ = [
+    "REFRESH_WAIT_S",
     "SCOPE_COMPANY",
     "SCOPE_MINE",
     "PersonalSettings",
@@ -2141,6 +2606,8 @@ __all__ = [
     "page",
     "refresh_due",
     "refresh_now",
+    "refresh_within",
+    "rereading",
     "reset_cache",
     "scope_ids",
     "wire",

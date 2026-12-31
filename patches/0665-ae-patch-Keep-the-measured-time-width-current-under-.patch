@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:21:35 -0800
+Subject: [PATCH] [ae-patch] Keep the measured time width current under
+ StrictMode, let Tab reach the Needs response marker, and widen the gaps
+ beside it
+
+Review round 1 on 0664. useAeElementWidth now stores the element from its ref
+and creates and disconnects the ResizeObserver in one effect keyed on it, so
+StrictMode's mount, unmount and remount ends with a live observer; before, the
+first cleanup disconnected it and a changed time text kept the old reserve.
+The awaiting badge takes keyboard focus (tabIndex 0, its existing aria-label, a
+focus-visible ring) so its tooltip opens for keyboard users. The hovered lead's
+title now stops 8px short of the bubble (138px), the standalone row's at 110px,
+and a shared standalone row's time reserve is the measured width plus 36px.
+---
+ web/src/components/SessionStateBadge.test.tsx |  9 +-
+ web/src/components/SessionStateBadge.tsx      | 12 ++-
+ web/src/lib/aeElementWidth.ts                 | 27 +++---
+ web/src/lib/aeLeadRowSlots.test.ts            | 12 +--
+ web/src/lib/aeLeadRowSlots.ts                 | 22 ++---
+ web/src/shell/Sidebar.aeLeadSlots.test.tsx    | 89 +++++++++++++++----
+ web/src/shell/Sidebar.test.tsx                |  4 +-
+ 7 files changed, 120 insertions(+), 55 deletions(-)
+
+diff --git a/web/src/components/SessionStateBadge.test.tsx b/web/src/components/SessionStateBadge.test.tsx
+index 8ad102eab295e342a3667a71686a7e95cb08682b..46d21e0b8fb38b1914432ea336f587150de0d390 100644
+--- a/web/src/components/SessionStateBadge.test.tsx
++++ b/web/src/components/SessionStateBadge.test.tsx
+@@ -1,4 +1,5 @@
+-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { cleanup, render, screen, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { SessionStateBadge } from "./SessionStateBadge";
+@@ -31,7 +32,11 @@ describe("SessionStateBadge — per-state rendering", () => {
+   it("keeps the awaiting tooltip text unchanged", async () => {
+     renderBadge({ kind: "awaiting", count: 2, cards: 1 });
+     const badge = screen.getByTestId("session-state-badge");
+-    fireEvent.focus(badge);
++    // The bubble has no words, so a keyboard user Tabs to it and the tooltip opens.
++    expect(badge).toHaveAttribute("tabindex", "0");
++    expect(badge).toHaveClass("focus-visible:ring-2");
++    await userEvent.tab();
++    expect(badge).toHaveFocus();
+     const tips = await screen.findAllByText("2 approval prompts and 1 question waiting");
+     expect(tips.length).toBeGreaterThan(0);
+   });
+diff --git a/web/src/components/SessionStateBadge.tsx b/web/src/components/SessionStateBadge.tsx
+index 749352447968013c901745b8a41647c4b829ff02..20306aa4468a21da03b51e039a714a0ce2160b56 100644
+--- a/web/src/components/SessionStateBadge.tsx
++++ b/web/src/components/SessionStateBadge.tsx
+@@ -24,6 +24,8 @@ interface Visual {
+   render: () => ReactElement;
+   /** Where the tooltip opens; left unless set. */
+   side?: "top" | "left";
++  /** Icon-only, so its meaning lives in the tooltip: take keyboard focus to open it. */
++  focusable?: boolean;
+ }
+ 
+ function describe(state: SessionState): Visual {
+@@ -40,6 +42,7 @@ function describe(state: SessionState): Visual {
+         // of the row actions, too far in for a left tooltip, which then flipped
+         // right over the actions.
+         side: "top",
++        focusable: true,
+       };
+     }
+     case "running":
+@@ -104,7 +107,14 @@ export function SessionStateBadge({ state }: SessionStateBadgeProps) {
+           data-state={visual.kind}
+           role="img"
+           aria-label={visual.ariaLabel}
+-          className="inline-flex h-5 shrink-0 items-center justify-center"
++          // The awaiting bubble carries no words, so Tab reaches it and its
++          // tooltip opens on focus (review round 1, 2026-12-10).
++          tabIndex={visual.focusable ? 0 : undefined}
++          className={cn(
++            "inline-flex h-5 shrink-0 items-center justify-center",
++            visual.focusable &&
++              "rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
++          )}
+         >
+           {visual.render()}
+         </span>
+diff --git a/web/src/lib/aeElementWidth.ts b/web/src/lib/aeElementWidth.ts
+index ada38193ebe9c407c73ff1e69f715208fb338f11..8a8150da91ce0a9d0b154396a4d1016d44c5950b 100644
+--- a/web/src/lib/aeElementWidth.ts
++++ b/web/src/lib/aeElementWidth.ts
+@@ -1,35 +1,34 @@
+ // A row's time text, measured (omnigent-ae, 2026-12-10): the title's reserve follows
+ // the text's rendered width ("2d" is about half of "11mo") instead of the 34px column.
+ 
+-import { useCallback, useEffect, useRef, useState } from "react";
++import { useEffect, useState } from "react";
+ 
+ /**
+  * A callback ref and the element's rendered width in px, rounded up, kept current
+  * with a ResizeObserver. Null until measured, and where nothing can be measured
+  * (no ResizeObserver, or a zero width as in jsdom), so callers keep their fallback.
++ *
++ * The ref only stores the element; one effect keyed on it creates and disconnects the
++ * observer, so StrictMode's mount, unmount and remount ends with a live observer
++ * (review round 1, 2026-12-10: a split ref and cleanup left it disconnected).
+  */
+ export function useAeElementWidth<T extends HTMLElement>(): [
+   (el: T | null) => void,
+   number | null,
+ ] {
++  const [el, setEl] = useState<T | null>(null);
+   const [width, setWidth] = useState<number | null>(null);
+-  const observer = useRef<ResizeObserver | null>(null);
+-  const ref = useCallback((el: T | null) => {
+-    observer.current?.disconnect();
+-    observer.current = null;
+-    if (el === null) {
+-      setWidth(null);
+-      return;
+-    }
++  useEffect(() => {
++    if (el === null) return;
+     const measure = () => {
+       const w = Math.ceil(el.getBoundingClientRect().width);
+       setWidth(w > 0 ? w : null);
+     };
+     measure();
+     if (typeof ResizeObserver === "undefined") return;
+-    observer.current = new ResizeObserver(measure);
+-    observer.current.observe(el);
+-  }, []);
+-  useEffect(() => () => observer.current?.disconnect(), []);
+-  return [ref, width];
++    const observer = new ResizeObserver(measure);
++    observer.observe(el);
++    return () => observer.disconnect();
++  }, [el]);
++  return [setEl, el === null ? null : width];
+ }
+diff --git a/web/src/lib/aeLeadRowSlots.test.ts b/web/src/lib/aeLeadRowSlots.test.ts
+index e9b7ee299d896167a6f46ec5ffaafb517a6dc495..c1f3e14926a33efa9bfcb0d05e3fbd2bb7b1de24 100644
+--- a/web/src/lib/aeLeadRowSlots.test.ts
++++ b/web/src/lib/aeLeadRowSlots.test.ts
+@@ -164,10 +164,10 @@ describe("lead row slots", () => {
+     it("grows a lead's hover reserve by the bubble and a 4px gap, only for that row", () => {
+       // 106 (actions) + 4 + 20.
+       expect(classes(AE_LEAD_ACTIONS_RESERVE_AWAITING)).toEqual([
+-        "md:group-hover:pr-[130px]!",
+-        "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[130px]!",
++        "md:group-hover:pr-[138px]!",
++        "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[138px]!",
+       ]);
+-      expect(AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING).toBe("md:pr-[130px]!");
++      expect(AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING).toBe("md:pr-[138px]!");
+     });
+     it("does the same on a row outside a family", () => {
+       expect(AE_ROW_AWAITING_RESERVE).toBe("pr-[34px]");
+@@ -175,16 +175,16 @@ describe("lead row slots", () => {
+       expect(classes(AE_ROW_AWAITING_SLOT)).toContain("md:group-hover:right-20");
+       expect(AE_ROW_AWAITING_SLOT).not.toContain("opacity-0");
+       expect(AE_ROW_AWAITING_ACTIONS_RESERVE).toBe(
+-        "md:group-hover:pr-26 md:group-has-[:focus-visible]:pr-26",
++        "md:group-hover:pr-[110px] md:group-has-[:focus-visible]:pr-[110px]",
+       );
+-      expect(AE_ROW_AWAITING_ACTIONS_RESERVE_MENU).toBe("md:pr-26");
++      expect(AE_ROW_AWAITING_ACTIONS_RESERVE_MENU).toBe("md:pr-[110px]");
+     });
+   });
+ 
+   describe("time text on a row outside a family", () => {
+     it("reserves the measured width plus the gap, 34px until measured", () => {
+       expect(AE_ROW_TIME_RESERVE).toBe("pr-[calc(var(--ae-time-w,34px)+16px)]");
+-      expect(AE_ROW_TIME_RESERVE_SHARED).toBe("pr-[calc(var(--ae-time-w,34px)+44px)]");
++      expect(AE_ROW_TIME_RESERVE_SHARED).toBe("pr-[calc(var(--ae-time-w,34px)+36px)]");
+       expect(AE_ROW_TIME_SHARED_RIGHT).toBe("right-[calc(var(--ae-time-w,34px)+12px)]");
+       expect(aeTimeWidthStyle(null)).toBeUndefined();
+       expect(aeTimeWidthStyle(17)).toEqual({ "--ae-time-w": "17px" });
+diff --git a/web/src/lib/aeLeadRowSlots.ts b/web/src/lib/aeLeadRowSlots.ts
+index e8e052cfec0163e245a56ae66d016ca69a478ee7..da6cf868c042cc0900d3cd30c496805abbeea31b 100644
+--- a/web/src/lib/aeLeadRowSlots.ts
++++ b/web/src/lib/aeLeadRowSlots.ts
+@@ -143,8 +143,7 @@ export const AE_LEAD_ACTIONS_RESERVE_MENU = "md:pr-[106px]!";
+ // The "Needs response" bubble stays in view while the actions show, 4px left of
+ // them (106 + 4 = 110), and takes the pointer (its own box only, `*:`, so the rest
+ // of the slot still clicks through to the row) so its tooltip can be reached; the
+-// title then ends at
+-// the bubble: 110 + 20 = 130. `!` beats the slot's inline right offset and the row's
++// title then ends TITLE_GAP short of the bubble: 110 + 20 + 8 = 138. `!` beats the slot's inline right offset and the row's
+ // inline padding. Written out in full for Tailwind.
+ export const AE_LEAD_AWAITING_SLOT = [
+   "-translate-y-1/2 pointer-events-none absolute flex h-5 items-center",
+@@ -153,16 +152,16 @@ export const AE_LEAD_AWAITING_SLOT = [
+   "md:group-has-[[aria-expanded=true]]:right-[110px]!",
+ ].join(" ");
+ export const AE_LEAD_ACTIONS_RESERVE_AWAITING = [
+-  "md:group-hover:pr-[130px]!",
+-  "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[130px]!",
++  "md:group-hover:pr-[138px]!",
++  "md:group-has-[:focus-visible:not([data-testid=ae-family-fold])]:pr-[138px]!",
+ ].join(" ");
+-export const AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING = "md:pr-[130px]!";
++export const AE_LEAD_ACTIONS_RESERVE_MENU_AWAITING = "md:pr-[138px]!";
+ 
+ // A row outside a family puts its marker in a 24px box at right-1 (center 16px from
+ // the edge, under the kebab), so the bubble's left edge is 4 + 2 + 20 = 26 and the
+ // title keeps the 8px gap: 34. With the shared icon it keeps the dot rows' pr-14.
+-// While its pin, archive and kebab show (pr-20, 80px), the box moves 80px in and the
+-// title ends at it: 80 + 24 = 104 (pr-26).
++// While its pin, archive and kebab show (pr-20, 80px), the box moves 80px in, the
++// bubble's left edge is 80 + 2 + 20 = 102, and the title keeps the 8px gap: 110.
+ export const AE_ROW_AWAITING_RESERVE = "pr-[34px]";
+ export const AE_ROW_AWAITING_RESERVE_SHARED = "pr-14";
+ export const AE_ROW_AWAITING_SLOT = [
+@@ -171,14 +170,15 @@ export const AE_ROW_AWAITING_SLOT = [
+   "md:group-has-[:focus-visible]:right-20 md:group-has-[[aria-expanded=true]]:right-20",
+ ].join(" ");
+ export const AE_ROW_AWAITING_ACTIONS_RESERVE =
+-  "md:group-hover:pr-26 md:group-has-[:focus-visible]:pr-26";
+-export const AE_ROW_AWAITING_ACTIONS_RESERVE_MENU = "md:pr-26";
++  "md:group-hover:pr-[110px] md:group-has-[:focus-visible]:pr-[110px]";
++export const AE_ROW_AWAITING_ACTIONS_RESERVE_MENU = "md:pr-[110px]";
+ 
+ // A row outside a family puts its time right-2, right-aligned in the 34px column; the
+ // title ends 8px before the text's rendered width (the --ae-time-w style the row
+-// sets), and the shared icon sits 4px left of it.
++// sets), and the shared icon sits 4px left of it (its left edge at w + 28), with the
++// title the same 8px short of the icon as on the marker rows: w + 36.
+ export const AE_ROW_TIME_RESERVE = "pr-[calc(var(--ae-time-w,34px)+16px)]";
+-export const AE_ROW_TIME_RESERVE_SHARED = "pr-[calc(var(--ae-time-w,34px)+44px)]";
++export const AE_ROW_TIME_RESERVE_SHARED = "pr-[calc(var(--ae-time-w,34px)+36px)]";
+ export const AE_ROW_TIME_SHARED_RIGHT = "right-[calc(var(--ae-time-w,34px)+12px)]";
+ 
+ /** The --ae-time-w style for a measured time text; nothing while unmeasured. */
+diff --git a/web/src/shell/Sidebar.aeLeadSlots.test.tsx b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+index 316d74da2628f981a080193b98feca2c12099c41..08dcd448ec29c028a35961050e546060dd9fdf58 100644
+--- a/web/src/shell/Sidebar.aeLeadSlots.test.tsx
++++ b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+@@ -6,7 +6,8 @@
+ 
+ import type * as ActivityHooksModule from "@/hooks/aeSessionActivityHooks";
+ import type * as IdentityModule from "@/lib/identity";
+-import { cleanup, fireEvent, render, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
++import { StrictMode } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+@@ -93,25 +94,28 @@ function setView(view: Record<string, unknown>) {
+   );
+ }
+ 
+-function renderSidebar() {
++function renderSidebar({ strict = false }: { strict?: boolean } = {}) {
+   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const Wrap = strict ? StrictMode : "div";
+   return render(
+-    <QueryClientProvider client={qc}>
+-      <SidebarDataProvider>
+-        <TooltipProvider>
+-          <MemoryRouter initialEntries={["/"]}>
+-            <CapabilitiesProvider
+-              info={{
+-                ...FALLBACK_SERVER_INFO,
+-                features: { ...FALLBACK_SERVER_INFO.features, sidebar_grouping_ui: true },
+-              }}
+-            >
+-              <Sidebar open={true} onClose={vi.fn()} />
+-            </CapabilitiesProvider>
+-          </MemoryRouter>
+-        </TooltipProvider>
+-      </SidebarDataProvider>
+-    </QueryClientProvider>,
++    <Wrap>
++      <QueryClientProvider client={qc}>
++        <SidebarDataProvider>
++          <TooltipProvider>
++            <MemoryRouter initialEntries={["/"]}>
++              <CapabilitiesProvider
++                info={{
++                  ...FALLBACK_SERVER_INFO,
++                  features: { ...FALLBACK_SERVER_INFO.features, sidebar_grouping_ui: true },
++                }}
++              >
++                <Sidebar open={true} onClose={vi.fn()} />
++              </CapabilitiesProvider>
++            </MemoryRouter>
++          </TooltipProvider>
++        </SidebarDataProvider>
++      </QueryClientProvider>
++    </Wrap>,
+   );
+ }
+ 
+@@ -141,6 +145,8 @@ beforeEach(() => {
+ afterEach(() => {
+   cleanup();
+   useConvMock.mockReset();
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
+ });
+ 
+ describe("lead row slots", () => {
+@@ -232,7 +238,7 @@ describe("lead row slots", () => {
+     const slot = within(lead()).getByTestId("ae-lead-time");
+     expect(slot.className).toContain("md:group-hover:right-[110px]!");
+     expect(slot.className).not.toContain("md:group-hover:opacity-0");
+-    expect(link().className).toContain("md:group-hover:pr-[130px]!");
++    expect(link().className).toContain("md:group-hover:pr-[138px]!");
+     expect(link().className).not.toContain("md:group-hover:pr-[106px]!");
+     // The tooltip text is unchanged.
+     expect(
+@@ -278,3 +284,48 @@ describe("lead row slots", () => {
+     expect(cls).not.toContain("bg-[");
+   });
+ });
++
++describe("measured time text", () => {
++  it("keeps following the time's width under StrictMode, on lead and standalone rows", () => {
++    // Review round 1 (2026-12-10): StrictMode's mount, unmount and remount left the
++    // ResizeObserver disconnected, so "5m" changing to "12h" kept the 15px reserve.
++    let timeW = 15;
++    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
++      this: HTMLElement,
++    ) {
++      const w = this.parentElement?.dataset.testid === "session-row-updated" ? timeW : 0;
++      return { width: w, height: 0, top: 0, left: 0, right: w, bottom: 0, x: 0, y: 0 } as DOMRect;
++    });
++    const live = new Set<{ cb: () => void }>();
++    vi.stubGlobal(
++      "ResizeObserver",
++      class {
++        private entry: { cb: () => void };
++        constructor(cb: () => void) {
++          this.entry = { cb };
++        }
++        observe() {
++          live.add(this.entry);
++        }
++        unobserve() {}
++        disconnect() {
++          live.delete(this.entry);
++        }
++      },
++    );
++    useRows([...ROWS, row("Solo", 20, {})]);
++    setView({ show: ["updated"] });
++    renderSidebar({ strict: true });
++    const solo = () => document.querySelector<HTMLElement>(`a[href="/c/${sid("Solo")}"]`)!;
++    // The lead's slot: 28 + the text + the 8px title gap.
++    expect(link().style.paddingRight).toBe("51px");
++    expect(solo().style.getPropertyValue("--ae-time-w")).toBe("15px");
++
++    timeW = 24;
++    act(() => {
++      for (const o of live) o.cb();
++    });
++    expect(link().style.paddingRight).toBe("60px");
++    expect(solo().style.getPropertyValue("--ae-time-w")).toBe("24px");
++  });
++});
+diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
+index d9e66a603214cb43ea17ecec3cae2c8487a649a8..c7a2c5d2f67194b15c3a13c7c1f415138cec26bd 100644
+--- a/web/src/shell/Sidebar.test.tsx
++++ b/web/src/shell/Sidebar.test.tsx
+@@ -644,7 +644,7 @@ describe("Sidebar session list", () => {
+     // thing keeping the title clear of it. On hover and keyboard focus the actions
+     // show and the bubble moves left of them (right-20) instead of fading, so its
+     // tooltip can be reached; the reserve widens by the bubble on the same
+-    // triggers (pr-26), so the title never slides under it.
++    // triggers (pr-[110px], 8px clear of it), so the title never slides under it.
+     mockConversations([
+       conv("conv_awaiting", "Claude Code", {
+         title: "Awaiting row title",
+@@ -660,7 +660,7 @@ describe("Sidebar session list", () => {
+     expect(row).toHaveClass("pr-[34px]");
+ 
+     for (const trigger of ["md:group-hover:", "md:group-has-[:focus-visible]:"]) {
+-      expect(row.className).toContain(`${trigger}pr-26`);
++      expect(row.className).toContain(`${trigger}pr-[110px]`);
+       expect(row.className).not.toContain(`${trigger}pr-20`);
+       expect(tag.parentElement!.className).toContain(`${trigger}right-20`);
+       expect(tag.parentElement!.className).not.toContain(`${trigger}opacity-0`);

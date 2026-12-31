@@ -11,6 +11,7 @@ import {
   dueLabel,
   dueTodayCount,
   headerPill,
+  oneRead,
   openUrl,
   overdueCount,
   slotTitle,
@@ -21,10 +22,12 @@ import {
   upNext,
   warnings,
 } from "../src/social";
-import { resetPosted } from "../src/socialPosted";
+import { dismissBanner, noteReturn, rememberPost, resetPosted } from "../src/socialPosted";
+import { getSummary } from "../src/socialSummary";
 import { resetShareProbe } from "../src/socialShare";
 import { boldFirstLine, unboldFirstLine } from "../src/socialWords";
-import { getTile, resetTiles } from "../src/tiles";
+import { doingText, timeWords } from "../src/board";
+import { getTile, resetTiles, setTile } from "../src/tiles";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
 vi.mock("@omnigent/extension-sdk", () => sdk);
@@ -186,6 +189,14 @@ describe("words", () => {
     expect(slotTitle(slot("a", 1, { kind: "tool", tool: "AE Diagram tool" }))).toBe("Tool: AE Diagram tool");
     expect(slotTitle(slot("a", 1))).toBe("Expert post");
     expect(slotTitle(slot("a", 1, { topic: "Measures" }))).toBe("Expert post: Measures");
+    // An own post still waiting for its draft is named by its idea.
+    const own = { kind: "own", draft_preview: null, draft_request: { topic: "Kettles", note: "Kettles that sing\nand why" } } as never;
+    expect(slotTitle(slot("a", 1, own))).toBe("Your post: Kettles that sing");
+    expect(slotTitle(slot("a", 1, { ...(own as object), draft_preview: "My text" }))).toBe("Your post: My text");
+    // Cut at a word, with dots.
+    expect(slotTitle(slot("a", 1, { ...(own as object), draft_preview: `${"Kettles ".repeat(9)}\nmore` }))).toBe(`Your post: ${"Kettles ".repeat(7).trim()}...`);
+    // A Short whose video has no name yet goes by its text.
+    expect(slotTitle(slot("a", 1, { kind: "short", title: null, draft_preview: "Pots that shine\nmore" }))).toBe("Short: Pots that shine");
   });
 
   it("lists overdue posts first and skips posted and skipped ones", () => {
@@ -251,6 +262,33 @@ describe("tile", () => {
     expect(socialTile(behind, null, NOW)).toMatchObject({ value: "Behind", health: "attention" });
   });
 
+  it("never lets an old or failed YouTube read pass as On track in the Services row", () => {
+    const says = (ae: Partial<SocialGap>, hc: Partial<SocialGap>) => {
+      const read = (hours: number, ok: boolean) => ({ read_at: at(-hours), ok, error: ok ? null : "x", count: 1 });
+      const v = view({ slots: [], gaps: { ae: { ...quiet, ...ae }, hc: { ...quiet, ...hc } }, uploads_meta: { ae: read(9, !ae.read_failed), hc: read(7, !hc.read_failed) } });
+      setTile(socialTile(v, null, NOW), NOW);
+      return doingText("social");
+    };
+    expect(says({}, {})).toBe("On track");
+    expect(says({ read_failed: true }, {})).toBe("On track, part of it not read");
+    expect(says({ read_failed: true }, { read_failed: true, stale: true })).toBe("On track, YouTube not read");
+    expect(says({ stale: true }, { stale: true })).toBe(`On track. Not refreshed since ${timeWords(NOW - 9 * 3_600_000)}`);
+    // A channel nobody has read yet: the server says no gap for it (social.py gaps), and its reading has no time.
+    const never = { read_at: null, ok: false, error: null, count: 0 };
+    const good = { read_at: at(-1), ok: true, error: null, count: 1 };
+    const first = (ae: typeof never | typeof good, hc: typeof never | typeof good) => {
+      setTile(socialTile(view({ slots: [], gaps: { ae: quiet, hc: quiet }, uploads_meta: { ae, hc } }), null, NOW), NOW);
+      return doingText("social");
+    };
+    expect(first(good, never)).toBe("On track, part of it not read");
+    expect(first(never, never)).toBe("On track, YouTube not read");
+    // A server with one channel set up holds no reading for the other for good.
+    setTile(socialTile(view({ slots: [], channel_ids: { ae: "UCexampleChannelOne" }, gaps: { ae: quiet, hc: quiet }, uploads_meta: { ae: good, hc: never } }), null, NOW), NOW);
+    expect(doingText("social")).toBe("On track");
+    // The time of a failed try is no reading's time.
+    expect(says({ read_failed: true, stale: true }, { stale: true })).toBe(`On track, part of it not read. Not refreshed since ${timeWords(NOW - 7 * 3_600_000)}`);
+  });
+
   it("says Admins for a refusal and Unknown for a failure", () => {
     expect(socialTile(null, new AeRequestError(403, {}))).toMatchObject({ value: "Admins", health: "idle" });
     expect(socialTile(null, new Error("x"))).toMatchObject({ value: "Unknown", health: "attention" });
@@ -297,6 +335,17 @@ describe("the card", () => {
     expect(getTile("social")?.value).toBe("2 due today");
   });
 
+  it("adds the Collab chip to a matching post's row and to no other", async () => {
+    const base = view();
+    const rows = base.slots.map((r) => (r.kind === "short" ? { ...r, collab: { page: "Example Page", short: true, word: "widgets" } } : r));
+    const { context } = stubContext(() => ok({ ...base, slots: rows }));
+    const card = mount(context);
+    await flush();
+    const chips = all(card, ".cx-chip");
+    expect(chips.map((c) => c.textContent)).toEqual(["Collab: Example Page"]);
+    expect(chips[0].closest(".social-row")?.textContent).toContain("Short: Quick one");
+  });
+
   it("says what it waits for when nothing is planned", async () => {
     const empty = view({
       slots: [],
@@ -331,7 +380,7 @@ describe("the card", () => {
     const copy = button(card, "Copy");
     copy.click();
     // No await between the tap and the clipboard write: iOS drops one that starts later.
-    expect(copied.copyText).toHaveBeenCalledWith("The full draft");
+    expect(copied.copyText).toHaveBeenCalledWith("The full draft", expect.any(String));
     await flush();
     expect(copy.textContent).toBe("Copied");
   });
@@ -381,11 +430,13 @@ describe("the card", () => {
     await flush();
     button(card, "Open").click();
     await flush();
+    // It says there is no text yet; "Write it myself" puts the starter in the box.
+    expect(document.querySelector(".sv-dialog-card")?.textContent).toContain("No text yet");
+    document.querySelector<HTMLButtonElement>('[data-k="write"]')?.click();
     const area = document.querySelector<HTMLTextAreaElement>(".sv-ed-text");
     // Line 1 of a LinkedIn starter is bold by default (2026-11-07); the link below it is plain.
     expect(area?.value).toBe(boldFirstLine("New Short on the Second Co channel: Q.\n\nhttps://www.youtube.com/shorts/bbbbbbbbbbb"));
     expect(unboldFirstLine(area?.value ?? "")).toBe("New Short on the Second Co channel: Q.\n\nhttps://www.youtube.com/shorts/bbbbbbbbbbb");
-    expect(document.querySelector(".sv-ed-meta")?.textContent).toContain("Starter text");
     expect(openExternal).not.toHaveBeenCalled();
   });
 
@@ -394,7 +445,7 @@ describe("the card", () => {
     const card = mount(context);
     await flush();
     button(card, "Open").click();
-    expect(copied.copyText).toHaveBeenCalledWith("Words & more");
+    expect(copied.copyText).toHaveBeenCalledWith("Words & more", expect.any(String));
     await flush();
     expect(openExternal).toHaveBeenCalledWith("https://www.linkedin.com/feed/?shareActive=true&text=Words%20%26%20more");
     expect(copied.copyText.mock.invocationCallOrder[0]).toBeLessThan(openExternal.mock.invocationCallOrder[0]);
@@ -413,7 +464,7 @@ describe("the card", () => {
       await flush();
       const open = button(card, "Open");
       open.click();
-      expect(copied.copyText).toHaveBeenCalledWith("Words & more");
+      expect(copied.copyText).toHaveBeenCalledWith("Words & more", expect.any(String));
       const real = () => share.mock.calls.filter((c) => !("probe" in c[0]));
       expect(real()).toHaveLength(1); // inside the tap (a probe ran earlier and shares nothing)
       const at = share.mock.calls.findIndex((c) => !("probe" in c[0]));
@@ -439,7 +490,7 @@ describe("the card", () => {
     const card = mount(context);
     await flush();
     button(card, "Copy").click();
-    expect(copied.copyText).toHaveBeenLastCalledWith(`${head}${"o".repeat(440)}`);
+    expect(copied.copyText).toHaveBeenLastCalledWith(`${head}${"o".repeat(440)}`, expect.any(String));
     // The tail is edited and saved elsewhere: same preview, new revision.
     state.rev = "rev00002";
     state.text = `${head}${"n".repeat(440)}`;
@@ -449,7 +500,7 @@ describe("the card", () => {
     copied.copyText.mockClear();
     button(card, "Copy").click();
     expect(copied.copyText).toHaveBeenCalledTimes(1);
-    expect(copied.copyText).toHaveBeenCalledWith(`${head}${"n".repeat(440)}`);
+    expect(copied.copyText).toHaveBeenCalledWith(`${head}${"n".repeat(440)}`, expect.any(String));
   });
 
   it("Open arms 'Did you post it?' before the host call resolves, so the app switch is not missed", async () => {
@@ -487,7 +538,7 @@ describe("the card", () => {
     await flush();
     button(card, "Open").click();
     await flush();
-    expect(copied.copyText).toHaveBeenCalledWith("Words");
+    expect(copied.copyText).toHaveBeenCalledWith("Words", expect.any(String));
     expect(q(card, ".notice")?.textContent).toContain("Draft copied");
     expect(q(card, ".notice")?.textContent).toContain("linkedin.com/feed");
   });
@@ -528,17 +579,55 @@ describe("the card", () => {
     expect(q(card, ".notice-error")?.textContent).toContain("That did not go through");
   });
 
+  it("keeps the same \"Did you post it?\" through a redraw, on the card and for the Social tab", async () => {
+    const { context } = stubContext(() => ok(view()));
+    const card = mount(context);
+    await flush();
+    rememberPost("li-expert-2026w46-1", "linkedin", Date.now() - 60_000);
+    noteReturn(Date.now());
+    const [shown, forTab] = [q(card, ".sv-banner")!, getSummary().social.banner!()!];
+    expect(shown.textContent).toContain("Did you post it?");
+    window.dispatchEvent(new Event("focus")); // reads and draws again
+    await flush();
+    expect([q(card, ".sv-banner") === shown, getSummary().social.banner!() === forTab, forTab === shown]).toEqual([true, true, false]);
+    dismissBanner();
+    expect([q(card, ".sv-banner"), getSummary().social.banner]).toEqual([null, null]);
+  });
+
+  it("asks a new question about the same post without the line of the last one", async () => {
+    const { context } = stubContext(({ path }) =>
+      path === "/v1/ae/social/posted" ? { ok: false, status: 503, body: { error: { code: "down", message: "server is down" } } } : ok(view()),
+    );
+    const card = mount(context);
+    await flush();
+    const line = (root: ParentNode) => q(root, ".sv-banner-status")!.textContent;
+    const tab = () => getSummary().social.banner!()!;
+    rememberPost("li-expert-2026w46-1", "linkedin", Date.now() - 60_000);
+    noteReturn(Date.now());
+    button(card, "Yes, mark posted").click();
+    button(tab(), "Yes, mark posted").click();
+    await flush();
+    expect(line(card)).toContain("Could not mark it posted");
+    rememberPost("li-expert-2026w46-1", "linkedin", Date.now() - 30_000);
+    noteReturn(Date.now());
+    expect([line(card), line(tab())]).toEqual(["", ""]);
+  });
+
   it("reads again on focus and does not draw after it is deactivated", async () => {
     const { context, request } = stubContext(() => ok(view()));
     const card = mount(context);
     await flush();
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(request).toHaveBeenCalledTimes(2);
+    // Each read is the card and its comments (2026-12-09).
+    const reads = () => request.mock.calls.filter(([call]) => call.path === "/v1/ae/social").length;
+    expect(reads()).toBe(2);
+    expect(request).toHaveBeenCalledTimes(4);
     deactivateSocial();
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(reads()).toBe(2);
+    expect(request).toHaveBeenCalledTimes(4);
     expect(card.isConnected).toBe(true);
   });
 });
@@ -586,13 +675,190 @@ describe("part 2 additions to the card", () => {
     const dialog = document.querySelector(".sv-dialog-card");
     expect(dialog).not.toBeNull();
     expect(dialog?.querySelectorAll(".sv-seg.is-on")[0].textContent).toBe("Week");
-    expect(dialog?.textContent).toContain("Not posted yet (4)");
-    expect(dialog?.querySelector(".sv-qrow")?.textContent).toContain("Expert post");
+    expect(dialog?.querySelectorAll(".sv-lrow")).toHaveLength(4);
+    expect(dialog?.querySelector(".sv-lrow")?.textContent).toContain("Expert post");
     request.mockImplementation(async () => ok(view({ slots: [slot("li-expert-2026w46-1", 3)] })));
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(document.querySelector(".sv-dialog-card")?.textContent).toContain("Not posted yet (1)");
+    expect(document.querySelectorAll(".sv-dialog-card .sv-lrow")).toHaveLength(1);
     deactivateSocial();
     expect(document.querySelector(".sv-dialog-card")).toBeNull();
+  });
+});
+
+describe("DBX Tracker (2026-12-05)", () => {
+  const live = { live: true, state: "none" as const, link: "https://youtu.be/bbbbbbbbbbb" };
+  const withDbx = (byId: Record<string, SocialSlot["dbx"]>): SocialView => {
+    const base = view();
+    return { ...base, slots: base.slots.map((r) => (byId[r.id] ? { ...r, dbx: byId[r.id] } : r)) };
+  };
+
+  it("puts the button in the first row's actions, and alone in a later row's", async () => {
+    const { context } = stubContext(() =>
+      ok(withDbx({ "li-expert-2026w46-1": live, "li-short-hc-bbbbbbbbbbb": live })),
+    );
+    const card = mount(context);
+    await flush();
+    const rows = all(card, ".social-row");
+    const first = all(rows[0], ".social-actions button").map((b) => b.textContent);
+    expect(first).toEqual(["Copy", "Open", "Posted", "DBX Tracker"]);
+    const later = all(rows[1], ".social-actions button");
+    expect(later.map((b) => b.textContent)).toEqual(["DBX Tracker"]);
+    expect(later[0].className).toContain("btn-primary");
+    expect(later[0].className).toContain("dbx-btn");
+    expect(later[0].title).toBe("Send this to the Databricks MVP Content Tracker");
+    expect(q(rows[2], ".social-actions")).toBeNull();
+  });
+
+  it("shows the state chips, the button again after a failure, and nothing before it airs", async () => {
+    const { context } = stubContext(() =>
+      ok(
+        withDbx({
+          "li-expert-2026w46-1": { ...live, state: "queued" },
+          "li-short-hc-bbbbbbbbbbb": { ...live, state: "failed", error: "form closed" },
+          "li-video-ae-aaaaaaaaaaa": { ...live, live: false },
+        }),
+      ),
+    );
+    const card = mount(context);
+    await flush();
+    const rows = all(card, ".social-row");
+    expect(all(rows[0], ".social-chip").map((c) => c.textContent)).toContain("DBX queued");
+    expect(button(rows[0], "DBX Tracker")).toBeUndefined();
+    const failed = all(rows[1], ".social-chip.chip-warn").find((c) => c.textContent === "Tracker failed");
+    expect(failed?.title).toBe("form closed");
+    expect(failed?.getAttribute("aria-label")).toBe("Tracker failed: form closed");
+    expect(button(rows[1], "DBX Tracker")).toBeDefined();
+    expect(rows[2].textContent).not.toContain("DBX");
+    expect(button(rows[2], "DBX Tracker")).toBeUndefined();
+  });
+
+  it("says In DBX Tracker once done", async () => {
+    const { context } = stubContext(() => ok(withDbx({ "li-expert-2026w46-1": { ...live, state: "done" } })));
+    const card = mount(context);
+    await flush();
+    const chip = all(card, ".social-chip.chip-ok").find((c) => c.textContent === "In DBX Tracker");
+    expect(chip).toBeDefined();
+    expect(button(card, "DBX Tracker")).toBeUndefined();
+  });
+
+  it("queues the post's video and reads the card again", async () => {
+    let sent = 0;
+    const { context, request } = stubContext(({ method, path }) => {
+      if (`${method} ${path}` === "POST /v1/ae/social/dbx") {
+        sent += 1;
+        return ok({ ok: true });
+      }
+      return ok(withDbx({ "li-expert-2026w46-1": sent ? { ...live, state: "queued" } : live }));
+    });
+    const card = mount(context);
+    await flush();
+    button(card, "DBX Tracker").click();
+    await flush();
+    await flush();
+    expect(request).toHaveBeenCalledWith({ method: "POST", path: "/v1/ae/social/dbx", body: { id: "li-expert-2026w46-1" } });
+    expect(all(card, ".social-chip").map((c) => c.textContent)).toContain("DBX queued");
+    expect(button(card, "DBX Tracker")).toBeUndefined();
+  });
+
+  it("shows a failed tap in the card's status line", async () => {
+    const { context } = stubContext(({ path }) =>
+      path === "/v1/ae/social/dbx"
+        ? { ok: false, status: 409, body: { error: { code: "conflict", message: "not aired" } } }
+        : ok(withDbx({ "li-expert-2026w46-1": live })),
+    );
+    const card = mount(context);
+    await flush();
+    button(card, "DBX Tracker").click();
+    await flush();
+    await flush();
+    expect(q(card, ".social-status .notice-error")?.textContent).toContain("That did not go through");
+  });
+});
+
+describe("YouTube comments (2026-12-09)", () => {
+  const comments = (n: number) => ({
+    items: Array.from({ length: n }, (_, i) => ({
+      id: `c${i}`,
+      channel: "ae",
+      thread: `t${i}`,
+      parent: `t${i}`,
+      video: "aaaaaaaaaaa",
+      video_title: "Video",
+      author: "@viewer",
+      text: "How?",
+      published_at: at(-24 * (i + 1)),
+      likes: 0,
+      follow_up: false,
+      kind: "question",
+      draft: "Like this.",
+      options: null,
+      needs: null,
+      state: "open",
+      error: null,
+      redrafting: false,
+    })),
+    counts: { question: n, remark: 0, thanks: 0, generic: 0, noise: 0, unclassified: 0 },
+    checked_at: { ae: at(-0.1), hc: at(-0.1) },
+    month: { replied: 1, skipped: 0 },
+  });
+  const route = (n: number) => (call: { path: string }) => (call.path === "/v1/ae/social/comments" ? ok(comments(n)) : ok(view()));
+
+  it("adds a fourth tile that counts the comments to reply and opens the Comments tab", async () => {
+    const { context } = stubContext(route(2));
+    const card = mount(context);
+    await flush();
+    const tile = q(card, ".social-stat-comments") as HTMLButtonElement;
+    expect(all(card, ".social-stat")).toHaveLength(4);
+    expect(tile.textContent).toBe("Comments2to reply");
+    expect(tile.classList.contains("is-hot")).toBe(true);
+    expect(tile.title).not.toBe("");
+    tile.click();
+    expect(document.querySelector(".sv-seg.is-on")?.textContent).toBe("Comments 2");
+    expect(document.querySelector(".sv-comments")?.hasAttribute("hidden")).toBe(false);
+    expect(document.querySelectorAll(".sv-comments .ytc-card")).toHaveLength(2);
+    expect(document.querySelector(".sv-sub")?.textContent).toBe("Both channels");
+  });
+
+  it("says all caught up, and a failed read never hides the card", async () => {
+    const { context } = stubContext(route(0));
+    const card = mount(context);
+    await flush();
+    expect(q(card, ".social-stat-comments")?.textContent).toBe("Comments0all caught up");
+    const broken = stubContext((call) => (call.path === "/v1/ae/social/comments" ? { ok: false, status: 500, body: { error: { code: "x", message: "down" } } } : ok(view())));
+    deactivateSocial();
+    const again = mount(broken.context);
+    await flush();
+    expect(all(again, ".social-stat")).toHaveLength(4);
+    expect(q(again, ".social-stat-comments")?.textContent).toBe("Comments?could not be read");
+    expect(all(again, ".social-row")).toHaveLength(3);
+  });
+});
+
+describe("one read at a time (review round 1, 2026-12-09)", () => {
+  it("joins a read in flight, and a fresh ask waits it out and reads again", async () => {
+    const started: Array<() => void> = [];
+    const read = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          started.push(resolve);
+        }),
+    );
+    const refresh = oneRead(read);
+    const first = refresh();
+    expect(refresh()).toBe(first);
+    const fresh = refresh(true);
+    expect(read).toHaveBeenCalledTimes(1);
+    started[0]!();
+    await first;
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(read).toHaveBeenCalledTimes(2);
+    started[1]!();
+    await fresh;
+    // Nothing in flight: a fresh ask is one read.
+    const alone = refresh(true);
+    expect(read).toHaveBeenCalledTimes(3);
+    started[2]!();
+    await alone;
   });
 });

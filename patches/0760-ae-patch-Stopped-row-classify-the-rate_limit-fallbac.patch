@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:02:15 -0800
+Subject: [PATCH] [ae-patch] Stopped row: classify the rate_limit fallback text
+ and offer Continue on a chat's own row
+
+---
+ omnigent/runner/launch_failure.py             | 12 +++++++++
+ tests/runner/test_launch_failure.py           | 25 +++++++++++++++++++
+ .../aeProgress/AeProgressTrack.test.tsx       | 20 +++++++++++++++
+ .../components/aeProgress/AeStoppedRow.tsx    |  2 +-
+ web/src/lib/aeStoppedRow.test.ts              | 13 ++++++++++
+ web/src/lib/aeStoppedRow.ts                   |  5 +++-
+ 6 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/omnigent/runner/launch_failure.py b/omnigent/runner/launch_failure.py
+index 2b4a769a5d3fea34323c9850de0416a9137fcaf7..ce2e40fcaf931eed16e546ae854b047c20714fb7 100644
+--- a/omnigent/runner/launch_failure.py
++++ b/omnigent/runner/launch_failure.py
+@@ -242,6 +242,11 @@ _CLIENT_UPDATE_REQUIRED = re.compile(
+     r"\s+version\s+(?P<required>\S+)\s+or newer is required",
+     re.IGNORECASE,
+ )
++# Claude Code's StopFailure fallback text, e.g. "Claude Code ended the turn with an API error
++# (rate_limit)."; only the category in parentheses says what went wrong.
++_NATIVE_STOP_FAILURE_CATEGORY = re.compile(
++    r"ended the turn with an API error \((?P<category>[a-z_]+)\)", re.IGNORECASE
++)
+ 
+ 
+ def classify_native_turn_error(code: str, message: str) -> str:
+@@ -273,6 +278,13 @@ def classify_native_turn_error(code: str, message: str) -> str:
+     status = status_match.group(1) if status_match else None
+     if status in {"401", "403"}:
+         return code
++    stop_failure = _NATIVE_STOP_FAILURE_CATEGORY.search(message)
++    if stop_failure is not None:
++        category = stop_failure.group("category").lower()
++        if category == "rate_limit":
++            return "rate_limit_exceeded"
++        if category == "server_error":
++            return "transient_upstream_error"
+     if status == "429" or _RATE_LIMIT_ERROR.search(message):
+         return "rate_limit_exceeded"
+     if (
+diff --git a/tests/runner/test_launch_failure.py b/tests/runner/test_launch_failure.py
+index 74fd9208c8dc3662b46de135751672b4e8d46094..fdd6fe42cc8d948c6629bacfb49decdf9b17a07c 100644
+--- a/tests/runner/test_launch_failure.py
++++ b/tests/runner/test_launch_failure.py
+@@ -349,6 +349,31 @@ def test_deterministic_native_errors_are_not_transient(message: str) -> None:
+     assert classify_native_turn_error("native_turn_error", message) == "native_turn_error"
+ 
+ 
++@pytest.mark.parametrize(
++    ("message", "expected"),
++    [
++        ("Claude Code ended the turn with an API error (rate_limit).", "rate_limit_exceeded"),
++        (
++            "Claude Code ended the turn with an API error (server_error).",
++            "transient_upstream_error",
++        ),
++        (
++            "Claude Code ended the turn with an API error (authentication_failed).",
++            "native_turn_error",
++        ),
++        ("Claude Code ended the turn with an API error (billing_error).", "native_turn_error"),
++        ("Claude Code ended the turn with an API error (invalid_request).", "native_turn_error"),
++        (
++            "API Error: Request rejected (403) · Claude Code ended the turn with an API error "
++            "(rate_limit).",
++            "native_turn_error",
++        ),
++    ],
++)
++def test_native_stop_failure_fallback_text_by_category(message: str, expected: str) -> None:
++    assert classify_native_turn_error("native_turn_error", message) == expected
++
++
+ def test_429_still_classifies_as_rate_limit_not_transient() -> None:
+     assert (
+         classify_native_turn_error("native_turn_error", "API Error: 429") == "rate_limit_exceeded"
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 8209a1aa447e98d67fd84eea28f2b0c8d6ff0f47..6eda43d113c18433f879615a61e84f613812cde3 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -879,6 +879,26 @@ describe("questions first in the open pane", () => {
+     expect(screen.queryByText(/H1 notes builder|Meet page widget/)).toBeNull();
+   });
+ 
++  it("offers Continue, not Fix it, on a chat's own generic stopped row", async () => {
++    const own = (over: Record<string, unknown>) =>
++      question({
++        id: `stopped:${SID}`,
++        kind: "stopped",
++        text: "Admin Center Social tab redesign: stopped with an error",
++        code: "native_turn_error",
++        reason: "stopped with an error",
++        choices: [],
++        session_id: SID,
++        session_title: "Admin Center Social tab redesign",
++        ...over,
++      });
++    setup(plan({}), null, [own({})]);
++    const sheet = await openSheet();
++    const box = within(sheet).getByTestId("ae-progress-your-move");
++    expect(within(box).getByTestId("ae-stopped-retry")).toBeTruthy();
++    expect(within(box).queryByTestId("ae-stopped-fix")).toBeNull();
++  });
++
+   const childStep = () =>
+     question({
+       id: `step:${CHILD}:look`,
+diff --git a/web/src/components/aeProgress/AeStoppedRow.tsx b/web/src/components/aeProgress/AeStoppedRow.tsx
+index 37f37f1d8aff41303eb251bb25354bee20b2372d..d424d0e53385bb2b3b03a81904cf774af75f2a92 100644
+--- a/web/src/components/aeProgress/AeStoppedRow.tsx
++++ b/web/src/components/aeProgress/AeStoppedRow.tsx
+@@ -56,7 +56,7 @@ export function AeStoppedRow({
+   }, [holdEnds]);
+   if (!sessionId) return null;
+   const { title, cause } = aeStoppedParts(item);
+-  const how = aeStoppedRetry(item);
++  const how = aeStoppedRetry(item, here === sessionId);
+   const canFix = Boolean(here) && here !== sessionId;
+   const retry = async () => {
+     if (!how) return;
+diff --git a/web/src/lib/aeStoppedRow.test.ts b/web/src/lib/aeStoppedRow.test.ts
+index 2a84e079fdbd63b52e61aa805ada384174c04f7f..5bfdee147b52aa29dec5f72377f1987b9e810a04 100644
+--- a/web/src/lib/aeStoppedRow.test.ts
++++ b/web/src/lib/aeStoppedRow.test.ts
+@@ -47,6 +47,19 @@ describe("a stopped row's cause and Retry", () => {
+     expect(aeStoppedRetry(stopped({ code, reason }))).toBe(how);
+   });
+ 
++  it("offers Continue on a chat's own row for a generic cause only", () => {
++    const generic = stopped({ code: "native_turn_error", reason: "stopped with an error" });
++    expect(aeStoppedRetry(generic)).toBeNull();
++    expect(aeStoppedRetry(generic, false)).toBeNull();
++    expect(aeStoppedRetry(generic, true)).toBe("continue");
++    const full = stopped({ code: "context_length_exceeded", reason: "ran out of context" });
++    expect(aeStoppedRetry(full, true)).toBeNull();
++    const budget = stopped({ code: "budget_exhausted", reason: "hit its budget" });
++    expect(aeStoppedRetry(budget, true)).toBeNull();
++    const lost = stopped({ code: "runner_unavailable", reason: "lost its runner" });
++    expect(aeStoppedRetry(lost, true)).toBe("resume");
++  });
++
+   it("reads an older server's text, which has no code or reason", () => {
+     const old = stopped({ text: "Notes builder: ran out of context" });
+     expect(aeStoppedParts(old)).toEqual({ title: "Notes builder", cause: "ran out of context" });
+diff --git a/web/src/lib/aeStoppedRow.ts b/web/src/lib/aeStoppedRow.ts
+index 0ee01fdae3cc1df3be35a92c5fc9a01a495a771b..0b48237b04838633e64ecccb5885fc421cceb001 100644
+--- a/web/src/lib/aeStoppedRow.ts
++++ b/web/src/lib/aeStoppedRow.ts
+@@ -67,13 +67,16 @@ export function aeStoppedFixedCause(item: AeWaitingItem): string {
+ /**
+  * What Retry does, the error banner's choice: continue the turn for its continue codes, resume
+  * the runner for its other retryable codes and a lost runner, else nothing (Fix it leads).
++ * On a chat's own row (*own*) Fix it is hidden, so a generic "stopped with an error" gets
++ * Continue too; a full context or budget would fail the same way, so those stay without.
+  */
+-export function aeStoppedRetry(item: AeWaitingItem): "continue" | "resume" | null {
++export function aeStoppedRetry(item: AeWaitingItem, own = false): "continue" | "resume" | null {
+   const code = item.code?.trim() ?? "";
+   const cause = aeStoppedFixedCause(item);
+   if (AE_CONTINUE_CODES.has(code)) return "continue";
+   if (AE_RETRYABLE_CODES.has(code) || cause === LOST_RUNNER) return "resume";
+   if (!code && CONTINUE_REASONS.has(cause)) return "continue";
++  if (own && cause === AE_STOPPED_OTHER) return "continue";
+   return null;
+ }
+ 

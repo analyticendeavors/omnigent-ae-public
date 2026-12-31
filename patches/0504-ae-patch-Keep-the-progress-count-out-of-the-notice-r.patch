@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:42:47 -0800
+Subject: [PATCH] [ae-patch] Keep the progress count out of the notice resent
+ after compaction and state the roles block's line limit
+
+---
+ omnigent/harnesses/claude_native/hook.py             |  5 ++++-
+ omnigent/inner/ae_roles.py                           |  5 ++++-
+ .../claude_native/test_framework_context_gate.py     | 12 ++++++++++++
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 9bb2378d74feeb519ad47e5e513424fd15188d9a..7a6e888e51acc4256d4e36889f93f2555ce1f983 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -1307,7 +1307,10 @@ def _gate_notice(
+     refresh = since + 1 >= FRAMEWORK_REFRESH_EVERY and not in_turn
+     if changed or rewound or refresh or not locked:
+         with contextlib.suppress(OSError):
+-            (bridge_dir / CLAUDE_FRAMEWORK_LAST_FILE).write_text(notice, encoding="utf-8")
++            # A resend must not repeat an old count; the next prompt carries the new one.
++            (bridge_dir / CLAUDE_FRAMEWORK_LAST_FILE).write_text(
++                _PROGRESS_LINE.sub("", notice), encoding="utf-8"
++            )
+         _write_framework_state(
+             bridge_dir,
+             {
+diff --git a/omnigent/inner/ae_roles.py b/omnigent/inner/ae_roles.py
+index b055465d1267e315ae8e9e4402ca88315fa9806f..4ca63e2f6bd58dbf59a12f6dab7b45032b54396d 100644
+--- a/omnigent/inner/ae_roles.py
++++ b/omnigent/inner/ae_roles.py
+@@ -639,7 +639,10 @@ def _tools(roles: dict[str, Any]) -> str:
+ 
+ 
+ def render_roles(roles: object) -> str | None:
+-    """The lead's roles block (under 12 lines) for ``ae_roles`` metadata, or ``None``."""
++    """The lead's roles block for ``ae_roles`` metadata, or ``None``.
++
++    At most 12 lines, counting the ``- Progress:`` line shown while messages are unplaced.
++    """
+     if not isinstance(roles, dict):
+         return None
+     current = roles.get("current")
+diff --git a/tests/harnesses/claude_native/test_framework_context_gate.py b/tests/harnesses/claude_native/test_framework_context_gate.py
+index e5915b32904eda526854ddc35735cc871f98b7a5..79976a09270ca42950915bf93ebd099ad90c7b5b 100644
+--- a/tests/harnesses/claude_native/test_framework_context_gate.py
++++ b/tests/harnesses/claude_native/test_framework_context_gate.py
+@@ -429,3 +429,15 @@ def test_a_changing_progress_count_never_resends_the_notice(monkeypatch, capsys,
+     changed = notice(0, True).replace("- Progress: Always.", "- Progress: Never.")
+     assert changed != notice(0, True)
+     assert _is_marker(_prompt(monkeypatch, capsys, tmp_path / "True", changed)) is False
++
++
++@pytest.mark.parametrize("source", ["compact", "resume"])
++def test_a_resend_drops_the_old_progress_count(monkeypatch, capsys, tmp_path, source) -> None:
++    line = (
++        "- Progress: 3 new messages are not placed in the record; file each with set_progress.\n"
++    )
++    head, tail = BODY + "\n", "- Last line."
++    assert _prompt(monkeypatch, capsys, tmp_path, head + line + tail) == head + line + tail
++    assert _start(monkeypatch, capsys, tmp_path, source) == head + tail
++    marker = _prompt(monkeypatch, capsys, tmp_path, head + line + tail)
++    assert _is_marker(marker) and "Progress: 3 new messages" in marker

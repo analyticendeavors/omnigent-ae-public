@@ -31,6 +31,14 @@ Since 2026-11-09 it also adds :mod:`ae_omni_policies.desktop_signin` for OIDC si
 mode with ``/auth/native-token``): it records the desktop app's own sign-in so the same gate
 accepts it, while CLI, bootstrap, runner and device tokens stay refused.
 
+Since 2026-11-30, only when it added ``browser_proof``, it also adds
+:mod:`ae_omni_policies.browser_click`, which marks a pop-up answer sent by the owner's
+browser or desktop app. With it, no master chat card books any other answer. Without it the
+fix card books nothing and the other cards accept any caller.
+
+Since 2026-12-11 it always adds :mod:`ae_omni_policies.draft_fences`: the fork, tools and
+client tool fences around a Draft reply chat, which that chat's own routes cannot put up.
+
 Since 2026-10-21 it fills the Graphiti MCP URL into the shipped agent specs
 before upstream registers them (:func:`render_agent_dirs`). Upstream's
 single-file loader never expands ``${VAR}``, and the runner loads the
@@ -62,7 +70,12 @@ UPSTREAM_ENTRYPOINT = os.environ.get("AE_UPSTREAM_ENTRYPOINT", "/app/entrypoint.
 # listed yet; AE_EXTRA_AGENTS=off leaves the line exactly as configured.
 BUILTIN_AGENTS_ENV = "OMNIGENT_BUILTIN_AGENT_DIRS"
 EXTRA_AGENTS_ENV = "AE_EXTRA_AGENTS"
-EXTRA_AGENT_DIRS = ("/opt/ae/agents/orchestrator", "/opt/ae/agents/preset-reviewer")
+EXTRA_AGENT_DIRS = (
+    "/opt/ae/agents/orchestrator",
+    "/opt/ae/agents/preset-reviewer",
+    "/opt/ae/agents/community-drafter",
+    "/opt/ae/agents/issues-reviewer",
+)
 # Release features every build turns on even though config/server.env on the box
 # lists only the older ones (2026-10-19, sidebar grouping and manual order). That
 # file is the owner's unmanaged one and the auto-update rewrites only the image tag,
@@ -289,10 +302,18 @@ def install() -> None:
         install_cookie_expiry(app, os.environ)
         from ae_omni_policies.browser_proof import install as install_browser_proof
 
-        install_browser_proof(app, os.environ)
+        proof_added = install_browser_proof(app, os.environ)
         from ae_omni_policies.desktop_signin import install as install_desktop_signin
 
         install_desktop_signin(app, os.environ, permission_store=kwargs.get("permission_store"))
+        if proof_added:  # without the proof cookie no answer can be told from an agent's
+            from ae_omni_policies.browser_click import install as install_browser_click
+
+            install_browser_click(app)
+        # Always on: a Draft reply chat is fenced whatever the sign-in mode (2026-12-11).
+        from ae_omni_policies.draft_fences import install as install_draft_fences
+
+        install_draft_fences(app)
         return app
 
     create_app._ae_wrapped = True  # type: ignore[attr-defined]

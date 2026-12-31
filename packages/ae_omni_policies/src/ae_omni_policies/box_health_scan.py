@@ -32,6 +32,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
+from ae_omni_policies.tmp_litter_extra import Extra, extra_shapes
+
 DAY_S = 86400.0
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -651,7 +653,7 @@ def aggregate_pytest(
 
 # First match wins. The words are fixed labels; they are what the card shows, and an
 # entry that matches none is counted as "other".
-LITTER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_BUILTIN_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sec-appr-*", re.compile(r"^sec-appr-")),
     ("sec-push-*", re.compile(r"^sec-push-")),
     ("sec-*", re.compile(r"^sec-")),
@@ -663,30 +665,41 @@ LITTER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("omnigent-osenv-*", re.compile(r"^omnigent-osenv-")),
     # The 2026-11-25 shapes count by prefix alone; the cleanup also needs a random-looking
     # suffix (box_cleanup._mixed), so a refused entry still counts here until the 10-day rule.
-    ("doodle-kit-bad-*", re.compile(r"^doodle-kit-bad-")),
-    ("doodle-kit-*", re.compile(r"^doodle-kit-")),
     ("omnigent-navigation-test-*", re.compile(r"^omnigent-navigation-test-")),
-    ("stage-render-*", re.compile(r"^stage-render-")),
     ("desk-reviewed-*", re.compile(r"^desk-reviewed-")),
     ("omnigent-update-test-*", re.compile(r"^omnigent-update-test-")),
     ("chrome-glob-*", re.compile(r"^chrome-glob-")),
     ("lightsync-*", re.compile(r"^lightsync-")),
     ("rotation-test-*", re.compile(r"^rotation-test-")),
-    ("wall-helper-tests-*", re.compile(r"^wall-helper-tests-")),
     ("omnigent-pytest-*", re.compile(r"^omnigent-pytest-")),
     # The 2026-11-28 shapes count by their full name (same shapes as the cleanup table).
     ("wdbg-prof-*", re.compile(r"^wdbg-prof-[0-9a-f]{8,16}\Z")),
-    (
-        "wall<n>-db-test-*",
-        re.compile(r"^wall[0-9]{1,3}-db-test-[0-9a-f]{1,10}-[0-9a-f]{10,24}-[0-9]{1,3}\Z"),
-    ),
     ("uv-setuptools-*.lock", re.compile(r"^uv-setuptools-[0-9a-f]{16}\.lock\Z")),
     ("uv-*.lock", re.compile(r"^uv-[0-9a-f]{16}\.lock\Z")),
     ("pi-usage-*.json", re.compile(r"^pi-usage-[0-9]{1,10}\.json\Z")),
     ("dotnet-diagnostic-*", re.compile(r"^dotnet-diagnostic-")),
     ("clr-debug-pipe-*", re.compile(r"^clr-debug-pipe-")),
-    ("*-review.*", re.compile(r"^.+-review\..+$")),
 )
+# Last of all: it matches any prefix, so the box's own shapes go before it.
+_REVIEW_GROUP = ("*-review.*", re.compile(r"^.+-review\..+$"))
+
+
+def box_extras() -> tuple[Extra, ...]:
+    """The box's own shapes, the same for this table and the cleanup's: none that a built-in
+    group would count first (a ``media-kit-`` prefix is already ``media-*``)."""
+    return extra_shapes(
+        {label for label, _ in _BUILTIN_GROUPS} | {_REVIEW_GROUP[0]},
+        shadows=[pattern for _, pattern in _BUILTIN_GROUPS],
+    )
+
+
+def litter_groups() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """The built-in groups, the box's own (``AE_TMP_LITTER_EXTRA``), then ``*-review.*``."""
+    extras = tuple((extra.label, extra.scan) for extra in box_extras())
+    return (*_BUILTIN_GROUPS, *extras, _REVIEW_GROUP)
+
+
+LITTER_GROUPS = litter_groups()
 OTHER_GROUP = "other"
 HARMLESS_LITTER_RE = re.compile(
     r"uv-.*\.lock|pi-usage-.*\.json|pi-reauth-.*\.json|ae-review-.*\.md"

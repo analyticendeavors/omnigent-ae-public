@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 15:13:22 -0800
+Subject: [PATCH] [ae-patch] Land a Git mode write on the chat it was sent for,
+ refresh helpers after a lead's change, keep Approve off answered look cards,
+ and add only the three known Git mode lines to the notice
+
+---
+ omnigent/inner/ae_roles.py                    | 10 ++-
+ tests/inner/test_ae_roles.py                  | 12 +++
+ .../components/aeProgress/AeLookApprove.tsx   | 17 +++-
+ .../aeProgress/AeQuestionCards.test.tsx       | 22 ++++++
+ .../components/aeProgress/AeQuestionCards.tsx |  2 +-
+ .../composer/AeGitModeChip.test.tsx           | 77 +++++++++++++++++++
+ web/src/components/composer/AeGitModeChip.tsx | 17 ++--
+ web/src/lib/aeGitMode.ts                      | 25 +++++-
+ 8 files changed, 166 insertions(+), 16 deletions(-)
+
+diff --git a/omnigent/inner/ae_roles.py b/omnigent/inner/ae_roles.py
+index 8d94e9fe85134f90135d7598db0bf124051ab4f4..a88ca73e1305b816cba7a65dcf9f1224635a2165 100644
+--- a/omnigent/inner/ae_roles.py
++++ b/omnigent/inner/ae_roles.py
+@@ -601,11 +601,17 @@ def _git_mode_line(store: ConversationStore, session_id: str) -> str | None:
+     return line if isinstance(line, str) and line.startswith("Git mode: ") else None
+ 
+ 
++# The only lines the claude_native hook strips from the notice hash; anything else adds no line.
++_GIT_MODE_LINES = frozenset(
++    f"Git mode: {label}" for label in ("Ask me to merge", "Merge when ready", "Through to main")
++)
++
++
+ def _git_mode_text(line: object) -> str | None:
+     """The per-turn ``- Git mode:`` line; the hook leaves it out of the notice hash."""
+-    if not isinstance(line, str) or not line.startswith("Git mode: "):
++    if not isinstance(line, str) or line not in _GIT_MODE_LINES:
+         return None
+-    return f"- {line[:60]}."
++    return f"- {line}."
+ 
+ 
+ def _progress_line(count: object) -> str | None:
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index f806f27100a3ba378d9900af2daeee8943d7c574..bd4c502c47693c0dc4bb4f5e7dee8a0bbfff6752 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -1333,6 +1333,18 @@ def test_a_missing_or_odd_git_mode_store_adds_no_line(monkeypatch: pytest.Monkey
+     assert ae_roles._git_mode_text("Git mode: Ask me to merge") == "- Git mode: Ask me to merge."
+ 
+ 
++def test_only_a_git_mode_line_the_hook_strips_reaches_the_notice() -> None:
++    from omnigent.harnesses.claude_native.hook import _GIT_MODE_LINE
++
++    long_line = "Git mode: " + "x" * 80
++    assert ae_roles._git_mode_text(long_line) is None
++    assert ae_roles._git_mode_text("Git mode: Away") is None
++    for label in ("Ask me to merge", "Merge when ready", "Through to main"):
++        text = ae_roles._git_mode_text(f"Git mode: {label}")
++        assert text is not None
++        assert _GIT_MODE_LINE.fullmatch(text)
++
++
+ def test_a_broken_progress_module_never_blocks_the_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setitem(sys.modules, "ae_omni_policies", None)
+     assert ae_roles._progress_unplaced(owner_store(), "conv") == 0
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index a6250220505e784777b91a10e886ea56113f5ade..84870bdb3e045a8aa098b3946a7e1ff20654b83b 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -9,14 +9,23 @@ import { cn } from "@/lib/utils";
+ /**
+  * A look card's Approve beside the pull request it approves, as the server read it from GitHub:
+  * owner/repo#number, title and short head SHA. Approving records the look for that head only.
++ * A card already answered (here or queued) keeps the pull request row but no live Approve.
+  */
+-export function AeLookApprove({ cardId, binding }: { cardId: string; binding: AeLookBinding }) {
++export function AeLookApprove({
++  cardId,
++  binding,
++  answered = false,
++}: {
++  cardId: string;
++  binding: AeLookBinding;
++  answered?: boolean;
++}) {
+   const client = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [done, setDone] = useState(false);
+   const [failure, setFailure] = useState<string | null>(null);
+   const approve = () => {
+-    if (busy || done) return;
++    if (busy || done || answered) return;
+     setBusy(true);
+     setFailure(null);
+     approveAeLook(cardId)
+@@ -35,13 +44,13 @@ export function AeLookApprove({ cardId, binding }: { cardId: string; binding: Ae
+       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+         <button
+           type="button"
+-          disabled={busy || done}
++          disabled={busy || done || answered}
+           className={cn(AE_BTN, AE_BTN_MAIN)}
+           onClick={approve}
+           aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
+           data-testid="ae-q-look-approve"
+         >
+-          {done ? "Approved" : "Approve"}
++          {done ? "Approved" : answered ? "Answered" : "Approve"}
+         </button>
+         <a
+           href={url}
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 54abda41d3e5d9846f10a2c6eefdf2702e53e3b5..e02da66b42892c2f23aa5c98eeddc2c8a6ad20c5 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -462,6 +462,28 @@ describe("AeQuestionCards", () => {
+     expect(open).toHaveAccessibleName(`Open: ${LOOK.text}`);
+   });
+ 
++  it("gives a look card its Approve, and no live Approve once the card is answered", () => {
++    const bound = {
++      repo: "acme/widgets",
++      number: 42,
++      sha: "0123456789abcdef0123456789abcdef01234567",
++      title: "Fix the widget menu",
++    };
++    const look = (extra: Partial<AeWaitingItem>) =>
++      item({ id: "card_look", kind: "look", text: "Look at the menu", merge_pr: bound, ...extra });
++    const view = renderCards([look({})]);
++    const live = screen.getByTestId("ae-q-look-approve");
++    expect(live.textContent).toBe("Approve");
++    expect((live as HTMLButtonElement).disabled).toBe(false);
++    view.unmount();
++    renderCards([look({ answered_pending: true })]);
++    const answered = screen.getByTestId("ae-q-look-approve");
++    expect(answered.textContent).toBe("Answered");
++    expect((answered as HTMLButtonElement).disabled).toBe(true);
++    fireEvent.click(answered);
++    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/approve-look"))).toBe(false);
++  });
++
+   it("never answers from a row: Answer opens the whole question first", () => {
+     const long = `${"Which of the three picture vendors should the calendar use ".repeat(4)}?`;
+     renderCards([item({}), { ...TASK, text: long, choices: ["Vendor A", "Vendor B"] }]);
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 531fce74518d01d487796edd2ab92a3855e51855..91b7554077da10568bfcd270473c538d062869dd 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -561,7 +561,7 @@ export function QuestionCard({
+         </div>
+       )}
+       {item.kind === "look" && lookBinding && !gone && (
+-        <AeLookApprove cardId={item.id} binding={lookBinding} />
++        <AeLookApprove cardId={item.id} binding={lookBinding} answered={done} />
+       )}
+       {prompt && (
+         <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+diff --git a/web/src/components/composer/AeGitModeChip.test.tsx b/web/src/components/composer/AeGitModeChip.test.tsx
+index 61c697c6e47a3968a9a6d9cd1999293f7626c115..e587cc53c3ecbd2b2388f3d88d06f4799b3d27f7 100644
+--- a/web/src/components/composer/AeGitModeChip.test.tsx
++++ b/web/src/components/composer/AeGitModeChip.test.tsx
+@@ -11,6 +11,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+ 
+ import { AeComposerModeSplit } from "./AeGitModeChip";
+ import {
++  aeGitModeQueryKey,
+   AE_GIT_MODE_CHILD_NOTE,
+   AE_GIT_MODE_FOOTER,
+   AE_GIT_MODE_HINTS,
+@@ -160,6 +161,82 @@ describe("AeComposerModeSplit", () => {
+     expect(puts()).toHaveLength(0);
+   });
+ 
++  it("lands a slow write on the chat it was sent for, not the chat now on screen", async () => {
++    const OTHER = "o".repeat(32);
++    let release: (res: Response) => void = () => {};
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
++      if (url === URL && init?.method === "PUT") {
++        return new Promise<Response>((resolve) => {
++          release = resolve;
++        });
++      }
++      if (url === `/v1/ae/sessions/${OTHER}/git-mode`) {
++        return Promise.resolve(json(200, { mode: "ask", default: false, lead_id: null }));
++      }
++      return Promise.resolve(route(url, init));
++    });
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    client.setQueryData(aeGitModeQueryKey(OTHER), { mode: "ask", isDefault: false, leadId: null });
++    const split = (sessionId: string) => (
++      <QueryClientProvider client={client}>
++        <AeComposerModeSplit
++          sessionId={sessionId}
++          permissionWords={null}
++          renderPermission={() => null}
++        />
++      </QueryClientProvider>
++    );
++    const view = render(split(SESSION));
++    await openMenu();
++    fireEvent.click(screen.getByTestId("composer-git-mode-option-main"));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    view.rerender(split(OTHER));
++    release(json(200, { mode: "main", default: false, lead_id: null }));
++    await waitFor(() =>
++      expect(client.getQueryData(aeGitModeQueryKey(SESSION))).toMatchObject({ mode: "main" }),
++    );
++    expect(client.getQueryData(aeGitModeQueryKey(OTHER))).toMatchObject({ mode: "ask" });
++    expect(screen.getByTestId("composer-git-mode-chip").getAttribute("data-git-mode")).toBe("ask");
++  });
++
++  it("marks a helper's cached mode stale after its lead's mode changes", async () => {
++    const HELPER = "h".repeat(32);
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    client.setQueryData(aeGitModeQueryKey(HELPER), {
++      mode: "ready",
++      isDefault: false,
++      leadId: SESSION,
++    });
++    render(
++      <QueryClientProvider client={client}>
++        <AeComposerModeSplit
++          sessionId={SESSION}
++          permissionWords={null}
++          renderPermission={() => null}
++        />
++      </QueryClientProvider>,
++    );
++    await openMenu();
++    expect(client.getQueryState(aeGitModeQueryKey(HELPER))?.isInvalidated).toBe(false);
++    fireEvent.click(screen.getByTestId("composer-git-mode-option-ask"));
++    await waitFor(() =>
++      expect(client.getQueryState(aeGitModeQueryKey(HELPER))?.isInvalidated).toBe(true),
++    );
++    expect(client.getQueryState(aeGitModeQueryKey(SESSION))?.isInvalidated).toBe(false);
++  });
++
++  it("reads the mode again each time the menu opens", async () => {
++    renderSplit();
++    await screen.findByTestId("composer-git-mode-chip");
++    const gets = () =>
++      mocks.fetch.mock.calls.filter(
++        ([url, init]) => url === URL && (init as RequestInit | undefined)?.method === "GET",
++      ).length;
++    const before = gets();
++    await openMenu();
++    await waitFor(() => expect(gets()).toBe(before + 1));
++  });
++
+   it("renders the permission chip alone when the server has no Git mode route", async () => {
+     mocks.fetch.mockImplementation(() => Promise.resolve(json(404, {})));
+     renderSplit();
+diff --git a/web/src/components/composer/AeGitModeChip.tsx b/web/src/components/composer/AeGitModeChip.tsx
+index 1dd92824ecc29cc7f4ee70015a39a06bc4481a7e..e0a5605a1033ee11762aaac8a7baa15cff1027e4 100644
+--- a/web/src/components/composer/AeGitModeChip.tsx
++++ b/web/src/components/composer/AeGitModeChip.tsx
+@@ -48,7 +48,7 @@ const MODE_ICON: Record<AeGitMode, { Icon: LucideIcon; tint: string; menuTint: s
+ 
+ function GitModeHalf({ sessionId }: { sessionId: string }) {
+   const query = useAeGitMode(sessionId);
+-  const setMode = useSetAeGitMode(sessionId);
++  const setMode = useSetAeGitMode();
+   const [open, setOpen] = useState(false);
+   const [failure, setFailure] = useState<string | null>(null);
+   const state = query.data ?? null;
+@@ -67,10 +67,13 @@ function GitModeHalf({ sessionId }: { sessionId: string }) {
+       return;
+     }
+     setFailure(null);
+-    setMode.mutate(next as AeGitMode, {
+-      onSuccess: () => setOpen(false),
+-      onError: (error) => setFailure(error instanceof Error ? error.message : String(error)),
+-    });
++    setMode.mutate(
++      { sessionId, mode: next as AeGitMode },
++      {
++        onSuccess: () => setOpen(false),
++        onError: (error) => setFailure(error instanceof Error ? error.message : String(error)),
++      },
++    );
+   };
+ 
+   return (
+@@ -79,6 +82,8 @@ function GitModeHalf({ sessionId }: { sessionId: string }) {
+       onOpenChange={(next) => {
+         setOpen(next);
+         if (!next) setFailure(null);
++        // A helper's mode follows its lead, which may have changed since the last read.
++        if (next) void query.refetch();
+       }}
+     >
+       <DropdownMenuTrigger asChild>
+@@ -211,7 +216,7 @@ export function AeComposerModeSplit({
+             {!!permission && (
+               <span className="mx-px h-3.5 w-px shrink-0 bg-foreground/20" aria-hidden />
+             )}
+-            <GitModeHalf sessionId={sessionId} />
++            <GitModeHalf key={sessionId} sessionId={sessionId} />
+           </span>
+         </TooltipTrigger>
+         <TooltipContent side="top" className="text-xs" data-testid="composer-mode-split-tooltip">
+diff --git a/web/src/lib/aeGitMode.ts b/web/src/lib/aeGitMode.ts
+index 764f281c1b5dfef616223ffe55752933926e58a3..dab1ca3bf404d37aac6f90ac505edfa7552a7004 100644
+--- a/web/src/lib/aeGitMode.ts
++++ b/web/src/lib/aeGitMode.ts
+@@ -43,6 +43,7 @@ export interface AeGitModeState {
+   leadId: string | null;
+ }
+ 
++export const AE_GIT_MODE_QUERY_ROOT = ["ae", "git-mode"] as const;
+ export const aeGitModeQueryKey = (sessionId: string) => ["ae", "git-mode", sessionId] as const;
+ 
+ /** The server's answer, or null when it is not one. */
+@@ -127,11 +128,29 @@ export function useAeGitMode(sessionId: string | null) {
+   });
+ }
+ 
+-export function useSetAeGitMode(sessionId: string) {
++/** One Git mode write: the chat it is for travels with it, never read from the current screen. */
++export interface AeGitModeWrite {
++  sessionId: string;
++  mode: AeGitMode;
++}
++
++/**
++ * The mode write. The chat id rides in the mutation's variables, so a reply that lands after
++ * the owner moved to another chat still updates the chat it was sent for. A write also marks
++ * every other chat's Git mode stale: a helper reads its lead's mode, and its cached answer
++ * would otherwise stay old for up to 30 seconds.
++ */
++export function useSetAeGitMode() {
+   const client = useQueryClient();
+   return useMutation({
+-    mutationFn: (mode: AeGitMode) => setAeGitMode(sessionId, mode),
+-    onSuccess: (state) => client.setQueryData(aeGitModeQueryKey(sessionId), state),
++    mutationFn: ({ sessionId, mode }: AeGitModeWrite) => setAeGitMode(sessionId, mode),
++    onSuccess: (state, { sessionId }) => {
++      client.setQueryData(aeGitModeQueryKey(sessionId), state);
++      void client.invalidateQueries({
++        queryKey: AE_GIT_MODE_QUERY_ROOT,
++        predicate: (query) => query.queryKey[2] !== sessionId,
++      });
++    },
+   });
+ }
+ 

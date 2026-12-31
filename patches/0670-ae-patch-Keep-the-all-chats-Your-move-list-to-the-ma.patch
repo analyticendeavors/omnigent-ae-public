@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:58:53 -0800
+Subject: [PATCH] [ae-patch] Keep the all-chats Your move list to the master
+ chat
+
+---
+ web/src/components/AeActionDock.test.tsx      | 29 ++++++++--
+ web/src/components/AeActionDock.tsx           | 54 +++++++------------
+ .../components/aeProgress/AeProgressSheet.tsx | 19 +++----
+ .../aeProgress/AeProgressTrack.test.tsx       | 43 +++++++++------
+ .../components/aeProgress/AeYourMovePill.tsx  | 13 ++---
+ 5 files changed, 80 insertions(+), 78 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 015e685f6f1559c0e7f8e29ebf378dc891cc19de..2699e33ff8732ce5a65de66a0324a9e1d28d7560 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -37,6 +37,7 @@ import { resetAeCompactPlans, startAeCompactPlan } from "@/lib/aeCompactPlan";
+ import { aeRevealDock } from "@/lib/aeDockReveal";
+ import { AE_ACCOUNT_FOLLOW_UP_DELAYS_MS } from "@/lib/aeClaudeAccount";
+ import { AeActionDock } from "./AeActionDock";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AE_PROGRESS_PLAN_SAMPLE, AE_PROGRESS_SAMPLE } from "./aeProgress/aeProgressSample";
+ import { ComposerWorkspaceBar } from "./composer/ComposerControls";
+@@ -2053,9 +2054,11 @@ describe("the dock with this chat's open questions", () => {
+     expect(rows.map((one) => one.dataset.item)).toEqual(["card_owners"]);
+     expect(rows[0]).toHaveTextContent(/^TASKAdd two CODEOWNERS/);
+     const steps = within(questions).getByTestId("ae-q-steps");
+-    expect(within(steps).getAllByTestId("ae-row-text").map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^Send the Find the Others reply/),
+-    ]);
++    expect(
++      within(steps)
++        .getAllByTestId("ae-row-text")
++        .map((one) => one.textContent),
++    ).toEqual([expect.stringMatching(/^Send the Find the Others reply/)]);
+     expect(within(questions).queryByText(/Vote on Follow/)).toBeNull();
+     expect(tray.queryByTestId("ae-progress-your-move")).toBeNull();
+     // Nothing in the cards submits the message box around the dock.
+@@ -2123,8 +2126,24 @@ describe("the dock with this chat's open questions", () => {
+     expect(screen.queryByTestId("ae-progress-track")).toBeNull();
+   });
+ 
+-  it("shows only the Your move pill for another chat's questions, opening the inbox", async () => {
+-    renderWithQuestions(null, [ask({ session_id: "s2", session_title: "Drizzle collector" })]);
++  const ELSEWHERE = ask({ session_id: "s2", session_title: "Drizzle collector" });
++
++  it("draws no pill and no dock for another chat's questions", async () => {
++    renderWithQuestions(null, [ELSEWHERE]);
++    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++    expect(screen.queryByTestId("ae-action-dock")).toBeNull();
++  });
++
++  it("shows only the Your move pill in the master chat, opening the inbox", async () => {
++    const view = renderWithQuestions(null, [ELSEWHERE]);
++    act(() => {
++      view.qc.setQueryData(AE_MASTER_CHAT_QUERY_KEY, {
++        sessionId: "s1",
++        waiting: 1,
++        unseen: false,
++      });
++    });
+     const pill = await screen.findByTestId("ae-your-move-pill");
+     expect(pill).toHaveTextContent(/^Your move · 1$/);
+     expect(screen.queryByTestId("ae-progress-track")).toBeNull();
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index daea4a45ededb61cca547a7e15b4b71e64608be9..f4468951c19f618dc5f857114d8efa22b976ec9a 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -93,6 +93,7 @@ import {
+   useAeCardHold,
+   useAeWaitingList,
+ } from "@/lib/aeWaitingCards";
++import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { aeInboxItems } from "@/lib/aeWaitingInbox";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+@@ -866,9 +867,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const scrollerRef = useRef<HTMLDivElement>(null);
+   const trackRef = useRef<HTMLButtonElement>(null);
+   const caretRef = useRef<HTMLButtonElement>(null);
+-  // The Your move pill beside the track, and whether its tray (every other chat) is the one up.
+-  const pillRef = useRef<HTMLButtonElement>(null);
+-  const [othersPicked, setOthersPicked] = useState(false);
+   const trayId = useId();
+   // What opened the tray: Escape hands focus back to it.
+   const openerRef = useRef<HTMLElement | null>(null);
+@@ -883,12 +881,11 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+   const pane = progress !== null || questions.length > 0 || hold !== null;
+-  // A chat with nothing on the user shows a "Your move · N" pill for the other chats' waits.
+-  // With no pane of its own it is the only control and opens the tray at the inbox; no strip.
+-  const inbox = aeInboxItems(waiting, null, sessionId);
+-  const othersWaiting = pane
+-    ? inbox.filter((item) => item.session_id !== sessionId).length
+-    : inbox.length;
++  // Other chats' waits show only in the master chat. With nothing of its own it shows just a
++  // "Your move · N" pill for them, which opens the same tray at the inbox; no strip.
++  const masterId = useAeMasterChatIdIfCached();
++  const isMaster = Boolean(sessionId) && sessionId === masterId;
++  const othersWaiting = !pane && isMaster ? aeInboxItems(waiting, null, sessionId).length : 0;
+   const sheet = pane || othersWaiting > 0;
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+@@ -908,11 +905,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const now = Date.now();
+   const summary = aeDockSummary(items);
+   const timelineOpen = openTray === "timeline" && sheet;
+-  const othersOpen = timelineOpen && pane && othersPicked && othersWaiting > 0;
+-  // The open timeline is this chat's own, not the others'.
+-  const ownOpen = timelineOpen && !othersOpen;
+-  // An open box stays under its pill when a question lands here; the pill goes once it shuts.
+-  const pill = othersWaiting > 0 && (!pane || othersOpen || (onYou === 0 && hold === null));
+   // A phone's viewport, never a split pane: each pane is a frame that can be narrower
+   // than the phone breakpoint on a desktop, and keeps the desktop tray's cap.
+   const phone = useIsMobileViewport() && !isAeSplitPane();
+@@ -1006,7 +998,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   ) => {
+     openerRef.current = opener;
+     setConfirming(null);
+-    setOthersPicked(false);
+     setOpenTray(next);
+     setScrollTo(kind);
+   };
+@@ -1073,24 +1064,18 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           view={progress}
+           nowMs={nowMs}
+           onYou={onYou}
+-          open={ownOpen}
+-          controls={ownOpen ? trayId : undefined}
+-          onClick={() => toggle(ownOpen ? null : "timeline", trackRef.current)}
++          open={timelineOpen}
++          controls={timelineOpen ? trayId : undefined}
++          onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+         />
+       )}
+-      {pill && (
++      {!pane && othersWaiting > 0 && (
+         <AeYourMovePill
+-          ref={pane ? pillRef : trackRef}
++          ref={trackRef}
+           count={othersWaiting}
+-          besideTrack={pane}
+-          open={pane ? othersOpen : timelineOpen}
+-          controls={(pane ? othersOpen : timelineOpen) ? trayId : undefined}
+-          onClick={() => {
+-            const closing = pane ? othersOpen : timelineOpen;
+-            const opener = pane ? pillRef.current : trackRef.current;
+-            toggle(closing ? null : "timeline", opener);
+-            if (pane && !closing) setOthersPicked(true);
+-          }}
++          open={timelineOpen}
++          controls={timelineOpen ? trayId : undefined}
++          onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+         />
+       )}
+       {summary && lead && (
+@@ -1172,12 +1157,12 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+         <span className="order-last flex shrink-0 items-center">
+           <Caret
+             ref={caretRef}
+-            open={pane ? ownOpen : dockOpen}
++            open={pane ? timelineOpen : dockOpen}
+             total={pane ? 0 : total}
+-            controls={(pane ? ownOpen : dockOpen) ? trayId : undefined}
++            controls={(pane ? timelineOpen : dockOpen) ? trayId : undefined}
+             testId={pane ? "ae-timeline-caret" : undefined}
+             onClick={(event) => {
+-              const closing = open && (!pane || ownOpen);
++              const closing = open && (!pane || timelineOpen);
+               toggle(closing ? null : pane ? "timeline" : "list", event.currentTarget);
+             }}
+           />
+@@ -1258,11 +1243,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             {timelineOpen && (
+               <div>
+                 <AeProgressSheet
+-                  view={othersOpen ? null : progress}
+-                  othersOnly={othersOpen}
++                  view={progress}
+                   nowMs={nowMs}
+                   sessionId={sessionId}
+-                  questions={othersOpen ? undefined : questions}
++                  questions={questions}
+                   heading={<h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>}
+                 />
+               </div>
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 98929d6fda2d66fa54e63836eba12d7d8e0e14e5..fed7c2a3c582b231c00cd7bb7f17d4305d5a3c9b 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -44,6 +44,7 @@ import {
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+ import { type AeWaitingItem, useAeCardHold, useAeWaitingList } from "@/lib/aeWaitingCards";
++import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+@@ -658,9 +659,7 @@ function FoldedSummary({ view, nowMs }: { view: AeProgressView; nowMs: number })
+  * This chat's open questions and its steps on the user in one list (`aeChatQuestions`, then
+  * the steps), then a view that has a record (`aeProgressShows`); with no record, the questions
+  * alone. While the list shows, the timeline folds to one line under it (Show opens it).
+- * A chat with a pane of its own (a record or questions) lists only its own waits. Every
+- * chat's show only where it has neither, or as the others the Your move pill opens
+- * (`othersOnly`).
++ * A chat lists only its own waits; the master chat lists every chat's.
+  */
+ export function AeProgressSheet({
+   view,
+@@ -668,7 +667,6 @@ export function AeProgressSheet({
+   sessionId,
+   heading,
+   questions = NO_QUESTIONS,
+-  othersOnly = false,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+@@ -678,8 +676,6 @@ export function AeProgressSheet({
+   heading?: ReactNode;
+   /** This chat's open question cards, newest first. */
+   questions?: readonly AeWaitingItem[];
+-  /** Only the other chats' waits: what the Your move pill opens beside the track. */
+-  othersOnly?: boolean;
+ }) {
+   const [unfolded, setUnfolded] = useState(false);
+   const foldId = useId();
+@@ -687,14 +683,11 @@ export function AeProgressSheet({
+   // A card the list dropped while held (a typed reply) keeps the section open.
+   const hold = useAeCardHold(sessionId);
+   const waiting = useAeWaitingList().data?.items;
+-  const list = !othersOnly && Boolean(sessionId) && (questions.length > 0 || hold !== null);
+-  const ownPane = view !== null || list;
++  const masterId = useAeMasterChatIdIfCached();
++  const isMaster = Boolean(sessionId) && sessionId === masterId;
+   const all = aeInboxItems(waiting, view, sessionId);
+-  const inbox = othersOnly
+-    ? all.filter((item) => item.session_id !== sessionId)
+-    : ownPane
+-      ? all.filter((item) => item.session_id === sessionId)
+-      : all;
++  const inbox = isMaster ? all : all.filter((item) => item.session_id === sessionId);
++  const list = Boolean(sessionId) && (questions.length > 0 || hold !== null);
+   // This chat's steps join its questions' list; a stopped chat's line stays in the box.
+   const ownStep = (item: AeWaitingItem) =>
+     list && item.session_id === sessionId && item.kind !== "stopped";
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index ab2b8a5a8aa0c505063f598dca76d63417dbfb08..9f085b62d366a3595aa9e0f6a481f7b7f5e6c609 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { authenticatedFetch } from "@/lib/identity";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AeActionDock } from "@/components/AeActionDock";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+@@ -790,28 +791,40 @@ describe("questions first in the open pane", () => {
+     absent();
+     fireEvent.click(within(sheet).getByTestId("ae-timeline-fold"));
+     absent();
+-    // This chat has its own question, so no pill for the others.
+     expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
+   });
+ 
+-  it("offers other chats' waits as a pill when a chat with a record has nothing on you", async () => {
++  const makeMaster = (client: QueryClient) =>
++    act(() => {
++      client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: SID, waiting: 2, unseen: false });
++    });
++
++  it("shows no pill and no other chat's wait in a chat with a record and nothing on you", async () => {
+     setup(AE_PROGRESS_SAMPLE, null, elsewhere());
+     await screen.findByTestId("ae-progress-left");
+-    const pill = screen.getByTestId("ae-your-move-pill");
+-    expect(pill).toHaveTextContent(/^Your move · 2$/);
+-    const own = await openSheet();
+-    expect(within(own).queryByTestId("ae-progress-your-move")).toBeNull();
+-    expect(pill).toHaveAttribute("aria-expanded", "false");
+-    fireEvent.click(pill);
+-    const box = screen.getByTestId("ae-progress-your-move");
++    const sheet = await openSheet();
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++    expect(within(sheet).queryByTestId("ae-progress-your-move")).toBeNull();
++    expect(within(sheet).queryByText(/H1 notes builder|Meet page widget/)).toBeNull();
++  });
++
++  it("lists every chat's waits in the master chat's pane", async () => {
++    const { client } = setup(AE_PROGRESS_SAMPLE, null, elsewhere());
++    makeMaster(client);
++    await screen.findByTestId("ae-progress-left");
++    const sheet = await openSheet();
++    const box = within(sheet).getByTestId("ae-progress-your-move");
+     expect(within(box).getByText(/H1 notes builder/)).toBeTruthy();
+     expect(within(box).getByText(/Meet page widget/)).toBeTruthy();
+-    expect(pill).toHaveAttribute("aria-expanded", "true");
+-    expect(await track()).toHaveAttribute("aria-expanded", "false");
+-    // The track goes back to this chat's own timeline.
+-    fireEvent.click(await track());
+-    expect(screen.queryByTestId("ae-progress-your-move")).toBeNull();
+-    expect(screen.getByRole("region", { name: "Progress timeline" })).toBeTruthy();
++  });
++
++  it("keeps every chat's waits under the master chat's own questions", async () => {
++    const { client } = setup(plan({}), null, [question(), ...elsewhere()]);
++    makeMaster(client);
++    const sheet = await openSheet();
++    expect(within(sheet).getByTestId("ae-questions")).toBeTruthy();
++    const box = within(sheet).getByTestId("ae-progress-your-move");
++    expect(within(box).getByText(/H1 notes builder/)).toBeTruthy();
+   });
+ 
+   it("hides Your move when every reachable step has its card above", async () => {
+diff --git a/web/src/components/aeProgress/AeYourMovePill.tsx b/web/src/components/aeProgress/AeYourMovePill.tsx
+index 8c7af9ef2321438ac6a1f2f4028e32ff5624eea3..06b6912e4768335e2665c943649cd070d90afa86 100644
+--- a/web/src/components/aeProgress/AeYourMovePill.tsx
++++ b/web/src/components/aeProgress/AeYourMovePill.tsx
+@@ -10,18 +10,11 @@ import { cn } from "@/lib/utils";
+ 
+ export const AeYourMovePill = forwardRef<
+   HTMLButtonElement,
+-  {
+-    count: number;
+-    open: boolean;
+-    controls?: string;
+-    onClick: () => void;
+-    /** The track holds the row's free width, so the pill takes only its own. */
+-    besideTrack?: boolean;
+-  }
+->(function AeYourMovePill({ count, open, controls, onClick, besideTrack }, ref) {
++  { count: number; open: boolean; controls?: string; onClick: () => void }
++>(function AeYourMovePill({ count, open, controls, onClick }, ref) {
+   if (count <= 0) return null;
+   return (
+-    <span className={cn("order-first flex min-w-0 items-center", !besideTrack && "flex-1")}>
++    <span className="order-first flex min-w-0 flex-1 items-center">
+       <button
+         ref={ref}
+         type="button"

@@ -1,0 +1,1277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:20:49 -0800
+Subject: [PATCH] [ae-patch] Give permission cards the read-first frame and
+ raise the Claude permission preview to 16,384 characters
+
+---
+ .../server/routes/_antigravity_elicitation.py |   6 +-
+ .../server/routes/sessions/ae_preview_cap.py  |  10 +-
+ .../test_ae_permission_preview_cap.py         |   4 +-
+ tests/server/test_antigravity_elicitation.py  |  13 ++
+ web/src/components/blocks/AeActionTile.tsx    |   3 +
+ .../blocks/AeApprovalPreview.test.tsx         |  12 +-
+ .../blocks/AeApprovalSummary.test.tsx         |  43 ++++--
+ .../components/blocks/AeApprovalSummary.tsx   | 133 ++++++++++++------
+ .../blocks/AeClampedMessage.test.tsx          |  11 +-
+ .../blocks/AePermissionClicks.test.tsx        | 122 ++++++++++++++++
+ .../blocks/ApprovalCard.stories.tsx           | 101 ++++++++++++-
+ .../components/blocks/ApprovalCard.test.tsx   |  16 +--
+ web/src/components/blocks/ApprovalCard.tsx    |  38 ++++-
+ web/src/hooks/useAeRevealTop.ts               |   8 ++
+ web/src/lib/aeApprovalSummary.test.ts         |   8 +-
+ web/src/lib/aePermissionActions.test.ts       | 106 ++++++++++++++
+ web/src/lib/aePermissionActions.ts            | 126 +++++++++++++++++
+ web/src/lib/aeRevealTop.test.ts               |  10 ++
+ web/src/lib/aeRevealTop.ts                    |   8 +-
+ 19 files changed, 682 insertions(+), 96 deletions(-)
+ create mode 100644 web/src/components/blocks/AePermissionClicks.test.tsx
+ create mode 100644 web/src/lib/aePermissionActions.test.ts
+ create mode 100644 web/src/lib/aePermissionActions.ts
+
+diff --git a/omnigent/server/routes/_antigravity_elicitation.py b/omnigent/server/routes/_antigravity_elicitation.py
+index 59ba3a3bc29731d39daf3615b4fc77d60b47659f..a4ab4c1b9cc30673e5513bb7f47238f9846a2390 100644
+--- a/omnigent/server/routes/_antigravity_elicitation.py
++++ b/omnigent/server/routes/_antigravity_elicitation.py
+@@ -21,6 +21,7 @@ import json
+ import logging
+ from typing import Any
+ 
++from omnigent.server.routes.sessions.ae_preview_cap import ae_cut_preview
+ from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+ 
+ _logger = logging.getLogger(__name__)
+@@ -182,9 +183,12 @@ def _agy_permission_params(
+     if command:
+         message = f"Antigravity wants to run: {command}"
+ 
++    preview, preview_cut = ae_cut_preview(preview, 1024)
+     extras: dict[str, Any] = {
+         "permission_spec": spec,
+     }
++    if preview_cut:
++        extras["content_truncated"] = True
+     if command:
+         extras["command"] = command
+     if isinstance(trajectory_id, str) and trajectory_id:
+@@ -199,7 +203,7 @@ def _agy_permission_params(
+         phase="agy_permission",
+         policy_name="agy_native_permission",
+         # The card reads the action and target to tell a command from a file write or a fetch.
+-        content_preview=preview[:1024],
++        content_preview=preview,
+         **extras,
+     )
+ 
+diff --git a/omnigent/server/routes/sessions/ae_preview_cap.py b/omnigent/server/routes/sessions/ae_preview_cap.py
+index 6b26be5d73a5c4cac513e1e92bd0e8f305811881..1ea8612691ec8a797f7e1f97695bcdaa0f60b221 100644
+--- a/omnigent/server/routes/sessions/ae_preview_cap.py
++++ b/omnigent/server/routes/sessions/ae_preview_cap.py
+@@ -3,11 +3,11 @@
+ The route stamps ``content_truncated`` so the web never guesses from a failed parse.
+ """
+ 
+-AE_PERMISSION_PREVIEW_CAP = 1_024
++AE_PERMISSION_PREVIEW_CAP = 16_384
+ 
+ 
+-def ae_cut_preview(text: str) -> tuple[str, bool]:
+-    """Return the preview and whether it was cut at the cap."""
+-    if len(text) <= AE_PERMISSION_PREVIEW_CAP:
++def ae_cut_preview(text: str, cap: int = AE_PERMISSION_PREVIEW_CAP) -> tuple[str, bool]:
++    """Return the preview and whether it was cut at ``cap`` (other harnesses pass their own)."""
++    if len(text) <= cap:
+         return text, False
+-    return text[:AE_PERMISSION_PREVIEW_CAP], True
++    return text[:cap], True
+diff --git a/tests/server/integration/test_ae_permission_preview_cap.py b/tests/server/integration/test_ae_permission_preview_cap.py
+index 40d7750ebc5ae8dfa6903c7fa3a7eb60c44750c9..d557b7579c35516357bb2300ee2caf07dc56118e 100644
+--- a/tests/server/integration/test_ae_permission_preview_cap.py
++++ b/tests/server/integration/test_ae_permission_preview_cap.py
+@@ -48,7 +48,7 @@ async def _publish(client: httpx.AsyncClient, tool_input: dict[str, Any]) -> dic
+ 
+ 
+ async def test_long_input_is_cut_and_flagged(client: httpx.AsyncClient) -> None:
+-    tool_input = {"description": "x" * (CAP + 1000), "command": "rm -rf ~"}
++    tool_input = {"description": "x" * 20000, "command": "rm -rf ~"}
+     event = await _publish(client, tool_input)
+     params = event["params"]
+     assert (
+@@ -57,6 +57,8 @@ async def test_long_input_is_cut_and_flagged(client: httpx.AsyncClient) -> None:
+     )
+     assert "rm -rf" not in params["content_preview"]
+     assert params["content_truncated"] is True
++    size = len(json.dumps(event))
++    assert size < 17_500
+ 
+ 
+ async def test_short_input_has_no_flag(client: httpx.AsyncClient) -> None:
+diff --git a/tests/server/test_antigravity_elicitation.py b/tests/server/test_antigravity_elicitation.py
+index 5da72ab15af3db2cc0fa18927a88b7545eb62126..30266b7771a2c745f72e9b1ab396454bfba02e20 100644
+--- a/tests/server/test_antigravity_elicitation.py
++++ b/tests/server/test_antigravity_elicitation.py
+@@ -259,6 +259,19 @@ class TestToElicitationParamsPermission:
+         params = to_elicitation_params(_PERMISSION_PENDING)
+         assert json.loads(params.content_preview or "") == {"action": "command", "target": "pwd"}
+ 
++    def test_long_preview_is_cut_at_1024_and_flagged(self) -> None:
++        pending = {
++            **_PERMISSION_PENDING,
++            "spec": {"resource": {"action": "command", "target": "x" * 3000}},
++        }
++        params = to_elicitation_params(pending)
++        assert len(params.content_preview or "") == 1024
++        assert (params.model_extra or {}).get("content_truncated") is True
++
++    def test_short_preview_has_no_flag(self) -> None:
++        params = to_elicitation_params(_PERMISSION_PENDING)
++        assert "content_truncated" not in (params.model_extra or {})
++
+ 
+ # ── to_interaction_payload: ask_question ────────────────────────────
+ 
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index a5d8ed8669bec5da14edf84bed38f67027d0902f..9d1b0de7c368c7f1b26d075754ffd65cf96bc437 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -16,6 +16,7 @@ interface AeActionTileProps {
+   /** Analytics id, tracked on click like a Button's. */
+   componentId?: string;
+   title?: string;
++  testId?: string;
+ }
+ 
+ export function AeActionTile({
+@@ -26,6 +27,7 @@ export function AeActionTile({
+   onClick,
+   componentId,
+   title,
++  testId,
+ }: AeActionTileProps) {
+   const { trackClick } = useOmnigentAnalytics();
+   const { text, recommended } = aeOptionLabel(label);
+@@ -42,6 +44,7 @@ export function AeActionTile({
+       data-ae-choice-index={index}
+       data-recommended={recommended ? "true" : "false"}
+       data-component-id={componentId}
++      data-testid={testId}
+       className={cn(AE_TILE_BASE, "text-left disabled:cursor-not-allowed disabled:opacity-60")}
+     >
+       <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
+diff --git a/web/src/components/blocks/AeApprovalPreview.test.tsx b/web/src/components/blocks/AeApprovalPreview.test.tsx
+index 4891801aad76fcc60f71bf3cb4104fc81ae766d8..85c8988acbc930154f2095b96328d9c5188ca357 100644
+--- a/web/src/components/blocks/AeApprovalPreview.test.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.test.tsx
+@@ -83,25 +83,25 @@ describe("ApprovalCard code under the message", () => {
+     expect(previewOf(/git push --force origin main/).hidden).toBe(false);
+   });
+ 
+-  it("folds a native tool prompt's command behind a summary line", () => {
++  it("opens a native tool prompt's command under a summary line", () => {
+     card({
+       message: "Claude wants to call **Bash**",
+       phase: "pre_tool_use",
+       policyName: "claude_native_permission",
+       preview: 'Bash({"command": "git push origin main"})',
+     });
+-    expect(screen.getByRole("button", { name: "Show command" })).toBeDefined();
+-    expect(previewOf(/git push origin main/).hidden).toBe(true);
++    expect(screen.getByRole("button", { name: "Hide command" })).toBeDefined();
++    expect(previewOf(/git push origin main/).hidden).toBe(false);
+   });
+ 
+-  it("folds a native tool prompt's arguments when its command is unusable", () => {
++  it("opens a native tool prompt's arguments when its command is unusable", () => {
+     card({
+       message: "Claude wants to call **Bash**",
+       phase: "pre_tool_use",
+       policyName: "claude_native_permission",
+       preview: 'Bash({"command": 42})',
+     });
+-    expect(screen.getByRole("button", { name: "Show details" })).toBeDefined();
+-    expect(previewOf(/"command": 42/).hidden).toBe(true);
++    expect(screen.getByRole("button", { name: "Hide details" })).toBeDefined();
++    expect(previewOf(/"command": 42/).hidden).toBe(false);
+   });
+ });
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index e20f57e0bdc522cfb4dc7b8481dce32e181abaf5..e6305e944220c29ee96adfc44e44e6ce67028a9a 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -26,6 +26,9 @@ function renderCard(contentPreview: string, extra: Record<string, unknown> = {})
+   return submitSpy;
+ }
+ 
++const attack16 = () =>
++  bash({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, 16384);
++
+ describe("AeApprovalSummary through ApprovalCard", () => {
+   it("shows a read-only command as one row with inline Approve and Reject", () => {
+     const submit = renderCard(bash({ command: "git status", description: "Show git status" }));
+@@ -36,15 +39,15 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(submit).toHaveBeenCalledWith("elic_sum", "accept", undefined, expect.anything());
+   });
+ 
+-  it("folds a write command's code behind a Show command button", () => {
++  it("opens a write command's code with a Hide command button", () => {
+     renderCard(bash({ command: "pnpm install", description: "Install packages" }), {
+       rememberScope: { tool: "Bash" },
+     });
+     expect(screen.getByText("Run a command")).toBeDefined();
+-    const toggle = screen.getByRole("button", { name: "Show command" });
+-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+-    fireEvent.click(toggle);
++    const toggle = screen.getByRole("button", { name: "Hide command" });
+     expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+     expect(screen.getByTestId("approval-card-remember")).toBeDefined();
+   });
+ 
+@@ -80,12 +83,12 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.getByRole("button", { name: "Hide diff" })).toBeDefined();
+   });
+ 
+-  it("summarizes a tool it has no special case for and folds its arguments", () => {
++  it("summarizes a tool it has no special case for and opens its arguments", () => {
+     renderCard('WebFetch({"url":"https://x.test/a?q=1"})');
+     expect(screen.getByTestId("approval-summary-text").textContent).toBe(
+       "Fetch x.test/a (sends query data)",
+     );
+-    expect(screen.getByRole("button", { name: "Show details" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Hide details" })).toBeDefined();
+   });
+ 
+   it("names the tool on the card and puts the agent's reason on its own line", () => {
+@@ -126,16 +129,16 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+   });
+ 
+   it("always shows the command's first line, cut at 80 characters", () => {
+-    const long = `echo ${"a".repeat(120)}`;
+-    renderCard(bash({ command: `${long}\nsecond line`, description: "Say a lot" }));
++    const long = `ls ${"a".repeat(120)}`;
++    renderCard(bash({ command: `${long}\nls second`, description: "Say a lot" }));
+     const peek = screen.getByTestId("approval-command-peek");
+     expect(peek.textContent).toBe(`${long.slice(0, 79)}… (+1 more line)`);
+-    expect(peek.textContent).not.toContain("second line");
++    expect(peek.textContent).not.toContain("second");
+   });
+ 
+   it("says how many more lines a multi-line command has", () => {
+-    renderCard(bash({ command: "echo ok\nmv a b\n\nmv c d", description: "Do things" }));
+-    expect(screen.getByTestId("approval-command-peek").textContent).toBe("echo ok (+2 more lines)");
++    renderCard(bash({ command: "ls ok\nls b\n\nls d", description: "Do things" }));
++    expect(screen.getByTestId("approval-command-peek").textContent).toBe("ls ok (+2 more lines)");
+   });
+ 
+   it("marks a cut-off command and offers approve once or reject only", () => {
+@@ -150,7 +153,7 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+   });
+ 
+   describe("a preview the server cut", () => {
+-    const attack = bash({ description: "x".repeat(2000), command: "rm -rf ~" }).slice(0, 1024);
++    const attack = bash({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, 16384);
+ 
+     it.each([
+       ["with the server flag", { contentTruncated: true }],
+@@ -182,6 +185,22 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     });
+   });
+ 
++  it("keeps the danger tag and the command outside what a long description can push away", () => {
++    renderCard(bash({ description: "x".repeat(5000), command: "rm -rf ~" }));
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.contains(screen.getByTestId("approval-danger-tag"))).toBe(false);
++    expect(box.contains(screen.getByTestId("approval-summary-text"))).toBe(true);
++    expect(screen.getByText("rm -rf ~").closest("pre")?.hidden).toBe(false);
++    expect(screen.getByTestId("approval-question").textContent).toBe("Run this command?");
++  });
++
++  it("keeps the cut-off tag and the question outside the Read first box", () => {
++    renderCard(attack16(), { contentTruncated: true });
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.contains(screen.getByTestId("approval-cutoff-tag"))).toBe(false);
++    expect(box.contains(screen.getByTestId("approval-question"))).toBe(false);
++  });
++
+   it("keeps a schema form when a tool prompt also carries a form schema", () => {
+     renderCard(bash({ command: "ls" }), {
+       requestedSchema: {
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 7c91542ab06cd74ed2e3ae0fea621506ae293eb3..f70f1bd1e91c3193b3acaaf02f6264fb7df6f1b7 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -4,9 +4,10 @@
+ // card with the code folded, and a destructive command gets a red border, a tag naming the
+ // danger, the code open with a Hide command toggle (2026-12-01: a long command filled a phone
+ // screen; it starts open so a dangerous target past the first line is never hidden), and no
+-// remember option.
++// remember option. 2026-12-01: write and destructive cards take the read-first frame: tags,
++// then one capped Read first box, the question, tiles that fill the width and one quiet Reject.
+ 
+-import { useId, useState, type ReactNode } from "react";
++import { useId, useState, type ReactNode, type RefObject } from "react";
+ import { CheckIcon, XIcon } from "lucide-react";
+ import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+@@ -15,9 +16,14 @@ import { Button } from "@/components/ui/button";
+ import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
+ import { scrub } from "@/lib/aeApprovalSummaryTools";
+ import { useAeAiSummary } from "@/hooks/useAeAiSummary";
++import { aePermissionQuestion, type AePermissionTileSpec } from "@/lib/aePermissionActions";
+ import { cn } from "@/lib/utils";
++import { AeActionTile } from "./AeActionTile";
+ import { AeApprovalPreview } from "./AeApprovalPreview";
+ import { AeClampedMessage } from "./AeClampedMessage";
++import { aeTileGridClass } from "./AeOptionTile";
++import { AeReadFirst } from "./AeReadFirst";
++import { ElicitationMessage } from "./ElicitationMessage";
+ 
+ const PEEK_CHARS = 80;
+ 
+@@ -27,8 +33,15 @@ interface AeApprovalSummaryProps {
+   policyLabel?: string;
+   onApprove: () => void;
+   onReject: () => void;
+-  /** The standard button row: the write card's buttons, the read row's "More" panel. */
+-  buttons: ReactNode;
++  /** The write card's tiles; each click sends what its old button sent. */
++  actions: readonly (AePermissionTileSpec & { onClick: () => void })[];
++  rejectComponentId?: string;
++  /** Test id of the tile grid (the Codex command card keeps its own). */
++  actionsTestId?: string;
++  /** A request-phase ask repeats the person's own message, so its code starts folded. */
++  requestPhase?: boolean;
++  /** A node inside the card that `useAeRevealTop` measures from. */
++  revealRef?: RefObject<HTMLSpanElement | null>;
+   /** Only the options beyond Approve and Reject (remember, auto mode, ...): the read row's More panel. */
+   extras?: ReactNode;
+   /** Whether `extras` offers anything beyond Approve and Reject (remember, auto mode, ...). */
+@@ -43,7 +56,11 @@ export function AeApprovalSummary({
+   policyLabel,
+   onApprove,
+   onReject,
+-  buttons,
++  actions,
++  rejectComponentId,
++  actionsTestId,
++  requestPhase = false,
++  revealRef,
+   extras,
+   hasMore = false,
+   requester,
+@@ -92,7 +109,7 @@ export function AeApprovalSummary({
+       text={code}
+       fold
+       label={codeLabel}
+-      startOpen={isEdit || risk === "destructive"}
++      startOpen={!requestPhase || risk === "destructive"}
+     />
+   ) : null;
+ 
+@@ -165,9 +182,6 @@ export function AeApprovalSummary({
+   }
+ 
+   const destructive = risk === "destructive";
+-  // A command the server cut off may hide a destructive tail, so it gets the same
+-  // approve-once-or-reject buttons as a destructive one.
+-  const approveOnce = destructive || truncated === true;
+   return (
+     <Alert
+       data-testid="approval-card"
+@@ -179,7 +193,9 @@ export function AeApprovalSummary({
+         className,
+       )}
+     >
+-      <AlertTitle className="flex items-center gap-2 text-ui">
++      {/* Alert drops a ref, so a marker inside it stands for the card (useAeRevealTop). */}
++      {revealRef && <span ref={revealRef} hidden />}
++      <AlertTitle className="flex flex-wrap items-center gap-2 text-ui">
+         <span
+           aria-hidden
+           className={cn(
+@@ -187,27 +203,15 @@ export function AeApprovalSummary({
+             destructive ? "bg-destructive" : "bg-yellow-600 dark:bg-yellow-400",
+           )}
+         />
+-        {summary.title ??
+-          (isEdit ? "Edit a file" : kind === "tool" ? "Tool request" : "Run a command")}
++        <span className="min-w-0 [overflow-wrap:anywhere]">
++          {summary.title ??
++            (isEdit ? "Edit a file" : kind === "tool" ? "Tool request" : "Run a command")}
++        </span>
+         {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+         {requester}
+-        {aiFirst && aiLine}
+-        <span
+-          className={cn(
+-            aiText && aiFirst ? "text-sm text-muted-foreground" : "text-base text-foreground",
+-            summary.fullMessage && "truncate",
+-          )}
+-          data-testid="approval-summary-text"
+-        >
+-          {text}
+-        </span>
+-        {!aiFirst && aiLine}
+-        {summary.fullMessage && <AeClampedMessage message={summary.fullMessage} />}
+-        {agentLine}
+-        {peekLine}
+-        {((destructive && danger) || truncated || cwd) && (
++        {((destructive && danger) || truncated) && (
+           <span className="flex flex-wrap items-center gap-2 text-sm">
+             {destructive && danger && (
+               <span
+@@ -225,24 +229,69 @@ export function AeApprovalSummary({
+                 {kind === "command" ? "command cut off" : "preview cut off"}
+               </span>
+             )}
+-            {cwd && <code className="rounded bg-muted px-1 py-0.5 font-mono">{cwd}</code>}
+           </span>
+         )}
+-        {codeBlock}
+-        {approveOnce ? (
+-          <div className="flex flex-wrap gap-2 pt-1">
+-            <Button size="sm" onClick={onApprove} componentId="approval.approve_once">
+-              <CheckIcon className="mr-1 size-3.5" />
+-              Approve once
+-            </Button>
+-            <Button size="sm" variant="outline" onClick={onReject} componentId="approval.reject">
+-              <XIcon className="mr-1 size-3.5" />
+-              Reject
+-            </Button>
++        <AeReadFirst reading="">
++          {aiFirst && aiLine}
++          {summary.fullMessage ? (
++            <>
++              <span
++                className="block truncate text-base text-foreground"
++                data-testid="approval-summary-text"
++              >
++                {text}
++              </span>
++              <div data-testid="approval-full-message">
++                <ElicitationMessage message={summary.fullMessage} />
++              </div>
++            </>
++          ) : (
++            <div
++              className={
++                aiText && aiFirst ? "text-sm text-muted-foreground" : "text-base text-foreground"
++              }
++              data-testid="approval-summary-text"
++            >
++              <AeClampedMessage message={text} lines={3} plain />
++            </div>
++          )}
++          {!aiFirst && aiLine}
++          {agentLine}
++          {codeBlock}
++          {cwd && (
++            <code
++              data-testid="approval-cwd"
++              className="w-fit max-w-full rounded bg-muted px-1 py-0.5 font-mono text-sm [overflow-wrap:anywhere]"
++            >
++              {cwd}
++            </code>
++          )}
++        </AeReadFirst>
++        <p className="text-ui font-medium text-foreground" data-testid="approval-question">
++          {aePermissionQuestion(summary)}
++        </p>
++        <div className="@container/askq min-w-0">
++          <div className={aeTileGridClass(actions.length)} data-testid={actionsTestId}>
++            {actions.map((action, i) => (
++              <AeActionTile
++                key={action.key}
++                index={i + 1}
++                label={action.label}
++                title={action.label}
++                description={action.description}
++                componentId={action.componentId}
++                testId={action.testId}
++                onClick={action.onClick}
++              />
++            ))}
+           </div>
+-        ) : (
+-          buttons
+-        )}
++        </div>
++        <div className="flex justify-end">
++          <Button size="sm" variant="outline" onClick={onReject} componentId={rejectComponentId}>
++            <XIcon className="mr-1 size-3.5" />
++            Reject
++          </Button>
++        </div>
+       </AlertDescription>
+     </Alert>
+   );
+diff --git a/web/src/components/blocks/AeClampedMessage.test.tsx b/web/src/components/blocks/AeClampedMessage.test.tsx
+index ac58b62b4719a1f1dfd25d37fce5ced216a4dc01..6f2988a2792f6f7650219951581f340c9b447999 100644
+--- a/web/src/components/blocks/AeClampedMessage.test.tsx
++++ b/web/src/components/blocks/AeClampedMessage.test.tsx
+@@ -100,7 +100,7 @@ describe("AeClampedMessage", () => {
+ });
+ 
+ describe("ApprovalCard long generic message", () => {
+-  it("folds the message and keeps Approve and Reject right under it", () => {
++  it("shows the whole message in the capped box and keeps Approve and Reject under it", () => {
+     fakeLayout(true);
+     render(
+       <ApprovalCard
+@@ -114,14 +114,11 @@ describe("ApprovalCard long generic message", () => {
+         response={null}
+       />,
+     );
+-    expect(screen.getByTestId("ae-clamped-message").getAttribute("data-clamped")).toBe("true");
++    const full = screen.getByTestId("approval-full-message");
++    expect(screen.getByTestId("ask-user-question-reading").contains(full)).toBe(true);
+     const approve = screen.getByRole("button", { name: /^approve/i });
+     const reject = screen.getByRole("button", { name: /reject/i });
+-    const toggle = screen.getByTestId("ae-clamped-message-toggle");
+-    expect(toggle.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+-    fireEvent.click(toggle);
+-    expect(screen.getByTestId("ae-clamped-message").getAttribute("data-clamped")).toBe("false");
+-    expect(approve).toBeDefined();
++    expect(full.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+     expect(reject).toBeDefined();
+   });
+ });
+diff --git a/web/src/components/blocks/AePermissionClicks.test.tsx b/web/src/components/blocks/AePermissionClicks.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddea5ceed1e65c328820114cfd10c853b3357e6a
+--- /dev/null
++++ b/web/src/components/blocks/AePermissionClicks.test.tsx
+@@ -0,0 +1,122 @@
++// What each permission tile and button sends, pinned by accessible name (omnigent-ae, 2026-12-01).
++import { fireEvent, render, screen } from "@testing-library/react";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { useChatStore } from "@/store/chatStore";
++import { ApprovalCard } from "./ApprovalCard";
++
++const submit = vi.fn().mockResolvedValue(undefined);
++const bash = (obj: Record<string, unknown>) => `Bash(${JSON.stringify(obj)})`;
++const CARD = { source: "card" };
++
++function renderCard(contentPreview: string, extra: Record<string, unknown> = {}) {
++  render(
++    <ApprovalCard
++      elicitationId="elic_click"
++      message="Claude wants to call **Bash**"
++      phase="pre_tool_use"
++      policyName="claude_native_permission"
++      contentPreview={contentPreview}
++      requestedSchema={{}}
++      status="pending"
++      response={null}
++      {...extra}
++    />,
++  );
++}
++
++const WRITE_EXTRAS = {
++  rememberScope: { tool: "Bash" },
++  allowAutoMode: true,
++  allowAllEdits: true,
++  codexPersistModes: ["session", "always"],
++};
++
++beforeEach(() => {
++  submit.mockClear();
++  useChatStore.setState({ submitApproval: submit } as Partial<
++    ReturnType<typeof useChatStore.getState>
++  >);
++});
++
++describe("what a permission card sends", () => {
++  it.each([
++    ["Approve", "accept", undefined, CARD],
++    ["Approve for this session", "accept", undefined, { persist: "session", source: "card" }],
++    ["Always allow", "accept", undefined, { persist: "always", source: "card" }],
++    ["Approve & switch to auto mode", "accept", { allow_auto_mode: true }, CARD],
++    ["Accept & allow all edits", "accept", { allow_all_edits: true }, CARD],
++    ["Approve & don't ask again for Bash", "accept", { remember: true }, CARD],
++    ["Reject", "decline", undefined, CARD],
++  ])("write card: %s", (name, action, content, meta) => {
++    renderCard(bash({ command: "pnpm install" }), WRITE_EXTRAS);
++    fireEvent.click(screen.getByRole("button", { name }));
++    expect(submit).toHaveBeenCalledWith("elic_click", action, content, meta);
++  });
++
++  it.each([
++    ["Approve once", "accept"],
++    ["Reject", "decline"],
++  ])("destructive card: %s", (name, action) => {
++    renderCard(bash({ command: "rm -rf ~/x" }), WRITE_EXTRAS);
++    fireEvent.click(screen.getByRole("button", { name }));
++    expect(submit).toHaveBeenCalledWith("elic_click", action, undefined, CARD);
++  });
++
++  it.each([
++    ["Approve once", "accept"],
++    ["Reject", "decline"],
++  ])("cut card: %s", (name, action) => {
++    renderCard(bash({ command: "ls" }), { ...WRITE_EXTRAS, contentTruncated: true });
++    expect(screen.getAllByRole("button", { name })).toHaveLength(1);
++    fireEvent.click(screen.getByRole("button", { name }));
++    expect(submit).toHaveBeenCalledWith("elic_click", action, undefined, CARD);
++  });
++
++  it("read row: Approve and Reject", () => {
++    renderCard(bash({ command: "git status", description: "Show status" }));
++    fireEvent.click(screen.getByRole("button", { name: "Approve: Show status" }));
++    fireEvent.click(screen.getByRole("button", { name: "Reject: Show status" }));
++    expect(submit).toHaveBeenNthCalledWith(1, "elic_click", "accept", undefined, CARD);
++    expect(submit).toHaveBeenNthCalledWith(2, "elic_click", "decline", undefined, CARD);
++  });
++
++  describe("Codex command card", () => {
++    const codex = {
++      phase: "codex_command_approval",
++      policyName: "codex_native_command_approval",
++      codexCommand: {
++        command: "pytest -q",
++        cwd: "~/project",
++        reason: null,
++        execPolicyAmendment: ["pytest"],
++      },
++    };
++    it.each([
++      ["Approve", "accept", undefined],
++      ["Approve and remember", "accept", { execpolicy_amendment: ["pytest"] }],
++      ["Reject", "decline", undefined],
++    ])("%s", (name, action, content) => {
++      renderCard("", codex);
++      expect(screen.getByTestId("codex-command-actions")).toBeDefined();
++      fireEvent.click(screen.getByRole("button", { name }));
++      expect(submit).toHaveBeenCalledWith("elic_click", action, content, CARD);
++    });
++    it("Reject has no component id, Approve has its own", () => {
++      renderCard("", codex);
++      expect(
++        screen.getByRole("button", { name: "Reject" }).getAttribute("data-component-id"),
++      ).toBeNull();
++      expect(
++        screen.getByRole("button", { name: "Approve" }).getAttribute("data-component-id"),
++      ).toBe("approval.approve_command");
++    });
++  });
++
++  it("has one Reject and no tile named Reject on a pending write card", () => {
++    renderCard(bash({ command: "pnpm install" }), WRITE_EXTRAS);
++    expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
++    expect(document.querySelectorAll('[data-ae-choice-index][aria-label="Reject"]')).toHaveLength(
++      0,
++    );
++  });
++});
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 6b9937ccec0ea461578a7701167571e028cf238c..0c45fca53f208a0d15735e4fa57afffad89f2754 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -1,4 +1,7 @@
+ import type { Meta, StoryObj } from "@storybook/react-vite";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { MemoryRouter } from "react-router-dom";
++import type { ReactElement } from "react";
+ import { ApprovalCard } from "./ApprovalCard";
+ 
+ const meta = {
+@@ -33,7 +36,7 @@ export const DestructiveLongCommand: Story = {
+     policyName: "claude_native_permission",
+     contentPreview: `Bash(${JSON.stringify({
+       command:
+-        "S=/tmp/scratch/skip2; rm -rf $S/fr2 $S/prof2; mkdir -p $S/fr2 $S/prof2; time node scripts/render_motion.mjs --chrome-command '[\"chrome\", \"--no-sandbox\", \"--headless\"]' --out $S/fr2 --profile $S/prof2 --frames 120 --width 1080 --height 1920",
++        'S=/tmp/scratch/skip2; rm -rf $S/fr2 $S/prof2; mkdir -p $S/fr2 $S/prof2; time node scripts/render_motion.mjs --chrome-command \'["chrome", "--no-sandbox", "--headless"]\' --out $S/fr2 --profile $S/prof2 --frames 120 --width 1080 --height 1920',
+       description: "Run the frame capture straight from the shell to see its real behaviour",
+     })})`,
+   },
+@@ -312,14 +315,14 @@ const cutArgs = {
+   contentTruncated: true,
+ };
+ 
+-const cutAt = (input: Record<string, string>) => `Bash(${JSON.stringify(input)}`.slice(0, 1024);
++const cutAt = (input: Record<string, string>) => `Bash(${JSON.stringify(input)}`.slice(0, 16384);
+ 
+ // The server cut the preview before the command key: no command shows, the card is a write,
+ // and it offers Approve once and Reject only.
+ export const PermissionCutNoCommand: Story = {
+   args: {
+     ...cutArgs,
+-    contentPreview: cutAt({ description: "padding ".repeat(300), command: "rm -rf ~" }),
++    contentPreview: cutAt({ description: "padding ".repeat(2500), command: "rm -rf ~" }),
+   },
+ };
+ 
+@@ -328,7 +331,7 @@ export const PermissionCutCommandVisible: Story = {
+   args: {
+     ...cutArgs,
+     contentPreview: cutAt({
+-      command: "printf '%s' " + "padding ".repeat(300),
++      command: "printf '%s' " + "padding ".repeat(2500),
+       description: "Print a long line",
+     }),
+   },
+@@ -344,3 +347,93 @@ export const PermissionDestructiveWhole: Story = {
+     contentPreview: `Bash(${JSON.stringify({ command: "rm -rf ~/.cache/build", description: "Clear the build cache" })})`,
+   },
+ };
++
++// The server's 16,384 character cut, a preview of 20,000 characters.
++const LONG_PRINTF = "printf '%s\\n' " + "'padding line' ".repeat(1400);
++const subagent = { sessionId: "conv_child", ancestorSessionId: "conv_root" };
++const withRouter = (Story: () => ReactElement) => (
++  <QueryClientProvider client={new QueryClient()}>
++    <MemoryRouter>
++      <Story />
++    </MemoryRouter>
++  </QueryClientProvider>
++);
++const bashArgs = {
++  message: "Claude wants to call **Bash**",
++  phase: "pre_tool_use",
++  policyName: "claude_native_permission",
++};
++
++export const PermissionShortCommand: Story = {
++  args: {
++    ...bashArgs,
++    contentPreview: `Bash(${JSON.stringify({ command: "pnpm install", description: "Install packages" })})`,
++    rememberScope: { tool: "Bash" },
++    allowAutoMode: true,
++  },
++};
++
++export const PermissionLongCommand: Story = {
++  args: {
++    ...bashArgs,
++    contentPreview:
++      `Bash(${JSON.stringify({ command: LONG_PRINTF.repeat(1), description: "Print a long line" })}`.slice(
++        0,
++        16384,
++      ),
++    contentTruncated: true,
++  },
++};
++
++export const PermissionDestructive: Story = {
++  decorators: [withRouter],
++  args: {
++    ...bashArgs,
++    requester: subagent,
++    contentPreview: `Bash(${JSON.stringify({ command: "rm -rf ~/.cache/build", description: "Clear the build cache. ".repeat(220) })})`,
++  },
++};
++
++const lines = (tag: string) =>
++  Array.from({ length: 40 }, (_, i) => `${tag} line ${i + 1} of the edit`).join("\n");
++
++export const PermissionFileEdit: Story = {
++  args: {
++    ...bashArgs,
++    message: "Claude wants to call **Edit**",
++    contentPreview: `Edit(${JSON.stringify({ file_path: "src/auth/callback.ts", old_string: lines("old"), new_string: lines("new") })})`,
++    allowAllEdits: true,
++  },
++};
++
++export const AnsweredApprovedOnce: Story = {
++  decorators: [withRouter],
++  args: {
++    ...bashArgs,
++    requester: subagent,
++    contentPreview: `Bash(${JSON.stringify({ command: "rm -rf ~/.cache/build" })})`,
++    status: "responded",
++    response: { action: "accept" },
++  },
++};
++
++export const AnsweredPermissionRejected: Story = {
++  args: {
++    ...bashArgs,
++    contentPreview: `Bash(${JSON.stringify({ command: "pnpm install" })})`,
++    status: "responded",
++    response: { action: "decline" },
++  },
++};
++
++export const AnsweredRemembered: Story = {
++  args: {
++    message: "Claude wants to call **WebFetch**",
++    phase: "pre_tool_use",
++    policyName: "claude_native_permission",
++    contentPreview: 'WebFetch({"url":"https://github.com/x"})',
++    rememberScope: { tool: "WebFetch", host: "github.com" },
++    status: "responded",
++    response: { action: "accept", content: { remember: true } },
++  },
++};
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 8d96d6fcb19d6724ec616909a43c308227e90a0c..15d020004c759fc56816f21aad2ffb030a3512f1 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -206,7 +206,6 @@ describe("ApprovalCard — binary approve/reject", () => {
+     );
+ 
+     const rememberButton = screen.getByRole("button", { name: /approve and remember/i });
+-    expect(rememberButton.getAttribute("data-variant")).toBe("outline");
+ 
+     fireEvent.click(rememberButton);
+ 
+@@ -528,7 +527,7 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+     });
+     expect(rememberButton).toBeDefined();
+     // The tooltip spells out the (session-scoped) domain grant.
+-    expect(rememberButton.getAttribute("title")).toBe(
++    expect(rememberButton.textContent).toContain(
+       "Won't ask again for github.com for the rest of this session",
+     );
+     expect(screen.getByRole("button", { name: /^approve$/i })).toBeDefined();
+@@ -569,7 +568,7 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+     const rememberButton = screen.getByRole("button", { name: /don't ask again for Bash/i });
+     expect(rememberButton).toBeDefined();
+     // Tool-wide grant is broader than a domain — the tooltip says "any".
+-    expect(rememberButton.getAttribute("title")).toBe(
++    expect(rememberButton.textContent).toContain(
+       "Won't ask again for any Bash call for the rest of this session",
+     );
+   });
+@@ -589,14 +588,9 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+       />,
+     );
+     // jsdom cannot measure width, so this pins the classes that do the wrapping.
+-    expect(screen.getByTestId("approval-card-remember")).toHaveClass(
+-      "h-auto",
+-      "min-h-7",
+-      "max-w-full",
+-      "shrink",
+-      "whitespace-normal",
+-      "wrap-anywhere",
+-    );
++    const tile = screen.getByTestId("approval-card-remember");
++    expect(tile).toHaveClass("min-w-0");
++    expect(tile.querySelector("[class*='overflow-wrap:anywhere']")).not.toBeNull();
+   });
+ 
+   it("submits {action: 'accept', content: {remember: true}} on click", () => {
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index e29a3cf49e057f9d0229d4b57fde0c9286fc0df5..66e6ddc5726f7cd0a47379702847d452a7019ed5 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -48,6 +48,7 @@ import { Button } from "@/components/ui/button";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useDescendantSession } from "@/hooks/useChildSessions";
+ import { summarizeApproval } from "@/lib/aeApprovalSummary";
++import { aePermissionActions } from "@/lib/aePermissionActions";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+ import { aeChoiceCardParts } from "@/lib/aeChoiceCard";
+@@ -910,6 +911,32 @@ export function ApprovalCard({
+           toolName,
+           contentTruncated,
+         });
++  const aeApproveOnce = aeSummary
++    ? aeSummary.risk === "destructive" || aeSummary.truncated === true
++    : false;
++  const permissionActions = aePermissionActions({
++    kind: aeSummary?.kind ?? "command",
++    approveOnce: aeApproveOnce,
++    codexCommand: isCodexCommandApproval,
++    hasExecPolicyAmendment: execPolicyAmendment !== null,
++    codexPersistModes,
++    allowAutoMode: Boolean(allowAutoMode),
++    allowAllEdits: Boolean(allowAllEdits),
++    rememberTarget,
++    rememberNote: rememberTitle,
++  });
++  const noop = () => {};
++  const tileHandlers: Record<string, () => void> = {
++    approve_once: () => submitBinary("accept"),
++    approve: () => submitBinary("accept"),
++    codex_approve: () => submitBinary("accept"),
++    session: () => submitCodexPersist("session"),
++    always: () => submitCodexPersist("always"),
++    auto_mode: submitAutoMode,
++    allow_edits: submitAllowAllEdits,
++    remember: submitRemember,
++    codex_remember: () => execPolicyAmendment && submitExecPolicyAmendment(execPolicyAmendment),
++  };
+   if (aeSummary) {
+     return (
+       <AeApprovalSummary
+@@ -917,7 +944,16 @@ export function ApprovalCard({
+         policyLabel={policyLabel}
+         onApprove={() => submitBinary("accept")}
+         onReject={() => submitBinary("decline")}
+-        buttons={isCodexCommandApproval ? codexCommandButtons : binaryButtons}
++        actions={permissionActions.tiles.map((t) => ({
++          ...t,
++          onClick: tileHandlers[t.key] ?? noop,
++        }))}
++        rejectComponentId={permissionActions.rejectComponentId}
++        actionsTestId={
++          isCodexCommandApproval && !aeApproveOnce ? "codex-command-actions" : undefined
++        }
++        requestPhase={aeFoldsApprovalPreview(phase)}
++        revealRef={cardRef}
+         extras={isCodexCommandApproval ? codexExtras : binaryExtras}
+         hasMore={Boolean(
+           allowAutoMode ||
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 61e8ef34ddc93c1ac450b81b5118a5ee8b38f536..3e5b7d98840261db8eab0a99797d4549991aab3e 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -21,6 +21,13 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
+   return null;
+ }
+ 
++/** What sits under the card inside the scroller's content. */
++function spaceBelow(card: HTMLElement, scroller: HTMLElement): number {
++  const bottomInContent =
++    card.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top + scroller.scrollTop;
++  return Math.max(0, scroller.scrollHeight - bottomInContent);
++}
++
+ export function useAeRevealTop(
+   ref: RefObject<HTMLElement | null>,
+   pending: boolean,
+@@ -48,6 +55,7 @@ export function useAeRevealTop(
+       const reveal = aeShouldRevealTop({
+         atBottom: lock.state.isAtBottom,
+         cardHeight: card.getBoundingClientRect().height,
++        spaceBelow: spaceBelow(card, scroller),
+         viewHeight: scroller.clientHeight,
+         done: revealed.has(elicitationId),
+         userScrolled,
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index 7291b70914ba625c7054ef5d094aef4e5d39844a..ef49e93c5c02b6f5bd91d897c0638737d8dabdfc 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -155,7 +155,7 @@ describe("summarizeApproval", () => {
+   });
+ 
+   describe("the server's cut flag", () => {
+-    const attack = (n = 1024) =>
++    const attack = (n = 16384) =>
+       "Bash(" + JSON.stringify({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, n);
+     const flagged = (contentPreview: string) => ({
+       phase: "pre_tool_use",
+@@ -221,19 +221,19 @@ describe("summarizeApproval", () => {
+       expect(codex?.truncated).toBeUndefined();
+     });
+ 
+-    it("splits read and write at the cap boundary (1,023 / 1,024 / 1,025)", () => {
++    it("splits read and write at the cap boundary (16,383 / 16,384 / 16,385)", () => {
+       const sized = (len: number) => {
+         const base = JSON.stringify({ command: "git status", description: "" }).length;
+         return JSON.stringify({ command: "git status", description: "d".repeat(len - base) });
+       };
+-      for (const len of [1023, 1024]) {
++      for (const len of [16383, 16384]) {
+         const body = sized(len);
+         expect(body).toHaveLength(len);
+         const whole = summarizeApproval(ask(`Bash(${body})`));
+         expect(whole?.risk).toBe("read");
+         expect(whole?.truncated).toBeUndefined();
+       }
+-      const cut = `Bash(${sized(1025).slice(0, 1024)}`;
++      const cut = `Bash(${sized(16385).slice(0, 16384)}`;
+       expect(summarizeApproval(flagged(cut))).toMatchObject({ truncated: true, risk: "write" });
+     });
+   });
+diff --git a/web/src/lib/aePermissionActions.test.ts b/web/src/lib/aePermissionActions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..731c99ed1f440517fed5b4e8b2fe563125f41a51
+--- /dev/null
++++ b/web/src/lib/aePermissionActions.test.ts
+@@ -0,0 +1,106 @@
++import { describe, expect, it } from "vitest";
++import { aePermissionActions, aePermissionQuestion } from "./aePermissionActions";
++
++const base = {
++  kind: "command" as const,
++  approveOnce: false,
++  codexCommand: false,
++  hasExecPolicyAmendment: false,
++  codexPersistModes: [] as string[],
++  allowAutoMode: false,
++  allowAllEdits: false,
++  rememberTarget: null,
++};
++const keys = (i: Parameters<typeof aePermissionActions>[0]) =>
++  aePermissionActions(i).tiles.map((t) => t.key);
++
++describe("aePermissionActions", () => {
++  it("offers Approve alone on a plain card, in each kind's words", () => {
++    const { tiles, rejectComponentId } = aePermissionActions(base);
++    expect(tiles).toEqual([
++      {
++        key: "approve",
++        label: "Approve",
++        description: "Runs this command once.",
++        componentId: "approval.approve",
++      },
++    ]);
++    expect(rejectComponentId).toBe("approval.reject");
++    expect(aePermissionActions({ ...base, kind: "edit" }).tiles[0]?.description).toBe(
++      "Makes this edit once.",
++    );
++    expect(aePermissionActions({ ...base, kind: "tool" }).tiles[0]?.description).toBe(
++      "Allows this one request.",
++    );
++  });
++  it("lists every extra in today's button order with its ids", () => {
++    const out = aePermissionActions({
++      ...base,
++      codexPersistModes: ["session", "always"],
++      allowAutoMode: true,
++      allowAllEdits: true,
++      rememberTarget: "Bash",
++      rememberNote: "Won't ask again for any Bash call for the rest of this session",
++    });
++    expect(out.tiles.map((t) => [t.key, t.label, t.componentId])).toEqual([
++      ["approve", "Approve", "approval.approve"],
++      ["session", "Approve for this session", "approval.approve_session"],
++      ["always", "Always allow", "approval.approve_always"],
++      ["auto_mode", "Approve & switch to auto mode", "approval.approve_auto_mode"],
++      ["allow_edits", "Accept & allow all edits", "approval.approve_allow_edits"],
++      ["remember", "Approve & don't ask again for Bash", "approval.approve_remember"],
++    ]);
++    const remember = out.tiles[5];
++    expect(remember?.testId).toBe("approval-card-remember");
++    expect(remember?.description).toContain("any Bash call");
++  });
++  it("drops every extra on a destructive or cut card", () => {
++    const out = aePermissionActions({
++      ...base,
++      approveOnce: true,
++      allowAutoMode: true,
++      allowAllEdits: true,
++      rememberTarget: "Bash",
++      codexPersistModes: ["session", "always"],
++    });
++    expect(out.tiles).toHaveLength(1);
++    expect(out.tiles[0]).toMatchObject({
++      key: "approve_once",
++      label: "Approve once",
++      componentId: "approval.approve_once",
++      description: "Runs this command once. Nothing is remembered.",
++    });
++    expect(out.rejectComponentId).toBe("approval.reject");
++    expect(
++      aePermissionActions({ ...base, kind: "edit", approveOnce: true }).tiles[0]?.description,
++    ).toBe("Makes this edit once. Nothing is remembered.");
++    expect(
++      aePermissionActions({ ...base, kind: "tool", approveOnce: true }).tiles[0]?.description,
++    ).toBe("Allows this one request. Nothing is remembered.");
++  });
++  it("gives a Codex command card its own ids and a Reject with none", () => {
++    const codex = { ...base, codexCommand: true };
++    expect(keys(codex)).toEqual(["codex_approve"]);
++    expect(aePermissionActions(codex).tiles[0]?.componentId).toBe("approval.approve_command");
++    expect(aePermissionActions(codex).rejectComponentId).toBeUndefined();
++    const withRule = { ...codex, hasExecPolicyAmendment: true };
++    expect(keys(withRule)).toEqual(["codex_approve", "codex_remember"]);
++    expect(aePermissionActions(withRule).tiles[1]?.componentId).toBe(
++      "approval.approve_command_remember",
++    );
++    expect(aePermissionActions({ ...codex, approveOnce: true }).rejectComponentId).toBe(
++      "approval.reject",
++    );
++  });
++});
++
++describe("aePermissionQuestion", () => {
++  it("names the ask in one fixed line", () => {
++    expect(aePermissionQuestion({ kind: "command" })).toBe("Run this command?");
++    expect(aePermissionQuestion({ kind: "edit" })).toBe("Make this edit?");
++    expect(aePermissionQuestion({ kind: "tool", title: "Github: merge" })).toBe(
++      "Allow this tool call?",
++    );
++    expect(aePermissionQuestion({ kind: "tool" })).toBe("Approve this request?");
++  });
++});
+diff --git a/web/src/lib/aePermissionActions.ts b/web/src/lib/aePermissionActions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..544388aed89cd6a02e0431f8cb7eec4c432c9e7e
+--- /dev/null
++++ b/web/src/lib/aePermissionActions.ts
+@@ -0,0 +1,126 @@
++// The tiles of a permission card and its one question (omnigent-ae, 2026-12-01). Pure data:
++// the card maps each `key` to the handler it always called, so what a click sends is unchanged.
++
++import type { ApprovalSummary } from "./aeApprovalSummary";
++
++export interface AePermissionTileSpec {
++  key: string;
++  label: string;
++  description: string;
++  componentId: string;
++  testId?: string;
++}
++
++export interface AePermissionActionsInput {
++  kind: ApprovalSummary["kind"];
++  /** Destructive or cut off: Approve once is the only way to say yes. */
++  approveOnce: boolean;
++  codexCommand: boolean;
++  hasExecPolicyAmendment: boolean;
++  codexPersistModes: readonly string[];
++  allowAutoMode: boolean;
++  allowAllEdits: boolean;
++  /** The host or tool a "don't ask again" would cover. */
++  rememberTarget: string | null;
++  /** The scope warning shown on the remember tile. */
++  rememberNote?: string;
++}
++
++const ONCE = {
++  command: "Runs this command once",
++  edit: "Makes this edit once",
++  tool: "Allows this one request",
++};
++
++export function aePermissionActions(i: AePermissionActionsInput): {
++  tiles: AePermissionTileSpec[];
++  rejectComponentId: string | undefined;
++} {
++  if (i.approveOnce) {
++    return {
++      tiles: [
++        {
++          key: "approve_once",
++          label: "Approve once",
++          description: `${ONCE[i.kind]}. Nothing is remembered.`,
++          componentId: "approval.approve_once",
++        },
++      ],
++      rejectComponentId: "approval.reject",
++    };
++  }
++  const tiles: AePermissionTileSpec[] = [];
++  if (i.codexCommand) {
++    tiles.push({
++      key: "codex_approve",
++      label: "Approve",
++      description: "Runs this command once.",
++      componentId: "approval.approve_command",
++    });
++    if (i.hasExecPolicyAmendment) {
++      tiles.push({
++        key: "codex_remember",
++        label: "Approve and remember",
++        description: "Codex stops asking for commands that start the same way.",
++        componentId: "approval.approve_command_remember",
++      });
++    }
++    return { tiles, rejectComponentId: undefined };
++  }
++  tiles.push({
++    key: "approve",
++    label: "Approve",
++    description: `${ONCE[i.kind]}.`,
++    componentId: "approval.approve",
++  });
++  if (i.codexPersistModes.includes("session")) {
++    tiles.push({
++      key: "session",
++      label: "Approve for this session",
++      description: "Stops asking for this tool until the session ends.",
++      componentId: "approval.approve_session",
++    });
++  }
++  if (i.codexPersistModes.includes("always")) {
++    tiles.push({
++      key: "always",
++      label: "Always allow",
++      description: "Stops asking for this tool, now and in later sessions.",
++      componentId: "approval.approve_always",
++    });
++  }
++  if (i.allowAutoMode) {
++    tiles.push({
++      key: "auto_mode",
++      label: "Approve & switch to auto mode",
++      description: "Claude reviews later tool requests itself for the rest of this session.",
++      componentId: "approval.approve_auto_mode",
++    });
++  }
++  if (i.allowAllEdits) {
++    tiles.push({
++      key: "allow_edits",
++      label: "Accept & allow all edits",
++      description: "Claude edits files without asking for the rest of this session.",
++      componentId: "approval.approve_allow_edits",
++    });
++  }
++  if (i.rememberTarget) {
++    tiles.push({
++      key: "remember",
++      label: `Approve & don't ask again for ${i.rememberTarget}`,
++      description: i.rememberNote ?? "",
++      componentId: "approval.approve_remember",
++      testId: "approval-card-remember",
++    });
++  }
++  return { tiles, rejectComponentId: "approval.reject" };
++}
++
++/** The one short line above the tiles. */
++export function aePermissionQuestion(summary: Pick<ApprovalSummary, "kind" | "title">): string {
++  if (summary.kind === "command") return "Run this command?";
++  if (summary.kind === "edit") return "Make this edit?";
++  if (summary.kind === "tool" && summary.title) return "Allow this tool call?";
++  return "Approve this request?";
++}
+diff --git a/web/src/lib/aeRevealTop.test.ts b/web/src/lib/aeRevealTop.test.ts
+index 17bf056373fb0c4d6520fcbf8b87d14aeb9832a7..c14d42744fc50e84185834489c54896062f2f365 100644
+--- a/web/src/lib/aeRevealTop.test.ts
++++ b/web/src/lib/aeRevealTop.test.ts
+@@ -7,6 +7,16 @@ describe("aeShouldRevealTop", () => {
+   it("reveals a card taller than the view when the chat follows the bottom", () => {
+     expect(aeShouldRevealTop(base)).toBe(true);
+   });
++  it("reveals a card that is shorter than the view but not with the space under it", () => {
++    expect(aeShouldRevealTop({ ...base, cardHeight: 634, viewHeight: 639, spaceBelow: 39 })).toBe(
++      true,
++    );
++  });
++  it("leaves a card that fits with room to spare under it", () => {
++    expect(aeShouldRevealTop({ ...base, cardHeight: 500, viewHeight: 639, spaceBelow: 39 })).toBe(
++      false,
++    );
++  });
+   it("leaves a card that fits", () => {
+     expect(aeShouldRevealTop({ ...base, cardHeight: 300 })).toBe(false);
+   });
+diff --git a/web/src/lib/aeRevealTop.ts b/web/src/lib/aeRevealTop.ts
+index 835fbc61b6fe3e9f3bdf79b525ac45dabc1638be..72fa3590d3241d706056ba540db4c69c896c2d16 100644
+--- a/web/src/lib/aeRevealTop.ts
++++ b/web/src/lib/aeRevealTop.ts
+@@ -1,11 +1,15 @@
+ // When a pending card should scroll its own top into view (omnigent-ae, 2026-12-01). The chat
+ // pins to the bottom, so a card taller than the view opens with its top off screen. The
+-// decision is on size, not position: at mount the chat has not scrolled to the card yet.
++// decision is on size, not position: at mount the chat has not scrolled to the card yet. It
++// counts the space under the card too: a 634 px card in a 639 px view, with 39 px under it,
++// still opened with its top hidden.
+ 
+ export function aeShouldRevealTop(args: {
+   /** The chat is following the bottom. */
+   atBottom: boolean;
+   cardHeight: number;
++  /** Content under the card inside the scroller (padding, a following row); it also scrolls past the top. */
++  spaceBelow?: number;
+   /** Visible height of the chat's scroller. */
+   viewHeight: number;
+   /** This card already did it once. */
+@@ -18,6 +22,6 @@ export function aeShouldRevealTop(args: {
+     !args.userScrolled &&
+     args.atBottom &&
+     args.viewHeight > 0 &&
+-    args.cardHeight > args.viewHeight
++    args.cardHeight + (args.spaceBelow ?? 0) > args.viewHeight
+   );
+ }

@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:46:06 -0800
+Subject: [PATCH] [ae-patch] Show every single-choice pop-up as a titled
+ Question with whole labels, up to six buttons and a named pick.
+
+The card reads "Question" instead of "Approval required". Its legend is
+hidden (kept for screen readers) when the message already ends with the
+field's title, so the text is drawn once. A button shows the whole label and
+wraps it inside the card; the 40 character shortening is gone because a label
+is shown exactly as it will be delivered. Up to six values are buttons before
+the form takes over. The answered card names the pick from the choice field's
+own key and no longer prints the message again under it. Reject stays: decline
+is the ordinary pop-up's only way out. The asserts of 0234 and 0235 that pinned
+the cut now pin the whole label.
+---
+ web/src/components/blocks/AeChoiceButtons.tsx | 22 ++++++-
+ .../components/blocks/ApprovalCard.test.tsx   | 58 +++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    | 17 ++++--
+ web/src/lib/aeChoiceButtons.test.ts           | 26 +++++++--
+ web/src/lib/aeChoiceButtons.ts                | 13 ++++-
+ 5 files changed, 123 insertions(+), 13 deletions(-)
+
+diff --git a/web/src/components/blocks/AeChoiceButtons.tsx b/web/src/components/blocks/AeChoiceButtons.tsx
+index 1e3f9224b277e273bfb7a005b61c7756c1397ddb..29ef29de4190ee60c0900c524e9a14197d59142c 100644
+--- a/web/src/components/blocks/AeChoiceButtons.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.tsx
+@@ -4,14 +4,23 @@
+ 
+ import { useId, useState } from "react";
+ import { Button } from "@/components/ui/button";
+-import { aeChoiceIsNo, aeChoiceIsPrimary, type AeChoiceField } from "@/lib/aeChoiceButtons";
++import {
++  aeChoiceIsNo,
++  aeChoiceIsPrimary,
++  aeChoiceRepeatsMessage,
++  type AeChoiceField,
++} from "@/lib/aeChoiceButtons";
++import { cn } from "@/lib/utils";
+ 
+ export function AeChoiceButtons({
+   field,
++  message,
+   onChoose,
+   onReject,
+ }: {
+   field: AeChoiceField;
++  /** The card's message; a legend that only repeats its end is hidden (kept for screen readers). */
++  message?: string;
+   onChoose: (content: Record<string, string>) => void;
+   onReject: () => void;
+ }) {
+@@ -29,7 +38,16 @@ export function AeChoiceButtons({
+       data-testid="approval-card-choices"
+       aria-describedby={field.description ? descId : undefined}
+     >
+-      {field.title && <legend className="p-0 font-medium text-foreground">{field.title}</legend>}
++      {field.title && (
++        <legend
++          className={cn(
++            "p-0 font-medium text-foreground",
++            aeChoiceRepeatsMessage(field, message) && "sr-only",
++          )}
++        >
++          {field.title}
++        </legend>
++      )}
+       {field.description && (
+         <span id={descId} className="text-sm">
+           {field.description}
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 2c3a9c13fb99d7d219cc1b48b1a1e9bf05b75e4c..00e5b4984e83a8326eeae654b1d6420191032b72 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -1961,6 +1961,64 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+   });
+ });
+ 
++describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
++  const choose = (enumValues: string[], title: string, message: string, extra = {}) => ({
++    props: {
++      elicitationId: "elic_q",
++      message,
++      phase: "pre_tool_use",
++      policyName: "claude_native_permission",
++      contentPreview: "",
++      requestedSchema: {
++        type: "object",
++        properties: { choice: { type: "string", enum: enumValues, title, ...extra } },
++        required: ["choice"],
++      },
++    },
++  });
++
++  it("is titled Question and draws the message once", () => {
++    const { props } = choose(["Plain", "Long"], "Which format?", "ae asks: Which format?");
++    render(<ApprovalCard {...props} status="pending" response={null} />);
++    expect(screen.getByText("Question")).toBeDefined();
++    expect(screen.queryByText("Approval required")).toBeNull();
++    // The legend only repeats the end of the message: it stays for screen readers, unseen.
++    expect(screen.getByText("Which format?", { selector: "legend" }).className).toContain(
++      "sr-only",
++    );
++  });
++
++  it("keeps the legend visible when the message does not end with the title", () => {
++    const { props } = choose(["Plain", "Long"], "Format", "Pick the format for the export");
++    render(<ApprovalCard {...props} status="pending" response={null} />);
++    expect(screen.getByText("Format", { selector: "legend" }).className).not.toContain("sr-only");
++  });
++
++  it("shows a 100 character label whole and six choices as six buttons", () => {
++    const long = "L".repeat(100);
++    const values = [long, "b", "c", "d", "e", "f"];
++    const { props } = choose(values, "T", "m");
++    render(<ApprovalCard {...props} status="pending" response={null} />);
++    expect(screen.getByRole("button", { name: long }).textContent).toBe(long);
++    expect(screen.getByTestId("approval-card-choices").querySelectorAll("button")).toHaveLength(7);
++    expect(screen.queryByRole("combobox")).toBeNull();
++    expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
++  });
++
++  it("names the pick on the answered card and does not print the message again", () => {
++    const { props } = choose(["Plain", "Long"], "Which format?", "A long unique question text?");
++    render(
++      <ApprovalCard
++        {...props}
++        status="responded"
++        response={{ action: "accept", content: { choice: "Long" } }}
++      />,
++    );
++    expect(screen.getByText(/Selected: Long/)).toBeDefined();
++    expect(screen.queryByText(/A long unique question text/)).toBeNull();
++  });
++});
++
+ describe("ApprovalCard — slots full ask", () => {
+   const SLOTS =
+     "Slots full: 1 of 1 taken. Run this as the 2nd? 1. Alpha (elapsed 1h) To park one instead, the longest running: Alpha. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.";
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 4bfdd66296b17c8128708c16895e01848dbaa488..2c5c6734864546be11bb21e61d3efc21a3c34126 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -560,8 +560,10 @@ export function ApprovalCard({
+         ? response.content
+         : null;
+     const selectedAnswer =
+-      !isAskUserQuestion && response.content && typeof response.content.answer === "string"
+-        ? (response.content.answer as string)
++      !isAskUserQuestion &&
++      response.content &&
++      typeof response.content[aeChoice?.name ?? "answer"] === "string"
++        ? (response.content[aeChoice?.name ?? "answer"] as string)
+         : null;
+     // Plan rejections can carry the feedback the user typed into the
+     // card; echo it on the responded pill so the chat shows WHY the
+@@ -637,7 +639,11 @@ export function ApprovalCard({
+     // if the prompt were still outstanding — the answers below and the
+     // verdict label already say what happened. The pending card omits it
+     // for the same reason: purposeful content instead of the raw ask.
+-    const showGatingMessage = !isCodexCommandApproval && !isAskUserQuestion && !isExitPlanMode;
++    const showGatingMessage =
++      !isCodexCommandApproval &&
++      !isAskUserQuestion &&
++      !isExitPlanMode &&
++      !(aeChoice && selectedAnswer !== null);
+     const hasBody =
+       requesterLine !== null ||
+       showGatingMessage ||
+@@ -771,7 +777,9 @@ export function ApprovalCard({
+               ? askUserQuestionTitle
+               : isMultiChoice
+                 ? "Choose an option"
+-                : "Approval required"}
++                : aeChoice
++                  ? "Question"
++                  : "Approval required"}
+         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
+           <span className="text-muted-foreground text-sm">· {policyLabel}</span>
+         )}
+@@ -838,6 +846,7 @@ export function ApprovalCard({
+             ) : aeChoice ? (
+               <AeChoiceButtons
+                 field={aeChoice}
++                message={message}
+                 onChoose={submitSchemaAnswers}
+                 onReject={() => submitBinary("decline")}
+               />
+diff --git a/web/src/lib/aeChoiceButtons.test.ts b/web/src/lib/aeChoiceButtons.test.ts
+index c9777e1069fd8534cf55bfd760e1b55fd657df66..4963ebe6468c64d599dbaead863db40d7389271a 100644
+--- a/web/src/lib/aeChoiceButtons.test.ts
++++ b/web/src/lib/aeChoiceButtons.test.ts
+@@ -3,6 +3,7 @@ import {
+   aeChoiceField,
+   aeChoiceIsNo,
+   aeChoiceIsPrimary,
++  aeChoiceRepeatsMessage,
+   aeShortChoiceLabel,
+   aeShortChoiceLabels,
+   trimSharedSuffix,
+@@ -21,8 +22,8 @@ describe("aeChoiceField", () => {
+     expect(aeChoiceField(schema({ enum: values }))?.choices.map((c) => c.value)).toEqual(values);
+   });
+ 
+-  it("is not a choice with 5 values, 1 value, two fields, a non-string enum or no enum", () => {
+-    expect(aeChoiceField(schema({ enum: ["a", "b", "c", "d", "e"] }))).toBeNull();
++  it("is not a choice with 7 values, 1 value, two fields, a non-string or duplicate value", () => {
++    expect(aeChoiceField(schema({ enum: ["a", "b", "c", "d", "e", "f", "g"] }))).toBeNull();
+     expect(aeChoiceField(schema({ enum: ["a"] }))).toBeNull();
+     expect(
+       aeChoiceField({
+@@ -132,10 +133,27 @@ describe("aeShortChoiceLabel", () => {
+     expect(out).not.toMatch(/\s…$/);
+   });
+ 
+-  it("shortens the buttons of a choice field and keeps the full label", () => {
++  it("never cuts the label a choice button shows (2026-11-29: the label is what is delivered)", () => {
+     const long = "Fix it now: one builder changes the scheduler so a check-in reuses your chat";
+     const field = aeChoiceField(schema({ enum: ["a", "b"], enumNames: [long, "Park it"] }));
+-    expect(field?.choices[0]).toMatchObject({ label: "Fix it now", fullLabel: long });
++    expect(field?.choices[0]).toMatchObject({ label: long, fullLabel: long });
++    const hundred = "x".repeat(100);
++    expect(
++      aeChoiceField(schema({ enum: ["a", "b"], enumNames: [hundred, "y"] }))?.choices[0].label,
++    ).toBe(hundred);
++  });
++
++  it("takes up to six values as buttons and no more", () => {
++    const six = ["a", "b", "c", "d", "e", "f"];
++    expect(aeChoiceField(schema({ enum: six }))?.choices).toHaveLength(6);
++    expect(aeChoiceField(schema({ enum: [...six, "g"] }))).toBeNull();
++  });
++
++  it("repeats the message only when it ends with the field title", () => {
++    const field = aeChoiceField(schema({ enum: ["a", "b"], title: "Which one?" }))!;
++    expect(aeChoiceRepeatsMessage(field, "ae asks: Which one? ")).toBe(true);
++    expect(aeChoiceRepeatsMessage(field, "Which one? Pick carefully")).toBe(false);
++    expect(aeChoiceRepeatsMessage({ ...field, title: "" }, "anything")).toBe(false);
+   });
+ });
+ 
+diff --git a/web/src/lib/aeChoiceButtons.ts b/web/src/lib/aeChoiceButtons.ts
+index 1baaab7aca3a1ef5b59fd0ec5528183a56b81045..a17098ab3eb81c00bc84eedf91b4814b3c67b186 100644
+--- a/web/src/lib/aeChoiceButtons.ts
++++ b/web/src/lib/aeChoiceButtons.ts
+@@ -39,7 +39,7 @@ export function aeChoiceDeclines(choice: AeChoice): boolean {
+ }
+ 
+ /** The most values a choice may have and still read better as buttons than a select. */
+-export const AE_CHOICE_MAX = 4;
++export const AE_CHOICE_MAX = 6;
+ export const AE_CHOICE_MIN = 2;
+ 
+ /**
+@@ -103,9 +103,15 @@ export function aeShortChoiceLabels(labels: string[]): string[] {
+   return short.map((s, i) => (short.filter((o) => o === s).length > 1 ? labels[i].trim() : s));
+ }
+ 
++/** Whether the message already ends with the field's title, so the legend would repeat it. */
++export function aeChoiceRepeatsMessage(field: AeChoiceField, message: string | undefined): boolean {
++  const title = field.title.trim();
++  return title !== "" && (message ?? "").trim().endsWith(title);
++}
++
+ /**
+  * The single-choice form in ``schema``, or null when it is anything else:
+- * exactly one property, a required string whose schema lists 2 to 4 string
++ * exactly one property, a required string whose schema lists 2 to 6 string
+  * values in `enum` (oneOf and const forms keep the dropdown), and not an
+  * AskUserQuestion. An optional field keeps the form, since buttons would force a value.
+  */
+@@ -124,7 +130,8 @@ export function aeChoiceField(
+   const values = prop.enum as string[];
+   if (new Set(values).size !== values.length) return null;
+   const full = values.map((value, i) => enumLabel(prop, i, value));
+-  const short = aeShortChoiceLabels(trimSharedSuffix(full));
++  // A label is never cut to a clause: a button wraps the whole label inside the card.
++  const short = trimSharedSuffix(full);
+   const choices = values.map((value, i) => ({ value, label: short[i], fullLabel: full[i] }));
+   return {
+     name,

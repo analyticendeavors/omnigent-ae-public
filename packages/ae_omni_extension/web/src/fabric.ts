@@ -101,6 +101,11 @@
 // on the rows that have them. A list the server could only partly read says so
 // above the rows. The owner asked for Pause and Start, so the buttons, their
 // confirm sentences and their toasts say so (the routes keep wake and suspend).
+//
+// 2026-12-23 (the Cloud tab as three bands, the owner's votes): Compute is a band and each capacity a tile in it
+// (computeTiles.ts), the same tile a Databricks warehouse gets. The steps, their requests and the rules that keep
+// a late read from undoing them are as before. The region and the subscription moved to the tile's tooltip and
+// under an open step.
 
 import type { Disposable, ExtensionContext } from "@omnigent/extension-sdk";
 import "./style.css";
@@ -117,15 +122,16 @@ import {
   fabricScale,
   fetchAccess,
   fetchFabric,
+  saidNo,
 } from "./api";
 import { accountsSection, activateAccounts, deactivateAccounts } from "./accounts";
 import { activateAzure, azureSection, deactivateAzure } from "./azure";
 import { createShell, type Shell } from "./adminShell";
 import { activateAttention, deactivateAttention } from "./attention";
 import { resetAttention } from "./attentionStore";
-import { adminCard } from "./board";
+import { adminCard, bandCard, notRefreshed } from "./board";
 import { loadCardPrefs } from "./cardPrefs";
-import { getCards, onCardState, resetCardState, setCards } from "./cardState";
+import { askCards, getCards, onCardState, resetCardState, setCards } from "./cardState";
 import { fetchCards } from "./cardsApi";
 import { holdMenus, rowMenu } from "./cards";
 import {
@@ -135,33 +141,37 @@ import {
   deactivateDatabricks,
 } from "./databricks";
 import { activateDeploys, deactivateDeploys, deploysSection } from "./deploys";
-import { announce, button, el, empty, notice, replaceChildren } from "./dom";
+import { drawTiles, type Failure, forgetMachines, type Machine, money, reportMachines, say, settle, type Tile } from "./computeTiles";
+import { announce, button, el, empty, notice } from "./dom";
 import { activateBoxHealth, boxHealthSection, deactivateBoxHealth } from "./boxHealth";
 import { activateHost, deactivateHost, hostSection } from "./host";
 import {
   boltIcon,
   clockIcon,
-  cloudIcon,
   coinIcon,
+  externalLinkIcon,
   type FabricTone,
   calendarEventIcon,
+  youtubeIcon,
   gitBranchIcon,
   chartBarIcon,
-  linksIcon,
   lockIcon,
   scaleIcon,
   powerIcon,
   sharedIcon,
-  shieldCheckIcon,
+  guardIcon,
+  serverIcon,
 } from "./icons";
 import { copyText } from "./lot";
 import { activateSecrets, deactivateSecrets, secretsSection } from "./secrets";
 import { activateGit, deactivateGit, gitSection } from "./git";
 import { activateSocial, deactivateSocial, socialPill, socialPopout, socialSection } from "./social";
+import { activateLivestreams, CARD_TITLE as LIVESTREAMS_TITLE, deactivateLivestreams, livestreamsExtras, livestreamsSection } from "./livestreams/card";
+import { activateShorts, CARD_TITLE as SHORTS_TITLE, deactivateShorts, shortsExtras, shortsSection } from "./shorts/card";
 import { activateFamilyCost, deactivateFamilyCost } from "./familyCost";
 import { activatePresets, deactivatePresets, presetsSection } from "./presets";
-import { activateHomeSecurity, deactivateHomeSecurity, homeSecurityPill, homeSecuritySection } from "./homeSecurity";
-import { activateDecision, deactivateDecision, decisionPill, decisionSection } from "./decision";
+import { activateHomeSecurity, deactivateHomeSecurity, homeSecuritySection } from "./homeSecurity";
+import { activateDecision, deactivateDecision, decisionHint, decisionSection } from "./decision";
 import { activateVault, deactivateVault, loadVaultView, vaultSection } from "./vault";
 import { loadSectionState } from "./sections";
 import {
@@ -171,10 +181,11 @@ import {
   resetTiles,
   setTile,
   staleTile,
-  type Tile,
+  type Tile as StatusTile,
   worst,
 } from "./tiles";
 
+export { money };
 export const POLL_BUSY_MS = 15_000;
 export const POLL_IDLE_MS = 60_000;
 export const FABRIC_CAPACITIES_URL = "https://app.fabric.microsoft.com/admin-portal/capacities";
@@ -211,12 +222,23 @@ export function stateText(state: string): string {
   return spaced.charAt(0) + spaced.slice(1).toLowerCase();
 }
 
-// ── the meta line ───────────────────────────────────────────────────────────
-
-/** Dollars to the cent: `$1.60`. */
-export function money(usd: number): string {
-  return `$${(Math.round(usd * 100) / 100).toFixed(2)}`;
+/** The state on the tile: a word for what it costs now, else the state as given. */
+export function tileWord(state: string): string {
+  const words: Record<string, string> = {
+    Active: "On",
+    Paused: "Off",
+    Waking: "Starting",
+    Resuming: "Starting",
+    Suspending: "Pausing",
+    Scaling: "Resizing",
+    WakeFailed: "Did not start",
+    SuspendFailed: "Did not pause",
+    Unknown: "Not known",
+  };
+  return words[state] ?? stateText(state);
 }
+
+// ── the line ────────────────────────────────────────────────────────────────
 
 /** An ISO time as epoch milliseconds, or null. */
 function instant(value: string | null | undefined): number | null {
@@ -352,8 +374,16 @@ const TONE_HEALTH: Record<FabricTone, Health> = {
   unknown: "idle",
 };
 
+/** *word*, unless the row is an old answer or a kept one that says Active: then only what was. */
+function shownWord(capacity: FabricCapacity, was: boolean, word: string): string {
+  return was && capacity.state === "Active" ? "Was on" : word;
+}
+
+/** A row the server kept after a failed check that says Active: not known to be on. */
+const keptOn = (row: FabricCapacity): boolean => !!row.error && row.state === "Active";
+
 /** The Fabric tile: the capacity's state and what it has cost so far (or a count of several). */
-export function fabricTile(data: FabricOverview | null, error: unknown, now: number): Tile {
+export function fabricTile(data: FabricOverview | null, error: unknown, now: number): StatusTile {
   if (!data) {
     return {
       id: "fabric",
@@ -369,18 +399,22 @@ export function fabricTile(data: FabricOverview | null, error: unknown, now: num
   }
   const rows = data.capacities;
   if (rows.length === 0) return { id: "fabric", value: "None", note: "", health: "idle", dot: true };
-  const health = worst(rows.map((row) => TONE_HEALTH[toneOf(row.state)]));
+  const health = worst(rows.map((row) => (keptOn(row) ? "attention" : TONE_HEALTH[toneOf(row.state)])));
   if (rows.length > 1) {
-    const on = rows.filter((row) => toneOf(row.state) === "on").length;
+    const on = rows.filter((row) => toneOf(row.state) === "on" && !keptOn(row)).length;
     const value = `${on} of ${rows.length} on`;
-    return { id: "fabric", value, note: "", health, dot: true, summary: `Fabric ${value}` };
+    // One that was not read is not off.
+    const unread = rows.filter((row) => row.error || toneOf(row.state) === "unknown").length;
+    const also = unread ? `${unread} not read` : data.fleetError ? "the list may be incomplete" : undefined;
+    return { id: "fabric", value, note: "", health, dot: true, summary: `Fabric ${value}`, ...(also ? { also } : {}) };
   }
   const [row] = rows;
-  const cost = costSoFar(row, now);
+  const cost = keptOn(row) ? null : costSoFar(row, now);
+  const word = shownWord(row, !!row.error, stateText(row.state));
   return {
     id: "fabric",
-    value: stateText(row.state),
-    summary: `Fabric ${stateText(row.state).toLowerCase()}`,
+    value: word,
+    summary: `Fabric ${word.toLowerCase()}`,
     note: cost === null ? row.name : `${row.name} \u00b7 ${money(cost)} so far`,
     health,
     dot: true,
@@ -402,27 +436,33 @@ function busyNote(state: string): string {
   return "Checking every 15 s.";
 }
 
-/**
- * The muted line under the name, item by item; whatever the server knows.
- * Without *withSku* the SKU is left out (the size picker stands in for it).
- */
-export function metaItems(capacity: FabricCapacity, now: number, withSku = true): string[] {
-  if (toneOf(capacity.state) === "busy") return [busyNote(capacity.state)];
-  const items: string[] = [];
-  if (capacity.sku && withSku) items.push(capacity.sku);
-  const region = regionText(capacity.region);
-  if (region) items.push(region);
-  if (capacity.subscriptionName) items.push(capacity.subscriptionName);
-  if (capacity.hourlyUsd != null) items.push(`${money(capacity.hourlyUsd)}/h`);
-  const up = uptimeText(capacity, now);
-  if (up) items.push(up);
-  const sleeps = sleepText(capacity, now);
-  if (sleeps) items.push(sleeps);
-  if (capacity.state === "Paused" && capacity.wakeBilledHours != null) {
-    const cost = wakeCost(capacity);
-    items.push(`Start bills at least ${capacity.wakeBilledHours} h${cost ? `, about ${cost}` : ""}`);
+/** The one line under the size: what it cost so far, what it costs a day, or what a start costs. */
+export function tileLine(capacity: FabricCapacity, now: number): string {
+  const { state, hourlyUsd, wakeBilledHours } = capacity;
+  const tone = toneOf(state);
+  if (tone === "busy") return busyNote(state);
+  if (state === "WakeFailed") return "The last start failed.";
+  if (state === "SuspendFailed") return "The last pause failed, so it may still be billed.";
+  if (tone === "failed") return "Azure reports it as failed.";
+  if (tone === "unknown") return "Whether it is on, and billed, is not known.";
+  if (tone === "off") {
+    if (wakeBilledHours == null) return "Billed by the hour while on.";
+    // No dollar amount beside "No price given"; the confirm step keeps its own words.
+    const cost = hourlyUsd == null ? null : wakeCost(capacity);
+    return `A start bills at least ${wakeBilledHours} h${cost ? `, ${cost}` : ""}.`;
   }
-  return items;
+  const up = uptimeText(capacity, now)?.replace(/^up /, "On for ").replace(/(\d) m\b/, "$1 min");
+  const sleeps = sleepText(capacity, now);
+  return [
+    up
+      ? `${up}${costSoFar(capacity, now) === null ? "" : " so far"}.`
+      : hourlyUsd != null
+        ? `About $${Math.round(hourlyUsd * 24)} a day while it stays on.`
+        : "Billed by the hour while on.",
+    sleeps ? `${sleeps.replace(/^sleeps around/, "Sleeps at")}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 // ── the sentences that ask ──────────────────────────────────────────────────
@@ -433,7 +473,12 @@ export function question(action: Action, capacity: FabricCapacity): string {
   if (action === "off") return `Pause ${name}? Anyone using it is cut off.`;
   const hours = capacity.wakeBilledHours;
   const cost = wakeCost(capacity);
-  const bills = hours == null ? "It bills by the hour" : `It bills at least ${hours} hours`;
+  const bills =
+    hours != null
+      ? `It bills at least ${hours} hours`
+      : capacity.hourlyUsd != null
+        ? `It bills ${money(capacity.hourlyUsd)} an hour`
+        : "It bills by the hour";
   return `Start ${name}? ${bills}${cost ? ` (about ${cost})` : ""} and is ready in about 2 minutes.`;
 }
 
@@ -454,12 +499,13 @@ export function skuHourly(capacity: FabricCapacity, sku: string): number | null 
   return (capacity.hourlyUsd / units) * target;
 }
 
-/** The resize step's sentence: both sizes, both prices an hour, and that it bills at once. */
+/** The resize step's sentence: both sizes, both prices an hour, and when the new price counts. */
 export function resizeQuestion(capacity: FabricCapacity, sku: string): string {
   const price = (value: number | null) => (value === null ? "" : ` (${money(value)}/h)`);
   const from = `${capacity.sku ?? "its size"}${price(capacity.hourlyUsd ?? null)}`;
   const to = `${sku}${price(skuHourly(capacity, sku))}`;
-  return `Resize ${capacity.name} from ${from} to ${to}? Billing changes at once.`;
+  const when = toneOf(capacity.state) === "off" ? "The new price counts from its next start." : "Billing changes at once.";
+  return `Resize ${capacity.name} from ${from} to ${to}? ${when}`;
 }
 
 /** Whether the row offers a size picker now: the server can resize it and ARM allows it. */
@@ -557,6 +603,7 @@ interface PageState {
   adminOnly: boolean;
   /** When admin_only was last answered, for the 5 minute look-again. */
   adminSince: number;
+  /** The last good answer, for saying since when the reads fail. */
   refreshedAt: number | null;
   /** The confirm step that is open, per capacity; it survives a re-render. */
   confirming: Map<string, Action>;
@@ -564,8 +611,8 @@ interface PageState {
   keeping: Map<string, number>;
   /** The resize step that is open, per capacity, with the size picked. */
   resizing: Map<string, string>;
-  /** The last failed action's sentence, per capacity, until the next try. */
-  failed: Map<string, string>;
+  /** The last failed action, per capacity, until the next try or a read that shows it happened. */
+  failed: Map<string, Failure<FabricCapacity>>;
   /** A link the host would not open, per capacity, shown to copy. */
   linkNote: Map<string, { lead: string; url: string }>;
   /**
@@ -605,7 +652,8 @@ interface Page {
   state: PageState;
   status: HTMLElement;
   list: HTMLElement;
-  refreshed: HTMLElement;
+  /** The band's state line (board.ts bandCard). */
+  words: HTMLElement | null;
   render: () => void;
   schedule: (delay: number) => void;
   /**
@@ -644,6 +692,18 @@ function setRow(page: Page, name: string, result: FabricActionResult): void {
   const { action: _action, changed: _changed, ...fresh } = result;
   Object.assign(row, fresh);
   if (!("error" in fresh)) delete row.error;
+}
+
+/** Keep what a failed call said, until the next try or a read that shows it happened after all. */
+function fail(
+  page: Page,
+  name: string,
+  text: string,
+  kind: { start?: boolean; unsure?: boolean },
+  done: (row: FabricCapacity) => boolean,
+): void {
+  const at = page.state.lastAction.get(name) ?? page.state.clock;
+  page.state.failed.set(name, { text, start: !!kind.start, unsure: !!kind.unsure, seen: false, at, failedAt: Date.now(), done });
 }
 
 function confirmPanel(page: Page, capacity: FabricCapacity, action: Action): HTMLElement {
@@ -702,11 +762,15 @@ function confirmPanel(page: Page, capacity: FabricCapacity, action: Action): HTM
           page.state.lastAction.set(name, ++page.state.clock);
           page.state.inFlight.delete(name);
           page.state.confirming.delete(name);
-          page.state.failed.set(
-            name,
-            `${action === "wake" ? "Start" : "Pause"} failed: ${describeError(error)}`,
+          const start = action === "wake";
+          const unsure = start && !saidNo(error);
+          const lead = unsure ? "Start not confirmed" : `${start ? "Start" : "Pause"} failed`;
+          fail(page, name, `${lead}: ${describeError(error)}`, { start, unsure }, (row) =>
+            start ? ["on", "busy"].includes(toneOf(row.state)) : ["Paused", "Suspending", "Pausing"].includes(row.state),
           );
           page.render();
+          // Start stays away until a new read has looked.
+          if (unsure) page.afterAction(POLL_BUSY_MS, POLL_BUSY_MS);
         }
       },
     }),
@@ -760,6 +824,9 @@ function keepPanel(page: Page, capacity: FabricCapacity): HTMLElement {
         self.textContent = "Keeping awake...";
         page.state.failed.delete(name);
         const chosen = hours;
+        // What "it happened" looks like: held awake for the hours asked (a minute for clock skew).
+        // Never a later sleepsAt, which the server moves by itself.
+        const asked = Date.now() + chosen * HOUR_MS - 60_000;
         try {
           const result = await fabricKeepAwake(page.context, name, chosen);
           page.state.lastAction.set(name, ++page.state.clock);
@@ -780,7 +847,7 @@ function keepPanel(page: Page, capacity: FabricCapacity): HTMLElement {
           page.state.lastAction.set(name, ++page.state.clock);
           page.state.inFlight.delete(name);
           page.state.keeping.delete(name);
-          page.state.failed.set(name, `Keep awake failed: ${describeError(error)}`);
+          fail(page, name, `Keep awake failed: ${describeError(error)}`, {}, (row) => Date.parse(row.keepAwakeUntil ?? "") >= asked);
           page.render();
         }
       },
@@ -875,7 +942,7 @@ function resizePanel(page: Page, capacity: FabricCapacity, sku: string): HTMLEle
           page.state.lastAction.set(name, ++page.state.clock);
           page.state.inFlight.delete(name);
           page.state.resizing.delete(name);
-          page.state.failed.set(name, `Resize failed: ${describeError(error)}`);
+          fail(page, name, `Resize failed: ${describeError(error)}`, {}, (row) => row.sku === sku);
           page.render();
         }
       },
@@ -958,23 +1025,37 @@ function linksMenu(page: Page, capacity: FabricCapacity): HTMLElement | null {
     button(label, { onClick: () => openLink(page, name, label, url) }),
   );
   return rowMenu({ title: name }, items, {
-    icon: linksIcon(),
+    icon: externalLinkIcon(),
     label: `Links for ${name}`,
     title: "Open in Azure or Fabric",
     className: "btn-icon fabric-links",
   });
 }
 
-function actionButtons(page: Page, capacity: FabricCapacity): HTMLElement[] {
+function actionButtons(page: Page, capacity: FabricCapacity, failed: boolean): Array<HTMLElement | null> {
   const { name } = capacity;
-  const nodes: HTMLElement[] = [];
-  const menu = linksMenu(page, capacity);
-  if (menu) nodes.push(menu);
+  const links = linksMenu(page, capacity);
+  const azure = failed ? capacityLinks(capacity)[0] : undefined;
+  // After a failed start Azure says why, so that link is the button and the small one goes.
+  const open = azure
+    ? keyed(
+        button(azure.label, {
+          title: `Open ${name} in the Azure portal`,
+          onClick: () => openLink(page, name, azure.label, azure.url),
+        }),
+        `${name}:azure`,
+      )
+    : null;
+  open?.classList.add("ct-main");
+  open?.prepend(externalLinkIcon());
+  // "Open in Fabric" stays beside it.
+  const small = links;
   // A non-admin sees the state and the links, never an action (2026-10-22).
-  if (!page.state.data?.can_act) return nodes;
+  if (!page.state.data?.can_act) return [open, small];
   const openStep = page.state.confirming.get(name);
+  let keep: HTMLElement | null = null;
   if (canKeepAwake(capacity)) {
-    const keep = iconButton(
+    keep = iconButton(
       `Keep ${name} awake longer`,
       clockIcon(),
       () => {
@@ -987,9 +1068,11 @@ function actionButtons(page: Page, capacity: FabricCapacity): HTMLElement[] {
       "fabric-keep-btn",
     );
     keep.setAttribute("aria-expanded", String(page.state.keeping.has(name)));
-    nodes.push(keyed(keep, `${name}:keep`));
+    keyed(keep, `${name}:keep`);
   }
-  const action = offered(capacity);
+  const failure = page.state.failed.get(name);
+  // After a start with no known outcome, no second one until a new read has looked.
+  const action = failure?.unsure && !failure.seen && capacity.state === "Paused" ? null : offered(capacity);
   const toggle = (which: Action) => () => {
     page.state.keeping.delete(name);
     page.state.resizing.delete(name);
@@ -997,21 +1080,26 @@ function actionButtons(page: Page, capacity: FabricCapacity): HTMLElement[] {
     else page.state.confirming.set(name, which);
     page.render();
   };
+  let main: HTMLElement | null = null;
   if (action === "off") {
-    const off = iconButton(`Pause ${name}`, powerIcon(), toggle("off"), "fabric-off-btn");
-    off.setAttribute("aria-expanded", String(openStep === "off"));
-    nodes.push(keyed(off, `${name}:off`));
+    main = button("Pause", { title: `Pause ${name} (asks to confirm first)`, onClick: toggle("off") });
+    // Its own name: the step it opens has a Pause button too.
+    main.setAttribute("aria-label", `Pause ${name}`);
+    main.classList.add("ct-main", "fabric-off-btn");
+    main.setAttribute("aria-expanded", String(openStep === "off"));
+    keyed(main, `${name}:off`);
   } else if (action === "wake") {
-    const wake = button("Start", {
+    main = button("Start", {
       title: `Start ${name} (asks to confirm first)`,
       onClick: toggle("wake"),
     });
-    wake.classList.add("btn-tint", "fabric-wake");
-    wake.prepend(powerIcon());
-    wake.setAttribute("aria-expanded", String(openStep === "wake"));
-    nodes.push(keyed(wake, `${name}:wake`));
+    main.setAttribute("aria-label", `Start ${name}`);
+    main.classList.add("ct-main", "btn-tint", "fabric-wake");
+    main.setAttribute("aria-expanded", String(openStep === "wake"));
+    keyed(main, `${name}:wake`);
   }
-  return nodes;
+  main?.prepend(powerIcon());
+  return [open, main, keep, small];
 }
 
 function linkNotice(text: { lead: string; url: string }): HTMLElement {
@@ -1028,121 +1116,156 @@ function linkNotice(text: { lead: string; url: string }): HTMLElement {
   return line;
 }
 
-function capacityCard(page: Page, capacity: FabricCapacity, now: number): HTMLElement {
-  const held = page.state.inFlight.get(capacity.name);
-  if (held) return held;
+/** A start that failed here while the capacity is still off: refused, or with no known outcome. */
+const startFailed = (page: Page, capacity: FabricCapacity): "refused" | "unsure" | null => {
+  const failure = capacity.state === "Paused" ? page.state.failed.get(capacity.name) : undefined;
+  if (!failure?.start) return null;
+  if (!failure.unsure) return "refused";
+  // A late enough read showed it off: the tile says so again and only the sentence stays.
+  return failure.seen ? null : "unsure";
+};
+
+/** Where it lives, for the tooltip and under an open step. */
+const placeOf = (capacity: FabricCapacity): string =>
+  [regionText(capacity.region), capacity.subscriptionName].filter(Boolean).join(", ");
+
+function capacityTile(page: Page, capacity: FabricCapacity, now: number, old: boolean): Tile {
+  const { state } = page;
   const { name } = capacity;
-  const tone = toneOf(capacity.state);
-  const label = stateText(capacity.state);
-  // A step the state no longer offers is dropped.
-  if (page.state.confirming.get(name) !== offered(capacity) || !offered(capacity)) {
-    page.state.confirming.delete(name);
+  const canAct = state.data?.can_act === true;
+  const held = state.inFlight.get(name);
+  if (!held) {
+    // A step the state no longer offers is dropped.
+    if (state.confirming.get(name) !== offered(capacity) || !offered(capacity)) state.confirming.delete(name);
+    if (!canKeepAwake(capacity)) state.keeping.delete(name);
+    // A caller who may not act has no open step either (2026-10-22).
+    if (!canAct) {
+      state.confirming.delete(name);
+      state.keeping.delete(name);
+    }
+    if (!canResize(capacity) || !canAct || state.resizing.get(name) === capacity.sku) state.resizing.delete(name);
+    // A failed start is old news once the capacity is on or on its way after all.
+    if (["on", "busy"].includes(toneOf(capacity.state)) && state.failed.get(name)?.start) state.failed.delete(name);
   }
-  if (!canKeepAwake(capacity)) page.state.keeping.delete(name);
-  // A caller who may not act has no open step either (2026-10-22).
-  const canAct = page.state.data?.can_act === true;
-  if (!canAct) {
-    page.state.confirming.delete(name);
-    page.state.keeping.delete(name);
-  }
-  const resizable = canResize(capacity) && canAct;
-  if (!resizable || page.state.resizing.get(name) === capacity.sku) {
-    page.state.resizing.delete(name);
-  }
-  const meta = metaItems(capacity, now, !resizable);
-  const picker = resizable ? sizePicker(page, capacity) : null;
-  const up = upPercent(capacity, now);
-  const upBar = up === null ? null : el("div", { class: "fabric-upbar", "aria-hidden": "true" }, el("i"));
-  if (upBar) (upBar.firstElementChild as HTMLElement).style.width = `${up}%`;
-  const node = el(
-    "article",
-    { class: `card card-fabric fabric-${tone}`, "data-capacity": name },
-    el(
-      "div",
-      { class: meta.length || picker ? "fabric-row" : "fabric-row fabric-row-solo" },
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el(
-        "div",
-        { class: "fabric-title" },
-        el("span", { class: "fabric-name" }, name),
-        el("span", { class: "fabric-state" }, label),
-      ),
-      el("div", { class: "fabric-acts" }, ...actionButtons(page, capacity)),
-      meta.length || picker
-        ? el(
-            "p",
-            { class: "fabric-meta" },
-            picker,
-            ...meta.map((item) => el("span", { class: "fabric-meta-item" }, item)),
-          )
-        : null,
-      upBar,
-    ),
-  );
-  if (capacity.error) node.appendChild(notice(capacity.error, "error"));
-  const failed = page.state.failed.get(name);
-  if (failed) node.appendChild(notice(failed, "error"));
-  const note = page.state.linkNote.get(name);
-  if (note) node.appendChild(linkNotice(note));
-  const open = page.state.confirming.get(name);
-  const resizeTo = page.state.resizing.get(name);
-  if (open) node.appendChild(confirmPanel(page, capacity, open));
-  else if (resizeTo) node.appendChild(resizePanel(page, capacity, resizeTo));
-  else if (page.state.keeping.has(name)) node.appendChild(keepPanel(page, capacity));
-  return node;
+  const missed = startFailed(page, capacity);
+  const { word, tone, stale, unsure } = machineOf(page, capacity, old);
+  const failure = state.failed.get(name);
+  const failed = failure?.text;
+  const note = state.linkNote.get(name);
+  const open = state.confirming.get(name);
+  const resizeTo = state.resizing.get(name);
+  const keeping = state.keeping.get(name);
+  const { keepAwakeOptions, ...facts } = capacity;
+  const line = capacity.error ? null : tileLine(capacity, now);
+  const up = capacity.error ? null : upPercent(capacity, now);
+  return {
+    key: name,
+    held,
+    line,
+    up,
+    // The keep awake times move with the clock: they count only while the chooser shows them.
+    sig: JSON.stringify([
+      facts,
+      keeping === undefined ? keepAwakeOptions?.map(({ hours, addsTime }) => [hours, addsTime]) : keepAwakeOptions,
+      canAct, word, failed, failure?.seen, note, open, resizeTo, keeping, state.inFlight.has(name),
+    ]),
+    parts: () => {
+      const place = placeOf(capacity);
+      const panel = open
+        ? confirmPanel(page, capacity, open)
+        : resizeTo
+          ? resizePanel(page, capacity, resizeTo)
+          : keeping !== undefined
+            ? keepPanel(page, capacity)
+            : null;
+      if (panel && place) panel.append(el("p", { class: "ct-place" }, place));
+      return {
+        kind: "Fabric",
+        name,
+        attr: "data-capacity",
+        id: name,
+        tone,
+        word,
+        size: canResize(capacity) && canAct ? sizePicker(page, capacity) : (capacity.sku ?? null),
+        hourlyUsd: capacity.hourlyUsd ?? null,
+        line,
+        up,
+        mark: unsure ? "unsure" : stale ? "old" : null,
+        acts: actionButtons(page, capacity, missed === "refused" || tone === "failed"),
+        under: [
+          capacity.error ? notice(capacity.error, "error") : null,
+          failed ? notice(failed, "error") : null,
+          note ? linkNotice(note) : null,
+          panel,
+        ],
+        tip: [name, place, `Azure says: ${stateText(capacity.state)}`].filter(Boolean).join("\n"),
+      };
+    },
+  };
+}
+
+/** The capacity as the band counts it. */
+function machineOf(page: Page, capacity: FabricCapacity, old: boolean): Machine {
+  const missed = startFailed(page, capacity);
+  const word = missed === "unsure" ? "Start not confirmed" : missed ? tileWord("WakeFailed") : tileWord(capacity.state);
+  // The server answers from its cache, with the probe's error, when it could not ask Azure again.
+  const stale = !!capacity.error;
+  return {
+    tone: missed === "refused" ? "failed" : toneOf(capacity.state),
+    word: shownWord(capacity, old || stale, word),
+    hourlyUsd: capacity.hourlyUsd ?? null,
+    stale,
+    unsure: missed === "unsure",
+  };
 }
 
 function render(page: Page): void {
   const { state } = page;
-  // The focus survives a redraw: the same control on the new card takes it.
-  const active = document.activeElement as HTMLElement | null;
-  const focusKey = page.list.contains(active) ? active?.dataset.focusKey : undefined;
-  // An open links menu comes back on the redrawn card (cards.ts holdMenus).
+  // An open links menu comes back on a redrawn tile (cards.ts holdMenus).
   const restoreMenus = holdMenus();
   if (state.adminOnly) {
-    replaceChildren(page.status, []);
-    replaceChildren(page.list, [el("p", { class: "meta" }, "Fabric capacities are for admins.")]);
+    say(page.status, null, () => []);
+    say(page.list, "admins", () => [el("p", { class: "meta" }, "Fabric capacities are for admins.")]);
     restoreMenus();
+    reportMachines(page.words, "fabric", { state: "admins", machines: [] });
     setTile({ id: "fabric", value: "Admins only", note: "", health: "idle" });
     return;
   }
-  replaceChildren(page.status, [
-    state.error
-      ? notice(
-          state.data
-            ? `Showing the last answer; the refresh failed: ${describeError(state.error)}`
-            : `Fabric capacities could not be read: ${describeError(state.error)}`,
-          "error",
-        )
-      : null,
-    state.data?.fleetError ? notice(state.data.fleetError, "info") : null,
+  const { data } = state;
+  const failure = state.error
+    ? data
+      ? `Showing the last answer; the refresh failed: ${describeError(state.error)}`
+      : `Fabric capacities could not be read: ${describeError(state.error)}`
+    : null;
+  const partial = data?.fleetError ?? null;
+  say(page.status, [failure, partial], () => [
+    failure ? notice(failure, "error") : null,
+    partial ? notice(partial, "info") : null,
   ]);
-  const data = state.data;
   const now = Date.now();
+  const old = notRefreshed(state.refreshedAt ?? 0, state.error, POLL_IDLE_MS, now);
+  page.list.classList.toggle("is-stale", !!old);
+  page.list.toggleAttribute("data-unset", data?.configured === false);
   if (!data) {
-    replaceChildren(page.list, [state.error ? null : el("p", { class: "meta" }, "Reading...")]);
+    say(page.list, ["reading", !!failure], () => [failure ? null : el("p", { class: "meta" }, "Reading...")]);
   } else if (data.capacities.length === 0) {
-    replaceChildren(page.list, [empty(data.note ?? "No Fabric capacity is configured.")]);
+    const why = data.note ?? "No Fabric capacity is configured.";
+    say(page.list, why, () => [empty(why)]);
   } else {
-    replaceChildren(
-      page.list,
-      data.capacities.map((capacity) => capacityCard(page, capacity, now)),
-    );
-  }
-  if (focusKey && !page.list.contains(document.activeElement)) {
-    const next = [...page.list.querySelectorAll<HTMLElement>("[data-focus-key]")].find(
-      (node) => node.dataset.focusKey === focusKey,
-    );
-    next?.focus({ preventScroll: true });
+    // An old answer's running time and cost stop at the time it was true.
+    const at = old ? state.refreshedAt! : now;
+    drawTiles(page.list, data.capacities.map((capacity) => capacityTile(page, capacity, at, !!old)));
   }
   restoreMenus();
-  if (state.refreshedAt === null) {
-    page.refreshed.textContent = "";
-    page.refreshed.removeAttribute("title");
-  } else {
-    page.refreshed.textContent = `Updated ${clockTime(state.refreshedAt)}`;
-    page.refreshed.title = `Again in ${nextDelay(data) / 1000} s or on focus.`;
-  }
+  reportMachines(page.words, "fabric", {
+    // A failed read wins over an earlier "not set up".
+    state: data?.configured === false && !data.capacities.length
+      ? failure ? "failed" : "none"
+      : data ? "ok" : failure ? "failed" : "reading",
+    machines: data?.capacities.map((capacity) => machineOf(page, capacity, !!old)) ?? [],
+    partial: !!partial,
+    old,
+  });
   // A failed read keeps the last answer on the tile, marked, and does not move "Updated".
   const tile = fabricTile(data, state.error, now);
   setTile(data ? staleTile(tile, state.error) : tile, state.error ? undefined : (state.refreshedAt ?? undefined));
@@ -1244,13 +1367,8 @@ async function activateBoxOnly(
   resetTiles();
   resetAttention();
   const monitor = boxHealthSection();
-  const box = adminCard(
-    "box",
-    "Box health",
-    shieldCheckIcon(),
-    [monitor.querySelector(".bh-refreshed")],
-    monitor,
-  );
+  monitor.querySelector(".bh-refreshed")?.remove();
+  const box = bandCard("box", "Box health", serverIcon(16), [monitor]);
   // No tabs: the table with Box health only, and the Box health card beside it (adminShell.ts).
   const shell = createShell({ context, mode: "box", cards: { box } });
   root.replaceChildren(shell.main);
@@ -1294,7 +1412,6 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
     id: "fabric-capacities",
     "aria-label": "Fabric capacities",
   });
-  const refreshed = el("p", { class: "meta refreshed" });
   const deploys = deploysSection();
   const databricks = databricksSection();
   const strip = databricksStrip();
@@ -1302,55 +1419,35 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
   const monitor = boxHealthSection();
   const secrets = secretsSection();
   const accountsBody = accountsSection();
-  const azureBody = azureSection();
+  const creditLists = el("div", { class: "dbx-more" });
+  const azureBody = azureSection(strip, creditLists);
   const vaultBody = vaultSection();
   const decisionBody = decisionSection();
   const homeSecurityBody = homeSecuritySection();
   const gitBody = gitSection();
   const socialBody = socialSection();
+  const livestreamsBody = livestreamsSection();
+  const shortsBody = shortsSection();
   const presetsBody = presetsSection();
-  // The card headers carry one "Updated" each: Fabric's on Compute, the host's on Box health.
+  // The card headers carry one "Updated" each; the bands carry none (the page's header has it).
   databricks.querySelector(".dbx-refreshed")?.remove();
   monitor.querySelector(".bh-refreshed")?.remove();
+  host.querySelector(".host-refreshed")?.remove();
   secrets.querySelector(".secrets-refreshed")?.remove();
-  const compute = adminCard(
-    "compute",
-    "Compute",
-    boltIcon(16),
-    [refreshed],
-    el("div", { class: "admin-block admin-fabric" }, status, list, toast),
+  vaultBody.querySelector(".vault-refreshed")?.remove();
+  // Every notice stands above the tiles, so both lists' tiles are one run of the grid.
+  const warehouseNotes = databricks.querySelector<HTMLElement>(".dbx-status")!;
+  const compute = bandCard("compute", "Compute", boltIcon(16), [
+    el("div", { class: "admin-block admin-fabric" }, status, toast, warehouseNotes, list),
     databricks,
-  );
-  const credit = adminCard("credit", "Databricks credit", coinIcon(), [], strip);
-  const accounts = adminCard(
-    "accounts",
-    "Accounts",
-    sharedIcon(16),
-    [accountsBody.querySelector(".accounts-refreshed")],
-    accountsBody,
-  );
-  const azure = adminCard(
-    "azure",
-    "Azure spend",
-    cloudIcon(),
-    [azureBody.querySelector(".azure-refreshed")],
-    azureBody,
-  );
-  const vault = adminCard(
-    "vault",
-    "Key Vault",
-    lockIcon(16),
-    [vaultBody.querySelector(".vault-refreshed")],
-    vaultBody,
-  );
-  const decision = adminCard("decision", "Decision model", scaleIcon(16), [decisionPill()], decisionBody);
-  const homeSecurity = adminCard(
-    "home-security",
-    "Home security · Firewalla",
-    shieldCheckIcon(),
-    [homeSecurityPill()],
-    homeSecurityBody,
-  );
+  ]);
+  const accounts = bandCard("accounts", "Accounts", sharedIcon(16), [accountsBody]);
+  // One band for two cards, "azure" and "credit" (board.ts SHARED_BANDS).
+  const cloudBill = bandCard("azure", "Cloud bill", coinIcon(), [azureBody]);
+  const vault = bandCard("vault", "Key Vault", lockIcon(16), [vaultBody]);
+  const decision = bandCard("decision", "Decision model", scaleIcon(16), [decisionBody]);
+  decision.querySelector(".admin-gear")!.after(decisionHint());
+  const homeSecurity = bandCard("home-security", "Home security", guardIcon(), [homeSecurityBody]);
   const git = adminCard(
     "git",
     "Git repos",
@@ -1359,22 +1456,12 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
     gitBody,
   );
   const social = adminCard("social", "Social", calendarEventIcon(16), [socialPill(), socialPopout()], socialBody);
-  const presets = adminCard(
-    "presets",
-    "Spend",
-    chartBarIcon(16),
-    [presetsBody.querySelector(".spend-info"), presetsBody.querySelector(".presets-refreshed")],
-    presetsBody,
-  );
-  const box = adminCard(
-    "box",
-    "Box health",
-    shieldCheckIcon(),
-    [host.querySelector(".host-chip"), host.querySelector(".host-refreshed")],
-    monitor,
-    host,
-    secrets,
-  );
+  const livestreams = adminCard("livestreams", LIVESTREAMS_TITLE, youtubeIcon(16), livestreamsExtras(), livestreamsBody);
+  const shorts = adminCard("shorts_related", SHORTS_TITLE, youtubeIcon(16), shortsExtras(), shortsBody);
+  const presets = bandCard("presets", "AI work", chartBarIcon(16), [presetsBody]);
+  const box = bandCard("box", "Box health", serverIcon(16), [monitor, host], secrets);
+  // Their state words count everything in them, so the folded line has nothing to add.
+  for (const band of [compute, accounts, presets, cloudBill]) band.dataset.wholeState = "";
   // The page: header, tabs, the Needs you table with the rail, the area tabs and Services
   // (adminShell.ts). The cards below are the same ones as before; the shell places them.
   const shell: Shell = createShell({
@@ -1384,8 +1471,8 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
       deploys,
       accounts,
       compute,
-      credit,
-      azure,
+      credit: cloudBill,
+      azure: cloudBill,
       box,
       vault,
       decision,
@@ -1393,6 +1480,8 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
       git,
       presets,
       social,
+      livestreams,
+      shorts_related: shorts,
     },
   });
   root.replaceChildren(shell.main);
@@ -1420,12 +1509,15 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
     if (reading) return reading;
     if (state.adminOnly && Date.now() - state.adminSince < ADMIN_RECHECK_MS) return Promise.resolve();
     const begin = ++state.clock;
+    const beganAt = Date.now();
     reading = fetchFabric(context)
       .then(
         (data) => {
           state.data = freshRows(data, state.data, begin, state.lastAction);
           state.error = null;
           state.adminOnly = false;
+          state.refreshedAt = Date.now();
+          settle(state.failed, (name) => state.data?.capacities.find((row) => row.name === name && !row.error), begin, beganAt);
         },
         (error: unknown) => {
           if (isAdminOnly(error)) {
@@ -1440,7 +1532,6 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
         },
       )
       .then(() => {
-        state.refreshedAt = Date.now();
         const queued = followUp;
         followUp = null;
         // A newer activation owns the page, the tiles and the timer now.
@@ -1458,7 +1549,7 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
     state,
     status,
     list,
-    refreshed,
+    words: compute.querySelector<HTMLElement>(".band-st"),
     render: () => render(page),
     schedule: (delay) => {
       if (timer) clearTimeout(timer);
@@ -1478,6 +1569,8 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
 
   // The theme, and which cards the owner folded on their phone (a local read; the
   // defaults without it), asked for together.
+  // Counted as it begins (cardState.ts): a slow opening read must not pass for the newest one.
+  const asking = askCards();
   const [theme] = await Promise.all([
     context.theme.getCurrent(),
     loadSectionState(context),
@@ -1487,7 +1580,7 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
     // a non-admin or box admin never reaches here and never calls /cards. A failed read leaves
     // every card showing, as before.
     loadCardPrefs(context),
-    fetchCards(context).then(setCards, () => undefined),
+    fetchCards(context).then((answer) => setCards(answer, asking), () => undefined),
   ]);
   // A card switched on starts reading again at once (an off card's sections wait quietly); a hide
   // or an unrelated change does not.
@@ -1518,15 +1611,17 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
   activateDeploys(context, deploys);
   activateBoxHealth(context, box);
   activateHost(context, box);
-  activateDatabricks(context, compute, strip);
+  activateDatabricks(context, compute, strip, creditLists);
   activateSecrets(context, secrets);
   activateAccounts(context, accounts);
-  activateAzure(context, azure);
+  activateAzure(context, cloudBill);
   activateVault(context, vault);
   activateDecision(context, decision);
   activateHomeSecurity(context, homeSecurity);
   activateGit(context, git);
   activateSocial(context, social);
+  activateLivestreams(context, livestreams);
+  activateShorts(context, shorts);
   activatePresets(context, presets);
   activateFamilyCost(context, presets);
   activateAttention(context, shell.attention, { table: shell.table.hooks });
@@ -1543,6 +1638,7 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
 export function deactivateFabric(): void {
   active = false;
   activations++;
+  forgetMachines("fabric");
   deactivateDeploys();
   deactivateBoxHealth();
   deactivateHost();
@@ -1555,6 +1651,8 @@ export function deactivateFabric(): void {
   deactivateHomeSecurity();
   deactivateGit();
   deactivateSocial();
+  deactivateLivestreams();
+  deactivateShorts();
   deactivatePresets();
   deactivateFamilyCost();
   deactivateAttention();

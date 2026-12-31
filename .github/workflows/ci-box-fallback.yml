@@ -4,14 +4,31 @@
 # ci.yml sends the test jobs to the box runners when the repository variable
 # CI_BOX_RUNNER is "on" (deploy/ci-runner/README.md). When that run is lost
 # because the box went away, this workflow reruns it ONCE on GitHub-hosted
-# runners (attempt 2 never routes to the box: ci.yml requires run_attempt == 1).
+# runners (the rerun is started with the workflow token, and ci.yml never routes
+# such an attempt to the box). Since 2026-12-24 a person in CI_BOX_AUTHORS who
+# reruns a run sends it to the box again, so this also acts on a later attempt
+# they started, reading that attempt's jobs. It cannot loop: its own rerun is
+# started by github-actions[bot], which is not in the list.
+# Since 2026-12-11 it reruns only the jobs that failed or were cancelled; a job
+# that passed on the box keeps its result (the whole run still reruns when a box job
+# is missing from the attempt or the image job did not pass, see the end of the step). Before that it reran every job, so a
+# run whose 10-minute suites had passed on the box spent another 30 to 40 minutes
+# repeating them serially on GitHub (24 of 100 CI runs on 2026-12-11).
 #
 # It reruns only for a lost box, never for an ordinary test failure:
 #   (a) the watchdog job's step "Cancel: box jobs never started" ran, or
 #   (b) a failed box-eligible job carries a lost-runner annotation, or
 #   (c) in a run that concluded failure, a box job concluded failure with only
-#       "The operation was canceled." (its runner was stopped cleanly mid-job).
-# And only while the run's commit is still current (a newer push supersedes it).
+#       "The operation was canceled." (its runner was stopped cleanly mid-job), or
+#   (d) a failed job on an ae-box-* runner that no annotation explains says
+#       "The runner has received a shutdown signal" in its LOG (2026-12-24: when the
+#       kernel kills a test process for memory, systemd stops the whole runner unit,
+#       and the only annotation is "Process completed with exit code 143.").
+# Annotations and logs are matched as data only; nothing from them is run or printed.
+# A later attempt lists the jobs it kept from earlier ones too; (a) to (d) read only
+# the jobs that ran in the attempt itself.
+# And only while the run's commit is still current (a newer push supersedes it) and the run
+# is still on the attempt that was read (a person may have rerun it meanwhile).
 #
 # The job-level `if:` keeps this free while routing is off: no job starts, so
 # nothing is billed. workflow_run fires only from the default branch, so this
@@ -32,7 +49,8 @@ jobs:
     name: Rerun on GitHub when the box was lost
     if: >-
       github.repository == 'analyticendeavors/omnigent-ae' &&
-      github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.run_attempt == 1 ||
+      contains(format(',{0},', vars.CI_BOX_AUTHORS), format(',{0},', github.event.workflow_run.triggering_actor.login))) &&
       (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure') &&
       (vars.CI_BOX_RUNNER == 'on' || github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -48,6 +66,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -57,16 +77,19 @@ jobs:
           set -euo pipefail
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
 
-          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/1/jobs?per_page=100" --jq '.jobs[]' | jq -s .)"
+          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" --jq '.jobs[]' | jq -s .)"
+          # A later attempt also lists the jobs it kept from earlier ones, with their old
+          # start times; what happened to those was already acted on, or was not a loss.
+          ran="$(jq --arg since "$RUN_STARTED_AT" '[.[] | select(.started_at == null or .started_at >= $since)]' <<<"$jobs_json")"
 
           # Display names of the jobs that run on the box; keep in step with ci.yml.
-          names='["Patch series matches and applies","Upstream policy and extension suites","AE package lint and tests","Web workspace lint, type-check, extension bundle","Branch-discipline block matches its source"]'
+          names='["Upstream policy and extension suites","AE package lint and tests","Web workspace lint, type-check, extension bundle"]'
 
           reason=""
           # (a) The watchdog cancelled the run. Cancelling the run also cancels the
           # watchdog job while that step is still finishing, so its conclusion can
           # read success or cancelled; a step that never started reads skipped.
-          wd="$(jq -r '[.[] | select(.name == "Box watchdog") | .steps[]? | select(.name == "Cancel: box jobs never started") | .conclusion][0] // "none"' <<<"$jobs_json")"
+          wd="$(jq -r '[.[] | select(.name == "Box watchdog") | .steps[]? | select(.name == "Cancel: box jobs never started") | .conclusion][0] // "none"' <<<"$ran")"
           if [ "$wd" = "success" ] || [ "$wd" = "cancelled" ]; then
             reason="the watchdog cancelled the run because the box jobs never started"
           fi
@@ -81,7 +104,7 @@ jobs:
           # stop) is a real red and is not rerun either. The same line also marks
           # a runner-side network timeout on the box; one rerun on GitHub suits that too.
           if [ -z "$reason" ]; then
-            rows="$(jq -r --argjson names "$names" '.[] | select(.name as $n | $names | index($n)) | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.check_run_url) \(.conclusion) \(any(.steps[]?; .conclusion == "failure")) \(.runner_name // "-")"' <<<"$jobs_json")"
+            rows="$(jq -r --argjson names "$names" '.[] | select(.name as $n | $names | index($n)) | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.check_run_url) \(.conclusion) \(any(.steps[]?; .conclusion == "failure")) \(.runner_name // "-")"' <<<"$ran")"
             while read -r url conclusion failed_step runner; do
               [ -n "$url" ] || continue
               if ! notes="$(gh api --paginate "${url#https://api.github.com/}/annotations" --jq '.[].message' </dev/null)"; then
@@ -98,6 +121,19 @@ jobs:
                 && ! grep -qiF 'exceeded the maximum execution time' <<<"$notes"; then
                 reason="box runner ${runner} stopped mid-job (${url##*/})"
                 break
+              fi
+              # (d) Only the log says it. curl, not gh: newer gh refuses output with escape
+              # sequences. The job id is the last part of check_run_url. The match is
+              # anchored to the runner's own error line.
+              if [ "$conclusion" = "failure" ] && [[ "$runner" == ae-box-* ]] \
+                && ! grep -qiF 'exceeded the maximum execution time' <<<"$notes"; then
+                log="${RUNNER_TEMP:-.}/job.log"
+                if ! curl --fail --silent --show-error --location --max-time 60 -H "Authorization: Bearer ${GH_TOKEN}" -o "$log" "https://api.github.com/repos/${REPO}/actions/jobs/${url##*/}/logs" </dev/null; then
+                  say "Warning: could not read the log of ${url##*/}; treating it as an ordinary failure."
+                elif grep -qaE '^[0-9T:.-]+Z ##\[error\]The runner has received a shutdown signal' "$log"; then
+                  reason="box runner ${runner} was shut down mid-job (${url##*/})"
+                  break
+                fi
               fi
             done <<<"$rows"
           fi
@@ -129,8 +165,46 @@ jobs:
             exit 0
           fi
 
-          say "Rerunning run ${RUN_ID} once on GitHub-hosted runners: ${reason}."
-          if [ "$RUN_EVENT" = push ]; then
-            say "Note: this was a push to main. A rerun started with the workflow token may not fire the Release workflow; if Release does not start after attempt 2 passes, run it by dispatch (deploy/ci-runner/README.md, drill 7)."
+          # Rerun only the failed and cancelled jobs, keeping what passed on the box, unless
+          # a partial rerun would leave something untested; then rerun the whole run:
+          # - a box job is missing from the attempt (GitHub left it out; see the watchdog in
+          #   ci.yml): a job that was never created has nothing to rerun from;
+          # - the image job did not pass: a run keeps the workflow file it started with, and an
+          #   older ci.yml skips the docker tests on a later attempt while a python job kept from
+          #   the box deselected them, so a partial rerun could end green without them.
+          box_jobs="$(jq -r --argjson names "$names" '[.[] | select(.name as $n | $names | index($n))] | length' <<<"$jobs_json")"
+          image="$(jq -r '[.[] | select(.name == "Two-stage image runs the pinned version") | .conclusion][0] // "missing"' <<<"$jobs_json")"
+          scope=failed
+          if [ "$box_jobs" -lt "$(jq 'length' <<<"$names")" ]; then
+            scope=all; why_all="only ${box_jobs} of the box jobs exist in attempt ${RUN_ATTEMPT}"
+          elif [ "$image" != "success" ]; then
+            scope=all; why_all="the image job (which carries the docker tests) ended ${image}"
           fi
+          # Read the run again right before a rerun: a person may have rerun it while this job
+          # was deciding, and that attempt's own result is what counts then.
+          still_current() {
+            local now
+            if ! now="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '"\(.run_attempt) \(.status)"')"; then
+              say "Warning: could not read run ${RUN_ID} again; not rerunning it."
+              exit 0
+            fi
+            if [ "$now" != "${RUN_ATTEMPT} completed" ]; then
+              say "No rerun: run ${RUN_ID} moved on from attempt ${RUN_ATTEMPT} (attempt and status now: ${now})."
+              exit 0
+            fi
+          }
+          if [ "$RUN_EVENT" = push ]; then
+            say "Note: this was a push to main. A rerun started with the workflow token may not fire the Release workflow; if Release does not start after the rerun passes, run it by dispatch (deploy/ci-runner/README.md, drill 7)."
+          fi
+          if [ "$scope" = failed ]; then
+            say "Rerunning the failed and cancelled jobs of run ${RUN_ID} once on GitHub-hosted runners: ${reason}. Jobs that passed keep their result."
+            # rerun-failed-jobs reruns failed and cancelled jobs (and any job that needs them)
+            # as a new attempt; checked live on 2026-12-11 (run 48867451805).
+            still_current
+            if gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"; then exit 0; fi
+            say "GitHub refused to rerun only the failed jobs; rerunning the whole run instead."
+          else
+            say "Rerunning all of run ${RUN_ID} once on GitHub-hosted runners: ${reason}; a partial rerun is not enough because ${why_all}."
+          fi
+          still_current
           gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun"

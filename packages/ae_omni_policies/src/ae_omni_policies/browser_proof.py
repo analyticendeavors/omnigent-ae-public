@@ -36,11 +36,11 @@ forged header and receive a proof. The CLI calls neither route.
 Fails closed: no middleware, or a sign-in route this module does not know, means no proof,
 which means the gate answers 403.
 
-Clients: the iOS app (0.3.1) holds a CLI-style token with no proof, so it loses the gated
-writes; the "Sign in again on this device" button may restore them. The desktop app also holds
-no proof (it installs its own cookie from ``/auth/native-token``), but since 2026-11-09 its own
-sign-in is recorded by :mod:`ae_omni_policies.desktop_signin` and the gate accepts it, so it
-keeps the gated writes after one sign-out and sign-in following that deploy.
+Clients: the desktop app and the iPhone app hold no proof (each installs its own cookie from
+``/auth/native-token``), but their native sign-ins are recorded by
+:mod:`ae_omni_policies.desktop_signin` and the gate accepts them: the desktop's since 2026-11-09,
+the iPhone's (exactly ``ai.omnigent.ios:/oauth/callback``) since 2026-12-08, each after one
+sign-out and sign-in following that deploy.
 """
 
 from __future__ import annotations

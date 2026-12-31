@@ -27,12 +27,17 @@ def _script_names() -> dict[str, str]:
     defaults = dict(re.findall(r'^(KV_\w+)="\$\{\1:-([^}]+)\}"', text, re.MULTILINE))
     fetched = re.findall(r'^\s*fetch(?:_optional)? (\w+) "\$(KV_\w+)"', text, re.MULTILINE)
     assert fetched, "no fetch lines found in pull-secrets.sh"
-    return {key: defaults[var] for key, var in fetched if key != "CLAUDE_CODE_OAUTH_TOKEN"}
+    return {key: defaults[var] for key, var in fetched}
 
 
 def test_vault_names_match_pull_secrets() -> None:
     # A secret renamed in the script and not here would show "unknown" forever.
-    assert _script_names() == secrets_meta.VAULT_NAMES
+    assert _script_names() == secrets_meta.VAULT_NAMES | secrets_meta.HOST_VAULT_NAMES
+    assert secrets_meta.VAULT_NAMES.keys().isdisjoint(secrets_meta.HOST_VAULT_NAMES)
+    host_arrays = re.findall(
+        r"^HOST_(?:OPTIONAL_)?KEYS=\(([^)]*)\)", PULL_SECRETS.read_text(), re.MULTILINE
+    )
+    assert set(" ".join(host_arrays).split()) == secrets_meta.HOST_VAULT_NAMES.keys()
 
 
 def test_every_fixed_server_key_has_a_vault_name() -> None:
@@ -107,9 +112,7 @@ def test_the_databricks_hint_drops_the_account_id_while_the_setting_is_unset(
         assert dbx.rotate_url == (
             "https://accounts.cloud.databricks.com/user-management/serviceprincipals"
         )
-        assert "Databricks account Analytic Endeavors (MVP), service principal" in (
-            dbx.rotate_hint or ""
-        )
+        assert "Databricks account console: open the service principal" in (dbx.rotate_hint or "")
         assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-", dbx.rotate_hint or "")
 
 

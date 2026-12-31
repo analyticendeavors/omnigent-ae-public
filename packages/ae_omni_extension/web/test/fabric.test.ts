@@ -9,6 +9,7 @@ import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FabricCapacity, FabricOverview } from "../src/api";
 import { resetMenuState } from "../src/cards";
+import { getCards, setCards } from "../src/cardState";
 import {
   activateFabric,
   capacityLinks,
@@ -16,10 +17,11 @@ import {
   deactivateFabric,
   defaultHours,
   duration,
+  fabricTile,
   FABRIC_CAPACITIES_URL,
   freshRows,
   keepAwakeText,
-  metaItems,
+  tileLine,
   money,
   nextDelay,
   POLL_BUSY_MS,
@@ -34,6 +36,7 @@ import {
   toneOf,
   upPercent,
 } from "../src/fabric";
+import bandsCss from "../src/cloudBands.css?raw";
 import css from "../src/style.css?raw";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
@@ -187,6 +190,9 @@ describe("the pieces", () => {
     expect(question("wake", { ...paused(), maxHours: 8, wakeBilledHours: null })).toBe(
       "Start aetraining? It bills by the hour and is ready in about 2 minutes.",
     );
+    expect(question("wake", { ...paused(), hourlyUsd: 1.44, wakeBilledHours: null })).toBe(
+      "Start aetraining? It bills $1.44 an hour and is ready in about 2 minutes.",
+    );
     expect(question("off", paused())).toBe("Pause aetraining? Anyone using it is cut off.");
   });
 
@@ -226,23 +232,9 @@ describe("the pieces", () => {
     expect(freshRows(stale, null, 3, new Map([["aetraining", 5]])).capacities).toHaveLength(1);
   });
 
-  it("puts the state pill under the name on a narrow card and beside it on a wide one", () => {
-    // Wide: name and pill on one line.
-    const wide = css.indexOf(".fabric-title {");
-    expect(css.slice(wide, css.indexOf("}", wide))).toMatch(
-      /display: flex;\s*align-items: center;\s*gap: 8px;/,
-    );
-    // Narrow (the card's container query): stacked, so the name keeps its width.
-    const query = css.indexOf("@container not (min-width: 30rem) {\n  .fabric-acts {");
-    expect(query).toBeGreaterThan(-1);
-    const narrow = css.slice(query, css.indexOf("\n}\n", query));
-    expect(narrow).toMatch(
-      /\.fabric-title \{\s*flex-direction: column;\s*align-items: flex-start;\s*gap: 2px;\s*\}/,
-    );
-    expect(narrow).toMatch(/\.fabric-name \{\s*max-width: 100%;\s*\}/);
-    // The ellipsis stays as the last resort for a very long name.
-    const name = css.indexOf(".fabric-name {");
-    expect(css.slice(name, css.indexOf("}", name))).toContain("text-overflow: ellipsis");
+  it("wraps a long name in the tile instead of cutting it", () => {
+    const name = bandsCss.indexOf(".ct .fabric-name {");
+    expect(bandsCss.slice(name, bandsCss.indexOf("}", name))).toMatch(/white-space: normal;\s*overflow-wrap: anywhere;/);
   });
 
   it("keeps 32 px buttons with a mouse and 44 px targets 8 px apart on a touch screen", () => {
@@ -283,7 +275,7 @@ describe("the Admin Center page", () => {
     await flush();
     expect(buttonNames(cardOf("aetraining"))).toEqual([]);
     expect(buttonNames(cardOf("aeprod"))).toEqual([]);
-    expect(cardOf("aeprod").textContent).toContain("Active");
+    expect(cardOf("aeprod").textContent).toContain("On");
     expect(document.querySelector(".card-fabric select")).toBeNull();
   });
 
@@ -309,8 +301,8 @@ describe("the Admin Center page", () => {
     await activateFabric(context);
     await flush();
     expect(document.querySelector("h1")?.textContent).toBe("Admin Center");
-    expect(buttonNames(cardOf("aetraining"))).toEqual(["Start"]);
-    expect(cardOf("aetraining").textContent).toContain("Paused");
+    expect(buttonNames(cardOf("aetraining"))).toEqual(["Start aetraining"]);
+    expect(cardOf("aetraining").textContent).toContain("Off");
     expect(buttonNames(cardOf("aeprod"))).toEqual(["Pause aeprod"]);
     // Active without a suspend key: Off is not offered.
     expect(buttonNames(cardOf("aedev"))).toEqual([]);
@@ -322,14 +314,12 @@ describe("the Admin Center page", () => {
     expect(cardOf("aetraining").querySelector(".notice-error")).toBeNull();
     // Every state is a dot (decorative) and a pill that says it; no emoji anywhere.
     expect(cardOf("aeprod").querySelector(".fabric-dot")?.getAttribute("aria-hidden")).toBe("true");
-    expect(cardOf("aeprod").querySelector(".fabric-state")?.textContent).toBe("Active");
+    expect(cardOf("aeprod").querySelector(".fabric-state")?.textContent).toBe("On");
     expect(document.body.textContent).not.toMatch(/\p{Extended_Pictographic}/u);
-    // Fabric's own line, in the Compute card's header since the dashboard redesign (2026-10-20).
-    const refreshed = document.querySelector<HTMLElement>(
-      '.admin-card[data-card="compute"] .admin-card-top .refreshed',
+    // The band says the sum of it; the page's header has the time (2026-12-23).
+    expect(document.querySelector('.band[data-band="compute"] .band-st')?.textContent).toBe(
+      "Databricks not read, 1 not known, 2 on, 1 starting",
     );
-    expect(refreshed?.textContent).toMatch(/^Updated /);
-    expect(refreshed?.title).toBe("Again in 15 s or on focus.");
   });
 
   it("shows the server's how-to sentence when nothing is configured", async () => {
@@ -378,7 +368,7 @@ describe("the Admin Center page", () => {
     });
     await activateFabric(context);
     await flush();
-    buttonNamed(cardOf("aetraining"), "Start").click();
+    buttonNamed(cardOf("aetraining"), "Start aetraining").click();
     await flush();
     const row = cardOf("aetraining").querySelector<HTMLElement>(".fabric-confirm-row");
     expect(row).not.toBeNull();
@@ -388,14 +378,14 @@ describe("the Admin Center page", () => {
     // The sentence, Cancel and the button that acts share the one row, under
     // the row whose Wake now reads as open.
     expect(buttonNames(row!)).toEqual(["Cancel", "Start now"]);
-    expect(buttonNamed(cardOf("aetraining"), "Start").getAttribute("aria-expanded")).toBe("true");
+    expect(buttonNamed(cardOf("aetraining"), "Start aetraining").getAttribute("aria-expanded")).toBe("true");
 
     buttonNamed(row!, "Cancel").click();
     await flush();
     expect(cardOf("aetraining").querySelector(".fabric-confirm-row")).toBeNull();
     expect(request.mock.calls.some(([call]) => call.method === "POST")).toBe(false);
 
-    buttonNamed(cardOf("aetraining"), "Start").click();
+    buttonNamed(cardOf("aetraining"), "Start aetraining").click();
     await flush();
     buttonNamed(cardOf("aetraining"), "Start now").click();
     await flush();
@@ -407,7 +397,7 @@ describe("the Admin Center page", () => {
       body: {},
     });
     // The card shows what the Logic App answered; no Wake to tap twice.
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Waking");
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Starting");
     expect(buttonNames(cardOf("aetraining"))).toEqual([]);
     expect(document.getElementById("toast")?.textContent).toBe("Starting aetraining.");
   });
@@ -438,7 +428,7 @@ describe("the Admin Center page", () => {
     await flush();
     const post = request.mock.calls.find(([call]) => call.method === "POST");
     expect(post?.[0].path).toBe("/v1/ae/fabric/aetraining/suspend");
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Suspending");
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Pausing");
   });
 
   it("shows a failed call's error on its card and offers the button again", async () => {
@@ -454,14 +444,16 @@ describe("the Admin Center page", () => {
     });
     await activateFabric(context);
     await flush();
-    buttonNamed(cardOf("aetraining"), "Start").click();
+    buttonNamed(cardOf("aetraining"), "Start aetraining").click();
     await flush();
     buttonNamed(cardOf("aetraining"), "Start now").click();
     await flush();
     const error = cardOf("aetraining").querySelector(".notice-error");
-    expect(error?.textContent).toBe(`Start failed: ${message}`);
-    expect(buttonNames(cardOf("aetraining"))).toEqual(["Start"]);
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Paused");
+    expect(error?.textContent).toBe(`Start not confirmed: ${message}`);
+    // A 504 is no answer: it may be starting. No second start until a new read has looked (2026-12-23).
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Start not confirmed");
+    expect(cardOf("aetraining").classList.contains("is-unsure")).toBe(true);
+    expect(buttonNames(cardOf("aetraining")).filter((one) => one.startsWith("Start"))).toEqual([]);
     // The other card is untouched.
     expect(cardOf("aeprod").querySelector(".notice-error")).toBeNull();
   });
@@ -487,7 +479,7 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     await activateFabric(gate.context);
     gate.answer("/v1/ae/fabric", ok(overview([paused()])));
     await flush();
-    buttonNamed(cardOf("aetraining"), "Start").click();
+    buttonNamed(cardOf("aetraining"), "Start aetraining").click();
     await flush();
     // A second read starts (a focus event) and is still out when Wake lands.
     window.dispatchEvent(new Event("focus"));
@@ -497,11 +489,11 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     await flush();
     gate.answer("/v1/ae/fabric/aetraining/wake", woke());
     await flush();
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Waking");
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Starting");
     // The old read finally answers with the state from before the Wake.
     gate.answer("/v1/ae/fabric", ok(overview([paused()])));
     await flush();
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Waking");
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Starting");
     expect(buttonNames(cardOf("aetraining"))).toEqual([]);
     // flush() itself uses 0 ms timers; the page's own last schedule is the 15 s busy poll.
     const delays = timeouts.mock.calls.map((call) => call[1]).filter((delay) => delay);
@@ -513,7 +505,7 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     await activateFabric(gate.context);
     gate.answer("/v1/ae/fabric", ok(overview([paused()])));
     await flush();
-    buttonNamed(cardOf("aetraining"), "Start").click();
+    buttonNamed(cardOf("aetraining"), "Start aetraining").click();
     await flush();
     const go = buttonNamed(cardOf("aetraining"), "Start now");
     go.click();
@@ -535,7 +527,7 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     expect(gate.request.mock.calls.filter(([call]) => call.method === "POST")).toHaveLength(1);
     gate.answer("/v1/ae/fabric/aetraining/wake", woke());
     await flush();
-    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Waking");
+    expect(cardOf("aetraining").querySelector(".fabric-state")?.textContent).toBe("Starting");
   });
 
   it("skips the scheduled read while the tab is hidden and reads on return", async () => {
@@ -563,6 +555,22 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     // Visible again: the schedule is back.
     await vi.advanceTimersByTimeAsync(POLL_IDLE_MS + 1000);
     expect(fabricReads()).toBe(3);
+  });
+});
+
+describe("the opening read of the cards", () => {
+  it("does not pass for the newest one when it answers late", async () => {
+    let release: (reply: Reply) => void = () => {};
+    const { context, request } = stubContext({});
+    const plain = request.getMockImplementation()!;
+    request.mockImplementation((call) => (call.path === "/v1/ae/cards" ? new Promise<Reply>((resolve) => { release = resolve; }) : plain(call)));
+    const opening = activateFabric(context);
+    await flush();
+    // A newer read says the restarted server cannot read its file; the old answer must not undo that.
+    setCards({ revision: 0, state_ok: false, cards: [] });
+    release(ok({ revision: 4, state_ok: true, cards: [] }));
+    await opening;
+    expect(getCards()?.state_ok).toBe(false);
   });
 });
 
@@ -633,44 +641,26 @@ describe("the details (second pass)", () => {
     expect(duration(9 * 60_000)).toBe("9 m");
   });
 
-  it("puts SKU, region, price, uptime with its cost and the sleep time on the meta line", () => {
-    expect(metaItems(full(), NOW)).toEqual([
-      "F4",
-      "North Central US",
-      "$0.72/h",
-      "up 2 h 14 m, about $1.61",
-      `sleeps around ${clockTime(Date.parse("2026-10-17T01:20:00Z"))} if idle`,
-    ]);
-    // Paused: what a wake bills, from the price.
-    expect(metaItems({ ...full(), state: "Paused", sleepsAt: null }, NOW)).toEqual([
-      "F4",
-      "North Central US",
-      "$0.72/h",
-      "Start bills at least 7 h, about $5.04",
-    ]);
-    // Busy: only the note, as in the mockup.
-    expect(metaItems({ ...full(), state: "Resuming" }, NOW)).toEqual([
-      "Ready in about 2 minutes. Checking every 15 s.",
-    ]);
+  it("says in one line what it cost so far, what a day costs, or what a start bills", () => {
+    const sleeps = `Sleeps at ${clockTime(Date.parse("2026-10-17T01:20:00Z"))} if idle.`;
+    expect(tileLine(full(), NOW)).toBe(`On for 2 h 14 min, about $1.61 so far. ${sleeps}`);
+    expect(tileLine({ ...full(), state: "Paused", sleepsAt: null }, NOW)).toBe("A start bills at least 7 h, $5.04.");
+    expect(tileLine({ ...full(), state: "Resuming" }, NOW)).toBe("Ready in about 2 minutes. Checking every 15 s.");
     // A sleep time already past or a resume in the future is not shown.
     expect(
-      metaItems(
-        { ...full(), sleepsAt: "2026-10-16T19:00:00Z", resumedAt: "2026-10-16T23:00:00Z" },
-        NOW,
-      ),
-    ).toEqual(["F4", "North Central US", "$0.72/h"]);
+      tileLine({ ...full(), sleepsAt: "2026-10-16T19:00:00Z", resumedAt: "2026-10-16T23:00:00Z" }, NOW),
+    ).toBe("About $17 a day while it stays on.");
+    expect(tileLine({ ...full(), state: "Unknown" }, NOW)).toBe("Whether it is on, and billed, is not known.");
   });
 
   it("draws without any of the new fields", () => {
     const bare: FabricCapacity = { name: "aetraining", state: "Active", can_suspend: true };
-    expect(metaItems(bare, NOW)).toEqual([]);
+    expect(tileLine(bare, NOW)).toBe("Billed by the hour while on.");
     // Without the server's hours the page says nothing about what a wake bills.
-    expect(metaItems({ ...bare, state: "Paused" }, NOW)).toEqual([]);
-    expect(metaItems({ ...bare, state: "Paused", wakeBilledHours: 7 }, NOW)).toEqual([
-      "Start bills at least 7 h, about $5",
-    ]);
+    expect(tileLine({ ...bare, state: "Paused" }, NOW)).toBe("Billed by the hour while on.");
+    expect(tileLine({ ...bare, state: "Paused", wakeBilledHours: 7 }, NOW)).toBe("A start bills at least 7 h.");
     // Uptime without a price says how long, not what it cost.
-    expect(metaItems({ ...bare, resumedAt: "2026-10-16T20:00:00Z" }, NOW)).toEqual(["up 14 m"]);
+    expect(tileLine({ ...bare, resumedAt: "2026-10-16T20:00:00Z" }, NOW)).toBe("On for 14 min.");
     expect(capacityLinks(bare)).toEqual([]);
   });
 
@@ -747,42 +737,44 @@ describe("the compact row on the page (second pass)", () => {
     vi.setSystemTime(NOW);
   });
 
-  it("lays out dot, name, pill, actions and the meta line in one row", async () => {
+  it("lays out kind and state, name, size and price, the line, the bar and the actions in one tile", async () => {
     const { context } = stubContext({ "/v1/ae/fabric": [ok(overview([full()]))] });
     await activateFabric(context);
     await flush();
-    const row = cardOf("aetraining").querySelector(".fabric-row")!;
-    expect([...row.children].map((node) => node.className)).toEqual([
-      "fabric-dot",
-      "fabric-title",
-      "fabric-acts",
-      "fabric-meta",
+    const tile = cardOf("aetraining");
+    expect([...tile.querySelector(".ct-body")!.children].map((node) => node.className)).toEqual([
+      "ct-top",
+      "fabric-name",
+      "ct-size",
+      "ct-line",
       // Up since its wake, toward its sleep (2026-10-20).
       "fabric-upbar",
+      "fabric-acts",
     ]);
     const up = upPercent(full(), NOW);
     expect(up).not.toBeNull();
     // jsdom 31 rounds a serialized percentage, so compare the number, not the string.
-    const width = row.querySelector<HTMLElement>(".fabric-upbar > i")?.style.width ?? "";
+    const width = tile.querySelector<HTMLElement>(".fabric-upbar > i")?.style.width ?? "";
     expect(width.endsWith("%")).toBe(true);
     expect(Number.parseFloat(width)).toBeCloseTo(up!, 3);
-    expect(row.querySelector(".fabric-state")?.textContent).toBe("Active");
-    expect([...row.querySelectorAll(".fabric-meta-item")].map((node) => node.textContent)).toEqual(
-      metaItems(full(), NOW),
-    );
-    // Links, keep awake and off, each a labelled icon button.
-    expect(buttonNames(row.querySelector(".fabric-acts")!)).toEqual([
-      "Links for aetraining",
-      "Keep aetraining awake longer",
+    expect(tile.querySelector(".fabric-state")?.textContent).toBe("On");
+    expect(tile.querySelector(".ct-size")?.textContent).toBe("F4$0.72 an hour");
+    expect(tile.querySelector(".ct-line")?.textContent).toBe(tileLine(full(), NOW));
+    // The region is in the tooltip now.
+    expect(tile.title).toContain("North Central US");
+    // Pause, keep awake and links; the two small ones are labelled icon buttons.
+    expect(buttonNames(tile.querySelector(".fabric-acts")!)).toEqual([
       "Pause aetraining",
+      "Keep aetraining awake longer",
+      "Links for aetraining",
     ]);
-    for (const node of row.querySelectorAll<HTMLButtonElement>(".fabric-acts .btn-icon")) {
+    for (const node of tile.querySelectorAll<HTMLButtonElement>(".fabric-acts .btn-icon")) {
       expect(node.textContent).toBe("");
       expect(node.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
     }
   });
 
-  it("degrades to the first pass's row without the new fields", async () => {
+  it("draws a tile without the new fields", async () => {
     const { context } = stubContext({
       "/v1/ae/fabric": [
         ok(
@@ -795,12 +787,10 @@ describe("the compact row on the page (second pass)", () => {
     });
     await activateFabric(context);
     await flush();
-    // No capacityId: no links; no can_keep_awake: no keep awake; no meta line at all.
+    // No capacityId: no links; no can_keep_awake: no keep awake.
     expect(buttonNames(cardOf("aetraining"))).toEqual(["Pause aetraining"]);
-    expect(cardOf("aetraining").querySelector(".fabric-meta")).toBeNull();
-    expect(cardOf("aeprod").querySelector(".fabric-meta")?.textContent).toBe(
-      "Start bills at least 7 h, about $5",
-    );
+    expect(cardOf("aetraining").querySelector(".ct-size")?.textContent).toBe("No price given");
+    expect(cardOf("aeprod").querySelector(".ct-line")?.textContent).toBe("A start bills at least 7 h.");
     expect(document.body.textContent).not.toContain("undefined");
     expect(document.body.textContent).not.toContain("null");
     expect(document.body.textContent).not.toContain("NaN");
@@ -907,8 +897,8 @@ describe("the compact row on the page (second pass)", () => {
     );
     expect(cardOf("aetraining").querySelector(".fabric-keep")).toBeNull();
     // The answer is the new row: the card says the new sleep time with no read after.
-    expect(cardOf("aetraining").querySelector(".fabric-meta")?.textContent).toContain(
-      `sleeps around ${clockTime(Date.parse(KEPT_SLEEPS))} if idle`,
+    expect(cardOf("aetraining").querySelector(".ct-line")?.textContent).toContain(
+      `Sleeps at ${clockTime(Date.parse(KEPT_SLEEPS))} if idle`,
     );
     expect(request.mock.calls.filter(([call]) => call.path === "/v1/ae/fabric")).toHaveLength(1);
   });
@@ -928,8 +918,8 @@ describe("the compact row on the page (second pass)", () => {
     await flush();
     gate.answer("/v1/ae/fabric/aetraining/keepawake", ok(keptRow()));
     await flush();
-    const sleeps = () => cardOf("aetraining").querySelector(".fabric-meta")?.textContent;
-    const kept = `sleeps around ${clockTime(Date.parse(KEPT_SLEEPS))} if idle`;
+    const sleeps = () => cardOf("aetraining").textContent;
+    const kept = `Sleeps at ${clockTime(Date.parse(KEPT_SLEEPS))} if idle`;
     expect(sleeps()).toContain(kept);
     // The read that was out lands with the row from before the keep awake.
     gate.answer(
@@ -939,7 +929,7 @@ describe("the compact row on the page (second pass)", () => {
     await flush();
     expect(sleeps()).toContain(kept);
     // Its other rows are taken.
-    expect(cardOf("aeprod").querySelector(".fabric-meta")?.textContent).toContain("F8");
+    expect(cardOf("aeprod").querySelector(".ct-size")?.textContent).toContain("F8");
     // One fresh read follows at once, and its row is taken.
     expect(gate.pending("/v1/ae/fabric")).toBe(1);
     gate.answer(
@@ -973,11 +963,11 @@ describe("the compact row on the page (second pass)", () => {
     const rule = css.slice(start, css.indexOf("}", start));
     expect(rule).toContain("position: relative");
     expect(rule).toMatch(/z-index: [1-9]/);
-    // The open menu comes back on the redrawn card, still lifted.
+    // The read brought nothing new: the same tile, its menu still open and lifted.
     window.dispatchEvent(new Event("focus"));
     await flush();
     const again = cardOf("aetraining");
-    expect(again).not.toBe(first);
+    expect(again).toBe(first);
     expect(again.classList.contains("menu-open")).toBe(true);
     expect(buttonNamed(again, "Links for aetraining").getAttribute("aria-expanded")).toBe("true");
     buttonNamed(again, "Links for aetraining").click();
@@ -1095,6 +1085,9 @@ describe("the capacity fleet (2026-10-21)", () => {
     expect(resizeQuestion({ ...row, hourlyUsd: null }, "F2")).toBe(
       "Resize teamlab from F4 to F2? Billing changes at once.",
     );
+    expect(resizeQuestion({ ...row, state: "Paused" }, "F8")).toBe(
+      "Resize teamlab from F4 ($0.72/h) to F8 ($1.44/h)? The new price counts from its next start.",
+    );
     expect(canResize(row)).toBe(true);
     expect(canResize({ ...row, state: "Paused" })).toBe(true);
     expect(canResize({ ...row, state: "Updating" })).toBe(false);
@@ -1122,13 +1115,12 @@ describe("the capacity fleet (2026-10-21)", () => {
     expect(cardOf("salesdemo").querySelector<HTMLSelectElement>("select")?.value).toBe("F8");
     expect(cardOf("teamlab").querySelector<HTMLSelectElement>("select")?.value).toBe("F4");
     // The picker stands in for the SKU; the price and subscription still show.
-    const meta = cardOf("teamlab").querySelector(".fabric-meta")?.textContent ?? "";
-    expect(meta).toContain("$0.72/h");
-    expect(meta).toContain("Placeholder subscription");
-    expect(buttonNames(cardOf("aetraining"))).toEqual(["Links for aetraining", "Start"]);
+    expect(cardOf("teamlab").querySelector(".ct-size")?.textContent).toContain("$0.72 an hour");
+    expect(cardOf("teamlab").title).toContain("Placeholder subscription");
+    expect(buttonNames(cardOf("aetraining"))).toEqual(["Start aetraining", "Links for aetraining"]);
     expect(buttonNames(cardOf("teamlab"))).toEqual([
-      "Links for teamlab",
       "Pause teamlab",
+      "Links for teamlab",
     ]);
     // A capacity with no runbook: no keep awake, no minimum wake bill.
     expect(cardOf("aetraining").textContent).not.toContain("Start bills");
@@ -1286,7 +1278,8 @@ describe("integrations the server says are not configured (2026-11-06)", () => {
     });
     await activateFabric(context);
     await flush();
-    expect(cardIds()).not.toContain("azure");
+    // The Cloud bill band stays for the Databricks credit, without Azure's box.
+    expect(document.querySelector<HTMLElement>(".cb-azure")?.hidden).toBe(true);
     expect(cardIds()).toContain("compute");
     expect(footer()?.hidden).toBe(false);
     expect(footer()?.textContent).toContain("Not set up on this server: Azure spend");
@@ -1329,8 +1322,8 @@ describe("integrations the server says are not configured (2026-11-06)", () => {
     });
     await activateFabric(context);
     await flush();
-    // The footer is on the Cloud tab; a hidden tab holds nothing to focus.
-    document.querySelector<HTMLElement>("#as-tab-cloud")?.click();
+    // The footer is on the Spend tab (Azure spend's area since 2026-12-10); a hidden tab holds nothing to focus.
+    document.querySelector<HTMLElement>("#as-tab-money")?.click();
     const old = footer() as HTMLElement;
     old.tabIndex = -1;
     old.focus();
@@ -1380,7 +1373,10 @@ describe("integrations the server says are not configured (2026-11-06)", () => {
     await flush();
     expect(cardIds()).not.toContain("compute");
     expect(cardIds()).not.toContain("credit");
-    expect(footer()?.textContent).toMatch(/Not set up on this server: Compute, Databricks credit/);
+    // Compute is on the Cloud tab and the credit card on the Spend tab (2026-12-10), so each tab's footer names its own.
+    const said = [...document.querySelectorAll<HTMLElement>(".admin-notset")].map((node) => node.textContent ?? "");
+    expect(said.some((text) => /Not set up on this server: Compute\./.test(text))).toBe(true);
+    expect(said.some((text) => /Not set up on this server: Databricks credit\./.test(text))).toBe(true);
   });
 
   it("draws no group headings and no footer for a box admin's one-card board", async () => {
@@ -1398,5 +1394,183 @@ describe("integrations the server says are not configured (2026-11-06)", () => {
     expect(document.querySelector(".admin-group-h")).toBeNull();
     expect(footer()).toBeNull();
     expect(document.querySelectorAll(".admin-board > .admin-col").length).toBeGreaterThan(0);
+  });
+});
+
+describe("honest after a failed call (review, 2026-12-23)", () => {
+  const PATH = "/v1/ae/fabric";
+  const active = (): FabricCapacity => ({ ...paused(), state: "Active", can_suspend: true, hourlyUsd: 0.72 });
+  const no = (status: number, message: string): Reply => ({ ok: false, status, body: { error: { code: "x", message } } });
+  const press = async (...names: string[]) => {
+    for (const name of names) {
+      buttonNamed(cardOf("aetraining"), name).click();
+      await flush();
+    }
+  };
+  const poll = async () => {
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+  };
+  const tile = () => cardOf("aetraining");
+  const word = () => tile().querySelector(".fabric-state")?.textContent;
+  const band = () => document.querySelector('.band[data-band="compute"] .band-st')?.textContent;
+  const starts = () => buttonNames(tile()).filter((name) => name.startsWith("Start"));
+  const links = () => tile().querySelector(".fabric-links");
+
+  async function page(replies: Record<string, Reply[]>) {
+    const stub = stubContext(replies);
+    await activateFabric(stub.context);
+    await flush();
+    return stub;
+  }
+
+  it("offers Start again only after a new read shows the machine still off", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await page({
+      [PATH]: [ok(overview([paused()])), no(502, "down"), ok(overview([paused()]))],
+      [`${PATH}/aetraining/wake`]: [no(504, "it may still be under way.")],
+    });
+    // The read the failed start asks for itself is 15 s away; these two are by focus.
+    await press("Start aetraining", "Start now");
+    expect([word(), starts()]).toEqual(["Start not confirmed", []]);
+    expect(band()).toBe("1 start not confirmed, Databricks not read");
+    await poll();
+    expect(starts()).toEqual([]);
+    now += 61_000;
+    await poll();
+    expect([word(), starts()]).toEqual(["Off", ["Start aetraining"]]);
+    expect(tile().querySelector(".notice-error")?.textContent).toBe("Start not confirmed: it may still be under way.");
+  });
+
+  it("says Did not start when the server said no, and keeps the Fabric link beside Azure's", async () => {
+    await page({
+      [PATH]: [ok(overview([{ ...paused(), capacityId: "/subscriptions/x/c" }]))],
+      [`${PATH}/aetraining/wake`]: [no(403, "refused.")],
+    });
+    await press("Start aetraining", "Start now");
+    expect([word(), starts()]).toEqual(["Did not start", ["Start aetraining"]]);
+    expect(buttonNames(tile())).toContain("Open in Azure");
+    expect(links()).not.toBeNull();
+    expect(tile().textContent).toContain("Open in Fabric");
+  });
+
+  it("keeps the running cost under a failed pause, and drops the error once a read shows it paused", async () => {
+    await page({
+      [PATH]: [ok(overview([active()])), ok(overview([active()])), ok(overview([paused()]))],
+      [`${PATH}/aetraining/suspend`]: [no(502, "no answer.")],
+    });
+    await press("Pause aetraining", "Pause");
+    const said = () => [tile().querySelector(".notice-error")?.textContent ?? null, !!tile().querySelector(".ct-line")];
+    expect(said()).toEqual(["Pause failed: no answer.", true]);
+    await poll();
+    expect(said()).toEqual(["Pause failed: no answer.", true]);
+    await poll();
+    expect(said()).toEqual([null, true]);
+  });
+
+  it("reads a kept row as old: was on, no green, no price in the sum", async () => {
+    await page({ [PATH]: [ok(overview([{ ...active(), error: "the probe failed" }]))] });
+    expect(word()).toBe("Was on");
+    expect(tile().classList.contains("is-old")).toBe(true);
+    expect(tile().querySelector(".fabric-upbar")).toBeNull();
+    expect(band()).toBe("Databricks not read, 1 was on");
+  });
+
+  it("lets a failed read win over an earlier not set up", async () => {
+    await page({ [PATH]: [ok({ configured: false, capacities: [] }), no(502, "down")] });
+    await poll();
+    expect(band()).toMatch(/^Could not be read/);
+  });
+
+  it("keeps every notice above the tiles", async () => {
+    await page({ [PATH]: [ok(overview([paused()]))] });
+    const body = document.querySelector('.band[data-band="compute"] .admin-fabric')!;
+    expect([...body.children].map((node) => node.className)).toEqual([
+      "page-status",
+      "page-status",
+      "page-status dbx-status",
+      "cards fabric-list",
+    ]);
+  });
+});
+
+describe("honest after a failed call, last round (2026-12-23)", () => {
+  const poll = async () => {
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+  };
+  const card = () => cardOf("aetraining");
+  const sentence = () => card().querySelector(".notice-error")?.textContent ?? null;
+  const dropped: Reply = { ok: false, status: 504, body: { error: { code: "x", message: "slow." } } };
+
+  it("drops a failed keep awake only when held for the hours asked, never for a later sleep time", async () => {
+    const active = (extra: Partial<FabricCapacity> = {}) =>
+      ok(
+        overview([
+          {
+            ...paused(),
+            state: "Active",
+            can_keep_awake: true,
+            sleepsAt: null,
+            keepAwakeOptions: [{ hours: 2, sleepsAt: new Date(Date.now() + 9_000_000).toISOString(), addsTime: true }],
+            ...extra,
+          },
+        ]),
+      );
+    const later = new Date(Date.now() + 36_000_000).toISOString();
+    const { context } = stubContext({
+      "/v1/ae/fabric": [
+        active(),
+        active({ sleepsAt: later, keepAwakeUntil: new Date(Date.now() + 600_000).toISOString() }),
+        active({ keepAwakeUntil: new Date(Date.now() + 7_300_000).toISOString() }),
+      ],
+      "/v1/ae/fabric/aetraining/keepawake": [dropped],
+    });
+    await activateFabric(context);
+    await flush();
+    buttonNamed(card(), "Keep aetraining awake longer").click();
+    await flush();
+    buttonNamed(card(), "Keep awake").click();
+    await flush();
+    await poll();
+    expect(sentence()).toBe("Keep awake failed: slow.");
+    await poll();
+    expect(sentence()).toBeNull();
+  });
+
+  it("says Off and offers Start again only after a read begun a minute past a dropped start", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const off = () => ok(overview([paused()]));
+    const { context } = stubContext({
+      "/v1/ae/fabric": [off(), off(), off()],
+      "/v1/ae/fabric/aetraining/wake": [dropped],
+    });
+    await activateFabric(context);
+    await flush();
+    buttonNamed(card(), "Start aetraining").click();
+    await flush();
+    buttonNamed(card(), "Start now").click();
+    await flush();
+    const word = () => card().querySelector(".fabric-state")?.textContent;
+    now += 59_000;
+    await poll();
+    expect(word()).toBe("Start not confirmed");
+    expect(buttonNames(card())).not.toContain("Start aetraining");
+    now += 2_000;
+    await poll();
+    expect(word()).toBe("Off");
+    expect(sentence()).toBe("Start not confirmed: slow.");
+    expect(buttonNames(card())).toContain("Start aetraining");
+  });
+
+  it("does not call a kept Active row on, on the Overview tile", () => {
+    const row = { ...paused(), state: "Active", resumedAt: "2026-10-16T00:00:00Z", hourlyUsd: 1, error: "no answer" };
+    const at = Date.parse("2026-10-16T02:00:00Z");
+    const one = fabricTile(overview([row]), null, at);
+    expect(one).toMatchObject({ value: "Was on", note: "aetraining", health: "attention" });
+    const two = fabricTile(overview([row, { ...paused(), name: "b" }]), null, at);
+    expect(two).toMatchObject({ value: "0 of 2 on", health: "attention" });
   });
 });

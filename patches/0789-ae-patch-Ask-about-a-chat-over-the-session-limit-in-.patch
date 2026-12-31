@@ -1,0 +1,1153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:19:47 -0800
+Subject: [PATCH] [ae-patch] Ask about a chat over the session limit in a swap
+ card above the message box, and show resting chats with a moon
+
+The limit's question about a saved first message now sits above the message box: the count from the server, Start it, Not now, and one tile per chat at work with Park it (AeStartCard, lib/aeStartCard.ts). The message box stays open while it waits, and the approval card is left out of the chat and the dock only while the server has the card on. A working chat the server calls resting keeps its sidebar place, greys, and shows a moon (lib/aeResting.ts). Saved bubbles say press Start while the card is on. Three review findings on the saved bubbles: a duplicate's bubble takes no item older than itself, a command alike takes no saved line while the limit's card is open, and receipts about saved messages outlive ordinary ones past the cap.
+---
+ web/src/components/AeStartCard.test.tsx  | 169 ++++++++++++++++++++
+ web/src/components/AeStartCard.tsx       | 187 +++++++++++++++++++++++
+ web/src/components/AeStatusIcon.test.tsx |  26 ++++
+ web/src/components/AeStatusIcon.tsx      |  19 ++-
+ web/src/components/chat/AeHeldNote.tsx   |   6 +-
+ web/src/components/chat/Transcript.tsx   |  13 +-
+ web/src/lib/aeHeldNote.ts                |   6 +
+ web/src/lib/aeResting.ts                 |  30 ++++
+ web/src/lib/aeSlotLimit.test.tsx         |  19 ++-
+ web/src/lib/aeSlotLimit.ts               |  20 ++-
+ web/src/lib/aeSlotsUsed.ts               |   2 +
+ web/src/lib/aeStartCard.ts               | 151 ++++++++++++++++++
+ web/src/pages/ChatPage.tsx               |  16 +-
+ web/src/shell/Sidebar.tsx                |   5 +-
+ web/src/store/aeHeldBubbles.test.tsx     |  74 ++++++++-
+ web/src/store/aeHeldBubbles.ts           |  50 ++++--
+ 16 files changed, 765 insertions(+), 28 deletions(-)
+ create mode 100644 web/src/components/AeStartCard.test.tsx
+ create mode 100644 web/src/components/AeStartCard.tsx
+ create mode 100644 web/src/lib/aeResting.ts
+ create mode 100644 web/src/lib/aeStartCard.ts
+
+diff --git a/web/src/components/AeStartCard.test.tsx b/web/src/components/AeStartCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2721104ced2b78702068adc4ddeecdc8a5cbef8b
+--- /dev/null
++++ b/web/src/components/AeStartCard.test.tsx
+@@ -0,0 +1,169 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AeStartCard } from "@/components/AeStartCard";
++import type { AnyBlock } from "@/lib/blocks";
++import {
++  aeHoldIdOf,
++  aePendingHoldCard,
++  aeSetStartCardOn,
++  aeStartQuestion,
++  aeSwapOwns,
++} from "@/lib/aeStartCard";
++import { useChatStore } from "@/store/chatStore";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: fetchMock,
++}));
++
++const SID = "conv_a";
++const blank = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: "card" };
++const card = (id = "elicit_hold_h1", status: "pending" | "responded" = "pending"): AnyBlock =>
++  ({
++    type: "elicitation",
++    ctx: blank,
++    elicitationId: id,
++    message: "",
++    phase: "input",
++    policyName: "ae_slot_cap",
++    contentPreview: "",
++    requestedSchema: {},
++    status,
++  }) as AnyBlock;
++
++const facts = {
++  on: true,
++  limit: 4,
++  used: 4,
++  others: 0,
++  chats: [
++    { id: "c1", title: "Drizzle List Ctd.", why: "answering now" },
++    { id: "c2", title: "StreamYard Asset Pack", why: "a job is running" },
++  ],
++};
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++const posts = () =>
++  fetchMock.mock.calls
++    .filter(([, init]) => init?.method === "POST")
++    .map(([url, init]) => [url, JSON.parse(init.body)]);
++
++const draw = () =>
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <AeStartCard sessionId={SID} />
++    </QueryClientProvider>,
++  );
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++    Promise.resolve(init?.method === "POST" ? json({ ok: true }) : json(facts)),
++  );
++  aeSetStartCardOn(null);
++  useChatStore.setState({ conversationId: SID, blocks: [card()] });
++});
++afterEach(() => {
++  cleanup();
++  useChatStore.setState({ conversationId: null, blocks: [] });
++});
++
++describe("the words", () => {
++  it("asks with the server's count", () => {
++    expect(aeStartQuestion(4)).toBe("4 chats are at work. Start this one as the 5th?");
++    expect(aeStartQuestion(1)).toBe("1 chat is at work. Start this one as the 2nd?");
++    expect(aeStartQuestion(2)).toBe("2 chats are at work. Start this one as the 3rd?");
++    expect(aeStartQuestion(10)).toBe("10 chats are at work. Start this one as the 11th?");
++    expect(aeStartQuestion(20)).toBe("20 chats are at work. Start this one as the 21st?");
++  });
++
++  it("knows a limit card and owns it only while the server has the card on", () => {
++    expect(aeHoldIdOf("elicit_hold_h1")).toBe("h1");
++    expect(aeHoldIdOf("elicit_other")).toBeNull();
++    expect(aePendingHoldCard([card("elicit_hold_h1", "responded")], SID)).toBeNull();
++    expect(aePendingHoldCard([card()], SID)).toBe("elicit_hold_h1");
++    expect(aeSwapOwns("elicit_hold_h1", null)).toBe(false);
++    expect(aeSwapOwns("elicit_hold_h1", false)).toBe(false);
++    expect(aeSwapOwns("elicit_hold_h1", true)).toBe(true);
++    expect(aeSwapOwns("elicit_other", true)).toBe(false);
++  });
++});
++
++describe("AeStartCard", () => {
++  it("shows the question, the buttons and one tile per chat at work", async () => {
++    draw();
++    expect(await screen.findByText("4 chats are at work. Start this one as the 5th?")).toBeTruthy();
++    expect(screen.getByText("Ready to start")).toBeTruthy();
++    expect(screen.getByRole("button", { name: "Start it" })).toBeTruthy();
++    expect(screen.getByRole("button", { name: "Not now" })).toBeTruthy();
++    expect(screen.getByText("Not now puts your words back in the box")).toBeTruthy();
++    expect(screen.getAllByTestId("ae-start-tile")).toHaveLength(2);
++    expect(screen.getByText("a job is running")).toBeTruthy();
++    const url = String(fetchMock.mock.calls[0]![0]);
++    expect(url).toBe(`/v1/ae/start-card?session_id=${SID}`);
++  });
++
++  it("Start it, Not now and Park it each post one answer", async () => {
++    for (const [name, body] of [
++      ["Start it", { answer: "start" }],
++      ["Not now", { answer: "not_now" }],
++      ["Park StreamYard Asset Pack and start this chat", { answer: "park", park_id: "c2" }],
++    ] as const) {
++      fetchMock.mockClear();
++      const view = draw();
++      // oxlint-disable-next-line no-await-in-loop -- one after the other
++      const button = await screen.findByRole("button", { name });
++      fireEvent.click(button);
++      fireEvent.click(button);
++      // oxlint-disable-next-line no-await-in-loop -- one after the other
++      await waitFor(() => expect(posts()).toEqual([["/v1/ae/held/h1/start", body]]));
++      view.unmount();
++    }
++  });
++
++  it("a press already answered elsewhere is no error", async () => {
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(init?.method === "POST" ? json({}, 409) : json(facts)),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: "Start it" }));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    expect(screen.queryByRole("alert")).toBeNull();
++  });
++
++  it("says what failed and lets the person press again", async () => {
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST"
++          ? json({ error: { message: "Not parked: the server answered 500. Try again." } }, 502)
++          : json(facts),
++      ),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: /Park Drizzle/ }));
++    expect((await screen.findByRole("alert")).textContent).toContain("Not parked");
++    expect(screen.getByRole("button", { name: "Start it" })).not.toHaveProperty("disabled", true);
++  });
++
++  it("stays away, and leaves the approval card, when the server has it off", async () => {
++    fetchMock.mockImplementation(() => Promise.resolve(json({ on: false })));
++    draw();
++    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
++    await act(async () => {
++      await new Promise<void>((resolve) => {
++        setTimeout(resolve, 0);
++      });
++    });
++    expect(screen.queryByTestId("ae-start-card")).toBeNull();
++    expect(aeSwapOwns("elicit_hold_h1")).toBe(false);
++  });
++
++  it("is not shown without an open limit card", () => {
++    useChatStore.setState({ blocks: [card("elicit_hold_h1", "responded")] });
++    draw();
++    expect(screen.queryByTestId("ae-start-card")).toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/components/AeStartCard.tsx b/web/src/components/AeStartCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4632d7059c5fcc5799f260b5d8471a2fffd5b6ec
+--- /dev/null
++++ b/web/src/components/AeStartCard.tsx
+@@ -0,0 +1,187 @@
++// The swap card above the message box (omnigent-ae, 2026-12-18, session limit step 6, the look
++// the owner voted for): how many chats are at work, Start it or Not now, and one tile per chat at
++// work with Park it. The held message waits in the chat as a bubble meanwhile, and the box stays
++// open, so more lines join it. `AeStartCardView` draws it from plain props, so a start card in a
++// starter chat (step 7) can reuse it.
++
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { CheckIcon, CirclePlayIcon } from "lucide-react";
++import { useEffect, useState } from "react";
++import { Button } from "@/components/ui/button";
++import {
++  AE_START_CARD_QUERY_ROOT,
++  type AeStartAnswer,
++  type AeStartChat,
++  aeFetchStartFacts,
++  aeHoldIdOf,
++  aePendingHoldCard,
++  aePressStart,
++  aeSetStartCardOn,
++  aeStartQuestion,
++} from "@/lib/aeStartCard";
++import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
++import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
++
++/** 36 px high on a desktop, 44 px to tap on a phone. */
++const BTN = "h-9 px-3.5 text-[15px] font-normal max-md:h-11 max-md:flex-1";
++const OUTLINE = "bg-card dark:border-border-strong/50 dark:bg-card";
++
++export const AE_START_EYEBROW = "Ready to start";
++export const AE_START_HINT = "Not now puts your words back in the box";
++export const AE_START_PARK_LEAD = "Or park one and start this in its place:";
++
++export interface AeStartCardViewProps {
++  question: string;
++  chats: readonly AeStartChat[];
++  busy?: boolean;
++  error?: string | null;
++  onStart: () => void;
++  onNotNow: () => void;
++  onPark: (chatId: string) => void;
++}
++
++export function AeStartCardView({
++  question,
++  chats,
++  busy = false,
++  error = null,
++  onStart,
++  onNotNow,
++  onPark,
++}: AeStartCardViewProps) {
++  return (
++    <section
++      aria-label="Ready to start"
++      data-testid="ae-start-card"
++      className="mx-3 overflow-hidden rounded-t-2xl border border-b-0 border-border bg-card shadow-[0_-4px_16px_#0000000d]"
++    >
++      <div className="flex max-h-[60dvh] flex-col gap-3 overflow-y-auto border-t-2 border-brand-accent bg-brand-accent/8 px-3.5 pt-3.5 pb-4 md:px-4 [scrollbar-width:thin]">
++        <p className="flex items-center gap-2 text-[13px] leading-5 tracking-[.08em] text-brand-accent uppercase">
++          <CirclePlayIcon aria-hidden className="size-[18px] shrink-0" />
++          {AE_START_EYEBROW}
++        </p>
++        <h4 className="text-[17px] leading-6 font-semibold text-foreground">{question}</h4>
++        <div className="flex flex-wrap items-center gap-2">
++          <Button type="button" className={BTN} disabled={busy} onClick={onStart}>
++            <CheckIcon aria-hidden />
++            Start it
++          </Button>
++          <Button
++            type="button"
++            variant="outline"
++            className={cn(BTN, OUTLINE)}
++            disabled={busy}
++            onClick={onNotNow}
++          >
++            Not now
++          </Button>
++          <span className="text-[15px] text-muted-foreground max-md:basis-full md:ml-auto">
++            {AE_START_HINT}
++          </span>
++        </div>
++        {chats.length > 0 && (
++          <>
++            <p className="text-[15px] text-muted-foreground">{AE_START_PARK_LEAD}</p>
++            <ul className="grid gap-2.5 md:grid-cols-2">
++              {chats.map((chat) => (
++                <li
++                  key={chat.id}
++                  data-testid="ae-start-tile"
++                  className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-card py-2 pr-2 pl-3"
++                >
++                  <div className="min-w-0 flex-1">
++                    <span className="block truncate text-[15px] leading-6" title={chat.title}>
++                      {chat.title}
++                    </span>
++                    <span className="block truncate text-[14px] leading-5 text-muted-foreground">
++                      {chat.why}
++                    </span>
++                  </div>
++                  <Button
++                    type="button"
++                    variant="outline"
++                    className={cn("h-9 shrink-0 px-3 text-[15px] font-normal md:h-8", OUTLINE)}
++                    disabled={busy}
++                    aria-label={`Park ${chat.title} and start this chat`}
++                    onClick={() => onPark(chat.id)}
++                  >
++                    Park it
++                  </Button>
++                </li>
++              ))}
++            </ul>
++          </>
++        )}
++        {error && (
++          <p role="alert" className="text-sm text-destructive">
++            {error}
++          </p>
++        )}
++      </div>
++    </section>
++  );
++}
++
++/** The card for this chat's open limit card, while the server has the swap card on. */
++export function AeStartCard({ sessionId }: { sessionId: string | null | undefined }) {
++  const card = useChatStore((s) =>
++    sessionId && s.conversationId === sessionId ? aePendingHoldCard(s.blocks, sessionId) : null,
++  );
++  // Nothing is asked of the server, and no query hook runs, without an open limit card.
++  if (!sessionId || card === null) return null;
++  return <Asked key={card} sessionId={sessionId} card={card} />;
++}
++
++function Asked({ sessionId, card }: { sessionId: string; card: string }) {
++  const query = useQuery({
++    queryKey: [AE_START_CARD_QUERY_ROOT, sessionId, card],
++    queryFn: () => aeFetchStartFacts(sessionId),
++    retry: 1,
++    // The count moves while the card waits: a chat may rest, wake or be parked elsewhere.
++    refetchInterval: 30_000,
++  });
++  // Off on the server, or no answer: the approval card in the chat takes the question.
++  const on = query.isError ? false : query.data === undefined ? null : query.data !== null;
++  useEffect(() => {
++    if (on !== null) aeSetStartCardOn(on);
++  }, [on]);
++  if (!query.data) return null;
++  return <Pressable card={card} facts={query.data} />;
++}
++
++function Pressable({
++  card,
++  facts,
++}: {
++  card: string;
++  facts: NonNullable<Awaited<ReturnType<typeof aeFetchStartFacts>>>;
++}) {
++  const queryClient = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const holdId = aeHoldIdOf(card)!;
++  const press = async (answer: AeStartAnswer, parkId?: string) => {
++    if (busy) return;
++    setBusy(true);
++    setError(null);
++    try {
++      await aePressStart(holdId, answer, parkId);
++      if (parkId) overlayAeStatusIntoCaches(queryClient, parkId, "parked");
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not reach the server. Try again.");
++      setBusy(false);
++    }
++  };
++  return (
++    <AeStartCardView
++      question={aeStartQuestion(facts.used)}
++      chats={facts.chats}
++      busy={busy}
++      error={error}
++      onStart={() => void press("start")}
++      onNotNow={() => void press("not_now")}
++      onPark={(id) => void press("park", id)}
++    />
++  );
++}
+diff --git a/web/src/components/AeStatusIcon.test.tsx b/web/src/components/AeStatusIcon.test.tsx
+index f0c1f6a4737d0a888a5169992fa3dd2cdd6ef2b2..66fd375e165bcc9bc24369a443cbdbbf22a677e8 100644
+--- a/web/src/components/AeStatusIcon.test.tsx
++++ b/web/src/components/AeStatusIcon.test.tsx
+@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { AE_STATUS_VALUES } from "@/lib/aeLabels";
+ import { AeConversationStatusIcon, AeStatusIcon, AE_STATUS_WORDS } from "./AeStatusIcon";
++import { aeSetRestingIds } from "@/lib/aeResting";
+ 
+ afterEach(cleanup);
+ 
+@@ -51,3 +52,28 @@ describe("AeConversationStatusIcon", () => {
+     expect(screen.getByRole("img", { name: "Blocked" })).toHaveAttribute("data-status", "blocked");
+   });
+ });
++
++describe("a resting chat", () => {
++  afterEach(() => aeSetRestingIds([]));
++
++  it("shows a muted moon in place of the working icon", () => {
++    renderIcon(<AeStatusIcon status="working" resting />);
++    const icon = screen.getByRole("img", { name: "Resting" });
++    expect(icon).toHaveAttribute("data-ae-resting");
++    expect(icon.className).toContain("text-muted-foreground");
++  });
++
++  it("is a working chat the server called resting, and only that", () => {
++    aeSetRestingIds(["conv_a", "conv_b"]);
++    const working = { labels: { "ae.status": "working" } };
++    renderIcon(<AeConversationStatusIcon conversation={{ id: "conv_a", ...working }} />);
++    expect(screen.getByRole("img", { name: "Resting" })).toBeTruthy();
++    cleanup();
++    renderIcon(<AeConversationStatusIcon conversation={{ id: "conv_c", ...working }} />);
++    expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
++    cleanup();
++    const parked = { id: "conv_b", labels: { "ae.status": "parked" } };
++    renderIcon(<AeConversationStatusIcon conversation={parked} />);
++    expect(screen.getByRole("img", { name: "Parked" })).toBeTruthy();
++  });
++});
+diff --git a/web/src/components/AeStatusIcon.tsx b/web/src/components/AeStatusIcon.tsx
+index d898eca3feb0fdd2516fd996afe478db2d7a9e3e..76bae5b48ad3289f68cb880c90d11001a19b3514 100644
+--- a/web/src/components/AeStatusIcon.tsx
++++ b/web/src/components/AeStatusIcon.tsx
+@@ -10,10 +10,12 @@ import {
+   CirclePlayIcon,
+   CircleParkingIcon,
+   type LucideIcon,
++  MoonIcon,
+ } from "lucide-react";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { type AeStatus, aeDisplayStatus } from "@/lib/aeLabels";
++import { useAeResting } from "@/lib/aeResting";
+ import { cn } from "@/lib/utils";
+ 
+ export const AE_STATUS_ICONS: Record<AeStatus, LucideIcon> = {
+@@ -45,23 +47,27 @@ const TONES: Record<AeStatus, string> = {
+ 
+ export interface AeStatusIconProps {
+   status: AeStatus;
++  /** A working chat where nothing has moved for a while: a moon, muted (`lib/aeResting.ts`). */
++  resting?: boolean;
+   className?: string;
+ }
+ 
+-export function AeStatusIcon({ status, className }: AeStatusIconProps) {
+-  const Icon = AE_STATUS_ICONS[status];
+-  const word = AE_STATUS_WORDS[status];
++export function AeStatusIcon({ status, resting = false, className }: AeStatusIconProps) {
++  const moon = resting && status === "working";
++  const Icon = moon ? MoonIcon : AE_STATUS_ICONS[status];
++  const word = moon ? "Resting" : AE_STATUS_WORDS[status];
+   return (
+     <Tooltip>
+       <TooltipTrigger asChild>
+         <span
+           data-testid="ae-status-icon"
+           data-status={status}
++          data-ae-resting={moon ? "" : undefined}
+           role="img"
+           aria-label={word}
+           className={cn(
+             "inline-flex shrink-0 items-center justify-center",
+-            TONES[status],
++            moon ? "text-muted-foreground" : TONES[status],
+             className,
+           )}
+         >
+@@ -82,10 +88,11 @@ export function AeConversationStatusIcon({
+   conversation,
+   className,
+ }: {
+-  conversation: Pick<Conversation, "labels" | "pending_elicitations_count">;
++  conversation: Pick<Conversation, "labels" | "pending_elicitations_count"> & { id?: string };
+   className?: string;
+ }) {
+   const status = aeDisplayStatus(conversation);
++  const resting = useAeResting(conversation.id);
+   if (status === null) return null;
+-  return <AeStatusIcon status={status} className={className} />;
++  return <AeStatusIcon status={status} resting={resting} className={className} />;
+ }
+diff --git a/web/src/components/chat/AeHeldNote.tsx b/web/src/components/chat/AeHeldNote.tsx
+index b90eb12cd10aa53b02893e3d97bb0171d93357a5..fa381b9fa733bfc1a1bd3ef9f3ec5a8656881491 100644
+--- a/web/src/components/chat/AeHeldNote.tsx
++++ b/web/src/components/chat/AeHeldNote.tsx
+@@ -1,16 +1,18 @@
+ // The line under a message the server saved (omnigent-ae, 2026-12-17). It stands where the
+ // bubble's time and buttons go, at the same height, so nothing moves when the message goes in.
+ import { CheckIcon } from "lucide-react";
+-import { AE_HELD_NOTE, type AeHeldState } from "@/lib/aeHeldNote";
++import { AE_HELD_NOTE, AE_HELD_NOTE_START, type AeHeldState } from "@/lib/aeHeldNote";
++import { useAeStartCardOn } from "@/lib/aeStartCard";
+ 
+ export function AeHeldNote({ state }: { state: AeHeldState }) {
++  const swap = useAeStartCardOn() === true;
+   return (
+     <p
+       className="flex items-center justify-end gap-1.5 py-1 text-right text-[12.5px] leading-4 text-[color-mix(in_oklch,var(--brand-accent)_85%,black)] dark:text-[color-mix(in_oklch,var(--brand-accent)_75%,white)]"
+       data-testid="ae-held-note"
+     >
+       <CheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
+-      {AE_HELD_NOTE[state]}
++      {swap && state === "held" ? AE_HELD_NOTE_START : AE_HELD_NOTE[state]}
+     </p>
+   );
+ }
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index a1789fa0b083643a4562a190f22a1a9d78fd6906..79dea1540baf51a4f77c8b2268c7248037c265f2 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -66,6 +66,7 @@ import {
+ import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
+ import { useAePublishDockQuestions } from "@/hooks/useAeActionDockItems";
+ import { aeWithoutFamilyPrompts } from "@/lib/aeFamilyPrompts";
++import { useAeSwapOwns } from "@/lib/aeStartCard";
+ 
+ export interface TranscriptProps {
+   hostId: string | null | undefined;
+@@ -177,7 +178,13 @@ function TranscriptImpl({
+     sessionStatus,
+   ]);
+ 
+-  const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
++  // A limit card the swap card above the box answers is not shown twice (omnigent-ae).
++  const swapOwns = useAeSwapOwns();
++  const allPending = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
++  const pendingElicitations = useMemo(
++    () => allPending.filter((item) => !swapOwns(item.elicitationId)),
++    [allPending, swapOwns],
++  );
+   // A reply still on its way retires the question too; one the server saved is not on its way.
+   const replyOnItsWay = aeReplyOnItsWay(pendingUserMessages);
+   const codexQuestions = useMemo(
+@@ -186,8 +193,8 @@ function TranscriptImpl({
+   );
+   useAePublishDockQuestions(conversationId, pendingElicitations, codexQuestions);
+   const streamBubbles = useMemo(
+-    () => (pendingElicitations.length === 0 ? bubbles : stripPendingElicitations(bubbles)),
+-    [bubbles, pendingElicitations.length],
++    () => (allPending.length === 0 ? bubbles : stripPendingElicitations(bubbles)),
++    [bubbles, allPending.length],
+   );
+   const committedUserIds = useMemo(() => {
+     const ids = new Set<string>();
+diff --git a/web/src/lib/aeHeldNote.ts b/web/src/lib/aeHeldNote.ts
+index 1b4a5f9090ec34f9aac8fc675d50b2d768c6d167..e0c35c257685819e3c6c8a5814830cf7d45f262f 100644
+--- a/web/src/lib/aeHeldNote.ts
++++ b/web/src/lib/aeHeldNote.ts
+@@ -10,4 +10,10 @@ export const AE_HELD_NOTE = {
+   releasing: "Going in now.",
+ } as const;
+ 
++/**
++ * The line while the swap card above the box asks instead (2026-12-18). Its button says
++ * "Start it"; the line says "press Start", as the voted picture has it.
++ */
++export const AE_HELD_NOTE_START = "Saved. Goes in when you press Start.";
++
+ export type AeHeldState = keyof typeof AE_HELD_NOTE;
+diff --git a/web/src/lib/aeResting.ts b/web/src/lib/aeResting.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8873f6740e6ea031908af26d7863345824435a69
+--- /dev/null
++++ b/web/src/lib/aeResting.ts
+@@ -0,0 +1,30 @@
++// Resting chats in the sidebar (omnigent-ae, 2026-12-18, session limit step 6): a working chat
++// where nothing has moved for a while keeps its place, its row turns grey and its status icon
++// becomes a moon. The ids come from `GET /v1/ae/capacity` (`useAeServerSlots` keeps them fresh),
++// so the sidebar and the limit read one count. Off on the server (`AE_RESTING_MOON=0`): none.
++// A plain store, not a query, so a status icon needs no query client to read it.
++
++import { useSyncExternalStore } from "react";
++
++let resting: ReadonlySet<string> = new Set();
++const listeners = new Set<() => void>();
++
++/** Keeps the server's last answer; a change wakes the rows that read it. */
++export function aeSetRestingIds(ids: readonly string[]): void {
++  const next = new Set(ids);
++  if (next.size === resting.size && [...next].every((id) => resting.has(id))) return;
++  resting = next;
++  for (const listener of listeners) listener();
++}
++
++const subscribe = (listener: () => void) => {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++};
++const read = () => resting;
++
++/** Whether the server called this chat resting in its last answer. */
++export function useAeResting(id: string | undefined): boolean {
++  const ids = useSyncExternalStore(subscribe, read, read);
++  return id !== undefined && ids.has(id);
++}
+diff --git a/web/src/lib/aeSlotLimit.test.tsx b/web/src/lib/aeSlotLimit.test.tsx
+index 6367320271a6519bd37897a56c6f8addb3e99095..8f62c3361e6df54fc664912630bcf8fde29ebe27 100644
+--- a/web/src/lib/aeSlotLimit.test.tsx
++++ b/web/src/lib/aeSlotLimit.test.tsx
+@@ -11,6 +11,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+ 
+ import {
+   AE_SLOT_LIMIT_QUERY_KEY,
++  aeRestingIdsOf,
+   fetchAeSlotLimit,
+   fetchAeSlotRules,
+   parseAeSlotLimit,
+@@ -129,10 +130,10 @@ describe("useAeSlotLimit", () => {
+     mocks.fetch.mockResolvedValueOnce(json(200, { limit: 6, helpers_count: true }));
+     await refreshAeSlotLimit(qc);
+     const fresh = await fetchAeSlotRules();
+-    expect(fresh).toEqual({ limit: 6, helpersCount: true, slotsUsed: null });
++    expect(fresh).toEqual({ limit: 6, helpersCount: true, slotsUsed: null, restingIds: [] });
+     expect(mocks.fetch.mock.calls.length).toBeGreaterThanOrEqual(2);
+     finishOld(json(200, { limit: 3, helpers_count: false }));
+-    await expect(old).resolves.toEqual({ limit: 3, helpersCount: false, slotsUsed: null });
++    await expect(old).resolves.toEqual({ limit: 3, helpersCount: false, slotsUsed: null, restingIds: [] });
+   });
+ 
+   it("stays on three when the route cannot answer", async () => {
+@@ -144,3 +145,17 @@ describe("useAeSlotLimit", () => {
+     expect(screen.getByTestId("limit")).toHaveTextContent("3");
+   });
+ });
++
++describe("aeRestingIdsOf", () => {
++  const by_status = { resting: [{ id: "a" }, { id: 4 }, null, { id: "b" }] };
++
++  it("reads the resting rows' ids of a capacity answer", () => {
++    expect(aeRestingIdsOf({ moon: true, by_status })).toEqual(["a", "b"]);
++  });
++
++  it("is none when the server has the moon off, or an older server says nothing", () => {
++    expect(aeRestingIdsOf({ moon: false, by_status })).toEqual([]);
++    expect(aeRestingIdsOf({ by_status })).toEqual([]);
++    expect(aeRestingIdsOf({ moon: true })).toEqual([]);
++  });
++});
+diff --git a/web/src/lib/aeSlotLimit.ts b/web/src/lib/aeSlotLimit.ts
+index 507794f3583f9518262f6e5fe4ac876b0e1f828c..b8d15a5282328681aa27857cb478084d8286d192 100644
+--- a/web/src/lib/aeSlotLimit.ts
++++ b/web/src/lib/aeSlotLimit.ts
+@@ -32,6 +32,17 @@ export interface AeSlotRules {
+   helpersCount: boolean;
+   /** `slots_used`, or `null` when the answer carried none. */
+   slotsUsed: number | null;
++  /** The caller's resting chats (still working, nothing moved), when the server draws the moon. */
++  restingIds: string[];
++}
++
++/** The resting rows' ids of a capacity answer; none when its `moon` switch is off. */
++export function aeRestingIdsOf(answer: { moon?: unknown; by_status?: { resting?: unknown } }) {
++  const rows = answer.by_status?.resting;
++  if (answer.moon !== true || !Array.isArray(rows)) return [];
++  return rows.flatMap((row: { id?: unknown } | null) =>
++    typeof row?.id === "string" ? [row.id] : [],
++  );
+ }
+ 
+ let inFlightRules: Promise<AeSlotRules> | null = null;
+@@ -50,12 +61,19 @@ export function fetchAeSlotRules(): Promise<AeSlotRules> {
+       limit?: unknown;
+       helpers_count?: unknown;
+       slots_used?: unknown;
++      moon?: unknown;
++      by_status?: { resting?: unknown };
+     };
+     const limit = parseAeSlotLimit(answer.limit);
+     if (limit === null) throw new Error("GET /v1/ae/capacity carried no slot limit");
+     const used = answer.slots_used;
+     const slotsUsed = typeof used === "number" && Number.isInteger(used) && used >= 0 ? used : null;
+-    return { limit, helpersCount: answer.helpers_count === true, slotsUsed };
++    return {
++      limit,
++      helpersCount: answer.helpers_count === true,
++      slotsUsed,
++      restingIds: aeRestingIdsOf(answer),
++    };
+   })();
+   inFlightRules = request;
+   const clear = () => {
+diff --git a/web/src/lib/aeSlotsUsed.ts b/web/src/lib/aeSlotsUsed.ts
+index 5b866ac34562dcfb4b112e176aa315325b80048e..998f263634c6824704b3cf110d8b195d1c031081 100644
+--- a/web/src/lib/aeSlotsUsed.ts
++++ b/web/src/lib/aeSlotsUsed.ts
+@@ -8,6 +8,7 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
+ import { useEffect, useSyncExternalStore } from "react";
+ import { aeCachedConversationRows } from "@/lib/aeBadgeScope";
+ import { aeStatusOf, isAeSlot } from "@/lib/aeLabels";
++import { aeSetRestingIds } from "@/lib/aeResting";
+ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import {
+@@ -49,6 +50,7 @@ export function useAeServerSlots(): void {
+       const rules = await fetchAeSlotRules();
+       queryClient.setQueryData(AE_SLOT_LIMIT_QUERY_KEY, rules.limit);
+       queryClient.setQueryData(AE_HELPERS_COUNT_QUERY_KEY, rules.helpersCount);
++      aeSetRestingIds(rules.restingIds);
+       if (rules.slotsUsed === null) throw new Error("GET /v1/ae/capacity carried no slot count");
+       return rules.slotsUsed;
+     },
+diff --git a/web/src/lib/aeStartCard.ts b/web/src/lib/aeStartCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e888469707ea4920d1c99b87469809ca31fd6b7
+--- /dev/null
++++ b/web/src/lib/aeStartCard.ts
+@@ -0,0 +1,151 @@
++// The swap card (omnigent-ae, 2026-12-18, session limit step 6): when the session limit asks
++// about a chat's first message, the question sits above the message box with the chats at work
++// and a Park it button on each, in place of the approval card in the chat. The server says what
++// to show (`GET /v1/ae/start-card`) and takes the press once (`POST /v1/ae/held/{id}/start`).
++// Off on the server (`AE_START_CARD=0`), the approval card shows as before.
++
++import { useSyncExternalStore } from "react";
++import { AE_HOLD_CARD_PREFIX } from "@/lib/aeHeldMessages";
++import type { AnyBlock } from "@/lib/blocks";
++import { authenticatedFetch } from "@/lib/identity";
++
++/** One chat at work, as a tile with Park it. */
++export interface AeStartChat {
++  id: string;
++  title: string;
++  /** "answering now", "a job is running", "a helper is at work", "quiet for 48 min". */
++  why: string;
++}
++
++export interface AeStartFacts {
++  limit: number;
++  used: number;
++  /** Chats of other users at work: counted, never named. */
++  others: number;
++  chats: AeStartChat[];
++}
++
++export type AeStartAnswer = "start" | "park" | "not_now";
++
++export const AE_START_CARD_QUERY_ROOT = "ae-start-card";
++
++/** The message box's placeholder while the card waits: a typed line joins the saved message. */
++export const AE_START_PLACEHOLDER = "Add to your message, or start something else";
++
++const SUFFIX: Record<number, string> = { 1: "st", 2: "nd", 3: "rd" };
++
++const ordinal = (n: number): string => {
++  const tens = n % 100;
++  if (tens >= 10 && tens <= 20) return `${n}th`;
++  return `${n}${SUFFIX[n % 10] ?? "th"}`;
++};
++
++/** "4 chats are at work. Start this one as the 5th?", from the server's count. */
++export function aeStartQuestion(used: number): string {
++  const at = used === 1 ? "1 chat is at work." : `${used} chats are at work.`;
++  return `${at} Start this one as the ${ordinal(used + 1)}?`;
++}
++
++/** The hold id of a limit card, or null for any other card. */
++export function aeHoldIdOf(elicitationId: string): string | null {
++  return elicitationId.startsWith(AE_HOLD_CARD_PREFIX)
++    ? elicitationId.slice(AE_HOLD_CARD_PREFIX.length)
++    : null;
++}
++
++/** This chat's open limit card, newest last: the one the swap card answers. */
++export function aePendingHoldCard(
++  blocks: readonly AnyBlock[],
++  conversationId: string | null,
++): string | null {
++  for (let i = blocks.length - 1; i >= 0; i--) {
++    const b = blocks[i];
++    if (
++      b.type === "elicitation" &&
++      b.status === "pending" &&
++      (b.targetSessionId == null || b.targetSessionId === conversationId) &&
++      aeHoldIdOf(b.elicitationId) !== null
++    ) {
++      return b.elicitationId;
++    }
++  }
++  return null;
++}
++
++// Whether the server shows the swap card: null until it answers. Server-wide, so one value.
++let swapOn: boolean | null = null;
++const listeners = new Set<() => void>();
++
++export function aeSetStartCardOn(on: boolean | null): void {
++  if (swapOn === on) return;
++  swapOn = on;
++  for (const listener of listeners) listener();
++}
++
++const subscribe = (listener: () => void) => {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++};
++const read = () => swapOn;
++
++/** Whether a card is the swap card's to show: a limit card while the server has the card on. */
++export function aeSwapOwns(elicitationId: string, on: boolean | null = swapOn): boolean {
++  return on === true && aeHoldIdOf(elicitationId) !== null;
++}
++
++/** Whether the server shows the swap card: `null` until a chat with a limit card asked. */
++export function useAeStartCardOn(): boolean | null {
++  return useSyncExternalStore(subscribe, read, read);
++}
++
++/** `aeSwapOwns` that re-renders when the server's answer arrives. */
++export function useAeSwapOwns(): (elicitationId: string) => boolean {
++  const on = useAeStartCardOn();
++  return on === true ? ownsWhenOn : ownsNothing;
++}
++
++const ownsWhenOn = (elicitationId: string) => aeSwapOwns(elicitationId, true);
++const ownsNothing = () => false;
++
++/** The card's facts; `null` when the server has the card off. Throws when it cannot answer. */
++export async function aeFetchStartFacts(sessionId: string): Promise<AeStartFacts | null> {
++  const res = await authenticatedFetch(
++    `/v1/ae/start-card?session_id=${encodeURIComponent(sessionId)}`,
++    { method: "GET" },
++  );
++  if (!res.ok) throw new Error(`GET /v1/ae/start-card answered ${res.status}`);
++  const body = (await res.json()) as Partial<AeStartFacts> & { on?: unknown };
++  if (body.on !== true) return null;
++  const chats = Array.isArray(body.chats) ? body.chats : [];
++  return {
++    limit: Number(body.limit) || 0,
++    used: Number(body.used) || 0,
++    others: Number(body.others) || 0,
++    chats: chats.filter(
++      (c): c is AeStartChat =>
++        !!c && typeof c.id === "string" && typeof c.title === "string" && typeof c.why === "string",
++    ),
++  };
++}
++
++/**
++ * Posts the press. A 409 means the card was answered already, from here or another device:
++ * nothing more to do, so it resolves. Anything else that failed throws the server's words.
++ */
++export async function aePressStart(
++  holdId: string,
++  answer: AeStartAnswer,
++  parkId?: string,
++): Promise<void> {
++  const res = await authenticatedFetch(`/v1/ae/held/${encodeURIComponent(holdId)}/start`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(parkId ? { answer, park_id: parkId } : { answer }),
++  });
++  if (res.ok || res.status === 409) return;
++  const body = (await res.json().catch(() => null)) as { error?: { message?: unknown } } | null;
++  const message = body?.error?.message;
++  throw new Error(
++    typeof message === "string" ? message : `The server answered ${res.status}. Try again.`,
++  );
++}
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 25651b1b93570b791bdc2dc543a5dc1b93906301..6c5dccf34a3e3ee1406887bf156b27fbd6267497 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -57,6 +57,8 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdow
+ import { useAppName } from "@/lib/branding";
+ import { cn } from "@/lib/utils";
+ import { AeRabbitCard } from "@/components/AeRabbitCard";
++import { AeStartCard } from "@/components/AeStartCard";
++import { AE_START_PLACEHOLDER, aePendingHoldCard, useAeSwapOwns } from "@/lib/aeStartCard";
+ import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
+ import {
+   serverSwitcherHiddenForSurface,
+@@ -2406,12 +2408,19 @@ function ComposerImpl(
+   // lands while the user is typing, silently dropping their keystrokes.
+   // Mirrored sub-agent prompts (targetSessionId set to a child session)
+   // don't gate this session's inbox, so they don't lock it.
++  // The swap card's limit card leaves the box open: a typed line joins the saved message.
++  const swapOwns = useAeSwapOwns();
++  const swapCardUp = useChatStore((s) => {
++    const card = aePendingHoldCard(s.blocks, s.conversationId);
++    return card !== null && swapOwns(card);
++  });
+   const hasPendingElicitation = useChatStore((s) =>
+     s.blocks.some(
+       (b) =>
+         b.type === "elicitation" &&
+         b.status === "pending" &&
+-        (b.targetSessionId == null || b.targetSessionId === s.conversationId),
++        (b.targetSessionId == null || b.targetSessionId === s.conversationId) &&
++        !swapOwns(b.elicitationId),
+     ),
+   );
+ 
+@@ -3739,6 +3748,7 @@ function ComposerImpl(
+             label never peeks a nameless tray. */}
+         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+         <AeRabbitCard sessionId={conversationId} />
++        <AeStartCard sessionId={conversationId} />
+         <ComposerWorkspaceBar
+           data-testid="composer-workspace-controls"
+           className={cn(
+@@ -3844,7 +3854,9 @@ function ComposerImpl(
+                       ? "Waiting for agents…"
+                       : isStreaming
+                         ? "Send a follow-up (queued) — Esc to stop"
+-                        : "Send a message…",
++                        : swapCardUp
++                          ? AE_START_PLACEHOLDER
++                          : "Send a message…",
+           rows: 1,
+           disabled:
+             ((disabled || unreachable) && sendDisabledReason === null) ||
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 929a8cef8b6b2ebabd5ba169fd3db03a5c77ecd1..75361c19abe546e248621c1c1f9a09e05ac59e55 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -5477,8 +5477,9 @@ function ConversationRowImpl({
+       title={isMobile ? (conversation.title ?? conversation.id) : undefined}
+     >
+       {/* Row 1: the session name. Working, needs-approval, unseen, and draft
+-          markers render in the shared trailing indicator slot below. */}
+-      <div className="flex w-full items-center">
++          markers render in the shared trailing indicator slot below. A resting
++          chat's moon greys the row (omnigent-ae). */}
++      <div className="flex w-full items-center has-[[data-ae-resting]]:text-muted-foreground">
+         <AeTree.AeFamilyTreeIndent conversationId={conversation.id} selectionMode={selectionMode} />
+         <AeConversationStatusIcon conversation={conversation} className="mr-1.5" />
+         <AeFamilyDot conversationId={conversation.id} />
+diff --git a/web/src/store/aeHeldBubbles.test.tsx b/web/src/store/aeHeldBubbles.test.tsx
+index 027d3a280e1c585eb71e553f1b8eb855b3001b50..5cd698d3207dfee1cf556a001b63c5f0e6a6e14b 100644
+--- a/web/src/store/aeHeldBubbles.test.tsx
++++ b/web/src/store/aeHeldBubbles.test.tsx
+@@ -17,7 +17,7 @@ import type { AnyBlock, BlockContext, MessageContentBlock } from "@/lib/blocks";
+ import { aeActionInFlight, aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+ import { buildBubbles } from "@/lib/renderItems";
+ import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
+-import { aeAfterRead } from "./aeHeldBubbles";
++import { aeAfterRead, aeAroundCommand, aeNoteReceipt, type AeReceipt } from "./aeHeldBubbles";
+ import {
+   bindConversationForTest,
+   handleSessionEvent,
+@@ -838,3 +838,75 @@ describe("the other ways a message is sent", () => {
+     expect(urls.filter((url) => url.includes("explain"))).toEqual([]);
+   });
+ });
++
++describe("the findings left from the review of the first build", () => {
++  const blank = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: null };
++  const said = (text: string) => [{ type: "input_text", text }] as MessageContentBlock[];
++  const bubble = (n: number, more: Partial<PendingUserMessage> = {}): PendingUserMessage => ({
++    tempId: `pend_${n}`,
++    stableId: String(n).repeat(32),
++    content: said("/tidy the list"),
++    author: "ann",
++    createdAtS: 1_000,
++    aeHeld: { state: "held", lineId: `l${n}`, savedAt: 1_000 },
++    ...more,
++  });
++  const shown = (pending: PendingUserMessage[], blocks: AnyBlock[] = []) => ({
++    blocks,
++    pendingUserMessages: pending,
++    aeReceipts: [] as AeReceipt[],
++    isNativeTerminalSession: true,
++  });
++  const popHead = (s: ReturnType<typeof shown>) => ({
++    pendingUserMessages: s.pendingUserMessages.slice(1),
++  });
++  const card = (state: "pending" | "responded"): AnyBlock =>
++    ({
++      type: "elicitation",
++      ctx: { ...blank, itemId: "card" },
++      elicitationId: "elicit_hold_h1",
++      message: "",
++      phase: "input",
++      policyName: "ae_slot_cap",
++      contentPreview: "",
++      requestedSchema: {},
++      status: state,
++    }) as AnyBlock;
++  const event = { itemId: "item_9", name: "tidy", arguments: "the list" };
++
++  it("a command alike takes no saved line while the limit's card is open", () => {
++    const patch = aeAroundCommand(shown([bubble(1)], [card("pending")]), event, popHead);
++    expect(patch.pendingUserMessages?.map((p) => p.tempId) ?? ["pend_1"]).toEqual(["pend_1"]);
++    expect(patch.aeReceipts).toBeUndefined();
++    // Once the card is answered, the saved line can be the command.
++    const after = aeAroundCommand(shown([bubble(1)], [card("responded")]), event, popHead);
++    expect(after.pendingUserMessages).toEqual([]);
++  });
++
++  it("a duplicate's bubble on a native chat takes no item older than itself", () => {
++    const went = bubble(2, {
++      content: said("yes"),
++      aeHeld: { state: "delivered", lineId: "", savedAt: 0 },
++      createdAtS: 1_005,
++    });
++    const item = (at: number): AnyBlock => ({
++      type: "user_message",
++      ctx: { ...blank, itemId: `item_${at}`, createdAtS: at },
++      content: said("yes"),
++    });
++    const read = { due: new Set<string>(), typing: new Set<string>() };
++    expect(aeAfterRead(shown([went], [item(900)]), read).pendingUserMessages).toHaveLength(1);
++    expect(aeAfterRead(shown([went], [item(1_006)]), read).pendingUserMessages).toEqual([]);
++  });
++
++  it("a receipt about a saved message outlives 256 ordinary ones", () => {
++    let s = shown([bubble(3)]);
++    s = { ...s, aeReceipts: aeNoteReceipt(s, "item_saved", bubble(3).stableId) };
++    s = { ...s, pendingUserMessages: [] };
++    for (let n = 0; n < 300; n += 1) {
++      s = { ...s, aeReceipts: aeNoteReceipt(s, `item_${n}`, `${n}`.padStart(32, "x")) };
++    }
++    expect(s.aeReceipts).toHaveLength(256);
++    expect(s.aeReceipts.find((r) => r.itemId === "item_saved")).toMatchObject({ saved: true });
++  });
++});
+diff --git a/web/src/store/aeHeldBubbles.ts b/web/src/store/aeHeldBubbles.ts
+index cc4bc0dee16d32f785afe8b04ed046d595bd99f8..7197375f7e1316cf7c0fe69ef8cf6efe0aab1b4e 100644
+--- a/web/src/store/aeHeldBubbles.ts
++++ b/web/src/store/aeHeldBubbles.ts
+@@ -7,7 +7,7 @@
+ // Whether one went in is decided by its stable id: a receipt, an item under that id, or the
+ // server's word. Only an item that cannot carry the id (a native chat's, a command's) is matched
+ // by its words, and never for a line the server still lists.
+-import { aeHeldText, type AeHold } from "@/lib/aeHeldMessages";
++import { AE_HOLD_CARD_PREFIX, aeHeldText, type AeHold } from "@/lib/aeHeldMessages";
+ import type { AeHeldState } from "@/lib/aeHeldNote";
+ import type { AnyBlock, MessageContentBlock } from "@/lib/blocks";
+ import type { PostEventResponse } from "@/lib/sessionsApi";
+@@ -30,6 +30,8 @@ export interface AeReceipt {
+   early?: true;
+   /** Matched by words alone, which proves nothing about a line the server still lists. */
+   words?: true;
++  /** About a message the server saved: kept past the cap while others can go (see `note`). */
++  saved?: true;
+ }
+ 
+ /** What one look at the server says, beside what the page showed as saved when it asked. */
+@@ -81,7 +83,8 @@ const isCommand = (p: PendingUserMessage, name: string, args: string): boolean =
+ 
+ /** Whether an item under an id of its own reads as the message `p`, and is not older. */
+ function readsAs(b: AnyBlock, p: PendingUserMessage, native: boolean): boolean {
+-  if ((b.ctx.createdAtS ?? 0) < Math.floor(p.aeHeld?.savedAt ?? p.createdAtS ?? 0)) return false;
++  // `savedAt` is 0 on a bubble the server called a duplicate: then the bubble's own time bounds it.
++  if ((b.ctx.createdAtS ?? 0) < Math.floor(p.aeHeld?.savedAt || p.createdAtS || 0)) return false;
+   if (b.ctx.createdBy && p.author && b.ctx.createdBy !== p.author) return false;
+   if (b.type === "slash_command") return isCommand(p, b.name, b.arguments);
+   if (b.type === "terminal_command") {
+@@ -98,8 +101,19 @@ const isIn = (s: Pick<Shown, "blocks" | "aeReceipts">, stableId: string | undefi
+   (s.aeReceipts.some((r) => !r.words && (r.itemId === stableId || r.stableId === stableId)) ||
+     s.blocks.some((b) => b.ctx.itemId === stableId));
+ 
+-const note = (receipts: AeReceipt[], receipt: AeReceipt): AeReceipt[] =>
+-  [...receipts.filter((r) => r.itemId !== receipt.itemId), receipt].slice(-MAX_RECEIPTS);
++/**
++ * Past the cap the oldest receipt about an ordinary message goes first. A receipt about a saved
++ * one is what keeps a look the server answered late from showing it as saved again, and saved
++ * messages are few (one per press of the limit), so they never reach the cap between two looks.
++ */
++const note = (receipts: AeReceipt[], receipt: AeReceipt): AeReceipt[] => {
++  const all = [...receipts.filter((r) => r.itemId !== receipt.itemId), receipt];
++  if (all.length <= MAX_RECEIPTS) return all;
++  const drop = all.findIndex((r) => !r.saved);
++  return drop >= 0 && drop < all.length - 1
++    ? all.filter((_, i) => i !== drop)
++    : all.slice(-MAX_RECEIPTS);
++};
+ 
+ /**
+  * Take away the saved bubbles whose real message is among `items`: by id, then, for those that
+@@ -119,7 +133,8 @@ function settle(s: Shown, items: AnyBlock[], byWords: (p: PendingUserMessage) =>
+       const itemId = items.find((b) => b.ctx.itemId && isIts(b, p))?.ctx.itemId;
+       if (!itemId) return true;
+       used.add(itemId);
+-      aeReceipts = note(aeReceipts, { itemId, stableId, early: true, ...(words && { words }) });
++      const receipt = { itemId, stableId, early: true, saved: true, ...(words && { words }) } as const;
++      aeReceipts = note(aeReceipts, receipt);
+       return false;
+     });
+   const left = without(s.pendingUserMessages, (b, p) => b.ctx.itemId === p.stableId);
+@@ -145,7 +160,13 @@ export function aeCameEarly(s: Shown, itemId: string, stableId?: string | null):
+ export function aeNoteReceipt(s: Shown, itemId: string, stableId?: string | null): AeReceipt[] {
+   const early = aeCameEarly(s, itemId, stableId);
+   if (early && !stableId) return s.aeReceipts;
+-  return note(s.aeReceipts, { itemId, ...(stableId && { stableId }), ...(early && { early }) });
++  const saved = early || s.pendingUserMessages.some((p) => p.aeHeld && p.stableId === stableId);
++  return note(s.aeReceipts, {
++    itemId,
++    ...(stableId && { stableId }),
++    ...(early && { early }),
++    ...(saved && stableId && { saved }),
++  });
+ }
+ 
+ /** `next` is the new list of messages on their way; the saved ones in `all` stay where they are. */
+@@ -189,14 +210,25 @@ export const aeNamedBy =
+ 
+ /**
+  * A command's event names no message, so its words find the bubble: of two that read alike, an
+- * ordinary one goes first, then one that is going in, then one that waits.
++ * ordinary one goes first, then one that is going in, then one that waits, but never while the
++ * limit's card is open.
+  */
+ export function aeAroundCommand<S extends Shown>(
+   s: S,
+   event: { itemId: string; name: string; arguments: string },
+   rule: (s: S) => Partial<S>,
+ ): Partial<S> {
+-  const same = s.pendingUserMessages.filter((p) => isCommand(p, event.name, event.arguments));
++  // While the limit's card waits, no saved line has gone in: a command then is someone else's.
++  const waits = s.blocks.some(
++    (b) =>
++      b.type === "elicitation" &&
++      b.status === "pending" &&
++      b.elicitationId.startsWith(AE_HOLD_CARD_PREFIX),
++  );
++  const same = s.pendingUserMessages.filter(
++    (p) =>
++      !(waits && p.aeHeld?.state === "held") && isCommand(p, event.name, event.arguments),
++  );
+   const it = aeFirstOut(same);
+   const patch = aeAroundHeld(s, (p) => p === it, rule);
+   if (!it?.aeHeld) return patch;
+@@ -210,7 +242,7 @@ export const aeNoteWords = (
+   p: PendingUserMessage | undefined,
+ ): AeReceipt[] =>
+   p?.aeHeld && p.stableId
+-    ? note(aeReceipts, { itemId, stableId: p.stableId, early: true, words: true })
++    ? note(aeReceipts, { itemId, stableId: p.stableId, early: true, words: true, saved: true })
+     : aeReceipts;
+ 
+ export const aeFirstOut = (same: PendingUserMessage[]): PendingUserMessage | undefined =>

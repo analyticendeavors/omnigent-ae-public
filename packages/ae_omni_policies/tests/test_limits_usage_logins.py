@@ -313,6 +313,45 @@ async def test_due_slots_are_read_stamped_and_then_left_alone(tmp_path: Path) ->
     assert len(fourth) == 1
 
 
+async def test_force_skips_the_12_minute_wait_but_keeps_a_60_second_floor(
+    tmp_path: Path,
+) -> None:
+    claude, log = _fake_claude(tmp_path)
+    root = tmp_path / "logins"
+    slot = _slot(root, "slot-1", ACCOUNT)
+    stamp = slot / "last-read"
+    stamp.touch()
+    now = datetime.now(UTC).timestamp()
+    # Read 5 minutes ago: a plain run skips it, a forced run reads it.
+    os.utime(stamp, (now - 300, now - 300))
+    plain, _, _ = await limits_relay.read_usage_logins(claude, root)
+    assert plain == [] and _calls(log) == []
+    forced, line, _ = await limits_relay.read_usage_logins(claude, root, force=True)
+    assert [p.account for p in forced] == [ACCOUNT]
+    assert "60 s ago" in str(line)
+    assert len(_calls(log)) == 1
+    # Read 20 seconds ago: even a forced run leaves it alone.
+    os.utime(stamp, (now - 20, now - 20))
+    floored, line2, _ = await limits_relay.read_usage_logins(claude, root, force=True)
+    assert floored == [] and "1 read under 60 s ago" in str(line2)
+    assert len(_calls(log)) == 1
+
+
+def test_the_force_flag_reaches_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_run(**kwargs: Any) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(limits_relay, "run", fake_run)
+    monkeypatch.setattr(limits_relay.omni.Settings, "from_env", classmethod(lambda cls: None))
+    assert limits_relay.main(["--force"]) == 0
+    assert seen["force"] is True
+    assert limits_relay.main([]) == 0
+    assert seen["force"] is False
+
+
 async def test_an_unreadable_slot_retries_next_tick_and_names_nobody(tmp_path: Path) -> None:
     claude, log = _fake_claude(tmp_path)
     root = tmp_path / "logins"
@@ -578,10 +617,12 @@ async def test_one_slots_surprise_never_costs_the_other_readings(
     _slot(root, "slot-2", ACCOUNT)
     real = limits_relay._read_slot
 
-    async def flaky(claude_bin: str, slot: Path, account: str, now: datetime) -> Any:
+    async def flaky(
+        claude_bin: str, slot: Path, account: str, now: datetime, **kwargs: Any
+    ) -> Any:
         if account == "Broken":
             raise ValueError("odd reply")
-        return await real(claude_bin, slot, account, now)
+        return await real(claude_bin, slot, account, now, **kwargs)
 
     monkeypatch.setattr(limits_relay, "_read_slot", flaky)
     probes, line, _ = await limits_relay.read_usage_logins(claude, root)
@@ -719,3 +760,40 @@ def test_the_state_file_holds_probes_only_in_the_account_rows(tmp_path: Path) ->
     assert any(row["account"] == ACCOUNT for row in raw["accounts"])
     reloaded = {r.account: r for r in limits.LimitStore(path).accounts()}
     assert reloaded[ACCOUNT].observed_at == now
+
+
+async def test_counts_report_read_skipped_and_unreadable_with_no_names(tmp_path: Path) -> None:
+    claude, _ = _fake_claude(tmp_path)
+    root = tmp_path / "logins"
+    slot = _slot(root, "slot-1", ACCOUNT)
+    counts: dict[str, int] = {}
+    await limits_relay.read_usage_logins(claude, root, counts=counts)
+    assert counts == {"read": 1, "skipped": 0, "unreadable": 0}
+    # A fresh stamp makes the next run skip the slot.
+    (slot / "last-read").touch()
+    again: dict[str, int] = {}
+    await limits_relay.read_usage_logins(claude, root, counts=again)
+    assert again == {"read": 0, "skipped": 1, "unreadable": 0}
+    # A logged-out slot is unreadable, not skipped.
+    broken_root = tmp_path / "broken"
+    _slot(broken_root, "slot-1", ACCOUNT, logged_in=False)
+    broken: dict[str, int] = {}
+    await limits_relay.read_usage_logins(claude, broken_root, counts=broken)
+    assert broken == {"read": 0, "skipped": 0, "unreadable": 1}
+
+
+def test_report_json_prints_one_line_of_counts_last(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def fake_run(**kwargs: Any) -> int:
+        kwargs["counts"].update(read=1, skipped=2, unreadable=0)
+        print("some journal line")
+        return 0
+
+    monkeypatch.setattr(limits_relay, "run", fake_run)
+    monkeypatch.setattr(limits_relay.omni.Settings, "from_env", classmethod(lambda cls: None))
+    assert limits_relay.main(["--report-json"]) == 0
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    assert json.loads(last) == {"read": 1, "skipped": 2, "unreadable": 0}
+    assert limits_relay.main([]) == 0
+    assert "skipped" not in capsys.readouterr().out

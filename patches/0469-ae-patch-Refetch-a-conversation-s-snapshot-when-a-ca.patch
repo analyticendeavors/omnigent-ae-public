@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:58:19 -0800
+Subject: [PATCH] [ae-patch] Refetch a conversation's snapshot when a cache
+ operation cancels it, instead of showing CancelledError.
+
+Opening a conversation fetched its session snapshot through the shared
+["session", id] query. A removeQueries, resetQueries or cancelling
+invalidateQueries on that key while the fetch was in flight rejected it with
+TanStack's CancelledError, and bindStream recorded that as the load error, so
+the chat showed "Couldn't load <id>: CancelledError". The bind now refetches
+directly on a cancel; a real 404 or server error still reaches the error screen.
+---
+ web/src/lib/aeBindSnapshot.ts        |  25 ++++
+ web/src/store/aeBindSnapshot.test.ts | 165 +++++++++++++++++++++++++++
+ web/src/store/chatStore.ts           |   8 +-
+ 3 files changed, 192 insertions(+), 6 deletions(-)
+ create mode 100644 web/src/lib/aeBindSnapshot.ts
+ create mode 100644 web/src/store/aeBindSnapshot.test.ts
+
+diff --git a/web/src/lib/aeBindSnapshot.ts b/web/src/lib/aeBindSnapshot.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e240f2fcf71c758fb7a347886c409c86caa6769f
+--- /dev/null
++++ b/web/src/lib/aeBindSnapshot.ts
+@@ -0,0 +1,25 @@
++import { isCancelledError, type QueryClient } from "@tanstack/react-query";
++import { getSessionSlim } from "./sessionsApi";
++import type { Session } from "./types";
++
++/**
++ * Fetch the session snapshot a conversation bind needs, surviving a cancel.
++ *
++ * The bind shares the `["session", id]` key with `useSession` and others. A
++ * `removeQueries`, `resetQueries` or cancelling `invalidateQueries` on that key
++ * while the fetch is in flight rejects it with TanStack's CancelledError, which
++ * says nothing about the session. Refetch directly so only a real server error
++ * (a 404, a 500) reaches the caller and its "Couldn't load" screen.
++ */
++export async function aeFetchBindSnapshot(queryClient: QueryClient, id: string): Promise<Session> {
++  const queryKey = ["session", id];
++  const queryFn = (): Promise<Session> => getSessionSlim(id, { refreshState: true });
++  try {
++    return await queryClient.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
++  } catch (err) {
++    if (!isCancelledError(err)) throw err;
++  }
++  const session = await queryFn();
++  queryClient.setQueryData(queryKey, session);
++  return session;
++}
+diff --git a/web/src/store/aeBindSnapshot.test.ts b/web/src/store/aeBindSnapshot.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..666e15c319b1e9624938889d456f4739b47eec9f
+--- /dev/null
++++ b/web/src/store/aeBindSnapshot.test.ts
+@@ -0,0 +1,165 @@
++// A conversation open must not show "Couldn't load <id>: CancelledError" when
++// a cache operation cancels the shared ["session", id] fetch mid-flight.
++import { QueryClient, QueryObserver } from "@tanstack/react-query";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { initChatStore, useChatStore } from "./chatStore";
++import { conversationRegistry } from "./conversationRegistry";
++import { resetStreamSlotManager, setStreamSlotManagerForTest } from "./streamSlots";
++
++const ID = "conv_cancelled_load";
++
++const openStreams = new Set<ReadableStreamDefaultController<Uint8Array>>();
++
++function response(body: unknown, init: { status?: number; stream?: boolean } = {}): Response {
++  const status = init.status ?? 200;
++  let bodyStream: ReadableStream<Uint8Array> | null = null;
++  if (init.stream) {
++    bodyStream = new ReadableStream({ start: (c) => void openStreams.add(c) });
++  }
++  return {
++    ok: status < 400,
++    status,
++    statusText: status < 400 ? "OK" : "Error",
++    headers: new Headers({
++      "content-type": init.stream ? "text/event-stream" : "application/json",
++    }),
++    json: async () => body,
++    text: async () => JSON.stringify(body),
++    body: bodyStream,
++  } as unknown as Response;
++}
++
++const snapshot = {
++  id: ID,
++  agent_id: "agent_xyz",
++  status: "idle",
++  created_at: 0,
++  items: [],
++  labels: {},
++};
++
++let client: QueryClient;
++let snapshotGets: number;
++let snapshotHandler: () => Promise<Response>;
++
++function routeFetch(input: RequestInfo | URL): Promise<Response> {
++  const url = typeof input === "string" ? input : input.toString();
++  const path = url.split("?")[0]!;
++  if (path === `/v1/sessions/${ID}/stream`)
++    return Promise.resolve(response(null, { stream: true }));
++  if (path === `/v1/sessions/${ID}/items`) {
++    return Promise.resolve(
++      response({ object: "list", data: [], first_id: null, last_id: null, has_more: false }),
++    );
++  }
++  if (path === `/v1/sessions/${ID}`) {
++    snapshotGets += 1;
++    return snapshotHandler();
++  }
++  return Promise.resolve(response({}));
++}
++
++beforeEach(() => {
++  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  initChatStore(client);
++  useChatStore.setState({ conversationId: null, conversationLoadError: null });
++  setStreamSlotManagerForTest({
++    tryAcquire: () => Promise.resolve({ release: () => Promise.resolve() }),
++  });
++  snapshotGets = 0;
++  snapshotHandler = () => Promise.resolve(response(snapshot));
++  vi.stubGlobal("fetch", vi.fn(routeFetch));
++});
++
++afterEach(() => {
++  conversationRegistry.clear();
++  for (const c of openStreams) {
++    try {
++      c.close();
++    } catch {
++      // Already closed.
++    }
++  }
++  openStreams.clear();
++  resetStreamSlotManager();
++  vi.unstubAllGlobals();
++});
++
++/** Hold the first snapshot GET open until the returned release is called. */
++function holdFirstSnapshot(): () => void {
++  let release!: () => void;
++  const held = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  snapshotHandler = async () => {
++    if (snapshotGets === 1) await held;
++    return response(snapshot);
++  };
++  return release;
++}
++
++async function waitForSnapshotGet(count: number): Promise<void> {
++  await vi.waitFor(() => expect(snapshotGets).toBeGreaterThanOrEqual(count));
++}
++
++describe("bind snapshot cancelled by a cache operation", () => {
++  it("keeps loading when the session query is removed mid-fetch", async () => {
++    const release = holdFirstSnapshot();
++    const opening = useChatStore.getState().switchTo(ID);
++    await waitForSnapshotGet(1);
++
++    client.removeQueries({ queryKey: ["session", ID] });
++    release();
++    await opening;
++
++    const state = conversationRegistry.peek(ID)!.getState();
++    await vi.waitFor(() => expect(state.loadingConversation).toBe(false));
++    expect(
++      conversationRegistry.peek(ID)!.getState().conversationLoadError?.message ?? null,
++    ).toBeNull();
++    expect(snapshotGets).toBe(2);
++    expect(client.getQueryData(["session", ID])).toMatchObject({ id: ID });
++  });
++
++  it("keeps loading when an invalidation cancels the fetch the bind shares", async () => {
++    // An active observer with cached data owns the in-flight fetch; the bind's
++    // fetchQuery dedupes onto it and a default invalidation cancels it.
++    client.setQueryData(["session", ID], { id: ID });
++    const observer = new QueryObserver(client, {
++      queryKey: ["session", ID],
++      queryFn: async () => (await fetch(`/v1/sessions/${ID}`)).json(),
++      staleTime: 0,
++    });
++    const release = holdFirstSnapshot();
++    const unsubscribe = observer.subscribe(() => {});
++    await waitForSnapshotGet(1);
++
++    const opening = useChatStore.getState().switchTo(ID);
++    await vi.waitFor(() => expect(conversationRegistry.peek(ID)).toBeDefined());
++    // Let the bind reach its snapshot fetchQuery before invalidating.
++    await new Promise((resolve) => {
++      setTimeout(resolve, 0);
++    });
++    void client.invalidateQueries({ queryKey: ["session", ID] });
++    release();
++    await opening;
++
++    await vi.waitFor(() =>
++      expect(conversationRegistry.peek(ID)!.getState().loadingConversation).toBe(false),
++    );
++    expect(conversationRegistry.peek(ID)!.getState().conversationLoadError).toBeNull();
++    unsubscribe();
++  });
++
++  it("still shows the error when the server answers 404", async () => {
++    snapshotHandler = () => Promise.resolve(response({ detail: "not found" }, { status: 404 }));
++    await useChatStore.getState().switchTo(ID);
++
++    await vi.waitFor(() =>
++      expect(conversationRegistry.peek(ID)!.getState().conversationLoadError).not.toBeNull(),
++    );
++    expect(conversationRegistry.peek(ID)!.getState().conversationLoadError?.name).not.toBe(
++      "CancelledError",
++    );
++  });
++});
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index c625b737a03c0c463507ae43c34dbf3a994d5d15..91a1c7e6d7bbbbf2f13aa2c46b45eec74667547f 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -59,6 +59,7 @@ import { userInputElicitationKey } from "@/lib/askUserQuestion";
+ import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/lib/blocks";
+ import { BlockStream } from "@/lib/blockStream";
+ import { AE_BACKGROUND_COMPACTION_STALE_MS } from "@/lib/aeTokenDefrag";
++import { aeFetchBindSnapshot } from "@/lib/aeBindSnapshot";
+ import { itemsToBlocks } from "@/lib/itemsToBlocks";
+ import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+ import { buildBubbles } from "@/lib/renderItems";
+@@ -4372,12 +4373,7 @@ async function bindStream(
+     // stays still — rather than a small page followed by background growth
+     // the reader sees as the transcript shifting seconds after it settled.
+     const [session, page] = await Promise.all([
+-      queryClient.fetchQuery({
+-        queryKey: ["session", id],
+-        queryFn: () => getSessionSlim(id, { refreshState: true }),
+-        staleTime: 0,
+-        retry: false,
+-      }),
++      aeFetchBindSnapshot(queryClient, id),
+       fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS }),
+     ]);
+     if (isConversationDisposed(id)) return;

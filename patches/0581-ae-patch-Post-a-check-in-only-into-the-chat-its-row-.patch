@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:49:35 -0800
+Subject: [PATCH] [ae-patch] Post a check-in only into the chat its row names
+ and pause the row when that chat is gone
+
+---
+ omnigent/server/scheduled/checkin_relay.py   | 97 +++++++++++++++-----
+ omnigent/server/scheduled/fire.py            | 14 ++-
+ tests/server/scheduled/test_checkin_relay.py | 83 ++++++++++++++---
+ 3 files changed, 161 insertions(+), 33 deletions(-)
+
+diff --git a/omnigent/server/scheduled/checkin_relay.py b/omnigent/server/scheduled/checkin_relay.py
+index 766c1df35cf5d4fd3cf248e87ebabd62a7ebce78..383b5dbfdf9e72b45a1142c1d37a98d1ba541ae5 100644
+--- a/omnigent/server/scheduled/checkin_relay.py
++++ b/omnigent/server/scheduled/checkin_relay.py
+@@ -2,9 +2,10 @@
+ 
+ The check-in prompt (written by the ``schedule_checkin`` tool) tells a fresh
+ session to relay one message to an orchestrator session. When that prompt names
+-a live session, the fire posts the message itself, as the owner's next user
+-turn, and creates no session. Any other case returns False and the caller runs
+-the ordinary fresh-session fire.
++a live session (or the lead that took it over), the fire posts the message itself, as the
++owner's next user turn, and creates no session. A row that names a gone session, or none,
++is paused; a failed post is retried at the next fire. Only a prompt that is not a check-in
++runs the ordinary fresh-session fire.
+ """
+ 
+ from __future__ import annotations
+@@ -13,6 +14,7 @@ import asyncio
+ import logging
+ import re
+ from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
+ from typing import Any
+ 
+ import httpx
+@@ -75,34 +77,87 @@ def build_session_poster(app: Any, auth_provider: Any | None) -> PostSessionMess
+     return post
+ 
+ 
+-async def relay_checkin(deps: Any, task: ScheduledTask) -> bool:
+-    """Post the check-in into its named session; False means fire a fresh session.
++_HANDOFF_LABEL = "ae.handoff_to"
++_HANDOFF_HOPS = 5
++_CHECKIN_SHAPED = re.compile(r"^Scheduled orchestrator check-in\.")
+ 
+-    :returns: True only when the message was accepted. A prompt that names no
+-        session, a session that is missing or archived, no poster wired, and a
+-        failed post all return False.
++
++@dataclass(frozen=True)
++class RelayResult:
++    """What a check-in fire did: ``posted``, ``skip`` (row paused or retried) or ``fresh``."""
++
++    kind: str
++    detail: str | None = None
++
++
++POSTED = RelayResult("posted")
++FRESH = RelayResult("fresh")
++
++
++def _skip(detail: str) -> RelayResult:
++    return RelayResult("skip", detail)
++
++
++async def _live_target(deps: Any, session_id: str) -> tuple[str, Any | None]:
++    """The session a check-in for *session_id* goes to, following ``ae.handoff_to``.
++
++    :returns: The last session reached and its conversation, or ``None`` when it is missing
++        or archived.
++    """
++    seen = {session_id}
++    current = session_id
++    for _ in range(_HANDOFF_HOPS):
++        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, current)
++        if conv is None:
++            return current, None
++        held = getattr(conv, "labels", None)
++        nxt = str(held.get(_HANDOFF_LABEL) or "").strip() if isinstance(held, dict) else ""
++        if not nxt or nxt in seen:
++            return current, None if getattr(conv, "archived", False) else conv
++        seen.add(nxt)
++        current = nxt
++    return current, None
++
++
++async def _pause(deps: Any, task: ScheduledTask) -> None:
++    await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
++
++
++async def relay_checkin(deps: Any, task: ScheduledTask) -> RelayResult:
++    """Post the check-in into its named session; never start a fresh session for it.
++
++    :returns: ``posted`` when the message was accepted. ``skip`` when the row names a session
++        that is missing or archived with no live hand-off (the row is paused), when it is a
++        check-in that names no session (an older row; paused), or when the post failed (the
++        next fire retries). ``fresh`` for any prompt that is not a check-in, or when no poster
++        is wired.
+     """
+     poster: PostSessionMessage | None = getattr(deps, "post_session_message", None)
++    if poster is None:
++        return FRESH
+     parsed = parse_checkin(task.prompt)
+-    if poster is None or parsed is None:
+-        return False
++    if parsed is None:
++        if _CHECKIN_SHAPED.match(task.prompt):
++            await _pause(deps, task)
++            _logger.warning("check-in %s names no session; row paused", task.id)
++            return _skip("check-in names no session; row paused")
++        return FRESH
+     session_id, text = parsed
+     try:
+-        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+-        if conv is None or getattr(conv, "archived", False):
++        target, conv = await _live_target(deps, session_id)
++        if conv is None:
++            await _pause(deps, task)
+             _logger.info(
+-                "check-in %s: session %s is missing or archived; firing a fresh session",
+-                task.id,
+-                session_id,
++                "check-in %s: session %s is missing or archived; row paused", task.id, target
+             )
+-            return False
+-        await poster(task.user_id, session_id, text)
+-    except Exception:  # noqa: BLE001 - any failure falls back to a fresh session
++            return _skip(f"session {target} is missing or archived; row paused")
++        await poster(task.user_id, target, text)
++    except Exception:  # noqa: BLE001 - a failed post is retried at the next fire, never fresh
+         _logger.warning(
+-            "check-in %s: could not post to session %s; firing a fresh session",
++            "check-in %s: could not post to session %s; will retry at the next fire",
+             task.id,
+             session_id,
+             exc_info=True,
+         )
+-        return False
+-    return True
++        return _skip(f"could not post to session {session_id}; the next fire retries")
++    return POSTED
+diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
+index bda876895a56aeb0d3eb7e7854c9e357c8a2ce1e..0fc2eb8223d346a0ceeba927a920b59c33428bbf 100644
+--- a/omnigent/server/scheduled/fire.py
++++ b/omnigent/server/scheduled/fire.py
+@@ -393,9 +393,21 @@ async def _run_fire_for_task(
+                 error_code="owner_deleted",
+             )
+             return
+-        if await relay_checkin(deps, task):
++        relayed = await relay_checkin(deps, task)
++        if relayed.kind == "posted":
+             await _record_run(deps, task, None, scheduled_at, status="succeeded")
+             return
++        if relayed.kind == "skip":
++            await _record_run(
++                deps,
++                task,
++                None,
++                scheduled_at,
++                status="skipped",
++                error=relayed.detail,
++                error_code="checkin_skipped",
++            )
++            return
+         managed = task.execution_target == "managed_sandbox"
+         if not managed and task.execution_target != "connected_host":
+             _logger.info(
+diff --git a/tests/server/scheduled/test_checkin_relay.py b/tests/server/scheduled/test_checkin_relay.py
+index 22e87164d6c2a5e10a6f2a7d47e131c37ae2b88e..051b3ce77e6978e270e6fcbd23a8210fa74a2c26 100644
+--- a/tests/server/scheduled/test_checkin_relay.py
++++ b/tests/server/scheduled/test_checkin_relay.py
+@@ -100,29 +100,90 @@ async def test_focus_note_rides_in_the_posted_text() -> None:
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("conv", [None, _ArchivedConv(SESSION, "ag_1")])
+-async def test_missing_or_archived_session_falls_back_to_a_fresh_session(conv: Any) -> None:
++async def test_missing_or_archived_session_pauses_the_row_and_starts_nothing(conv: Any) -> None:
+     posts: list[Any] = []
+-    _, convs, launched = await _fire(PLAIN, conv, posts)
+-    assert posts == []
+-    assert len(convs.created) == 1 and len(launched) == 1
++    store, convs, launched = await _fire(PLAIN, conv, posts)
++    assert posts == [] and convs.created == [] and launched == []
++    assert _paused(store)
++    assert [r["status"] for r in store.runs] == ["skipped"]
++    assert store.runs[0]["error_code"] == "checkin_skipped"
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_failed_post_falls_back_to_a_fresh_session() -> None:
++async def test_failed_post_is_skipped_and_the_row_stays_active() -> None:
+     posts: list[Any] = []
+-    _, convs, launched = await _fire(PLAIN, _FakeConversation(SESSION, "ag_1"), posts, fail=True)
+-    assert len(posts) == 1
+-    assert len(convs.created) == 1 and len(launched) == 1
++    store, convs, launched = await _fire(
++        PLAIN, _FakeConversation(SESSION, "ag_1"), posts, fail=True
++    )
++    assert len(posts) == 1 and convs.created == [] and launched == []
++    assert not _paused(store)
++    assert [r["status"] for r in store.runs] == ["skipped"]
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_prompt_without_session_id_fires_a_fresh_session() -> None:
++async def test_check_in_naming_no_session_is_paused_not_fired_fresh() -> None:
+     posts: list[Any] = []
+-    prompt = "Scheduled orchestrator check-in. Run the check-in, then stop."
+-    _, convs, _ = await _fire(prompt, _FakeConversation(SESSION, "ag_1"), posts)
++    prompt = "Scheduled orchestrator check-in. Run the check-in your instructions describe."
++    store, convs, launched = await _fire(prompt, _FakeConversation(SESSION, "ag_1"), posts)
++    assert posts == [] and convs.created == [] and launched == []
++    assert _paused(store)
++    assert [r["status"] for r in store.runs] == ["skipped"]
++
++
++@pytest.mark.asyncio
++async def test_other_prompts_still_fire_a_fresh_session() -> None:
++    posts: list[Any] = []
++    _, convs, _ = await _fire("do the thing", _FakeConversation(SESSION, "ag_1"), posts)
+     assert posts == [] and len(convs.created) == 1
+ 
+ 
++def _paused(store: FakeScheduledTaskStore) -> bool:
++    return any(u.get("state") == "paused" for u in store.updates)
++
++
++class _Chain(FakeConversationStore):
++    def __init__(self, rows: dict[str, _FakeConversation]) -> None:
++        super().__init__()
++        self.rows = rows
++
++    def get_conversation(self, conversation_id: str) -> Any:
++        return self.rows.get(conversation_id)
++
++
++@pytest.mark.asyncio
++async def test_archived_lead_with_a_handoff_posts_to_the_new_lead() -> None:
++    old = _ArchivedConv(SESSION, "ag_1", labels={"ae.handoff_to": "newlead"})
++    new = _FakeConversation("newlead", "ag_1")
++    store = FakeScheduledTaskStore(rows={"task_1": _task(prompt=PLAIN, user_id="owner")})
++    posts: list[Any] = []
++    deps = _deps(store, conversation_store=_Chain({SESSION: old, "newlead": new}))
++    deps.post_session_message = _poster(posts)
++
++    async def _launch(c: Any, t: Any) -> None:
++        raise AssertionError("no fresh session")
++
++    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
++    await _drain()
++    assert posts == [("owner", "newlead", CHECKIN_TEXT)]
++    assert not _paused(store)
++
++
++@pytest.mark.asyncio
++async def test_handoff_to_a_gone_lead_pauses_the_row() -> None:
++    old = _ArchivedConv(SESSION, "ag_1", labels={"ae.handoff_to": "gone"})
++    store = FakeScheduledTaskStore(rows={"task_1": _task(prompt=PLAIN, user_id="owner")})
++    posts: list[Any] = []
++    deps = _deps(store, conversation_store=_Chain({SESSION: old}))
++    deps.post_session_message = _poster(posts)
++
++    async def _launch(c: Any, t: Any) -> None:
++        raise AssertionError("no fresh session")
++
++    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
++    await _drain()
++    assert posts == [] and _paused(store)
++
++
+ @pytest.mark.asyncio
+ async def test_poster_sends_a_user_message_to_the_events_route_as_the_owner() -> None:
+     seen: list[tuple[str, str | None, Any]] = []

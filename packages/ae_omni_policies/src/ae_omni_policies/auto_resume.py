@@ -238,6 +238,13 @@ async def resume_after_host_connect(event: HostConnectEvent) -> list[str]:
         await asyncio.to_thread(
             store.set_labels, conv.id, {labels.AUTORESUME: conv.runner_id or ""}
         )
+        from ae_omni_policies import master_mode
+
+        if await asyncio.to_thread(master_mode.master_off, conv.id):
+            # Off: the interrupted turn is not resumed. The stamp above spends this runner's
+            # try, so leaving Off does not resume it later; the owner writes to go on.
+            _logger.info("auto-resume: master chat %s skipped: Off", conv.id)
+            continue
         tried.append(conv.id)
         if waiting_on_shells(conv):
             await _wake_for_shells(store, conv.id, event.host_id)

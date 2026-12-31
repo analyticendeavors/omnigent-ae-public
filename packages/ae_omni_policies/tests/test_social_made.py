@@ -108,6 +108,11 @@ async def _whole(client: httpx.AsyncClient, slot: str, query: str = "") -> bytes
         ("POST", "/v1/ae/social/visuals", {"id": "li-tool-2026w46", "candidates": _set(1)}),
         ("POST", "/v1/ae/social/visual-choice", {"id": "li-tool-2026w46", "choice": "c1"}),
         ("GET", "/v1/ae/social/visual/li-tool-2026w46/0?c=c1", None),
+        (
+            "POST",
+            "/v1/ae/social/visual-motion",
+            {"id": "li-tool-2026w46", "c": "c1", "sha": "0" * 16, "gif": "R0lGODlhAQ=="},
+        ),
     ],
 )
 async def test_the_new_routes_are_admin_only(
@@ -228,7 +233,7 @@ def test_the_set_goes_with_its_slot_when_history_is_pruned() -> None:
     state.slots["li-expert-2020w01-1"] = social.Slot(
         id="li-expert-2020w01-1", kind="expert", platform="linkedin", due=now
     )
-    social.apply_visuals(state, "li-expert-2020w01-1", [("diagram", "D", "0" * 16)], now)
+    social.apply_visuals(state, "li-expert-2020w01-1", [("diagram", "D", "0" * 16, None)], now)
     state.slots["li-expert-2020w01-1"].due = now - timedelta(days=social.HISTORY_DAYS + 1)
     pruned = social.plan(state, now)
     assert pruned.visuals == {}
@@ -344,6 +349,72 @@ def test_the_root_follows_the_env_then_the_state_file(
     assert social_made.default_root(tmp_path / "ae-social.json") == tmp_path / "elsewhere"
 
 
+LINK = "https://analyticendeavors.com/diagram-tool?d=0123456789abcdef"
+
+
+async def test_a_diagram_link_is_stored_listed_and_follows_the_choice(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    page = await _seed(client)
+    tool = _first(page, "tool", within_days=35)
+    first, second = _set(2)
+    got = await client.post(
+        "/v1/ae/social/visuals",
+        json={"id": tool, "candidates": [{**first, "diagram_url": LINK}, second]},
+        headers=OWNER,
+    )
+    assert got.status_code == 200, got.text
+
+    async def detail() -> dict[str, Any]:
+        return (await client.post("/v1/ae/social/slot", json={"id": tool}, headers=OWNER)).json()
+
+    row = await detail()
+    assert [v.get("diagram_url") for v in row["visuals"]] == [LINK, None]
+    assert row["diagram_steps"] == {"url": LINK}
+    assert "collab_steps" not in row
+    for choice in ("c2", "none"):
+        await client.post(
+            "/v1/ae/social/visual-choice", json={"id": tool, "choice": choice}, headers=OWNER
+        )
+        assert "diagram_steps" not in await detail()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/diagram-tool?d=0123456789abcdef",
+        "https://analyticendeavors.com.example.com/diagram-tool?d=0123456789abcdef",
+        "http://analyticendeavors.com/diagram-tool?d=0123456789abcdef",
+        "https://analyticendeavors.com/diagram-tool/more?d=0123456789abcdef",
+        f"{LINK}&x=1",
+        f"{LINK}\n",
+        "https://analyticendeavors.com/diagram-tool?d=0123456z",
+        "https://analyticendeavors.com/diagram-tool?d=0123456",
+        "https://analyticendeavors.com/diagram-tool?d=" + "a" * 65,
+        "javascript:alert(1)",
+        "",
+    ],
+)
+async def test_a_bad_diagram_link_is_refused(
+    client: httpx.AsyncClient, admin: dict[str, str], url: str
+) -> None:
+    page = await _seed(client)
+    tool = _first(page, "tool", within_days=35)
+    got = await client.post(
+        "/v1/ae/social/visuals",
+        json={"id": tool, "candidates": [{**_set(1)[0], "diagram_url": url}]},
+        headers=OWNER,
+    )
+    assert got.status_code == 422, got.text
+    with pytest.raises(ValueError, match="diagram_url"):
+        social.MadeVisual(id="c1", kind="diagram", label="D", sha="0" * 16, diagram_url=url)
+
+
+def test_a_candidate_saved_before_the_link_field_still_loads() -> None:
+    old = {"id": "c1", "kind": "diagram", "label": "D", "sha": "0" * 16}
+    assert social.MadeVisual.model_validate(old).diagram_url is None
+
+
 # ── the relay ───────────────────────────────────────────────────────────────
 
 
@@ -402,3 +473,337 @@ async def test_the_relay_posts_a_visuals_file_and_a_409_is_not_a_failure(tmp_pat
         == 1
     )
     assert "preview" in bad.getvalue()
+
+
+def _spec(folder: Path, **extra: str) -> Path:
+    (folder / "c1.jpg").write_bytes(_jpeg(1))
+    candidate = {"kind": "diagram", "label": "Steps", "full": "c1.jpg", "preview": "c1.jpg"}
+    spec = folder / "visuals.json"
+    spec.write_text(
+        json.dumps({"id": "li-tool-2026w47", "candidates": [candidate | extra]}), encoding="utf-8"
+    )
+    return spec
+
+
+def test_the_relay_passes_a_diagram_link_and_refuses_an_unknown_key(tmp_path: Path) -> None:
+    sent = social_relay.visuals_body(_spec(tmp_path, diagram_url=LINK))["candidates"][0]
+    assert sent["diagram_url"] == LINK
+    assert "diagram_url" not in social_relay.visuals_body(_spec(tmp_path))["candidates"][0]
+    with pytest.raises(social_relay.RelayError, match=r"unknown key.*'spin'"):
+        social_relay.visuals_body(_spec(tmp_path, spin="fast"))
+    assert social_relay.main(["put-visuals", str(_spec(tmp_path, spin="fast"))]) == 1
+
+
+def test_the_relay_says_what_it_can_send(capsys: pytest.CaptureFixture[str]) -> None:
+    assert social_relay.main(["capabilities"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "visuals_fields": ["diagram_url", "motion", "style"],
+        "visuals_replace": True,
+        "draft_requests": True,
+        "wait_request": True,
+        "request_refs": True,
+        "draft_sources": True,
+        "fact_against": True,
+        "post_checks": True,
+        "yt_comments": True,
+        "own_sources": True,
+    }
+
+
+# ── motion: an animated GIF beside a still (2026-12-01) ─────────────────────
+
+
+def _gif(
+    n: int = 1,
+    size: int = 60_000,
+    *,
+    width: int = 1200,
+    height: int = 627,
+    magic: bytes = b"GIF89a",
+    trailer: bytes = b";",
+) -> bytes:
+    head = magic + width.to_bytes(2, "little") + height.to_bytes(2, "little")
+    return head + bytes([n]) * (size - len(head) - len(trailer)) + trailer
+
+
+@pytest.mark.parametrize(
+    ("data", "words"),
+    [
+        (_gif(magic=b"GIF88a"), "not a GIF"),
+        (_jpeg(1), "not a GIF"),
+        (b"GIF89a;", "not a GIF"),
+        (_gif(trailer=b"\x00"), "trailer"),
+        (_gif(size=social_made.MAX_GIF_BYTES + 1), "the limit is"),
+        (_gif(width=1201), "each side"),
+        (_gif(height=1201), "each side"),
+        (_gif(width=0), "each side"),
+    ],
+    ids=["version", "jpeg", "short", "trailer", "big", "wide", "tall", "empty"],
+)
+def test_a_bad_gif_is_refused(data: bytes, words: str) -> None:
+    with pytest.raises(social_made.MadeError, match=words) as refused:
+        social_made.decode_gif(_b64(data))
+    assert refused.value.status == 400
+
+
+def test_a_good_gif_of_either_version_and_the_largest_size_decodes() -> None:
+    for data in (_gif(magic=b"GIF87a"), _gif(size=social_made.MAX_GIF_BYTES, height=1200)):
+        assert social_made.decode_gif(_b64(data)) == data
+    with pytest.raises(social_made.MadeError, match="base64"):
+        social_made.decode_gif("not base64!")
+
+
+def test_a_gif_is_stored_beside_its_still_and_swept_with_it(tmp_path: Path) -> None:
+    store = social_made.MadeStore(tmp_path)
+    sha = store.put("li-tool-2026w47", _jpeg(1), _jpeg(1, 100))
+    store.put_gif("li-tool-2026w47", sha, _gif())
+    assert (tmp_path / "li-tool-2026w47" / f"{sha}.gif").read_bytes() == _gif()
+    got = store.read("li-tool-2026w47", sha, motion=True)
+    assert got.type == "image/gif" and base64.b64decode(got.b64) == _gif()
+    assert store.read("li-tool-2026w47", sha).type == "image/jpeg"
+    with pytest.raises(social_made.MadeError):
+        store.put_gif("li-tool-2026w47", "../../x", _gif())
+    later = datetime.now(UTC).timestamp() + social_made.SWEEP_GRACE_S + 5
+    store.keep_only({"li-tool-2026w47"}, {"li-tool-2026w47": {sha}}, now=later)
+    assert store.read("li-tool-2026w47", sha, motion=True).size == len(_gif())
+    store.keep_only(set(), {}, now=later)
+    assert not (tmp_path / "li-tool-2026w47").exists()
+
+
+def test_the_read_cache_is_bounded_by_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(social_made, "READ_CACHE_BYTES", 150_000)
+    store = social_made.MadeStore(None)
+    shas = [store.put("li-tool-2026w47", _jpeg(n), _jpeg(n, 100)) for n in range(1, 5)]
+    first = store.read("li-tool-2026w47", shas[0])
+    assert store.read("li-tool-2026w47", shas[0]) is first
+    for sha in shas[1:]:
+        store.read("li-tool-2026w47", sha)
+    assert sum(len(p.b64) for p in store._cache.values()) == store._cached_bytes <= 150_000
+    assert store.read("li-tool-2026w47", shas[0]) is not first
+
+
+async def _with_set(client: httpx.AsyncClient, n: int = 4) -> tuple[str, list[str]]:
+    tool = _first(await _seed(client), "tool", within_days=35)
+    got = await client.post(
+        "/v1/ae/social/visuals", json={"id": tool, "candidates": _set(n)}, headers=OWNER
+    )
+    assert got.status_code == 200, got.text
+    return tool, [social_made.sha_of(_jpeg(i + 1)) for i in range(n)]
+
+
+async def _motion(
+    client: httpx.AsyncClient, slot: str, c: str, sha: str, gif: bytes | None = None
+) -> httpx.Response:
+    body = {"id": slot, "c": c, "sha": sha, "gif": _b64(gif or _gif())}
+    return await client.post("/v1/ae/social/visual-motion", json=body, headers=OWNER)
+
+
+async def test_a_gif_is_stored_listed_and_served(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    slot, shas = await _with_set(client)
+    got = await _motion(client, slot, "c2", shas[1])
+    assert got.status_code == 200, got.text
+    assert got.json() == {"ok": True, "id": slot, "c": "c2"}
+    rows = (await client.get("/v1/ae/social", headers=OWNER)).json()["slots"]
+    listed = next(r for r in rows if r["id"] == slot)["visuals"]
+    assert [v.get("motion", False) for v in listed] == [False, True, False, False]
+    query = f"?c=c2&motion=1&sha={shas[1]}"
+    head = (await _visual(client, slot, query)).json()
+    assert head["type"] == "image/gif" and head["parts"] > 1
+    assert await _whole(client, slot, query) == _gif()
+    assert await _whole(client, slot, "?c=c2") == _jpeg(2)
+    for bad, status in (
+        ("?motion=1", 400),
+        ("?c=c2&motion=1", 400),
+        (f"{query}&preview=true", 400),
+        (f"?c=c2&motion=1&sha={shas[0]}", 404),
+        (f"?c=c1&motion=1&sha={shas[0]}", 404),
+    ):
+        assert (await _visual(client, slot, bad)).status_code == status, bad
+
+
+async def test_the_motion_route_refuses(client: httpx.AsyncClient, admin: dict[str, str]) -> None:
+    page = await _seed(client)
+    bare = _first(page, "tool", within_days=35)
+    none = await _motion(client, bare, "c1", "0" * 16)
+    assert none.status_code == 404 and "no made pictures" in none.text
+    slot, shas = await _with_set(client)
+    assert (await _motion(client, slot, "c5", shas[0])).status_code == 404  # unknown candidate
+    wrong = await _motion(client, slot, "c1", shas[1])
+    assert wrong.status_code == 409 and "another still" in wrong.text
+    bad = await _motion(client, slot, "c1", shas[0], _gif(trailer=b"\x00"))
+    assert bad.status_code == 400 and "trailer" in bad.text
+    assert (await _motion(client, slot, "c1", shas[0])).status_code == 200
+    again = await _motion(client, slot, "c1", shas[0], _gif(2))
+    assert again.status_code == 409 and "already has its motion" in again.text
+    # A refused upload never replaces the stored file.
+    assert await _whole(client, slot, f"?c=c1&motion=1&sha={shas[0]}") == _gif()
+    assert (await _motion(client, slot, "c2", shas[1])).status_code == 200
+    third = await _motion(client, slot, "c3", shas[2])
+    assert third.status_code == 409 and "2 GIFs" in third.text
+
+
+@pytest.mark.parametrize(
+    ("set_status", "motion_status", "code"),
+    [
+        (200, 200, 0),
+        (200, 400, 1),
+        (200, 404, 1),
+        (200, 409, 1),
+        (409, 200, 0),
+        (409, 404, 0),
+        (409, 409, 0),
+        (409, 400, 1),
+        (409, 500, 1),
+        (409, 0, 1),  # a dropped connection
+        (500, 200, 1),
+    ],
+)
+async def test_the_relay_sends_each_gif_after_its_set(
+    tmp_path: Path, set_status: int, motion_status: int, code: int
+) -> None:
+    (tmp_path / "c1.gif").write_bytes(_gif())
+    spec = _spec(tmp_path, motion="c1.gif")
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        status = motion_status if request.url.path.endswith("motion") else set_status
+        if not status:
+            raise httpx.ConnectError("dropped", request=request)
+        return httpx.Response(status, json={"ok": status == 200})
+
+    settings = omni.Settings(server_url="https://omni.test", token="secret-token-2")
+    out = io.StringIO()
+    got = await social_relay.run_put_visuals(
+        spec, settings, transport=httpx.MockTransport(handler), out=out
+    )
+    assert got == code, out.getvalue()
+    if set_status == 500:
+        assert [path for path, _ in seen] == ["/v1/ae/social/visuals"]
+        return
+    assert [path for path, _ in seen] == [
+        "/v1/ae/social/visuals",
+        "/v1/ae/social/visual-motion",
+    ]
+    assert "motion" not in seen[0][1]["candidates"][0]
+    sent = seen[1][1]
+    assert (sent["c"], sent["sha"]) == ("c1", social_made.sha_of(_jpeg(1)))
+    assert base64.b64decode(sent["gif"]) == _gif()
+    already = set_status == 409 and motion_status in (404, 409)
+    assert ("already there or a different set" in out.getvalue()) is already
+    assert ("took no motion" in out.getvalue()) is (motion_status != 200 and not already)
+
+
+async def test_the_relay_leaves_out_a_bad_gif_and_sends_the_rest(tmp_path: Path) -> None:
+    (tmp_path / "c.jpg").write_bytes(_jpeg(1))
+    (tmp_path / "bad.gif").write_bytes(_gif(width=1201))
+    (tmp_path / "good.gif").write_bytes(_gif())
+    still = {"kind": "diagram", "label": "Steps", "full": "c.jpg", "preview": "c.jpg"}
+    spec = tmp_path / "visuals.json"
+    candidates = [still | {"motion": "bad.gif"}, still | {"motion": "good.gif"}]
+    spec.write_text(json.dumps({"id": "li-tool-2026w47", "candidates": candidates}))
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    settings = omni.Settings(server_url="https://omni.test", token="secret-token-2")
+    out = io.StringIO()
+    code = await social_relay.run_put_visuals(
+        spec, settings, transport=httpx.MockTransport(handler), out=out
+    )
+    assert code == 1 and "c1 motion left out" in out.getvalue()
+    assert len(seen) == 2 and seen[1]["c"] == "c2"
+
+
+async def test_a_rerun_delivers_a_gif_that_failed(
+    client: httpx.AsyncClient, admin: dict[str, str], tmp_path: Path
+) -> None:
+    tool = _first(await _seed(client), "tool", within_days=35)
+    (tmp_path / "c1.gif").write_bytes(_gif())
+    spec = _spec(tmp_path, motion="c1.gif")
+    data = json.loads(spec.read_text())
+    spec.write_text(json.dumps(data | {"id": tool}))
+    drop = {"motion": True}
+
+    async def through(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("motion") and drop["motion"]:
+            raise httpx.ConnectError("dropped", request=request)
+        got = await client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=OWNER | {"Content-Type": "application/json"},
+        )
+        return httpx.Response(got.status_code, content=got.content)
+
+    settings = omni.Settings(server_url="https://omni.test", token="secret-token-2")
+
+    async def run() -> tuple[int, str]:
+        out = io.StringIO()
+        code = await social_relay.run_put_visuals(
+            spec, settings, transport=httpx.MockTransport(through), out=out
+        )
+        return code, out.getvalue()
+
+    assert (await run())[0] == 1
+    drop["motion"] = False
+    code, said = await run()
+    assert code == 0 and "took its motion" in said, said
+    sha = social_made.sha_of(_jpeg(1))
+    assert await _whole(client, tool, f"?c=c1&motion=1&sha={sha}") == _gif()
+    code, said = await run()  # and once more: already there is not a failure
+    assert code == 0 and "already there or a different set" in said, said
+
+
+async def test_a_second_candidate_with_the_same_still_is_told_why(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    tool = _first(await _seed(client), "tool", within_days=35)
+    twins = [_set(1)[0], _set(1)[0]]
+    got = await client.post(
+        "/v1/ae/social/visuals", json={"id": tool, "candidates": twins}, headers=OWNER
+    )
+    assert got.status_code == 200, got.text
+    sha = social_made.sha_of(_jpeg(1))
+    assert (await _motion(client, tool, "c1", sha)).status_code == 200
+    second = await _motion(client, tool, "c2", sha)
+    assert second.status_code == 409
+    assert "another candidate with the same picture already has this GIF" in second.text
+
+
+@pytest.mark.parametrize("rel", ["../outside.gif", "link.gif", "absolute", "missing.gif", ""])
+async def test_the_relay_refuses_a_motion_path_outside_the_folder(
+    tmp_path: Path, rel: str
+) -> None:
+    folder = tmp_path / "run"
+    folder.mkdir()
+    outside = tmp_path / "outside.gif"
+    outside.write_bytes(_gif())
+    (folder / "link.gif").symlink_to(outside)
+    spec = _spec(folder, motion=str(outside) if rel == "absolute" else rel)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    settings = omni.Settings(server_url="https://omni.test", token="secret-token-2")
+    out = io.StringIO()
+    code = await social_relay.run_put_visuals(
+        spec, settings, transport=httpx.MockTransport(handler), out=out
+    )
+    assert code == 1 and "motion" in out.getvalue()
+    assert seen == []  # nothing is posted, so the run can be redone
+
+
+async def test_the_largest_gif_goes_through_the_route(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    slot, shas = await _with_set(client, 1)
+    big = _gif(size=social_made.MAX_GIF_BYTES)
+    got = await _motion(client, slot, "c1", shas[0], big)
+    assert got.status_code == 200, got.text

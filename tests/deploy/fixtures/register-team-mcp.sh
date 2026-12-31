@@ -14,6 +14,9 @@
 # so a server is never lost. A sign-in ("auth": "interactive") server is never
 # removed unless its URL changed, because removing it wipes the user's sign-in.
 #
+# A non-owner run also writes ~/.claude/ae-team/vault-settings.env (vault and
+# account names, mode 0600) for scripts outside the MCP process; --owner removes it.
+#
 # Credentials are never inline. Servers read their secrets from Key Vault at
 # startup through the signed-in user's own `az login`.
 #
@@ -194,4 +197,32 @@ for row in "${ROWS[@]}"; do
     fi
   fi
 done
+# Scripts that run outside the MCP process (the time-entry helper, ae-accounting's
+# fb_client.py and sync_token.py) never see the env above, so they would fall
+# back to the owner's vault and token. A non-owner run therefore also writes the
+# vault and account names to a small settings file they read; --owner removes it.
+# Names only, no secrets, mode 0600.
+SETTINGS_FILE="$HOME/.claude/ae-team/vault-settings.env"
+SETTINGS=$(jq -r '.env // {} | to_entries[]
+  | select(.key | IN("AE_SHARED_VAULT", "AE_USER_VAULT", "FRESHBOOKS_REFRESH_SECRET", "FRESHBOOKS_ACCOUNTS"))
+  | "\(.key)=\(.value)"' <<<"$ROWS_JSON" | LC_ALL=C sort -u)
+if [ "$OWNER" -eq 1 ]; then
+  if [ -e "$SETTINGS_FILE" ]; then
+    if [ "$DRY" -eq 1 ]; then echo "vault-settings.env: would be removed (owner)"; else rm -f "$SETTINGS_FILE"; echo "vault-settings.env: removed (owner)"; fi
+  fi
+elif [ -n "$SETTINGS" ]; then
+  if [ -f "$SETTINGS_FILE" ] && [ "$(cat "$SETTINGS_FILE")" = "$SETTINGS" ]; then
+    echo "vault-settings.env (unchanged)"
+  elif [ "$DRY" -eq 1 ]; then
+    echo "vault-settings.env: would be written to ~/.claude/ae-team/vault-settings.env"
+  else
+    mkdir -p "$(dirname "$SETTINGS_FILE")"
+    ( umask 077; printf '%s\n' "$SETTINGS" >"$SETTINGS_FILE.tmp" ) && mv "$SETTINGS_FILE.tmp" "$SETTINGS_FILE" \
+      && chmod 600 "$SETTINGS_FILE" && echo "vault-settings.env: written" \
+      || { echo "vault-settings.env: FAILED to write" >&2; FAILED=1; }
+  fi
+elif [ -e "$SETTINGS_FILE" ]; then
+  # no rows this run: a file left by an earlier run would keep pointing at old names
+  if [ "$DRY" -eq 1 ]; then echo "vault-settings.env: would be removed (no settings rows)"; else rm -f "$SETTINGS_FILE"; echo "vault-settings.env: removed (no settings rows)"; fi
+fi
 exit "$FAILED"

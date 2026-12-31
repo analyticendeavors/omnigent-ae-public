@@ -1,0 +1,956 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:11:25 -0800
+Subject: [PATCH] [ae-patch] Ask whether a long chat is still one task on a
+ card above the composer
+
+---
+ web/src/components/AeRabbitCard.test.tsx      | 176 +++++++++++++++++
+ web/src/components/AeRabbitCard.tsx           | 187 ++++++++++++++++++
+ .../aeProgress/AeWaitingInbox.test.tsx        |  30 +++
+ .../components/aeProgress/AeWaitingInbox.tsx  |  46 ++++-
+ .../components/blocks/AeApprovalPreview.tsx   |   8 +-
+ web/src/lib/aeProgress.ts                     |   2 +
+ web/src/lib/aeRabbitCard.ts                   |  90 +++++++++
+ web/src/lib/aeStatusOverlay.ts                |  69 +++++++
+ web/src/lib/aeWaitingCards.ts                 |  12 +-
+ web/src/lib/aeWaitingInbox.ts                 |   3 +
+ web/src/pages/ChatPage.composer.test.tsx      |   1 +
+ web/src/pages/ChatPage.mention.test.tsx       |   1 +
+ web/src/pages/ChatPage.statusLine.test.tsx    |   1 +
+ web/src/pages/ChatPage.tsx                    |   2 +
+ web/src/shell/AeStatusMenu.test.tsx           |   2 +-
+ web/src/shell/AeStatusMenu.tsx                |  63 +-----
+ 16 files changed, 623 insertions(+), 70 deletions(-)
+ create mode 100644 web/src/components/AeRabbitCard.test.tsx
+ create mode 100644 web/src/components/AeRabbitCard.tsx
+ create mode 100644 web/src/lib/aeRabbitCard.ts
+ create mode 100644 web/src/lib/aeStatusOverlay.ts
+
+diff --git a/web/src/components/AeRabbitCard.test.tsx b/web/src/components/AeRabbitCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4b1de3dd00f5deea7b68189fe5dc78643e263af
+--- /dev/null
++++ b/web/src/components/AeRabbitCard.test.tsx
+@@ -0,0 +1,176 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AeRabbitCard } from "@/components/AeRabbitCard";
++import type { AeProgressAsk, AeProgressView } from "@/lib/aeProgress";
++import { aeWaitWord } from "@/lib/aeProgress";
++import { aeRabbitRows, aeRabbitTitle, aeWorkTime } from "@/lib/aeRabbitCard";
++import { type AeWaitingItem, aeWaitingIsCard, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
++
++const shown = vi.hoisted(() => ({ items: [] as unknown[], view: null as unknown }));
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: fetchMock,
++}));
++vi.mock("@/hooks/useAeProgress", () => ({ useAeProgress: () => ({ data: shown.view }) }));
++vi.mock("@/lib/aeWaitingCards", async (original) => ({
++  ...(await original<object>()),
++  useAeWaitingShown: () => shown.items,
++}));
++
++const item = (over: Partial<AeWaitingItem> = {}): AeWaitingItem => ({
++  id: "rabbit:conv_a",
++  kind: "rabbit",
++  text: "4 h of work in this chat, 62 messages. Still one task?",
++  choices: [],
++  pictures: [],
++  session_id: "conv_a",
++  session_title: "Long haul",
++  asked_at: 1,
++  url: "/c/conv_a",
++  work_s: 4.6 * 3600,
++  messages: 62,
++  can_hand_off: true,
++  ...over,
++});
++
++/** Steps as `state` or `state@owner`. */
++const ask = (title: string, ...steps: string[]) =>
++  ({
++    id: title,
++    title,
++    checkpoints: steps.map((step, i) => {
++      const [state, owner = "agent"] = step.split("@");
++      return { id: `${title}-${i}`, state, owner };
++    }),
++  }) as unknown as AeProgressAsk;
++const view = (...asks: AeProgressAsk[]) => ({ hasRecord: true, asks }) as unknown as AeProgressView;
++
++const draw = (client = new QueryClient()) =>
++  render(
++    <QueryClientProvider client={client}>
++      <AeRabbitCard sessionId="conv_a" />
++    </QueryClientProvider>,
++  );
++const ok = () => new Response(JSON.stringify({ ok: true }), { status: 200 });
++const sent = () => fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body).choice]);
++const button = (name: string) => screen.getByRole("button", { name });
++
++beforeEach(() => {
++  shown.items = [item()];
++  shown.view = null;
++  fetchMock.mockReset().mockImplementation(async () => ok());
++});
++afterEach(cleanup);
++
++describe("the words", () => {
++  it("counts asks with a record and messages without one", () => {
++    expect(aeRabbitTitle(item(), 3)).toBe("4 h of work in this chat, 3 asks. Still one task?");
++    expect(aeRabbitTitle(item(), 1)).toContain("1 ask.");
++    expect(aeRabbitTitle(item({ work_s: 2100 }), 0)).toBe(
++      "35 min of work in this chat, 62 messages. Still one task?",
++    );
++    expect(aeWorkTime(0)).toBe("1 min");
++  });
++
++  it.each([
++    [["done", "done"], "done", 100],
++    [["dropped", "parked"], "done", 100],
++    [["done", "needs_you", "next"], "waits for your answer", 33],
++    [["done", "needs_you@pr:x", "dropped"], "waits for your answer", 50],
++    [["done", "next@pr:x"], "one merge left", 50],
++    [["next@pr:x", "running@pr:y"], "2 merges left", 0],
++    [["next@pr:x", "running"], "2 steps left", 0],
++    [["done", "done", "done", "running"], "1 step left", 75],
++  ])("says %j as %s", (steps, state, percent) => {
++    const [row] = aeRabbitRows(view(ask("A", ...steps))).rows;
++    expect(row.state).toBe(state);
++    expect(Math.round(row.percent)).toBe(percent);
++  });
++
++  it("is a check, never a question card", () => {
++    expect(aeWaitingIsCard(item())).toBe(false);
++    expect(aeWaitingKindLabel("rabbit")).toBe("CHECK");
++    expect(aeWaitWord("rabbit")).toBe("check");
++  });
++});
++
++describe("the card", () => {
++  it("draws nothing for a chat with no check", () => {
++    shown.items = [item({ session_id: "conv_b" })];
++    draw();
++    expect(screen.queryByTestId("ae-rabbit-card")).toBeNull();
++  });
++
++  it("draws no rows without a record, and five at most with one", () => {
++    const { unmount } = draw();
++    expect(screen.getByRole("heading")).toHaveTextContent("62 messages");
++    expect(screen.queryAllByTestId("ae-rabbit-row")).toHaveLength(0);
++    unmount();
++    shown.view = view(...Array.from({ length: 7 }, (_, i) => ask(`Ask ${i}`, "running")));
++    draw();
++    expect(screen.getByRole("heading")).toHaveTextContent("7 asks");
++    expect(screen.getAllByTestId("ae-rabbit-row")).toHaveLength(5);
++    expect(screen.getByText("+2 more")).toBeInTheDocument();
++  });
++
++  it.each([
++    ["Keep going", "keep"],
++    ["Park it", "park"],
++  ])("posts %s once, and never submits the composer", async (name, choice) => {
++    draw();
++    expect(button(name)).toHaveAttribute("type", "button");
++    fireEvent.click(button(name));
++    fireEvent.click(button(name));
++    await waitFor(() => expect(button(name)).toBeEnabled());
++    expect(sent()).toEqual([["/v1/ae/sessions/conv_a/rabbit", choice]]);
++  });
++
++  it.each([
++    ["Park it", "parked"],
++    ["Keep going", "working"],
++  ])("%s leaves the chat's cached row %s", async (name, status) => {
++    const client = new QueryClient();
++    const row = { id: "conv_a", labels: { "ae.status": "working", "ae.next": "ship it" } };
++    client.setQueryData(["pinned-conversations"], { conversations: [row] });
++    draw(client);
++    fireEvent.click(button(name));
++    await waitFor(() => expect(button(name)).toBeEnabled());
++    const held = client.getQueryData<{ conversations: unknown[] }>(["pinned-conversations"]);
++    expect(held?.conversations).toEqual([
++      { id: "conv_a", labels: { "ae.status": status, "ae.next": "ship it" } },
++    ]);
++  });
++
++  it("asks once more before a hand off, and Back posts nothing", async () => {
++    draw();
++    fireEvent.click(button("Hand off what is left ›"));
++    expect(screen.getByText(/This one becomes a reference\./)).toBeInTheDocument();
++    expect(button("Hand off")).toHaveFocus();
++    fireEvent.click(button("Back"));
++    expect(button("Hand off what is left ›")).toHaveFocus();
++    expect(fetchMock).not.toHaveBeenCalled();
++    fireEvent.click(button("Hand off what is left ›"));
++    fireEvent.click(button("Hand off"));
++    await waitFor(() => expect(sent()).toEqual([["/v1/ae/sessions/conv_a/rabbit", "handoff"]]));
++  });
++
++  it("hides the hand off where the chat cannot do one", () => {
++    shown.items = [item({ can_hand_off: false })];
++    draw();
++    expect(screen.queryByRole("button", { name: /Hand off/ })).toBeNull();
++    expect(button("Park it")).toBeInTheDocument();
++  });
++
++  it("says why a press was not taken and stays", async () => {
++    fetchMock.mockImplementation(
++      async () =>
++        new Response(JSON.stringify({ error: { message: "Try again." } }), { status: 502 }),
++    );
++    draw();
++    fireEvent.click(button("Keep going"));
++    expect(await screen.findByRole("alert")).toHaveTextContent("Try again.");
++    expect(button("Keep going")).toBeEnabled();
++  });
++});
+diff --git a/web/src/components/AeRabbitCard.tsx b/web/src/components/AeRabbitCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad263de304243d6ec6b8a69c7f6790c6fa38ff29
+--- /dev/null
++++ b/web/src/components/AeRabbitCard.tsx
+@@ -0,0 +1,187 @@
++// The rabbit hole check above the composer (omnigent-ae, 2026-12-17): what the chat has worked on,
++// and three ways on. It sits flush on the composer's gray bar and holds nothing: the chat keeps
++// working and messages go in while it waits.
++
++import { useQueryClient } from "@tanstack/react-query";
++import { CheckIcon, ClockIcon } from "lucide-react";
++import { useEffect, useRef, useState } from "react";
++import { Button } from "@/components/ui/button";
++import { useAeProgress } from "@/hooks/useAeProgress";
++import { AE_PROGRESS_WARN_TEXT } from "@/lib/aeProgress";
++import {
++  type AeRabbitChoice,
++  aePostRabbit,
++  aeRabbitItem,
++  aeRabbitRows,
++  aeRabbitTitle,
++} from "@/lib/aeRabbitCard";
++import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
++import { type AeWaitingItem, useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { cn } from "@/lib/utils";
++
++/** 32 px high on a desktop, 44 px to tap on a phone. */
++const BTN = "px-3 text-sm max-md:h-11 max-md:flex-auto";
++/** The outline variant's own dark border cannot be seen on the amber wash. */
++const OUTLINE = "bg-card font-normal dark:border-border-strong/50 dark:bg-card";
++
++/** Posts one press at a time, then rereads the waiting list, which drops the answered check.
++ *  Park it also shows the new status on the chat's cached rows, as the status menu does. */
++export function useAeRabbitPress(sessionId: string) {
++  const queryClient = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const press = async (choice: AeRabbitChoice) => {
++    if (busy) return;
++    setBusy(true);
++    setError(null);
++    try {
++      await aePostRabbit(sessionId, choice);
++      if (choice === "park") overlayAeStatusIntoCaches(queryClient, sessionId, "parked");
++      await queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not reach the server. Try again.");
++    } finally {
++      setBusy(false);
++    }
++  };
++  return { press, busy, error };
++}
++
++export function AeRabbitCard({ sessionId }: { sessionId: string | null | undefined }) {
++  const item = aeRabbitItem(useAeWaitingShown(), sessionId);
++  return item && sessionId ? <Card key={item.id} item={item} sessionId={sessionId} /> : null;
++}
++
++function Card({ item, sessionId }: { item: AeWaitingItem; sessionId: string }) {
++  const { rows, more, total } = aeRabbitRows(useAeProgress(sessionId).data);
++  const { press, busy, error } = useAeRabbitPress(sessionId);
++  const [confirming, setConfirming] = useState(false);
++  const confirmRef = useRef<HTMLButtonElement>(null);
++  const handOffRef = useRef<HTMLButtonElement>(null);
++  const wasConfirming = useRef(false);
++  // The pressed button leaves the page, so the keyboard goes where the choice went.
++  useEffect(() => {
++    if (confirming) confirmRef.current?.focus();
++    else if (wasConfirming.current) handOffRef.current?.focus();
++    wasConfirming.current = confirming;
++  }, [confirming]);
++  const title = aeRabbitTitle(item, total);
++  return (
++    <section
++      aria-label="Rabbit hole check"
++      data-testid="ae-rabbit-card"
++      className="mx-3 overflow-hidden rounded-t-2xl border border-b-0 border-border bg-card shadow-[0_-4px_16px_#0000000d]"
++    >
++      <div
++        className={cn(
++          "flex flex-col gap-2.5 border-t-2 border-warning bg-warning/8 px-3.5 pt-3 pb-3.5",
++          // The hand-off line is one line more: the card grows for it, so no row is cut.
++          confirming ? "max-h-[70dvh]" : "max-h-[60dvh]",
++        )}
++      >
++        <p
++          className={cn(
++            "flex items-center gap-1.5 text-[11px] leading-5 tracking-[.08em] uppercase",
++            AE_PROGRESS_WARN_TEXT,
++          )}
++        >
++          <ClockIcon aria-hidden className="size-4 shrink-0" />
++          Rabbit hole check · the chat keeps working
++        </p>
++        <h4 className="text-[15px] leading-[21px] font-semibold text-foreground">{title}</h4>
++        {rows.length > 0 && (
++          <ul className="flex min-h-14 flex-col gap-2 overflow-y-auto [scrollbar-color:var(--border-strong)_transparent] [scrollbar-width:thin]">
++            {rows.map((row) => (
++              <li
++                key={row.id}
++                data-testid="ae-rabbit-row"
++                className="flex shrink-0 items-center gap-2 rounded-lg border border-border bg-card py-[7px] pr-2 pl-2.5"
++              >
++                <div className="min-w-0 flex-1">
++                  <span className="block truncate text-[13.5px] leading-5" title={row.title}>
++                    {row.title}
++                  </span>
++                  <span className="block truncate text-xs text-muted-foreground">{row.state}</span>
++                </div>
++                <span
++                  aria-hidden
++                  className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-border md:w-[72px]"
++                >
++                  <span className="block h-full bg-success" style={{ width: `${row.percent}%` }} />
++                </span>
++              </li>
++            ))}
++            {more > 0 && <li className="px-2.5 text-xs text-muted-foreground">+{more} more</li>}
++          </ul>
++        )}
++        {confirming ? (
++          <>
++            <p className="text-sm text-foreground">
++              The chat writes up what is left and starts a new chat. This one becomes a reference.
++            </p>
++            <div className="flex flex-wrap items-center gap-2">
++              <Button
++                ref={confirmRef}
++                type="button"
++                className={cn(BTN, "font-normal")}
++                disabled={busy}
++                onClick={() => void press("handoff")}
++              >
++                <CheckIcon aria-hidden />
++                Hand off
++              </Button>
++              <Button
++                type="button"
++                variant="outline"
++                className={cn(BTN, OUTLINE)}
++                disabled={busy}
++                onClick={() => setConfirming(false)}
++              >
++                Back
++              </Button>
++            </div>
++          </>
++        ) : (
++          <div className="flex flex-wrap items-center gap-2">
++            <Button
++              type="button"
++              className={cn(BTN, "font-normal max-md:basis-full")}
++              disabled={busy}
++              onClick={() => void press("keep")}
++            >
++              <CheckIcon aria-hidden />
++              Keep going
++            </Button>
++            {item.can_hand_off && (
++              <Button
++                ref={handOffRef}
++                type="button"
++                variant="outline"
++                className={cn(BTN, OUTLINE)}
++                disabled={busy}
++                onClick={() => setConfirming(true)}
++              >
++                Hand off what is left ›
++              </Button>
++            )}
++            <Button
++              type="button"
++              variant="outline"
++              className={cn(BTN, OUTLINE)}
++              disabled={busy}
++              onClick={() => void press("park")}
++            >
++              Park it
++            </Button>
++          </div>
++        )}
++        {error && (
++          <p role="alert" className="text-xs text-destructive">
++            {error}
++          </p>
++        )}
++      </div>
++    </section>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 419491e529ec9aa47624efebc6b7620deabea173..492ae8648580d765d4899a35d748f89eb779b6e6 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -537,6 +537,36 @@ describe("a secret request in the inbox", () => {
+   });
+ });
+ 
++describe("a rabbit hole check in the inbox", () => {
++  const check = () =>
++    item({
++      id: "rabbit:s1",
++      kind: "rabbit",
++      text: "4 h of work in this chat, 62 messages. Still one task?",
++      choices: [],
++      session_id: "s1",
++    });
++
++  it("takes Keep going and Open chat, with no box and no x", () => {
++    renderInbox([check()], "elsewhere");
++    const at = within(row("rabbit:s1"));
++    expect(row("rabbit:s1")).toHaveTextContent("CHECK");
++    expect(row("rabbit:s1").querySelector("input, textarea")).toBeNull();
++    expect(at.getAllByRole("button").map((b) => b.textContent)).toEqual([
++      "Keep going",
++      "Open chat ›",
++    ]);
++    expect(at.queryByRole("link")).toBeNull();
++    fireEvent.click(at.getByRole("button", { name: "Open chat ›" }));
++    expect(navigateMock).toHaveBeenCalledWith("/c/s1");
++  });
++
++  it("needs no Open chat in its own chat", () => {
++    renderInbox([check()], "s1");
++    expect(within(row("rabbit:s1")).getAllByRole("button")).toHaveLength(1);
++  });
++});
++
+ describe("a conflict in the inbox", () => {
+   const CONFLICT = item({
+     id: "conflict:o/r#377",
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index f625c1889e9de293a87bf6b28532a252b3576f97..bba8047627f55d617e00d4735cf0061a673cabf7 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -50,6 +50,7 @@ import {
+ import { copyText } from "@/lib/clipboard";
+ import { Link, useNavigate } from "@/lib/routing";
+ import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
++import { useAeRabbitPress } from "@/components/AeRabbitCard";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+ import { aeRecommendedIndex } from "@/lib/aeChoiceLook";
+@@ -126,6 +127,7 @@ function KindButtons({
+     return <PromptActions item={item} here={here} />;
+   }
+   if (item.kind === "secret") return <SecretActions item={item} here={here} />;
++  if (item.kind === "rabbit") return <RabbitActions item={item} here={here} />;
+   if (item.kind === "conflict") {
+     return (
+       <span className="contents">
+@@ -496,7 +498,10 @@ export function AeWaitingRow({
+     !tick &&
+     !asking &&
+     !box &&
+-    (isStep(item) || item.kind === "secret" || (item.kind === "task" && item.choices.length === 0));
++    (isStep(item) ||
++      item.kind === "secret" ||
++      item.kind === "rabbit" ||
++      (item.kind === "task" && item.choices.length === 0));
+   const since = when && (
+     <span
+       className={cn(
+@@ -565,7 +570,9 @@ export function AeWaitingRow({
+             {buttons}
+             {since}
+             {x}
+-            {item.url && item.kind !== "secret" && <RowJump item={item} />}
++            {item.url && item.kind !== "secret" && item.kind !== "rabbit" && (
++              <RowJump item={item} />
++            )}
+           </div>
+         </article>
+       </li>
+@@ -757,6 +764,41 @@ function SecretActions({ item, here }: { item: AeWaitingItem; here: string | nul
+   );
+ }
+ 
++/** A rabbit hole check: Keep going here; parking or handing off waits in the chat's own card. */
++function RabbitActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
++  const navigate = useNavigate();
++  const { press, busy, error } = useAeRabbitPress(item.session_id ?? "");
++  if (!item.session_id) return null;
++  return (
++    <>
++      <button
++        type="button"
++        className={MAIN_BTN}
++        disabled={busy}
++        onClick={() => void press("keep")}
++        data-testid="ae-row-keep-going"
++      >
++        Keep going
++      </button>
++      {item.session_id !== here && (
++        <button
++          type="button"
++          className={OTHER_BTN}
++          onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
++          data-ae-closes-tray=""
++        >
++          Open chat ›
++        </button>
++      )}
++      {error && (
++        <span role="alert" className="text-xs text-destructive">
++          {error}
++        </span>
++      )}
++    </>
++  );
++}
++
+ function RowJump({ item }: { item: AeWaitingItem }) {
+   const external = /^https?:/.test(item.url);
+   return (
+diff --git a/web/src/components/blocks/AeApprovalPreview.tsx b/web/src/components/blocks/AeApprovalPreview.tsx
+index 1621004154c848f6bd77a0375e80c10157364ca8..4e992a576c1abc841ebc5ff931aca00deee23c5c 100644
+--- a/web/src/components/blocks/AeApprovalPreview.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.tsx
+@@ -1,8 +1,8 @@
+ // The code under an approval card's message, behind "Show details" when the ask gates
+-// the person's own message (2026-10-22). The owner: on cards such as the rabbit-hole
+-// check the owner reads the sentence at the top, and the JSON under it is noise most of the
+-// time; the owner wanted it folded by default and opened only when needed. A request-phase ask (the
+-// rabbit-hole check, the slot cap) repeats the message just sent, so its code folds. Every
++// the person's own message (2026-10-22). The owner reads the sentence at the top of such a
++// card, and the JSON under it is noise most of the time, so it is folded by default and opened
++// only when needed. A request-phase ask (the slot cap; the rabbit hole check until 2026-12-17,
++// which has its own card now) repeats the message just sent, so its code folds. Every
+ // other phase shows what the agent is about to do (a response), so that code stays in
+ // view whoever wrote the policy. A summarized tool call folds through AeApprovalSummary
+ // (2026-11-27), which passes `fold` itself.
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index ed809dcd2b74cd0eb7784c2048670d395a375ed9..e8e75f0a0be210e3639178cc035dcfc4bf4018b4 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -212,6 +212,8 @@ export function aeWaitWord(kind: string | null | undefined): string {
+       return "restart";
+     case "secret":
+       return "key";
++    case "rabbit":
++      return "check";
+     default:
+       return "answer";
+   }
+diff --git a/web/src/lib/aeRabbitCard.ts b/web/src/lib/aeRabbitCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b3f3909ad9b6c2e40171b999d2a7dc4bbbc5e1c
+--- /dev/null
++++ b/web/src/lib/aeRabbitCard.ts
+@@ -0,0 +1,90 @@
++// The rabbit hole check's card (omnigent-ae, 2026-12-17): a chat past its hours of work, or its
++// number of messages, asks once whether it is still one task. The server files it at the end of a
++// turn as a `rabbit:` item of the waiting list; nothing is held meanwhile. This file turns the
++// item and the chat's progress record into the card's words, and posts the owner's press.
++
++import type { AeProgressAsk, AeProgressView } from "@/lib/aeProgress";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { authenticatedFetch } from "@/lib/identity";
++
++/** Rows the card draws before "+N more". */
++export const AE_RABBIT_ROWS = 5;
++
++export type AeRabbitChoice = "keep" | "park" | "handoff";
++
++export interface AeRabbitRow {
++  id: string;
++  title: string;
++  /** "done", "waits for your answer", "one merge left", "3 steps left". */
++  state: string;
++  /** Done steps of the counted ones, 0 to 100. */
++  percent: number;
++}
++
++/** A chat's open check in the waiting list. */
++export function aeRabbitItem(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++): AeWaitingItem | null {
++  if (!sessionId) return null;
++  return items?.find((i) => i.kind === "rabbit" && i.session_id === sessionId) ?? null;
++}
++
++/** "4 h", or "35 min" under one hour. */
++export function aeWorkTime(workS: number): string {
++  return workS >= 3600
++    ? `${Math.floor(workS / 3600)} h`
++    : `${Math.max(1, Math.floor(workS / 60))} min`;
++}
++
++const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
++
++/** The card's heading: the asks on record, or the messages when the chat keeps no record. */
++export function aeRabbitTitle(item: AeWaitingItem, asks: number): string {
++  const size = asks
++    ? plural(asks, "ask", "asks")
++    : plural(item.messages ?? 0, "message", "messages");
++  return `${aeWorkTime(item.work_s ?? 0)} of work in this chat, ${size}. Still one task?`;
++}
++
++function rowOf(ask: AeProgressAsk): AeRabbitRow {
++  const steps = ask.checkpoints.filter((s) => s.state !== "dropped" && s.state !== "parked");
++  const left = steps.filter((s) => s.state !== "done");
++  let state: string;
++  if (left.length === 0) state = "done";
++  else if (left.some((s) => s.state === "needs_you")) state = "waits for your answer";
++  else if (left.every((s) => s.owner.startsWith("pr:")))
++    state = left.length === 1 ? "one merge left" : `${left.length} merges left`;
++  else state = `${plural(left.length, "step", "steps")} left`;
++  const percent = steps.length ? ((steps.length - left.length) / steps.length) * 100 : 100;
++  return { id: ask.id, title: ask.title, state, percent };
++}
++
++/** The asks of the chat's progress record as rows, at most five, and how many more there are. */
++export function aeRabbitRows(view: AeProgressView | null | undefined): {
++  rows: AeRabbitRow[];
++  more: number;
++  total: number;
++} {
++  const asks = view?.hasRecord ? view.asks : [];
++  return {
++    rows: asks.slice(0, AE_RABBIT_ROWS).map(rowOf),
++    more: Math.max(0, asks.length - AE_RABBIT_ROWS),
++    total: asks.length,
++  };
++}
++
++/** Posts the owner's press; throws the server's own words when it was not taken. */
++export async function aePostRabbit(sessionId: string, choice: AeRabbitChoice): Promise<void> {
++  const res = await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/rabbit`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ choice }),
++  });
++  if (res.ok) return;
++  const body = (await res.json().catch(() => null)) as { error?: { message?: unknown } } | null;
++  const message = body?.error?.message;
++  throw new Error(
++    typeof message === "string" ? message : `The server answered ${res.status}. Try again.`,
++  );
++}
+diff --git a/web/src/lib/aeStatusOverlay.ts b/web/src/lib/aeStatusOverlay.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dd0893d725e112b59f64d72a619d327f530d4df
+--- /dev/null
++++ b/web/src/lib/aeStatusOverlay.ts
+@@ -0,0 +1,69 @@
++// Paints a chat's new `ae.status` onto the cached session rows, for every control that sets one:
++// the Status menu, the Triage drag and the rabbit hole card's Park it.
++
++import type { QueryClient } from "@tanstack/react-query";
++import type { Conversation } from "@/hooks/useConversations";
++import { AE_STATUS_KEY, type AeStatus } from "@/lib/aeLabels";
++import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
++
++type Row = Pick<Conversation, "id" | "labels">;
++
++function withStatus<T extends Row>(row: T, status: AeStatus | null): T {
++  const { [AE_STATUS_KEY]: _old, ...rest } = row.labels ?? {};
++  return { ...row, labels: status ? { ...rest, [AE_STATUS_KEY]: status } : rest };
++}
++
++function overlayPages(
++  data: ConversationsInfiniteData | undefined,
++  id: string,
++  status: AeStatus | null,
++): ConversationsInfiniteData | undefined {
++  if (!data || !data.pages.some((page) => page.data.some((row) => row.id === id))) return data;
++  return {
++    ...data,
++    pages: data.pages.map((page) =>
++      page.data.some((row) => row.id === id)
++        ? { ...page, data: page.data.map((row) => (row.id === id ? withStatus(row, status) : row)) }
++        : page,
++    ),
++  };
++}
++
++/**
++ * Paint the new status onto every cached copy of the row (the flat lists, the
++ * project folders, the pinned list, the pinned-row backfill), in place rather
++ * than by refetch: upstream's pin and archive overlays explain why, since the
++ * list route can lag a PATCH and an immediate refetch bounces the row back.
++ * The server's push converges it afterwards.
++ */
++export function overlayAeStatusIntoCaches(
++  queryClient: QueryClient,
++  id: string,
++  status: AeStatus | null,
++): void {
++  for (const queryKey of [["conversations"], ["project-sessions"]]) {
++    for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
++      queryKey,
++    })) {
++      const next = overlayPages(data, id, status);
++      if (next !== data) queryClient.setQueryData(key, next);
++    }
++  }
++  // `PINNED_CONVERSATIONS_KEY` in useConversations, spelled out so the sidebar
++  // suites that mock that module need not stub one more export.
++  queryClient.setQueryData<{ conversations: Conversation[] } | undefined>(
++    ["pinned-conversations"],
++    (old) =>
++      old && old.conversations.some((row) => row.id === id)
++        ? {
++            ...old,
++            conversations: old.conversations.map((row) =>
++              row.id === id ? withStatus(row, status) : row,
++            ),
++          }
++        : old,
++  );
++  queryClient.setQueryData<Conversation | null | undefined>(["conversation-backfill", id], (old) =>
++    old ? withStatus(old, status) : old,
++  );
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 40656eec050c0ef56c5ecf4aa697a0805ed94d62..fcafc2ae67a54cd6c002dd32d916b4bb25766e7d 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -33,7 +33,8 @@ export type AeWaitingKind =
+   | "stopped"
+   | "prompt"
+   | "stuck"
+-  | "secret";
++  | "secret"
++  | "rabbit";
+ 
+ export interface AeWaitingPicture {
+   path: string;
+@@ -115,6 +116,12 @@ export interface AeWaitingItem {
+   tool_name?: string | null;
+   /** A `prompt` item: a question that needs words, not a tool approval. */
+   is_question?: boolean;
++  /** A `rabbit` item: the seconds the chat's own turns ran when it asked. */
++  work_s?: number;
++  /** A `rabbit` item: the owner's messages when it asked. */
++  messages?: number;
++  /** A `rabbit` item: the chat can hand its work to a new one. */
++  can_hand_off?: boolean;
+ }
+ 
+ /** A card a newer one replaced, restorable until `undo_until` (epoch seconds). */
+@@ -169,6 +176,7 @@ export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
+   prompt: "POP-UP",
+   stuck: "STUCK",
+   secret: "SECRET",
++  rabbit: "CHECK",
+   merge: "MERGE",
+   conflict: "CONFLICT",
+   stopped: "STOPPED",
+@@ -183,6 +191,7 @@ const CARD_ORDER: Record<string, number> = { decide: 0, vote: 1, run: 2, task: 3
+ // A `conflict:` item is a pull request's state, never a card: nothing answers or clears it.
+ // A pop-up (`prompt:`) or a chat whose pop-up is gone (`stuck:`) is answered in its chat, never as a card.
+ // A secret request (`secret:`) is answered in the vault card of its chat and nowhere else.
++// A rabbit hole check (`rabbit:`) is answered by its own card's buttons.
+ const PREFIXES = [
+   "step:",
+   "prstep:",
+@@ -192,6 +201,7 @@ const PREFIXES = [
+   "prompt:",
+   "stuck:",
+   "secret:",
++  "rabbit:",
+ ];
+ 
+ /** A progress step, never a card: a step on the user, or a merge wait the server read (`prstep:`). */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 93db3a17506d66125ecaa6cc3b0d8a91307b85a3..03cf211ade2df14cf8d73a4e57ff2a0d9452ae84 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -174,9 +174,11 @@ export function aeChatSummary(group: AeInboxGroup): { line: string; mark: string
+   let stopped = 0;
+   let conflicts = 0;
+   let keys = 0;
++  let checks = 0;
+   for (const item of group.items) {
+     if (item.kind === "stopped") stopped += 1;
+     else if (item.kind === "secret") keys += 1;
++    else if (item.kind === "rabbit") checks += 1;
+     else if (aeIsStepId(item.id)) steps += 1;
+     else if (item.kind === "merge" || item.kind === "conflict") prs += 1;
+     else answers += 1;
+@@ -187,6 +189,7 @@ export function aeChatSummary(group: AeInboxGroup): { line: string; mark: string
+   const line = [
+     ...part(answers, "answer", "answers"),
+     ...part(keys, "key", "keys"),
++    ...part(checks, "check", "checks"),
+     ...part(steps, "step", "steps"),
+     ...part(prs, "pull request", "pull requests"),
+     ...part(stopped, "stopped", "stopped"),
+diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
+index 920f0a0e7502a237faf1e24451d1fff4399c9921..2b6624be18f8e730b18004b5c1ad7b428a127099 100644
+--- a/web/src/pages/ChatPage.composer.test.tsx
++++ b/web/src/pages/ChatPage.composer.test.tsx
+@@ -41,6 +41,7 @@ import { composerContextToLabels } from "@/lib/composerContextAdapters";
+ import { aeWithClaudeVersions } from "@/lib/aeClaudeModels";
+ import { CHAT_COLUMN_WIDTH } from "./chatLayout";
+ 
++vi.mock("@/components/AeRabbitCard", () => ({ AeRabbitCard: () => null }));
+ vi.mock("@/shell/ClaudeAccounts", () => ({ ClaudeAccounts: () => null }));
+ vi.mock("@/shell/AeClaudeAccountSubmenu", () => ({ AeClaudeAccountSubmenu: () => null }));
+ // Switch harness opens AppShell's fork dialog; the composer renders without AppShell here.
+diff --git a/web/src/pages/ChatPage.mention.test.tsx b/web/src/pages/ChatPage.mention.test.tsx
+index 4e9aa448d84c22f5dc8ea0d7ee4f63160343a679..ecadb26bd0d613715f336741cc2c9cd417e21079 100644
+--- a/web/src/pages/ChatPage.mention.test.tsx
++++ b/web/src/pages/ChatPage.mention.test.tsx
+@@ -40,6 +40,7 @@ function resetWorkspaceMock() {
+   ws.rootLoading = false;
+   ws.dirLoading = false;
+ }
++vi.mock("@/components/AeRabbitCard", () => ({ AeRabbitCard: () => null }));
+ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
+   const actual = await importOriginal<typeof UseWorkspaceChangedFilesModule>();
+   return {
+diff --git a/web/src/pages/ChatPage.statusLine.test.tsx b/web/src/pages/ChatPage.statusLine.test.tsx
+index dfb876077af3c4570b32157772ce9adb2801a8f0..22c346e7458f1c2991a36d6283c7cd6d84380768 100644
+--- a/web/src/pages/ChatPage.statusLine.test.tsx
++++ b/web/src/pages/ChatPage.statusLine.test.tsx
+@@ -1,5 +1,6 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
++vi.mock("@/components/AeRabbitCard", () => ({ AeRabbitCard: () => null }));
+ vi.mock("@/hooks/useSkills", () => ({
+   useSkills: () => ({ skills: [], skillsStatus: "ready", refetch: vi.fn() }),
+ }));
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 5b13fde2cd96ce422abf2358b8fb164c14d6a94c..25651b1b93570b791bdc2dc543a5dc1b93906301 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -56,6 +56,7 @@ import {
+ import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
+ import { useAppName } from "@/lib/branding";
+ import { cn } from "@/lib/utils";
++import { AeRabbitCard } from "@/components/AeRabbitCard";
+ import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
+ import {
+   serverSwitcherHiddenForSurface,
+@@ -3737,6 +3738,7 @@ function ComposerImpl(
+             SubagentComposerTray). Truthy (not just non-null) so an empty
+             label never peeks a nameless tray. */}
+         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
++        <AeRabbitCard sessionId={conversationId} />
+         <ComposerWorkspaceBar
+           data-testid="composer-workspace-controls"
+           className={cn(
+diff --git a/web/src/shell/AeStatusMenu.test.tsx b/web/src/shell/AeStatusMenu.test.tsx
+index 35cf69f3f1a2849d2738663d4403326045886c17..248ccd0d39642a0f358048858608ec9ae15c70b2 100644
+--- a/web/src/shell/AeStatusMenu.test.tsx
++++ b/web/src/shell/AeStatusMenu.test.tsx
+@@ -37,8 +37,8 @@ import {
+   AeStatusMenu,
+   applyAeStatus,
+   checkAeSlotRoom,
+-  overlayAeStatusIntoCaches,
+ } from "./AeStatusMenu";
++import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
+ 
+ function conv(id: string, extra: Partial<Conversation> = {}): Conversation {
+   return {
+diff --git a/web/src/shell/AeStatusMenu.tsx b/web/src/shell/AeStatusMenu.tsx
+index 758b12646efcb1273f78e8e724a076a1905bc6a0..4154fa1c8f35e0a8177758196da5536c3cfad323 100644
+--- a/web/src/shell/AeStatusMenu.tsx
++++ b/web/src/shell/AeStatusMenu.tsx
+@@ -31,6 +31,7 @@ import {
+   rememberAeSlotLimit,
+ } from "@/lib/aeSlotLimit";
+ import { authenticatedFetch } from "@/lib/identity";
++import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
+ import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
+ import { AeMenuFold } from "@/shell/AeMenuFold";
+ 
+@@ -257,68 +258,6 @@ export function slotsFullMessage(room: Extract<AeSlotRoom, { ok: false }>): stri
+   );
+ }
+ 
+-// ── the cache overlay ────────────────────────────────────────────────────
+-
+-function withStatus<T extends Row>(row: T, status: AeStatus | null): T {
+-  const { [AE_STATUS_KEY]: _old, ...rest } = row.labels ?? {};
+-  return { ...row, labels: status ? { ...rest, [AE_STATUS_KEY]: status } : rest };
+-}
+-
+-function overlayPages(
+-  data: ConversationsInfiniteData | undefined,
+-  id: string,
+-  status: AeStatus | null,
+-): ConversationsInfiniteData | undefined {
+-  if (!data || !data.pages.some((page) => page.data.some((row) => row.id === id))) return data;
+-  return {
+-    ...data,
+-    pages: data.pages.map((page) =>
+-      page.data.some((row) => row.id === id)
+-        ? { ...page, data: page.data.map((row) => (row.id === id ? withStatus(row, status) : row)) }
+-        : page,
+-    ),
+-  };
+-}
+-
+-/**
+- * Paint the new status onto every cached copy of the row (the flat lists, the
+- * project folders, the pinned list, the pinned-row backfill), in place rather
+- * than by refetch: upstream's pin and archive overlays explain why, since the
+- * list route can lag a PATCH and an immediate refetch bounces the row back.
+- * The server's push converges it afterwards.
+- */
+-export function overlayAeStatusIntoCaches(
+-  queryClient: QueryClient,
+-  id: string,
+-  status: AeStatus | null,
+-): void {
+-  for (const queryKey of [["conversations"], ["project-sessions"]]) {
+-    for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+-      queryKey,
+-    })) {
+-      const next = overlayPages(data, id, status);
+-      if (next !== data) queryClient.setQueryData(key, next);
+-    }
+-  }
+-  // `PINNED_CONVERSATIONS_KEY` in useConversations, spelled out so the sidebar
+-  // suites that mock that module need not stub one more export.
+-  queryClient.setQueryData<{ conversations: Conversation[] } | undefined>(
+-    ["pinned-conversations"],
+-    (old) =>
+-      old && old.conversations.some((row) => row.id === id)
+-        ? {
+-            ...old,
+-            conversations: old.conversations.map((row) =>
+-              row.id === id ? withStatus(row, status) : row,
+-            ),
+-          }
+-        : old,
+-  );
+-  queryClient.setQueryData<Conversation | null | undefined>(["conversation-backfill", id], (old) =>
+-    old ? withStatus(old, status) : old,
+-  );
+-}
+-
+ // ── the action ───────────────────────────────────────────────────────────
+ 
+ /**

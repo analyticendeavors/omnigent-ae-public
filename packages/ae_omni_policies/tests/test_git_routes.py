@@ -45,6 +45,8 @@ NEW_POSTS = {
     "/git/users/clear",
     "/git/company/token",
     "/git/company/clear",
+    "/git/company/app",
+    "/git/company/app/clear",
 }
 
 
@@ -111,6 +113,14 @@ class GitHub:
             return httpx.Response(200, json=rows if request.url.params["page"] == "1" else [])
         if path == "/graphql":
             variables = json.loads(request.content)["variables"]
+            if "q" in variables:
+                # A community search of the company load (2026-12-10): nothing open.
+                found = {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}
+                repos = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+                owner = {"repositories": repos}
+                return httpx.Response(
+                    200, json={"data": {"search": found, "repositoryOwner": owner}}
+                )
             repo = f"{variables['owner']}/{variables['name']}"
             self.reads.append((repo, bearer))
             allowed = self.readable.get(bearer, set())
@@ -253,6 +263,8 @@ BODIES: dict[str, dict[str, Any]] = {
     "/git/users/clear": {"login": "second@example.com"},
     "/git/company/token": {"owner": "example-org", "token": TOKEN_A},
     "/git/company/clear": {"owner": "example-org"},
+    "/git/company/app": {"app_id": "123456", "private_key": "x"},
+    "/git/company/app/clear": {},
 }
 
 
@@ -521,6 +533,21 @@ async def test_another_admin_sees_nothing_of_a_personal_list_but_a_count(
     assert not [r for r in gh.reads if r[1] != TOKEN_A]
 
 
+async def test_a_personal_answer_says_whether_the_company_list_is_set_up(
+    client: httpx.AsyncClient, ae_admins: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ae_admins.add("second@example.com")
+    monkeypatch.delenv("AE_GIT_SWEEP_CONFIG", raising=False)
+    monkeypatch.delenv("AE_GIT_VIEW_ONLY", raising=False)
+    monkeypatch.setenv("AE_GIT_REPOS", "example-org/web")
+    answer = (await client.get("/v1/ae/git?scope=mine", headers=SECOND)).json()
+    # An empty personal list on a server whose company list is set up.
+    assert answer["configured"] is False and answer["company_configured"] is True
+    monkeypatch.delenv("AE_GIT_REPOS")
+    answer = (await client.get("/v1/ae/git?scope=mine&fresh=true", headers=SECOND)).json()
+    assert answer["configured"] is False and answer["company_configured"] is False
+
+
 async def test_offboarding_drops_a_login_and_cannot_be_used_on_yourself(
     client: httpx.AsyncClient, ae_admins: set[str], gh: GitHub, key: str
 ) -> None:
@@ -672,6 +699,125 @@ async def test_a_company_token_needs_the_key(
     assert gh.seen == []
 
 
+# ── the GitHub App (2026-12-18) ───────────────────────────────────────────────────────────────
+
+
+def _app_pem() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    made = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return made.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+APP_PEM = _app_pem()
+
+
+@pytest.fixture()
+def app_github(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    from ae_omni_policies import github_app
+
+    state: dict[str, Any] = {"app_status": 200, "calls": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"].append(request.url.path)
+        if request.url.path == "/app":
+            if state["app_status"] != 200:
+                return httpx.Response(state["app_status"], json={"message": "bad"})
+            return httpx.Response(200, json={"slug": "ae-reader"})
+        if request.url.path == "/users/example-org/installation":
+            return httpx.Response(200, json={"id": 9})
+        if request.url.path.startswith("/app/installations/"):
+            return httpx.Response(
+                201, json={"token": "ghs_x", "expires_at": "2099-01-01T00:00:00Z"}
+            )
+        return httpx.Response(404)
+
+    github_app.clear_caches()
+    monkeypatch.setattr(github_app, "TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setenv("AE_GIT_REPOS", "example-org/web, other-org/api")
+    yield state
+    github_app.clear_caches()
+
+
+async def test_saving_the_app_checks_with_github_and_never_echoes_the_key(
+    client: httpx.AsyncClient, ae_admins: set[str], key: str, app_github: dict[str, Any]
+) -> None:
+    flat = " ".join(APP_PEM.split("\n"))
+    got = await post(client, "/git/company/app", {"app_id": "123456", "private_key": flat})
+    assert got.status_code == 200, got.text
+    assert "BEGIN" not in got.text and "MII" not in got.text
+    app = got.json()["app"]
+    assert app["configured"] is True and app["app_slug"] == "ae-reader"
+    assert app["installed"] == {"example-org": True, "other-org": False} or app[
+        "installed_on"
+    ] == ["example-org"]
+    assert card_secrets.get_token(card_secrets.app_id_record()) == "123456"
+    assert "BEGIN RSA PRIVATE KEY" in (card_secrets.get_token(card_secrets.app_key_record()) or "")
+    setup = (await post(client, "/git/company/clear", {"owner": "example-org"})).json()
+    assert "BEGIN" not in json.dumps(setup)
+
+
+async def test_the_app_routes_refuse_bad_input_and_a_member(
+    client: httpx.AsyncClient, ae_admins: set[str], key: str, app_github: dict[str, Any]
+) -> None:
+    member = await post(
+        client, "/git/company/app", {"app_id": "1", "private_key": APP_PEM}, MEMBER
+    )
+    assert member.status_code == 403
+    bad_id = await post(client, "/git/company/app", {"app_id": "12ab", "private_key": APP_PEM})
+    assert bad_id.status_code == 422
+    bad_pem = await post(client, "/git/company/app", {"app_id": "1", "private_key": "nope"})
+    assert bad_pem.status_code == 422 and "nope" not in bad_pem.text
+    assert app_github["calls"] == []
+    app_github["app_status"] = 401
+    refused = await post(client, "/git/company/app", {"app_id": "1", "private_key": APP_PEM})
+    assert refused.status_code == 422 and "Nothing was saved" in refused.text
+    assert card_secrets.get_token(card_secrets.app_id_record()) is None
+
+
+async def test_a_refused_replace_leaves_the_old_apps_names_and_tokens(
+    client: httpx.AsyncClient, ae_admins: set[str], key: str, app_github: dict[str, Any]
+) -> None:
+    from ae_omni_policies import github_app
+
+    saved = await post(client, "/git/company/app", {"app_id": "123456", "private_key": APP_PEM})
+    assert saved.status_code == 200 and saved.json()["app"]["app_slug"] == "ae-reader"
+    before = github_app.status(["example-org"])
+    assert before["installed"]["example-org"] is True
+    app_github["app_status"] = 401
+    refused = await post(client, "/git/company/app", {"app_id": "999", "private_key": APP_PEM})
+    assert refused.status_code == 422
+    after = github_app.status(["example-org"])
+    assert (after["app_id"], after["app_slug"], after["installed"]) == (
+        "123456",
+        "ae-reader",
+        before["installed"],
+    )
+
+
+async def test_the_app_needs_the_secrets_key(
+    client: httpx.AsyncClient, ae_admins: set[str], app_github: dict[str, Any]
+) -> None:
+    got = await post(client, "/git/company/app", {"app_id": "1", "private_key": APP_PEM})
+    assert got.status_code == 409 and app_github["calls"] == []
+
+
+async def test_clearing_the_app_removes_both_records(
+    client: httpx.AsyncClient, ae_admins: set[str], key: str, app_github: dict[str, Any]
+) -> None:
+    saved = await post(client, "/git/company/app", {"app_id": "123456", "private_key": APP_PEM})
+    assert saved.status_code == 200
+    cleared = await post(client, "/git/company/app/clear", {})
+    assert cleared.status_code == 200 and cleared.json()["app"]["configured"] is False
+    assert card_secrets.get_token(card_secrets.app_id_record()) is None
+    assert card_secrets.get_token(card_secrets.app_key_record()) is None
+
+
 # ── Needs you ─────────────────────────────────────────────────────────────────────────────────
 
 
@@ -760,13 +906,13 @@ async def test_the_list_and_every_chat_route_for_a_personal_item(
 
 async def test_the_personal_source_is_the_git_cards_and_goes_off_with_it() -> None:
     git = admin_cards.BY_ID["git"]
-    assert git.sources == ("git", "git-mine")
+    assert git.sources == ("git", "git-mine", "issues", "community")
     assert "AE_CARD_SECRETS_KEY" in git.secret_keys
     assert attention.SOURCE_NAMES["git-mine"] == "My Git repos"
     assert "git-mine" in attention.SOURCES and attention.line_source("pr-ready") == "git"
     assert attention.LINES["git-mine"] == attention.LINES["git"]
     admin_cards.store().set_on("git", False, "owner@example.com", 0)
-    assert {"git", "git-mine"} <= admin_cards.off_sources()
+    assert {"git", "git-mine", "issues", "community"} <= admin_cards.off_sources()
     assert await attention.kick_personal(datetime.now(UTC)) == []
 
 
@@ -837,6 +983,8 @@ async def test_a_malformed_body_never_brings_a_pasted_token_back(
         "/git/users/clear": {"login": "second@example.com"},
         "/git/company/token": {"owner": "example-org", "token": TOKEN_M},
         "/git/company/clear": {"owner": "example-org"},
+        "/git/company/app": {"app_id": "12345", "private_key": TOKEN_M},
+        "/git/company/app/clear": {},
     }[path]
     bodies: list[Any] = [
         # a missing field, with the token (when the route takes one) still in the body

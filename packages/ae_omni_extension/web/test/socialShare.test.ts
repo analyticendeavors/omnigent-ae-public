@@ -3,15 +3,17 @@
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetSavers } from "../src/social/postSave";
 import type { SocialSlot, SocialView } from "../src/api";
 import { copyText } from "../src/lot";
-import { LIMIT, countChars, resetEditorStash } from "../src/socialEditor";
+import { copyDraft, startFreshCopy } from "../src/socialActions";
+import { LIMIT, countChars } from "../src/social/postText";
 import { noteReturn, resetPosted } from "../src/socialPosted";
-import { resetShareProbe } from "../src/socialShare";
+import { resetShareProbe, shareToLinkedin } from "../src/socialShare";
 import { closeSocialView, openSocialView } from "../src/socialView";
-import { IMAGE_WAIT_MS } from "../src/socialEditor";
-import { resetVisuals } from "../src/socialVisual";
-import { boldFirstLine, isFirstLineBold, unboldFirstLine } from "../src/socialWords";
+import { IMAGE_WAIT_MS } from "../src/social/postText";
+import { loadMotion, loadVisual, resetVisuals, setMotion } from "../src/socialVisual";
+import { boldFirstLine, draftHtml, isFirstLineBold, unboldFirstLine } from "../src/socialWords";
 import { resetTiles } from "../src/tiles";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
@@ -100,8 +102,7 @@ function stub(slot: SocialSlot, draft: string | null = null) {
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
-const all = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
-const btn = (label: string) => all("button").find((b) => b.textContent === label) as HTMLButtonElement;
+const k = (key: string) => q(`[data-k="${key}"]`) as HTMLButtonElement;
 
 /** The calls that really shared (a probe shares nothing). */
 const shares = (share: { mock: { calls: Array<[{ probe?: true; text?: string; files?: File[] }]> } }) =>
@@ -112,11 +113,12 @@ async function openEditor(slot: SocialSlot, draft: string | null = null) {
   openSocialView(s.context, view([slot]), null, vi.fn(async () => undefined), slot.id);
   await flush();
   await flush();
+  k("write")?.click(); // a post with no text yet opens on that, not in the text box
   return s;
 }
 
 beforeEach(() => {
-  resetEditorStash();
+  resetSavers();
   resetTiles();
   resetPosted();
   resetVisuals();
@@ -163,6 +165,99 @@ describe("copyText", () => {
   });
 });
 
+describe("draftHtml", () => {
+  it("makes one paragraph per line, and an empty paragraph for a blank line", () => {
+    expect(draftHtml("one\ntwo\n\nthree")).toBe("<p>one</p><p>two</p><p><br></p><p>three</p>");
+    expect(draftHtml("a\r\n\r\n\r\nb")).toBe("<p>a</p><p><br></p><p><br></p><p>b</p>");
+    expect(draftHtml("single")).toBe("<p>single</p>");
+  });
+
+  it("escapes markup and leaves links and hashtags as text", () => {
+    expect(draftHtml(`<b>"A" & 'B'</b>`)).toBe("<p>&lt;b&gt;&quot;A&quot; &amp; &#39;B&#39;&lt;/b&gt;</p>");
+    expect(draftHtml("https://example.test/a_b #PowerBI")).toBe("<p>https://example.test/a_b #PowerBI</p>");
+    const host = document.createElement("div");
+    host.innerHTML = draftHtml("https://example.test/?a=1&b=2");
+    expect(host.textContent).toBe("https://example.test/?a=1&b=2");
+    expect(host.querySelector("a")).toBeNull();
+  });
+});
+
+describe("a draft on the clipboard", () => {
+  class Item {
+    constructor(readonly types: Record<string, Blob | Promise<Blob>>) {}
+  }
+  const read = async (item: Item, type: string) => (await item.types[type]).text();
+  const clipboard = (value: unknown) => Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  const written: Item[] = [];
+  const write = vi.fn(async (items: Item[]) => {
+    written.push(...items);
+  });
+
+  beforeEach(() => {
+    written.length = 0;
+    write.mockClear();
+    vi.stubGlobal("ClipboardItem", Item);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(document, "execCommand");
+    Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  /** An execCommand that fires the copy event as a browser does, and keeps what the listener set. */
+  const copyEvent = () => {
+    const data: Record<string, string> = {};
+    const events: Event[] = [];
+    document.execCommand = vi.fn(() => {
+      const event = new Event("copy", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { setData: (type: string, value: string) => (data[type] = value) } });
+      document.body.dispatchEvent(event);
+      events.push(event);
+      return true;
+    });
+    return { data, events };
+  };
+
+  it("puts both types on the selection copy, inside the call, and takes its listener away again", async () => {
+    const { data, events } = copyEvent();
+    const done = copyDraft("one\ntwo");
+    expect(data).toEqual({ "text/plain": "one\ntwo", "text/html": "<p>one</p><p>two</p>" });
+    expect(events[0].defaultPrevented).toBe(true);
+    await expect(done).resolves.toBe("Copied");
+    for (const key of Object.keys(data)) delete data[key];
+    await copyText("a link"); // no html: exactly as before, and the old listener is gone
+    expect(data).toEqual({});
+    expect(events[1].defaultPrevented).toBe(false);
+  });
+
+  it("writes both types through the clipboard API when the selection copy fails, else plain text", async () => {
+    document.execCommand = vi.fn(() => false);
+    const writeText = vi.fn(async () => undefined);
+    clipboard({ write, writeText });
+    await expect(copyText("a\nb", "<p>a</p><p>b</p>")).resolves.toBe(true);
+    expect(await read(written[0], "text/plain")).toBe("a\nb");
+    expect(await read(written[0], "text/html")).toBe("<p>a</p><p>b</p>");
+    expect(writeText).not.toHaveBeenCalled();
+    write.mockRejectedValueOnce(new Error("denied"));
+    await expect(copyText("c", "<p>c</p>")).resolves.toBe(true);
+    expect(writeText).toHaveBeenLastCalledWith("c");
+    clipboard({ writeText });
+    await expect(copyText("d", "<p>d</p>")).resolves.toBe(true);
+    expect(writeText).toHaveBeenLastCalledWith("d");
+  });
+
+  it("starts a fresh copy at once with both types read from the one pending text", async () => {
+    clipboard({ write });
+    let land: (text: string) => void = () => undefined;
+    const done = startFreshCopy(new Promise<string>((resolve) => (land = resolve)));
+    expect(write).toHaveBeenCalledTimes(1); // before the text arrived
+    land("x\n\ny");
+    await expect(done).resolves.toBe(true);
+    expect(await read(written[0], "text/plain")).toBe("x\n\ny");
+    expect(await read(written[0], "text/html")).toBe("<p>x</p><p><br></p><p>y</p>");
+  });
+});
+
 describe("the bold first line", () => {
   it("maps A-Z, a-z and 0-9 on line 1 to Mathematical Sans-Serif Bold and back", () => {
     expect(boldFirstLine("AZaz09")).toBe("\u{1D5D4}\u{1D5ED}\u{1D5EE}\u{1D607}\u{1D7EC}\u{1D7F5}");
@@ -192,16 +287,16 @@ describe("the editor", () => {
     const area = q(".sv-ed-text") as HTMLTextAreaElement;
     const plain = `New Short on the Analytic Endeavors channel: My Short.\n\n${SHORT}`;
     expect(area.value).toBe(boldFirstLine(plain));
-    const chip = q(".sv-bold") as HTMLButtonElement;
-    expect(chip.getAttribute("aria-pressed")).toBe("true");
-    expect(q(".sv-ed-count")?.textContent).toBe(`${countChars(area.value)} / ${LIMIT.toLocaleString("en-US")}`);
+    const chip = () => q(".sv-bold") as HTMLButtonElement;
+    expect(chip().getAttribute("aria-pressed")).toBe("true");
+    expect(q(".sv-ed-count")?.textContent).toBe(`${countChars(area.value)} of ${LIMIT.toLocaleString("en-US")}.`);
     expect(countChars(area.value)).toBeLessThan(area.value.length); // astral letters count once
-    chip.click();
+    chip().click();
     expect(area.value).toBe(plain);
-    expect(chip.getAttribute("aria-pressed")).toBe("false");
-    chip.click();
+    expect(chip().getAttribute("aria-pressed")).toBe("false");
+    chip().click();
     expect(area.value).toBe(boldFirstLine(plain));
-    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    expect(chip().getAttribute("aria-pressed")).toBe("true");
   });
 
   it("leaves a saved draft as it is and offers the chip off", async () => {
@@ -215,72 +310,21 @@ describe("the editor", () => {
     media(false);
     await openEditor(target({ platform: "yt_community", kind: "video", visual: undefined }));
     expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe(`New video: My Short\n\n${SHORT}`);
-    expect((q(".sv-bold") as HTMLElement).hidden).toBe(true);
-  });
-
-  it("puts due time, channel, count and the bold chip on one line", async () => {
-    media(false);
-    await openEditor(target());
-    const meta = q(".sv-ed-meta") as HTMLElement;
-    const line = [...meta.children].filter((c) => !c.classList.contains("sv-ed-dirty"));
-    expect(line.map((c) => c.className)).toEqual(["sv-ed-info", "sv-bold"]);
-    expect(q(".sv-ed-info")?.textContent).toMatch(/^Due Today \d+:00 [AP]M · AE · [\d,]+ \/ 3,000$/);
-    expect(q(".sv-ed-head .sv-ed-sub")).toBeNull(); // no second line under the title
-    expect(q(".sv-ed-head .sv-ed-title")).not.toBeNull();
-  });
-
-  it("shows the picture as a blob: image above the Post bar, loaded when the editor opens", async () => {
-    media(true);
-    const { request } = await openEditor(target());
-    expect(request.mock.calls.some(([c]) => c.path === "/v1/ae/social/visual/li-short-ae-bbbbbbbbbbb/0")).toBe(true);
-    const img = q(".sv-ed-vis img") as HTMLImageElement;
-    expect(img.getAttribute("src")).toBe("blob:picture");
-    expect(q(".sv-ed-vis")?.textContent).toContain("Visual: the video's thumbnail");
-    expect(q(".sv-ed-vis")?.textContent).toContain("Goes into the share sheet with the text. Long-press to save it.");
-    const host = q(".sv-editor") as HTMLElement;
-    const kids = [...host.children];
-    expect(kids.indexOf(q(".sv-ed-vis") as HTMLElement)).toBe(kids.indexOf(q(".sv-ed-bar") as HTMLElement) - 1);
-  });
-
-  it("says why there is no picture, and shows nothing for an expert post", async () => {
-    media(true);
-    await openEditor(target({ visual: undefined, visual_note: "The thumbnail shows once the video is public." }));
-    expect(q(".sv-ed-vis-note")?.textContent).toBe("The thumbnail shows once the video is public.");
-    expect(q(".sv-ed-vis")).toBeNull();
-    closeSocialView();
-    await openEditor(target({ kind: "expert", visual: undefined, title: null, url: null }));
-    expect(q(".sv-ed-vis")).toBeNull();
-    expect(q(".sv-ed-vis-note")).toBeNull();
-  });
-
-  it("says the picture is unavailable when the server cannot fetch it", async () => {
-    media(true);
-    const slot = target();
-    const s = stub(slot);
-    s.request.mockImplementation(async (call: { path: string }) =>
-      call.path.startsWith("/v1/ae/social/visual/")
-        ? { ok: false, status: 502, body: { error: { message: "no" } } }
-        : { ok: true, status: 200, body: call.path === "/v1/ae/social/slot" ? { ...slot, draft: null } : view([slot]) },
-    );
-    openSocialView(s.context, view([slot]), null, vi.fn(async () => undefined), slot.id);
-    await flush();
-    await flush();
-    expect(q(".sv-ed-thumb")?.textContent).toBe("Image unavailable");
+    expect(q(".sv-bold")).toBeNull();
   });
 });
 
 describe("Share to LinkedIn", () => {
-  it("reads Share to LinkedIn on a touch device and Post on LinkedIn on a desktop", async () => {
+  it("has the share sheet as its step on a touch device and the copy and open steps on a desktop", async () => {
     media(true);
     await openEditor(target());
-    expect(btn("Share to LinkedIn")).toBeDefined();
-    expect(q(".sv-ed-hint")?.textContent).toContain("share sheet with the text and the image");
+    expect(k("step-share")).not.toBeNull();
+    expect(q('[data-step="share"] small')?.textContent).toBe("The text and the picture go along");
     closeSocialView();
     media(false, false);
     await openEditor(target());
-    expect(btn("Post on LinkedIn")).toBeDefined();
-    expect(btn("Share to LinkedIn")).toBeUndefined();
-    expect(q(".sv-ed-hint")).toBeNull();
+    expect(k("step-open")).not.toBeNull();
+    expect(k("step-share")).toBeNull();
   });
 
   it("asks once whether there is a share sheet, when the view opens, and shares nothing", async () => {
@@ -303,7 +347,7 @@ describe("Share to LinkedIn", () => {
       calls.push("share");
       return { shared: true };
     });
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     expect(calls).toEqual(["copy", "share"]); // synchronous: nothing awaited since the tap
     await flush();
     const options = shares(share)[0];
@@ -320,7 +364,7 @@ describe("Share to LinkedIn", () => {
     media(true);
     await openEditor(target());
     expect(q(".sv-banner")).toBeNull();
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(q(".sv-banner")?.textContent).toContain("Back from LinkedIn. Did you post it?");
@@ -338,8 +382,9 @@ describe("Share to LinkedIn", () => {
     (q(`[data-slot="${slot.id}"]`) as HTMLElement).click();
     await flush();
     await flush();
-    expect(btn("Post on LinkedIn")).toBeDefined(); // the label follows the probe
-    btn("Post on LinkedIn").click();
+    k("write").click();
+    expect(k("step-open")).not.toBeNull(); // the label follows the probe
+    k("step-open").click();
     await flush();
     expect(shares(s.share)).toHaveLength(0);
     expect(s.openExternal.mock.calls[0][0]).toContain("https://www.linkedin.com/feed/?shareActive=true&text=");
@@ -350,7 +395,7 @@ describe("Share to LinkedIn", () => {
     const { share, openExternal } = await openEditor(target());
     document.execCommand = vi.fn(() => true);
     share.mockRejectedValueOnce(Object.assign(new Error("none"), { code: "ShareUnavailable" }));
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(openExternal).not.toHaveBeenCalled();
@@ -366,7 +411,7 @@ describe("Share to LinkedIn", () => {
     media(true);
     const { share } = await openEditor(target());
     share.mockRejectedValueOnce(Object.assign(new Error("timed out"), { code }));
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(q(".sv-banner")?.textContent).toContain("Did you post it?");
@@ -377,7 +422,7 @@ describe("Share to LinkedIn", () => {
     media(true);
     const { share, openExternal } = await openEditor(target());
     share.mockRejectedValueOnce(Object.assign(new Error("closed"), { code: "ShareCancelled" }));
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toBe("");
@@ -391,7 +436,7 @@ describe("Share to LinkedIn", () => {
     media(true);
     const { share } = await openEditor(target());
     share.mockRejectedValueOnce(Object.assign(new Error("boom"), { code: "ShareFailed" }));
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toContain("Could not open the share sheet");
@@ -403,7 +448,7 @@ describe("Share to LinkedIn", () => {
     media(true);
     const { share } = await openEditor(target());
     share.mockResolvedValueOnce({ shared: true, files_dropped: true });
-    btn("Share to LinkedIn").click();
+    k("step-share").click();
     await flush();
     await flush();
     expect(q(".sv-ed-status")?.textContent).toContain("could not take the image");
@@ -412,7 +457,7 @@ describe("Share to LinkedIn", () => {
   it("keeps the desktop path: Post on LinkedIn copies and opens the web composer", async () => {
     media(false, false);
     const { share, openExternal } = await openEditor(target());
-    btn("Post on LinkedIn").click();
+    k("step-open").click();
     await flush();
     expect(shares(share)).toHaveLength(0);
     expect(openExternal.mock.calls[0][0]).toContain("https://www.linkedin.com/feed/?shareActive=true&text=");
@@ -421,8 +466,8 @@ describe("Share to LinkedIn", () => {
   it("keeps a Community post on copy plus the Posts tab, even on a touch device", async () => {
     media(true);
     const { share, openExternal } = await openEditor(target({ platform: "yt_community", kind: "video", visual: undefined }));
-    expect(btn("Share to LinkedIn")).toBeUndefined();
-    btn("Post on YouTube").click();
+    expect(k("step-share")).toBeNull();
+    k("step-open").click();
     await flush();
     expect(shares(share)).toHaveLength(0);
     expect(openExternal.mock.calls[0][0]).toContain("/posts");
@@ -448,18 +493,20 @@ describe("waiting for the picture", () => {
     openSocialView(s.context, view([slot]), null, vi.fn(async () => undefined), slot.id);
     await flush();
     await flush();
+    k("write").click();
     return { ...s, release: () => release() };
   }
-  const post = () => q(".sv-ed-bar > .btn-primary") as HTMLButtonElement;
+  const post = () => k("step-share");
+  const note = () => q('[data-step="share"] small')?.textContent;
 
   it("reads Loading image... and is disabled while the picture loads, then shares with it", async () => {
     const s = await slowPicture();
-    expect(post().textContent).toBe("Loading image...");
+    expect(note()).toBe("Loading the picture...");
     expect(post().disabled).toBe(true);
     s.release();
     await flush();
     await flush();
-    expect(post().textContent).toBe("Share to LinkedIn");
+    expect(post().textContent).toBe("Share");
     expect(post().disabled).toBe(false);
     post().click();
     await flush();
@@ -473,8 +520,8 @@ describe("waiting for the picture", () => {
     expect(post().disabled).toBe(true);
     await vi.advanceTimersByTimeAsync(2);
     expect(post().disabled).toBe(false);
-    expect(post().textContent).toBe("Share to LinkedIn");
-    expect(q(".sv-ed-hint")?.textContent).toBe("The image could not load; this shares the text only.");
+    expect(post().textContent).toBe("Share");
+    expect(note()).toBe("The picture is not ready: only the text goes along");
     post().click();
     await flush();
     expect(shares(s.share)[0].files).toBeUndefined();
@@ -486,8 +533,8 @@ describe("waiting for the picture", () => {
     await flush();
     await flush();
     expect(post().disabled).toBe(false);
-    expect(q(".sv-ed-hint")?.textContent).toBe("The image could not load; this shares the text only.");
-    expect(q(".sv-ed-thumb")?.textContent).toBe("Image unavailable");
+    expect(note()).toBe("The picture could not load: the text only");
+    expect(q(".st-post-nopic")?.textContent).toContain("The picture could not load.");
   });
 });
 
@@ -517,24 +564,71 @@ describe("bold line 1 and the meta line", () => {
     expect(unboldFirstLine(boldFirstLine("Go #Fabric"))).toBe("Go #Fabric");
     expect(isFirstLineBold(boldFirstLine("Go #Fabric @me"))).toBe(true);
   });
+});
 
-  it("keeps the count and the chip from shrinking: only the due text truncates", async () => {
-    const css = (await import("../src/style.css?raw")).default;
-    expect(css).toMatch(/\.sv-ed-sub \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;/);
-    expect(css).toMatch(/\.sv-ed-tail \{\s*flex: 0 0 auto;/);
-    expect(css).toMatch(/\.sv-bold \{\s*flex: 0 0 auto;/);
-    media(false);
-    await openEditor(target());
-    expect(q(".sv-ed-info > .sv-ed-sub")).not.toBeNull();
-    expect(q(".sv-ed-info > .sv-ed-tail .sv-ed-count")).not.toBeNull();
+describe("Share with Motion on (2026-12-01)", () => {
+  it("hands the share sheet the untouched GIF, and the still once Motion is off", async () => {
+    resetVisuals();
+    const slot = {
+      id: "li-tool-2026w47",
+      platform: "linkedin",
+      title: "My title",
+      visual: { kind: "made", key: "c1:1111111111111111" },
+      visuals: [{ id: "c1", kind: "diagram", label: "Steps", key: "1111111111111111", motion: true }],
+      visual_choice: "c1",
+    } as unknown as SocialSlot;
+    const shared: File[] = [];
+    const context = {
+      server: {
+        request: vi.fn(async (call: { path: string }) => {
+          const motion = call.path.includes("motion=1");
+          const data = motion ? "GIF89a;" : "JPEG";
+          return {
+            ok: true,
+            status: 200,
+            body: { type: motion ? "image/gif" : "image/jpeg", size: data.length, parts: 1, part: 0, data: btoa(data) },
+          };
+        }),
+      },
+      navigation: {
+        share: vi.fn(async (options: { files?: File[] }) => {
+          shared.push(...(options.files ?? []));
+          return { shared: true };
+        }),
+      },
+    } as unknown as ExtensionContext;
+    await loadVisual(context, slot);
+    setMotion(slot, true);
+    await loadMotion(context, slot);
+    await shareToLinkedin({ context, slot, text: "hello" });
+    setMotion(slot, false);
+    await shareToLinkedin({ context, slot, text: "hello" });
+    expect(shared.map((f) => [f.name, f.type, f.size])).toEqual([
+      ["my-title.gif", "image/gif", 7],
+      ["my-title.jpg", "image/jpeg", 4],
+    ]);
+  });
+});
+
+describe("a share without a picture", () => {
+  it("a collaborator Short shares its text alone, at once, though it has a thumbnail", async () => {
+    media(true);
+    const collab_steps = { page: "Example Page", word: "example", video: { url: "https://example.com/short.mp4", name: "short.mp4" }, first_comment: null, draft_has_link: false };
+    const { share } = await openEditor(target({ visual_label: "video_file", collab_steps } as never), "Body of the post");
+    expect(k("step-share").disabled).toBe(false);
+    k("step-share").click();
+    await flush();
+    expect([shares(share).length, shares(share)[0].text, shares(share)[0].files]).toEqual([1, "Body of the post", undefined]);
   });
 
-  it("shows 'Starter text' as a short tag on the meta line, with the sentence as its tooltip", async () => {
-    media(false);
-    await openEditor(target());
-    const tag = q(".sv-ed-dirty") as HTMLElement;
-    expect(tag.textContent).toBe("Starter text");
-    expect(tag.getAttribute("title")).toBe("Starter text, edit before posting");
-    expect(tag.parentElement?.className).toBe("sv-ed-meta");
+  it("a post whose sheet would carry no text is copied and opened instead, and nothing empties the clipboard", async () => {
+    media(true);
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const { share, openExternal } = await openEditor(target({ kind: "expert", visual: undefined } as never));
+    k("step-open").click();
+    await flush();
+    Reflect.deleteProperty(navigator, "clipboard");
+    expect([k("step-share"), shares(share).length, openExternal.mock.calls.length, writeText.mock.calls.length]).toEqual([null, 0, 1, 0]);
   });
 });

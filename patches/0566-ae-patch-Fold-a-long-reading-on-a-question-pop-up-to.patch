@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:39:00 -0800
+Subject: [PATCH] [ae-patch] Fold a long reading on a question pop-up to its
+ first block, with a Show the rest button
+
+---
+ .../blocks/AeApprovalSummary.test.tsx         | 11 +++
+ web/src/components/blocks/AeReadFirst.css     |  5 +
+ .../components/blocks/AeReadFirst.test.tsx    | 90 +++++++++++++++++-
+ web/src/components/blocks/AeReadFirst.tsx     | 16 +++-
+ web/src/components/blocks/AeReadingFold.tsx   | 91 +++++++++++++++++++
+ .../blocks/AskUserQuestionForm.stories.tsx    | 41 +++++++++
+ .../blocks/AskUserQuestionForm.test.tsx       | 37 ++++++++
+ .../components/blocks/AskUserQuestionForm.tsx |  2 +-
+ web/src/lib/aeReadingFold.test.ts             | 51 +++++++++++
+ web/src/lib/aeReadingFold.ts                  | 31 +++++++
+ 10 files changed, 372 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/components/blocks/AeReadingFold.tsx
+ create mode 100644 web/src/lib/aeReadingFold.test.ts
+ create mode 100644 web/src/lib/aeReadingFold.ts
+
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index dc62c7dd837fc1ff763567310128a999c94b60fb..dceb3134f65409bf8883b84a98bac08a4c1c9014 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -198,6 +198,11 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+   it("keeps the danger tag and the command outside what a long description can push away", () => {
+     renderCard(bash({ description: "x".repeat(5000), command: "rm -rf ~" }));
+     const box = screen.getByTestId("ask-user-question-reading");
++    expect(screen.queryByTestId("ask-user-question-reading-toggle")).toBeNull();
++    expect(
++      screen.getByTestId("approval-danger-tag").compareDocumentPosition(box) &
++        Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
+     expect(box.contains(screen.getByTestId("approval-danger-tag"))).toBe(false);
+     expect(box.contains(screen.getByTestId("approval-summary-text"))).toBe(true);
+     expect(screen.getByText("rm -rf ~").closest("pre")?.hidden).toBe(false);
+@@ -207,6 +212,12 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+   it("keeps the cut-off tag and the question outside the Read first box", () => {
+     renderCard(attack16(), { contentTruncated: true });
+     const box = screen.getByTestId("ask-user-question-reading");
++    expect(screen.queryByTestId("ask-user-question-reading-toggle")).toBeNull();
++    // The tag comes before the reading box in the page.
++    expect(
++      screen.getByTestId("approval-cutoff-tag").compareDocumentPosition(box) &
++        Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
+     expect(box.contains(screen.getByTestId("approval-cutoff-tag"))).toBe(false);
+     expect(box.contains(screen.getByTestId("approval-question"))).toBe(false);
+   });
+diff --git a/web/src/components/blocks/AeReadFirst.css b/web/src/components/blocks/AeReadFirst.css
+index d6f42f42b950742766dd0a4ade0f425dcd7517b0..2e6aa71725407ceb15fdf6dcfae2e52b8b75e48d 100644
+--- a/web/src/components/blocks/AeReadFirst.css
++++ b/web/src/components/blocks/AeReadFirst.css
+@@ -73,3 +73,8 @@
+     font-weight: inherit;
+   }
+ }
++
++/* A folded question reading (2026-12-02): a short fade at the clip edge. */
++.ae-read-clipped {
++  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
++}
+diff --git a/web/src/components/blocks/AeReadFirst.test.tsx b/web/src/components/blocks/AeReadFirst.test.tsx
+index 00edabd575beff558877b598fe76d91eefb813d7..4361b92ede73146f19aff97ece3347f9f79e0567 100644
+--- a/web/src/components/blocks/AeReadFirst.test.tsx
++++ b/web/src/components/blocks/AeReadFirst.test.tsx
+@@ -1,4 +1,4 @@
+-import { act, cleanup, render, screen } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { AeReadFirst } from "./AeReadFirst";
+ 
+@@ -187,3 +187,91 @@ describe("the jump pill follows geometry (2026-12-02)", () => {
+     expect(errors).not.toHaveBeenCalled();
+   });
+ });
++
++describe("a folded question reading (2026-12-02)", () => {
++  const TOGGLE = "ask-user-question-reading-toggle";
++  const LONG = "A first paragraph.\n\nMore text.\n\n[a link](https://example.com)";
++
++  // jsdom has no layout: give the content a full height, the first block a height, a line
++  // height, and the document a window height.
++  function layout({ full = 900, block = 60, view = 600 } = {}) {
++    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(full);
++    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
++      height: block,
++      top: 0,
++      bottom: block,
++      left: 0,
++      right: 0,
++      width: 0,
++      x: 0,
++      y: 0,
++      toJSON: () => ({}),
++    });
++    vi.stubGlobal("innerHeight", view);
++    const real = window.getComputedStyle.bind(window);
++    vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
++      const style = real(el, pseudo);
++      return new Proxy(style, {
++        get: (t, k) => (k === "lineHeight" ? "25.6px" : Reflect.get(t, k)),
++      });
++    });
++  }
++
++  afterEach(() => vi.restoreAllMocks());
++
++  it("starts folded with a Show the rest button, opens, and folds again", () => {
++    layout();
++    render(<AeReadFirst reading={LONG} question fold />);
++    const toggle = screen.getByTestId(TOGGLE);
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    expect(toggle.textContent).toBe("Show the rest");
++    const content = screen.getByTestId("ask-user-question-reading").children[1] as HTMLElement;
++    expect(content.style.maxHeight).toBe("102.4px");
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(toggle.textContent).toBe("Show less");
++    expect(content.style.maxHeight).toBe("");
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    expect(content.style.maxHeight).toBe("102.4px");
++  });
++
++  it("opens when keyboard focus lands inside the clipped reading", () => {
++    layout();
++    render(<AeReadFirst reading={LONG} question fold />);
++    const inside = (
++      screen.getByTestId("ask-user-question-reading").children[1] as HTMLElement
++    ).querySelector("a, button, p");
++    expect(inside).not.toBeNull();
++    fireEvent.focusIn(inside!);
++    expect(screen.getByTestId(TOGGLE).getAttribute("aria-expanded")).toBe("true");
++  });
++
++  it("shows no button for a short reading", () => {
++    layout({ full: 200 });
++    render(<AeReadFirst reading={LONG} question fold />);
++    expect(screen.queryByTestId(TOGGLE)).toBeNull();
++    const content = screen.getByTestId("ask-user-question-reading").children[1] as HTMLElement;
++    expect(content.style.maxHeight).toBe("");
++    expect(content.className).not.toContain("ae-read-clipped");
++  });
++
++  it("never folds without the fold prop, whatever the heights", () => {
++    layout({ full: 5000 });
++    render(<AeReadFirst reading={LONG} question />);
++    expect(screen.queryByTestId(TOGGLE)).toBeNull();
++    const box = screen.getByTestId("ask-user-question-reading");
++    const content = box.children[1] as HTMLElement;
++    expect(content.getAttribute("style")).toBeNull();
++    expect(content.className).toBe("min-w-0 text-ui text-foreground [overflow-wrap:anywhere]");
++    expect(box.children.length).toBe(2);
++  });
++
++  it("decides once: a reading that grows later does not fold", () => {
++    layout({ full: 200 });
++    const view = render(<AeReadFirst reading={LONG} question fold />);
++    layout({ full: 5000 });
++    view.rerender(<AeReadFirst reading={LONG} question fold />);
++    expect(screen.queryByTestId(TOGGLE)).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index af658bb6947ecb4e4a883b8680dd257949d2929a..e5a574bf0303c246f05c2871dce603f4e7082973 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -14,6 +14,7 @@ import { scrollParent } from "@/hooks/useAeRevealTop";
+ import { aeChatViewBottom, aeQuestionBelowView } from "@/lib/aeJumpPill";
+ import { aeLabelReadingTables } from "@/lib/aeReadingLayout";
+ import { cn } from "@/lib/utils";
++import { AeReadingToggle, useAeReadingFold } from "./AeReadingFold";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
+ const NO_TABLE_TOOLBAR = { table: false } as const;
+@@ -99,6 +100,7 @@ export function AeReadFirst({
+   tall = false,
+   label = "Read first",
+   question = false,
++  fold = false,
+   children,
+ }: {
+   reading: string;
+@@ -110,11 +112,14 @@ export function AeReadFirst({
+   label?: string;
+   /** A question's reading: it flows uncapped, with the jump pill. */
+   question?: boolean;
++  /** Start a long reading folded to its first block, with a "Show the rest" button. */
++  fold?: boolean;
+   /** Drawn in place of the text, for content with its own renderer. */
+   children?: ReactNode;
+ }) {
+   const box = useRef<HTMLDivElement>(null);
+   const flows = question;
++  const f = useAeReadingFold(fold, box);
+   useLayoutEffect(() => {
+     const el = box.current;
+     if (!el) return;
+@@ -143,7 +148,15 @@ export function AeReadFirst({
+         <span className="shrink-0 text-xs font-bold tracking-wider text-primary uppercase">
+           {label}
+         </span>
+-        <div className="min-w-0 text-ui text-foreground [overflow-wrap:anywhere]">
++        <div
++          ref={f.content}
++          className={cn(
++            "min-w-0 text-ui text-foreground [overflow-wrap:anywhere]",
++            f.contentClassName,
++          )}
++          style={f.contentStyle}
++          onFocusCapture={f.onFocusCapture}
++        >
+           {children ??
+             (plain ? (
+               <div className="break-words whitespace-pre-wrap">{reading}</div>
+@@ -153,6 +166,7 @@ export function AeReadFirst({
+               </FilePathAwareMessageResponse>
+             ))}
+         </div>
++        {(f.folded || f.expanded) && <AeReadingToggle expanded={f.expanded} onClick={f.toggle} />}
+       </div>
+       {flows && <JumpToQuestion />}
+     </>
+diff --git a/web/src/components/blocks/AeReadingFold.tsx b/web/src/components/blocks/AeReadingFold.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3780ad34410b6cbe01db6f357bfa9b7cae709757
+--- /dev/null
++++ b/web/src/components/blocks/AeReadingFold.tsx
+@@ -0,0 +1,91 @@
++// A question's long reading starts folded (omnigent-ae, 2026-12-02). The first render is clipped
++// at 8 lines so a long reading never paints in full; a layout effect then measures once per
++// mount and either sets the real fold height or unfolds, before paint. The decision never
++// repeats: a reading that grows later stays as it is, and the toggle wins from then on.
++
++import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
++import { type CSSProperties, type RefObject, useLayoutEffect, useRef, useState } from "react";
++import { scrollParent } from "@/hooks/useAeRevealTop";
++import { AE_FOLD_MAX_LINES, aeReadingFold } from "@/lib/aeReadingFold";
++
++type Phase = "pending" | "folded" | "open";
++
++/** First block of the rendered markdown: step into single-child wrappers. */
++function firstBlock(content: HTMLElement): HTMLElement {
++  let el: Element = content;
++  while (el.children.length === 1 && el.firstElementChild) el = el.firstElementChild;
++  return (el.firstElementChild ?? el) as HTMLElement;
++}
++
++export function useAeReadingFold(enabled: boolean, box: RefObject<HTMLElement | null>) {
++  const content = useRef<HTMLDivElement>(null);
++  const [phase, setPhase] = useState<Phase>(enabled ? "pending" : "open");
++  const [foldHeight, setFoldHeight] = useState(0);
++  const [expanded, setExpanded] = useState(false);
++  const decided = useRef(false);
++  const collapsing = useRef(false);
++
++  useLayoutEffect(() => {
++    const el = content.current;
++    if (!enabled || !el || decided.current) return;
++    decided.current = true;
++    const lineHeight = Number.parseFloat(getComputedStyle(el).lineHeight);
++    const view = box.current ? scrollParent(box.current) : null;
++    const answer = aeReadingFold({
++      fullHeight: el.scrollHeight,
++      firstBlockHeight: firstBlock(el).getBoundingClientRect().height,
++      lineHeight,
++      viewHeight: view ? view.clientHeight : window.innerHeight,
++    });
++    if (answer === "open") {
++      setPhase("open");
++    } else {
++      setFoldHeight(answer);
++      setPhase("folded");
++    }
++  }, [enabled, box]);
++
++  // After "Show less", bring the box top back if it scrolled above the visible chat.
++  useLayoutEffect(() => {
++    if (!collapsing.current || expanded) return;
++    collapsing.current = false;
++    const el = box.current;
++    if (!el) return;
++    const top = el.getBoundingClientRect().top;
++    const viewTop = (scrollParent(el) ?? document.documentElement).getBoundingClientRect().top;
++    if (top < Math.max(viewTop, 0)) el.scrollIntoView({ block: "start" });
++  }, [expanded, box]);
++
++  const clipped = enabled && phase !== "open" && !expanded;
++  const style: CSSProperties | undefined = clipped
++    ? { maxHeight: phase === "folded" ? foldHeight : `${AE_FOLD_MAX_LINES}lh`, overflow: "hidden" }
++    : undefined;
++  return {
++    content,
++    folded: enabled && phase === "folded",
++    expanded,
++    contentClassName: clipped ? "ae-read-clipped" : undefined,
++    contentStyle: style,
++    onFocusCapture: clipped ? () => setExpanded(true) : undefined,
++    toggle: () => {
++      if (expanded) collapsing.current = true;
++      setExpanded(!expanded);
++    },
++  };
++}
++
++export function AeReadingToggle({ expanded, onClick }: { expanded: boolean; onClick: () => void }) {
++  const Icon = expanded ? ChevronUpIcon : ChevronDownIcon;
++  return (
++    <button
++      type="button"
++      onClick={onClick}
++      aria-expanded={expanded}
++      data-testid="ask-user-question-reading-toggle"
++      className="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md border border-border bg-background px-3 text-sm font-semibold text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
++    >
++      {expanded ? "Show less" : "Show the rest"}
++      <Icon className="size-4" />
++    </button>
++  );
++}
+diff --git a/web/src/components/blocks/AskUserQuestionForm.stories.tsx b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+index 293724fbb81b0d637cf2c4a3b8776c4b11557f14..a02e6f7dbb0f0bc1e34f17a76b9ccec917882bfb 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.stories.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+@@ -254,3 +254,44 @@ function requiredElement(root: HTMLElement, selector: string): HTMLElement {
+   if (!element) throw new Error(`Story element not found: ${selector}`);
+   return element;
+ }
++
++// A chat-shaped frame: a scroller about 600 px tall, so the fold's 40% rule has a real scroller.
++const inChatFrame: Story["decorators"] = [
++  (Story) => (
++    <div
++      data-testid="story-chat-scroller"
++      className="h-[600px] w-[min(44rem,calc(100vw-2rem))] overflow-y-auto"
++    >
++      <Story />
++    </div>
++  ),
++];
++
++export const LongReadingFolded: Story = {
++  decorators: inChatFrame,
++  args: {
++    questions: [
++      {
++        question: [
++          "The nightly load stopped, and three fixes are on the table. What each one touches:",
++          "| Fix | File | Risk | Effort |\n|---|---|---|---|\n| Rename the column | `load_sales.py` | low | 5 min |\n| Skip the sheet | `load_sales.py` | medium | 10 min |\n| Stop the load | `schedule.yml` | high | 1 min |",
++          ...Array.from(
++            { length: 14 },
++            (_, i) =>
++              `Step ${i + 1} ran and left its output unchanged, so nothing there explains the error.`,
++          ),
++          "See [the run log](https://example.com/runs/1) for the rest.",
++          "Question: How should the failing import be fixed?",
++        ].join("\n\n"),
++        header: "Fix",
++        multiSelect: false,
++        options: choices("Rename the column", "Skip the sheet", "Stop the load"),
++      },
++    ],
++  },
++};
++
++export const ShortReadingNotFolded: Story = {
++  ...OneLineReadingTwoOptions,
++  decorators: inChatFrame,
++};
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index 5d3c7d78e99cce340db09d9e96b3cf71136e994d..fb2cf0bae684771c560bf83698b6d36992cec9cb 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -151,6 +151,43 @@ describe("AskUserQuestionForm reading and tiles", () => {
+     expect(screen.getByTestId("ask-user-question-reading").textContent).toContain("Two changes:");
+   });
+ 
++  it("passes fold to the reading and keeps one reading's open state across Next (2026-12-02)", () => {
++    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(900);
++    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
++      height: 60,
++      top: 0,
++      bottom: 60,
++      left: 0,
++      right: 0,
++      width: 0,
++      x: 0,
++      y: 0,
++      toJSON: () => ({}),
++    });
++    const real = window.getComputedStyle.bind(window);
++    vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
++      const style = real(el, pseudo);
++      return new Proxy(style, {
++        get: (t, k) => (k === "lineHeight" ? "25.6px" : Reflect.get(t, k)),
++      });
++    });
++    const shared = (q: string): ClaudeQuestion => ({
++      question: `${FIRST.split("\n\nQuestion:")[0]}\n\nQuestion: ${q}`,
++      multiSelect: false,
++      options: [{ label: "A" }, { label: "B" }],
++    });
++    draw([shared("First?"), shared("Second?")]);
++    const toggle = screen.getByTestId("ask-user-question-reading-toggle");
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    fireEvent.click(toggle);
++    fireEvent.click(screen.getByRole("radio", { name: "A" }));
++    fireEvent.click(screen.getByTestId("ask-user-question-next"));
++    expect(
++      screen.getByTestId("ask-user-question-reading-toggle").getAttribute("aria-expanded"),
++    ).toBe("true");
++    vi.restoreAllMocks();
++  });
++
+   it("tags the recommended choice and submits the original keys and labels", () => {
+     const onSubmit = draw();
+     expect(screen.getByText("Recommended")).toBeDefined();
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 0907d697a87f04e9a6f85b7b92780c60562cf988..786c9a30eba24f40e3ab829e6de9ebc053738148 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -254,7 +254,7 @@ export function AskUserQuestionForm({
+       className="@container/askq flex min-w-0 flex-col gap-2 text-foreground"
+       data-testid="ask-user-question-form"
+     >
+-      {reading && <AeReadFirst key={`reading:${currentKey}`} reading={reading} question />}
++      {reading && <AeReadFirst key={`reading:${reading}`} reading={reading} question fold />}
+       <div className="flex items-center gap-2 text-sm text-muted-foreground">
+         <span data-testid="ask-user-question-progress">
+           Question {currentIndex + 1} of {questions.length}:
+diff --git a/web/src/lib/aeReadingFold.test.ts b/web/src/lib/aeReadingFold.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a21bd367e3beb062e8516352a9978d81ae5fd8c8
+--- /dev/null
++++ b/web/src/lib/aeReadingFold.test.ts
+@@ -0,0 +1,51 @@
++import { describe, expect, it } from "vitest";
++import { aeReadingFold } from "./aeReadingFold";
++
++const LINE = 25.6; // 16 px text at 1.6 line height
++const base = { firstBlockHeight: 100, lineHeight: LINE, viewHeight: 600 };
++
++describe("aeReadingFold (2026-12-02)", () => {
++  it("holds the first block between 4 and 8 lines", () => {
++    expect(aeReadingFold({ ...base, fullHeight: 900, firstBlockHeight: 30 })).toBeCloseTo(4 * LINE);
++    expect(aeReadingFold({ ...base, fullHeight: 900, firstBlockHeight: 150 })).toBe(150);
++    expect(aeReadingFold({ ...base, fullHeight: 900, firstBlockHeight: 400 })).toBeCloseTo(
++      8 * LINE,
++    );
++  });
++
++  it("folds on a phone view (600 px) only above 40% of it", () => {
++    expect(aeReadingFold({ ...base, fullHeight: 240 })).toBe("open");
++    expect(aeReadingFold({ ...base, fullHeight: 241 })).toBe(
++      aeReadingFold({ ...base, fullHeight: 900 }),
++    );
++    expect(typeof aeReadingFold({ ...base, fullHeight: 300 })).toBe("number");
++  });
++
++  it("uses a higher bar on a desktop view (800 px)", () => {
++    const desk = { ...base, viewHeight: 800 };
++    expect(aeReadingFold({ ...desk, fullHeight: 300 })).toBe("open");
++    expect(typeof aeReadingFold({ ...desk, fullHeight: 321 })).toBe("number");
++  });
++
++  it("stays open when fewer than 3 lines would hide", () => {
++    const fold = 4 * LINE;
++    const small = { ...base, viewHeight: 100, firstBlockHeight: 10 };
++    expect(aeReadingFold({ ...small, fullHeight: fold + 2.9 * LINE })).toBe("open");
++    expect(aeReadingFold({ ...small, fullHeight: fold + 3.1 * LINE })).toBe(fold);
++  });
++
++  it("answers open for every bad input", () => {
++    const ok = { ...base, fullHeight: 900 };
++    for (const key of ["fullHeight", "firstBlockHeight", "lineHeight", "viewHeight"] as const) {
++      for (const bad of [
++        0,
++        -5,
++        Number.NaN,
++        Number.POSITIVE_INFINITY,
++        undefined as unknown as number,
++      ]) {
++        expect(aeReadingFold({ ...ok, [key]: bad })).toBe("open");
++      }
++    }
++  });
++});
+diff --git a/web/src/lib/aeReadingFold.ts b/web/src/lib/aeReadingFold.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..18ad3d6e026622ab7054e0dacf909035a0637fd9
+--- /dev/null
++++ b/web/src/lib/aeReadingFold.ts
+@@ -0,0 +1,31 @@
++// When a question's reading starts folded (omnigent-ae, 2026-12-02). The fold height is the
++// first block held between 4 and 8 lines; the reading folds only when it is more than 40% of
++// the visible chat and at least 3 lines would be hidden. Any doubt answers "open".
++
++export const AE_FOLD_MIN_LINES = 4;
++export const AE_FOLD_MAX_LINES = 8;
++export const AE_FOLD_VIEW_SHARE = 0.4;
++export const AE_FOLD_MIN_HIDDEN_LINES = 3;
++
++export function aeReadingFold(args: {
++  /** The whole reading's height, as if unclipped. */
++  fullHeight: number;
++  /** The first block's height. */
++  firstBlockHeight: number;
++  /** One line of text, in px. */
++  lineHeight: number;
++  /** Visible height of the chat's scroller (the window when there is none). */
++  viewHeight: number;
++}): number | "open" {
++  const { fullHeight, firstBlockHeight, lineHeight, viewHeight } = args;
++  for (const n of [fullHeight, firstBlockHeight, lineHeight, viewHeight]) {
++    if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return "open";
++  }
++  const fold = Math.min(
++    Math.max(firstBlockHeight, AE_FOLD_MIN_LINES * lineHeight),
++    AE_FOLD_MAX_LINES * lineHeight,
++  );
++  if (fullHeight <= AE_FOLD_VIEW_SHARE * viewHeight) return "open";
++  if (fullHeight - fold < AE_FOLD_MIN_HIDDEN_LINES * lineHeight) return "open";
++  return fold;
++}

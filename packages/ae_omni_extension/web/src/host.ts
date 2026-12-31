@@ -28,6 +28,10 @@
 // hands the page its Box host tile (tiles.ts): a dot and the state, green when
 // connected, amber while a relink is under way, red when rejected or not
 // connected; a red or amber tile unfolds the card on a phone.
+//
+// 2026-12-23: the state line (the chip) sits in the foot of the Box health band, beside Details, and
+// what there is to say or press while the host is away sits under it. The chip already names the host
+// and its state, so the row under it no longer repeats them.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import {
@@ -40,8 +44,9 @@ import {
   requestHostRelink,
 } from "./api";
 import { whenText } from "./databricks";
-import { liveNeedsLink } from "./attentionStore";
-import { button, el, notice, replaceChildren } from "./dom";
+import { liveNeedsButton, sourceItems } from "./attentionStore";
+import { notRefreshed } from "./board";
+import { button, el, focusedControl, notice, replaceChildren, restoreFocus } from "./dom";
 import type { FabricTone } from "./icons";
 import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
 
@@ -72,7 +77,8 @@ const LABELS: Record<State, string> = {
 };
 
 export function stateText(state: State): string {
-  return LABELS[state];
+  // A newer server may name a state this page does not know.
+  return Object.hasOwn(LABELS, state) ? LABELS[state] : LABELS.unknown;
 }
 
 /** "4:12 left", counted down from when the answer arrived (`at`). */
@@ -191,7 +197,7 @@ export function hostTile(status: HostStatus | null, error: unknown): Tile {
     value: stateText(status.state),
     summary: `Host ${stateText(status.state).toLowerCase()}`,
     note: status.host?.name || "Box host",
-    health: status.state === "unknown" ? "idle" : health,
+    health: stateText(status.state) === LABELS.unknown ? "idle" : health,
     dot: true,
   };
 }
@@ -226,7 +232,7 @@ interface Section {
   list: HTMLElement;
   status: HTMLElement;
   refreshed: HTMLElement;
-  /** The header's live status chip: dot, name, state pill (2026-10-29). */
+  /** The live state line: dot, name, state (2026-10-29). */
   chip: HTMLElement;
   live: () => boolean;
   render: () => void;
@@ -249,69 +255,71 @@ function card(section: Section, status: HostStatus, now: number): HTMLElement {
       onClick: () => ask(section),
     });
     node.classList.add("btn-tint");
+    node.dataset.focusKey = "host:reconnect";
     acts.push(node);
   }
   const node = el(
     "article",
-    { class: `card card-fabric fabric-${toneOf(status.state)}`, "data-host": name },
-    el(
-      "div",
-      { class: meta.length ? "fabric-row" : "fabric-row fabric-row-solo" },
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el(
-        "div",
-        { class: "fabric-title" },
-        el("span", { class: "fabric-name" }, name),
-        el("span", { class: "fabric-state" }, stateText(status.state)),
-      ),
-      el("div", { class: "fabric-acts" }, ...acts),
-      meta.length
-        ? el(
-            "p",
-            { class: "fabric-meta" },
-            ...meta.map((item) => el("span", { class: "fabric-meta-item" }, item)),
-          )
-        : null,
-    ),
+    { class: "host-card", "data-host": name },
+    meta.length
+      ? el("p", { class: "fabric-meta" }, ...meta.map((item) => el("span", { class: "fabric-meta-item" }, item)))
+      : null,
+    ...acts,
   );
-  node.appendChild(liveNeedsLink("host"));
+  node.appendChild(liveNeedsButton("host"));
   for (const item of noticeTexts(status)) node.appendChild(notice(item.text, item.kind));
   return node;
 }
 
-/** Fill the header chip: the dot, the name and the state, in place (the same element on every draw). */
+const pollOf = (status: HostStatus): number =>
+  status.state === "connected" ? POLL_CONNECTED_MS : POLL_DISCONNECTED_MS;
+
+/** The host state read last, for what other cards promise about the box. */
+let lastState: State | null = null;
+
+/** True only when the page knows the box is not connected: by the host's state, else by the Needs you card. */
+export function boxOffline(): boolean {
+  if (lastState && lastState !== "unknown") return lastState !== "connected";
+  return !!sourceItems("host")?.some((item) => item.id === "host:offline");
+}
+
+/** Fill the state line: the dot, the name and the state, in place (the same element on every draw). */
 function drawChip(section: Section): void {
   const { chip, state } = section;
   const { status } = state;
   // Words and class first; the chip is a live region, and a redraw with the same words (the
   // countdown draws every second) would be announced again, so it is left alone then.
   let cls = "host-chip";
-  let words: string[] = [];
+  let name = "";
+  let words = "";
   if (!state.adminOnly && !status) {
     cls = "host-chip fabric-unknown";
-    words = [state.error ? "Unknown" : "Reading..."];
+    words = state.error ? "host unknown" : "reading the host...";
   } else if (!state.adminOnly && status) {
     cls = `host-chip fabric-${toneOf(status.state)}`;
-    words = [status.host?.name || "Box host", stateText(status.state)];
+    name = status.host?.name || "Box host";
+    words = stateText(status.state).toLowerCase();
   }
-  const sig = words.join("\n");
+  const old = status ? notRefreshed(state.at, state.error, pollOf(status)) : null;
+  if (old) {
+    cls = "host-chip is-old";
+    words = old.text.replace("Not", "not");
+  }
+  const sig = `${name}\n${words}`;
   if (chip.className === cls && chip.dataset.sig === sig) return;
   chip.className = cls;
   chip.dataset.sig = sig;
-  if (!state.adminOnly && !status) {
-    replaceChildren(chip, [
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el("span", { class: "fabric-state" }, words[0]),
-    ]);
-  } else if (status) {
-    replaceChildren(chip, [
-      el("span", { class: "fabric-dot", "aria-hidden": "true" }),
-      el("span", { class: "host-chip-name" }, words[0]),
-      el("span", { class: "fabric-state" }, words[1]),
-    ]);
-  } else {
-    replaceChildren(chip, []);
-  }
+  replaceChildren(
+    chip,
+    words
+      ? [
+          el("span", { class: "band-dot", "aria-hidden": "true" }),
+          // A phone has no room for the name: the state alone, its first letter raised (boxBands.css).
+          name ? el("span", { class: "host-chip-name" }, `${name} `) : null,
+          el("span", { class: "host-chip-state" }, words),
+        ]
+      : [],
+  );
 }
 
 /** Whether the host has anything beyond the chip to show: facts, notices or the button. */
@@ -326,6 +334,7 @@ function hasDetail(status: HostStatus, now: number, section: Section): boolean {
 function render(section: Section): void {
   const { state } = section;
   const now = Date.now();
+  lastState = state.status?.state ?? null;
   drawChip(section);
   if (state.adminOnly) {
     replaceChildren(section.list, [el("p", { class: "meta" }, "The box host is for admins.")]);
@@ -334,6 +343,7 @@ function render(section: Section): void {
     setTile({ id: "host", value: "Admins only", note: "", health: "idle" });
     return;
   }
+  const focused = focusedControl(section.list);
   if (!state.status) {
     replaceChildren(section.list, [
       state.error
@@ -348,11 +358,13 @@ function render(section: Section): void {
         : null,
     ]);
   }
+  restoreFocus(section.list, focused);
   section.refreshed.textContent = state.at
     ? `Updated ${new Date(state.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
     : "";
   const tile = hostTile(state.status, state.error);
-  setTile(state.status ? staleTile(tile, state.error) : tile, state.at);
+  const old = state.status && notRefreshed(state.at, state.error, pollOf(state.status));
+  setTile(state.status ? { ...staleTile(tile, state.error), ...(old ? { summary: "Host not refreshed" } : {}) } : tile, state.at);
 }
 
 /** The button: ask the server, show its answer, say what happens next. */
@@ -390,17 +402,14 @@ async function ask(section: Section): Promise<void> {
   await section.readAll();
 }
 
-/**
- * The host's block, for activateFabric to put first in the Box health card
- * (it moves the "Updated" time into that card's header); activateHost fills it.
- */
+/** The host's block, for activateFabric to put under the monitor in the Box health band; activateHost fills it. */
 export function hostSection(): HTMLElement {
   return el(
     "div",
-    { class: "admin-block admin-host" },
+    { class: "admin-host" },
     el("span", { class: "host-chip", "aria-live": "polite", title: "Box host" }),
     el("p", { class: "meta refreshed host-refreshed" }),
-    el("section", { class: "cards fabric-list host-list", "aria-label": "Box host" }),
+    el("section", { class: "host-list", "aria-label": "Box host" }),
     el("div", { class: "page-status host-status", "aria-live": "polite" }),
   );
 }
@@ -414,9 +423,10 @@ let generation = 0;
 export function activateHost(context: ExtensionContext, root: HTMLElement): void {
   const list = root.querySelector<HTMLElement>(".host-list");
   const status = root.querySelector<HTMLElement>(".host-status");
-  const refreshed = root.querySelector<HTMLElement>(".host-refreshed");
+  // On the page the header has the time, so this one may be gone.
+  const refreshed = root.querySelector<HTMLElement>(".host-refreshed") ?? el("p");
   const chip = root.querySelector<HTMLElement>(".host-chip");
-  if (!list || !status || !refreshed || !chip) throw new Error("Box host section is missing");
+  if (!list || !status || !chip) throw new Error("Box host section is missing");
   const mine = ++generation;
   const live = () => generation === mine;
   if (onFocus) {
@@ -513,6 +523,7 @@ export function activateHost(context: ExtensionContext, root: HTMLElement): void
 }
 
 export function deactivateHost(): void {
+  lastState = null;
   generation++;
   if (timer) clearTimeout(timer);
   timer = null;

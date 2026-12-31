@@ -84,6 +84,10 @@ describe("the rule", () => {
 
   it("counts every row when an older server sends no me", async () => {
     const node = await mount(overview(THREE()));
+    // The Overview's card leaves the total to the page header (2026-12-09); an area tab still says it.
+    expect(q(node, ".attn-counts")!.textContent).toBe("");
+    table.setArea("ship");
+    await flush();
     expect(q(node, ".attn-counts")!.textContent).toBe("3 urgent");
   });
 });
@@ -96,7 +100,7 @@ describe("counts with an item assigned to another admin", () => {
     table.setArea("ship");
     await flush();
     expect(q(node, ".attn-counts")!.textContent).toBe("2 urgent");
-    expect(all(node, ".nt-row")).toHaveLength(3); // listed, in place
+    expect(all(node, ".nc-list .nt-row")).toHaveLength(3); // listed, in place
   });
 
   it("leaves the source's pills out, with no 'with a chat' count for it", async () => {
@@ -105,7 +109,8 @@ describe("counts with an item assigned to another admin", () => {
     const node = await mount(list);
     const pills = q(node, ".nt-source .nt-pills")!;
     expect(pills.getAttribute("aria-label")).toBe("2 urgent");
-    expect(q(node, ".nt-source .nt-pill-urgent")!.textContent).toBe("2 urgent");
+    // The Overview's lines show no urgent pill (its urgent block names the items).
+    expect(q(node, ".nt-source .nt-pill-urgent")).toBeNull();
   });
 
   it("offers Review all for the two it can take, not three", async () => {
@@ -130,8 +135,9 @@ describe("counts with an item assigned to another admin", () => {
     const node = await mount(overview(rows, { me: ME }));
     const git = () => q(node, '.nt-source[data-source="git"] > .nt-grp-head .nt-grp-btn')!;
     expect(git().getAttribute("aria-expanded")).toBe("false"); // closed by the collapsed first-sight plan
-    q(node, '[data-focus="tool:expand"]')!.click();
-    await flush();
+    // The Overview has no Expand urgent (2026-12-09), and its urgent block leaves out another admin's item.
+    expect(q(node, '[data-focus="tool:expand"]')).toBeNull();
+    expect(q(node, '.nt-urgent [data-id="p1"]')).toBeNull();
     expect(git().getAttribute("aria-expanded")).toBe("false"); // no urgent item counts there
   });
 });
@@ -176,8 +182,9 @@ describe("an assignee who has the item hidden", () => {
     const list = overview(rows, { me: ME });
     list.counts = { urgent: 3, review: 0, by_source: undefined as never };
     const node = await mount(list);
-    expect(q(node, ".attn-counts")!.textContent).toBe("3 urgent");
-    expect(q(node, '[data-id="p1"] .nt-assignee')).not.toBeNull();
-    expect(q(node, '[data-id="p1"]')!.classList.contains("is-elsewhere")).toBe(false);
+    // A hidden assignment counts for everyone else: the urgent block lists it (the Overview's card shows no total).
+    expect(q(node, '.nt-urgent [data-id="p1"]')).not.toBeNull();
+    expect(q(node, '.nt-rows [data-id="p1"] .nt-assignee')).not.toBeNull();
+    expect(q(node, '.nt-rows [data-id="p1"]')!.classList.contains("is-elsewhere")).toBe(false);
   });
 });

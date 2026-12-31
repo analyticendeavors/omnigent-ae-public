@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:38:05 -0800
+Subject: [PATCH] [ae-patch] A task table's ready mark ends with its database
+ engine
+
+retention.py, task_project.py and task_account.py remembered which engines had their table by id(engine). CPython reuses a freed address, so a new engine could be taken for an old one and get no table. The engines are now held in a WeakSet.
+---
+ omnigent/server/scheduled/retention.py      |  8 +++--
+ omnigent/server/scheduled/task_account.py   |  8 +++--
+ omnigent/server/scheduled/task_project.py   |  8 +++--
+ tests/server/scheduled/test_store_memory.py | 33 +++++++++++++++++++++
+ 4 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/omnigent/server/scheduled/retention.py b/omnigent/server/scheduled/retention.py
+index c98765a3ed3d2f6d6015056b6da2624978c9da24..006d28fcb71461a158a1046c901f6cf6f909889b 100644
+--- a/omnigent/server/scheduled/retention.py
++++ b/omnigent/server/scheduled/retention.py
+@@ -31,6 +31,7 @@ import asyncio
+ import contextlib
+ import logging
+ import threading
++import weakref
+ from collections.abc import Awaitable, Callable, Iterable
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Any
+@@ -60,8 +61,9 @@ _retention_table = Table(
+     # NULL means "keep every run session" (retention off for this task).
+     Column("keep_runs", Integer, nullable=True),
+ )
++# Held weakly: a new engine can reuse a freed one's address, so ``id()`` is no key.
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+-_ready_engines: set[int] = set()
++_ready_engines: weakref.WeakSet[Engine] = weakref.WeakSet()
+ _ready_lock = threading.Lock()
+ # Stores without a database (test fakes) keep the setting on the store object.
+ _MEMORY_ATTR = "_ae_task_keep_runs"
+@@ -76,10 +78,10 @@ def _engine_for(store: Any) -> Engine | None:
+ 
+     engine = get_or_create_engine(location)
+     with _ready_lock:
+-        if id(engine) not in _ready_engines:
++        if engine not in _ready_engines:
+             with query_name_scope("omnigent.scheduled_task_retention.create_table"):
+                 _metadata.create_all(engine, tables=[_retention_table], checkfirst=True)
+-            _ready_engines.add(id(engine))
++            _ready_engines.add(engine)
+     return engine
+ 
+ 
+diff --git a/omnigent/server/scheduled/task_account.py b/omnigent/server/scheduled/task_account.py
+index 64f18edc25e8c80c29f2efd7fd20c132df5def5f..217547d3e0e1dd464db964328794c2032813f5e7 100644
+--- a/omnigent/server/scheduled/task_account.py
++++ b/omnigent/server/scheduled/task_account.py
+@@ -25,6 +25,7 @@ from __future__ import annotations
+ import asyncio
+ import logging
+ import threading
++import weakref
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -57,8 +58,9 @@ _account_table = Table(
+     Column("scheduled_task_id", String(32), primary_key=True),
+     Column("claude_account", String(MAX_ACCOUNT_LENGTH), nullable=False),
+ )
++# Held weakly: a new engine can reuse a freed one's address, so ``id()`` is no key.
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+-_ready_engines: set[int] = set()
++_ready_engines: weakref.WeakSet[Engine] = weakref.WeakSet()
+ _ready_lock = threading.Lock()
+ # Stores without a database (test fakes) keep the setting on the store object.
+ _MEMORY_ATTR = "_ae_task_accounts"
+@@ -75,10 +77,10 @@ def _engine_for(store: Any) -> Engine | None:
+ 
+     engine = get_or_create_engine(location)
+     with _ready_lock:
+-        if id(engine) not in _ready_engines:
++        if engine not in _ready_engines:
+             with query_name_scope("omnigent.scheduled_task_account.create_table"):
+                 _metadata.create_all(engine, tables=[_account_table], checkfirst=True)
+-            _ready_engines.add(id(engine))
++            _ready_engines.add(engine)
+     return engine
+ 
+ 
+diff --git a/omnigent/server/scheduled/task_project.py b/omnigent/server/scheduled/task_project.py
+index 706f7ad88d4c108a23778b7f7f6a67183cfeb2e4..b01e0755c227d364789e7bdb9b08d50ab652671a 100644
+--- a/omnigent/server/scheduled/task_project.py
++++ b/omnigent/server/scheduled/task_project.py
+@@ -23,6 +23,7 @@ import asyncio
+ import logging
+ import os
+ import threading
++import weakref
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -50,8 +51,9 @@ _project_table = Table(
+     Column("scheduled_task_id", String(32), primary_key=True),
+     Column("project_id", String(32), nullable=False),
+ )
++# Held weakly: a new engine can reuse a freed one's address, so ``id()`` is no key.
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+-_ready_engines: set[int] = set()
++_ready_engines: weakref.WeakSet[Engine] = weakref.WeakSet()
+ _ready_lock = threading.Lock()
+ # Stores without a database (test fakes) keep the setting on the store object.
+ _MEMORY_ATTR = "_ae_task_projects"
+@@ -66,10 +68,10 @@ def _engine_for(store: Any) -> Engine | None:
+ 
+     engine = get_or_create_engine(location)
+     with _ready_lock:
+-        if id(engine) not in _ready_engines:
++        if engine not in _ready_engines:
+             with query_name_scope("omnigent.scheduled_task_project.create_table"):
+                 _metadata.create_all(engine, tables=[_project_table], checkfirst=True)
+-            _ready_engines.add(id(engine))
++            _ready_engines.add(engine)
+     return engine
+ 
+ 
+diff --git a/tests/server/scheduled/test_store_memory.py b/tests/server/scheduled/test_store_memory.py
+index bd7b3800b6d63ada66dfe9fa4e8289401c85b0a6..60ef5b10ad180816666a633226e1125ae4daa2c9 100644
+--- a/tests/server/scheduled/test_store_memory.py
++++ b/tests/server/scheduled/test_store_memory.py
+@@ -2,15 +2,19 @@
+ 
+ They were once held in module dicts keyed by ``id(store)``. CPython reuses a
+ freed address, so a later fake store could read an earlier test's setting.
++The "tables are created" mark of an engine had the same flaw.
+ """
+ 
+ from __future__ import annotations
+ 
+ import gc
+ from collections.abc import Callable
++from pathlib import Path
++from types import ModuleType
+ from typing import Any
+ 
+ import pytest
++from sqlalchemy import create_engine, inspect
+ 
+ from omnigent.server.scheduled import retention, task_account, task_project
+ 
+@@ -45,3 +49,32 @@ def test_setting_does_not_outlive_its_store(
+     del store
+     gc.collect()
+     assert freed, "the setting outlived its store"
++
++
++@pytest.mark.parametrize(
++    ("module", "table"),
++    [
++        (task_project, task_project._project_table),
++        (retention, retention._retention_table),
++        (task_account, task_account._account_table),
++    ],
++    ids=["project", "keep_runs", "account"],
++)
++def test_ready_mark_ends_with_its_engine(
++    module: ModuleType, table: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A mark left behind made a new engine at the same address skip its table."""
++    monkeypatch.setattr("omnigent.db.utils.get_or_create_engine", create_engine)
++    store = _Store()
++    gc.collect()
++    before = len(module._ready_engines)
++
++    store.storage_location = f"sqlite:///{tmp_path}/a.db"  # type: ignore[attr-defined]
++    engine = module._engine_for(store)
++    assert inspect(engine).has_table(table.name)
++    assert len(module._ready_engines) == before + 1
++
++    engine.dispose()
++    del engine
++    gc.collect()
++    assert len(module._ready_engines) == before, "the mark outlived its engine"

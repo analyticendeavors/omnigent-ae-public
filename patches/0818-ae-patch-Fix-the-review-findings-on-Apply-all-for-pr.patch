@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:43:54 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on Apply all for preset
+ suggestions
+
+Apply all now targets only the latest review: once its suggestions are applied or
+dismissed, an older review's open suggestions no longer bring the button back. A
+row's earlier Apply failure clears when Apply all applies it. The waiting count
+counts what can still be applied (open or undone, not stale).
+---
+ web/src/lib/aePresetApplyAll.test.ts          | 12 ++++++++++
+ web/src/lib/aePresetApplyAll.ts               | 22 ++++++++++++-------
+ .../settings/AePresetInsightsBlock.test.tsx   | 12 ++++++++++
+ .../pages/settings/AePresetInsightsBlock.tsx  | 10 +++++++--
+ 4 files changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/lib/aePresetApplyAll.test.ts b/web/src/lib/aePresetApplyAll.test.ts
+index bd0a5a7aee1ceb967afb43ea05ac223fd929fbef..066e6135bb773031eeb5f1224f461ee24ce914b3 100644
+--- a/web/src/lib/aePresetApplyAll.test.ts
++++ b/web/src/lib/aePresetApplyAll.test.ts
+@@ -46,6 +46,18 @@ describe("aeApplyAllTarget", () => {
+   });
+ });
+ 
++describe("aeApplyAllTarget with a finished newest review", () => {
++  it("never falls back to an older review's open suggestions", () => {
++    const target = aeApplyAllTarget([
++      sg({ id: "new-done", review_id: "rv_new", status: "applied" }),
++      sg({ id: "new-gone", review_id: "rv_new", status: "dismissed" }),
++      sg({ id: "old-a", review_id: "rv_old", created_at: "2026-12-07T07:00:00Z" }),
++      sg({ id: "old-b", review_id: "rv_old", created_at: "2026-12-07T07:00:00Z" }),
++    ]);
++    expect(target).toEqual({ reviewId: null, ids: [] });
++  });
++});
++
+ describe("aeParseApplyAll", () => {
+   it("keeps well formed items and fills in a missing reason or message", () => {
+     const out = aeParseApplyAll({
+diff --git a/web/src/lib/aePresetApplyAll.ts b/web/src/lib/aePresetApplyAll.ts
+index 58dc783bfd3d435daf8514e4417e51553e644d83..50600970c93f3c9cb11fcfd5f41da730b08fc6e2 100644
+--- a/web/src/lib/aePresetApplyAll.ts
++++ b/web/src/lib/aePresetApplyAll.ts
+@@ -32,21 +32,27 @@ const time = (s: AePresetSuggestion) => {
+ };
+ 
+ /**
+- * The review Apply all acts on, and the ids it would apply: the newest open own
+- * suggestion names the review (ties and missing times keep list order, which is
+- * newest first), and every open own one of that review that is not stale counts.
++ * The review Apply all acts on, and the ids it would apply. The newest suggestion in
++ * the list, of any kind or status, names the latest review (ties and missing times
++ * keep list order, which is newest first); every open own one of that review that is
++ * not stale counts. An older review never becomes the target once a newer one exists,
++ * even when the newer one has nothing left open.
+  */
+-export function aeApplyAllTarget(own: AePresetSuggestion[]): {
++export function aeApplyAllTarget(all: AePresetSuggestion[] | undefined): {
+   reviewId: string | null;
+   ids: string[];
+ } {
+-  const open = own.filter((s) => s.kind === "own" && s.status === "open");
+   let latest: AePresetSuggestion | null = null;
+-  for (const s of open) if (!latest || time(s) > time(latest)) latest = s;
++  for (const s of all ?? []) if (!latest || time(s) > time(latest)) latest = s;
+   if (!latest) return { reviewId: null, ids: [] };
+   const reviewId = latest.review_id;
+-  const ids = open.filter((s) => s.review_id === reviewId && s.stale !== true).map((s) => s.id);
+-  return { reviewId, ids };
++  const ids = (all ?? [])
++    .filter(
++      (s) =>
++        s.review_id === reviewId && s.kind === "own" && s.status === "open" && s.stale !== true,
++    )
++    .map((s) => s.id);
++  return { reviewId: ids.length ? reviewId : null, ids };
+ }
+ 
+ const REASONS = new Set(["stale", "conflict", "failed"]);
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.test.tsx b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+index efbe388ad13051daa422ac0b030138d0940c2294..ef873bc14b7a75e05446740712225159f017b90b 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.test.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+@@ -543,6 +543,18 @@ describe("Apply all", () => {
+     expect(screen.getByTestId("ae-hint-insights.apply_all")).toBeInTheDocument();
+   });
+ 
++  it("counts undone items as waiting and leaves stale ones out", async () => {
++    serve({
++      suggestions: [
++        suggestion({ id: "a" }),
++        suggestion({ id: "u", status: "undone", can_apply: true }),
++        suggestion({ id: "s", stale: true, can_apply: false }),
++      ],
++    });
++    mount(stateOf({ insights: ON }));
++    expect(await screen.findByText("2 suggestions waiting")).toBeInTheDocument();
++  });
++
+   it("does not count stale items or items from an older review", async () => {
+     serve({
+       suggestions: [
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.tsx b/web/src/pages/settings/AePresetInsightsBlock.tsx
+index 18c4a2621635feae9227c675c72770666fc80849..0e3ba0feec81a0b0d9d322b9ff02d69ed3fee2d3 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.tsx
+@@ -274,7 +274,7 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     return () => clearInterval(timer);
+   }, [watchFrom, lastReviewAt, queryClient]);
+   const mine = aeOwnSuggestions(suggestionsQuery.data);
+-  const target = aeApplyAllTarget(mine);
++  const target = aeApplyAllTarget(suggestionsQuery.data);
+   const applyAll = async () => {
+     if (!target.reviewId) return;
+     clearResult();
+@@ -284,8 +284,14 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     if (!result.ok) return setSummary({ parts: [{ text: result.message }], failed: true });
+     setSummary({ parts: aeApplyAllSummary(result) });
+     setSkips(Object.fromEntries(result.skipped.map((s) => [s.id, s.message])));
++    // A row's older Apply failure no longer holds once Apply all applied it.
++    const done = new Set(result.applied.map((s) => s.id));
++    setFailures((f) => Object.fromEntries(Object.entries(f).filter(([id]) => !done.has(id))));
+   };
+-  const open = mine.filter((s) => s.status === "open").length;
++  // Waiting means it can still be applied: open or undone, and not stale.
++  const open = mine.filter(
++    (s) => (s.status === "open" || s.status === "undone") && s.stale !== true,
++  ).length;
+   const reviewer = info?.reviewer;
+   const reviewerText = reviewer
+     ? `Default planner (${reviewer.preset_title ?? "your default"}: ${aeModelLabel(reviewer.model)} ${reviewer.effort}), capped at ${COST_CAP} per run`

@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:27:19 -0800
+Subject: [PATCH] [ae-patch] Scheduled task settings held in memory end with
+ their store
+
+Stores without a database (test fakes) kept project, keep_runs and account in module dicts keyed by id(store). Nothing removed a key when a store was freed, so a new store at the same address read an earlier test's setting. The settings now live on the store object. The database path is unchanged.
+---
+ omnigent/server/scheduled/retention.py      | 18 ++++----
+ omnigent/server/scheduled/store_memory.py   | 16 +++++++
+ omnigent/server/scheduled/task_account.py   | 21 ++++-----
+ omnigent/server/scheduled/task_project.py   | 21 ++++-----
+ tests/server/scheduled/test_store_memory.py | 47 +++++++++++++++++++++
+ 5 files changed, 94 insertions(+), 29 deletions(-)
+ create mode 100644 omnigent/server/scheduled/store_memory.py
+ create mode 100644 tests/server/scheduled/test_store_memory.py
+
+diff --git a/omnigent/server/scheduled/retention.py b/omnigent/server/scheduled/retention.py
+index bcdb229ce4c482c735a1c7a3a4a1b89f32127f73..c98765a3ed3d2f6d6015056b6da2624978c9da24 100644
+--- a/omnigent/server/scheduled/retention.py
++++ b/omnigent/server/scheduled/retention.py
+@@ -41,6 +41,7 @@ from sqlalchemy.engine import Engine
+ from omnigent.db.db_models import current_workspace_id
+ from omnigent.db.query_context import query_name_scope
+ from omnigent.entities.scheduled_task import DEFAULT_KEEP_RUNS, ScheduledTask
++from omnigent.server.scheduled.store_memory import memory_for
+ 
+ if TYPE_CHECKING:
+     from omnigent.server.scheduled.fire import FireDeps
+@@ -62,10 +63,8 @@ _retention_table = Table(
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+ _ready_engines: set[int] = set()
+ _ready_lock = threading.Lock()
+-# Stores without a database (test fakes) keep the setting in memory, keyed by
+-# store identity, workspace and task.
+-# custom-lint: disable-next=workspace-scoped-cache -- each key includes the workspace id
+-_memory: dict[tuple[int, int, str], int | None] = {}
++# Stores without a database (test fakes) keep the setting on the store object.
++_MEMORY_ATTR = "_ae_task_keep_runs"
+ 
+ 
+ def _engine_for(store: Any) -> Engine | None:
+@@ -96,10 +95,11 @@ def keep_runs_for(store: Any, task_ids: Iterable[str]) -> dict[str, int | None]:
+     found: dict[str, int | None] = {}
+     engine = _engine_for(store)
+     if engine is None:
++        memory = memory_for(store, _MEMORY_ATTR)
+         for task_id in ids:
+-            key = (id(store), workspace, task_id)
+-            if key in _memory:
+-                found[task_id] = _memory[key]
++            key = (workspace, task_id)
++            if key in memory:
++                found[task_id] = memory[key]
+     elif ids:
+         stmt = select(_retention_table.c.scheduled_task_id, _retention_table.c.keep_runs).where(
+             _retention_table.c.workspace_id == workspace,
+@@ -129,7 +129,7 @@ def set_keep_runs(store: Any, task_id: str, keep_runs: int | None) -> int | None
+     workspace = current_workspace_id()
+     engine = _engine_for(store)
+     if engine is None:
+-        _memory[(id(store), workspace, task_id)] = keep_runs
++        memory_for(store, _MEMORY_ATTR)[(workspace, task_id)] = keep_runs
+         return keep_runs
+     key = (
+         _retention_table.c.workspace_id == workspace,
+@@ -150,7 +150,7 @@ def forget_keep_runs(store: Any, task_id: str) -> None:
+     workspace = current_workspace_id()
+     engine = _engine_for(store)
+     if engine is None:
+-        _memory.pop((id(store), workspace, task_id), None)
++        memory_for(store, _MEMORY_ATTR).pop((workspace, task_id), None)
+         return
+     with query_name_scope("omnigent.scheduled_task_retention.delete"), engine.begin() as conn:
+         conn.execute(
+diff --git a/omnigent/server/scheduled/store_memory.py b/omnigent/server/scheduled/store_memory.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d265b17f344303ccbf9123dd3f69ebd2eb72ae14
+--- /dev/null
++++ b/omnigent/server/scheduled/store_memory.py
+@@ -0,0 +1,16 @@
++"""Task settings for stores without a database (test fakes), held on the store.
++
++The settings live in the store object's own ``__dict__``, so they are freed with
++it. A module dict keyed by ``id(store)`` let a new store that reused a freed
++address read an earlier store's settings.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++
++def memory_for(store: Any, name: str) -> dict[tuple[int, str], Any]:
++    """The *name* settings held on *store*, keyed by workspace and task."""
++    settings: dict[tuple[int, str], Any] = vars(store).setdefault(name, {})
++    return settings
+diff --git a/omnigent/server/scheduled/task_account.py b/omnigent/server/scheduled/task_account.py
+index e83aee91161b22eba1419d798e6fe4ad0bb44a9c..64f18edc25e8c80c29f2efd7fd20c132df5def5f 100644
+--- a/omnigent/server/scheduled/task_account.py
++++ b/omnigent/server/scheduled/task_account.py
+@@ -37,6 +37,7 @@ from omnigent.entities.scheduled_task import ScheduledTask
+ from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.onboarding.ae_shared_claude_accounts import known_on_server
+ from omnigent.onboarding.claude_accounts import CLAUDE_ACCOUNT_LABEL_KEY
++from omnigent.server.scheduled.store_memory import memory_for
+ 
+ if TYPE_CHECKING:
+     from fastapi import Request
+@@ -59,10 +60,8 @@ _account_table = Table(
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+ _ready_engines: set[int] = set()
+ _ready_lock = threading.Lock()
+-# Stores without a database (test fakes) keep the setting in memory, keyed by
+-# store identity, workspace and task.
+-# custom-lint: disable-next=workspace-scoped-cache -- each key includes the workspace id
+-_memory: dict[tuple[int, int, str], str] = {}
++# Stores without a database (test fakes) keep the setting on the store object.
++_MEMORY_ATTR = "_ae_task_accounts"
+ 
+ _ACCOUNT_FAMILIES = frozenset({"claude-oauth", "claude-oauth-active"})
+ 
+@@ -90,10 +89,11 @@ def accounts_for(store: Any, task_ids: list[str]) -> dict[str, str | None]:
+     found: dict[str, str] = {}
+     engine = _engine_for(store)
+     if engine is None:
++        memory = memory_for(store, _MEMORY_ATTR)
+         for task_id in ids:
+-            key = (id(store), workspace, task_id)
+-            if key in _memory:
+-                found[task_id] = _memory[key]
++            key = (workspace, task_id)
++            if key in memory:
++                found[task_id] = memory[key]
+     elif ids:
+         stmt = select(_account_table.c.scheduled_task_id, _account_table.c.claude_account).where(
+             _account_table.c.workspace_id == workspace,
+@@ -115,11 +115,12 @@ def set_account(store: Any, task_id: str, account: str | None) -> None:
+     workspace = current_workspace_id()
+     engine = _engine_for(store)
+     if engine is None:
+-        key = (id(store), workspace, task_id)
++        memory = memory_for(store, _MEMORY_ATTR)
++        key = (workspace, task_id)
+         if account is None:
+-            _memory.pop(key, None)
++            memory.pop(key, None)
+         else:
+-            _memory[key] = account
++            memory[key] = account
+         return
+     where = (
+         _account_table.c.workspace_id == workspace,
+diff --git a/omnigent/server/scheduled/task_project.py b/omnigent/server/scheduled/task_project.py
+index 2444e71e3cb9036de4d25e236ac44cc7d0bc63a7..706f7ad88d4c108a23778b7f7f6a67183cfeb2e4 100644
+--- a/omnigent/server/scheduled/task_project.py
++++ b/omnigent/server/scheduled/task_project.py
+@@ -32,6 +32,7 @@ from sqlalchemy.engine import Engine
+ from omnigent.db.db_models import current_workspace_id
+ from omnigent.db.query_context import query_name_scope
+ from omnigent.entities.scheduled_task import ScheduledTask
++from omnigent.server.scheduled.store_memory import memory_for
+ 
+ if TYPE_CHECKING:
+     from omnigent.server.scheduled.fire import FireDeps
+@@ -52,10 +53,8 @@ _project_table = Table(
+ # custom-lint: disable-next=workspace-scoped-cache -- schema readiness is shared per engine
+ _ready_engines: set[int] = set()
+ _ready_lock = threading.Lock()
+-# Stores without a database (test fakes) keep the setting in memory, keyed by
+-# store identity, workspace and task.
+-# custom-lint: disable-next=workspace-scoped-cache -- each key includes the workspace id
+-_memory: dict[tuple[int, int, str], str] = {}
++# Stores without a database (test fakes) keep the setting on the store object.
++_MEMORY_ATTR = "_ae_task_projects"
+ 
+ 
+ def _engine_for(store: Any) -> Engine | None:
+@@ -81,10 +80,11 @@ def project_ids_for(store: Any, task_ids: list[str]) -> dict[str, str | None]:
+     found: dict[str, str] = {}
+     engine = _engine_for(store)
+     if engine is None:
++        memory = memory_for(store, _MEMORY_ATTR)
+         for task_id in ids:
+-            key = (id(store), workspace, task_id)
+-            if key in _memory:
+-                found[task_id] = _memory[key]
++            key = (workspace, task_id)
++            if key in memory:
++                found[task_id] = memory[key]
+     elif ids:
+         stmt = select(_project_table.c.scheduled_task_id, _project_table.c.project_id).where(
+             _project_table.c.workspace_id == workspace,
+@@ -106,11 +106,12 @@ def set_project(store: Any, task_id: str, project_id: str | None) -> None:
+     workspace = current_workspace_id()
+     engine = _engine_for(store)
+     if engine is None:
+-        key = (id(store), workspace, task_id)
++        memory = memory_for(store, _MEMORY_ATTR)
++        key = (workspace, task_id)
+         if project_id is None:
+-            _memory.pop(key, None)
++            memory.pop(key, None)
+         else:
+-            _memory[key] = project_id
++            memory[key] = project_id
+         return
+     where = (
+         _project_table.c.workspace_id == workspace,
+diff --git a/tests/server/scheduled/test_store_memory.py b/tests/server/scheduled/test_store_memory.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd7b3800b6d63ada66dfe9fa4e8289401c85b0a6
+--- /dev/null
++++ b/tests/server/scheduled/test_store_memory.py
+@@ -0,0 +1,47 @@
++"""In-memory task settings (stores without a database) end with their store.
++
++They were once held in module dicts keyed by ``id(store)``. CPython reuses a
++freed address, so a later fake store could read an earlier test's setting.
++"""
++
++from __future__ import annotations
++
++import gc
++from collections.abc import Callable
++from typing import Any
++
++import pytest
++
++from omnigent.server.scheduled import retention, task_account, task_project
++
++
++class _Store:
++    pass
++
++
++@pytest.mark.parametrize(
++    ("setter", "base", "raw"),
++    [
++        (task_project.set_project, str, "p1"),
++        (retention.set_keep_runs, int, 7),
++        (task_account.set_account, str, "Work"),
++    ],
++    ids=["project", "keep_runs", "account"],
++)
++def test_setting_does_not_outlive_its_store(
++    setter: Callable[..., Any], base: type, raw: Any
++) -> None:
++    freed: list[bool] = []
++
++    class _Tracked(base):  # type: ignore[misc, valid-type]
++        def __del__(self) -> None:
++            freed.append(True)
++
++    store = _Store()
++    setter(store, "task_1", _Tracked(raw))
++    gc.collect()
++    assert not freed, "the setting must live as long as its store"
++
++    del store
++    gc.collect()
++    assert freed, "the setting outlived its store"

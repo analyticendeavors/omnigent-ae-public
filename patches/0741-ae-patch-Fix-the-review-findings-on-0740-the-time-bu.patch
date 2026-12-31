@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:35:50 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0740: the time budget
+ never blocks the attach after a detach
+
+After a successful detach, only ownership (relay alive, chat on screen, agent tab selected, attach state empty or own) decides the attach attempts, so a slow shell cannot leave the pane empty. The budget still gates the detach and the follow-up capture; a skipped capture reports reattach=nocapture.
+---
+ web/src/lib/aeBrowserRevealAgentTab.test.ts | 23 +++++++++++++++++++++
+ web/src/lib/aeBrowserRevealAgentTab.ts      | 11 +++++-----
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+index 331b180688a2d1b80a34e7c5770ddae52c1cb9fd..42c19484309512cdf3429fcf972e8f9f8f841451 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.test.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -387,6 +387,29 @@ describe("aeCaptureAgentTab", () => {
+       expect(r.error).toContain("reattach=failed]");
+     });
+ 
++    it("still re-attaches when the budget runs out during the detach, and captures no more", async () => {
++      vi.useFakeTimers();
++      try {
++        attachedTo("c1");
++        const setActive = vi.fn(async (id: string | null) => {
++          if (id === null) {
++            vi.setSystemTime(Date.now() + AE_CAPTURE_BUDGET_MS + 1);
++            fire?.({ conversationId: null });
++          }
++          return { ok: true };
++        });
++        const capture = vi.fn().mockResolvedValue(blank);
++        const pending = run({ browserSetActive: setActive }, viewing(), capture);
++        await vi.advanceTimersByTimeAsync(3000);
++        const r = await pending;
++        expect(setActive.mock.calls).toEqual([[null], ["c1"]]);
++        expect(capture).toHaveBeenCalledTimes(3);
++        expect(r.error).toContain("reattach=nocapture]");
++      } finally {
++        vi.useRealTimers();
++      }
++    });
++
+     it("stops retrying and never re-attaches once the overall budget is spent", async () => {
+       vi.useFakeTimers();
+       try {
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+index 2f2016d0d23ef9a3bed451b4348a9fd378ee82b3..78ef6868e1746bf14dfdbbddcfc69b122c892343 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -229,13 +229,11 @@ async function aeDiagnoseBlank(
+           : "other";
+   const attached = attachedNow();
+   const onScreen = () =>
+-    view.alive() &&
+-    view.mounted() === id &&
+-    !aePaneShowsOtherTab(id, agentTabId) &&
+-    Date.now() < deadlineAt;
++    view.alive() && view.mounted() === id && !aePaneShowsOtherTab(id, agentTabId);
+   // Before the detach the chat's own view must be the attached one; after it, the
+   // pane may only be empty or already ours (another chat's attach means we lost).
+-  const canDetach = () => onScreen() && attachedNow() === "same";
++  // The budget never blocks the attach: a detached view would leave the pane empty.
++  const canDetach = () => onScreen() && Date.now() < deadlineAt && attachedNow() === "same";
+   const canAttach = () =>
+     onScreen() && (!lastHostActive || lastHostActive.id === null || lastHostActive.id === id);
+   const failed = (r: unknown) => (r as { ok?: boolean } | undefined)?.ok === false;
+@@ -264,9 +262,10 @@ async function aeDiagnoseBlank(
+       if (!attachedOk) {
+         reattach = "failed";
+       } else {
++        reattach = "nocapture";
+         await nextFrame();
+         await nextFrame();
+-        if (view.alive()) {
++        if (view.alive() && Date.now() < deadlineAt) {
+           const r = await capture({ deadlineAt }).catch(
+             (e: Error) => ({ ok: false, error: e.message }) as AeCaptureResult,
+           );

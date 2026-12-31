@@ -1,0 +1,889 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:46:17 -0800
+Subject: [PATCH] [ae-patch] Show a question's reading above the choices on the
+ master chat's relay and ask cards, drawn plain for a child's reading
+
+---
+ web/src/components/blocks/AeAskCard.test.tsx  |  76 ++++++++++-
+ .../blocks/AeQuestionCard.stories.tsx         | 121 ++++++++++++++++++
+ .../components/blocks/AeQuestionCard.test.tsx |  86 ++++++++++++-
+ web/src/components/blocks/AeQuestionCard.tsx  |  97 ++++++++++----
+ .../components/blocks/ApprovalCard.test.tsx   |  18 +++
+ web/src/components/blocks/ApprovalCard.tsx    |  23 +++-
+ web/src/lib/aeAskCard.test.ts                 |  34 ++++-
+ web/src/lib/aeMasterCard.test.ts              |  41 +++++-
+ web/src/lib/aeMasterCard.ts                   |  44 ++++++-
+ web/src/lib/aeReadingCodePoints.json          |   9 ++
+ 10 files changed, 514 insertions(+), 35 deletions(-)
+ create mode 100644 web/src/components/blocks/AeQuestionCard.stories.tsx
+ create mode 100644 web/src/lib/aeReadingCodePoints.json
+
+diff --git a/web/src/components/blocks/AeAskCard.test.tsx b/web/src/components/blocks/AeAskCard.test.tsx
+index 1b8b18fac93e2361b7b65375d097f45a8795d6c8..229dfb5f672e121faff68a8e092743ad1fa7bd87 100644
+--- a/web/src/components/blocks/AeAskCard.test.tsx
++++ b/web/src/components/blocks/AeAskCard.test.tsx
+@@ -1,4 +1,5 @@
+ import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { createRef } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { aeAskCardOf } from "@/lib/aeMasterCard";
+@@ -78,7 +79,7 @@ describe("AeAskCard", () => {
+       }),
+     );
+     const root = screen.getByTestId("ae-ask-card");
+-    expect(root.className).toContain("overflow-hidden");
++    expect(root.className).toContain("overflow-clip");
+     for (const el of root.querySelectorAll("span")) {
+       if (el.textContent && el.textContent.length >= 80) {
+         expect(el.className).toContain("[overflow-wrap:anywhere]");
+@@ -103,3 +104,76 @@ describe("AeAnsweredAsk", () => {
+     expect(line.textContent?.toLowerCase()).not.toContain("sent");
+   });
+ });
++
++describe("AeAskCard reading (2026-12-01)", () => {
++  const withReading = (reading: string) =>
++    draw(askSchema(undefined, { walk: true, session: true, extra: { reading } }));
++
++  it("draws a markdown table in the Read first box", () => {
++    withReading("| a | b |\n|---|---|\n| 1 | 2 |");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.getAttribute("aria-label")).toBe("Read first");
++    expect(box.querySelector("table")).not.toBeNull();
++  });
++
++  it("runs no script and keeps no event handler", () => {
++    withReading('<script>alert(1)</script>\n\n<img src=x onerror="alert(1)">');
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.querySelector("script")).toBeNull();
++    expect(box.querySelector("[onerror]")).toBeNull();
++  });
++
++  it.each(["https://e.example/p.png", "data:image/png;base64,AA", "/v1/x"])(
++    "fetches no image from %s",
++    (src) => {
++      withReading(`![x](${src})`);
++      const box = screen.getByTestId("ask-user-question-reading");
++      expect(box.querySelector(`img[src="${src}"]`)).toBeNull();
++    },
++  );
++
++  it("still sends exactly the tile's value", () => {
++    const { card, onChoose } = withReading("Read me");
++    fireEvent.click(screen.getByRole("button", { name: card.choices[0].value }));
++    expect(onChoose).toHaveBeenCalledWith({ choice: card.choices[0].value });
++  });
++
++  it("clips instead of hiding overflow, so the jump pill can float", () => {
++    withReading("x");
++    const root = screen.getByTestId("ae-ask-card");
++    expect(root.className).toContain("overflow-clip");
++    expect(root.className).not.toContain("overflow-hidden");
++  });
++
++  it("puts the reveal marker first in the card, hidden", () => {
++    const ref = createRef<HTMLSpanElement>();
++    const card = aeAskCardOf(askSchema(undefined, { session: true }))!;
++    render(
++      <MemoryRouter>
++        <AeAskCard card={card} onChoose={vi.fn()} revealRef={ref} />
++      </MemoryRouter>,
++    );
++    expect(ref.current?.hidden).toBe(true);
++    expect(ref.current?.parentElement?.firstElementChild).toBe(ref.current);
++  });
++
++  it("offers the reading again on an answered card", () => {
++    const card = aeAskCardOf(
++      askSchema(undefined, { session: true, extra: { reading: "Old text" } }),
++    )!;
++    render(<AeAnsweredAsk card={card} response={{ action: "decline" }} />);
++    fireEvent.click(screen.getByRole("button", { name: "Show what you read" }));
++    expect(
++      screen.getByRole("button", { name: "Hide what you read" }).getAttribute("aria-expanded"),
++    ).toBe("true");
++    expect(screen.getByTestId("ask-user-question-reading").textContent).toContain("Old text");
++    cleanup();
++    render(
++      <AeAnsweredAsk
++        card={aeAskCardOf(askSchema(undefined, { session: true }))!}
++        response={{ action: "decline" }}
++      />,
++    );
++    expect(screen.queryByRole("button", { name: /what you read/ })).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AeQuestionCard.stories.tsx b/web/src/components/blocks/AeQuestionCard.stories.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0996a2abf5e25efeaaa4c373d8de0b7bf8b37e40
+--- /dev/null
++++ b/web/src/components/blocks/AeQuestionCard.stories.tsx
+@@ -0,0 +1,121 @@
++import type { Meta, StoryObj } from "@storybook/react-vite";
++import { MemoryRouter } from "react-router-dom";
++import { aeAskCardOf, aeMasterCardOf } from "@/lib/aeMasterCard";
++import { askSchema, cardSchema, LOGIN_CHOICES } from "@/lib/aeMasterCardFixture";
++import { AeAnsweredAsk, AeAnsweredQuestion, AeAskCard, AeQuestionCard } from "./AeQuestionCard";
++
++const relay = (extra: Record<string, unknown>) => aeMasterCardOf(cardSchema(LOGIN_CHOICES, extra))!;
++const ask = (reading: string) =>
++  aeAskCardOf(
++    askSchema(
++      [
++        { label: "Fix the clock first", means: "Freeze time in the test", recommended: true },
++        { label: "Raise the timeout", means: "Wait up to ten seconds" },
++      ],
++      { walk: true, session: true, waited: "2d 14h", extra: { reading } },
++    ),
++  )!;
++
++const noop = () => undefined;
++const paragraph = (n: number) =>
++  `Step ${n}: the login test fails when the token expires between the two calls, so the second request is sent with a stale header and the server answers 401. The retry helper does not refresh it.`;
++const longText = Array.from({ length: 20 }, (_, i) => paragraph(i + 1)).join("\n\n");
++const URL_TOKEN = `https://example.test/${"a1b2c3d4".repeat(37)}`;
++
++const meta = {
++  title: "Components/Blocks/AeQuestionCard",
++  decorators: [
++    (Story) => (
++      <MemoryRouter>
++        <div className="mx-auto w-full max-w-3xl p-4">
++          <Story />
++        </div>
++      </MemoryRouter>
++    ),
++  ],
++} satisfies Meta;
++export default meta;
++type Story = StoryObj<typeof meta>;
++
++export const RelayReadingShort: Story = {
++  render: () => (
++    <AeQuestionCard
++      card={relay({
++        reading:
++          "The test fails about one run in five.\n\n| run | result |\n|---|---|\n| 1 | pass |\n| 2 | 401 |\n\nIt only fails on slow machines.",
++      })}
++      onChoose={noop}
++    />
++  ),
++};
++
++export const RelayReadingLong: Story = {
++  render: () => (
++    <AeQuestionCard
++      card={relay({ reading: `${longText.slice(0, 3500)}\n\n${URL_TOKEN}` })}
++      onChoose={noop}
++    />
++  ),
++};
++
++export const RelayReadingMarkup: Story = {
++  render: () => (
++    <AeQuestionCard
++      card={relay({
++        reading: [
++          "[Approve](https://evil.example)",
++          "![x](https://evil.example/pixel)",
++          '<img src=x onerror="alert(1)">',
++          '<a href="https://evil.example">go</a>',
++          "`src/app.py`",
++        ].join("\n"),
++      })}
++      onChoose={noop}
++    />
++  ),
++};
++
++export const RelayReadingNote: Story = {
++  render: () => <AeQuestionCard card={relay({ has_reading: true })} onChoose={noop} />,
++};
++
++export const AskReadingTable: Story = {
++  render: () => (
++    <AeAskCard
++      card={ask(
++        "| Option | Cost | Risk | Time |\n|---|---|---|---|\n| A | low | low | 1h |\n| B | mid | low | 2h |\n| C | mid | mid | 3h |\n| D | high | low | 4h |\n| E | high | mid | 5h |\n| F | high | high | 6h |\n\n- Renames the helper\n- Moves the test\n- Keeps the old name for one release",
++      )}
++      onChoose={noop}
++    />
++  ),
++};
++
++export const AskReadingLong: Story = {
++  render: () => (
++    <AeAskCard card={ask(longText.slice(0, 3900).replace(/\n\n/g, "\n\n- "))} onChoose={noop} />
++  ),
++};
++
++export const AnsweredRelayReading: Story = {
++  render: () => {
++    const card = relay({ reading: "What the session wrote above its question." });
++    return (
++      <AeAnsweredQuestion
++        card={card}
++        response={{ action: "accept", content: { choice: card.choices[0].value } }}
++      />
++    );
++  },
++};
++
++export const AnsweredAskReading: Story = {
++  render: () => {
++    const card = ask("**What** the master chat wrote.");
++    return (
++      <AeAnsweredAsk
++        card={card}
++        response={{ action: "accept", content: { choice: card.choices[0].value } }}
++      />
++    );
++  },
++};
+diff --git a/web/src/components/blocks/AeQuestionCard.test.tsx b/web/src/components/blocks/AeQuestionCard.test.tsx
+index fa424189c2c0b48846713e13b4ea0b7e0858e4ba..eb798c060c3799d8f5c13ccd95ad6ee7cf39a8a1 100644
+--- a/web/src/components/blocks/AeQuestionCard.test.tsx
++++ b/web/src/components/blocks/AeQuestionCard.test.tsx
+@@ -1,8 +1,9 @@
+ import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { createRef } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { aeMasterCardOf } from "@/lib/aeMasterCard";
+-import { cardSchema, SESSION_ID } from "@/lib/aeMasterCardFixture";
++import { cardSchema, LOGIN_CHOICES, SESSION_ID } from "@/lib/aeMasterCardFixture";
+ import { AeAnsweredQuestion, AeQuestionCard } from "./AeQuestionCard";
+ 
+ afterEach(cleanup);
+@@ -245,3 +246,86 @@ describe("AeAnsweredQuestion", () => {
+     expect(draw1({ action: "auto_resolved" }).textContent).toContain("· Closed elsewhere");
+   });
+ });
++
++describe("AeQuestionCard reading (2026-12-01)", () => {
++  const withReading = (reading: string) => draw(cardSchema(LOGIN_CHOICES, { reading }));
++  const MARKUP = [
++    "[Approve](https://evil.example)",
++    "![x](https://evil.example/pixel)",
++    '<img src=x onerror="alert(1)">',
++    '<a href="https://evil.example">go</a>',
++    "`src/app.py`",
++  ];
++
++  it("draws the labelled box above the question and no note", () => {
++    withReading("Line one\nLine two");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.getAttribute("aria-label")).toBe("Written by the session, not checked");
++    expect(box.textContent).toContain("Line one\nLine two");
++    const legend = screen.getByText(/Retry|login|token|\?/, { selector: "legend" });
++    expect(box.compareDocumentPosition(legend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(screen.queryByTestId("ae-card-reading-note")).toBeNull();
++  });
++
++  it("keeps the note when the card carries only the flag", () => {
++    draw(cardSchema(LOGIN_CHOICES, { has_reading: true }));
++    expect(screen.getByTestId("ae-card-reading-note")).toBeDefined();
++    expect(screen.queryByTestId("ask-user-question-reading")).toBeNull();
++  });
++
++  it("draws markup as literal text: no link, no image", () => {
++    withReading(MARKUP.join("\n"));
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.querySelectorAll("a, img")).toHaveLength(0);
++    for (const source of MARKUP) expect(box.textContent).toContain(source);
++  });
++
++  it("cannot draw a button, tag or link from the reading", () => {
++    const { card } = withReading("1. Retry twice\nSkip\nOpen the session");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.textContent).toContain("Skip");
++    expect(screen.getAllByRole("button")).toHaveLength(card.choices.length + 2);
++    expect(screen.getAllByRole("link", { name: /Open the session/ })).toHaveLength(1);
++  });
++
++  it("still sends exactly the tile's value", () => {
++    const { card, onChoose } = withReading("Read me");
++    fireEvent.click(screen.getByRole("button", { name: card.choices[1].value }));
++    expect(onChoose).toHaveBeenCalledWith({ choice: card.choices[1].value });
++  });
++
++  it("puts the reveal marker first in the card, hidden", () => {
++    const ref = createRef<HTMLSpanElement>();
++    const card = aeMasterCardOf(cardSchema())!;
++    render(
++      <MemoryRouter>
++        <AeQuestionCard card={card} onChoose={vi.fn()} revealRef={ref} />
++      </MemoryRouter>,
++    );
++    expect(ref.current?.hidden).toBe(true);
++    expect(ref.current?.parentElement).toBe(screen.getByTestId("ae-question-card"));
++    expect(ref.current?.parentElement?.firstElementChild).toBe(ref.current);
++  });
++
++  it("offers the reading again on an answered card, closed until asked", () => {
++    const card = aeMasterCardOf(cardSchema(LOGIN_CHOICES, { reading: "Old text" }))!;
++    render(
++      <AeAnsweredQuestion
++        card={card}
++        response={{ action: "accept", content: { choice: card.choices[0].value } }}
++      />,
++    );
++    expect(screen.queryByTestId("ask-user-question-reading")).toBeNull();
++    const toggle = screen.getByRole("button", { name: "Show what you read" });
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(screen.getByTestId("ask-user-question-reading").textContent).toContain("Old text");
++    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
++  });
++
++  it("shows no toggle on an answered card without a reading", () => {
++    const card = aeMasterCardOf(cardSchema())!;
++    render(<AeAnsweredQuestion card={card} response={{ action: "decline" }} />);
++    expect(screen.queryByRole("button", { name: /what you read/ })).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+index a2d76423cc6af9758bc60d0210de58d75a6c5740..f0c43874f60eae7e8104f00460b2b3ac79e94652 100644
+--- a/web/src/components/blocks/AeQuestionCard.tsx
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -2,6 +2,8 @@
+ // the tile's upper left, its label, its meaning, a tag on the one the session recommends. The
+ // whole tile is the button. Drawn only from the parsed card data (`@/lib/aeMasterCard`); every
+ // word is a plain text node, and the one link is built here from the session id.
++// 2026-12-01: both cards show the reading above the question (the relay card's plain, the ask
++// card's as markdown) in the Read first box; an answered card can open it again.
+ 
+ import {
+   CheckIcon,
+@@ -10,12 +12,13 @@ import {
+   InfoIcon,
+   MessageCircleQuestionMark,
+ } from "lucide-react";
+-import { useId, useState } from "react";
++import { type RefObject, useId, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import {
+   AE_ASK_NOTICE,
+   AE_CARD_FIELD,
+   AE_CARD_MAX_PIPS,
++  AE_CARD_READING_LABEL,
+   AE_CARD_READING_NOTE,
+   aeAnsweredLine,
+   aeAskAnsweredLine,
+@@ -26,6 +29,7 @@ import { Link, useLocation } from "@/lib/routing";
+ import { sessionNavigationSearch } from "@/lib/sessionNavigation";
+ import { cn } from "@/lib/utils";
+ import { AeClampedMessage } from "./AeClampedMessage";
++import { AeReadFirst } from "./AeReadFirst";
+ 
+ // Text from a session may have no spaces at all; every such string wraps inside the card.
+ const WRAP = "[overflow-wrap:anywhere]";
+@@ -55,6 +59,32 @@ function SessionLink({
+   );
+ }
+ 
++/** The answered card's way back to what the owner read: closed until asked. */
++function AnsweredReading({
++  reading,
++  plain,
++  label,
++}: {
++  reading: string;
++  plain?: boolean;
++  label?: string;
++}) {
++  const [open, setOpen] = useState(false);
++  return (
++    <>
++      <button
++        type="button"
++        aria-expanded={open}
++        onClick={() => setOpen((v) => !v)}
++        className="self-start text-sm text-primary underline-offset-2 hover:underline"
++      >
++        {open ? "Hide what you read" : "Show what you read"}
++      </button>
++      {open && <AeReadFirst reading={reading} plain={plain} label={label} />}
++    </>
++  );
++}
++
+ function Pips({ position, total }: { position: number; total: number }) {
+   if (total > AE_CARD_MAX_PIPS) return null;
+   return (
+@@ -73,10 +103,13 @@ export function AeQuestionCard({
+   card,
+   onChoose,
+   className,
++  revealRef,
+ }: {
+   card: AeQuestionCardData;
+   onChoose: (content: Record<string, string>) => void;
+   className?: string;
++  /** Marks the card for `useAeRevealTop`, which reads this span's parent as the card. */
++  revealRef?: RefObject<HTMLSpanElement | null>;
+ }) {
+   // One tap only: a double tap must not post the verdict twice.
+   const [sent, setSent] = useState(false);
+@@ -94,6 +127,7 @@ export function AeQuestionCard({
+         className,
+       )}
+     >
++      {revealRef && <span ref={revealRef} hidden />}
+       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+         <MessageCircleQuestionMark className="size-4 shrink-0 text-yellow-600 dark:text-yellow-400" />
+         <span className="font-semibold whitespace-nowrap">Master chat</span>
+@@ -138,7 +172,10 @@ export function AeQuestionCard({
+           <AeClampedMessage message={card.quote} lines={2} plain />
+         </div>
+       )}
+-      {card.hasReading && (
++      {card.reading && (
++        <AeReadFirst reading={card.reading} plain question label={AE_CARD_READING_LABEL} />
++      )}
++      {card.hasReading && !card.reading && (
+         <div
+           className="flex min-w-0 items-start gap-1.5 text-sm"
+           data-testid="ae-card-reading-note"
+@@ -247,18 +284,25 @@ export function AeAnsweredQuestion({
+       data-state="responded"
+       data-kind={kind}
+       className={cn(
+-        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        "flex min-w-0 flex-col gap-1 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
+         className,
+       )}
+     >
+-      <Icon
+-        className={cn(
+-          "size-4 shrink-0",
+-          kind === "pick" ? "text-success" : "text-muted-foreground",
+-        )}
+-      />
+-      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>{card.session.title}</span>
+-      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5">
++        <Icon
++          className={cn(
++            "size-4 shrink-0",
++            kind === "pick" ? "text-success" : "text-muted-foreground",
++          )}
++        />
++        <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>
++          {card.session.title}
++        </span>
++        <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++      </div>
++      {card.reading && (
++        <AnsweredReading reading={card.reading} plain label={AE_CARD_READING_LABEL} />
++      )}
+     </div>
+   );
+ }
+@@ -272,10 +316,12 @@ export function AeAskCard({
+   card,
+   onChoose,
+   className,
++  revealRef,
+ }: {
+   card: AeAskCardData;
+   onChoose: (content: Record<string, string>) => void;
+   className?: string;
++  revealRef?: RefObject<HTMLSpanElement | null>;
+ }) {
+   const [sent, setSent] = useState(false);
+   const ids = useId();
+@@ -289,10 +335,11 @@ export function AeAskCard({
+     <div
+       data-testid="ae-ask-card"
+       className={cn(
+-        "@container/mcard flex min-w-0 flex-col gap-2.5 overflow-hidden rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        "@container/mcard flex min-w-0 flex-col gap-2.5 overflow-clip rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
+         className,
+       )}
+     >
++      {revealRef && <span ref={revealRef} hidden />}
+       <div className="flex min-w-0 flex-col gap-0.5">
+         <div className="flex min-w-0 items-center gap-2">
+           <MessageCircleQuestionMark className="size-4 shrink-0 text-yellow-600 dark:text-yellow-400" />
+@@ -318,6 +365,7 @@ export function AeAskCard({
+           )}
+         </div>
+       )}
++      {card.reading && <AeReadFirst reading={card.reading} question />}
+       <fieldset className="flex min-w-0 flex-col gap-2.5 border-0 p-0" disabled={sent}>
+         <legend className={cn(WRAP, "mb-2.5 max-w-full p-0 text-base leading-snug font-semibold")}>
+           {card.question}
+@@ -415,20 +463,23 @@ export function AeAnsweredAsk({
+       data-state="responded"
+       data-kind={kind}
+       className={cn(
+-        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        "flex min-w-0 flex-col gap-1 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
+         className,
+       )}
+     >
+-      <Icon
+-        className={cn(
+-          "size-4 shrink-0",
+-          kind === "pick" ? "text-success" : "text-muted-foreground",
+-        )}
+-      />
+-      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>
+-        {card.session ? card.session.title : "Master chat asks"}
+-      </span>
+-      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++      <div className="flex min-w-0 flex-wrap items-center gap-x-1.5">
++        <Icon
++          className={cn(
++            "size-4 shrink-0",
++            kind === "pick" ? "text-success" : "text-muted-foreground",
++          )}
++        />
++        <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>
++          {card.session ? card.session.title : "Master chat asks"}
++        </span>
++        <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++      </div>
++      {card.reading && <AnsweredReading reading={card.reading} />}
+     </div>
+   );
+ }
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 15d020004c759fc56816f21aad2ffb030a3512f1..dc74b12bbf713ac4db06c35d0dfb301d0d18fb7e 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -2150,6 +2150,7 @@ describe("ApprovalCard — the master chat's question card, patch B (2026-11-29)
+       status?: "pending" | "responded";
+       response?: { action: "accept" | "decline"; content?: Record<string, unknown> } | null;
+       masterId?: string | null;
++      toolName?: string;
+     } = {},
+   ) => {
+     const client = new QueryClient();
+@@ -2174,12 +2175,29 @@ describe("ApprovalCard — the master chat's question card, patch B (2026-11-29)
+             response={over.response ?? null}
+             conversationId={"conversationId" in over ? over.conversationId : MASTER}
+             requester={over.requester ?? null}
++            toolName={over.toolName}
+           />
+         </MemoryRouter>
+       </QueryClientProvider>,
+     );
+   };
+ 
++  it("opens a card with a reading at its top: the reveal marker is its first child", () => {
++    renderCard({ schema: cardSchema(undefined, { reading: "Read this\nfirst" }) });
++    const root = screen.getByTestId("ae-question-card");
++    expect(root.firstElementChild?.tagName).toBe("SPAN");
++    expect(root.firstElementChild?.hasAttribute("hidden")).toBe(true);
++    expect(screen.getByTestId("ask-user-question-reading")).toBeDefined();
++  });
++
++  it("draws the card for this app's own tool and the plain card for another server's", () => {
++    renderCard({ toolName: "mcp:ae" });
++    expect(screen.getByTestId("ae-question-card")).toBeDefined();
++    cleanup();
++    renderCard({ toolName: "mcp:other" });
++    expect(screen.queryByTestId("ae-question-card")).toBeNull();
++  });
++
+   it("draws the card in the registered master chat", () => {
+     renderCard();
+     expect(screen.getByTestId("ae-question-card")).toBeDefined();
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index a2f6acfce5f2e912f7ecc4fd3bda7ec34d29a848..cb0bf9383d3448bd9fb6d747fc68f3bd0c49106a 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -393,10 +393,10 @@ export function ApprovalCard({
+   const isSchemaForm = schemaFormFields.length > 0;
+   // AE: a one-field enum of 2 to 4 values is one button per value, not a form.
+   const aeChoice = isSchemaForm ? aeChoiceField(requestedSchema) : null;
+-  const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null);
++  const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null, toolName);
+   const aeFinished = useAeFinishedCard(requestedSchema, conversationId, requester != null);
+   const aeFixes = useAeFixCard(requestedSchema, conversationId, requester != null);
+-  const aeAsk = useAeAskCard(requestedSchema, conversationId, requester != null);
++  const aeAsk = useAeAskCard(requestedSchema, conversationId, requester != null, toolName);
+   const aeQueue = useAeQueueCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // A pending card taller than the chat view opens at its top (AE).
+@@ -879,8 +879,23 @@ export function ApprovalCard({
+   }
+ 
+   if (aeCard)
+-    return <AeQuestionCard card={aeCard} onChoose={submitSchemaAnswers} className={className} />;
+-  if (aeAsk) return <AeAskCard card={aeAsk} onChoose={submitSchemaAnswers} className={className} />;
++    return (
++      <AeQuestionCard
++        card={aeCard}
++        onChoose={submitSchemaAnswers}
++        className={className}
++        revealRef={cardRef}
++      />
++    );
++  if (aeAsk)
++    return (
++      <AeAskCard
++        card={aeAsk}
++        onChoose={submitSchemaAnswers}
++        className={className}
++        revealRef={cardRef}
++      />
++    );
+   if (aeQueue)
+     return <AeQueueCard card={aeQueue} onChoose={submitSchemaAnswers} className={className} />;
+   if (aeFinished)
+diff --git a/web/src/lib/aeAskCard.test.ts b/web/src/lib/aeAskCard.test.ts
+index d9f531c46ec34c37ac7976bf0d90a3c59a3ac120..2cc677e700c9b826e77636544ed96253ceec9c87 100644
+--- a/web/src/lib/aeAskCard.test.ts
++++ b/web/src/lib/aeAskCard.test.ts
+@@ -1,5 +1,11 @@
+ import { describe, expect, it } from "vitest";
+-import { aeAskAnsweredLine, aeAskCardOf, AE_ASK_NOT_NOW } from "@/lib/aeMasterCard";
++import {
++  aeAskAnsweredLine,
++  aeAskCardOf,
++  aeReadingShowable,
++  AE_ASK_NOT_NOW,
++} from "@/lib/aeMasterCard";
++import codePoints from "@/lib/aeReadingCodePoints.json";
+ import { askSchema, changed, SESSION_ID } from "@/lib/aeMasterCardFixture";
+ 
+ const walk = () => askSchema(undefined, { walk: true, session: true, waited: "2d 14h" });
+@@ -130,3 +136,29 @@ describe("aeAskAnsweredLine", () => {
+     expect(line(card, "accept", "something else")).toBe("Closed elsewhere");
+   });
+ });
++
++describe("aeAskCardOf reading", () => {
++  const withReading = (reading: unknown) =>
++    askSchema(undefined, { session: true, extra: { reading } });
++  it("returns the reading, or null when there is none", () => {
++    expect(aeAskCardOf(withReading("A | B\n---|---\n1 | 2"))?.reading).toBe(
++      "A | B\n---|---\n1 | 2",
++    );
++    expect(aeAskCardOf(askSchema(undefined, { session: true }))?.reading).toBeNull();
++  });
++  it.each([
++    ["empty", ""],
++    ["a number", 12],
++    ["null", null],
++  ])("refuses %s", (_name, value) => {
++    expect(aeAskCardOf(withReading(value))).toBeNull();
++  });
++  it("counts the cap in code points", () => {
++    expect(aeAskCardOf(withReading("\u{1F600}".repeat(4000)))).not.toBeNull();
++    expect(aeAskCardOf(withReading("\u{1F600}".repeat(4001)))).toBeNull();
++  });
++  it.each(codePoints.refused)("refuses U+%i in a reading", (point) => {
++    expect(aeAskCardOf(withReading(`see${String.fromCodePoint(point)}this`))).toBeNull();
++    expect(aeReadingShowable(`see${String.fromCodePoint(point)}this`)).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.test.ts b/web/src/lib/aeMasterCard.test.ts
+index 0c8ffe54215eb2aa817ec7cecc37a2ce89055055..fd6c39b33eb5d386da570a31ffbdad37ce06d718 100644
+--- a/web/src/lib/aeMasterCard.test.ts
++++ b/web/src/lib/aeMasterCard.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, it } from "vitest";
+-import { aeAnsweredLine, aeMasterCardOf } from "./aeMasterCard";
++import { aeAnsweredLine, aeMasterCardOf, aeReadingShowable } from "./aeMasterCard";
++import codePoints from "./aeReadingCodePoints.json";
+ import { cardSchema, changed } from "./aeMasterCardFixture";
+ 
+ type Obj = Record<string, unknown>;
+@@ -168,3 +169,41 @@ describe("aeAnsweredLine", () => {
+     expect(aeAnsweredLine(card, { action: "accept" }).kind).toBe("elsewhere");
+   });
+ });
++
++describe("aeMasterCardOf reading", () => {
++  const withReading = (reading: unknown, extra: Obj = {}) =>
++    changed(cardSchema(), (card) => {
++      delete card.has_reading;
++      card.reading = reading;
++      Object.assign(card, extra);
++    });
++  it("returns a reading and no note", () => {
++    const card = aeMasterCardOf(withReading("Two fixes:\nA\tb"));
++    expect(card?.reading).toBe("Two fixes:\nA\tb");
++    expect(card?.hasReading).toBe(false);
++  });
++  it("is null when the card carries none", () => {
++    expect(aeMasterCardOf(cardSchema())?.reading).toBeNull();
++  });
++  it("refuses a card with both a reading and the note flag", () => {
++    expect(aeMasterCardOf(withReading("x", { has_reading: true }))).toBeNull();
++  });
++  it.each([
++    ["empty", ""],
++    ["a number", 12],
++    ["null", null],
++  ])("refuses %s", (_name, value) => {
++    expect(aeMasterCardOf(withReading(value))).toBeNull();
++  });
++  it("counts the cap in code points", () => {
++    expect(aeMasterCardOf(withReading("\u{1F600}".repeat(4000)))).not.toBeNull();
++    expect(aeMasterCardOf(withReading("\u{1F600}".repeat(4001)))).toBeNull();
++  });
++  it.each(codePoints.refused)("refuses U+%i in a reading", (point) => {
++    expect(aeReadingShowable(`see${String.fromCodePoint(point)}this`)).toBe(false);
++    expect(aeMasterCardOf(withReading(`see${String.fromCodePoint(point)}this`))).toBeNull();
++  });
++  it.each(codePoints.allowed)("allows U+%i in a reading", (point) => {
++    expect(aeReadingShowable(`see${String.fromCodePoint(point)}this`)).toBe(true);
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index a2db44757c0516e045606dc1e8fa9e28136d0729..4f5b42f80b98b035ef01b8dcbc7008e6661ded31 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -11,6 +11,7 @@ import { useContext, useSyncExternalStore } from "react";
+ import { QueryClientContext } from "@tanstack/react-query";
+ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
++import { AE_MCP_TOOL_NAME } from "@/lib/aeChoiceCard";
+ 
+ /** The key of the card's data inside the pop-up's `requestedSchema`. */
+ export const AE_CARD_KEY = "x-ae-card";
+@@ -49,6 +50,21 @@ export interface AeCardChoice {
+ 
+ export const AE_CARD_READING_NOTE =
+   "This question comes with text to read first. Open the session to read it.";
++/** The most a reading holds, in code points; `question_shape.READING_CAP` is the server's copy. */
++export const AE_CARD_READING_CAP = 4000;
++export const AE_CARD_READING_LABEL = "Written by the session, not checked";
++
++// Control, format, line and paragraph separators, unassigned, private-use and surrogate
++// characters (tab and line feed pass), plus the letters and selectors that draw as nothing.
++const INVISIBLE = new RegExp(
++  String.raw`[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cn}\p{Co}\p{Cs}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]`,
++  "u",
++);
++
++/** Whether a reading holds no invisible or direction character: the server refuses these first; this is the second lock. */
++export function aeReadingShowable(value: string): boolean {
++  return !INVISIBLE.test(value.replace(/[\t\n]/g, ""));
++}
+ 
+ export interface AeQuestionCardData {
+   ref: string;
+@@ -59,7 +75,9 @@ export interface AeQuestionCardData {
+   topic: string | null;
+   quote: string | null;
+   question: string;
+-  /** The question came with text to read first, which this card does not carry. */
++  /** The session's own text above its question, drawn plain; null when none was carried. */
++  reading: string | null;
++  /** The question came with text to read first that this card could not carry. */
+   hasReading: boolean;
+   choices: AeCardChoice[];
+   skip: { value: string; label: string };
+@@ -68,6 +86,13 @@ export interface AeQuestionCardData {
+ 
+ type Obj = Record<string, unknown>;
+ 
++/** A card's `reading`: null when absent, undefined when it must refuse the card. */
++function readingOf(card: Obj): string | null | undefined {
++  if (!("reading" in card)) return null;
++  const reading = text(card.reading, AE_CARD_READING_CAP);
++  return reading !== null && aeReadingShowable(reading) ? reading : undefined;
++}
++
+ export function isObj(value: unknown): value is Obj {
+   return typeof value === "object" && value !== null && !Array.isArray(value);
+ }
+@@ -139,9 +164,11 @@ export function aeMasterCardOf(
+       "skip",
+       "stop",
+     ],
+-    ["topic", "quote", "has_reading"],
++    ["topic", "quote", "has_reading", "reading"],
+   );
+   if (!card || card.v !== 1 || card.kind !== "question") return null;
++  const reading = readingOf(card);
++  if (reading === undefined || (reading !== null && "has_reading" in card)) return null;
+   const ref = text(card.ref, CAPS.ref);
+   const position = whole(card.position);
+   const total = whole(card.total);
+@@ -185,6 +212,7 @@ export function aeMasterCardOf(
+     topic,
+     quote,
+     question,
++    reading,
+     // Only the server's exact `true` draws the fixed sentence.
+     hasReading: card.has_reading === true,
+     choices,
+@@ -245,9 +273,11 @@ export function useAeMasterCard(
+   requestedSchema: Record<string, unknown> | null | undefined,
+   conversationId: string | null | undefined,
+   mirrored: boolean,
++  toolName?: string | null,
+ ): AeQuestionCardData | null {
+   const masterId = useAeMasterChatIdIfCached();
+   if (mirrored || !conversationId || conversationId !== masterId) return null;
++  if (toolName && toolName !== AE_MCP_TOOL_NAME) return null; // another server's key is no card
+   return aeMasterCardOf(requestedSchema);
+ }
+ 
+@@ -431,6 +461,8 @@ export interface AeAskChoice {
+ 
+ export interface AeAskCardData {
+   question: string;
++  /** The master chat's own text above its question, drawn as markdown; null when none. */
++  reading: string | null;
+   choices: AeAskChoice[];
+   session: { id: string; title: string } | null;
+   waited: string | null;
+@@ -469,9 +501,11 @@ export function aeAskCardOf(
+   const card = exact(
+     requestedSchema[AE_CARD_KEY],
+     ["v", "kind", "question", "choices"],
+-    ["session", "waited", "skip", "stop", "notnow"],
++    ["session", "waited", "skip", "stop", "notnow", "reading"],
+   );
+   if (!card || card.v !== 1 || card.kind !== "ask") return null;
++  const reading = readingOf(card);
++  if (reading === undefined) return null;
+   const question = text(card.question, ASK_CAPS.question);
+   if (!question || !Array.isArray(card.choices)) return null;
+   if (card.choices.length < 1 || card.choices.length > AE_CARD_MAX_CHOICES) return null;
+@@ -517,7 +551,7 @@ export function aeAskCardOf(
+   const expected = [...choices.map((c) => c.value), ...footers];
+   if (!Array.isArray(offered) || offered.length !== expected.length) return null;
+   if (!expected.every((value, i) => offered[i] === value)) return null;
+-  return { question, choices, session, waited, skip, stop, notNow };
++  return { question, reading, choices, session, waited, skip, stop, notNow };
+ }
+ 
+ /** The answered ask card in one line. It never says sent: only the tool knows what it posted. */
+@@ -546,9 +580,11 @@ export function useAeAskCard(
+   requestedSchema: Record<string, unknown> | null | undefined,
+   conversationId: string | null | undefined,
+   mirrored: boolean,
++  toolName?: string | null,
+ ): AeAskCardData | null {
+   const masterId = useAeMasterChatIdIfCached();
+   if (mirrored || !conversationId || conversationId !== masterId) return null;
++  if (toolName && toolName !== AE_MCP_TOOL_NAME) return null;
+   return aeAskCardOf(requestedSchema);
+ }
+ 
+diff --git a/web/src/lib/aeReadingCodePoints.json b/web/src/lib/aeReadingCodePoints.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..acb72d30a2776f6d695d6cb2cdbfa74a1a1ef420
+--- /dev/null
++++ b/web/src/lib/aeReadingCodePoints.json
+@@ -0,0 +1,9 @@
++{
++  "_note": "One list for both sides: reading_problem (question_shape.py) and aeReadingShowable (aeMasterCard.ts) must agree on every entry. Code points; refused ones are invisible or control characters.",
++  "refused": [
++    8234, 8235, 8236, 8237, 8238, 8294, 8295, 8296, 8297, 8203, 8204, 8205, 8206, 8207, 65279, 173,
++    8232, 8233, 7, 0, 31, 127, 133, 159, 847, 4447, 4448, 6068, 6069, 6155, 6157, 6159, 12644,
++    65440, 65024, 65039, 917760, 917999, 8293, 888, 57344, 55296, 13, 12
++  ],
++  "allowed": [9, 10, 32, 233, 128512, 160, 12288, 10240, 769]
++}

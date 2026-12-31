@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:13:46 -0800
+Subject: [PATCH] [ae-patch] Mark a chat with an open question card in the
+ sidebar the same way as a pending pop-up
+
+---
+ web/src/components/SessionStateBadge.test.tsx | 13 +++++
+ web/src/components/SessionStateBadge.tsx      |  4 +-
+ web/src/hooks/useSessionState.ts              |  7 ++-
+ web/src/lib/aeAwaiting.ts                     | 21 +++++++
+ web/src/lib/aeFamilyTree.test.ts              | 12 ++++
+ web/src/lib/aeFamilyTree.ts                   | 20 +++++--
+ web/src/lib/aeWaitingCards.test.ts            | 16 ++++++
+ web/src/lib/aeWaitingCards.ts                 | 56 ++++++++++++++++++-
+ web/src/shell/Sidebar.aeStatus.test.tsx       | 50 ++++++++++++++++-
+ web/src/shell/Sidebar.tsx                     | 27 ++++++---
+ web/src/shell/sidebarNav.test.ts              |  4 ++
+ web/src/shell/sidebarNav.ts                   | 16 +++++-
+ 12 files changed, 223 insertions(+), 23 deletions(-)
+ create mode 100644 web/src/lib/aeAwaiting.ts
+
+diff --git a/web/src/components/SessionStateBadge.test.tsx b/web/src/components/SessionStateBadge.test.tsx
+index 6a814787118e6a80fe6d236dc9d964ae3b97b584..8df382f2ae29a68faef7e2cc351ddb01c131c4cd 100644
+--- a/web/src/components/SessionStateBadge.test.tsx
++++ b/web/src/components/SessionStateBadge.test.tsx
+@@ -33,6 +33,19 @@ describe("SessionStateBadge — per-state rendering", () => {
+     );
+   });
+ 
++  it("names open question cards beside pop-ups in the same tag", () => {
++    renderBadge({ kind: "awaiting", count: 0, cards: 1 });
++    const badge = screen.getByTestId("session-state-badge");
++    expect(badge).toHaveAttribute("aria-label", "1 question waiting");
++    expect(badge).toHaveTextContent("Needs response");
++    cleanup();
++    renderBadge({ kind: "awaiting", count: 2, cards: 3 });
++    expect(screen.getByTestId("session-state-badge")).toHaveAttribute(
++      "aria-label",
++      "2 approval prompts and 3 questions waiting",
++    );
++  });
++
+   it("renders running with a spinning grey spinner", () => {
+     const { container } = renderBadge({ kind: "running" });
+     const badge = screen.getByTestId("session-state-badge");
+diff --git a/web/src/components/SessionStateBadge.tsx b/web/src/components/SessionStateBadge.tsx
+index 2bd1da3c2e29e115a3a5227c649ca13be3deed0f..84e49aa6adc4bd838da6c14bbd89f0d57c4387c1 100644
+--- a/web/src/components/SessionStateBadge.tsx
++++ b/web/src/components/SessionStateBadge.tsx
+@@ -11,6 +11,7 @@ import type { ReactElement } from "react";
+ import { CircleAlertIcon } from "lucide-react";
+ import { aeDescribeSessionState } from "@/components/AeSessionActivity";
+ import { isAeSessionState } from "@/lib/aeSessionActivity";
++import { aeAwaitingTooltip } from "@/lib/aeAwaiting";
+ 
+ export interface SessionStateBadgeProps {
+   state: SessionState;
+@@ -27,8 +28,7 @@ function describe(state: SessionState): Visual {
+   if (isAeSessionState(state)) return aeDescribeSessionState(state);
+   switch (state.kind) {
+     case "awaiting": {
+-      const tooltip =
+-        state.count === 1 ? "1 approval prompt waiting" : `${state.count} approval prompts waiting`;
++      const tooltip = aeAwaitingTooltip(state.count, state.cards);
+       return {
+         kind: state.kind,
+         ariaLabel: tooltip,
+diff --git a/web/src/hooks/useSessionState.ts b/web/src/hooks/useSessionState.ts
+index 6da3dd8ae6b512683421ede9cd95effa43c8ab82..36a53561f2030c5ea15f23160aa0fe111b4e29f6 100644
+--- a/web/src/hooks/useSessionState.ts
++++ b/web/src/hooks/useSessionState.ts
+@@ -12,9 +12,11 @@
+ import type { Conversation } from "@/hooks/useConversations";
+ import type { LatestSessionError } from "@/lib/sessionError";
+ import type { AeSessionState } from "@/lib/aeSessionActivity";
++import { aeAwaitingState } from "@/lib/aeAwaiting";
+ 
+ export type SessionState =
+-  | { kind: "awaiting"; count: number }
++  // `count` pop-ups; `cards` open question cards (omnigent-ae), one marker for both.
++  | { kind: "awaiting"; count: number; cards?: number }
+   | { kind: "running" }
+   | { kind: "error" }
+   | { kind: "disconnected" }
+@@ -29,9 +31,10 @@ export type SessionState =
+ export function getSessionState(
+   conversation: Pick<Conversation, "status" | "pending_elicitations_count"> | undefined | null,
+   latestError: LatestSessionError | null = null,
++  openCards = 0,
+ ): SessionState | null {
+   const pending = conversation?.pending_elicitations_count ?? 0;
+-  if (pending > 0) return { kind: "awaiting", count: pending };
++  if (pending > 0 || openCards > 0) return aeAwaitingState(pending, openCards);
+   if (conversation?.status === "running") return { kind: "running" };
+   if (latestError === "disconnected") return { kind: "disconnected" };
+   if (latestError === "recovered_disconnect") return null;
+diff --git a/web/src/lib/aeAwaiting.ts b/web/src/lib/aeAwaiting.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6380546dca911c73fd14779f7df1c43a209c9925
+--- /dev/null
++++ b/web/src/lib/aeAwaiting.ts
+@@ -0,0 +1,21 @@
++// A chat waits on its owner for a pop-up or for an open question card (omnigent-ae,
++// 2026-12-09): the sidebar gives both the one "Needs response" marker.
++
++/** The awaiting state; `cards` is set only when the chat has an open question card. */
++export function aeAwaitingState(
++  count: number,
++  cards: number,
++): { kind: "awaiting"; count: number; cards?: number } {
++  return cards > 0 ? { kind: "awaiting", count, cards } : { kind: "awaiting", count };
++}
++
++const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
++
++/** The marker's tooltip: "1 approval prompt waiting", "2 questions waiting", or both. */
++export function aeAwaitingTooltip(count: number, cards = 0): string {
++  const parts = [
++    count > 0 ? plural(count, "approval prompt") : "",
++    cards > 0 ? plural(cards, "question") : "",
++  ].filter(Boolean);
++  return `${parts.join(" and ")} waiting`;
++}
+diff --git a/web/src/lib/aeFamilyTree.test.ts b/web/src/lib/aeFamilyTree.test.ts
+index 47df41fd0bc256ed26d526ea84b994df99500f66..7572c1458c6c68bbd3461348b4bb8c6bf8985b31 100644
+--- a/web/src/lib/aeFamilyTree.test.ts
++++ b/web/src/lib/aeFamilyTree.test.ts
+@@ -39,6 +39,7 @@ function build(
+     orphans = true,
+     lookup = undefined as ((id: string) => Conversation | undefined) | undefined,
+     closed = undefined as AeClosedInput | undefined,
++    openCards = undefined as ReadonlyMap<string, number> | undefined,
+   } = {},
+ ) {
+   return aeFamilyTree(ordered, aeFamilies(ordered, orphans), {
+@@ -46,6 +47,7 @@ function build(
+     byLead,
+     lookup,
+     closed,
++    openCards,
+   });
+ }
+ 
+@@ -116,6 +118,16 @@ describe("aeFamilyTree", () => {
+     });
+   });
+ 
++  it("rolls up a hidden session's open question card like a pop-up", () => {
++    const ordered = [row("lead"), row("asks", orch("lead")), row("quiet", orch("lead"))];
++    const folded = { folded: ["lead"] };
++    expect(build(ordered, folded).tree.leads.get("lead")!.needsResponse).toBe(false);
++    const openCards = new Map([["asks", 1]]);
++    expect(build(ordered, { ...folded, openCards }).tree.leads.get("lead")!.needsResponse).toBe(
++      true,
++    );
++  });
++
+   it("stands in for a lead that is not listed, as its own entry before its sessions", () => {
+     const archived = row("gone", {}, { archived: true, title: "Old lead" });
+     const ordered = [row("only", orch("gone")), row("rest")];
+diff --git a/web/src/lib/aeFamilyTree.ts b/web/src/lib/aeFamilyTree.ts
+index bf91b9e36d4259bead4256dc8df34174101d56ef..f95195e18088314402f6d15bc671c5441ca9ed37 100644
+--- a/web/src/lib/aeFamilyTree.ts
++++ b/web/src/lib/aeFamilyTree.ts
+@@ -93,14 +93,16 @@ export interface AeFamilyTreeOptions {
+   byLead: boolean;
+   /** A session outside the list (archived or pinned), for an unlisted lead. */
+   lookup?: (id: string) => Conversation | undefined;
++  /** Open question cards by session id: a folded family with one waits on a response too. */
++  openCards?: ReadonlyMap<string, number>;
+   /** A search is on: a family whose lead did not match lists its sessions in the rest. */
+   searching?: boolean;
+   /** Archived children and the open closed groups; none means nothing is closed but listed reference rows. */
+   closed?: AeClosedInput;
+ }
+ 
+-function needsResponse(c: Conversation): boolean {
+-  return (c.pending_elicitations_count ?? 0) > 0;
++function needsResponse(c: Conversation, openCards?: ReadonlyMap<string, number>): boolean {
++  return (c.pending_elicitations_count ?? 0) > 0 || (openCards?.get(c.id) ?? 0) > 0;
+ }
+ 
+ /** Lines for a family's flattened rows, from their depths alone. */
+@@ -127,7 +129,14 @@ function lines(depths: readonly number[], at: number) {
+ export function aeFamilyTree(
+   ordered: readonly Conversation[],
+   families: AeFamilies,
+-  { folded, byLead, lookup, searching = false, closed: closedIn = NO_CLOSED }: AeFamilyTreeOptions,
++  {
++    folded,
++    byLead,
++    lookup,
++    searching = false,
++    closed: closedIn = NO_CLOSED,
++    openCards,
++  }: AeFamilyTreeOptions,
+ ): {
+   sessions: Conversation[];
+   groupTitles: Map<string, string>;
+@@ -223,7 +232,7 @@ export function aeFamilyTree(
+               review,
+             },
+       folded: isFolded,
+-      needsResponse: hidden.some(needsResponse),
++      needsResponse: hidden.some((c) => needsResponse(c, openCards)),
+       running: hidden.some((c) => c.status === "running"),
+       standIn: real ? null : { lead: known },
+     });
+@@ -448,6 +457,7 @@ export function aePinnedTree(
+   pinned: readonly Conversation[],
+   families: AeFamilies,
+   folded: ReadonlySet<string>,
++  openCards?: ReadonlyMap<string, number>,
+ ): {
+   rows: Conversation[];
+   top: Conversation[];
+@@ -478,7 +488,7 @@ export function aePinnedTree(
+     };
+   }
+   const inTreeIds = new Set(inTree.map((c) => c.id));
+-  const { sessions, tree } = aeFamilyTree(inTree, families, { folded, byLead: true });
++  const { sessions, tree } = aeFamilyTree(inTree, families, { folded, byLead: true, openCards });
+   const blocks = new Map<string, Conversation[]>();
+   for (const c of sessions) {
+     const root = tree.rows.get(c.id)?.family.root ?? c.id;
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 6adff67818aad7d56eff5032137ec8a31d3697fb..85583d1499a79dc76a9971916530a84ee097d123 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -7,6 +7,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ import {
+   type AeWaitingItem,
+   aeNotifyText,
++  aeOpenCardCounts,
+   aeWaitingCardFor,
+   aeWaitingIsCard,
+   aeWaitingOrder,
+@@ -47,6 +48,21 @@ describe("aeWaitingCards", () => {
+     expect(order).toEqual(["d-old", "d-new", "task", "look", "step:s1:a", "merge:o/r#2"]);
+   });
+ 
++  it("counts each chat's open question cards, never a step, a merge or a stopped chat", () => {
++    const counts = aeOpenCardCounts([
++      item({ id: "card_a", session_id: "s1" }),
++      item({ id: "card_b", kind: "look", session_id: "s1" }),
++      item({ id: "card_c", kind: "task", session_id: "s2" }),
++      item({ id: "step:s3:t1", kind: "task", session_id: "s3" }),
++      item({ id: "stopped:s4", kind: "stopped", session_id: "s4" }),
++      item({ id: "merge:o/r#2", kind: "merge", session_id: null }),
++    ]);
++    expect([...counts]).toEqual([
++      ["s1", 2],
++      ["s2", 1],
++    ]);
++  });
++
+   it("cuts a notification's text to 120 characters", () => {
+     const long = "x".repeat(200);
+     expect(aeNotifyText(long)).toHaveLength(120);
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 73e7078fe88e62ad83be45c2267732d91b032180..30bd9b1800158bb26b4d92b0129ced1632952043 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -1,9 +1,10 @@
+ // Everything that waits on the owner, one list (omnigent-ae, 2026-12-09): `GET /v1/ae/cards/waiting`
+ // answers question cards (`ask_later`), the progress steps on the owner, pull requests ready to
+-// merge and stopped chats. A turn-end notification says the chat's card. A step, a merge or a
+-// stopped chat carries a prefixed id; only the rest are question cards.
++// merge and stopped chats. The sidebar marks a chat with an open question card from it, and a
++// turn-end notification says the chat's card. A step, a merge or a stopped chat carries a
++// prefixed id; only the rest are question cards.
+ 
+-import type { QueryClient } from "@tanstack/react-query";
++import { type QueryClient, useQuery } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export type AeWaitingKind = "decide" | "task" | "look" | "merge" | "stopped";
+@@ -85,6 +86,55 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   };
+ }
+ 
++const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look"]);
++
++/** Open question cards by chat id: real cards of kind `decide`, `task` or `look`. */
++export function aeOpenCardCounts(items: readonly AeWaitingItem[]): Map<string, number> {
++  const counts = new Map<string, number>();
++  for (const item of items) {
++    if (!item.session_id || !CARD_KINDS.has(item.kind) || !aeWaitingIsCard(item)) continue;
++    counts.set(item.session_id, (counts.get(item.session_id) ?? 0) + 1);
++  }
++  return counts;
++}
++
++const NO_CARDS: ReadonlyMap<string, number> = new Map();
++// One count per read of the list, however many sidebar rows ask.
++const countsByList = new WeakMap<AeWaitingList, Map<string, number>>();
++
++function countsOf(list: AeWaitingList | undefined): ReadonlyMap<string, number> {
++  if (!list) return NO_CARDS;
++  let counts = countsByList.get(list);
++  if (!counts) {
++    counts = aeOpenCardCounts(list.items);
++    countsByList.set(list, counts);
++  }
++  return counts;
++}
++
++// The one shared read: the dock's cadence, paused while the tab is hidden.
++const WAITING_QUERY = {
++  queryKey: AE_WAITING_QUERY_KEY,
++  queryFn: fetchAeWaiting,
++  refetchInterval: AE_WAITING_POLL_MS,
++  refetchIntervalInBackground: false,
++  refetchOnWindowFocus: true,
++  staleTime: 10_000,
++  retry: false,
++} as const;
++
++/** Open question cards by chat id; empty until the list is read or when it cannot be. */
++export function useAeOpenCardCounts(): ReadonlyMap<string, number> {
++  return countsOf(useQuery(WAITING_QUERY).data);
++}
++
++/** One chat's open question cards, from the same shared list. */
++export function useAeOpenCards(sessionId: string): number {
++  return (
++    useQuery({ ...WAITING_QUERY, select: (list) => countsOf(list).get(sessionId) ?? 0 }).data ?? 0
++  );
++}
++
+ /**
+  * The open question card of a chat whose turn just ended, for its notification: the first in
+  * card order, asked at or after `sinceMs` (when the chat last started running), so an
+diff --git a/web/src/shell/Sidebar.aeStatus.test.tsx b/web/src/shell/Sidebar.aeStatus.test.tsx
+index f390ad6ed8be7faf32815badd3be4a95bb90c54e..e35cf6c706e010b7c46705f9563283190e1bdcba 100644
+--- a/web/src/shell/Sidebar.aeStatus.test.tsx
++++ b/web/src/shell/Sidebar.aeStatus.test.tsx
+@@ -177,6 +177,7 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
+ 
+ import { type Conversation, useConversations } from "@/hooks/useConversations";
+ import { resetReadStateForTests } from "@/hooks/useUnseenConversations";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingCards";
+ import { Sidebar } from "./Sidebar";
+ 
+ const useConvMock = vi.mocked(useConversations);
+@@ -221,8 +222,17 @@ function mockConversations(conversations: Conversation[]) {
+ // Renders at `/` (no row active) under the CapabilitiesContext default
+ // ("loading", sharing treated as on), like the row-actions suite. `cached`
+ // seeds the `["conversations"]` query the slots pill reads.
+-function renderSidebar(cached: Conversation[] = []) {
++function renderSidebar(cached: Conversation[] = [], waiting?: object[]) {
+   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  // `waiting` seeds the shared waiting list the sidebar's question-card marker reads.
++  if (waiting) {
++    qc.setQueryData(AE_WAITING_QUERY_KEY, {
++      items: waiting,
++      counts: {},
++      total: waiting.length,
++      degraded: [],
++    });
++  }
+   // `useConversations` is mocked, so the slots pill reads the cache seeded
+   // here, under the key and shape the sidebar's scope cache writes for the
+   // viewer's own sessions (`useScopeCache`, upstream v0.15.0).
+@@ -349,6 +359,44 @@ describe("ae.status icon on session rows", () => {
+   });
+ });
+ 
++describe("open question card marker", () => {
++  const waitingItem = (id: string, sessionId: string, kind = "decide") => ({
++    id,
++    kind,
++    text: "Ship it?",
++    choices: [],
++    pictures: [],
++    session_id: sessionId,
++    session_title: `Session ${sessionId}`,
++    asked_at: 1_700_000_000,
++    url: `/c/${sessionId}`,
++  });
++  const badgeOf = (id: string) =>
++    within(
++      screen.getByRole("link", { name: new RegExp(`Session ${id}`) }).closest("li")!,
++    ).queryAllByTestId("session-state-badge");
++
++  it("marks a chat with an open card like a pending pop-up, and not one with only a step", () => {
++    mockConversations([conv("c"), conv("s"), conv("p", { pending_elicitations_count: 1 })]);
++    renderSidebar([], [waitingItem("card_1", "c"), waitingItem("step:s:t1", "s", "task")]);
++    const [card] = badgeOf("c");
++    expect(card).toHaveAttribute("data-state", "awaiting");
++    expect(card).toHaveAccessibleName("1 question waiting");
++    expect(within(card).getByText("Needs response")).toBeInTheDocument();
++    expect(badgeOf("p")[0]).toHaveAccessibleName("1 approval prompt waiting");
++    expect(badgeOf("s")).toHaveLength(0);
++  });
++
++  it("gives a chat with a pop-up and a card one marker", () => {
++    mockConversations([conv("b", { pending_elicitations_count: 1 })]);
++    renderSidebar([], [waitingItem("card_1", "b"), waitingItem("card_2", "b", "look")]);
++    const badges = badgeOf("b");
++    expect(badges).toHaveLength(1);
++    expect(badges[0]).toHaveAccessibleName("1 approval prompt and 2 questions waiting");
++    expect(screen.getAllByText("Needs response")).toHaveLength(1);
++  });
++});
++
+ describe("slots pill", () => {
+   it("sits in the primary navigation as Session Dashboard n/3 and links to it", () => {
+     renderSidebar();
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index d1e9f545e53c13a933e4a3297f4e4ed9d58be389..7549671cb88c582536ba8386e080c28034c7207d 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -202,6 +202,7 @@ import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/s
+ import { useNow } from "@/hooks/useNow";
+ import { useOptimisticTitle } from "@/lib/optimisticTitles";
+ import { getSessionState, type SessionState } from "@/hooks/useSessionState";
++import { aeAwaitingState } from "@/lib/aeAwaiting";
+ import { useSessionErrorStates } from "@/hooks/useSessionErrors";
+ import type { LatestSessionError } from "@/lib/sessionError";
+ import { useChatStore } from "@/store/chatStore";
+@@ -316,6 +317,7 @@ import {
+   sessionBelongsToProject,
+   sessionsListAcceptsDrop,
+ } from "./sidebarNav";
++import { useAeOpenCardCounts, useAeOpenCards } from "@/lib/aeWaitingCards";
+ import { SidebarServerPicker } from "./SidebarServerPicker";
+ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+ import {
+@@ -1583,8 +1585,9 @@ function ProjectFolder({
+   const startingConversationId = useChatStore((s) =>
+     s.status === "streaming" || s.terminalPending ? s.conversationId : null,
+   );
++  const openCards = useAeOpenCardCounts();
+   const marker = useAeProjectMarker(
+-    projectMarkerState(conversations, errors, startingConversationId),
++    projectMarkerState(conversations, errors, startingConversationId, openCards),
+     conversations,
+   );
+ 
+@@ -1940,6 +1943,7 @@ function ConversationList({
+     activeId ? (families.byRow.get(activeId)?.family.root ?? null) : null,
+   );
+   const familyClosed = useAeFamilyClosed(families, view.grouping === "family", searchQuery);
++  const openCards = useAeOpenCardCounts();
+   // Resolve the active conversation's top-level root once here (rows get a plain
+   // `isActive` prop, not their own query). Falls back to the raw id while the
+   // parent walk loads — a top-level session resolves to itself.
+@@ -2089,7 +2093,7 @@ function ConversationList({
+       const frozen = frozenStatus?.get(c.id);
+       if (frozen) return frozen;
+       const unseen = isConversationUnseen(c.id, c.updated_at, c.status);
+-      const bucket = statusBucket(c, unseen, hasSessionDraft(c.id));
++      const bucket = statusBucket(c, unseen, hasSessionDraft(c.id), openCards.get(c.id));
+       // Like the row's spinner, the open session is Working while it starts up.
+       const live = bucket !== "Needs attention" && c.id === startingId ? "Working" : bucket;
+       frozenStatus?.set(c.id, live);
+@@ -2126,6 +2130,7 @@ function ConversationList({
+         byLead: view.ordering === "manual",
+         searching: searchQuery !== "",
+         closed: familyClosed,
++        openCards,
+         lookup: (id) =>
+           allConversations.find((c) => c.id === id) ?? pinned.find((c) => c.id === id),
+       });
+@@ -2183,6 +2188,7 @@ function ConversationList({
+     familyFilter,
+     familyFolds,
+     familyClosed,
++    openCards,
+     searchQuery,
+     masterId,
+   ]);
+@@ -2191,8 +2197,8 @@ function ConversationList({
+   const treeView = useMemo(() => ({ ...familyView, tree: aeTree }), [familyView, aeTree]);
+   // Pinned keeps each pinned family's tree, at its lead's pin slot.
+   const pinnedLayout = useMemo(
+-    () => aePinnedTree(loadedSections.pinned, families, familyFolds),
+-    [loadedSections.pinned, families, familyFolds],
++    () => aePinnedTree(loadedSections.pinned, families, familyFolds, openCards),
++    [loadedSections.pinned, families, familyFolds, openCards],
+   );
+   const pinnedTree = useAeStableTree(pinnedLayout.tree);
+   const pinnedView = useMemo(() => ({ ...familyView, tree: pinnedTree }), [familyView, pinnedTree]);
+@@ -3311,17 +3317,20 @@ function projectMarkerState(
+   conversations: Conversation[],
+   errors: readonly (LatestSessionError | null)[],
+   startingConversationId: string | null,
++  openCards: ReadonlyMap<string, number> = new Map(),
+ ): SessionState | null {
+   let awaiting = 0;
++  let cards = 0;
+   let running = false;
+   let starting = false;
+   let error = false;
+   let disconnected = false;
+   let unseen = false;
+   for (const [i, c] of conversations.entries()) {
+-    const state = getSessionState(c, errors[i]);
++    const state = getSessionState(c, errors[i], openCards.get(c.id));
+     if (state?.kind === "awaiting") {
+       awaiting += state.count;
++      cards += state.cards ?? 0;
+     } else if (state?.kind === "running") {
+       running = true;
+     } else if (c.id === startingConversationId) {
+@@ -3334,7 +3343,7 @@ function projectMarkerState(
+       unseen = true;
+     }
+   }
+-  if (awaiting > 0) return { kind: "awaiting", count: awaiting };
++  if (awaiting > 0 || cards > 0) return aeAwaitingState(awaiting, cards);
+   if (running) return { kind: "running" };
+   if (starting) return { kind: "starting" };
+   if (error) return { kind: "error" };
+@@ -5042,7 +5051,11 @@ function ConversationRowImpl({
+   // Approvals and failures outrank the unread dot without clearing read state.
+   const errorConversations = useMemo(() => [conversation], [conversation]);
+   const [latestError] = useSessionErrorStates(errorConversations);
+-  const aeState = useAeSessionRowState(conversation, getSessionState(conversation, latestError));
++  const openCards = useAeOpenCards(conversation.id);
++  const aeState = useAeSessionRowState(
++    conversation,
++    getSessionState(conversation, latestError, openCards),
++  );
+   const derivedState = aeState.state;
+   // The bound session's launch/relaunch window: a send is in flight (local
+   // status "streaming") or the runner is auto-creating the PTY
+diff --git a/web/src/shell/sidebarNav.test.ts b/web/src/shell/sidebarNav.test.ts
+index 65173c5fa8ca3befaf54b246f77afc229aeed900..b3ab56feeaf7070f341ae92aa5e7ea04e92ef6d8 100644
+--- a/web/src/shell/sidebarNav.test.ts
++++ b/web/src/shell/sidebarNav.test.ts
+@@ -687,6 +687,10 @@ describe("statusBucket", () => {
+     ).toBe("Needs attention");
+     expect(statusBucket({ ...base, status: "failed" }, true, true)).toBe("Needs attention");
+   });
++  it("puts a chat with an open question card with the approvals", () => {
++    expect(statusBucket({ ...base, status: "idle" }, false, false, 1)).toBe("Needs attention");
++    expect(statusBucket({ ...base, status: "idle" }, false, false, 0)).toBe("Done");
++  });
+   it("ranks working, then unread, then draft, then done", () => {
+     expect(statusBucket({ ...base, status: "running" }, false, true)).toBe("Working");
+     expect(statusBucket({ ...base, status: "idle" }, true, true)).toBe("Unread");
+diff --git a/web/src/shell/sidebarNav.ts b/web/src/shell/sidebarNav.ts
+index fd036fb8d568cb8ef8dfdd3fb73e72d14c8b5894..95629462af495eee49b8d0c64abc95e9d752a832 100644
+--- a/web/src/shell/sidebarNav.ts
++++ b/web/src/shell/sidebarNav.ts
+@@ -250,9 +250,19 @@ export function sortByUpdatedAtDesc(
+ export const STATUS_BUCKETS = ["Needs attention", "Unread", "Working", "Draft", "Done"] as const;
+ export type StatusBucket = (typeof STATUS_BUCKETS)[number];
+ 
+-/** What a session needs from the viewer. `unseen` / `hasDraft` come from client stores. */
+-export function statusBucket(c: Conversation, unseen: boolean, hasDraft: boolean): StatusBucket {
+-  if ((c.pending_elicitations_count ?? 0) > 0 || c.status === "failed") return "Needs attention";
++/**
++ * What a session needs from the viewer. `unseen` / `hasDraft` come from client stores;
++ * `openCards` counts its open question cards (omnigent-ae), which need attention like a pop-up.
++ */
++export function statusBucket(
++  c: Conversation,
++  unseen: boolean,
++  hasDraft: boolean,
++  openCards = 0,
++): StatusBucket {
++  if ((c.pending_elicitations_count ?? 0) > 0 || openCards > 0 || c.status === "failed") {
++    return "Needs attention";
++  }
+   if (c.status === "running") return "Working";
+   if (unseen) return "Unread";
+   if (hasDraft) return "Draft";

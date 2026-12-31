@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:09:58 -0800
+Subject: [PATCH] [ae-patch] Start a role slot on any registered agent with
+ create_session
+
+A planner, builder, helper or reviewer slot on another agent that stores a
+registered name now tells the lead to call create_session with that name, so
+the session joins the lead's family. A slot that stores only an agent id keeps
+sys_session_create. The Planner, Builder and Helper rows list Other agents, with
+one line saying such a pick runs as a child chat on the agent's own model.
+---
+ omnigent/inner/ae_reviewers.py                | 24 +++++++++++------
+ tests/inner/test_ae_roles.py                  | 18 +++++++++++++
+ web/src/lib/aeRoles.ts                        |  2 +-
+ web/src/pages/settings/AeFoldPicker.tsx       | 13 +++++++++-
+ .../pages/settings/AeModelUpdates.test.tsx    | 26 ++++++++++++++++++-
+ web/src/pages/settings/AeRoleModelPicker.tsx  | 12 ++++++---
+ web/src/pages/settings/AeRolesEditor.tsx      | 15 +++++++----
+ 7 files changed, 90 insertions(+), 20 deletions(-)
+
+diff --git a/omnigent/inner/ae_reviewers.py b/omnigent/inner/ae_reviewers.py
+index 8379722c2bbca5641906831cdfd5f7dcf2ff2159..8fa9cac461aab8ae6da044130a6183e09cc373a9 100644
+--- a/omnigent/inner/ae_reviewers.py
++++ b/omnigent/inner/ae_reviewers.py
+@@ -17,7 +17,8 @@ shown (``review_merge``) and what happens when a reviewer cannot start
+ (``reviewer_unavailable``). A preset whose Helpers rule keeps work with the
+ lead's own subagents (``own``) cannot start child sessions, so its agent slots
+ are named as skipped. The planner, builder and helper settings may also be a Codex
+-slot (2026-10-26, :func:`worker_text`); the same rule skips it.
++slot (2026-10-26, :func:`worker_text`), or since 2026-11-30 any agent; the same rule skips it.
++Every agent slot that stores a registered name is started with ``create_session``.
+ 
+ A Claude or agent slot may name a reviewer persona (``"persona": id``, 2026-11-01;
+ ``ae_omni_policies.personas`` owns the built-in ones and the user's own). A persona has a
+@@ -150,16 +151,23 @@ def _agent(slot: dict[str, object], *, brief: bool = False, role: str = "reviewe
+     model = _text(slot.get("model"), 128)
+     effort = _text(slot.get("effort"), 16)
+     codex = _is_codex(slot)
+-    # A Codex reviewer started by create_session joins the lead's family (capped, listed,
+-    # raisable); one started by sys_session_create is a bare child outside it.
+-    args = [f'role "{role}"', 'harness "codex"'] if codex else [f"agent_id {agent}"]
++    name = _text(slot.get("agent_name"), 64)
++    # A session started by create_session joins the lead's family (capped, listed); one
++    # started by sys_session_create is a bare child outside it. create_session names an agent,
++    # so only a slot that stores no registered name still takes sys_session_create.
++    joins = codex or bool(name)
++    if joins:
++        which = 'harness "codex"' if codex else f'agent "{name}"'
++        args = [f'role "{role}"', which]
++    else:
++        args = [f"agent_id {agent}"]
+     if model:
+         args.append(f"model {model}")
+     if effort:
+-        args.append(f"{'effort' if codex else 'reasoning_effort'} {effort}")
++        args.append(f"{'effort' if joins else 'reasoning_effort'} {effort}")
+     defaults = [word for word, value in (("model", model), ("effort", effort)) if not value]
+     default = f"; its default {' and '.join(defaults)}" if defaults else ""
+-    if codex:
++    if joins:
+         if role == "reviewer":
+             title = ", a title naming the review round, and workspace the repo under review"
+         else:
+@@ -318,9 +326,9 @@ def worker_text(
+     *,
+     brief: bool = False,
+ ) -> str:
+-    """A planner, builder or helper setting as notice text (Claude model, or a Codex session).
++    """A planner, builder or helper setting as notice text (Claude model, or an agent session).
+ 
+-    A Codex slot says how to start it with this *role*; under the Helpers rule ``own`` it
++    An agent slot says how to start it with this *role*; under the Helpers rule ``own`` it
+     is named as skipped, since the lead cannot start child sessions then.
+     """
+     if not isinstance(setting, dict) or not _is_agent(setting):
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index 84a8a7d5948b08264332e04cb9bee4b06611d62d..aff74ed3b3a4d3b9e7da862b66cfee6a908a3cf7 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -1115,6 +1115,24 @@ def test_a_non_codex_agent_slot_keeps_sys_session_create() -> None:
+     )
+ 
+ 
++def test_an_agent_slot_with_a_registered_name_starts_with_create_session() -> None:
++    named = {**OTHER, "agent_name": "opencode-native-ui", "model": "m-1"}
++    preset = _with_reviewers(SONNET_MEDIUM, named)
++    preset["roles"]["builder"] = {**named, "effort": None}
++    text = render_roles({"preset": preset, "custom": False, "current": CURRENT}) or ""
++    assert (
++        'Other CLI agent (a fresh session each review: create_session with role "reviewer", '
++        'agent "opencode-native-ui", model m-1, effort medium, a title naming the review '
++        "round, and workspace the repo under review)" in text
++    )
++    assert (
++        'Other CLI agent (a fresh session each task: create_session with role "builder", '
++        'agent "opencode-native-ui", model m-1, a title naming the task, and workspace '
++        "the task's repo; its default effort)" in text
++    )
++    assert "sys_session_create" not in text
++
++
+ def test_lead_picks_carry_what_a_pick_needs_to_run(prefs: dict[str, Any]) -> None:
+     gemini = {"mode": "agent", "agent": "ag_gem", "name": "Gemini CLI", "model": "g-2"}
+     prefs["presets"] = [
+diff --git a/web/src/lib/aeRoles.ts b/web/src/lib/aeRoles.ts
+index 59f0cf6b5127a2e69bc04b36bcfa84fa3190c5a8..97210ccccd555dbd5c32cadd1a21842471d8625b 100644
+--- a/web/src/lib/aeRoles.ts
++++ b/web/src/lib/aeRoles.ts
+@@ -112,7 +112,7 @@ export const AE_PRESET_WHEN_MAX = 400;
+ 
+ /**
+  * What the Planner, Builder and Helper rows hold (2026-10-26): Auto, a Claude model, or a
+- * Codex session (an agent slot; the server refuses any other agent there).
++ * session on Codex or any other registered agent (an agent slot; other agents since 2026-11-30).
+  */
+ export type AeWorkerSetting = AeRoleSetting | AeReviewerAgentSlot;
+ export const AE_WORKER_ROLES = ["planner", "builder", "helper"] as const;
+diff --git a/web/src/pages/settings/AeFoldPicker.tsx b/web/src/pages/settings/AeFoldPicker.tsx
+index f89f830e7ad477ca937c22e64a4b300b508ae258..c6f4b4e9190a4f12c12a05edad534cec3ee6f719 100644
+--- a/web/src/pages/settings/AeFoldPicker.tsx
++++ b/web/src/pages/settings/AeFoldPicker.tsx
+@@ -30,6 +30,8 @@ export interface AeFoldOption {
+ export interface AeFoldGroup {
+   id: string;
+   label: string;
++  /** One line under the heading saying what a pick in this group does. */
++  note?: string;
+   /** Always listed. */
+   options: readonly AeFoldOption[];
+   /** Behind the "Older models" row; the row is left out when empty. */
+@@ -351,7 +353,16 @@ export function AeFoldPicker({
+               <div id={s.head} className="px-2 pt-2 pb-1 text-xs font-semibold text-foreground">
+                 {s.group.label}
+               </div>
+-              <div role="group" aria-labelledby={s.head}>
++              {s.group.note && (
++                <div id={`${s.head}-note`} className="px-2 pb-1 text-xs text-muted-foreground">
++                  {s.group.note}
++                </div>
++              )}
++              <div
++                role="group"
++                aria-labelledby={s.head}
++                aria-describedby={s.group.note ? `${s.head}-note` : undefined}
++              >
+                 {s.latest.map(optionRow)}
+                 {s.group.older.length > 0 && (
+                   <>
+diff --git a/web/src/pages/settings/AeModelUpdates.test.tsx b/web/src/pages/settings/AeModelUpdates.test.tsx
+index e52ddb319dd144cd831ffa4c8fae656b39136d7c..2e50bed6b629a3f445f29a0dd22dd8022dce1bd4 100644
+--- a/web/src/pages/settings/AeModelUpdates.test.tsx
++++ b/web/src/pages/settings/AeModelUpdates.test.tsx
+@@ -22,6 +22,13 @@ vi.mock("@/hooks/useAeReviewerAgents", () => ({
+         recommendation: null,
+         primary: true,
+       } as unknown as AeTeamOption,
++      {
++        agent: { id: "ag_debby", name: "debby", harness: "claude-sdk" },
++        name: "Debby",
++        readiness: { state: "available", reason: "ready", selectable: true },
++        recommendation: null,
++        primary: true,
++      } as unknown as AeTeamOption,
+     ],
+     host: { host_id: "h1", status: "online" },
+     loaded: true,
+@@ -236,7 +243,9 @@ describe("the update nudge in the preset editor", () => {
+     fireEvent.click(modelTrigger("Planner"));
+     const planner = within(screen.getByRole("tree"));
+     expect(planner.getByText("Run through Codex, as a child session")).toBeInTheDocument();
+-    expect(planner.queryByText("Other agents")).not.toBeInTheDocument();
++    expect(planner.getByRole("group", { name: "Other agents" })).toHaveAccessibleDescription(
++      "Runs as a child chat on the agent's own model.",
++    );
+     fireEvent.click(planner.getByRole("treeitem", { name: "GPT-6-Sol" }));
+     expect(latest.roles.planner).toMatchObject({
+       mode: "agent",
+@@ -252,6 +261,21 @@ describe("the update nudge in the preset editor", () => {
+     expect(lead.queryByText("Run through Codex, as a child session")).not.toBeInTheDocument();
+   });
+ 
++  it("stores a Builder on another agent and says it runs on the agent's own model", () => {
++    render(<Editor />);
++    fireEvent.click(modelTrigger("Builder"));
++    fireEvent.click(within(screen.getByRole("tree")).getByRole("treeitem", { name: "Debby" }));
++    expect(latest.roles.builder).toEqual({
++      mode: "agent",
++      agent: "ag_debby",
++      agent_name: "debby",
++      name: "Debby",
++      model: null,
++      effort: null,
++    });
++    expect(screen.getByTestId("ae-role-row-builder")).toHaveTextContent("The agent's own model");
++  });
++
+   it("drops the Updated note when the row is changed by hand afterwards", () => {
+     render(<Editor />);
+     fireEvent.click(screen.getByRole("button", { name: "Update Planner to Opus 5.6" }));
+diff --git a/web/src/pages/settings/AeRoleModelPicker.tsx b/web/src/pages/settings/AeRoleModelPicker.tsx
+index 74b24cb739f008f475130b3180726f2d1f5e4ca4..613a68e00511026d5089d978fd32ec165f3ce20e 100644
+--- a/web/src/pages/settings/AeRoleModelPicker.tsx
++++ b/web/src/pages/settings/AeRoleModelPicker.tsx
+@@ -3,7 +3,7 @@
+ // and Helper rows now use it too. Top options (Auto, and for the Lead the Session
+ // model), then "Run through Claude, as a subagent" and, where the row allows it,
+ // "Run through Codex, as a child session" (each: latest on top, older ones in a
+-// fold) and "Other agents" (Reviewer rows only). `aeRoleModelPick` returns the
++// fold) and "Other agents" (every row but the Lead's). `aeRoleModelPick` returns the
+ // trigger and the effort bar as two nodes so each row lays them out its own way.
+ 
+ import type { ReactNode } from "react";
+@@ -46,7 +46,7 @@ export type AePickSetting =
+   | AeReviewerAgentSlot;
+ 
+ /** Which groups a row offers under the top options. */
+-export type AePickGroups = "claude" | "claude+codex" | "all";
++export type AePickGroups = "claude" | "all";
+ 
+ /** The dropdown's value for a Codex model, and the one for "no model named". */
+ const rowValue = (row: NativeModelOption) => row.model ?? row.id;
+@@ -54,6 +54,9 @@ const rowValue = (row: NativeModelOption) => row.model ?? row.id;
+ export interface AeRolePickInput {
+   setting: AePickSetting;
+   groups: AePickGroups;
++  /** A Planner, Builder or Helper row: Codex is stored as the built-in agent, and "Other
++   * agents" says how such a pick runs. */
++  workerRow?: boolean;
+   /** Offer "Auto (the lead picks)" on top. */
+   auto: boolean;
+   /** Offer "Session model" on top (the Lead only). */
+@@ -137,8 +140,8 @@ export function aeRoleModelPick(input: AeRolePickInput): AeRolePick {
+         current && (offered.length === 0 || offered.includes(current))
+           ? current
+           : aeCodexDefaultEffort(target);
+-      // A worker row stores the built-in Codex agent, the only one the server accepts there.
+-      const builtIn = groups !== "all";
++      // A worker row stores the built-in Codex agent, whichever Codex agent the host lists.
++      const builtIn = Boolean(input.workerRow);
+       const identity = builtIn ? { agent: AE_CODEX_AGENT_ID, agent_name: AE_CODEX_AGENT_NAME } : {};
+       if (codexSlot) return onChange({ ...codexSlot, ...identity, model, effort });
+       const option = codex.option as AeTeamOption;
+@@ -248,6 +251,7 @@ export function aeRoleModelPick(input: AeRolePickInput): AeRolePick {
+           {
+             id: "agents",
+             label: "Other agents",
++            note: input.workerRow ? "Runs as a child chat on the agent's own model." : undefined,
+             options: [
+               ...(agentSlot && !codexSlot && !ready.some((o) => o.agent.id === agentId)
+                 ? [{ value, label: agentSlot.name }]
+diff --git a/web/src/pages/settings/AeRolesEditor.tsx b/web/src/pages/settings/AeRolesEditor.tsx
+index 60274f5c24ac51fa119c99cbb720b8c27a64e467..34fa0c6761d155c82108efa40a7e5b8910607f8d 100644
+--- a/web/src/pages/settings/AeRolesEditor.tsx
++++ b/web/src/pages/settings/AeRolesEditor.tsx
+@@ -72,16 +72,17 @@ export function AeRoleRow({
+   disabled: boolean;
+   /** The update chip, on the bar's line. */
+   chip?: React.ReactNode;
+-  /** Helpers is "own subagents only": a Codex session here is skipped by the lead. */
++  /** Helpers is "own subagents only": a session on another agent here is skipped by the lead. */
+   ownHelpers?: boolean;
+ }) {
+   const { label, hint } = AE_ROLE_LABELS[role];
+   const codex = useAeCodexCatalog(agents);
+   // The Lead is the session itself (Claude models and the session's own); the helpers it
+-  // starts can also be Codex sessions. Other agents are for reviewers only.
++  // starts can also be sessions on Codex or any other agent.
+   const pick = aeRoleModelPick({
+     setting,
+-    groups: role === "lead" ? "claude" : "claude+codex",
++    groups: role === "lead" ? "claude" : "all",
++    workerRow: role !== "lead",
+     auto: true,
+     session: role === "lead",
+     ariaLabel: `${label} model`,
+@@ -110,11 +111,15 @@ export function AeRoleRow({
+       <div className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 @lg/roles:col-start-3 @[480px]/roles:flex-nowrap">
+         {pick.bar ?? (
+           <span className="text-xs text-muted-foreground">
+-            {setting.mode === "session" ? "The session's model and effort" : "The lead chooses"}
++            {setting.mode === "session"
++              ? "The session's model and effort"
++              : pick.agentSlot
++                ? "The agent's own model"
++                : "The lead chooses"}
+           </span>
+         )}
+         {chip}
+-        {ownHelpers && pick.codexSlot && (
++        {ownHelpers && pick.agentSlot && (
+           <span data-testid={`ae-role-skipped-${role}`} className="text-xs text-amber-500">
+             Skipped: Helpers is Own subagents only
+           </span>

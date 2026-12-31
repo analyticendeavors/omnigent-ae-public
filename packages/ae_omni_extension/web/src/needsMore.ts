@@ -1,5 +1,6 @@
 // What the opened Needs you row and the table's folds gained in D2 phase 2 (2026-11-16):
-// Snooze (in the opened row and the closed row's menu), the Snoozed fold, the history box, a
+// Snooze (in the opened row and the closed row's menu; the list itself is snoozeMenu.ts since 2026-12-15, and the
+// Snoozed fold became the Snoozed bar in footBars.ts), the history box, a
 // Social post's picture and the Age column's text. Drawing only; needsSelect.ts holds the words
 // and the server decides everything (snooze, wake and history are routes, not browser state).
 
@@ -11,25 +12,28 @@ import {
   describeError,
   fetchAttentionHistory,
   snoozeAttention,
-  type SnoozeChoice,
+  type SnoozeUntil,
   wakeAttention,
 } from "./api";
-import { type Panel, originOf, part, reloadPanel } from "./attention";
-import { rowMenu } from "./cards";
+import { type Panel, part, reloadPanel } from "./attention";
+import { rowMenu, type RowMenuTrigger } from "./cards";
 import { button, el, notice, replaceChildren } from "./dom";
 import { sayInRow } from "./rowMessages";
-import { chevronIcon, clockIcon, restoreIcon } from "./icons";
-import { forgetHistory, HISTORY_TTL_MS, histories, resetHistories } from "./historyCache";
+import { chevronIcon, clockIcon } from "./icons";
+import { askHistory, forgetHistory, HISTORY_TTL_MS, histories, keepHistory, resetHistories } from "./historyCache";
 import { sinceText } from "./needsModel";
-import { SNOOZE_CHOICES, snoozable, snoozedLine, untilText } from "./needsSelect";
+import { snoozable, snoozedLine } from "./needsSelect";
+import { clearSnoozeDraft, homeTz, snoozeList } from "./snoozeMenu";
 import { loadVisual, visualState, loadedVisual, showPictureUrl } from "./socialVisual";
 import type { SocialSlot } from "./api";
 
 // ── Age ─────────────────────────────────────────────────────────────────────
 
 /** "3 d": how long the item has been on the list, from the server's first-seen time; "" when unknown. */
-export function ageText(item: Pick<AttentionItem, "first_seen">, now = Date.now()): string {
-  const at = item.first_seen ? Date.parse(item.first_seen) : Number.NaN;
+/** How long the row has waited: since the outside person's last word for a community item, else on the list. */
+export function ageText(item: Pick<AttentionItem, "first_seen" | "since">, now = Date.now()): string {
+  const when = item.since ?? item.first_seen;
+  const at = when ? Date.parse(when) : Number.NaN;
   return Number.isNaN(at) ? "" : sinceText(at, now);
 }
 
@@ -71,135 +75,100 @@ export function toastLine(p: Panel, text: string, tone: "error" | "info" | "ok",
   toastTimer = setTimeout(() => host.replaceChildren(), ms);
 }
 
-/** Snooze one item and say until when; Undo wakes it. */
-export async function snoozeItem(p: Panel, item: AttentionItem, choice: SnoozeChoice, anchor: HTMLElement): Promise<void> {
+/** Snooze one item and say until when (the server's answer, on the home clock); Undo wakes it. */
+export async function snoozeItem(p: Panel, item: AttentionItem, choice: SnoozeUntil, anchor: HTMLElement): Promise<void> {
   try {
-    const made = await snoozeAttention(p.context, item.id, choice);
+    const made = await snoozeAttention(p.context, item.id, choice.until, choice.at);
     forgetHistory(item.id);
-    toast(p, `${snoozedLine(made.until)}: ${item.title}`, async () => {
+    toast(p, `${snoozedLine(made.until, homeTz())}: ${item.title}`, async () => {
       await wakeAttention(p.context, item.id);
       forgetHistory(item.id);
     });
+    clearSnoozeDraft(item.id);
     await reloadPanel(p);
   } catch (error) {
     sayInRow(p, item.id, `Could not snooze (${describeError(error)}).`, "error", anchor.closest<HTMLElement>(".nt-panel-main, .nt-sheet-msg, .attn-row") ?? p.root);
   }
 }
 
-/** The opened row's Snooze: three choices in one labelled group. Null when the item cannot be snoozed. */
+/**
+ * The opened row's Snooze (q1-A-grp, 2026-12-15): the snooze list as one labelled group of buttons, each its label
+ * and muted time ("Later today 1:00 PM"), Pick a date opening its panel under them. Null when it cannot be snoozed.
+ */
 export function snoozeBlock(p: Panel, item: AttentionItem): HTMLElement | null {
   if (!snoozable(item)) return null;
   const group = el("div", { class: "nt-snooze", role: "group", "aria-label": `Snooze ${item.title}` });
-  group.append(el("span", { class: "nt-snooze-k" }, clockIcon(), "Snooze"));
-  for (const choice of SNOOZE_CHOICES) {
-    const b = button(choice.label, { title: `${choice.title}. It comes back sooner if it gets worse.`, onClick: () => void snoozeItem(p, item, choice.id, group) });
-    b.dataset.focus = `${item.id}:snooze:${choice.id}`;
-    b.setAttribute("aria-label", `Snooze ${item.title} until ${choice.label}`);
-    group.append(b);
-  }
+  const { items, panel, refresh } = snoozeList(item.title, (choice) => void snoozeItem(p, item, choice, group), `${item.id}:snooze`, Date.now(), item.id);
+  for (const b of items) b.classList.add("btn");
+  group.append(el("span", { class: "nt-snooze-k" }, clockIcon(), "Snooze"), ...items, panel);
+  // The rows were made when the table drew; a hover or a focus on the group draws them again for the time it is now,
+  // when the offered rows or times changed (a row drawn at 10:59:59 and pressed at 11:00:01).
+  const again = (): void => {
+    const current = [...group.querySelectorAll<HTMLButtonElement>(".snz-mi")];
+    const next = refresh();
+    const same = (b: HTMLButtonElement, c: HTMLButtonElement): boolean => b.dataset.choice === c.dataset.choice && b.title === c.title;
+    if (next.length === current.length && next.every((b, at) => same(b, current[at]))) return;
+    for (const b of next) b.classList.add("btn");
+    const open = panel.hidden ? null : panel.querySelector("input");
+    const had = document.activeElement === open;
+    const choice = (document.activeElement as HTMLElement | null)?.dataset?.choice;
+    for (const b of current) b.remove();
+    panel.before(...next);
+    if (had) open?.focus();
+    else if (choice) next.find((b) => b.dataset.choice === choice)?.focus({ preventScroll: true });
+  };
+  group.addEventListener("pointerover", again);
+  group.addEventListener("focusin", again);
   return group;
+}
+
+/** The snooze list in a WAI-ARIA menu button (rowMenu): the items, their dividers and the Pick a date panel. */
+function snoozeRowMenu(p: Panel, item: AttentionItem, look: RowMenuTrigger): HTMLElement {
+  let menu: HTMLElement | null = null;
+  const { items, panel, refresh } = snoozeList(item.title, (choice) => {
+    // Pick a date keeps the menu open; its confirm closes it before the request, focus back on the button.
+    if (menu && choice.until === "pick") menu.querySelector<HTMLElement>(".btn-menu")?.click();
+    return void snoozeItem(p, item, choice, p.root);
+  }, undefined, Date.now(), item.id);
+  menu = rowMenu({ title: item.title }, items, look, panel, refresh);
+  menu.classList.add("snz-menu");
+  return menu;
 }
 
 /** The closed row's Snooze menu (the opened row hides it and shows `snoozeBlock`). Null when it cannot be snoozed. */
 export function snoozeMenu(p: Panel, item: AttentionItem): HTMLElement | null {
   if (!snoozable(item)) return null;
-  const menu = rowMenu(
-    { title: item.title },
-    SNOOZE_CHOICES.map((choice) => button(choice.label, { title: choice.title, onClick: () => snoozeItem(p, item, choice.id, p.root) })),
+  const menu = snoozeRowMenu(p, item, {
     // The word is a real label in the DOM; style.css shows it on a phone and keeps the icon alone elsewhere.
-    {
-      icon: el("span", { class: "nt-snooze-face" }, clockIcon(), el("span", { class: "nt-label nt-snooze-word" }, "Snooze")),
-      label: `Snooze ${item.title}`,
-      title: "Snooze: hide it for a while",
-      className: "btn-icon attn-btn",
-    },
-  );
+    icon: el("span", { class: "nt-snooze-face" }, clockIcon(), el("span", { class: "nt-label nt-snooze-word" }, "Snooze")),
+    label: `Snooze ${item.title}`,
+    title: "Snooze: hide it for a while. It comes back sooner if it gets worse.",
+    className: "btn-icon attn-btn",
+  });
   menu.classList.add("nt-snooze-menu");
+  menu.querySelector<HTMLElement>(".btn-menu")!.dataset.menuKey = `${item.id}:snooze-menu`;
   return menu;
 }
 
 /**
  * The opened row's Snooze as a dropdown button in the toolbar (layout B, 2026-11-16): the word
- * "Snooze" and a caret, opening the same three choices in a WAI-ARIA menu button (`rowMenu`:
+ * "Snooze" and a caret, opening the snooze list in a WAI-ARIA menu button (`rowMenu`:
  * Enter, Space or the arrows open it, the arrows move, Escape closes and returns the focus to the
  * button). Null when the item cannot be snoozed.
  */
 export function snoozeDropdown(p: Panel, item: AttentionItem): HTMLElement | null {
   if (!snoozable(item)) return null;
   const face = el("span", { class: "nt-snooze-face" }, clockIcon(), el("span", { class: "nt-label" }, "Snooze"), chevronIcon());
-  const menu = rowMenu(
-    { title: item.title },
-    SNOOZE_CHOICES.map((choice) =>
-      button(choice.label, {
-        title: `${choice.title}. It comes back sooner if it gets worse.`,
-        onClick: () => snoozeItem(p, item, choice.id, p.root),
-      }),
-    ),
-    { icon: face, label: `Snooze ${item.title}`, title: "Snooze: hide it for a while. It comes back sooner if it gets worse.", className: "nt-labelled nt-snooze-btn" },
-  );
-  menu.classList.add("nt-snooze-drop");
-  menu.querySelector<HTMLElement>(".btn-menu")!.dataset.focus = `${item.id}:snooze`;
-  return menu;
-}
-
-let snoozedOpen = false;
-
-/** The "Snoozed (N)" fold under the table, each row with Wake. */
-export function snoozedNode(p: Panel, items: AttentionItem[]): HTMLElement | null {
-  if (!items.length) return null;
-  const listId = "attn-snoozed-list";
-  const head = el(
-    "button",
-    {
-      type: "button",
-      class: "attn-dismissed-head attn-snoozed-head",
-      "aria-expanded": String(snoozedOpen),
-      "aria-controls": listId,
-      title: "Items you snoozed. Wake brings one back now.",
-    },
-    chevronIcon(),
-    `Snoozed (${items.length})`,
-  );
-  const list = el(
-    "ul",
-    { class: "attn-dismissed-list attn-snoozed-list", id: listId, hidden: !snoozedOpen },
-    ...items.map((item) => {
-      const wake = el("button", {
-        type: "button",
-        class: "attn-review-all attn-restore",
-        title: "Put this item back in Needs you now",
-        "aria-label": `Wake ${item.title}`,
-      });
-      wake.append(restoreIcon(), el("span", {}, "Wake"));
-      const row: HTMLElement = el(
-        "li",
-        { class: "attn-dismissed-row", "data-id": item.id },
-        el("span", { class: "attn-title" }, item.title),
-        wake,
-        el("span", { class: "attn-meta" }, [originOf(item), item.snoozed ? `back ${untilText(item.snoozed.until)}` : ""].filter(Boolean).join(" · ")),
-      );
-      wake.addEventListener("click", async () => {
-        if (wake.disabled) return;
-        wake.disabled = true;
-        try {
-          await wakeAttention(p.context, item.id);
-          forgetHistory(item.id);
-          await reloadPanel(p);
-        } catch (error) {
-          sayInRow(p, item.id, `Could not wake (${describeError(error)}).`, "error", row);
-        } finally {
-          wake.disabled = false;
-        }
-      });
-      return row;
-    }),
-  );
-  head.addEventListener("click", () => {
-    snoozedOpen = !snoozedOpen;
-    head.setAttribute("aria-expanded", String(snoozedOpen));
-    list.hidden = !snoozedOpen;
+  const menu = snoozeRowMenu(p, item, {
+    icon: face,
+    label: `Snooze ${item.title}`,
+    title: "Snooze: hide it for a while. It comes back sooner if it gets worse.",
+    className: "nt-labelled nt-snooze-btn",
   });
-  return el("div", { class: "attn-dismissed attn-snoozed" }, head, list);
+  menu.classList.add("nt-snooze-drop");
+  const trigger = menu.querySelector<HTMLElement>(".btn-menu")!;
+  trigger.dataset.focus = trigger.dataset.menuKey = `${item.id}:snooze`;
+  return menu;
 }
 
 // ── the history box ─────────────────────────────────────────────────────────
@@ -262,6 +231,7 @@ function drawHistory(box: HTMLElement, value: AttentionHistory | { error: unknow
     ),
   );
   list.replaceChildren(
+    ...(value.more ? [el("p", { class: "meta" }, `${value.more.toLocaleString()} older steps are not shown.`)] : []),
     rows.length ? el("ol", { class: "nt-hist-list" }, ...rows) : el("p", { class: "meta" }, "Nothing recorded for this item yet."),
   );
 }
@@ -278,14 +248,14 @@ export function historyBox(context: ExtensionContext, item: Pick<AttentionItem, 
   const held = histories.get(item.id);
   drawHistory(box, held?.value ?? null);
   if (held && now - held.at < HISTORY_TTL_MS) return box;
+  const ask = askHistory();
   fetchAttentionHistory(context, item.id).then(
     (value) => {
-      histories.set(item.id, { at: Date.now(), value });
-      if (box.isConnected || !held) drawHistory(box, value);
+      const newest = keepHistory(item.id, ask, value) ? value : (histories.get(item.id)?.value ?? value);
+      if (box.isConnected || !held) drawHistory(box, newest);
     },
     (error: unknown) => {
-      histories.set(item.id, { at: Date.now(), value: { error } });
-      drawHistory(box, { error });
+      drawHistory(box, keepHistory(item.id, ask, { error }) ? { error } : (histories.get(item.id)?.value ?? { error }));
     },
   );
   return box;
@@ -371,6 +341,17 @@ export function socialPictureFor(
 }
 
 /** Scroll to and focus a post on the Social card once it is on the page (the card draws its posts after it loads). */
+/** YouTube comments (2026-12-09): once the Social card has drawn, its Comments tile opens the
+ *  full view on the Comments tab; tried again while the card is still drawing. */
+export function showComments(tries = 20): void {
+  const tile = document.querySelector<HTMLButtonElement>(".social-stat-comments");
+  if (tile) {
+    tile.click();
+    return;
+  }
+  if (tries > 0) setTimeout(() => showComments(tries - 1), 150);
+}
+
 export function showPost(slot: string, tries = 20): void {
   const found = [...document.querySelectorAll<HTMLElement>("[data-slot]")].find((n) => n.dataset.slot === slot);
   if (found) {

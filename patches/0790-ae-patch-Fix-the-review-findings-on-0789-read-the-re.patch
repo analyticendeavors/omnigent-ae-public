@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:35:19 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0789: read the resting
+ rows where capacity puts them, and treat only a repeat of the same press as
+ done
+
+---
+ web/src/components/AeStartCard.test.tsx | 65 +++++++++++++++++++++++--
+ web/src/components/AeStartCard.tsx      | 21 ++++++--
+ web/src/lib/aeSlotLimit.test.tsx        | 55 +++++++++++++++++++--
+ web/src/lib/aeSlotLimit.ts              |  8 +--
+ web/src/lib/aeStartCard.ts              | 20 ++++++--
+ 5 files changed, 147 insertions(+), 22 deletions(-)
+
+diff --git a/web/src/components/AeStartCard.test.tsx b/web/src/components/AeStartCard.test.tsx
+index 2721104ced2b78702068adc4ddeecdc8a5cbef8b..f65684aed45e7213b935d9a457cca66e3e5bb755 100644
+--- a/web/src/components/AeStartCard.test.tsx
++++ b/web/src/components/AeStartCard.test.tsx
+@@ -17,6 +17,11 @@ vi.mock("@/lib/identity", async (original) => ({
+   ...(await original<object>()),
+   authenticatedFetch: fetchMock,
+ }));
++const overlayMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/aeStatusOverlay", async (original) => ({
++  ...(await original<object>()),
++  overlayAeStatusIntoCaches: overlayMock,
++}));
+ 
+ const SID = "conv_a";
+ const blank = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "", itemId: "card" };
+@@ -50,14 +55,16 @@ const posts = () =>
+     .filter(([, init]) => init?.method === "POST")
+     .map(([url, init]) => [url, JSON.parse(init.body)]);
+ 
+-const draw = () =>
++const gets = () => fetchMock.mock.calls.filter(([, init]) => init?.method !== "POST");
++const draw = (client = new QueryClient()) =>
+   render(
+-    <QueryClientProvider client={new QueryClient()}>
++    <QueryClientProvider client={client}>
+       <AeStartCard sessionId={SID} />
+     </QueryClientProvider>,
+   );
+ 
+ beforeEach(() => {
++  overlayMock.mockReset();
+   fetchMock.mockReset();
+   fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+     Promise.resolve(init?.method === "POST" ? json({ ok: true }) : json(facts)),
+@@ -123,9 +130,13 @@ describe("AeStartCard", () => {
+     }
+   });
+ 
+-  it("a press already answered elsewhere is no error", async () => {
++  it("a press already answered the same way, elsewhere, is no error", async () => {
+     fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+-      Promise.resolve(init?.method === "POST" ? json({}, 409) : json(facts)),
++      Promise.resolve(
++        init?.method === "POST"
++          ? json({ error: { message: "This message was answered that way already.", same: true } }, 409)
++          : json(facts),
++      ),
+     );
+     draw();
+     fireEvent.click(await screen.findByRole("button", { name: "Start it" }));
+@@ -133,6 +144,52 @@ describe("AeStartCard", () => {
+     expect(screen.queryByRole("alert")).toBeNull();
+   });
+ 
++  it("a refused press clears busy, shows the server's words and asks for the facts again", async () => {
++    const refused = "That chat is no longer at work; the card has been refreshed.";
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST" ? json({ error: { message: refused } }, 409) : json(facts),
++      ),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: /Park Drizzle/ }));
++    expect((await screen.findByRole("alert")).textContent).toBe(refused);
++    expect(screen.getByRole("button", { name: "Start it" })).not.toHaveProperty("disabled", true);
++    expect(overlayMock).not.toHaveBeenCalled();
++    await waitFor(() => expect(gets().length).toBeGreaterThanOrEqual(2));
++  });
++
++  it("draws the parked chat the server names, and only after a park that took", async () => {
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST"
++          ? json({ ok: true, answer: "park", parked: "c1", note: "kept" })
++          : json(facts),
++      ),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: /Park StreamYard/ }));
++    await waitFor(() => expect(overlayMock).toHaveBeenCalledTimes(1));
++    expect(overlayMock.mock.calls[0]![1]).toBe("c1");
++  });
++
++  it("lets the buttons go again when the facts come back new", async () => {
++    const client = new QueryClient();
++    draw(client);
++    const start = await screen.findByRole("button", { name: "Start it" });
++    fireEvent.click(start);
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    await waitFor(() => expect(start).toHaveProperty("disabled", true));
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(init?.method === "POST" ? json({ ok: true }) : json({ ...facts, used: 3 })),
++    );
++    await act(() => client.invalidateQueries());
++    await screen.findByText("3 chats are at work. Start this one as the 4th?");
++    await waitFor(() =>
++      expect(screen.getByRole("button", { name: "Start it" })).toHaveProperty("disabled", false),
++    );
++  });
++
+   it("says what failed and lets the person press again", async () => {
+     fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+       Promise.resolve(
+diff --git a/web/src/components/AeStartCard.tsx b/web/src/components/AeStartCard.tsx
+index 4632d7059c5fcc5799f260b5d8471a2fffd5b6ec..2e11af4056cef4b9f8d605e38617d2ad596884f0 100644
+--- a/web/src/components/AeStartCard.tsx
++++ b/web/src/components/AeStartCard.tsx
+@@ -6,7 +6,7 @@
+ 
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { CheckIcon, CirclePlayIcon } from "lucide-react";
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import {
+   AE_START_CARD_QUERY_ROOT,
+@@ -147,30 +147,41 @@ function Asked({ sessionId, card }: { sessionId: string; card: string }) {
+     if (on !== null) aeSetStartCardOn(on);
+   }, [on]);
+   if (!query.data) return null;
+-  return <Pressable card={card} facts={query.data} />;
++  return <Pressable card={card} facts={query.data} stamp={query.dataUpdatedAt} />;
+ }
+ 
+ function Pressable({
+   card,
+   facts,
++  stamp,
+ }: {
+   card: string;
+   facts: NonNullable<Awaited<ReturnType<typeof aeFetchStartFacts>>>;
++  /** When the facts last came back; a card still asking after that may be pressed again. */
++  stamp: number;
+ }) {
+   const queryClient = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState<string | null>(null);
++  const flying = useRef(false);
+   const holdId = aeHoldIdOf(card)!;
++  useEffect(() => {
++    if (!flying.current) setBusy(false);
++  }, [card, facts, stamp]);
+   const press = async (answer: AeStartAnswer, parkId?: string) => {
+-    if (busy) return;
++    if (flying.current || busy) return;
++    flying.current = true;
+     setBusy(true);
+     setError(null);
+     try {
+-      await aePressStart(holdId, answer, parkId);
+-      if (parkId) overlayAeStatusIntoCaches(queryClient, parkId, "parked");
++      const { parked } = await aePressStart(holdId, answer, parkId);
++      if (parked) overlayAeStatusIntoCaches(queryClient, parked, "parked");
+     } catch (e) {
+       setError(e instanceof Error ? e.message : "Could not reach the server. Try again.");
+       setBusy(false);
++      void queryClient.invalidateQueries({ queryKey: [AE_START_CARD_QUERY_ROOT] });
++    } finally {
++      flying.current = false;
+     }
+   };
+   return (
+diff --git a/web/src/lib/aeSlotLimit.test.tsx b/web/src/lib/aeSlotLimit.test.tsx
+index 8f62c3361e6df54fc664912630bcf8fde29ebe27..d245a1176f95a4b78d47eb7535bd0e758074e925 100644
+--- a/web/src/lib/aeSlotLimit.test.tsx
++++ b/web/src/lib/aeSlotLimit.test.tsx
+@@ -147,15 +147,62 @@ describe("useAeSlotLimit", () => {
+ });
+ 
+ describe("aeRestingIdsOf", () => {
+-  const by_status = { resting: [{ id: "a" }, { id: 4 }, null, { id: "b" }] };
++  // Shape of a real GET /v1/ae/capacity answer (the server spreads each status group
++  // to the top level), copied from the held messages server test with one resting row.
++  const row = (id: string) => ({
++    id,
++    title: "Busy",
++    status: "working",
++    live_status: null,
++    blocked: false,
++    failed: false,
++    started: 1700000000,
++    elapsed_s: 97582628,
++    next: null,
++    gate: null,
++    fork: null,
++    overflow: false,
++    task: null,
++    elapsed: "1129d 10h",
++    family: id,
++    helper: false,
++  });
++  const capacity = {
++    limit: 3,
++    helpers_count: false,
++    own_helper: null,
++    others_working: 0,
++    slots_used: 1,
++    moon: true,
++    now: "2026-12-18T08:30:28+00:00",
++    today: "2026-12-18",
++    timezone: "UTC",
++    working: [row("c6265312d9514f9694a6900d4f41b037")],
++    resting: [{ ...row("a"), quiet_since: 1700000100 }, { id: 4 }, null, row("b")],
++    blocked: [],
++    review: [],
++    parked: [],
++    reference: [],
++    unlabelled_running: [],
++  };
+ 
+   it("reads the resting rows' ids of a capacity answer", () => {
+-    expect(aeRestingIdsOf({ moon: true, by_status })).toEqual(["a", "b"]);
++    expect(aeRestingIdsOf(capacity)).toEqual(["a", "b"]);
+   });
+ 
+   it("is none when the server has the moon off, or an older server says nothing", () => {
+-    expect(aeRestingIdsOf({ moon: false, by_status })).toEqual([]);
+-    expect(aeRestingIdsOf({ by_status })).toEqual([]);
++    expect(aeRestingIdsOf({ ...capacity, moon: false })).toEqual([]);
++    expect(aeRestingIdsOf({ ...capacity, moon: undefined })).toEqual([]);
+     expect(aeRestingIdsOf({ moon: true })).toEqual([]);
+   });
++
++  it("reaches the rules the sidebar reads", async () => {
++    mocks.fetch.mockResolvedValueOnce(json(200, capacity));
++    await expect(fetchAeSlotRules()).resolves.toEqual({
++      limit: 3,
++      helpersCount: false,
++      slotsUsed: 1,
++      restingIds: ["a", "b"],
++    });
++  });
+ });
+diff --git a/web/src/lib/aeSlotLimit.ts b/web/src/lib/aeSlotLimit.ts
+index b8d15a5282328681aa27857cb478084d8286d192..1d6c3ee15c8c645b68e47be8278cf0626b5c7cf5 100644
+--- a/web/src/lib/aeSlotLimit.ts
++++ b/web/src/lib/aeSlotLimit.ts
+@@ -36,9 +36,9 @@ export interface AeSlotRules {
+   restingIds: string[];
+ }
+ 
+-/** The resting rows' ids of a capacity answer; none when its `moon` switch is off. */
+-export function aeRestingIdsOf(answer: { moon?: unknown; by_status?: { resting?: unknown } }) {
+-  const rows = answer.by_status?.resting;
++/** The top-level `resting` rows' ids of a capacity answer; none when its `moon` is off. */
++export function aeRestingIdsOf(answer: { moon?: unknown; resting?: unknown }) {
++  const rows = answer.resting;
+   if (answer.moon !== true || !Array.isArray(rows)) return [];
+   return rows.flatMap((row: { id?: unknown } | null) =>
+     typeof row?.id === "string" ? [row.id] : [],
+@@ -62,7 +62,7 @@ export function fetchAeSlotRules(): Promise<AeSlotRules> {
+       helpers_count?: unknown;
+       slots_used?: unknown;
+       moon?: unknown;
+-      by_status?: { resting?: unknown };
++      resting?: unknown;
+     };
+     const limit = parseAeSlotLimit(answer.limit);
+     if (limit === null) throw new Error("GET /v1/ae/capacity carried no slot limit");
+diff --git a/web/src/lib/aeStartCard.ts b/web/src/lib/aeStartCard.ts
+index 6e888469707ea4920d1c99b87469809ca31fd6b7..f2e803aa24f3f7a567200ffda10f123ec7b30c10 100644
+--- a/web/src/lib/aeStartCard.ts
++++ b/web/src/lib/aeStartCard.ts
+@@ -128,22 +128,32 @@ export async function aeFetchStartFacts(sessionId: string): Promise<AeStartFacts
+   };
+ }
+ 
++/** What a press did: the chat the server parked for it, if any. */
++export interface AePressed {
++  parked: string | null;
++}
++
+ /**
+- * Posts the press. A 409 means the card was answered already, from here or another device:
+- * nothing more to do, so it resolves. Anything else that failed throws the server's words.
++ * Posts the press. Only a 409 with `same: true` (this card was answered that way already, from
++ * here or another device) counts as done; every other refusal or failure throws the server's
++ * words, so the card can show them and be pressed again.
+  */
+ export async function aePressStart(
+   holdId: string,
+   answer: AeStartAnswer,
+   parkId?: string,
+-): Promise<void> {
++): Promise<AePressed> {
+   const res = await authenticatedFetch(`/v1/ae/held/${encodeURIComponent(holdId)}/start`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json" },
+     body: JSON.stringify(parkId ? { answer, park_id: parkId } : { answer }),
+   });
+-  if (res.ok || res.status === 409) return;
+-  const body = (await res.json().catch(() => null)) as { error?: { message?: unknown } } | null;
++  const body = (await res.json().catch(() => null)) as {
++    parked?: unknown;
++    error?: { message?: unknown; same?: unknown };
++  } | null;
++  if (res.ok) return { parked: typeof body?.parked === "string" ? body.parked : null };
++  if (res.status === 409 && body?.error?.same === true) return { parked: null };
+   const message = body?.error?.message;
+   throw new Error(
+     typeof message === "string" ? message : `The server answered ${res.status}. Try again.`,

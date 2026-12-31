@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:55:55 -0800
+Subject: [PATCH] [ae-patch] Compare healthy waiting lists only and reuse an
+ in-flight progress read
+
+Fix round 1 on 0753. A degraded list neither triggers a progress read nor moves the baseline, so a card that settles before the next healthy list is still seen leaving. Every mounted useAeProgress sees the same departure; invalidation now keeps an in-flight read instead of cancelling and restarting it, so one departure is one request. Tests: degraded list then healthy list, three subscribers one request, and a dock test that exercises the departure with a stale then settled progress view.
+---
+ web/src/components/AeActionDock.test.tsx | 51 +++++++++++++++++++++++-
+ web/src/hooks/useAeProgress.test.tsx     | 43 +++++++++++++++++++-
+ web/src/hooks/useAeProgress.ts           | 18 ++++++---
+ web/src/lib/aeSettledCards.ts            | 10 +++++
+ 4 files changed, 114 insertions(+), 8 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 5538aca664a8319bcd2e35d3f9c99248223a310f..f37b2547387f42ee6a0c3f0047b860f4f499667e 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2185,7 +2185,8 @@ describe("the dock with this chat's open questions", () => {
+       expect(within(line).getByTestId("ae-queued-list").className).not.toMatch(/\babsolute\b/);
+     });
+ 
+-    it("holds no task row for the step whose card's answer is queued", async () => {
++    // Guards 0731's rule: a queued card covers the step that names it.
++    it("holds no task row for the step whose card's answer is queued (0731)", async () => {
+       const view = renderWithQuestions(PLAN_WITH_CARD, [], [], { s1: 1 });
+       withQueuedCard(view, "card_budget");
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+@@ -2197,6 +2198,54 @@ describe("the dock with this chat's open questions", () => {
+       expect(rows).not.toContain("step:s1:s11");
+     });
+ 
++    // Patch 0753: the queued answer sent, the card left the list, and the progress view still
++    // says the step is open until it is read again. No task row shows once it is read.
++    it("reads the progress view again when the queued card leaves, with no task row after", async () => {
++      let settled = false;
++      const open = PLAN_WITH_CARD;
++      const closed = {
++        ...PLAN_WITH_CARD,
++        asks: PLAN_WITH_CARD.asks.map((one) => ({
++          ...one,
++          checkpoints: one.checkpoints.map((step) =>
++            step.id === "s11" ? { ...step, state: "done", card_id: null } : step,
++          ),
++        })),
++      };
++      const view = renderWithQuestions(open, [], [], { s1: 1 });
++      const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++      vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++        String(input).endsWith("/progress") ? json(settled ? closed : open) : routes(input, init),
++      );
++      withQueuedCard(view, "card_budget");
++      const track = await screen.findByTestId("ae-progress-track");
++      const rows = () => screen.queryAllByTestId("ae-progress-move").map((row) => row.dataset.item);
++      pressQuietly(track);
++      expect(rows()).not.toContain("step:s1:s11");
++      // The answer sends: the card leaves the queue while the stale view still says open.
++      settled = true;
++      act(() => {
++        view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
++          items: [],
++          queued: [],
++          counts: {},
++          total: 0,
++          degraded: [],
++        });
++      });
++      await vi.waitFor(() =>
++        expect(
++          vi
++            .mocked(authenticatedFetch)
++            .mock.calls.filter(([path]) => String(path).endsWith("/progress")).length,
++        ).toBeGreaterThan(1),
++      );
++      await new Promise<void>((resolve) => {
++        setTimeout(resolve, 100);
++      });
++      expect(rows()).not.toContain("step:s1:s11");
++    });
++
+     // Re-shoot after patch 0707: with a progress record the tray closes after the last card,
+     // and the held answers' Undo was out of reach until the tray was opened again.
+     it("keeps a short line with Undo beside the track while the tray is closed", async () => {
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index 52fcf06c637fbad66216cfbf8a357f7dd12bb18b..ce57175b906a084822ef6b7765deffc6718cf377 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -79,7 +79,7 @@ describe("useAeProgress", () => {
+     await act(
+       () =>
+         new Promise<void>((resolve) => {
+-          setTimeout(resolve, 50);
++          setTimeout(resolve, 150);
+         }),
+     );
+     expect(fetched).toHaveBeenCalledTimes(1);
+@@ -209,8 +209,47 @@ describe("useAeProgress and the waiting list", () => {
+       }),
+     );
+     await new Promise<void>((resolve) => {
+-      setTimeout(resolve, 50);
++      setTimeout(resolve, 150);
+     });
+     expect(fetched.mock.calls.length).toBe(reads);
+   });
++
++  it("ignores a degraded list: it neither reads nor moves the baseline", async () => {
++    const { client, hook } = setup();
++    await waitFor(() => expect(hook.result.current.data).toBeTruthy());
++    const reads = fetched.mock.calls.length;
++    // A degraded list omits the queued card A while it is still open: no read.
++    act(() =>
++      client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [], degraded: ["queue"] }),
++    );
++    await new Promise<void>((resolve) => {
++      setTimeout(resolve, 150);
++    });
++    expect(fetched.mock.calls.length).toBe(reads);
++    // The next healthy list lacks A: it settled, so the view is read, against the healthy baseline.
++    act(() => client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [] }));
++    await waitFor(() => expect(fetched.mock.calls.length).toBeGreaterThan(reads));
++  });
++
++  it("reads once for a departure however many subscribers are mounted", async () => {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    fetched.mockImplementation(async () => {
++      await new Promise<void>((resolve) => {
++        setTimeout(resolve, 40);
++      });
++      return Response.json(AE_PROGRESS_SAMPLE);
++    });
++    client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [{ id: "card_a" }] });
++    const wrap = ({ children }: { children: ReactNode }) => (
++      <QueryClientProvider client={client}>{children}</QueryClientProvider>
++    );
++    const hooks = [1, 2, 3].map(() => renderHook(() => useAeProgress(CONV), { wrapper: wrap }));
++    await waitFor(() => expect(hooks[0]!.result.current.data).toBeTruthy());
++    const reads = fetched.mock.calls.length;
++    act(() => client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [] }));
++    await new Promise<void>((resolve) => {
++      setTimeout(resolve, 300);
++    });
++    expect(fetched.mock.calls.length).toBe(reads + 1);
++  });
+ });
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index e3877e2934f68e38b3a4c5f3acd09870da0cc7ca..f9b00c623fc7ea114107c8e31274e21f2f3c3640 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -4,7 +4,7 @@
+ import { useEffect, useRef } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
+-import { aeCardSettled, aeListedIds } from "@/lib/aeSettledCards";
++import { aeCardSettled, aeHealthyIds } from "@/lib/aeSettledCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+@@ -100,13 +100,21 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+   // the progress view again now, not at the next timer, so the step is not rebuilt as a task row.
+   useEffect(() => {
+     if (!on) return;
+-    let prev = aeListedIds(queryClient.getQueryData(AE_WAITING_QUERY_KEY));
++    // Healthy list to healthy list only: a degraded read neither compares nor moves the baseline.
++    let prev = aeHealthyIds(queryClient.getQueryData(AE_WAITING_QUERY_KEY));
+     return queryClient.getQueryCache().subscribe((event) => {
+       if (event.type !== "updated" || event.query.queryKey[1] !== AE_WAITING_QUERY_KEY[1]) return;
+-      const next = aeListedIds(event.query.state.data as Parameters<typeof aeListedIds>[0]);
+-      const settled = aeCardSettled(prev, next);
++      const next = aeHealthyIds(event.query.state.data as Parameters<typeof aeHealthyIds>[0]);
++      if (!next) return;
++      const settled = prev !== null && aeCardSettled(prev, next);
+       prev = next;
+-      if (settled) void queryClient.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
++      // Every mounted subscriber sees the same departure; an in-flight read is reused, not restarted.
++      if (settled) {
++        void queryClient.invalidateQueries(
++          { queryKey: aeProgressQueryKey(sessionId) },
++          { cancelRefetch: false },
++        );
++      }
+     });
+   }, [on, sessionId, queryClient]);
+ 
+diff --git a/web/src/lib/aeSettledCards.ts b/web/src/lib/aeSettledCards.ts
+index 98cf4095d89156c8c5627736b852ee8b7ef3de94..d64e2801fc75f378bf8c71abfd1bb259c7e7c1b6 100644
+--- a/web/src/lib/aeSettledCards.ts
++++ b/web/src/lib/aeSettledCards.ts
+@@ -8,6 +8,7 @@ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ interface WaitingListShape {
+   items?: readonly Pick<AeWaitingItem, "id">[];
+   queued?: readonly Pick<AeWaitingItem, "id">[];
++  degraded?: readonly string[];
+ }
+ 
+ /** The ids a list shows, open or queued. */
+@@ -15,6 +16,15 @@ export function aeListedIds(list: WaitingListShape | undefined | null): Set<stri
+   return new Set([...(list?.items ?? []), ...(list?.queued ?? [])].map((item) => item.id));
+ }
+ 
++/**
++ * The ids of a healthy read, or null for one to ignore: no body, or a list that names a degraded
++ * part (it may omit cards that are still open, so it is neither compared nor kept as the baseline).
++ */
++export function aeHealthyIds(list: WaitingListShape | undefined | null): Set<string> | null {
++  if (!list || (list.degraded?.length ?? 0) > 0) return null;
++  return aeListedIds(list);
++}
++
+ /** Whether a card the previous list showed (open or queued) is gone from the next. */
+ export function aeCardSettled(prev: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+   for (const id of prev) if (!next.has(id)) return true;

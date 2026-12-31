@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:49:34 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the dock's tracked
+ list: keep asking about a deploy seen waiting past the keep window
+
+A deploy held three hours and then deferred by busy sessions outlasts the four-hour window, and its line dropped out while it still waited. A deploy this page saw waiting is now asked about until it lands. The hook's header comment is back to three lines.
+---
+ web/src/components/AeActionDock.test.tsx | 20 ++++++++++++++++++++
+ web/src/hooks/useAeActionDockItems.ts    | 16 ++++++++++------
+ 2 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index e3044589501da07728dd54a3b104916d933c1190..0f9bae859712a72e0c24d23c1e327f28d2070e41 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -530,6 +530,26 @@ describe("AeActionDock", () => {
+     expect(screen.queryByRole("group", { name: "Confirm merge" })).toBeNull();
+   });
+ 
++  it("keeps asking about a deploy it saw waiting when the merge is past the keep window", async () => {
++    const mergedAt = new Date(Date.now() - 5 * 3600_000).toISOString();
++    serve({ 179: card(179, { state: "merged", merged_at: mergedAt }) });
++    window.localStorage.setItem(
++      "ae-action-dock:deploys:s1",
++      JSON.stringify([[`${REPO}#179`, Date.now() - 3600_000]]),
++    );
++    renderDock([`Merged ${url(179)}`]);
++    const lead = await screen.findByTestId("ae-dock-lead");
++    expect(lead.textContent).toContain("deploy waits on 2 busy sessions");
++  });
++
++  it("asks nothing about the deploy of a merge past the keep window it never saw waiting", async () => {
++    const mergedAt = new Date(Date.now() - 5 * 3600_000).toISOString();
++    serve({ 179: card(179, { state: "merged", merged_at: mergedAt }) });
++    renderDock([`Merged ${url(179)}`]);
++    await waitFor(() => expect(readsBesidesProgress()).toEqual([`/v1/ae/prs/${REPO}/179`]));
++    expect(screen.queryByTestId("ae-action-dock")).toBeNull();
++  });
++
+   it("a merged omnigent-ae pull request first seen waiting shows its deploy line", async () => {
+     serve({ 179: card(179, { state: "merged" }) });
+     renderDock([`Merged ${url(179)}`]);
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index cd72d47a7f4039000dc95fe1b04fece7eabe89b5..6f3219dc91c666eb979267d74ed0368f196d28f8 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -1,7 +1,6 @@
+-// The action dock's data. Pull requests are the session's tracked list, read
+-// through the inline cards' own query keys and fetchers, so the dock and the
+-// cards agree; pending questions are the ones the transcript floats to the bottom,
+-// published by Transcript.tsx. omnigent-ae, 2026-10-20.
++// The action dock's data. Pull requests are the session's tracked list, read through
++// the inline cards' own query keys and fetchers, so the dock and the cards agree;
++// pending questions are the ones Transcript.tsx floats to the bottom and publishes.
+ 
+ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+@@ -219,8 +218,14 @@ export function useAeActionDockItems(
+     })),
+   });
+   const withCards: AeDockPr[] = prs.map((pr, i) => ({ ...pr, card: cards[i]?.data }));
++  const [track, setTrack] = useState<AeDeployTrack>(() => loadTrack(sessionId, Date.now()));
++  // A deploy this page saw waiting is asked about until it lands, however old the merge.
+   const mergedRelease = withCards.filter(
+-    (pr) => aeHasDeployState(pr.repo) && aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS),
++    (pr) =>
++      aeHasDeployState(pr.repo) &&
++      (aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS) ||
++        (pr.card?.state === "merged" &&
++          track[aeDockPrAnchor(pr.repo, pr.number)]?.liveAt === null)),
+   );
+   const deployResults = useQueries({
+     queries: mergedRelease.map(({ repo, number }) =>
+@@ -234,7 +239,6 @@ export function useAeActionDockItems(
+   });
+   const deploysKey = [...deploys].map(([anchor, d]) => `${anchor}:${d.state}`).join(",");
+ 
+-  const [track, setTrack] = useState<AeDeployTrack>(() => loadTrack(sessionId, Date.now()));
+   const [now, setNow] = useState(() => Date.now());
+   const [, setDismissals] = useState(0);
+   const deploysRef = useRef(deploys);

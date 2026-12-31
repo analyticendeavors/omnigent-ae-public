@@ -20,6 +20,7 @@ from ae_omni_policies.taskstore import (
     ReminderFields,
     Settings,
     TaskStoreClient,
+    UpdateFields,
 )
 
 BASE = "https://tasks.test"
@@ -390,3 +391,346 @@ async def test_neither_maps_to_urgent_0_important_0() -> None:
     assert (body["urgent"], body["important"]) == (0, 0)
     assert body["estimate"] == "60plus"
     assert out["outcome"] == "created"
+
+
+# ── update and complete (2026-12-02) ───────────────────────────────────
+
+VOCAB = {"tags": [{"name": "ae"}, {"name": "power bi"}, {"name": "home"}], "counts": {}}
+
+
+def _timed(**over: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "notes": "First line.",
+        "tags": ["home"],
+        "quadrant": "q4",
+        "estimate": "15",
+        "bucket_id": "B3",
+        "due_at": "2026-11-09T18:00:00Z",
+        "due_is_all_day": 0,
+        "reminder_at": "2026-11-09T18:00:00Z",
+    }
+    return _task(**{**fields, **over})
+
+
+async def test_update_patches_only_what_was_asked_and_reports_before_and_after() -> None:
+    before = _timed()
+    after = _timed(
+        title="Check the scan",
+        notes="First line.\n\nSecond.",
+        tags=["ae"],
+        quadrant="q1",
+        estimate="60plus",
+        bucket_id="B1",
+        due_at="2026-11-10T17:30:00Z",
+        reminder_at="2026-11-10T17:30:00Z",
+    )
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[httpx.Response(200, json=before), httpx.Response(200, json=after)]
+        )
+        mock.get("/api/tags").respond(200, json=VOCAB)
+        mock.get("/api/buckets").respond(200, json={"buckets": [AE_WORK, OTHER]})
+        patch = mock.patch("/api/tasks/T1").respond(200, json=after)
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.update(
+                "T1",
+                UpdateFields(
+                    title="Check the scan",
+                    append_notes="Second.",
+                    due_date="2026-11-10",
+                    due_time="09:30",
+                    add_tags=["AE"],
+                    remove_tags=["home"],
+                    quadrant="hotfix",
+                    est="about an hour",
+                    list_name="ae work",
+                ),
+                now=NOW,
+            )
+    assert json.loads(patch.calls[0].request.content) == {
+        "title": "Check the scan",
+        "urgent": 1,
+        "important": 1,
+        "estimate": "60plus",
+        "notes": "First line.\n\nSecond.",
+        "tags": ["ae"],
+        "bucket_id": "B1",
+        "due_at": "2026-11-10T17:30:00Z",
+        "due_is_all_day": 0,
+        "reminder_at": "2026-11-10T17:30:00Z",
+    }
+    assert out["outcome"] == "updated"
+    assert (out["title_before"], out["title_after"]) == ("Check scan", "Check the scan")
+    assert out["changes"]["due"] == {
+        "before": "2026-11-09 10:00 (America/Los_Angeles)",
+        "after": "2026-11-10 09:30 (America/Los_Angeles)",
+    }
+    assert out["changes"]["quadrant"] == {"before": "neither", "after": "hotfix"}
+    assert out["changes"]["list"] == {"before": "Home", "after": "AE Work"}
+    assert out["changes"]["tags"] == {"before": ["home"], "after": ["ae"]}
+    assert set(out["changes"]) == {
+        "title",
+        "notes",
+        "due",
+        "reminder",
+        "tags",
+        "quadrant",
+        "estimate",
+        "list",
+    }
+    assert out["url"].startswith(f"{BASE}/#/all?list=B1&q=")
+    assert out["warnings"] == []
+
+
+async def test_update_refuses_bad_input_before_any_request() -> None:
+    cases = [
+        (UpdateFields(), "Nothing to change"),
+        (UpdateFields(add_tags=[]), "Nothing to change"),
+        (UpdateFields(notes="a", append_notes="b"), "not both"),
+        (UpdateFields(title=" \n "), "title cannot be empty"),
+        (UpdateFields(due_time="10:00"), "due_time needs a due_date"),
+        (UpdateFields(due_date="none", due_time="10:00"), 'cannot go with due_date "none"'),
+        (UpdateFields(due_date="2026-02-30"), "is not a real YYYY-MM-DD date"),
+        (UpdateFields(due_date="2026-11-10", due_time="25:00"), "is not HH:MM"),
+        (UpdateFields(quadrant="urgent"), 'quadrant "urgent" is not one of'),
+        (UpdateFields(est="whenever"), 'est "whenever" maps to no estimate'),
+        (UpdateFields(add_tags=["AE"], remove_tags=["ae"]), "both added and removed: ae"),
+        (UpdateFields(list_name="  "), "list cannot be empty"),
+    ]
+    with respx.mock(base_url=BASE) as mock:
+        async with TaskStoreClient(SETTINGS) as client:
+            for change, reason in cases:
+                out = await client.update("T1", change, now=NOW)
+                assert out["outcome"] == "not_updated", change
+                assert reason in out["reason"], (change, out["reason"])
+        assert mock.calls.call_count == 0
+
+
+async def test_update_writes_nothing_for_a_missing_task_an_unknown_tag_or_list() -> None:
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        mock.get("/api/tasks/T-GONE").respond(404, json={"error": "no task T-GONE"})
+        mock.get("/api/tasks/T1").respond(200, json=_timed())
+        mock.get("/api/tags").respond(200, json=VOCAB)
+        mock.get("/api/buckets").respond(200, json={"buckets": [AE_WORK, HIDDEN, OTHER]})
+        patch = mock.patch(url__regex=r"/api/tasks/.*").respond(200, json=_timed())
+        async with TaskStoreClient(SETTINGS) as client:
+            gone = await client.update("T-GONE", UpdateFields(title="x"))
+            tag = await client.update("T1", UpdateFields(add_tags=["ae", "Urgentish"]))
+            listed = await client.update("T1", UpdateFields(list_name="Nowhere"))
+    assert gone == {"outcome": "not_updated", "task_id": "T-GONE", "reason": "404 no task T-GONE"}
+    assert tag["reason"].startswith("Not in the tag vocabulary: urgentish.")
+    assert tag["tags"] == ["ae", "home", "power bi"]
+    assert listed["reason"] == 'No list is called "Nowhere".'
+    assert listed["lists"] == ["AE Work", "Home"]
+    assert patch.call_count == 0
+
+
+async def test_update_clears_a_date_and_warns_when_a_date_alone_drops_the_alarm() -> None:
+    cleared = _timed(due_at=None, due_is_all_day=0, reminder_at=None)
+    all_day = _timed(due_at="2026-11-12T00:00:00Z", due_is_all_day=1, reminder_at=None)
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[
+                httpx.Response(200, json=_timed()),
+                httpx.Response(200, json=cleared),
+                httpx.Response(200, json=_timed()),
+                httpx.Response(200, json=all_day),
+            ]
+        )
+        patch = mock.patch("/api/tasks/T1").respond(200, json=cleared)
+        async with TaskStoreClient(SETTINGS) as client:
+            none = await client.update("T1", UpdateFields(due_date="none"))
+            day = await client.update("T1", UpdateFields(due_date="2026-11-12"))
+    assert json.loads(patch.calls[0].request.content) == {
+        "due_at": None,
+        "due_is_all_day": 0,
+        "reminder_at": None,
+    }
+    assert none["changes"]["due"] == {
+        "before": "2026-11-09 10:00 (America/Los_Angeles)",
+        "after": None,
+    }
+    assert json.loads(patch.calls[1].request.content) == {
+        "due_at": "2026-11-12T00:00:00Z",
+        "due_is_all_day": 1,
+        "reminder_at": None,
+    }
+    assert day["changes"]["due"]["after"] == "2026-11-12, all day"
+    assert day["changes"]["reminder"]["after"] is None
+    assert any("alarm was cleared" in warning for warning in day["warnings"])
+
+
+async def test_update_that_changes_nothing_says_so() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").respond(200, json=_timed())
+        mock.patch("/api/tasks/T1").respond(200, json=_timed())
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.update("T1", UpdateFields(est="15"))
+    assert out["outcome"] == "updated"
+    assert out["changes"] == {}
+    assert out["warnings"] == ["Nothing changed: the task already had these values."]
+
+
+async def test_complete_appends_the_note_and_reads_the_status_back() -> None:
+    done = _timed(status="done", notes="First line.\n\nShipped in PR 7.")
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[httpx.Response(200, json=_timed()), httpx.Response(200, json=done)]
+        )
+        patch = mock.patch("/api/tasks/T1").respond(200, json=done)
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.complete("T1", "done", "Shipped in PR 7.")
+    assert json.loads(patch.calls[0].request.content) == {
+        "notes": "First line.\n\nShipped in PR 7.",
+        "status": "done",
+    }
+    assert out["outcome"] == "completed"
+    assert (out["status_before"], out["status_after"]) == ("open", "done")
+    assert out["title"] == "Check scan"
+    assert out["url"].startswith(f"{BASE}/#/all?list=B3&q=")
+    assert out["warnings"] == []
+
+
+async def test_complete_says_when_a_repeating_task_rolled_instead_of_closing() -> None:
+    repeating = _timed(recurrence={"freq": "daily"})
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").respond(200, json=repeating)
+        mock.patch("/api/tasks/T1").respond(200, json=repeating)
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.complete("T1")
+    assert out["outcome"] == "rolled_forward"
+    assert out["status_after"] == "open"
+    assert "repeating task moves to its next date" in out["warnings"][0]
+
+
+async def test_complete_links_to_a_search_that_shows_done_tasks() -> None:
+    done = _timed(status="done")
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").respond(200, json=done)
+        mock.patch("/api/tasks/T1").respond(200, json=done)
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.complete("T1")
+    assert out["url"] == f"{BASE}/#/all?list=B3&q=Check+scan&qd=1"
+
+
+# ── blank inputs (review fixes 8 and 9) ────────────────────────────────
+
+
+async def test_update_refuses_a_blank_note_and_writes_nothing() -> None:
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        get = mock.get("/api/tasks/T1").respond(200, json=_timed())
+        patch = mock.patch("/api/tasks/T1").respond(200, json=_timed())
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.update("T1", UpdateFields(notes="  \n "))
+    assert out["outcome"] == "not_updated"
+    assert "notes cannot be blank" in out["reason"]
+    assert get.call_count == 0 and patch.call_count == 0
+
+
+async def test_update_with_only_blank_values_is_unchanged_and_never_writes() -> None:
+    blanks = [
+        UpdateFields(append_notes=""),
+        UpdateFields(due_date=" "),
+        UpdateFields(due_time=""),
+        UpdateFields(add_tags=[""]),
+        UpdateFields(remove_tags=["  "]),
+        UpdateFields(append_notes=" ", due_date="", add_tags=[" "]),
+    ]
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        patch = mock.patch("/api/tasks/T1").respond(200, json=_timed())
+        mock.get("/api/tasks/T1").respond(200, json=_timed())
+        async with TaskStoreClient(SETTINGS) as client:
+            outs = [await client.update("T1", change) for change in blanks]
+    assert [out["outcome"] for out in outs] == ["unchanged"] * len(blanks)
+    assert patch.call_count == 0
+
+
+async def test_update_still_refuses_when_nothing_at_all_was_given() -> None:
+    async with TaskStoreClient(SETTINGS) as client:
+        out = await client.update("T1", UpdateFields())
+    assert out["outcome"] == "not_updated"
+    assert "Nothing to change" in out["reason"]
+
+
+def test_given_ignores_blank_values_but_counts_real_ones() -> None:
+    assert not UpdateFields(append_notes="", due_date=" ", due_time="", add_tags=[""]).given()
+    assert UpdateFields(add_tags=["", "ae"]).given()
+    assert UpdateFields(title=" ").given()  # a blank title has its own refusal
+
+
+# ── a failed write is never resent (review fix 13) ─────────────────────
+
+
+async def test_update_does_not_resend_after_a_5xx_and_reconciles_a_landed_write() -> None:
+    after = _timed(title="Check the scan")
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[
+                httpx.Response(200, json=_timed()),
+                httpx.Response(200, json=after),
+                httpx.Response(200, json=after),
+            ]
+        )
+        patch = mock.patch("/api/tasks/T1").respond(502, text="bad gateway")
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.update("T1", UpdateFields(title="Check the scan"))
+    assert patch.call_count == 1
+    assert out["outcome"] == "updated"
+    assert out["title_after"] == "Check the scan"
+
+
+async def test_update_says_unknown_when_the_reread_does_not_match() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").respond(200, json=_timed())
+        patch = mock.patch("/api/tasks/T1").mock(side_effect=httpx.ReadTimeout("slow"))
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.update("T1", UpdateFields(title="Check the scan"))
+    assert patch.call_count == 1
+    assert out["outcome"] == "unknown"
+    assert out["reason"] == (
+        "Could not confirm whether the change was saved. Check the task before trying again."
+    )
+
+
+async def test_complete_says_unknown_when_the_reread_fails_and_never_resends() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[
+                httpx.Response(200, json=_timed()),
+                httpx.ConnectError("down"),
+                httpx.ConnectError("down"),  # the GET retries once on a transport failure
+            ]
+        )
+        patch = mock.patch("/api/tasks/T1").respond(503, text="unavailable")
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.complete("T1")
+    assert patch.call_count == 1
+    assert out["outcome"] == "unknown"
+
+
+async def test_complete_reconciles_a_timeout_whose_write_landed() -> None:
+    done = _timed(status="done")
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").mock(
+            side_effect=[
+                httpx.Response(200, json=_timed()),
+                httpx.Response(200, json=done),
+                httpx.Response(200, json=done),
+            ]
+        )
+        patch = mock.patch("/api/tasks/T1").mock(side_effect=httpx.ReadTimeout("slow"))
+        async with TaskStoreClient(SETTINGS) as client:
+            out = await client.complete("T1")
+    assert patch.call_count == 1
+    assert out["outcome"] == "completed"
+
+
+async def test_a_4xx_rejection_is_a_definite_not_updated_and_not_completed() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks/T1").respond(200, json=_timed())
+        mock.patch("/api/tasks/T1").respond(422, json={"error": "bad status"})
+        async with TaskStoreClient(SETTINGS) as client:
+            edited = await client.update("T1", UpdateFields(title="x"))
+            done = await client.complete("T1")
+    assert edited["outcome"] == "not_updated"
+    assert done["outcome"] == "not_completed"

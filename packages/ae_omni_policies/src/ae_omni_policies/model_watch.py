@@ -24,6 +24,11 @@ it finishes the "suggestions are waiting" reminder files as a second task under 
 (:data:`FOLLOWUP_KEY_PREFIX`), so the first task, still open, does not stand in for it. Before
 this, the rerun of Fable 5.2's expired review finished with no phone task.
 
+Azure OpenAI (2026-12-02): the relay also lists the models on each Azure OpenAI resource the
+host's providers use and reports ids newer than a deployed one (``azure`` in the report). Each
+new id gets one phone reminder (:func:`remind_azure`, from :func:`sweep`), deduplicated by id.
+No review, no release notes, and no config or deployment is changed.
+
 Nothing here changes a preset. The Admin Center (Spend, New models) and every user's model picker
 read ``GET /v1/ae/model-watch``; a person applies any suggestion.
 
@@ -65,7 +70,17 @@ FAMILIES = ("opus", "sonnet", "haiku", "fable", "mythos")
 # two digits, so a date suffix (claude-opus-4-20250514) is never read as a version.
 ID_RE = re.compile(r"^claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?$")
 
+# Azure OpenAI model ids: gpt-<major>[.<minor>][-<suffix>...], every suffix part starting with
+# a letter. Azure's models list names snapshots (gpt-6.2-sol-2026-11-17, gpt-35-turbo-0613);
+# :func:`azure_base_id` strips that suffix first, and a dated id itself never parses.
+AZURE_ID_RE = re.compile(r"^gpt-(\d{1,2})(?:\.(\d{1,2}))?((?:-[a-z][a-z0-9]*)*)$")
+AZURE_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\.openai\.azure\.com$")
+# A trailing snapshot: -YYYY-MM-DD, or Azure's older four-digit -MMDD.
+AZURE_SNAPSHOT_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{4})$")
+MAX_AZURE_ID = 60
+
 MAX_PROBES = 12
+MAX_AZURE = 20
 MAX_MODELS = 200
 MAX_DETAIL = 200
 MAX_HOST = 80
@@ -81,6 +96,7 @@ STALE_REPORT = timedelta(hours=13)
 KEY_PREFIX = "Model key: "
 # Neither key contains the other plus the id, so neither task hides the other.
 FOLLOWUP_KEY_PREFIX = "Model review key: "
+AZURE_KEY_PREFIX = "Azure model key: "
 RETENTION_FALLBACK = "Retention: not stated; check before routing client data."
 
 PROBE_VALUES = ("served", "not_served", "error")
@@ -95,6 +111,30 @@ def parse_id(model_id: str) -> tuple[str, Version] | None:
     if match is None:
         return None
     return match.group(1), (int(match.group(2)), int(match.group(3) or 0))
+
+
+def azure_base_id(model_id: str) -> str:
+    """The id without its snapshot suffix.
+
+    ``gpt-6.2-sol`` for ``gpt-6.2-sol-2026-11-17``; ``gpt-35-turbo`` for ``gpt-35-turbo-0613``.
+    """
+    return AZURE_SNAPSHOT_RE.sub("", model_id)
+
+
+def parse_azure_id(model_id: str) -> tuple[str, Version] | None:
+    """``("sol", (6, 1))`` for ``gpt-6.1-sol``; ``("", (5, 0))`` for ``gpt-5``; else None.
+
+    The family is the id with ``gpt-`` and its version removed, so ``gpt-6-astra-mini`` is
+    family ``astra-mini``, never ``astra``, and ``gpt-5.1-codex-mini`` is ``codex-mini``.
+    Azure writes GPT-3.5 as ``gpt-35``: that reads as 3.5, never as major version 35.
+    """
+    match = AZURE_ID_RE.match(model_id)
+    if match is None:
+        return None
+    major, minor = int(match.group(1)), int(match.group(2) or 0)
+    if match.group(1) == "35" and match.group(2) is None:
+        major, minor = 3, 5
+    return match.group(3).lstrip("-"), (major, minor)
 
 
 def label_of(model_id: str) -> str:
@@ -139,6 +179,30 @@ class ProbePost(BaseModel):
         return self
 
 
+class AzurePost(BaseModel):
+    """One Azure OpenAI model id newer than a deployment the host runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(max_length=MAX_AZURE_ID)
+    host: str = Field(max_length=MAX_HOST)
+    supersedes: str = Field(max_length=MAX_AZURE_ID)
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, value: str) -> str:
+        if AZURE_HOST_RE.match(value) is None:
+            raise ValueError("not an Azure OpenAI resource host")
+        return value
+
+    @model_validator(mode="after")
+    def _newer(self) -> AzurePost:
+        new, old = parse_azure_id(self.id), parse_azure_id(self.supersedes)
+        if new is None or old is None or new[0] != old[0] or new[1] <= old[1]:
+            raise ValueError("id must be a newer version of the same family")
+        return self
+
+
 class ReportPost(BaseModel):
     """``POST /v1/ae/model-watch``: the relay's pass."""
 
@@ -148,6 +212,7 @@ class ReportPost(BaseModel):
     claude_code_version: str = Field(default="", max_length=40)
     scanned_at: datetime
     probes: list[ProbePost] = Field(default_factory=list, max_length=MAX_PROBES)
+    azure: list[AzurePost] = Field(default_factory=list, max_length=MAX_AZURE)
 
 
 def _clean_line(text: Any, limit: int) -> str:
@@ -158,7 +223,7 @@ def _clean_line(text: Any, limit: int) -> str:
 
 
 def _empty() -> dict[str, Any]:
-    return {"version": 1, "last_report": None, "models": {}}
+    return {"version": 1, "last_report": None, "models": {}, "azure": {}}
 
 
 class WatchStore:
@@ -180,6 +245,8 @@ class WatchStore:
             if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
                 return _empty()
             raw.setdefault("last_report", None)
+            if not isinstance(raw.get("azure"), dict):
+                raw["azure"] = {}
             return raw
 
     def write(self, state: dict[str, Any]) -> None:
@@ -298,6 +365,19 @@ def record(report: ReportPost, now: datetime, owner: str = "") -> list[str]:
                 new.append(probe.id)
                 if not entry.get("review"):
                     entry["review"] = _pending(now, owner)
+        azure = state.setdefault("azure", {})
+        for item in report.azure:
+            # Deduplicated by id: an id already kept is never reminded again.
+            if item.id in azure or len(azure) >= MAX_MODELS:
+                continue
+            azure[item.id] = {
+                "id": item.id,
+                "host": item.host,
+                "supersedes": item.supersedes,
+                "first_seen": _iso(now),
+                "task_id": None,
+                "notify": {"status": "pending", "attempts": 0, "last_error": None},
+            }
         state["last_report"] = {
             "at": _iso(now),
             "host": _clean_line(report.host, MAX_HOST),
@@ -546,52 +626,66 @@ async def notify(
     title = f"New Claude model: {label_of(model_id)}" + (" (review done)" if followup else "")
     api = client or taskstore.TaskStoreClient(taskstore.Settings.from_env())
     try:
-        listed = await api.list_tasks("open")
-        rows = (
-            (listed.data or {}).get("tasks") if listed.ok and isinstance(listed.data, dict) else []
-        )
-        for task in rows or []:
-            if (
-                isinstance(task, dict)
-                and task.get("origin_surface") == taskstore.ORIGIN_SURFACE
-                and key in str(task.get("notes") or "").splitlines()
-            ):
-                _remember_task(model_id, str(task.get("id") or ""))
-                return None
-        lookups = cost_targets._Lookups(api, cfg)
-        bucket_id, _name = await lookups.bucket(cost_targets.Outcome())
-        alarm = _iso(now + REMINDER_DELAY)
-        created = await api.create_task(
-            {
-                "title": title,
-                "notes": f"{text}\n\n{key}",
-                "kind": "task",
-                "status": "open",
-                "due_at": alarm,
-                "due_is_all_day": 0,
-                "reminder_at": alarm,
-                "floating": 1,
-                "important": 1,
-                "urgent": 0,
-                "tags": await lookups.tags(),
-                "origin_surface": taskstore.ORIGIN_SURFACE,
-                "bucket_id": bucket_id,
-            }
-        )
+        task_id, existed = await _file_task(api, cfg, model_id, key, title, text, now)
     finally:
         if client is None:
             await api.aclose()
+    _remember_task(model_id, task_id)
+    return None if existed else task_id
+
+
+async def _file_task(
+    api: taskstore.TaskStoreClient,
+    cfg: cost_targets.Config,
+    label: str,
+    key: str,
+    title: str,
+    text: str,
+    now: datetime,
+) -> tuple[str, bool]:
+    """``(task id, already open)``: the open task whose notes carry *key*, or a new one.
+
+    :raises RuntimeError: When the task store files nothing.
+    """
+    listed = await api.list_tasks("open")
+    rows = (listed.data or {}).get("tasks") if listed.ok and isinstance(listed.data, dict) else []
+    for task in rows or []:
+        if (
+            isinstance(task, dict)
+            and task.get("origin_surface") == taskstore.ORIGIN_SURFACE
+            and key in str(task.get("notes") or "").splitlines()
+        ):
+            return str(task.get("id") or ""), True
+    lookups = cost_targets._Lookups(api, cfg)
+    bucket_id, _name = await lookups.bucket(cost_targets.Outcome())
+    alarm = _iso(now + REMINDER_DELAY)
+    created = await api.create_task(
+        {
+            "title": title,
+            "notes": f"{text}\n\n{key}",
+            "kind": "task",
+            "status": "open",
+            "due_at": alarm,
+            "due_is_all_day": 0,
+            "reminder_at": alarm,
+            "floating": 1,
+            "important": 1,
+            "urgent": 0,
+            "tags": await lookups.tags(),
+            "origin_surface": taskstore.ORIGIN_SURFACE,
+            "bucket_id": bucket_id,
+        }
+    )
     task = created.data if created.ok and isinstance(created.data, dict) else {}
     task_id = task.get("id")
     if not isinstance(task_id, str) or not task_id:
         _logger.warning(
-            "model watch: could not file the reminder for %s (%s)", model_id, created.error
+            "model watch: could not file the reminder for %s (%s)", label, created.error
         )
         raise RuntimeError(
             f"the task store refused the reminder: {created.error or created.status}"
         )
-    _remember_task(model_id, task_id)
-    return task_id
+    return task_id, False
 
 
 def _remember_task(model_id: str, task_id: str) -> None:
@@ -952,6 +1046,107 @@ async def sweep(
     if due:
         await handle_new(due, run_review, now, owner=owner, transport=transport)
     await retry_reminders(now)
+    await remind_azure(now)
+
+
+# Azure OpenAI (2026-12-02)
+
+
+def azure_text(entry: Mapping[str, Any]) -> str:
+    return (
+        f"Azure: {entry.get('id')} is now listed on {entry.get('host')} "
+        f"(you run {entry.get('supersedes')}). Check quota, then redeploy."
+    )
+
+
+def _set_azure(model_id: str, change: Callable[[dict[str, Any]], None]) -> None:
+    def apply(state: dict[str, Any]) -> None:
+        entry = state.setdefault("azure", {}).get(model_id)
+        if isinstance(entry, dict):
+            change(entry)
+
+    store().update(apply)
+
+
+async def remind_azure(
+    now: datetime, *, client: taskstore.TaskStoreClient | None = None
+) -> list[str]:
+    """File one reminder per pending Azure id (about five attempts each); the ids filed.
+
+    The task's notes carry ``Azure model key: <id>``, so a restart that lost the stored task id
+    finds the open task and files nothing. Never raises.
+    """
+    filed: list[str] = []
+    try:
+        rows = list((store().read().get("azure") or {}).items())
+    except Exception:  # noqa: BLE001 (the sweep that calls this must finish)
+        _logger.warning("model watch: could not read the Azure entries", exc_info=True)
+        return filed
+    for model_id, entry in rows:
+        busy = f"azure:{model_id}"
+        try:
+            slot = entry.get("notify") if isinstance(entry, dict) else None
+            if (
+                not isinstance(slot, dict)
+                or slot.get("status") != "pending"
+                or int(slot.get("attempts") or 0) >= MAX_NOTIFY_ATTEMPTS
+                or busy in _delivering
+            ):
+                continue
+            _delivering.add(busy)
+            try:
+                if await _remind_azure_once(model_id, entry, now, client):
+                    filed.append(model_id)
+            finally:
+                _delivering.discard(busy)
+        except Exception:  # noqa: BLE001 (one bad entry must not stop the others)
+            _logger.warning("model watch: Azure reminder for %s failed", model_id, exc_info=True)
+    return filed
+
+
+async def _remind_azure_once(
+    model_id: str,
+    entry: Mapping[str, Any],
+    now: datetime,
+    client: taskstore.TaskStoreClient | None,
+) -> bool:
+    cfg = cost_targets.config()
+    if not cfg.on:
+        reason = _clean_line(cfg.off_reason or "no task store configured", 160)
+        _set_azure(model_id, lambda e: e["notify"].update(status="skipped", last_error=reason))
+        return False
+    api = client or taskstore.TaskStoreClient(taskstore.Settings.from_env())
+    try:
+        task_id, _existed = await _file_task(
+            api,
+            cfg,
+            model_id,
+            f"{AZURE_KEY_PREFIX}{model_id}",
+            f"New Azure model: {model_id}",
+            azure_text(entry),
+            now,
+        )
+    except Exception as exc:  # noqa: BLE001 (a task store outage must not fail the report)
+        _logger.warning("model watch: Azure reminder for %s failed", model_id, exc_info=True)
+        error = _clean_line(f"{type(exc).__name__}: {exc}", 160)
+
+        def failed(entry: dict[str, Any]) -> None:
+            slot = entry["notify"]
+            slot["attempts"] = int(slot.get("attempts") or 0) + 1
+            slot["last_error"] = error
+
+        _set_azure(model_id, failed)
+        return False
+    finally:
+        if client is None:
+            await api.aclose()
+
+    def sent(entry: dict[str, Any]) -> None:
+        entry["task_id"] = task_id
+        entry["notify"].update(status="sent", last_error=None)
+
+    _set_azure(model_id, sent)
+    return True
 
 
 _background: set[asyncio.Task[None]] = set()

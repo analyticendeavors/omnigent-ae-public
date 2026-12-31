@@ -1,0 +1,677 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:20:20 -0800
+Subject: [PATCH] [ae-patch] List a host's connectors in Settings, AI accounts
+
+---
+ web/src/hooks/useAeClaudeConnectors.test.tsx  |  56 ++++
+ web/src/hooks/useAeClaudeConnectors.ts        |  49 ++++
+ .../settings/AeClaudeConnectorsCard.test.tsx  | 224 +++++++++++++++
+ .../pages/settings/AeClaudeConnectorsCard.tsx | 257 ++++++++++++++++++
+ .../SettingsAiAccountsSection.test.tsx        |  13 +
+ .../pages/settings/SettingsHarnessAccount.tsx |   2 +
+ 6 files changed, 601 insertions(+)
+ create mode 100644 web/src/hooks/useAeClaudeConnectors.test.tsx
+ create mode 100644 web/src/hooks/useAeClaudeConnectors.ts
+ create mode 100644 web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+ create mode 100644 web/src/pages/settings/AeClaudeConnectorsCard.tsx
+
+diff --git a/web/src/hooks/useAeClaudeConnectors.test.tsx b/web/src/hooks/useAeClaudeConnectors.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba1f2a657bc69cf22234f84c74ef1992eec7172b
+--- /dev/null
++++ b/web/src/hooks/useAeClaudeConnectors.test.tsx
+@@ -0,0 +1,56 @@
++import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import type { ReactNode } from "react";
++import { afterEach, expect, it, vi } from "vitest";
++import { authenticatedFetch } from "@/lib/identity";
++import { useAeClaudeConnectors } from "./useAeClaudeConnectors";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++afterEach(() => {
++  cleanup();
++  vi.clearAllMocks();
++});
++
++function mount(enabled: boolean) {
++  const client = new QueryClient();
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={client}>{children}</QueryClientProvider>
++  );
++  return renderHook(({ on }) => useAeClaudeConnectors("host id", { enabled: on }), {
++    wrapper,
++    initialProps: { on: enabled },
++  });
++}
++
++const urls = () => vi.mocked(authenticatedFetch).mock.calls.map((call) => call[0]);
++
++it("asks nothing while told not to, not even on refresh", () => {
++  const { result } = mount(false);
++  act(() => result.current.refresh());
++  expect(authenticatedFetch).not.toHaveBeenCalled();
++});
++
++it("reads once, keeps the answer, and skips the host's cache only on refresh", async () => {
++  vi.mocked(authenticatedFetch).mockImplementation(async () => Response.json({ state: "ok" }));
++  const { result, rerender } = mount(true);
++  await waitFor(() => expect(result.current.data?.state).toBe("ok"));
++  rerender({ on: false });
++  rerender({ on: true });
++  expect(urls()).toEqual(["/v1/hosts/host%20id/claude-connectors"]);
++  act(() => result.current.refresh());
++  await waitFor(() => expect(urls()).toHaveLength(2));
++  await waitFor(() => expect(result.current.isFetching).toBe(false));
++  await act(async () => void (await result.current.refetch()));
++  expect(urls().slice(1)).toEqual([
++    "/v1/hosts/host%20id/claude-connectors?refresh=true",
++    "/v1/hosts/host%20id/claude-connectors",
++  ]);
++});
++
++it("reports the status of a failed read and does not retry", async () => {
++  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 504 }));
++  const { result } = mount(true);
++  await waitFor(() => expect(result.current.isError).toBe(true));
++  expect(result.current.error).toMatchObject({ status: 504 });
++  expect(authenticatedFetch).toHaveBeenCalledTimes(1);
++});
+diff --git a/web/src/hooks/useAeClaudeConnectors.ts b/web/src/hooks/useAeClaudeConnectors.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..325dfba72c46b67a95465666f5a6c3695d77c7aa
+--- /dev/null
++++ b/web/src/hooks/useAeClaudeConnectors.ts
+@@ -0,0 +1,49 @@
++import { useRef } from "react";
++import { useQuery } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++import { ApiError } from "@/lib/sessionsApi";
++
++export interface AeClaudeConnector {
++  name: string;
++  source: "claude_account" | "this_machine";
++  status: "connected" | "needs_sign_in" | "failed";
++}
++
++export interface AeClaudeConnectors {
++  account: { label: string; kind: "cli_login" | "token" };
++  state: "ok" | "not_signed_in" | "account_unavailable";
++  checked_at: string;
++  account_connectors_readable: boolean;
++  connectors: AeClaudeConnector[];
++  truncated: boolean;
++}
++
++/** The connectors Claude chats on one host can reach. A read starts Claude there. */
++export function useAeClaudeConnectors(hostId: string, { enabled }: { enabled: boolean }) {
++  // Set by refresh() and spent by the next read: only that one skips the host's cache.
++  const force = useRef(false);
++  const query = useQuery({
++    queryKey: ["ae-claude-connectors", hostId],
++    queryFn: async ({ signal }): Promise<AeClaudeConnectors> => {
++      const suffix = force.current ? "?refresh=true" : "";
++      force.current = false;
++      const response = await authenticatedFetch(
++        `/v1/hosts/${encodeURIComponent(hostId)}/claude-connectors${suffix}`,
++        { signal },
++      );
++      if (!response.ok)
++        throw new ApiError(`${response.status} ${response.statusText}`, response.status, null);
++      return (await response.json()) as AeClaudeConnectors;
++    },
++    enabled,
++    staleTime: 5 * 60_000,
++    retry: false,
++    refetchOnWindowFocus: false,
++  });
++  const refresh = () => {
++    if (!enabled || query.isFetching) return;
++    force.current = true;
++    void query.refetch();
++  };
++  return { ...query, refresh };
++}
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dff250b77583c12e4782598c117c43ce96ffd47
+--- /dev/null
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+@@ -0,0 +1,224 @@
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { AeClaudeConnector, AeClaudeConnectors } from "@/hooks/useAeClaudeConnectors";
++import type { Host } from "@/hooks/useHosts";
++import { CLAUDE_AI_CONNECTORS_URL } from "@/lib/aeClaudeConnectors";
++import { authenticatedFetch } from "@/lib/identity";
++import { AeClaudeConnectorsCard } from "./AeClaudeConnectorsCard";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++const HOST = {
++  host_id: "one",
++  name: "Laptop",
++  status: "online",
++  configured_harnesses: { "claude-native": true },
++} as unknown as Host;
++
++const row = (
++  name: string,
++  status: AeClaudeConnector["status"] = "connected",
++  source: AeClaudeConnector["source"] = "this_machine",
++): AeClaudeConnector => ({ name, status, source });
++
++function answer(over: Partial<AeClaudeConnectors> = {}): AeClaudeConnectors {
++  return {
++    account: { label: "Example account", kind: "cli_login" },
++    state: "ok",
++    checked_at: new Date(Date.now() - 2 * 60_000 - 1_000).toISOString(),
++    account_connectors_readable: true,
++    connectors: [],
++    truncated: false,
++    ...over,
++  };
++}
++
++const reply = (over: Partial<AeClaudeConnectors> = {}) =>
++  vi.mocked(authenticatedFetch).mockImplementation(async () => Response.json(answer(over)));
++const fail = (status: number) =>
++  vi.mocked(authenticatedFetch).mockImplementation(async () => new Response(null, { status }));
++
++function mount(host: Host = HOST) {
++  return render(
++    <QueryClientProvider client={new QueryClient()}>
++      <AeClaudeConnectorsCard host={host} />
++    </QueryClientProvider>,
++  );
++}
++
++const names = () => screen.getAllByRole("rowheader").map((cell) => cell.textContent);
++const refreshButton = () => screen.queryByRole("button", { name: "Refresh connector list" });
++
++describe("connectors card", () => {
++  // A block body: a returned mock would be run as the test's teardown.
++  beforeEach(() => {
++    vi.mocked(authenticatedFetch).mockReset();
++  });
++  afterEach(cleanup);
++
++  it.each([
++    [{ status: "offline" }, "Reconnect Laptop to check connectors."],
++    [
++      { configured_harnesses: { "claude-native": "binary-missing" } },
++      "Install Claude Code on Laptop first.",
++    ],
++    [{ configured_harnesses: { "claude-native": false } }, "Install Claude Code on Laptop first."],
++  ])("sends no request for %o", (over, text) => {
++    mount({ ...HOST, ...over } as unknown as Host);
++    expect(screen.getByRole("status").textContent).toBe(text);
++    expect(refreshButton()).toBeNull();
++    expect(screen.queryByRole("table")).toBeNull();
++    expect(authenticatedFetch).not.toHaveBeenCalled();
++  });
++
++  it("says it is checking until the first answer arrives", () => {
++    vi.mocked(authenticatedFetch).mockReturnValue(new Promise(() => {}));
++    mount();
++    expect(screen.getByRole("status").textContent).toBe("Checking connectors…");
++  });
++
++  it.each([
++    [501, "Update OmniGent on Laptop to list connectors.", false],
++    [502, "Claude did not answer in time.", true],
++    [504, "Claude did not answer in time.", true],
++    [500, "Could not check connectors.", true],
++  ])("explains a %i answer", async (status, text, canRefresh) => {
++    fail(status);
++    mount();
++    await screen.findByText(text);
++    expect(!!refreshButton()).toBe(canRefresh);
++  });
++
++  it.each([403, 404])("hides the card on a %i", async (status) => {
++    fail(status);
++    const { container } = mount();
++    await waitFor(() => expect(container.textContent).toBe(""));
++  });
++
++  it.each([
++    ["not_signed_in", "Claude is not signed in on Laptop."],
++    [
++      "account_unavailable",
++      "The Claude account chosen for Laptop could not be used. Check it in the Claude Code card above.",
++    ],
++  ] as const)("explains %s", async (state, text) => {
++    reply({ state });
++    mount();
++    await screen.findByText(text);
++    expect(refreshButton()).not.toBeNull();
++    expect(screen.queryByText(/ connected/)).toBeNull();
++  });
++
++  it("keeps the rows it has when account connectors could not be read", async () => {
++    reply({ account_connectors_readable: false, connectors: [row("example-server")] });
++    mount();
++    await screen.findByText("Claude account connectors could not be read for this account.");
++    expect(names()).toEqual(["example-server"]);
++    expect(screen.queryByRole("button", { name: "Show all" })).toBeNull();
++  });
++
++  it("says when the list was cut short", async () => {
++    reply({ truncated: true, connectors: [row("example-server")] });
++    mount();
++    await screen.findByText("Showing the first 200.");
++    expect(names()).toEqual(["example-server"]);
++  });
++
++  it("offers Sign in only for a Claude account connector that needs it", async () => {
++    reply({
++      connectors: [
++        row("claude.ai example", "needs_sign_in", "claude_account"),
++        row("claude.ai failed", "failed", "claude_account"),
++        row("claude.ai fine", "connected", "claude_account"),
++        row("example-server", "needs_sign_in", "this_machine"),
++      ],
++    });
++    mount();
++    const link = await screen.findByRole("link", {
++      name: "Sign in to claude.ai example, opens in your browser",
++    });
++    expect(screen.getAllByRole("link")).toHaveLength(1);
++    expect(link.getAttribute("href")).toBe(CLAUDE_AI_CONNECTORS_URL);
++    expect(link.getAttribute("target")).toBe("_blank");
++    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
++    expect(screen.getByText("2 need sign-in")).toBeTruthy();
++    expect(screen.getByText("1 connected, checked 2 min ago")).toBeTruthy();
++    expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual([
++      "Connector",
++      "Comes from",
++      "Status",
++    ]);
++  });
++
++  it.each([
++    [1, "1 needs sign-in"],
++    [3, "3 need sign-in"],
++  ])("agrees in number for %i", async (count, text) => {
++    reply({
++      connectors: Array.from({ length: count }, (_, i) => row(`example-${i}`, "needs_sign_in")),
++    });
++    mount();
++    await screen.findByText(text);
++  });
++
++  it("orders by what needs attention, shows five, and unfolds the rest", async () => {
++    reply({
++      connectors: [
++        ...["g", "Delta", "b", "f", "e", "c"].map((name) => row(name)),
++        row("zulu", "failed"),
++        row("yankee", "needs_sign_in"),
++      ],
++    });
++    mount();
++    const more = await screen.findByRole("button", { name: "Show 3 more" });
++    expect(names()).toEqual(["yankee", "zulu", "b", "c", "Delta"]);
++    expect(more.getAttribute("aria-expanded")).toBe("false");
++    fireEvent.click(more);
++    expect(names()).toEqual(["yankee", "zulu", "b", "c", "Delta", "e", "f", "g"]);
++    expect(screen.getByRole("button", { name: "Show fewer" }).getAttribute("aria-expanded")).toBe(
++      "true",
++    );
++  });
++
++  it("shows every row that needs attention, even past five", async () => {
++    reply({
++      connectors: [
++        ...Array.from({ length: 6 }, (_, i) => row(`broken-${i}`, "failed")),
++        row("example-server"),
++      ],
++    });
++    mount();
++    await screen.findByRole("button", { name: "Show 1 more" });
++    expect(names()).toHaveLength(6);
++  });
++
++  it("folds to one line when everything is connected", async () => {
++    reply({ connectors: ["a", "b", "c", "d", "e", "f"].map((name) => row(name)) });
++    mount();
++    const showAll = await screen.findByRole("button", { name: "Show all" });
++    expect(screen.getByText("6 connected, checked 2 min ago")).toBeTruthy();
++    expect(screen.queryByRole("table")).toBeNull();
++    expect(screen.queryByText(/Services Claude chats/)).toBeNull();
++    expect(refreshButton()).not.toBeNull();
++    fireEvent.click(showAll);
++    expect(names()).toHaveLength(6);
++    const less = screen.getByRole("button", { name: "Show less" });
++    expect(less.getAttribute("aria-expanded")).toBe("true");
++    fireEvent.click(less);
++    expect(screen.queryByRole("table")).toBeNull();
++  });
++
++  it("asks for a fresh read from the refresh button and keeps rows if it fails", async () => {
++    reply({ connectors: [row("example-server")] });
++    mount();
++    await screen.findByRole("button", { name: "Show all" });
++    fail(504);
++    fireEvent.click(refreshButton()!);
++    await screen.findByText("Claude did not answer in time.");
++    expect(within(screen.getByRole("table")).getByText("example-server")).toBeTruthy();
++    expect(vi.mocked(authenticatedFetch).mock.calls[1][0]).toBe(
++      "/v1/hosts/one/claude-connectors?refresh=true",
++    );
++  });
++});
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..064d2bf06d782e735493e02e83b4f48972319adb
+--- /dev/null
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+@@ -0,0 +1,257 @@
++import { useEffect, useState, type ReactNode } from "react";
++import { ArrowUpRightIcon, RefreshCwIcon } from "lucide-react";
++import { Button } from "@/components/ui/button";
++import { useAeClaudeConnectors, type AeClaudeConnector } from "@/hooks/useAeClaudeConnectors";
++import type { Host } from "@/hooks/useHosts";
++import { CLAUDE_AI_CONNECTORS_URL } from "@/lib/aeClaudeConnectors";
++import { harnessReadinessOnHost } from "@/lib/harnessSetup";
++import { relativeTime } from "@/lib/relativeTime";
++import { ApiError } from "@/lib/sessionsApi";
++import { cn } from "@/lib/utils";
++
++/** Rows the card shows before "Show N more", unless more than this need attention. */
++const FIRST_ROWS = 5;
++const AMBER = "text-amber-700 dark:text-amber-400";
++const STATUS: Record<
++  AeClaudeConnector["status"],
++  { rank: number; word: string; dot: string; text: string | undefined }
++> = {
++  needs_sign_in: { rank: 0, word: "needs sign-in", dot: "bg-amber-500", text: AMBER },
++  failed: { rank: 1, word: "failed", dot: "bg-destructive", text: "text-destructive" },
++  connected: { rank: 2, word: "connected", dot: "bg-green-500", text: undefined },
++};
++
++function checkedAgo(checkedAt: string, now: number): string {
++  const then = Date.parse(checkedAt);
++  const age = relativeTime(then, now);
++  if (!age) return "";
++  if (age === "now") return "checked just now";
++  // relativeTime says "2m"; the card spells minutes out.
++  return /^\d+m$/.test(age) ? `checked ${age.slice(0, -1)} min ago` : `checked ${age} ago`;
++}
++
++/** The time, moved on often enough that "checked N min ago" stays true. */
++function useNow(): number {
++  const [now, setNow] = useState(() => Date.now());
++  useEffect(() => {
++    const timer = setInterval(() => setNow(Date.now()), 30_000);
++    return () => clearInterval(timer);
++  }, []);
++  return now;
++}
++
++/** Read-only: every connector Claude chats on this host can reach, with no chat open. */
++export function AeClaudeConnectorsCard({ host }: { host: Host }) {
++  const online = host.status === "online";
++  const reason = harnessReadinessOnHost("claude-native", host).reason;
++  const installed = reason !== "binary-missing" && reason !== "unconfigured";
++  const ask = online && installed;
++  const { data, error, isFetching, dataUpdatedAt, refresh } = useAeClaudeConnectors(host.host_id, {
++    enabled: ask,
++  });
++  const [expanded, setExpanded] = useState(false);
++  const tick = useNow();
++
++  const status = error instanceof ApiError ? error.status : undefined;
++  if (ask && (status === 403 || status === 404)) return null;
++
++  // An answer from before the host went away says nothing about it now.
++  const answer = ask && status !== 501 ? data : undefined;
++  const listed = answer?.state === "ok" ? answer : undefined;
++  const rows = [...(listed?.connectors ?? [])].sort(
++    (a, b) => STATUS[a.status].rank - STATUS[b.status].rank || a.name.localeCompare(b.name),
++  );
++  const connected = rows.filter((row) => row.status === "connected").length;
++  const needSignIn = rows.filter((row) => row.status === "needs_sign_in").length;
++  const attention = rows.length - connected;
++  // Folds only when there is nothing else to say.
++  const foldable =
++    !!listed &&
++    !error &&
++    rows.length > 0 &&
++    attention === 0 &&
++    listed.account_connectors_readable &&
++    !listed.truncated;
++  const folded = foldable && !expanded;
++  const firstCount = Math.max(attention, FIRST_ROWS);
++  const shown = expanded ? rows : rows.slice(0, firstCount);
++  // The newer of the two clocks, so a fresh answer never reads as older than it is.
++  const ago = answer ? checkedAgo(answer.checked_at, Math.max(tick, dataUpdatedAt)) : "";
++
++  let message: string | null = null;
++  if (!online) message = `Reconnect ${host.name} to check connectors.`;
++  else if (!installed) message = `Install Claude Code on ${host.name} first.`;
++  else if (isFetching && !answer) message = "Checking connectors…";
++  else if (status === 501) message = `Update OmniGent on ${host.name} to list connectors.`;
++  else if (status === 502 || status === 504) message = "Claude did not answer in time.";
++  else if (error) message = "Could not check connectors.";
++  else if (answer?.state === "not_signed_in") message = `Claude is not signed in on ${host.name}.`;
++  else if (answer?.state === "account_unavailable")
++    message = `The Claude account chosen for ${host.name} could not be used. Check it in the Claude Code card above.`;
++  else if (listed && rows.length === 0) message = "No connectors found.";
++
++  return (
++    <div className="space-y-3 rounded-md border p-4" data-testid="ae-claude-connectors">
++      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
++        <h3 className="mr-auto min-w-0 text-[13px] font-medium break-words">
++          Connectors on {host.name}
++        </h3>
++        {needSignIn > 0 && (
++          <span className={cn("text-xs", AMBER)}>
++            {needSignIn} {needSignIn === 1 ? "needs" : "need"} sign-in
++          </span>
++        )}
++        {listed && rows.length > 0 && (
++          <span className="text-xs text-muted-foreground">
++            {connected} connected{ago && `, ${ago}`}
++          </span>
++        )}
++        {folded && (
++          <ToggleButton expanded={false} onClick={() => setExpanded(true)}>
++            Show all
++          </ToggleButton>
++        )}
++        {foldable && expanded && (
++          <ToggleButton expanded onClick={() => setExpanded(false)}>
++            Show less
++          </ToggleButton>
++        )}
++        {ask && status !== 501 && (
++          <Button
++            variant="ghost"
++            size="icon-sm"
++            className="text-muted-foreground pointer-coarse:size-9"
++            aria-label="Refresh connector list"
++            // aria-disabled, not disabled: the button keeps focus while the read runs.
++            aria-disabled={isFetching}
++            onClick={refresh}
++          >
++            <RefreshCwIcon className={cn(isFetching && "animate-spin")} />
++          </Button>
++        )}
++      </div>
++      {!folded && (
++        <>
++          <p className="text-xs text-muted-foreground">
++            Services Claude chats on this machine can reach. A claude.ai connector signs in on
++            claude.ai; a server installed on the machine uses its own stored key.
++          </p>
++          {message && (
++            <p role="status" className="text-sm text-muted-foreground">
++              {message}
++            </p>
++          )}
++          {shown.length > 0 && <ConnectorTable rows={shown} />}
++          {!foldable && rows.length > firstCount && (
++            <ToggleButton expanded={expanded} onClick={() => setExpanded(!expanded)}>
++              {expanded ? "Show fewer" : `Show ${rows.length - firstCount} more`}
++            </ToggleButton>
++          )}
++          {listed?.truncated && (
++            <p className="text-xs text-muted-foreground">Showing the first 200.</p>
++          )}
++          {listed && !listed.account_connectors_readable && (
++            <p className="text-xs text-muted-foreground">
++              Claude account connectors could not be read for this account.
++            </p>
++          )}
++        </>
++      )}
++    </div>
++  );
++}
++
++function ToggleButton({
++  expanded,
++  onClick,
++  children,
++}: {
++  expanded: boolean;
++  onClick: () => void;
++  children: ReactNode;
++}) {
++  return (
++    <button
++      type="button"
++      aria-expanded={expanded}
++      onClick={onClick}
++      className="cursor-pointer rounded-sm text-xs text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-9"
++    >
++      {children}
++    </button>
++  );
++}
++
++function ConnectorTable({ rows }: { rows: AeClaudeConnector[] }) {
++  const head = "py-1 pr-2 text-left text-[11px] font-medium tracking-wide uppercase sm:pr-3";
++  const cell = "py-1.5 pr-2 align-middle sm:pr-3";
++  return (
++    <div className="overflow-x-auto">
++      <table className="w-full border-collapse text-xs">
++        <thead className="text-muted-foreground">
++          <tr className="border-b">
++            <th scope="col" className={head}>
++              Connector
++            </th>
++            <th scope="col" className={head}>
++              Comes from
++            </th>
++            <th scope="col" className={head}>
++              Status
++            </th>
++            {/* The link's column has no visible heading. */}
++            <td />
++          </tr>
++        </thead>
++        <tbody>
++          {rows.map((row) => (
++            <tr key={`${row.source}:${row.name}`} className="border-b last:border-b-0">
++              <th scope="row" className={cn(cell, "text-left font-normal")}>
++                <span className="flex items-center gap-2">
++                  <span
++                    aria-hidden="true"
++                    className={cn("size-2 shrink-0 rounded-full", STATUS[row.status].dot)}
++                  />
++                  <span className="min-w-0 wrap-anywhere">{row.name}</span>
++                </span>
++              </th>
++              <td className={cn(cell, "text-muted-foreground")}>
++                {row.source === "claude_account" ? "Claude account" : "This machine"}
++              </td>
++              <td className={cn(cell, STATUS[row.status].text ?? "text-muted-foreground")}>
++                {STATUS[row.status].word}
++              </td>
++              <td className="py-1 text-right align-middle">
++                {row.source === "claude_account" && row.status === "needs_sign_in" && (
++                  <SignInLink name={row.name} />
++                )}
++              </td>
++            </tr>
++          ))}
++        </tbody>
++      </table>
++    </div>
++  );
++}
++
++// The side panel's link, drawn again here: sharing it would rewrite far more of that file.
++function SignInLink({ name }: { name: string }) {
++  return (
++    <a
++      href={CLAUDE_AI_CONNECTORS_URL}
++      target="_blank"
++      rel="noopener noreferrer"
++      aria-label={`Sign in to ${name}, opens in your browser`}
++      className={cn(
++        "inline-flex h-5 items-center gap-1 rounded-md border px-2 text-xs font-semibold whitespace-nowrap pointer-coarse:h-9",
++        "border-amber-600/50 bg-amber-500/10 dark:border-amber-400/50 dark:bg-amber-400/10",
++        "hover:bg-amber-500/20 hover:text-amber-800 dark:hover:bg-amber-400/20 dark:hover:text-amber-300",
++        "outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
++        AMBER,
++      )}
++    >
++      Sign in
++      <ArrowUpRightIcon aria-hidden="true" className="size-3" />
++    </a>
++  );
++}
+diff --git a/web/src/pages/settings/SettingsAiAccountsSection.test.tsx b/web/src/pages/settings/SettingsAiAccountsSection.test.tsx
+index a3553be87dd59d37e5d13360b25c4b0daa8be93a..5f0569d72fccd7f2084c9e0c5f70dba36a0dcea4 100644
+--- a/web/src/pages/settings/SettingsAiAccountsSection.test.tsx
++++ b/web/src/pages/settings/SettingsAiAccountsSection.test.tsx
+@@ -53,6 +53,11 @@ vi.mock("@/lib/agentLabels", () => ({
+ vi.mock("@/shell/ClaudeAccounts", () => ({
+   ClaudeAccounts: ({ host }: { host: { name: string } }) => <div>Accounts on {host.name}</div>,
+ }));
++vi.mock("./AeClaudeConnectorsCard", () => ({
++  AeClaudeConnectorsCard: ({ host }: { host: { name: string } }) => (
++    <div>Connectors on {host.name}</div>
++  ),
++}));
+ vi.mock("@/shell/HarnessCredentialForm", () => ({
+   HarnessCredentialForm: ({ command }: { command: string }) => (
+     <div>
+@@ -154,4 +159,12 @@ describe("AI account settings", () => {
+     expect(state.models.mock.lastCall?.slice(1)).toEqual(["pi-native", false]);
+     expect(screen.queryByText("codex login")).toBeNull();
+   });
++  it("mounts the connectors card for Claude only, even where writes are disabled", () => {
++    state.enabled = false;
++    render(<SettingsAiAccountsSection />);
++    expect(screen.getByText("Connectors on Laptop")).toBeTruthy();
++    expect(screen.queryByText("Accounts on Laptop")).toBeNull();
++    fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "codex-native" } });
++    expect(screen.queryByText("Connectors on Laptop")).toBeNull();
++  });
+ });
+diff --git a/web/src/pages/settings/SettingsHarnessAccount.tsx b/web/src/pages/settings/SettingsHarnessAccount.tsx
+index 3402ba823c3931bea5d87d70dfa98081f47053e4..58b32db7de1e6502ae178ae2ed8d8a971e8a8b86 100644
+--- a/web/src/pages/settings/SettingsHarnessAccount.tsx
++++ b/web/src/pages/settings/SettingsHarnessAccount.tsx
+@@ -9,6 +9,7 @@ import { HarnessSetupDialog } from "@/shell/HarnessSetupDialog";
+ import { ClaudeAccounts } from "@/shell/ClaudeAccounts";
+ import { Button } from "@/components/ui/button";
+ import { SettingsHarnessDefaults } from "./SettingsHarnessDefaults";
++import { AeClaudeConnectorsCard } from "./AeClaudeConnectorsCard";
+ 
+ export function SettingsHarnessAccount({
+   host,
+@@ -73,6 +74,7 @@ export function SettingsHarnessAccount({
+           </>
+         )}
+       </div>
++      {harness === "claude-native" && <AeClaudeConnectorsCard key={host.host_id} host={host} />}
+       <SettingsHarnessDefaults key={`${host.host_id}:${harness}`} host={host} harness={harness} />
+     </div>
+   );

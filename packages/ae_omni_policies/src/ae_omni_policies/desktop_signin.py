@@ -30,8 +30,10 @@ Recorded only when all hold: the matched route is upstream's ``native_token`` fu
 from ``scope["endpoint"]`` once routing has run; when a configured base path made upstream copy
 the scope, only the exact path base path + ``/auth/native-token``; never a path suffix); the
 method is POST; the status is 200; the request body is ``application/x-www-form-urlencoded``,
-under 16 KiB, with exactly one ``redirect_uri`` and that one an RFC 8252 loopback address (the
-iOS private-use redirect is not recorded). The request body is only watched as the route reads it.
+under 16 KiB, with exactly one ``redirect_uri`` and that one an RFC 8252 loopback address or
+exactly the iPhone app's private-use redirect (:data:`IOS_REDIRECT`, added 2026-12-08: the app
+signs in through this same native flow, and without a record its token has no browser proof and
+the gate refused it). The request body is only watched as the route reads it.
 
 The store is ``/data/ae-desktop-signins.json`` (``AE_DESKTOP_SIGNINS_FILE`` moves it; empty
 means memory only, as does a missing ``/data``), mode 0600, written by temp file and
@@ -335,6 +337,17 @@ async def allows(secret: str | bytes, token: str, claims: Mapping[str, Any]) -> 
 # ── middleware ───────────────────────────────────────────────────────────────────────────────
 
 
+# The iPhone app's native sign-in redirect. A local literal, not upstream's
+# NATIVE_APP_REDIRECT_URIS: a member upstream adds later (another app's redirect) must not become
+# trusted for the admin gate without an AE review. Exact string match only.
+IOS_REDIRECT = "ai.omnigent.ios:/oauth/callback"
+
+
+def is_native_app_redirect(raw: str) -> bool:
+    """A loopback redirect (the desktop app) or exactly the iPhone app's redirect."""
+    return raw == IOS_REDIRECT or is_loopback_redirect(raw)
+
+
 def is_loopback_redirect(raw: str) -> bool:
     """RFC 8252 loopback redirect, as upstream accepts it: ``http://127.0.0.1:<port>/...`` or
     ``http://[::1]:<port>/...`` with an explicit port, no userinfo, query or fragment."""
@@ -380,7 +393,7 @@ def _is_native_token_endpoint(scope: Scope, base_path: str = "") -> bool:
 
 
 def request_is_loopback_sign_in(headers: Headers, body: bytes | None) -> bool:
-    """Form body, under the cap, exactly one ``redirect_uri``, and a loopback one."""
+    """Form body, under the cap, exactly one ``redirect_uri``, a loopback one or the iPhone's."""
     if body is None or len(body) > MAX_BODY_BYTES:
         return False
     if headers.get("content-type", "").split(";", 1)[0].strip().lower() != _FORM_TYPE:
@@ -390,7 +403,7 @@ def request_is_loopback_sign_in(headers: Headers, body: bytes | None) -> bool:
     except (UnicodeDecodeError, ValueError):
         return False
     uris = [v for k, v in pairs if k == "redirect_uri"]
-    return len(uris) == 1 and is_loopback_redirect(uris[0])
+    return len(uris) == 1 and is_native_app_redirect(uris[0])
 
 
 def record_sign_in(
@@ -468,8 +481,8 @@ def _log_unrecorded_once() -> None:
         _unrecorded_logged = True
         _logger.warning(
             "ae desktop sign-in: a 200 from a path ending in /auth/native-token was not "
-            "recorded (not the matched route, not a loopback form, or a failed check); "
-            "the desktop app will be refused for gated writes"
+            "recorded (not the matched route, not a loopback or iPhone form, or a failed check); "
+            "the app will be refused for gated writes"
         )
 
 
@@ -587,11 +600,11 @@ class DesktopSignIn:
 
     @staticmethod
     def _with_reauth(scope: Scope) -> Scope:
-        """``reauth=1`` on a ``/auth/login`` request whose native sign-in redirect is loopback."""
+        """``reauth=1`` on a ``/auth/login`` request with a loopback or iPhone native redirect."""
         raw = scope.get("query_string", b"").decode("latin-1")
         pairs = parse_qsl(raw, keep_blank_values=True)
         uris = [v for k, v in pairs if k == "native_redirect_uri"]
-        if len(uris) != 1 or not is_loopback_redirect(uris[0]):
+        if len(uris) != 1 or not is_native_app_redirect(uris[0]):
             return scope
         from urllib.parse import urlencode
 

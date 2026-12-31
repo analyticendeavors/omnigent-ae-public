@@ -1,0 +1,850 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:42:33 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on answered cards and the
+ restart wait
+
+Every wait inside Claude's policy hook now ends before the one around it, so an approval left for a day ends in a deny or an ask and never in silence. A prompt whose held approval is cut attaches again. A chat deleted during a list read stays gone, an item no count held is not taken off a count, the Handed off band counts open questions only, and a refused answer never lands in another chat's message box.
+---
+ omnigent/harnesses/claude_native/bridge.py    | 25 +++++----
+ omnigent/harnesses/claude_native/hook.py      | 14 +++++
+ omnigent/native/native_policy_hook.py         | 27 +++++++--
+ .../test_claude_native_bridge.py              | 56 ++++++++++++++++---
+ tests/test_native_policy_hook.py              | 44 ++++++++++++++-
+ web/src/components/AeActionDock.tsx           |  2 +-
+ .../components/aeProgress/AeHandedOffBand.tsx |  8 ++-
+ web/src/lib/aeComposerAnswer.test.tsx         | 36 ++++++++++++
+ web/src/lib/aeComposerAnswer.ts               | 16 +++++-
+ web/src/lib/aeFamilyHandedOff.test.tsx        |  8 +++
+ web/src/lib/aeFamilyHandedOff.ts              |  7 ++-
+ web/src/lib/aeRowsSeen.test.ts                | 11 +++-
+ web/src/lib/aeRowsSeen.ts                     | 24 ++++++--
+ web/src/lib/aeServerQueue.ts                  | 20 ++++---
+ web/src/lib/aeWaitingHold.test.ts             | 11 ++++
+ web/src/lib/aeWaitingInbox.ts                 | 23 +++++---
+ web/src/lib/aeWaitingRefused.test.ts          |  2 +-
+ 17 files changed, 280 insertions(+), 54 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 5f199b6987eff1ad87b1b7685b976299cd7f71c4..8e73a0eac35f41a9d4296112e7d66e6a630d0257 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -2621,6 +2621,8 @@ def build_hook_settings(
+         # replayed into the Python hook, which owns the direct-server
+         # path and the phase-aware fail-closed contract — exactly the
+         # pre-curl behavior.
++        from omnigent.native.native_policy_hook import CLAUDE_CURL_LIMIT_S, CLAUDE_HOOK_TIMEOUT_S
++
+         relay_env_quoted = shlex.quote(str(bridge_dir / _TOOL_RELAY_ENV_FILE))
+         evaluate_policy_python = _python_hook_command(
+             [
+@@ -2634,9 +2636,9 @@ def build_hook_settings(
+             ]
+         )
+         evaluate_policy_command = (
+-            "p=$(cat); "
++            "p=$(cat); export OMNIGENT_HOOK_STARTED=$(date +%s); "
+             f"if [ -r {relay_env_quoted} ]; then . {relay_env_quoted}; "
+-            "out=$(printf '%s' \"$p\" | curl -sf --max-time 86400 "
++            f"out=$(printf '%s' \"$p\" | curl -sf --max-time {CLAUDE_CURL_LIMIT_S} "
+             '-H "Authorization: Bearer $OMNIGENT_RELAY_TOKEN" '
+             "-H 'Content-Type: application/json' --data-binary @- "
+             '"$OMNIGENT_RELAY_URL/hook/claude/evaluate-policy" 2>/dev/null) '
+@@ -2646,9 +2648,9 @@ def build_hook_settings(
+         evaluate_policy_hook: _JsonObject = {
+             "type": "command",
+             "command": evaluate_policy_command,
+-            # As long as the curl above. A hook killed at Claude's shorter default gives
+-            # no verdict, so a call still waiting for approval would run ungated.
+-            "timeout": 86400,
++            # A hook killed at Claude's shorter default gives no verdict, so a call
++            # still waiting for approval would run ungated.
++            "timeout": CLAUDE_HOOK_TIMEOUT_S,
+         }
+ 
+         # AskUserQuestion needs no PreToolUse forwarder: Claude Code raises its
+@@ -6944,6 +6946,7 @@ def _tool_relay_handler_factory(
+                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
+                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                 _HELD_POLL_SEVER_ERRORS,
++                CLAUDE_RELAY_LIMIT_S,
+                 evaluation_response_to_hook_output,
+                 fail_ask_hook_output,
+                 hook_payload_to_evaluation_request,
+@@ -6977,12 +6980,11 @@ def _tool_relay_handler_factory(
+             last_error: str | None = None
+             attempts = 0
+             non_connect_failures = 0
+-            is_prompt = hook_event == "UserPromptSubmit"
+             budget_s = _EVALUATE_POLICY_RETRY_BUDGET_S
+-            if is_prompt:
++            if hook_event == "UserPromptSubmit":
+                 budget_s = min(budget_s, _CLAUDE_PROMPT_RETRY_BUDGET_S)
+             deadline = time.monotonic() + budget_s
+-            give_up = time.monotonic() + 86400.0  # the hook's own timeout
++            give_up = time.monotonic() + CLAUDE_RELAY_LIMIT_S
+             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+             retry_delay = 0.4
+             while non_connect_failures < 3:
+@@ -6995,9 +6997,12 @@ def _tool_relay_handler_factory(
+                     policy_client.post(url, json=request_body), loop
+                 )
+                 try:
+-                    resp = future.result(timeout=86400.0)
++                    resp = future.result(timeout=max(0.0, give_up - attempt_started))
+                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
+                     last_error = str(exc).strip() or type(exc).__name__
++                    if time.monotonic() >= give_up:
++                        future.cancel()
++                        break
+                     severed = isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                     if not severed and not isinstance(
+                         exc, (httpx.ConnectError, httpx.ConnectTimeout)
+@@ -7023,7 +7028,7 @@ def _tool_relay_handler_factory(
+                         continue
+                 # A long-parked approval that gets cut starts a fresh budget.
+                 held_s = time.monotonic() - attempt_started
+-                if severed and not is_prompt and held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
++                if held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
+                     deadline = min(time.monotonic() + budget_s, give_up)
+                     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+                 # Restarts and resolver failures outlast three quick attempts.
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 7f427109dbdd2f5ff443a8659c8629e891101a60..088fdf2b437cad624a40a48909b5acad09c214bb 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -981,6 +981,15 @@ def _main_permission_request(argv: list[str]) -> int:
+     return 0
+ 
+ 
++def _policy_time_left_s() -> float:
++    """How long the policy fallback may take, less what the relay call before it used."""
++    from omnigent.native.native_policy_hook import CLAUDE_FALLBACK_LIMIT_S
++
++    started = _env_float("OMNIGENT_HOOK_STARTED", 0.0)
++    used = max(0.0, time.time() - started) if started > 0 else 0.0
++    return max(1.0, CLAUDE_FALLBACK_LIMIT_S - used)
++
++
+ def _main_evaluate_policy(argv: list[str]) -> int:
+     """
+     Evaluate a Claude Code ``PreToolUse`` / ``PostToolUse`` /
+@@ -1114,6 +1123,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
+         "evaluate-policy hook",
+         reauth=reauth,
+         max_budget_s=_CLAUDE_PROMPT_RETRY_BUDGET_S if hook_event == "UserPromptSubmit" else None,
++        max_total_s=_policy_time_left_s(),
+     )
+     if resp is None:
+         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
+@@ -1127,6 +1137,10 @@ def _main_evaluate_policy(argv: list[str]) -> int:
+         print("omnigent evaluate-policy hook: malformed Omnigent response", file=sys.stderr)
+         return _fail_closed()
+ 
++    if not isinstance(eval_response, dict) or not eval_response.get("result"):
++        print("omnigent evaluate-policy hook: no verdict in the response", file=sys.stderr)
++        return _fail_closed()
++
+     hook_output = evaluation_response_to_hook_output(
+         hook_event,
+         eval_response,
+diff --git a/omnigent/native/native_policy_hook.py b/omnigent/native/native_policy_hook.py
+index 0dd859cfb765ba849d263bf1693baaca7acbb572..84b49d6371321732338836762c407364813efbf5 100644
+--- a/omnigent/native/native_policy_hook.py
++++ b/omnigent/native/native_policy_hook.py
+@@ -21,6 +21,7 @@ model sees it).
+ from __future__ import annotations
+ 
+ import json
++import math
+ import os
+ import secrets
+ import shlex
+@@ -39,8 +40,15 @@ from omnigent.util.http_retry import bounded_retry_after_seconds
+ _EVALUATE_POLICY_RETRY_BUDGET_S = 120.0
+ # Claude Code's default kills a UserPromptSubmit hook at 30 s and lets the prompt
+ # through. A chat started before the hook had its own timeout still has that
+-# default, so a prompt gate makes its last try (and then blocks) before it.
+-_CLAUDE_PROMPT_RETRY_BUDGET_S = 30.0
++# default, so a prompt gate makes its last try, with time to answer, before it.
++_CLAUDE_PROMPT_RETRY_BUDGET_S = 20.0
++# A Claude policy hook killed at its timeout gives no verdict, and the call runs.
++# So each wait ends before the one around it: the server's own day-long deny, the
++# relay, curl, the Python fallback, then the hook.
++CLAUDE_RELAY_LIMIT_S = 87_000
++CLAUDE_CURL_LIMIT_S = 88_000
++CLAUDE_FALLBACK_LIMIT_S = 89_000
++CLAUDE_HOOK_TIMEOUT_S = 90_000
+ _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 1.0
+ _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S = 10.0
+ _EVALUATE_POLICY_MAX_RETRY_AFTER_S = 10.0
+@@ -653,6 +661,7 @@ def post_evaluate_with_retry(
+     hook_label: str,
+     reauth: Callable[[], dict[str, str] | None] | None = None,
+     max_budget_s: float | None = None,
++    max_total_s: float | None = None,
+ ) -> tuple[httpx.Response, None] | tuple[None, str]:
+     """
+     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
+@@ -708,6 +717,8 @@ def post_evaluate_with_retry(
+         token lifetime survives every lapse.
+     :param max_budget_s: Cap on the retry budget, for a harness whose own
+         hook timeout is shorter than the shared budget.
++    :param max_total_s: Cap on the whole call, held polls and re-parks
++        included, for a harness that lets a call through when it kills the hook.
+     :returns: ``(response, error)`` — on success, ``(response, None)``; on
+         failure, ``(None, short_error_string)`` describing the last error so
+         callers can surface it in the deny/block reason shown to the user.
+@@ -721,15 +732,21 @@ def post_evaluate_with_retry(
+     budget_s = _EVALUATE_POLICY_RETRY_BUDGET_S
+     if max_budget_s is not None:
+         budget_s = min(budget_s, max_budget_s)
+-    deadline = time.monotonic() + budget_s
++    give_up = math.inf if max_total_s is None else time.monotonic() + max_total_s
++    deadline = min(time.monotonic() + budget_s, give_up)
+     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+-    timeout = httpx.Timeout(read_timeout, connect=_EVALUATE_POLICY_CONNECT_TIMEOUT_S)
+     reauthed = False
+     last_error: str = "unknown error"
+     while True:
+         retry_delay_s = backoff_s
+         attempt_started = time.monotonic()
+         held_poll_severed = False
++        if attempt_started >= give_up:
++            return None, f"no verdict in time (last error: {last_error})"
++        timeout = httpx.Timeout(
++            min(read_timeout, give_up - attempt_started),
++            connect=_EVALUATE_POLICY_CONNECT_TIMEOUT_S,
++        )
+         try:
+             with httpx.Client(headers=headers, timeout=timeout) as client:
+                 resp = client.post(url, json=request_body)
+@@ -845,7 +862,7 @@ def post_evaluate_with_retry(
+             # The re-park mechanism working as intended, not a transient fault:
+             # the budget and backoff are for fast failures, and the accepted
+             # poll re-arms the one-shot re-mint for the next token lapse.
+-            deadline = time.monotonic() + budget_s
++            deadline = min(time.monotonic() + budget_s, give_up)
+             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+             reauthed = False
+             time.sleep(backoff_s)
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index 53a4bdf30c5b3fbaf84a59222e590f17e1228432..25ec63497c9e173de1e50325928546fbecb7111f 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -79,7 +79,8 @@ from omnigent.inner.datamodel import (
+     CredentialSourceSpec,
+     OSEnvSandboxSpec,
+ )
+-from omnigent.native import native_cost_popup
++from omnigent.native import native_cost_popup, native_policy_hook
++from omnigent.spec.types import DEFAULT_ASK_TIMEOUT
+ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
+ 
+ 
+@@ -4100,7 +4101,7 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
+     assert any("evaluate-policy" not in command for command in commands), (
+         "The transcript forwarder's UserPromptSubmit hook must not be replaced."
+     )
+-    # Every gate waits as long as its curl: a hook Claude kills first gives no verdict.
++    # A hook Claude kills gives no verdict, so its timeout outlasts every wait inside it.
+     gates = [
+         hook
+         for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit")
+@@ -4109,7 +4110,17 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
+         if "evaluate-policy" in hook["command"]
+     ]
+     assert len(gates) == 3
+-    assert all(hook["timeout"] == 86400 for hook in gates)
++    assert all(hook["timeout"] == native_policy_hook.CLAUDE_HOOK_TIMEOUT_S for hook in gates)
++    curl_limit = native_policy_hook.CLAUDE_CURL_LIMIT_S
++    assert all(f"--max-time {curl_limit} " in hook["command"] for hook in gates)
++    limits = [
++        DEFAULT_ASK_TIMEOUT,
++        native_policy_hook.CLAUDE_RELAY_LIMIT_S,
++        curl_limit,
++        native_policy_hook.CLAUDE_FALLBACK_LIMIT_S,
++        native_policy_hook.CLAUDE_HOOK_TIMEOUT_S,
++    ]
++    assert limits == sorted(set(limits))
+ 
+ 
+ def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server(
+@@ -12258,8 +12269,8 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
+             assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "ask"
+         else:
+             assert body == "", "PostToolUse must still fail open"
+-        # A prompt stops at 30 s, ahead of Claude's own hook timeout.
+-        tens = 1 if hook_event == "UserPromptSubmit" else 10
++        # A prompt stops early, ahead of Claude's default hook timeout.
++        tens = 0 if hook_event == "UserPromptSubmit" else 10
+         sleeps = [call.args[0] for call in _policy_retry_clock.sleep.call_args_list]
+         assert sleeps == [1, 2, 4, 8, *[10] * tens]
+         assert client.calls == len(sleeps) + 1
+@@ -12355,14 +12366,43 @@ async def test_hook_evaluate_endpoint_fails_closed_when_restart_outlasts_budget(
+             assert _policy_retry_clock.monotonic.return_value == 115
+         else:
+             assert output["decision"] == "block"
+-            assert _policy_retry_clock.monotonic.return_value == 25
++            assert _policy_retry_clock.monotonic.return_value == 15
+     finally:
+         relay.close()
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
++async def test_hook_evaluate_endpoint_gives_up_before_its_hook_is_killed(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock
++) -> None:
++    """Approvals cut and re-attached past the limit end in an ask, not in silence."""
++
++    class _CutEveryHalfDay(_ScriptedPolicyClient):
++        async def post(self, url: str, json: dict[str, object] | None = None) -> SimpleNamespace:
++            _policy_retry_clock.monotonic.return_value += 43_000.0
++            return await super().post(url, json)
++
++    client = _CutEveryHalfDay(504)
++    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
++    try:
++        output = json.loads(
++            await asyncio.to_thread(
++                _relay_request_raw,
++                bridge_dir,
++                "/hook/claude/evaluate-policy",
++                _PRE_TOOL_USE_PAYLOAD,
++            )
++        )
++        assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
++        assert client.calls == 3
++    finally:
++        relay.close()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload_name", ["tool", "prompt"])
++async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, payload_name: str
+ ) -> None:
+     """An approval parked past the budget and then cut is re-attached."""
+ 
+@@ -12379,7 +12419,7 @@ async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
+             _relay_request_raw,
+             bridge_dir,
+             "/hook/claude/evaluate-policy",
+-            _PRE_TOOL_USE_PAYLOAD,
++            _PRE_TOOL_USE_PAYLOAD if payload_name == "tool" else _USER_PROMPT_SUBMIT_PAYLOAD,
+         )
+         assert body == ""
+         assert client.calls == 2
+diff --git a/tests/test_native_policy_hook.py b/tests/test_native_policy_hook.py
+index ddddf0439edc34f5fa1d790fc5ca29200c95d9b3..bc7f379742ca870a5bebc048042f1aaba4a0c0b5 100644
+--- a/tests/test_native_policy_hook.py
++++ b/tests/test_native_policy_hook.py
+@@ -1196,7 +1196,7 @@ def test_documented_tool_response_takes_precedence() -> None:
+     assert result["event"]["data"]["result"] == "actual result"
+ 
+ 
+-@pytest.mark.parametrize("max_budget_s,waited", [(None, 115.0), (30.0, 25.0)])
++@pytest.mark.parametrize("max_budget_s,waited", [(None, 115.0), (20.0, 15.0)])
+ def test_post_evaluate_with_retry_budget_covers_a_restart_and_retries_torn_connections(
+     monkeypatch: pytest.MonkeyPatch,
+     max_budget_s: float | None,
+@@ -1232,3 +1232,45 @@ def test_post_evaluate_with_retry_budget_covers_a_restart_and_retries_torn_conne
+     assert error is not None and "retry budget exhausted" in error
+     assert clock["t"] == waited
+     assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
++
++
++def test_post_evaluate_with_retry_total_cap_ends_reparked_polls(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Polls held and cut again and again still end inside the caller's total."""
++    clock = {"t": 0.0}
++    monkeypatch.setattr(native_policy_hook.time, "monotonic", lambda: clock["t"])
++    monkeypatch.setattr(native_policy_hook.time, "sleep", lambda s: clock.update(t=clock["t"] + s))
++    waits: list[float] = []
++
++    class _Client:
++        def __init__(self, *, headers: dict[str, str], timeout: httpx.Timeout) -> None:
++            del headers
++            assert timeout.read is not None
++            self._read = timeout.read
++
++        def __enter__(self) -> _Client:
++            return self
++
++        def __exit__(self, *args: object) -> None:
++            del args
++
++        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
++            del json
++            waits.append(self._read)
++            held = min(400.0, self._read)
++            clock["t"] += held
++            request = httpx.Request("POST", url)
++            if held < 400.0:
++                raise httpx.ReadTimeout("timed out", request=request)
++            raise httpx.ReadError("cut", request=request)
++
++    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
++
++    resp, error = post_evaluate_with_retry(
++        "https://ap/x", {}, {"event": {}}, 86400.0, "hook", max_total_s=1000.0
++    )
++
++    assert resp is None and error
++    assert clock["t"] <= 1000.0
++    assert len(waits) == 3
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index ca10af6b73a949865cbdb079cd9bcce0145ca24e..63c2df8a5cd3167661f60226e5df7377993f3889 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -948,7 +948,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const opened = useAeOpenedChatIds(isMaster ? null : sessionId, waiting);
+   const handed = aeHandedOffItems(waiting, sessionId, opened);
+   const handedHold = useAeCardHold(sessionId && aeHandedOffHoldKey(sessionId));
+-  const showHanded = handed.count > 0 || handedHold !== null;
++  const showHanded = handed.cards.length + handed.prompts.length > 0 || handedHold !== null;
+   const inbox = aeInboxItems(waiting, progress, sessionId, family, waitingList?.queued);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+   // This chat's own and its family's rows make a pane too, and count (aeOwnRowsOnYou: with a plan
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.tsx b/web/src/components/aeProgress/AeHandedOffBand.tsx
+index 08c189e7db34ebbda25b44c720f58e3c7054c30f..969a3e5cf6a38a43b110fd313bfee3a6dfb360c4 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.tsx
+@@ -7,9 +7,11 @@ import { useEffect, useState } from "react";
+ import { QuestionCard } from "@/components/aeProgress/AeQuestionCards";
+ import { AE_BTN, AE_BTN_OTHER, AE_NEUTRAL_CARD } from "@/lib/aeButtonLook";
+ import { type AeHandedOff, aeHandedOffHoldKey, aeHandedOffLabel } from "@/lib/aeFamilyHandedOff";
++import { aeReadingNote } from "@/lib/aeReadingAnswer";
+ import { type AeWaitingItem, aeSetCardHold } from "@/lib/aeWaitingCards";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
+ 
+ /** A reply being written, with the card it is for: kept if the card is answered elsewhere. */
+ interface Draft {
+@@ -39,7 +41,9 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   const live = new Set(handed.cards.map((card) => card.id));
+   const gone = Object.values(drafts).flatMap(({ item }) => (live.has(item.id) ? [] : [item]));
+   const cards = [...handed.cards, ...gone].sort((a, b) => b.asked_at - a.asked_at);
+-  const count = cards.length + handed.prompts.length;
++  const queued = useChatStore((st) => st.queuedMessages);
++  const answered = (item: AeWaitingItem) => live.has(item.id) && aeReadingNote(item, queued);
++  const count = cards.filter((item) => !answered(item)).length + handed.prompts.length;
+ 
+   // The dock keeps the tray open while a reply is typed, and drops the hold with the band.
+   const held = cards.find((card) => drafts[card.id]) ?? null;
+@@ -60,7 +64,7 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+       return others;
+     });
+ 
+-  if (count === 0) return null;
++  if (cards.length + handed.prompts.length === 0) return null;
+   return (
+     <section
+       aria-label="Questions from chats this chat opened"
+diff --git a/web/src/lib/aeComposerAnswer.test.tsx b/web/src/lib/aeComposerAnswer.test.tsx
+index 4d12cfb6cb7a742fe6b23688681fc603b11a1c35..7002b6ac47aec4ebd505473867cb931d4b12c534 100644
+--- a/web/src/lib/aeComposerAnswer.test.tsx
++++ b/web/src/lib/aeComposerAnswer.test.tsx
+@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++const toastMock = vi.hoisted(() => vi.fn());
++vi.mock("sonner", () => ({ toast: toastMock }));
+ 
+ import { useAeComposerAnswer } from "@/lib/aeComposerAnswer";
+ import { AE_COMPOSER_INSERT_EVENT } from "@/lib/aeComposerInsert";
+@@ -45,6 +47,7 @@ function hook(items: AeWaitingItem[], sessionId = "s1") {
+ 
+ beforeEach(() => {
+   fetchMock.mockReset();
++  toastMock.mockReset();
+   fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ queue_id: "q1" }) });
+   useChatStore.setState({ queuedMessages: [] });
+ });
+@@ -97,4 +100,37 @@ describe("G7: a refused answer from the composer", () => {
+       window.removeEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
+     }
+   });
++
++  it("never puts them in another chat's message box", async () => {
++    let refuse = (_: unknown) => {};
++    fetchMock.mockReturnValue(
++      new Promise((done) => {
++        refuse = done;
++      }),
++    );
++    const onInsert = vi.fn();
++    window.addEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
++    try {
++      hook([look()]);
++      const wrapper = ({ children }: { children: ReactNode }) => (
++        <QueryClientProvider client={client}>{children}</QueryClientProvider>
++      );
++      const view = renderHook(({ chat }) => useAeComposerAnswer(chat), {
++        wrapper,
++        initialProps: { chat: "s1" },
++      });
++      expect(view.result.current("build as drawn")).toBe(true);
++      view.rerender({ chat: "s2" });
++      refuse({ ok: false, status: 500, json: async () => ({}) });
++      await vi.waitFor(() => expect(toastMock).toHaveBeenCalled());
++      expect(onInsert).not.toHaveBeenCalled();
++      const [, options] = toastMock.mock.calls[0] as [string, { action: { onClick: () => void } }];
++      options.action.onClick();
++      const [line] = useChatStore.getState().queuedMessages;
++      expect(line.conversationId).toBe("s1");
++      expect(line.text).toContain("Build as drawn");
++    } finally {
++      window.removeEventListener(AE_COMPOSER_INSERT_EVENT, onInsert);
++    }
++  });
+ });
+diff --git a/web/src/lib/aeComposerAnswer.ts b/web/src/lib/aeComposerAnswer.ts
+index 5697388689010def0d9738ff7084d17fa4f79abd..b9065490eacc7fc13af2dad842d851e028085749 100644
+--- a/web/src/lib/aeComposerAnswer.ts
++++ b/web/src/lib/aeComposerAnswer.ts
+@@ -1,7 +1,7 @@
+ // Composer text that is one open card's choice, or that carries one open card's marker, answers
+ // that card (omnigent-ae, 2026-12-10, 2026-12-23).
+ import { useQueryClient } from "@tanstack/react-query";
+-import { useCallback } from "react";
++import { useCallback, useLayoutEffect, useRef } from "react";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingList } from "@/lib/aeWaitingCards";
+ import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
+ import { aeBindWaitingClient } from "@/lib/aeServerQueue";
+@@ -16,6 +16,11 @@ import { aeComposerInsert } from "@/lib/aeComposerInsert";
+ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+   const queryClient = useQueryClient();
+   aeBindWaitingClient(queryClient);
++  const shownChat = useRef<string | null>(null);
++  useLayoutEffect(() => {
++    shownChat.current = sessionId ?? null;
++    return () => void (shownChat.current = null);
++  }, [sessionId]);
+   return useCallback(
+     (text: string, files?: readonly File[]): boolean => {
+       if (files && files.length > 0) return false;
+@@ -24,8 +29,13 @@ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+       const hit = aeComposerAnswer(text, shown, sessionId);
+       if (!hit) return false;
+       try {
+-        // Refused: the typed words go back in the box, not lost behind a toast.
+-        aeAnswerItem(hit.item, hit.choice, () => aeComposerInsert(text));
++        // Refused: the typed words go back in the box, not lost behind a toast. With another
++        // chat's box on screen by then, the toast offers to send them to their own chat.
++        aeAnswerItem(hit.item, hit.choice, () => {
++          if (shownChat.current !== (sessionId ?? null)) return false;
++          aeComposerInsert(text);
++          return true;
++        });
+         return true;
+       } catch {
+         return false;
+diff --git a/web/src/lib/aeFamilyHandedOff.test.tsx b/web/src/lib/aeFamilyHandedOff.test.tsx
+index 62bd9382005a58e63eb1c197dafa7dce049895f2..e69c5745611d00676ab3692a592eaaca62407753 100644
+--- a/web/src/lib/aeFamilyHandedOff.test.tsx
++++ b/web/src/lib/aeFamilyHandedOff.test.tsx
+@@ -76,6 +76,14 @@ describe("aeHandedOffItems", () => {
+     expect(handed.count).toBe(6);
+   });
+ 
++  it("lists an answered card and counts it nowhere", () => {
++    const card = { ...item("card_a", "decide", "handoff"), answered_pending: true };
++    const handed = aeHandedOffItems([card], "me", opened);
++    expect(handed.cards).toHaveLength(1);
++    expect(handed.count).toBe(0);
++    expect(aeHandedOffLabel(0)).toBe("Handed off");
++  });
++
+   it("leaves out this chat's own questions and those of a handoff chat's helper", () => {
+     const items = [item("card_own", "decide", "me"), item("card_helper", "decide", "helper")];
+     expect(aeHandedOffItems(items, "me", opened).count).toBe(0);
+diff --git a/web/src/lib/aeFamilyHandedOff.ts b/web/src/lib/aeFamilyHandedOff.ts
+index 510a16cf26b9e3e0645cd10567687a88f3e6008f..63d45852999c3d319476bc310ccc75c74345d8c8 100644
+--- a/web/src/lib/aeFamilyHandedOff.ts
++++ b/web/src/lib/aeFamilyHandedOff.ts
+@@ -37,6 +37,7 @@ export interface AeHandedOff {
+   cards: AeWaitingItem[];
+   /** Pop-ups: what one would run shows only in its own chat, so each is a way there. */
+   prompts: AeWaitingItem[];
++  /** The questions still open: a card whose answer its chat already holds is listed, not counted. */
+   count: number;
+ }
+ 
+@@ -49,7 +50,8 @@ export function aeHandedOffItems(
+   const theirs = (items ?? []).filter((item) => item.session_id && opened.has(item.session_id));
+   const cards = aeChatQuestions(theirs, sessionId, opened);
+   const prompts = theirs.filter((item) => item.kind === "prompt");
+-  return { cards, prompts, count: cards.length + prompts.length };
++  const open = cards.filter((card) => !card.answered_pending);
++  return { cards, prompts, count: open.length + prompts.length };
+ }
+ 
+ /**
+@@ -65,8 +67,9 @@ export function aeHandedOffQueued(
+   return aeHandedOffItems(answers, sessionId, opened).cards;
+ }
+ 
+-/** The band's heading: "Handed off · 1 question". */
++/** The band's heading: "Handed off · 1 question", or its name alone with every one answered. */
+ export function aeHandedOffLabel(count: number): string {
++  if (count === 0) return "Handed off";
+   return `Handed off · ${count} ${count === 1 ? "question" : "questions"}`;
+ }
+ 
+diff --git a/web/src/lib/aeRowsSeen.test.ts b/web/src/lib/aeRowsSeen.test.ts
+index 471229563dba13464f7da4b57cebc599afb7b644..0b24f702150888a728a070cf43fab00aa2cc0f1d 100644
+--- a/web/src/lib/aeRowsSeen.test.ts
++++ b/web/src/lib/aeRowsSeen.test.ts
+@@ -101,7 +101,16 @@ describe("a chat list read overtaken by a live update", () => {
+       rows.note([row("working")]);
+       rows.forget(["c1"]);
+     });
+-    expect(shown(key)).toEqual(["blocked"]);
++    expect(shown(key)).toEqual([]);
++    const pins = ["pinned-conversations"];
++    await read(pins, { conversations: [row("blocked")], filterHonored: true }, () =>
++      rows.forget(["c1"]),
++    );
++    expect(qc.getQueryData(pins)).toEqual({ conversations: [], filterHonored: true });
++    // It is back when a later read lists it, as an unarchived or shared chat is.
++    clock += 10;
++    await read(key, pages(row("review")), () => {});
++    expect(shown(key)).toEqual(["review"]);
+   });
+ 
+   it("asks for no read of its own", async () => {
+diff --git a/web/src/lib/aeRowsSeen.ts b/web/src/lib/aeRowsSeen.ts
+index 53051d6e85d9a550ae10f6a818cf27d7256802e6..21ba4fee7125d4f086ac1ab122c604583e192b14 100644
+--- a/web/src/lib/aeRowsSeen.ts
++++ b/web/src/lib/aeRowsSeen.ts
+@@ -13,6 +13,7 @@ import {
+   nullsToUndefined,
+   PINNED_LABEL_KEY,
+   PROJECT_FOLDER_FILTERS,
++  removeIdsFromPages,
+ } from "@/lib/sessionListCache";
+ 
+ /** Longer than any list read takes: an older row can no longer correct one. */
+@@ -36,6 +37,8 @@ export function aeRowsSeen(
+   { activeId, deleting, archiving, now = Date.now }: Hooks,
+ ) {
+   const seen = new Map<string, { item: SessionListWireItem; at: number }>();
++  /** Chats the live stream said are gone, and when. */
++  const gone = new Map<string, number>();
+   const started = new Map<string, number>();
+ 
+   const since = (startedMs: number) => {
+@@ -49,11 +52,13 @@ export function aeRowsSeen(
+ 
+   const landed = (key: readonly unknown[], startedMs: number) => {
+     const rows = since(startedMs);
+-    if (rows.size === 0) return;
++    const left = new Set([...gone].flatMap(([id, at]) => (at < startedMs ? [] : [id])));
++    if (rows.size === 0 && left.size === 0) return;
+     if (key[0] === "pinned-conversations") {
+       queryClient.setQueryData<{ conversations: Conversation[] }>(key, (old) => {
+-        if (!old?.conversations.some((row) => rows.has(row.id))) return old;
++        if (!old?.conversations.some((row) => rows.has(row.id) || left.has(row.id))) return old;
+         const conversations = old.conversations
++          .filter((row) => !left.has(row.id))
+           .map((row) => {
+             const item = rows.get(row.id);
+             if (!item) return row;
+@@ -72,7 +77,8 @@ export function aeRowsSeen(
+     const filters =
+       key[0] === "conversations" ? filtersFromConversationQueryKey(key) : PROJECT_FOLDER_FILTERS;
+     const data = queryClient.getQueryData<ConversationsInfiniteData>(key);
+-    const next = mergeItemsIntoPages(data, rows, filters, activeId()).data;
++    const kept = left.size > 0 ? removeIdsFromPages(data, left).data : data;
++    const next = mergeItemsIntoPages(kept, rows, filters, activeId()).data;
+     if (next !== data) queryClient.setQueryData(key, next);
+   };
+ 
+@@ -81,11 +87,19 @@ export function aeRowsSeen(
+     note(items: readonly SessionListWireItem[]): void {
+       const at = now();
+       for (const [id, one] of seen) if (at - one.at > KEEP_MS) seen.delete(id);
+-      for (const item of items) seen.set(item.id, { item: nullsToUndefined(item), at });
++      for (const item of items) {
++        seen.set(item.id, { item: nullsToUndefined(item), at });
++        gone.delete(item.id);
++      }
+     },
+     /** Chats the live stream says are gone. */
+     forget(ids: readonly string[]): void {
+-      for (const id of ids) seen.delete(id);
++      const at = now();
++      for (const [id, was] of gone) if (at - was > KEEP_MS) gone.delete(id);
++      for (const id of ids) {
++        seen.delete(id);
++        gone.set(id, at);
++      }
+     },
+     /** Every query cache event: keeps when each list read began, and corrects it as it lands. */
+     onCacheEvent(event: QueryCacheNotifyEvent): void {
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 24a9ca05734a4d76d45a37a35a9291b536a63bbb..1f50f3f1c814d5b666049a926b5e2ab10d19052a 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -7,6 +7,7 @@
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_PROGRESS_QUERY_ROOT, AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeWaitsOnOwner } from "@/lib/aeWaitsOnOwner";
+ import { aeActsInFlight, aeHeldActs } from "@/lib/aeWaitingMemo";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+@@ -75,15 +76,17 @@ export function aeMoveToQueued(
+     );
+     return { ...list, queued };
+   }
++  // The server counts only what waits on the owner; anything else was never in the counts.
++  const counted = aeWaitsOnOwner(item) ? 1 : 0;
+   const sid = item.session_id ?? "";
+   const bySession = { ...list.counts_by_session };
+-  if (sid && bySession[sid]) bySession[sid] = Math.max(0, bySession[sid] - 1);
++  if (sid && bySession[sid]) bySession[sid] = Math.max(0, bySession[sid] - counted);
+   // The server counts a family under its root chat, as the item names it.
+   const root = item.family_root ?? sid;
+   const byFamily = { ...list.counts_by_family };
+-  if (root && byFamily[root]) byFamily[root] = Math.max(0, byFamily[root] - 1);
++  if (root && byFamily[root]) byFamily[root] = Math.max(0, byFamily[root] - counted);
+   const counts: Record<string, number> = { ...list.counts };
+-  if (counts[item.kind]) counts[item.kind] = Math.max(0, counts[item.kind] - 1);
++  if (counts[item.kind]) counts[item.kind] = Math.max(0, counts[item.kind] - counted);
+   return {
+     ...list,
+     items: list.items.filter((one) => one.id !== itemId),
+@@ -101,7 +104,7 @@ export function aeMoveToQueued(
+     counts,
+     counts_by_session: bySession,
+     counts_by_family: byFamily,
+-    total: Math.max(0, list.total - 1),
++    total: Math.max(0, list.total - counted),
+   };
+ }
+ 
+@@ -185,14 +188,15 @@ export function aeTakeBackQueued(
+   if (!known || known.queue_id || list.items.some((one) => one.id === item.id)) return list;
+   // A step rebuilt from the record was never on the list: it only leaves the queued part.
+   if (!listed) return { ...list, queued: list.queued.filter((one) => one.id !== item.id) };
++  const counted = aeWaitsOnOwner(item) ? 1 : 0;
+   const sid = item.session_id ?? "";
+   const bySession = { ...list.counts_by_session };
+-  if (sid) bySession[sid] = (bySession[sid] ?? 0) + 1;
++  if (sid) bySession[sid] = (bySession[sid] ?? 0) + counted;
+   const root = item.family_root ?? sid;
+   const byFamily = { ...list.counts_by_family };
+-  if (root) byFamily[root] = (byFamily[root] ?? 0) + 1;
++  if (root) byFamily[root] = (byFamily[root] ?? 0) + counted;
+   const counts: Record<string, number> = { ...list.counts };
+-  counts[item.kind] = (counts[item.kind] ?? 0) + 1;
++  counts[item.kind] = (counts[item.kind] ?? 0) + counted;
+   return {
+     ...list,
+     items: [...list.items, item],
+@@ -200,7 +204,7 @@ export function aeTakeBackQueued(
+     counts,
+     counts_by_session: bySession,
+     counts_by_family: byFamily,
+-    total: list.total + 1,
++    total: list.total + counted,
+   };
+ }
+ 
+diff --git a/web/src/lib/aeWaitingHold.test.ts b/web/src/lib/aeWaitingHold.test.ts
+index d23543e8365e94ad51327e119135d1505093c9a1..4b060f530335d012f6a6f1227f7d9daca72fc543 100644
+--- a/web/src/lib/aeWaitingHold.test.ts
++++ b/web/src/lib/aeWaitingHold.test.ts
+@@ -79,6 +79,17 @@ describe("a list read from before the answer", () => {
+     expect(list.counts_by_session.c1).toBe(0);
+   });
+ 
++  it("takes no one else's place in the count when the card was not counted any more", async () => {
++    const sibling = { ...card, id: "card_2" };
++    const early = fetchAeWaiting();
++    clock += 10;
++    await answer();
++    release[0]({ ...open(), items: [{ ...card, answered_pending: true }, sibling] });
++    const list = await early;
++    expect(list.items.map((i) => i.id)).toEqual(["card_2"]);
++    expect([list.total, list.counts_by_session.c1, list.counts.decide]).toEqual([1, 1, 1]);
++  });
++
+   it("believes a read that began after the server took it", async () => {
+     clock += 10;
+     await answer();
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 170cb70811013d07d3d61e8bb5410af3168dc52d..baa50bf6d5cc9ee445e9190147254d6bec21b0a2 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -263,8 +263,9 @@ export const AE_FILES_ONLY_ANSWER = "see the attached file(s)";
+ /**
+  * A refused act: the item is open again, and the toast says why. One already answered or closed
+  * has left the list instead; `resend` then offers the owner's answer as a plain chat message.
++ * `lost` offers the same for words that no box holds any more.
+  */
+-function refused(error: unknown, resend?: () => void) {
++function refused(error: unknown, resend?: () => void, lost?: () => void) {
+   if (error instanceof AeActRefused && error.settled) {
+     if (!resend) {
+       showToast("That was already answered or closed. Nothing was sent.");
+@@ -277,9 +278,16 @@ function refused(error: unknown, resend?: () => void) {
+     });
+     return;
+   }
+-  showToast(
+-    `Could not record it: ${error instanceof Error ? error.message : "try again"}. It is open again.`,
+-  );
++  const why = `Could not record it: ${error instanceof Error ? error.message : "try again"}. It is open again.`;
++  if (!lost) {
++    showToast(why);
++    return;
++  }
++  toast(why, {
++    duration: 15_000,
++    closeButton: true,
++    action: { label: "Send it as a message", onClick: lost },
++  });
+ }
+ 
+ /**
+@@ -292,7 +300,7 @@ export function aeAnswerItem(
+   item: AeWaitingItem,
+   text: string,
+   // A refused answer: what to do besides the toast (the composer takes its words back).
+-  onRefused?: () => void,
++  onRefused?: () => boolean,
+   files?: File[],
+ ): void {
+   const sessionId = item.session_id;
+@@ -314,8 +322,9 @@ export function aeAnswerItem(
+     const said = aeAnswerLine(item, words);
+     aeQueueAct(item, { kind: "answer", answer: words }, said).catch((error) => {
+       // The composer puts its own words back in the box, so it needs no second way to send them.
+-      refused(error, onRefused ? undefined : () => aeDeliver(sessionId, said));
+-      onRefused?.();
++      const back = onRefused?.() ?? false;
++      const resend = () => aeDeliver(sessionId, said);
++      refused(error, back ? undefined : resend, onRefused && !back ? resend : undefined);
+     });
+     return;
+   }
+diff --git a/web/src/lib/aeWaitingRefused.test.ts b/web/src/lib/aeWaitingRefused.test.ts
+index 8757121cfa0b125124b6b279c5a8954e14942e9b..3fccbd9106a5157d891bd9b6b7a501713f11dd99 100644
+--- a/web/src/lib/aeWaitingRefused.test.ts
++++ b/web/src/lib/aeWaitingRefused.test.ts
+@@ -48,7 +48,7 @@ describe("an act that comes too late", () => {
+   });
+ 
+   it("gives a typed answer back to the box instead of offering to send it too", async () => {
+-    const back = vi.fn();
++    const back = vi.fn(() => true);
+     aeAnswerItem(card, "$10", back);
+     await vi.waitFor(() => expect(back).toHaveBeenCalledTimes(1));
+     expect(lastToast()[1].action).toBeUndefined();

@@ -24,9 +24,17 @@ Decisions this encodes (2026-09-23):
   the engine applies them only on accept, so a declined prompt writes nothing.
 - ``working`` already holds a slot and ``reference`` never takes one, so both
   pass without a count; that second edge is how an agent opts out of slots,
-  by seeding ``ae.status: reference`` in its YAML. Every other status
-  (``blocked``, ``parked``, ``review``) goes through the count again on its
-  next prompt: returning to a session is opening it.
+  by seeding ``ae.status: reference`` in its YAML.
+- A ``working`` chat quiet for :func:`sessions.quiet_s` rests and holds no slot
+  (2026-12-17, :func:`sessions.split_working`). Its next message still passes with no
+  question, and is claimed here so it counts before its item lands.
+- An open chat never asks again (2026-12-17): in ``warn`` mode a top-level
+  session in ``blocked``, ``review`` or ``parked`` passes at any count and is
+  claimed as ``working`` without ``ae.overflow``. Only a session with no status
+  is new work. :data:`ENABLED_ENV` set to ``0`` restores the count.
+- An answer to a question card the session asked
+  (:func:`card_markers.is_card_answer`) passes at any status and count, so the
+  owner's answers always arrive (2026-12-17).
 - A sub-agent runs inside its parent's slot: the policy abstains on any
   conversation that has a parent. Server-wide policies reach every
   conversation, so this needs the row, found through upstream's ambient
@@ -35,7 +43,8 @@ Decisions this encodes (2026-09-23):
   when the ambient id was missing).
 - A note the server posts to continue existing work (the merge watcher's,
   :mod:`ae_omni_policies.continuation`, 2026-10-21) passes without a count
-  and without claiming a slot: it is not a new task.
+  and without claiming a slot: it is not a new task. The cleanup question Mark session
+  done posts (2026-11-30) is one too, so the session it was clicked on stays in ``review``.
 - A member of a family (a session with an ``ae.orch`` parent) is never held or
   dropped (2026-10-24, the owner: the parent is the single session, driving the rest).
   It is claimed like any first prompt so it shows as working, whether or not its
@@ -56,6 +65,7 @@ Decisions this encodes (2026-09-23):
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -64,13 +74,16 @@ from omnigent.entities.conversation import Conversation
 from omnigent.policies.schema import PolicyCallable, PolicyEvent, PolicyResponse, request_user_text
 from sqlalchemy.exc import SQLAlchemyError
 
-from ae_omni_policies import labels, master_chat, sessions, slot_limit
+from ae_omni_policies import labels, limit_log, master_chat, sessions, slot_limit
 from ae_omni_policies.continuation import is_system_continuation
 
 _logger = logging.getLogger(__name__)
 
 MODES = ("warn", "block")
 RIDE_UNPARKED = "ride unparked"
+#: ``0`` makes a blocked, review or parked chat go through the count again.
+ENABLED_ENV = "AE_LIMIT_OPEN_CHATS"
+_OPEN = (labels.BLOCKED, labels.REVIEW, labels.PARKED)
 _RIDE = re.compile(r"^\s*ride\s+unparked\b", re.IGNORECASE)
 # Errors that mean "the store did not answer". Everything else propagates.
 STORE_ERRORS = (SQLAlchemyError, OSError)
@@ -122,6 +135,21 @@ def _slot_claims(pending: dict[str, float], helpers_count: bool = False) -> int:
     return sum(1 for cid in pending if helpers_count or cid not in _pending_family)
 
 
+def claimed_slots(own_id: str, working: list[Conversation], helpers_count: bool = False) -> int:
+    """Slots claimed a moment ago by chats other than *own_id* that *working* does not show
+    yet, as ``evaluate`` counts them. Changes nothing (:mod:`ae_omni_policies.limit_log`).
+    """
+    now = _now()
+    landed = {row.id for row in working}
+    with _lock:
+        live = {
+            cid: until
+            for cid, until in _pending_claims.items()
+            if until > now and cid != own_id and cid not in landed
+        }
+        return _slot_claims(live, helpers_count)
+
+
 def _family_children(
     family: str,
     working: list[Conversation],
@@ -168,8 +196,9 @@ def reserve(
     :raises FamilyFull: When the family holds a slot and is at *family_cap*.
     """
     now = _now()
+    # Outside the lock: the count may query the store.
+    working = sessions.working_sessions(rows)
     with _lock:
-        working = sessions.working_sessions(rows)
         keys = sessions.family_keys(rows)
         pending = _live_pending(now, {item.id for item in working}, key)
         held = sessions.held_keys(
@@ -198,6 +227,25 @@ def reserve(
             return False, True, working, claims
         _pending_claims[key] = now + PENDING_CLAIM_TTL_S
         return True, full, working, claims
+
+
+def _claim_woken(row: Conversation, helpers_count: bool) -> None:
+    """Count a quiet ``working`` chat from this message on, before its item lands.
+
+    A pending claim only, no label write; :func:`_live_pending` drops it once the row
+    reads at work. A helper takes a slot only when *helpers_count*.
+    """
+    quiet = sessions.quiet_s()
+    now = _now()
+    if not quiet or now - sessions.last_moved(row) < quiet:
+        return
+    parent = labels.orch_parent(row.labels)
+    if parent is not None and not helpers_count:
+        return
+    with _lock:
+        _pending_claims[row.id] = now + PENDING_CLAIM_TTL_S
+        if parent is not None:
+            _pending_family[row.id] = parent
 
 
 def release(key: str) -> None:
@@ -327,13 +375,19 @@ def slot_cap(
                 row.id if row is not None else context.get("conversation_id")
             ):
                 return {"result": "ALLOW"}  # the master chat holds no slot, so nothing to claim
-            if status in (labels.WORKING, labels.REFERENCE):
+            if status == labels.WORKING:
+                if row is not None:
+                    _claim_woken(row, helpers_count)
+                return {"result": "ALLOW"}
+            if status == labels.REFERENCE:
                 return {"result": "ALLOW"}
             if status and is_system_continuation(request_user_text(event.get("data"))):
                 # The merge watcher's note continues work the session already holds
                 # (2026-10-21, continuation.py): through, without claiming a slot.
                 # Only on a session that has a status, so a first prompt cannot use
                 # the words to take a slot unseen (review, 2026-10-21).
+                # Accepted: whoever may post here can paste a note's exact text (the cleanup
+                # question too) for that one turn without a claim; no trust boundary is crossed.
                 return {"result": "ALLOW"}
             # A side chat whose source was archived or deleted holds no slot (2026-11-17).
             rows = sessions.drop_orphan_side_chats(sessions.list_top_level())
@@ -369,36 +423,56 @@ def slot_cap(
             if member
             else 0
         )
-        with _lock:
-            pending = _live_pending(now, {item.id for item in working}, own_id)
-            over = False
-            if member and own_family is not None:
-                children, claimed = _family_children(own_family, working, keys, pending)
-                over = bool(cap) and len(children) + claimed >= cap
-                if not helpers_count:
+        reopened = (
+            mode == "warn"
+            and status in _OPEN
+            and not member
+            and (os.environ.get(ENABLED_ENV) or "1").strip() != "0"
+        )
+        # Whether this line answers a card of this chat; asked only when that decides.
+        answer: bool | None = None
+        while True:
+            with _lock:
+                pending = _live_pending(now, {item.id for item in working}, own_id)
+                over = False
+                if member and own_family is not None:
+                    children, claimed = _family_children(own_family, working, keys, pending)
+                    over = bool(cap) and len(children) + claimed >= cap
+                    if not helpers_count:
+                        if own_id is not None:
+                            _pending_claims[own_id] = now + PENDING_CLAIM_TTL_S
+                            _pending_family[own_id] = own_family
+                        return {"result": "ALLOW", "set_labels": _claim(overflow=over)}
+                claims = _slot_claims(pending, helpers_count)
+                if member and own_family is not None and own_id is not None:
+                    # Helpers count: it takes a slot like any session, and keeps its family tag.
+                    _pending_family[own_id] = own_family
+                full = len(held) + claims >= limit
+                if rides_family and own_id is not None:
+                    _pending_claims[own_id] = now + PENDING_CLAIM_TTL_S
+                    return {"result": "ALLOW", "set_labels": _claim(overflow=over)}
+                ask_store = answer is None and full and not (riding or reopened)
+                if not ask_store and (not full or riding or reopened or answer):
                     if own_id is not None:
                         _pending_claims[own_id] = now + PENDING_CLAIM_TTL_S
-                        _pending_family[own_id] = own_family
+                    if full and riding:
+                        return {
+                            "result": "ALLOW",
+                            "reason": "Riding unparked.",
+                            "set_labels": _claim(overflow=True),
+                        }
                     return {"result": "ALLOW", "set_labels": _claim(overflow=over)}
-            claims = _slot_claims(pending, helpers_count)
-            if member and own_family is not None and own_id is not None:
-                # Helpers count: it takes a slot like any session, and keeps its family tag.
-                _pending_family[own_id] = own_family
-            full = len(held) + claims >= limit
-            if rides_family and own_id is not None:
-                _pending_claims[own_id] = now + PENDING_CLAIM_TTL_S
-                return {"result": "ALLOW", "set_labels": _claim(overflow=over)}
-            if not full or riding:
-                if own_id is not None:
-                    _pending_claims[own_id] = now + PENDING_CLAIM_TTL_S
-                if full:
-                    return {
-                        "result": "ALLOW",
-                        "reason": "Riding unparked.",
-                        "set_labels": _claim(overflow=True),
-                    }
-                return {"result": "ALLOW", "set_labels": _claim(overflow=over)}
-            pending_count = claims
+                pending_count = claims
+            if not ask_store:
+                break
+            # Late: cards reaches modules that import this one.
+            from ae_omni_policies.card_markers import is_card_answer
+
+            answer = is_card_answer(
+                row.id if row is not None else context.get("conversation_id"),
+                request_user_text(event.get("data")),
+                _now(),
+            )
 
         reason = reason_text(
             [sessions.summarize(item, now=now) for item in working if item.id in held],
@@ -412,10 +486,11 @@ def slot_cap(
             return {"result": "DENY", "reason": reason}
         return {"result": "ASK", "reason": reason, "set_labels": _claim(overflow=True)}
 
-    return evaluate
+    return limit_log.observed(evaluate, limit=limit, helpers_count=helpers_count)
 
 
 __all__ = [
+    "ENABLED_ENV",
     "MODES",
     "PENDING_CLAIM_TTL_S",
     "RIDE_UNPARKED",

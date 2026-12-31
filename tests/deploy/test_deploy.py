@@ -143,6 +143,12 @@ def test_override_pins_the_published_image_by_tag() -> None:
     )
 
 
+def test_override_puts_the_server_ahead_of_the_other_containers() -> None:
+    services = _override()["services"]
+    assert services["omnigent"]["cpu_shares"] > 1024, "1024 is every container's default"
+    assert "cpu_shares" not in services["postgres"], "changing it recreates the database container"
+
+
 def test_override_publishes_loopback_8010_only() -> None:
     ports = _override()["services"]["omnigent"]["ports"]
     assert ports == ["127.0.0.1:${OMNIGENT_PORT:-8010}:8000"]
@@ -166,6 +172,9 @@ def test_override_binds_data_and_postgres_under_the_data_dir() -> None:
         # The voice logs get their own mount so one host user can own that directory.
         "${AE_VOICE_LOG_HOST_DIR:-${AE_DATA_DIR:-/secure/omnigent}/data/ae-voice-logs}"
         ":/data/ae-voice-logs",
+        # Deploy state, read only, with its log masked (2026-12-03).
+        "${AE_AUTO_UPDATE_HOST_DIR:-${HOME}/.omnigent-ae-auto-update}:/host-auto-update:ro",
+        "/dev/null:/host-auto-update/log:ro",
     ]
     assert services["postgres"]["volumes"] == [
         "${AE_DATA_DIR:-/secure/omnigent}/postgres:/var/lib/postgresql/data"
@@ -183,10 +192,15 @@ def test_override_touches_no_other_service_keys() -> None:
     assert set(services["omnigent"]) == {
         "image",
         "build",
+        "cpu_shares",
         "env_file",
         "extra_hosts",
         "ports",
         "volumes",
+        # Added 2026-12-03: the read-only deploy-state mount's own env var and the tmpfs
+        # that hides its dumps/ folder.
+        "environment",
+        "tmpfs",
     }
 
 
@@ -318,6 +332,7 @@ def test_merged_compose_config(tmp_path: Path) -> None:
             "DOCKER_HOST": "unix:///nonexistent/docker.sock",
             "AE_SERVER_SETTINGS": str(settings),
             "AE_SERVER_SECRETS": str(secrets),
+            "AE_AUTO_UPDATE_HOST_DIR": "/secure/auto-update",
         },
     )
     assert result.returncode == 0, result.stderr
@@ -332,6 +347,9 @@ def test_merged_compose_config(tmp_path: Path) -> None:
     assert mounts == {
         ("bind", "/secure/omnigent/data", "/data"),
         ("bind", "/secure/omnigent/data/ae-voice-logs", "/data/ae-voice-logs"),
+        # Deploy state, read only; the log is masked with /dev/null (2026-12-03).
+        ("bind", "/secure/auto-update", "/host-auto-update"),
+        ("bind", "/dev/null", "/host-auto-update/log"),
     }
     pg_mounts = {
         (v["type"], v["source"], v["target"]) for v in merged["services"]["postgres"]["volumes"]
@@ -657,6 +675,13 @@ def test_pull_secrets_full_run_writes_both_files_and_leaves_no_temp_copy(
     assert "parameter null or not set" not in ran.stderr
     assert "POSTGRES_PASSWORD=value-of-" in (envdir / "omnigent-ae.env").read_text()
     assert "CLAUDE_CODE_OAUTH_TOKEN=value-of-" in (envdir / "omnigent-host.env").read_text()
+    host = (envdir / "omnigent-host.env").read_text()
+    assert "AE_AZURE_OPENAI_BACKUP_KEY=value-of-azure-openai-backup-key" in host
+    assert "AE_AZURE_OPENAI_BACKUP_KEY" not in (envdir / "omnigent-ae.env").read_text()
+    assert "value-of-azure-openai-backup-key" not in ran.stdout + ran.stderr
+    assert "AE_AZURE_OPENAI_BACKUP_SC_KEY=value-of-azure-openai-backup-sc-key" in host
+    assert "AE_AZURE_OPENAI_BACKUP_SC_KEY" not in (envdir / "omnigent-ae.env").read_text()
+    assert "value-of-azure-openai-backup-sc-key" not in ran.stdout + ran.stderr
     assert list(scratch.iterdir()) == []
     # The fake vault answers every name, the optional ones included.
     server = (envdir / "omnigent-ae.env").read_text()
@@ -681,7 +706,7 @@ def test_pull_secrets_runs_without_the_optional_secrets(tmp_path: Path) -> None:
         "#!/bin/bash\n"
         'if [ "$1 $2" = "account show" ]; then exit 0; fi\n'
         'for a; do case "$prev" in --name) name="$a";; esac; prev="$a"; done\n'
-        'case "$name" in omnigent-ae-github-token|aetraining-*|fabric-capacities-*)\n'
+        'case "$name" in omnigent-ae-github-token|aetraining-*|fabric-capacities-*|azure-openai-backup-*)\n'
         '  echo "SecretNotFound" >&2; exit 3;;\n'
         "esac\n"
         'echo "value-of-$name"\n'
@@ -716,6 +741,10 @@ def test_pull_secrets_runs_without_the_optional_secrets(tmp_path: Path) -> None:
         env=env,
     )
     assert checked.returncode == 0, checked.stdout
+    assert "AE_AZURE_OPENAI_BACKUP_KEY=" not in (envdir / "omnigent-host.env").read_text()
+    assert "absent AE_AZURE_OPENAI_BACKUP_KEY (optional)" in checked.stdout
+    assert "AE_AZURE_OPENAI_BACKUP_SC_KEY=" not in (envdir / "omnigent-host.env").read_text()
+    assert "absent AE_AZURE_OPENAI_BACKUP_SC_KEY (optional)" in checked.stdout
     assert "absent AE_GITHUB_TOKEN (optional)" in checked.stdout
     assert "absent AE_FABRIC_WAKE_URL_AETRAINING (optional)" in checked.stdout
     assert "absent AE_FABRIC_SUSPEND_KEY_AETRAINING (optional)" in checked.stdout
@@ -828,6 +857,7 @@ def _compose_args(
     env: dict[str, str],
     command: tuple[str, ...] = ("config",),
     expect_refusal: bool = False,
+    unset: tuple[str, ...] = (),
 ) -> list[str]:
     """What compose.sh hands docker, from a copy of the checkout with a stub docker."""
     root = tmp_path / "checkout"
@@ -846,19 +876,24 @@ def _compose_args(
     stub.mkdir()
     # `ps` answers with $FAKE_PS_OWNERS (the config files of a running project
     # named omnigent),
-    # `network ls` with nothing; `compose` prints the arguments it was given.
+    # `network ls` with nothing; `compose` prints the arguments it was given,
+    # and writes the auto-update mount folder it was handed to $FAKE_ENV_OUT.
     (stub / "docker").write_text(
         '#!/bin/sh\ncase "$1" in\n'
         '  ps) case "$*" in *"project=omnigent "*) printf "%s\\n" "${FAKE_PS_OWNERS:-}" ;; esac; exit 0 ;;\n'
         "  network) exit 0 ;;\n"
-        'esac\nprintf "%s\\n" "$@"\n'
+        'esac\n[ -z "${FAKE_ENV_OUT:-}" ] || printf "%s" "${AE_AUTO_UPDATE_HOST_DIR-<unset>}" >"$FAKE_ENV_OUT"\n'
+        'printf "%s\\n" "$@"\n'
     )
     (stub / "docker").chmod(0o755)
     run_env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("AE_SERVER_", "COMPOSE_PROJECT_NAME", "FAKE_PS_OWNERS"))
+        if not k.startswith(
+            ("AE_SERVER_", "AE_AUTO_UPDATE_HOST_DIR", "COMPOSE_PROJECT_NAME", "FAKE_PS_OWNERS")
+        )
         and k != "PATCH_ROOT"
+        and k not in unset
     }
     run_env |= {k: v for k, v in env.items() if not k.startswith("config/")}
     run_env["PATH"] = f"{stub}:{run_env['PATH']}"
@@ -923,6 +958,50 @@ def test_compose_wrapper_refuses_a_project_another_checkout_runs(tmp_path: Path)
     assert "omnigent-try" in flagged
 
 
+def test_compose_wrapper_mounts_the_owners_deploy_state_without_home(tmp_path: Path) -> None:
+    """The boot-time system unit runs compose.sh with no HOME; the overlay's
+    ${HOME} default then mounted /.omnigent-ae-auto-update and the server failed
+    to start after a reboot (2026-12-11). With no HOME, compose.sh fills the
+    folder in from the checkout owner's home, unless the caller or either env
+    file names it; a caller with HOME keeps the overlay's default."""
+    try:
+        owner = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        pytest.skip("this uid has no passwd entry, so there is no owner home to find")
+    out = tmp_path / "env-out"
+    base = {"config/secrets.env": "X=1\n", "FAKE_ENV_OUT": str(out)}
+    fallback = f"{owner}/.omnigent-ae-auto-update"
+
+    _compose_args(tmp_path / "nohome", base, unset=("HOME",))
+    assert out.read_text() == fallback
+
+    _compose_args(tmp_path / "home", base)
+    assert out.read_text() == "<unset>", "a caller with HOME keeps the ${HOME} default"
+
+    # Every form compose reads, in either file: an exported value would beat it.
+    for i, (name, line) in enumerate(
+        [
+            ("config/server.env", "AE_AUTO_UPDATE_HOST_DIR=/srv/state"),
+            ("config/server.env", "export AE_AUTO_UPDATE_HOST_DIR=/srv/state"),
+            ("config/server.env", "  AE_AUTO_UPDATE_HOST_DIR = /srv/state"),
+            ("config/server.env", 'AE_AUTO_UPDATE_HOST_DIR="/srv/state"'),
+            ("config/secrets.env", "AE_AUTO_UPDATE_HOST_DIR=/srv/state"),
+        ]
+    ):
+        _compose_args(tmp_path / f"pinned{i}", base | {name: f"{line}\n"}, unset=("HOME",))
+        assert out.read_text() == "<unset>", line
+
+    # An empty value is unset for the overlay's :- too, so the fallback still applies.
+    for i, line in enumerate(["AE_AUTO_UPDATE_HOST_DIR=", 'AE_AUTO_UPDATE_HOST_DIR=""']):
+        empty = base | {"config/server.env": f"{line}\n"}
+        _compose_args(tmp_path / f"empty{i}", empty, unset=("HOME",))
+        assert out.read_text() == fallback, line
+
+    named = base | {"AE_AUTO_UPDATE_HOST_DIR": "/srv/named"}
+    _compose_args(tmp_path / "named", named, unset=("HOME",))
+    assert out.read_text() == "/srv/named"
+
+
 def test_compose_wrapper_lets_its_own_checkout_through(tmp_path: Path) -> None:
     # The box's server and Postgres were last created from two different
     # checkouts; one container from this one is enough.
@@ -977,6 +1056,7 @@ SERVER_VARS = {
     "OMNIGENT_BUILTIN_AGENT_DIRS",
     "AE_TASK_STORE_URL",
     "AE_TASK_STORE_TZ",
+    "AE_CARDS_PICTURE_ROOT",
     "AE_SELF_URL",
     "AE_SLOT_LIMIT",
     "OMNIGENT_SCHEDULED_TASK_DEFAULT_PROJECT",
@@ -1110,6 +1190,7 @@ def test_env_examples_agree_with_the_override_and_the_units() -> None:
     assert set(host["OMNIGENT_RUNNER_ENV_PASSTHROUGH"].split(",")) == {
         "OMNIGENT_SERVER_URL",
         "OMNIGENT_TOKEN",
+        "AE_SKILLS_NONE_CHECK_FILE",
     }
 
 
@@ -1654,3 +1735,16 @@ def test_host_container_up_builds_on_a_new_tag_or_a_failed_stack_up_only(tmp_pat
     marker.write_text("ae-v0.0.9.9\n")
     new_tag = up()
     assert new_tag.returncode != 0 and "cannot read upstream.lock at tag" in new_tag.stderr
+
+
+def test_the_host_carries_the_draft_reply_check_file_to_its_runners() -> None:
+    """The launch gate reads AE_SKILLS_NONE_CHECK_FILE in the harness, past the runner allowlist."""
+    unit = DEPLOY / "systemd" / "ae-omnigent-host.service"
+    assert "AE_SKILLS_NONE_CHECK_FILE=%h/.omnigent-ae-auto-update/drafter-check" in _unit_values(
+        unit, "Service", "Environment"
+    )
+    host, _ = _env_example(CONFIG / "host.env.example")
+    assert "AE_SKILLS_NONE_CHECK_FILE" in host["OMNIGENT_RUNNER_ENV_PASSTHROUGH"].split(",")
+    script = (DEPLOY / "auto-update.sh").read_text()
+    assert 'DRAFTER_CHECK="$STATE_DIR/drafter-check"' in script
+    assert "$ROOT/deploy/drafter-context-check.py" in script

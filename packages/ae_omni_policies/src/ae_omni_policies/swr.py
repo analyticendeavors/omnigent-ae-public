@@ -99,6 +99,10 @@ class SwrCache[K: Hashable, V]:
         held = self._entries.get(key)
         return held[1] if held is not None else None
 
+    def held_keys(self) -> list[K]:
+        """Every key with a value held, however old (never starts a load)."""
+        return list(self._entries)
+
     def age_s(self, key: K) -> float | None:
         """Seconds since the held value for *key* was stored, or ``None`` with nothing held."""
         held = self._entries.get(key)

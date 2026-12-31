@@ -8,7 +8,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 import pytest
@@ -38,11 +38,12 @@ MEMBER = {"X-Forwarded-Email": "member@example.com", "Sec-Fetch-Site": "same-ori
 
 def test_catalog_ids_equal_the_boards_card_ids() -> None:
     text = (WEB / "board.ts").read_text(encoding="utf-8")
-    match = re.search(r"export type CardId = ([^;]+);", text)
+    # 2026-12-11: the union may span lines, one "| id" per line, once it is too long for one.
+    match = re.search(r"export type CardId =\s*([^;]+);", text)
     assert match is not None
-    ids = set(re.findall(r'"([a-z-]+)"', match.group(1)))
+    ids = set(re.findall(r'"([a-z_-]+)"', match.group(1)))
     assert {card.id for card in admin_cards.CATALOG} == ids
-    assert len(admin_cards.CATALOG) == len(ids) == 12
+    assert len(admin_cards.CATALOG) == len(ids) == 14
 
 
 def test_catalog_groups_match_the_tiles_domains() -> None:
@@ -50,15 +51,29 @@ def test_catalog_groups_match_the_tiles_domains() -> None:
     block = text[text.index("export const DOMAINS") :]
     found = re.findall(r'id: "(\w+)",.*?cards: \[([^\]]*)\]', block, re.S)
     by_group = {
-        group: re.findall(r'"([a-z-]+)"', cards)
+        group: re.findall(r'"([a-z_-]+)"', cards)
         for group, cards in found
-        if group in {"ship", "box", "cloud", "money"}
+        if group in {"ship", "social", "box", "cloud", "money"}
     }
+    # Every area the board has is a server group, and the other way round.
+    assert set(by_group) == set(get_args(admin_cards.Group))
     for card in admin_cards.CATALOG:
         assert card.id in by_group[card.group]
     # Order inside each group is the catalog's order.
     for group, ids in by_group.items():
         assert [c.id for c in admin_cards.CATALOG if c.group == group] == ids
+
+
+def test_each_source_counts_in_the_area_of_the_card_that_owns_it() -> None:
+    # 2026-12-10: Azure spend and Databricks credit moved to the money area, so their sources moved
+    # with them; a source left behind would badge one tab while its card sits on another.
+    text = (WEB / "needsModel.ts").read_text(encoding="utf-8")
+    block = text[text.index("export const AREA_OF") :]
+    block = block[: block.index("};")]
+    area_of = dict(re.findall(r'"?([a-z-]+)"?: "(\w+)",', block))
+    for card in admin_cards.CATALOG:
+        for source in card.sources:
+            assert area_of[source] == card.group, (card.id, source)
 
 
 def test_sources_are_attention_sources_and_secrets_belongs_to_no_card() -> None:
@@ -748,7 +763,7 @@ def test_a_bad_key_is_a_refusal_not_a_crash(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_every_card_row_names_its_sources() -> None:
     rows = {row["id"]: row for row in admin_cards.view()["cards"]}
-    assert rows["git"]["sources"] == ["git", "git-mine"]
+    assert rows["git"]["sources"] == ["git", "git-mine", "issues", "community"]
     assert rows["box"]["sources"] == ["box", "host"]
     assert rows["deploys"]["sources"] == []
     assert rows["home-security"]["sources"] == ["home"]

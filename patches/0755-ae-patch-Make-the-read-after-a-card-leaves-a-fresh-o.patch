@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:01:47 -0800
+Subject: [PATCH] [ae-patch] Make the read after a card leaves a fresh one,
+ once per departure
+
+Fix round 2 on 0753. With cancelRefetch false a poll already in flight before the server settled the card could return the old view and win. One departure is now acted on by the first mounted caller only (a guard keyed by the list read and the chat), and its invalidation cancels an in-flight read and runs again. Tests: three subscribers still make one request; a read in flight when the card leaves is replaced by a fresh one that wins.
+---
+ web/src/hooks/useAeProgress.test.tsx | 43 +++++++++++++++++++++++++++-
+ web/src/hooks/useAeProgress.ts       | 16 +++++------
+ web/src/lib/aeSettledCards.ts        | 12 ++++++++
+ 3 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index ce57175b906a084822ef6b7765deffc6718cf377..ed20927276f48c2b960ed227dea5b6b8f9f70d70 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -10,7 +10,7 @@ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { useChatStore } from "@/store/chatStore";
+ import { createInitialConversationState } from "@/store/conversationState";
+-import { useAeProgress } from "./useAeProgress";
++import { aeProgressQueryKey, useAeProgress } from "./useAeProgress";
+ 
+ const CONV = "conv_progress_hook";
+ const fetched = vi.mocked(authenticatedFetch);
+@@ -252,4 +252,45 @@ describe("useAeProgress and the waiting list", () => {
+     });
+     expect(fetched.mock.calls.length).toBe(reads + 1);
+   });
++
++  it("cancels a read already in flight when the card leaves and runs a fresh one", async () => {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    let release: (() => void) | null = null;
++    let stale = false;
++    fetched.mockImplementation(async () => {
++      const old = stale;
++      if (old) {
++        await new Promise<void>((resolve) => {
++          release = resolve;
++        });
++      }
++      return Response.json(
++        old
++          ? AE_PROGRESS_SAMPLE
++          : { ...AE_PROGRESS_SAMPLE, counts: { ...AE_PROGRESS_SAMPLE.counts, total: 99 } },
++      );
++    });
++    client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [{ id: "card_a" }] });
++    const hook = renderHook(() => useAeProgress(CONV), {
++      wrapper: ({ children }: { children: ReactNode }) => (
++        <QueryClientProvider client={client}>{children}</QueryClientProvider>
++      ),
++    });
++    await waitFor(() => expect(hook.result.current.data).toBeTruthy());
++    // A poll is out (it started before the server settled the card) when the card leaves: a
++    // fresh read starts and the poll's late answer must not win.
++    stale = true;
++    void client.refetchQueries({ queryKey: aeProgressQueryKey(CONV) });
++    await waitFor(() => expect(fetched.mock.calls.length).toBe(2));
++    stale = false;
++    act(() => client.setQueryData(AE_WAITING_QUERY_KEY, { items: [], queued: [] }));
++    await waitFor(() => expect(fetched.mock.calls.length).toBe(3));
++    // The old read finishing late must not win.
++    act(() => release?.());
++    await waitFor(() => expect(hook.result.current.data?.counts.total).toBe(99));
++    await new Promise<void>((resolve) => {
++      setTimeout(resolve, 50);
++    });
++    expect(hook.result.current.data?.counts.total).toBe(99);
++  });
+ });
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index f9b00c623fc7ea114107c8e31274e21f2f3c3640..a49f6ba474bd30ab9e1ddde394b2d5b9a0ded684 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -4,7 +4,7 @@
+ import { useEffect, useRef } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
+-import { aeCardSettled, aeHealthyIds } from "@/lib/aeSettledCards";
++import { aeCardSettled, aeFirstToAct, aeHealthyIds } from "@/lib/aeSettledCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+@@ -104,16 +104,16 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+     let prev = aeHealthyIds(queryClient.getQueryData(AE_WAITING_QUERY_KEY));
+     return queryClient.getQueryCache().subscribe((event) => {
+       if (event.type !== "updated" || event.query.queryKey[1] !== AE_WAITING_QUERY_KEY[1]) return;
+-      const next = aeHealthyIds(event.query.state.data as Parameters<typeof aeHealthyIds>[0]);
++      const list = event.query.state.data as Parameters<typeof aeHealthyIds>[0];
++      const next = aeHealthyIds(list);
+       if (!next) return;
+       const settled = prev !== null && aeCardSettled(prev, next);
+       prev = next;
+-      // Every mounted subscriber sees the same departure; an in-flight read is reused, not restarted.
+-      if (settled) {
+-        void queryClient.invalidateQueries(
+-          { queryKey: aeProgressQueryKey(sessionId) },
+-          { cancelRefetch: false },
+-        );
++      // Every mounted subscriber sees the same departure: only the first acts on a list, so one
++      // departure is one request, and that request is fresh (a read already in flight may have
++      // started before the server settled the card, so it is cancelled and run again).
++      if (settled && list && aeFirstToAct(list, sessionId)) {
++        void queryClient.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
+       }
+     });
+   }, [on, sessionId, queryClient]);
+diff --git a/web/src/lib/aeSettledCards.ts b/web/src/lib/aeSettledCards.ts
+index d64e2801fc75f378bf8c71abfd1bb259c7e7c1b6..65f497f318a35e86502a698582a1b583448f588f 100644
+--- a/web/src/lib/aeSettledCards.ts
++++ b/web/src/lib/aeSettledCards.ts
+@@ -30,3 +30,15 @@ export function aeCardSettled(prev: ReadonlySet<string>, next: ReadonlySet<strin
+   for (const id of prev) if (!next.has(id)) return true;
+   return false;
+ }
++
++const acted = new WeakMap<object, Set<string>>();
++
++/** True once per waiting-list read and chat: the first mounted caller to ask acts, the rest stand down. */
++export function aeFirstToAct(list: object, sessionId: string | null): boolean {
++  const key = sessionId ?? "";
++  const seen = acted.get(list) ?? new Set<string>();
++  acted.set(list, seen);
++  if (seen.has(key)) return false;
++  seen.add(key);
++  return true;
++}

@@ -5,7 +5,7 @@
 // Upstream's React UI has the same thing (patch 0196, `AeHint`); the extension
 // is plain TypeScript, so this copies the behaviour: the text opens on keyboard
 // focus, on hover and on a tap (a click toggles it), closes on Escape, blur, a
-// tap outside or the pointer leaving, and is wired to the button with
+// tap outside, the pointer leaving or a window that changes its size, and is wired to the button with
 // `aria-describedby` on a `role="tooltip"` span. The tip floats over the page
 // (position: fixed, placed from the button's rectangle and kept inside the
 // viewport) so a dialog's scroll area never clips it and the row does not grow.
@@ -84,6 +84,7 @@ export function hint(text: string, label: string): HTMLElement {
     button.setAttribute("aria-expanded", "false");
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("pointerdown", onOutside, true);
+    window.removeEventListener("resize", close);
     if (open?.close === close) open = null;
   }
   const onKey = (event: KeyboardEvent) => {
@@ -101,6 +102,8 @@ export function hint(text: string, label: string): HTMLElement {
     show();
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("pointerdown", onOutside, true);
+    // Its place was worked out for the old size (2026-12-23).
+    window.addEventListener("resize", close);
   };
   button.addEventListener("focus", arm);
   button.addEventListener("blur", close);

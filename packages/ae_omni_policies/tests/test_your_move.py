@@ -256,6 +256,9 @@ async def test_stopped_is_capped_with_a_count_and_waiting_count_is_unchanged(
         ("runner_disconnected", "x", "lost its runner"),
         ("context_length_exceeded", "x", "ran out of context"),
         ("native_turn_error", "API Error: 429 too many requests", "hit a rate limit"),
+        ("native_turn_error", "API Error: 503 service unavailable", "model service error"),
+        ("transient_upstream_error", "x", "model service error"),
+        ("codex_turn_error", "x", "Codex turn failed"),
         ("something_else", "x", "stopped with an error"),
     ],
 )
@@ -591,3 +594,234 @@ async def test_each_user_sees_only_their_own_sessions(
     assert [row["id"] for row in for_member["sessions"]["items"]] == [theirs]
     assert again["cached"] is True
     assert [row["id"] for row in again["sessions"]["items"]] == [mine]
+
+
+def _tracked_card(number: int, repo: str = "someone/elsewhere", **over: Any) -> dict[str, Any]:
+    return {
+        "repo": repo,
+        "number": number,
+        "title": f"PR {number}",
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "author": "ae-owner",
+        "draft": False,
+        "state": "open",
+        "updated_at": f"2026-12-02T0{number % 10}:00:00Z",
+        "ci": {"state": "passing", "passing": 6, "failing": 0, "pending": 0, "total": 6},
+        **over,
+    }
+
+
+async def _no_fetch(path: str) -> httpx.Response:
+    raise AssertionError(f"unexpected loopback read of {path}")
+
+
+async def test_tracked_pulls_outside_the_configured_repos_join_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = {
+        "url": "https://github.com/analyticendeavors/omnigent-ae/pull/21",
+        "updated_at": "2026-12-02T05:00:00Z",
+        "why": ["author"],
+    }
+    seen: list[str | None] = []
+
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        seen.append(user)
+        same = _tracked_card(21, "AnalyticEndeavors/omnigent-ae")
+        return {"configured": True, "items": [_tracked_card(7), same, _tracked_card(9)]}
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    part = {"ok": True, "configured": True, "items": [listed], "errors": []}
+    merged = await your_move.with_tracked(part, _no_fetch, "u1")
+    assert seen == ["u1"]
+    # The configured repo's own item first (both sources list it, once), then newest first.
+    assert [item["url"].rsplit("/", 1)[1] for item in merged["items"]] == ["21", "9", "7"]
+    assert merged["items"][0] is listed
+    assert merged["items"][1] == {
+        "repo": "someone/elsewhere",
+        "number": 9,
+        "title": "PR 9",
+        "url": "https://github.com/someone/elsewhere/pull/9",
+        "author": "ae-owner",
+        "draft": False,
+        "updated_at": "2026-12-02T09:00:00Z",
+        "why": ["tracked"],
+        "ci": "passing",
+    }
+
+
+async def test_tracked_pulls_show_when_no_repos_are_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        return {"configured": True, "items": [_tracked_card(7)]}
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    part = {
+        "ok": True,
+        "configured": False,
+        "items": [],
+        "errors": [],
+        "note": github.NO_REPOS,
+        "missing": "repos",
+    }
+    merged = await your_move.with_tracked(part, _no_fetch, None)
+    assert merged["configured"] is True
+    assert [item["number"] for item in merged["items"]] == [7]
+    assert "note" not in merged and "missing" not in merged
+    # Nothing tracked: the part still says how to turn the repos on.
+    monkeypatch.setattr(
+        your_move.prs,
+        "open_pull_requests",
+        lambda fetch, **_: _async({"configured": True, "items": []}),
+    )
+    assert await your_move.with_tracked(part, _no_fetch, None) is part
+
+
+async def _async(value: Any) -> Any:
+    return value
+
+
+async def test_a_failed_tracked_read_keeps_the_configured_pulls(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def boom(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        raise RuntimeError("https://token@example.invalid")
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", boom)
+    part = {"ok": True, "configured": True, "items": [{"url": "u"}], "errors": []}
+    merged = await your_move.with_tracked(part, _no_fetch, None)
+    assert merged["items"] == part["items"]
+    assert [error["repo"] for error in merged["errors"]] == ["sessions"]
+    assert "(RuntimeError); reload" in merged["errors"][0]["message"]
+    assert "token@" not in caplog.text
+    failed = {"ok": False, "error": {"code": "source_failed"}}
+    assert await your_move.with_tracked(failed, _no_fetch, None) is failed
+
+
+async def test_the_route_lists_a_tracked_pull_for_an_admin(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str | None] = []
+
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        asked.append(user)
+        return {"configured": True, "items": [_tracked_card(7)]}
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    with respx.mock(assert_all_called=False) as mock:
+        _mock_store(mock)
+        body = (await client.get("/v1/ae/your-move")).json()
+    # The route's own read plus the waiting list's merge read behind its ``owner`` counts.
+    assert len(asked) >= 1
+    assert [(item["url"], item["why"]) for item in body["pulls"]["items"]] == [
+        ("https://github.com/someone/elsewhere/pull/7", ["tracked"])
+    ]
+    assert body["pulls"]["configured"] is True
+    assert body["total"] >= 1
+
+
+async def test_tracked_pulls_never_push_out_the_owners_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own = [
+        {"url": f"https://github.com/o/r/pull/{n}", "updated_at": "2026-01-01T00:00:00Z"}
+        for n in range(1, github.MAX_PULLS - 1)
+    ]
+
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        return {"configured": True, "items": [_tracked_card(n) for n in (3, 5, 8)]}
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    part = {"ok": True, "configured": True, "items": own, "errors": []}
+    merged = await your_move.with_tracked(part, _no_fetch, None)
+    assert len(merged["items"]) == github.MAX_PULLS
+    assert merged["items"][: len(own)] == own
+    # Two slots were left: the two newest tracked ones take them.
+    assert [item["number"] for item in merged["items"][len(own) :]] == [8, 5]
+
+
+async def test_a_tracked_pull_that_could_not_be_read_is_an_error_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        return {
+            "configured": True,
+            "items": [],
+            "errors": [
+                {"url": "https://github.com/someone/elsewhere/pull/7", "message": "403"},
+                {
+                    "session_id": "conv_gone",
+                    "title": "Gone",
+                    "reason": "404",
+                    "message": "session not read: 404",
+                },
+                {
+                    "session_id": "conv_x",
+                    "title": "Build [the] `thing`",
+                    "reason": "503",
+                    "message": "session not read: 503",
+                },
+                {"session_id": "conv_y", "title": "", "reason": "ReadTimeout", "message": "m"},
+                {"message": "which sessions track what was not re-read (x)"},
+            ],
+        }
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    part = {
+        "ok": True,
+        "configured": True,
+        "items": [],
+        "errors": [{"repo": "o/r", "message": "x"}],
+    }
+    merged = await your_move.with_tracked(part, _no_fetch, None)
+    assert merged["items"] == []
+    assert merged["errors"] == [
+        {"repo": "o/r", "message": "x"},
+        {"repo": "someone/elsewhere#7", "message": "403"},
+        {
+            "repo": "sessions",
+            "message": "which sessions track what was not re-read (x)",
+        },
+        {
+            "repo": "sessions",
+            "message": "tracked pull requests not read for Build (the) 'thing' (503), "
+            "conv_y (ReadTimeout); theirs may be missing here until the session answers again",
+        },
+    ]
+
+
+def test_sessions_that_are_gone_add_no_error_and_many_are_counted() -> None:
+    gone = [{"session_id": f"g{n}", "title": "t", "reason": "404"} for n in range(3)]
+    assert your_move._session_errors(gone) == []
+    failed = [{"session_id": f"s{n}", "title": f"T{n}", "reason": "503"} for n in range(5)]
+    [line] = your_move._session_errors(gone + failed)
+    assert "T0 (503), T1 (503), T2 (503) and 2 more;" in line["message"]
+    assert your_move._session_errors(failed[::-1]) == [line], "the order read does not matter"
+    [bare] = your_move._session_errors([{"session_id": "conv_z"}])
+    assert "for conv_z (not read);" in bare["message"]
+
+
+async def test_only_gone_sessions_leave_the_pulls_as_they_were(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        gone = {"session_id": "g", "title": "t", "reason": "404", "message": "m"}
+        return {"configured": True, "items": [], "errors": [gone]}
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    part = {"ok": True, "configured": True, "items": [], "errors": []}
+    assert await your_move.with_tracked(part, _no_fetch, None) is part
+
+
+async def test_tracked_pulls_are_left_out_for_a_non_admin_and_without_a_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def tracked(fetch: Any, *, fresh: bool = False, user: str | None = None) -> dict:
+        raise AssertionError("the tracked pull requests were read")
+
+    monkeypatch.setattr(your_move.prs, "open_pull_requests", tracked)
+    your_move.reset_cache()
+    for admin, fetch in ((False, _no_fetch), (None, _no_fetch), (True, None)):
+        body = await your_move.build(fresh=True, user="u1", admin=admin, fetch=fetch)
+        assert all("tracked" not in item.get("why", []) for item in body["pulls"].get("items", []))

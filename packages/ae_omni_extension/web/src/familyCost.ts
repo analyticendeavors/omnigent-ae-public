@@ -20,6 +20,7 @@
 // (`POST /v1/ae/family-cost/settings`). Dollars are an estimate at API rates; on a subscription
 // they show where usage goes, not the invoice.
 
+import { onOpenChat, publishFamilies } from "./aiWork";
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import {
   describeError,
@@ -35,19 +36,18 @@ import {
 import { money } from "./azure";
 import { liveNeedsLink } from "./attentionStore";
 import { el, notice, replaceChildren } from "./dom";
-import { fold, foldLine } from "./fold";
+import { fold, foldLine, saveFold } from "./fold";
 import { hint } from "./hint";
 import { checkIcon } from "./icons";
 import {
   DEFAULT_DAYS,
   onSpend,
-  setFlaggedCount,
   setNotes,
   spendDays,
   syncDays,
   WINDOWS,
 } from "./spend";
-import { registerRefresh, setTile, staleTile, type Tile } from "./tiles";
+import { registerRefresh, serverOld, setTile, staleTile, type Tile } from "./tiles";
 
 export { DEFAULT_DAYS, WINDOWS };
 export const POLL_MS = 60_000;
@@ -64,10 +64,10 @@ export const MAX_USD = 100_000;
 export const LIST_MAX_PX = 420;
 /** One-line helper texts (140 characters at most; familyCost.test.ts holds them to it). */
 export const UNIT_HINT =
-  "Which number each family row shows, and how they rank; the other appears on hover.";
+  "Which number each chat shows, and how they rank; the other appears on hover.";
 export const RUNAWAY_HINT =
-  "Either amount flags a family whose spend today passes it. Tokens skip cache reads. Counts the lead and helpers. 0 or blank turns it off.";
-export const FLAG_ON_HINT = "Which limit raises a Spend families alert. Tokens skip cache reads.";
+  "Either amount flags a chat whose spend today, with its helpers, passes it. Tokens skip cache reads. 0 or blank turns it off.";
+export const FLAG_ON_HINT = "Which limit raises an alert for a chat. Tokens skip cache reads.";
 export const FLAG_ON_CHOICES: { value: FlagOn; label: string }[] = [
   { value: "tokens", label: "Tokens" },
   { value: "dollars", label: "Dollars" },
@@ -76,9 +76,9 @@ export const FLAG_ON_CHOICES: { value: FlagOn; label: string }[] = [
 export const COST_NOTE =
   "Dollars are estimated at API rates. On a subscription they show where usage goes, not what the invoice says.";
 export const TOKENS_NOTE =
-  "Family tokens count input (with cache writes), output and cache reads, so they run higher than preset tokens.";
+  "A chat counts with its helpers. Its tokens are input (with cache writes), output and cache reads, so they run higher than preset tokens.";
 export const TODAY_NOTE = "Today means Pacific time (the day the flag amounts are checked against).";
-export const TRUNCATED_NOTE = "The list is cut to the biggest families.";
+export const TRUNCATED_NOTE = "The list is cut to the biggest chats.";
 export const DEFAULT_SETTINGS: FamilyCostSettings = {
   unit: "tokens",
   runaway_tokens: 50_000_000,
@@ -375,7 +375,7 @@ export function needsYou(
   ) {
     amounts.push(dollarLimitText(settings));
   }
-  const head = `${plural(total, "family", "families")} passed ${amounts.join(" or ")} today`;
+  const head = `${plural(total, "chat")} passed ${amounts.join(" or ")} today`;
   if (!over.length) return `${head}.`;
   const names = over
     .slice(0, 3)
@@ -445,13 +445,14 @@ export function familyTile(
   const stale = answerIsStale(answer, now);
   return {
     id: "family",
-    value: plural(totals.families, "family", "families"),
-    summary: `${plural(totals.families, "family", "families")}, ${sum} in ${days} d`,
-    brief: over > 0 ? `${plural(over, "runaway")} today` : plural(totals.families, "family", "families"),
+    value: plural(totals.families, "chat"),
+    // Dollars whatever unit the list shows, as the band says it (aiWork.ts aiWords).
+    summary: `${plural(totals.families, "chat")}, ${money(totals.cost_usd)} in ${days} days`,
+    brief: over > 0 ? `${plural(over, "runaway")} today` : plural(totals.families, "chat"),
     note:
       over > 0
-        ? `${plural(over, "runaway")} · ${sum} in ${days} d`
-        : `${top ? `top ${amountText(unit, top.cost_usd, top.tokens.total)}` : sum} in ${days} d${stale ? " · refresh failing" : ""}`,
+        ? `${plural(over, "runaway")} · ${sum} in ${days} days`
+        : `${top ? `top ${amountText(unit, top.cost_usd, top.tokens.total)}` : sum} in ${days} days${stale ? " · refresh failing" : ""}`,
     health: over > 0 || stale ? "attention" : "ok",
   };
 }
@@ -466,6 +467,8 @@ interface State {
   /** The unit and flag amounts shown now: the saved ones until the viewer changes them. */
   settings: FamilyCostSettings;
   saveError: string | null;
+  /** The Tokens and Dollars buttons are on the page. */
+  unitDrawn?: boolean;
   /** The text in the filter box. */
   filter: string;
   /** The family whose detail is open (one at a time). */
@@ -509,8 +512,8 @@ export function familyCostSection(): HTMLElement {
       el("input", {
         type: "text",
         class: "family-filter-input",
-        placeholder: "Filter families",
-        "aria-label": "Filter families",
+        placeholder: "Filter chats",
+        "aria-label": "Filter chats",
         autocomplete: "off",
       }),
     ),
@@ -586,7 +589,7 @@ export function familyRow(
   );
 }
 
-/** "52 families, biggest: Release Prep 895M"; "3 matches" while a filter is typed. */
+/** "52 chats, biggest: Release Prep 895M"; "3 matches" while a filter is typed. */
 export function familiesLine(
   all: readonly FamilyRow[],
   shownCount: number,
@@ -596,7 +599,7 @@ export function familiesLine(
 ): HTMLElement | string {
   if (filtering) return plural(shownCount, "match", "matches");
   const top = rankFamilies(all, unit)[0];
-  const count = plural(total, "family", "families");
+  const count = plural(total, "chat");
   if (!top) return count;
   return foldLine(
     `${count}, biggest:`,
@@ -629,7 +632,7 @@ function drawBody(parts: Parts, state: State, redraw: () => void): void {
   );
   if (!answer || answer.state === "warming") {
     parts.filterBox.hidden = true;
-    replaceChildren(parts.body, [el("p", { class: "meta" }, "Reading the families...")]);
+    replaceChildren(parts.body, [el("p", { class: "meta" }, "Reading the chats...")]);
     return;
   }
   const all = rankFamilies(answer.families ?? [], unit);
@@ -638,9 +641,9 @@ function drawBody(parts: Parts, state: State, redraw: () => void): void {
   const shown = filterFamilies(all, state.filter);
   const children: (HTMLElement | null)[] = [];
   if (!all.length) {
-    children.push(el("p", { class: "meta" }, `No family spent anything in the last ${state.days} days.`));
+    children.push(el("p", { class: "meta" }, `No chat spent anything in the last ${state.days} days.`));
   } else if (!shown.length) {
-    children.push(el("p", { class: "meta" }, `No family matches "${state.filter.trim()}".`));
+    children.push(el("p", { class: "meta" }, `No chat matches "${state.filter.trim()}".`));
   } else {
     const total = Math.max(answer.totals?.families ?? 0, all.length);
     const list = el(
@@ -666,7 +669,7 @@ function drawBody(parts: Parts, state: State, redraw: () => void): void {
         ),
       ),
       shown.length < total
-        ? el("p", { class: "meta family-count" }, `Showing ${shown.length} of ${total} families`)
+        ? el("p", { class: "meta family-count" }, `Showing ${shown.length} of ${total} chats`)
         : null,
     );
     // Typing a filter opens the fold at once without saving that; clearing it returns to what the
@@ -746,6 +749,15 @@ function persist(
 
 function drawUnit(parts: Parts, state: State, redraw: () => void): void {
   const unit = state.settings.unit;
+  // Built once: a poll or a press only marks the chosen one, so the focused button stays under the focus.
+  if (state.unitDrawn) {
+    for (const seg of parts.toggle.querySelectorAll<HTMLElement>("[data-unit]")) {
+      const on = seg.dataset.unit === unit;
+      seg.classList.toggle("is-on", on);
+      seg.setAttribute("aria-pressed", String(on));
+    }
+    return;
+  }
   const units = el(
     "div",
     { class: "family-toggle", role: "group", "aria-label": "Show cost as" },
@@ -753,7 +765,7 @@ function drawUnit(parts: Parts, state: State, redraw: () => void): void {
       const on = unit === choice;
       const seg = el(
         "button",
-        { type: "button", class: `family-seg${on ? " is-on" : ""}`, "aria-pressed": String(on) },
+        { type: "button", class: `family-seg${on ? " is-on" : ""}`, "aria-pressed": String(on), "data-unit": choice },
         choice === "tokens" ? "Tokens" : "Dollars",
       );
       seg.addEventListener("click", () => {
@@ -767,6 +779,7 @@ function drawUnit(parts: Parts, state: State, redraw: () => void): void {
       return seg;
     }),
   );
+  state.unitDrawn = true;
   replaceChildren(parts.toggle, [units, hint(UNIT_HINT, "Show cost as")]);
 }
 
@@ -782,7 +795,7 @@ const FLAG_FIELDS = {
   tokens: {
     prefix: "",
     suffix: "tokens",
-    label: "Flag a family over this many tokens a day",
+    label: "Flag a chat with its helpers over this many tokens a day",
     read: readTokenAmount,
     show: shortTokens,
     current: (s: FamilyCostSettings) => s.runaway_tokens,
@@ -793,7 +806,7 @@ const FLAG_FIELDS = {
   usd: {
     prefix: "$",
     suffix: "",
-    label: "Flag a family over this many dollars a day",
+    label: "Flag a chat with its helpers over this many dollars a day",
     read: readDollarAmount,
     show: shortDollars,
     current: (s: FamilyCostSettings) => s.runaway_usd,
@@ -955,7 +968,7 @@ function buildSettings(parts: Parts, state: State, redraw: () => void): Field[] 
   // Line 1 is the label; line 2 is the two boxes with "or" between and "a day" and the hint after,
   // which wrap together when the card is narrow.
   replaceChildren(parts.settings, [
-    el("span", { class: "family-label" }, "Flag a family over"),
+    el("span", { class: "family-label" }, "Flag a chat with its helpers over"),
     el(
       "div",
       { class: "family-limits" },
@@ -1024,15 +1037,17 @@ export function activateFamilyCost(context: ExtensionContext, root: HTMLElement)
     seq: {},
   };
   let said = "";
+  let readAt = 0;
   const paintStatus = () => {
     parts.refreshed.textContent = updatedText(state.answer);
     const tile = familyTile(state.answer, state.error, state.settings.unit, state.days, Date.now(), state.settings);
     setTile(
-      state.answer?.state === "ready" ? staleTile(tile, state.error) : tile,
+      serverOld(state.answer?.state === "ready" ? staleTile(tile, state.error) : tile, answerIsStale(state.answer), null),
       answerTime(state.answer) || undefined,
     );
-    setFlaggedCount(flaggedTotal(state.answer, state.settings));
     setNotes("families", familyNotes(state.answer));
+    const { days, answer, error, settings } = state;
+    publishFamilies({ days, answer, error, settings, at: readAt });
   };
   // The flag fields keep what is typed through a poll; only the rows and the toggle are rebuilt.
   let fields: Field[] = [];
@@ -1044,7 +1059,7 @@ export function activateFamilyCost(context: ExtensionContext, root: HTMLElement)
         message
           ? notice(
               state.error
-                ? `Family cost could not be read (${message}).`
+                ? `The cost of the chats could not be read (${message}).`
                 : `The setting was not saved (${message}).`,
               "error",
             )
@@ -1057,6 +1072,16 @@ export function activateFamilyCost(context: ExtensionContext, root: HTMLElement)
     paintStatus();
   };
   fields = buildSettings(parts, state, draw);
+  // A press on a chat in the band opens it here, as a press on its row does.
+  onOpenChat((lead) => {
+    state.open = lead;
+    state.filter = parts.filter.value = "";
+    saveFold("families", true);
+    draw();
+    const row = parts.body.querySelector<HTMLElement>(`.family-row[data-lead="${CSS.escape(lead)}"] .family-line`);
+    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    row?.focus({ preventScroll: true });
+  });
   parts.filter.addEventListener("input", () => {
     state.filter = parts.filter.value;
     drawBody(parts, state, draw);
@@ -1087,6 +1112,7 @@ export function activateFamilyCost(context: ExtensionContext, root: HTMLElement)
           if (!live() || asked !== state.days) return;
           state.answer = answer;
           state.error = null;
+          readAt = Date.now();
           if (state.mutation === startedAt && startedOut === 0 && state.inflight === 0) {
             state.settings = settingsOf(answer);
           }

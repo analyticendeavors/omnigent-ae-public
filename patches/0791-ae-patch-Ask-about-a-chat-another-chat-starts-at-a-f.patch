@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:57:31 -0800
+Subject: [PATCH] [ae-patch] Ask about a chat another chat starts at a full
+ count in a start card above that chat's message box, and keep a press busy
+ until the card's facts change
+
+---
+ web/src/components/AeStartCard.test.tsx       |  19 +-
+ web/src/components/AeStartCard.tsx            |  20 ++-
+ .../components/AeStartRequestCard.test.tsx    | 167 ++++++++++++++++++
+ web/src/components/AeStartRequestCard.tsx     |  87 +++++++++
+ .../components/aeProgress/AeWaitingInbox.tsx  |   3 +-
+ web/src/lib/aeProgress.ts                     |   2 +
+ web/src/lib/aeStartCard.ts                    |   5 +-
+ web/src/lib/aeStartFactsKey.ts                |  13 ++
+ web/src/lib/aeStartRequest.test.ts            |  27 +++
+ web/src/lib/aeStartRequest.ts                 |  94 ++++++++++
+ web/src/lib/aeWaitingCards.ts                 |  10 +-
+ web/src/lib/aeWaitingInbox.ts                 |   4 +-
+ web/src/pages/ChatPage.tsx                    |   2 +
+ 13 files changed, 439 insertions(+), 14 deletions(-)
+ create mode 100644 web/src/components/AeStartRequestCard.test.tsx
+ create mode 100644 web/src/components/AeStartRequestCard.tsx
+ create mode 100644 web/src/lib/aeStartFactsKey.ts
+ create mode 100644 web/src/lib/aeStartRequest.test.ts
+ create mode 100644 web/src/lib/aeStartRequest.ts
+
+diff --git a/web/src/components/AeStartCard.test.tsx b/web/src/components/AeStartCard.test.tsx
+index f65684aed45e7213b935d9a457cca66e3e5bb755..05822d59c01f1f928449bae93e1a4264e2bd4f5e 100644
+--- a/web/src/components/AeStartCard.test.tsx
++++ b/web/src/components/AeStartCard.test.tsx
+@@ -134,7 +134,10 @@ describe("AeStartCard", () => {
+     fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+       Promise.resolve(
+         init?.method === "POST"
+-          ? json({ error: { message: "This message was answered that way already.", same: true } }, 409)
++          ? json(
++              { error: { message: "This message was answered that way already.", same: true } },
++              409,
++            )
+           : json(facts),
+       ),
+     );
+@@ -190,6 +193,20 @@ describe("AeStartCard", () => {
+     );
+   });
+ 
++  it("keeps a press's wait when a refetch brings the same facts back", async () => {
++    const client = new QueryClient();
++    draw(client);
++    const start = await screen.findByRole("button", { name: "Start it" });
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      init?.method === "POST" ? new Promise(() => {}) : Promise.resolve(json(facts)),
++    );
++    fireEvent.click(start);
++    await waitFor(() => expect(start).toHaveProperty("disabled", true));
++    await act(() => client.invalidateQueries());
++    await waitFor(() => expect(gets().length).toBeGreaterThan(1));
++    expect(screen.getByRole("button", { name: "Start it" })).toHaveProperty("disabled", true);
++  });
++
+   it("says what failed and lets the person press again", async () => {
+     fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+       Promise.resolve(
+diff --git a/web/src/components/AeStartCard.tsx b/web/src/components/AeStartCard.tsx
+index 2e11af4056cef4b9f8d605e38617d2ad596884f0..2374d7fe4a96884fc80a9f593fbbfe55bec959ae 100644
+--- a/web/src/components/AeStartCard.tsx
++++ b/web/src/components/AeStartCard.tsx
+@@ -19,6 +19,7 @@ import {
+   aeSetStartCardOn,
+   aeStartQuestion,
+ } from "@/lib/aeStartCard";
++import { useAeFactsKey } from "@/lib/aeStartFactsKey";
+ import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+@@ -39,6 +40,10 @@ export interface AeStartCardViewProps {
+   onStart: () => void;
+   onNotNow: () => void;
+   onPark: (chatId: string) => void;
++  /** The line beside Not now; a start card from a chat says what Not now does there. */
++  hint?: string;
++  /** The words above the tiles. */
++  parkLead?: string;
+ }
+ 
+ export function AeStartCardView({
+@@ -49,6 +54,8 @@ export function AeStartCardView({
+   onStart,
+   onNotNow,
+   onPark,
++  hint = AE_START_HINT,
++  parkLead = AE_START_PARK_LEAD,
+ }: AeStartCardViewProps) {
+   return (
+     <section
+@@ -77,12 +84,12 @@ export function AeStartCardView({
+             Not now
+           </Button>
+           <span className="text-[15px] text-muted-foreground max-md:basis-full md:ml-auto">
+-            {AE_START_HINT}
++            {hint}
+           </span>
+         </div>
+         {chats.length > 0 && (
+           <>
+-            <p className="text-[15px] text-muted-foreground">{AE_START_PARK_LEAD}</p>
++            <p className="text-[15px] text-muted-foreground">{parkLead}</p>
+             <ul className="grid gap-2.5 md:grid-cols-2">
+               {chats.map((chat) => (
+                 <li
+@@ -147,27 +154,26 @@ function Asked({ sessionId, card }: { sessionId: string; card: string }) {
+     if (on !== null) aeSetStartCardOn(on);
+   }, [on]);
+   if (!query.data) return null;
+-  return <Pressable card={card} facts={query.data} stamp={query.dataUpdatedAt} />;
++  return <Pressable card={card} facts={query.data} />;
+ }
+ 
+ function Pressable({
+   card,
+   facts,
+-  stamp,
+ }: {
+   card: string;
+   facts: NonNullable<Awaited<ReturnType<typeof aeFetchStartFacts>>>;
+-  /** When the facts last came back; a card still asking after that may be pressed again. */
+-  stamp: number;
+ }) {
+   const queryClient = useQueryClient();
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const flying = useRef(false);
+   const holdId = aeHoldIdOf(card)!;
++  // A refetch with the same facts keeps a press's wait; a changed card or count frees it.
++  const seen = useAeFactsKey(facts);
+   useEffect(() => {
+     if (!flying.current) setBusy(false);
+-  }, [card, facts, stamp]);
++  }, [card, seen]);
+   const press = async (answer: AeStartAnswer, parkId?: string) => {
+     if (flying.current || busy) return;
+     flying.current = true;
+diff --git a/web/src/components/AeStartRequestCard.test.tsx b/web/src/components/AeStartRequestCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa50e84d08373c22aa4a8e9689e9630f150401d4
+--- /dev/null
++++ b/web/src/components/AeStartRequestCard.test.tsx
+@@ -0,0 +1,167 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AeStartRequestCard } from "@/components/AeStartRequestCard";
++import { aeStartRequestItem, aeStartRequestQuestion } from "@/lib/aeStartRequest";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: fetchMock,
++}));
++const overlayMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/aeStatusOverlay", async (original) => ({
++  ...(await original<object>()),
++  overlayAeStatusIntoCaches: overlayMock,
++}));
++const shown = vi.hoisted(() => ({ items: [] as AeWaitingItem[] }));
++vi.mock("@/lib/aeWaitingCards", async (original) => ({
++  ...(await original<object>()),
++  useAeWaitingShown: () => shown.items,
++}));
++
++const SID = "conv_a";
++const item = (over: Partial<AeWaitingItem> = {}): AeWaitingItem => ({
++  id: "start:r1",
++  kind: "start",
++  text: "Start 'Fabric cost page'? Every slot is taken.",
++  choices: [],
++  pictures: [],
++  session_id: SID,
++  session_title: "Lead",
++  asked_at: 100,
++  url: `/c/${SID}`,
++  start_id: "r1",
++  start_title: "Fabric cost page",
++  ...over,
++});
++const facts = {
++  waiting: true,
++  title: "Fabric cost page",
++  limit: 4,
++  used: 4,
++  others: 0,
++  chats: [
++    { id: "c1", title: "Drizzle List Ctd.", why: "answering now" },
++    { id: "c2", title: "StreamYard Asset Pack", why: "a job is running" },
++  ],
++};
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++const posts = () =>
++  fetchMock.mock.calls
++    .filter(([, init]) => init?.method === "POST")
++    .map(([url, init]) => [url, JSON.parse(init.body)]);
++const draw = () =>
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <AeStartRequestCard sessionId={SID} />
++    </QueryClientProvider>,
++  );
++
++beforeEach(() => {
++  overlayMock.mockReset();
++  fetchMock.mockReset();
++  fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++    Promise.resolve(init?.method === "POST" ? json({ ok: true, parked: null }) : json(facts)),
++  );
++  shown.items = [item()];
++});
++afterEach(cleanup);
++
++describe("the words", () => {
++  it("names the chat it would start", () => {
++    expect(aeStartRequestQuestion(4, "Fabric cost page")).toBe(
++      "4 chats are at work. Start 'Fabric cost page' as the 5th?",
++    );
++    expect(aeStartRequestQuestion(1, "X")).toBe("1 chat is at work. Start 'X' as the 2nd?");
++  });
++
++  it("finds this chat's oldest start card and nothing of another chat", () => {
++    const newer = item({ id: "start:r2", start_id: "r2", asked_at: 200 });
++    expect(aeStartRequestItem([newer, item()], SID)?.start_id).toBe("r1");
++    expect(aeStartRequestItem([item({ session_id: "conv_b" })], SID)).toBeNull();
++    expect(aeStartRequestItem([item({ kind: "rabbit" })], SID)).toBeNull();
++    expect(aeStartRequestItem(undefined, SID)).toBeNull();
++  });
++});
++
++describe("AeStartRequestCard", () => {
++  it("shows the swap card with the new chat's title and its own hint", async () => {
++    draw();
++    await screen.findByText("4 chats are at work. Start 'Fabric cost page' as the 5th?");
++    expect(screen.getByText("Ready to start")).toBeTruthy();
++    expect(screen.getByText("Not now tells this chat no")).toBeTruthy();
++    expect(screen.getByText("Or park one and start it in its place:")).toBeTruthy();
++    expect(screen.getAllByTestId("ae-start-tile")).toHaveLength(2);
++    expect(fetchMock.mock.calls[0][0]).toBe("/v1/ae/start-requests/r1");
++  });
++
++  it("Start it, Not now and Park it each post one answer to the start card", async () => {
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: "Start it" }));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    expect(posts()[0]).toEqual(["/v1/ae/start-requests/r1/press", { answer: "start" }]);
++    cleanup();
++    fetchMock.mockClear();
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(init?.method === "POST" ? json({ ok: true, parked: "c2" }) : json(facts)),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: /Park StreamYard Asset Pack/ }));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    expect(posts()[0][1]).toEqual({ answer: "park", park_id: "c2" });
++    await waitFor(() =>
++      expect(overlayMock).toHaveBeenCalledWith(expect.anything(), "c2", "parked"),
++    );
++    cleanup();
++    fetchMock.mockClear();
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
++    await waitFor(() => expect(posts()[0]?.[1]).toEqual({ answer: "not_now" }));
++  });
++
++  it("a press answered the same way elsewhere is no error; another refusal shows its words", async () => {
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST"
++          ? json({ error: { message: "Already answered", same: true } }, 409)
++          : json(facts),
++      ),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: "Start it" }));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    expect(screen.queryByRole("alert")).toBeNull();
++    cleanup();
++    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST"
++          ? json({ error: { message: "Not started: the server could not start it." } }, 502)
++          : json(facts),
++      ),
++    );
++    draw();
++    fireEvent.click(await screen.findByRole("button", { name: "Start it" }));
++    expect((await screen.findByRole("alert")).textContent).toBe(
++      "Not started: the server could not start it.",
++    );
++    expect(screen.getByRole("button", { name: "Start it" })).toHaveProperty("disabled", false);
++  });
++
++  it("is not shown once answered, or without a start card in this chat", async () => {
++    fetchMock.mockImplementation(() =>
++      Promise.resolve(json({ waiting: false, title: "Fabric cost page" })),
++    );
++    const { container } = draw();
++    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
++    expect(container.innerHTML).toBe("");
++    cleanup();
++    fetchMock.mockClear();
++    shown.items = [item({ session_id: "conv_b" })];
++    draw();
++    expect(fetchMock).not.toHaveBeenCalled();
++    expect(screen.queryByTestId("ae-start-card")).toBeNull();
++  });
++});
+diff --git a/web/src/components/AeStartRequestCard.tsx b/web/src/components/AeStartRequestCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f36357b37affba251771b94eab7e58597cefdd6
+--- /dev/null
++++ b/web/src/components/AeStartRequestCard.tsx
+@@ -0,0 +1,87 @@
++// The start card from a chat (omnigent-ae, 2026-12-18, session limit step 7): a chat that started
++// another chat at a full count keeps working, and this card above its message box asks the owner.
++// It draws the swap card with the new chat's title; the server starts it once and tells the chat.
++
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useRef, useState } from "react";
++import { AeStartCardView } from "@/components/AeStartCard";
++import { useAeFactsKey } from "@/lib/aeStartFactsKey";
++import {
++  AE_START_REQUEST_HINT,
++  AE_START_REQUEST_PARK_LEAD,
++  AE_START_REQUEST_QUERY_ROOT,
++  type AeStartRequestAnswer,
++  aeFetchStartRequest,
++  aePressStartRequest,
++  aeStartRequestItem,
++  aeStartRequestQuestion,
++} from "@/lib/aeStartRequest";
++import { overlayAeStatusIntoCaches } from "@/lib/aeStatusOverlay";
++import { useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++
++/** This chat's oldest open start card, while the waiting list has one. */
++export function AeStartRequestCard({ sessionId }: { sessionId: string | null | undefined }) {
++  const item = aeStartRequestItem(useAeWaitingShown(), sessionId);
++  if (!item?.start_id) return null;
++  return <Asked key={item.start_id} requestId={item.start_id} />;
++}
++
++function Asked({ requestId }: { requestId: string }) {
++  const query = useQuery({
++    queryKey: [AE_START_REQUEST_QUERY_ROOT, requestId],
++    queryFn: () => aeFetchStartRequest(requestId),
++    retry: 1,
++    refetchInterval: 30_000,
++  });
++  if (!query.data) return null;
++  return <Pressable requestId={requestId} facts={query.data} />;
++}
++
++function Pressable({
++  requestId,
++  facts,
++}: {
++  requestId: string;
++  facts: NonNullable<Awaited<ReturnType<typeof aeFetchStartRequest>>>;
++}) {
++  const queryClient = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++  const flying = useRef(false);
++  const seen = useAeFactsKey(facts);
++  useEffect(() => {
++    if (!flying.current) setBusy(false);
++  }, [requestId, seen]);
++  const press = async (answer: AeStartRequestAnswer, parkId?: string) => {
++    if (flying.current || busy) return;
++    flying.current = true;
++    setBusy(true);
++    setError(null);
++    try {
++      const { parked } = await aePressStartRequest(requestId, answer, parkId);
++      if (parked) overlayAeStatusIntoCaches(queryClient, parked, "parked");
++      // Answered: the item leaves the waiting list, and the card with it.
++      await queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not reach the server. Try again.");
++      setBusy(false);
++      void queryClient.invalidateQueries({ queryKey: [AE_START_REQUEST_QUERY_ROOT] });
++    } finally {
++      flying.current = false;
++    }
++  };
++  return (
++    <AeStartCardView
++      question={aeStartRequestQuestion(facts.used, facts.title)}
++      chats={facts.chats}
++      busy={busy}
++      error={error}
++      hint={AE_START_REQUEST_HINT}
++      parkLead={AE_START_REQUEST_PARK_LEAD}
++      onStart={() => void press("start")}
++      onNotNow={() => void press("not_now")}
++      onPark={(id) => void press("park", id)}
++    />
++  );
++}
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 9a14f754e48d9b948e0c62178a4e6da2d7a358ca..d09def7e2f527e8189868934dda269bb22699c19 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -123,7 +123,7 @@ function KindButtons({
+   const here = useContext(HereChat);
+   const isStep = aeIsStepId(item.id);
+   if (item.kind === "merge") return null;
+-  if (item.kind === "prompt" || item.kind === "stuck") {
++  if (item.kind === "prompt" || item.kind === "stuck" || item.kind === "start") {
+     return <PromptActions item={item} here={here} />;
+   }
+   if (item.kind === "secret") return <SecretActions item={item} here={here} />;
+@@ -504,6 +504,7 @@ export function AeWaitingRow({
+     (isStep(item) ||
+       item.kind === "secret" ||
+       item.kind === "rabbit" ||
++      item.kind === "start" ||
+       (item.kind === "task" && item.choices.length === 0));
+   const since = when && (
+     <span
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index e8e75f0a0be210e3639178cc035dcfc4bf4018b4..93f224a747de6a372824052c5e1cec5c84c3c8d3 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -214,6 +214,8 @@ export function aeWaitWord(kind: string | null | undefined): string {
+       return "key";
+     case "rabbit":
+       return "check";
++    case "start":
++      return "start";
+     default:
+       return "answer";
+   }
+diff --git a/web/src/lib/aeStartCard.ts b/web/src/lib/aeStartCard.ts
+index f2e803aa24f3f7a567200ffda10f123ec7b30c10..658aca836c54c9bfd7b09ffa5d5a2f0c17c98a47 100644
+--- a/web/src/lib/aeStartCard.ts
++++ b/web/src/lib/aeStartCard.ts
+@@ -34,7 +34,8 @@ export const AE_START_PLACEHOLDER = "Add to your message, or start something els
+ 
+ const SUFFIX: Record<number, string> = { 1: "st", 2: "nd", 3: "rd" };
+ 
+-const ordinal = (n: number): string => {
++/** 1st, 2nd, 3rd, 4th; 11th to 13th. */
++export const aeOrdinal = (n: number): string => {
+   const tens = n % 100;
+   if (tens >= 10 && tens <= 20) return `${n}th`;
+   return `${n}${SUFFIX[n % 10] ?? "th"}`;
+@@ -43,7 +44,7 @@ const ordinal = (n: number): string => {
+ /** "4 chats are at work. Start this one as the 5th?", from the server's count. */
+ export function aeStartQuestion(used: number): string {
+   const at = used === 1 ? "1 chat is at work." : `${used} chats are at work.`;
+-  return `${at} Start this one as the ${ordinal(used + 1)}?`;
++  return `${at} Start this one as the ${aeOrdinal(used + 1)}?`;
+ }
+ 
+ /** The hold id of a limit card, or null for any other card. */
+diff --git a/web/src/lib/aeStartFactsKey.ts b/web/src/lib/aeStartFactsKey.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83b563f13d37c85c7ee18d3d3166e1852b784dce
+--- /dev/null
++++ b/web/src/lib/aeStartFactsKey.ts
+@@ -0,0 +1,13 @@
++// A start card's facts as one string, so a refetch that brings the same facts back is no change
++// (omnigent-ae, 2026-12-18): the card's press keeps its wait until the count or the chats move.
++
++import { useMemo } from "react";
++import type { AeStartFacts } from "@/lib/aeStartCard";
++
++export function aeFactsKey(facts: Pick<AeStartFacts, "used" | "limit" | "chats">): string {
++  return JSON.stringify([facts.used, facts.limit, facts.chats.map((c) => [c.id, c.title, c.why])]);
++}
++
++export function useAeFactsKey(facts: Pick<AeStartFacts, "used" | "limit" | "chats">): string {
++  return useMemo(() => aeFactsKey(facts), [facts]);
++}
+diff --git a/web/src/lib/aeStartRequest.test.ts b/web/src/lib/aeStartRequest.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..56b15ead0f3e5650c4c9917be628f6b44785367d
+--- /dev/null
++++ b/web/src/lib/aeStartRequest.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it } from "vitest";
++import { aeWaitWord } from "@/lib/aeProgress";
++import { aeWaitingIsCard, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
++import { aeInboxItems } from "@/lib/aeWaitingInbox";
++
++describe("a start card from a chat in the waiting list", () => {
++  const base = { text: "t", choices: [], pictures: [], asked_at: 1, url: "" };
++  const items = [
++    { ...base, id: "start:r1", kind: "start", session_id: "lead", start_id: "r1" },
++    { ...base, id: "start:r2", kind: "start", session_id: "other", start_id: "r2" },
++  ];
++
++  it("is no question card and has its own label", () => {
++    expect(aeWaitingIsCard({ id: "start:r1" })).toBe(false);
++    expect(aeWaitingKindLabel("start")).toBe("START");
++  });
++
++  it("leaves this chat's own start card to the card above the box and lists another chat's", () => {
++    const ids = aeInboxItems(items as never, null, "lead").map((i) => i.id);
++    expect(ids).toEqual(["start:r2"]);
++    expect(aeInboxItems(items as never, null, null)).toHaveLength(2);
++  });
++
++  it("reads as a start on the track", () => {
++    expect(aeWaitWord("start")).toBe("start");
++  });
++});
+diff --git a/web/src/lib/aeStartRequest.ts b/web/src/lib/aeStartRequest.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dae78bea83ea938ac6722837bb770ac00b3e50d
+--- /dev/null
++++ b/web/src/lib/aeStartRequest.ts
+@@ -0,0 +1,94 @@
++// A start card from a chat (omnigent-ae, 2026-12-18, session limit step 7): when a chat starts
++// another chat while every slot is taken, nothing starts and the chat keeps working. The server
++// files a `start:` item in that chat's waiting list, and the swap card shows above its message
++// box. Start it, or Park it then start, starts the new chat once; Not now tells the chat no.
++
++import { aeOrdinal, type AeStartChat, type AeStartFacts } from "@/lib/aeStartCard";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { authenticatedFetch } from "@/lib/identity";
++
++export type AeStartRequestAnswer = "start" | "park" | "not_now";
++
++export const AE_START_REQUEST_QUERY_ROOT = "ae-start-request";
++
++/** The line beside Not now on a start card from a chat. */
++export const AE_START_REQUEST_HINT = "Not now tells this chat no";
++
++/** The words above the tiles on a start card from a chat. */
++export const AE_START_REQUEST_PARK_LEAD = "Or park one and start it in its place:";
++
++/** This chat's oldest open start card in the waiting list. */
++export function aeStartRequestItem(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++): AeWaitingItem | null {
++  if (!sessionId || !items) return null;
++  let first: AeWaitingItem | null = null;
++  for (const item of items) {
++    if (item.kind !== "start" || item.session_id !== sessionId || !item.start_id) continue;
++    if (first === null || (item.asked_at || 0) < (first.asked_at || 0)) first = item;
++  }
++  return first;
++}
++
++/** "4 chats are at work. Start 'Fabric cost page' as the 5th?" */
++export function aeStartRequestQuestion(used: number, title: string): string {
++  const at = used === 1 ? "1 chat is at work." : `${used} chats are at work.`;
++  return `${at} Start '${title}' as the ${aeOrdinal(used + 1)}?`;
++}
++
++/** The card's facts; `null` once it was answered (from any device). Throws when it cannot. */
++export async function aeFetchStartRequest(
++  requestId: string,
++): Promise<(AeStartFacts & { title: string }) | null> {
++  const res = await authenticatedFetch(`/v1/ae/start-requests/${encodeURIComponent(requestId)}`, {
++    method: "GET",
++  });
++  if (res.status === 404) return null;
++  if (!res.ok) throw new Error(`GET /v1/ae/start-requests answered ${res.status}`);
++  const body = (await res.json()) as Partial<AeStartFacts> & {
++    waiting?: unknown;
++    title?: unknown;
++  };
++  if (body.waiting !== true) return null;
++  const chats = Array.isArray(body.chats) ? body.chats : [];
++  return {
++    title: typeof body.title === "string" ? body.title : "",
++    limit: Number(body.limit) || 0,
++    used: Number(body.used) || 0,
++    others: Number(body.others) || 0,
++    chats: chats.filter(
++      (c): c is AeStartChat =>
++        !!c && typeof c.id === "string" && typeof c.title === "string" && typeof c.why === "string",
++    ),
++  };
++}
++
++/**
++ * Posts the press. A 409 with `same: true` (answered that way already, here or on another
++ * device) counts as done; every other refusal throws the server's words.
++ */
++export async function aePressStartRequest(
++  requestId: string,
++  answer: AeStartRequestAnswer,
++  parkId?: string,
++): Promise<{ parked: string | null }> {
++  const res = await authenticatedFetch(
++    `/v1/ae/start-requests/${encodeURIComponent(requestId)}/press`,
++    {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify(parkId ? { answer, park_id: parkId } : { answer }),
++    },
++  );
++  const body = (await res.json().catch(() => null)) as {
++    parked?: unknown;
++    error?: { message?: unknown; same?: unknown };
++  } | null;
++  if (res.ok) return { parked: typeof body?.parked === "string" ? body.parked : null };
++  if (res.status === 409 && body?.error?.same === true) return { parked: null };
++  const message = body?.error?.message;
++  throw new Error(
++    typeof message === "string" ? message : `The server answered ${res.status}. Try again.`,
++  );
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 84cf632c2432078697922545d901d0c2304c3cd4..6012320cedc25b607133c9511c1d31e29fe6ab69 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -35,7 +35,8 @@ export type AeWaitingKind =
+   | "prompt"
+   | "stuck"
+   | "secret"
+-  | "rabbit";
++  | "rabbit"
++  | "start";
+ 
+ export interface AeWaitingPicture {
+   path: string;
+@@ -126,6 +127,9 @@ export interface AeWaitingItem {
+   tool_name?: string | null;
+   /** A `prompt` item: a question that needs words, not a tool approval. */
+   is_question?: boolean;
++  /** A `start` item: the start card's id and the title of the chat it would start. */
++  start_id?: string;
++  start_title?: string;
+   /** A `rabbit` item: the seconds the chat's own turns ran when it asked. */
+   work_s?: number;
+   /** A `rabbit` item: the owner's messages when it asked. */
+@@ -187,6 +191,7 @@ export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
+   stuck: "STUCK",
+   secret: "SECRET",
+   rabbit: "CHECK",
++  start: "START",
+   merge: "MERGE",
+   conflict: "CONFLICT",
+   stopped: "STOPPED",
+@@ -201,7 +206,7 @@ const CARD_ORDER: Record<string, number> = { decide: 0, vote: 1, run: 2, task: 3
+ // A `conflict:` item is a pull request's state, never a card: nothing answers or clears it.
+ // A pop-up (`prompt:`) or a chat whose pop-up is gone (`stuck:`) is answered in its chat, never as a card.
+ // A secret request (`secret:`) is answered in the vault card of its chat and nowhere else.
+-// A rabbit hole check (`rabbit:`) is answered by its own card's buttons.
++// A rabbit hole check (`rabbit:`) is answered by its own card's buttons, a start card (`start:`) too.
+ const PREFIXES = [
+   "step:",
+   "prstep:",
+@@ -212,6 +217,7 @@ const PREFIXES = [
+   "stuck:",
+   "secret:",
+   "rabbit:",
++  "start:",
+ ];
+ 
+ /** A progress step, never a card: a step on the user, or a merge wait the server read (`prstep:`). */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 2469e81ccf293411555cb4bffd91893310e4dcba..abcf639403fc1cf7521adceb7af9b5f2b4edc33d 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -80,7 +80,9 @@ export function aeInboxItems(
+       !item.fixing &&
+       !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")) &&
+       // This chat's own pop-up already shows as its card in the chat and the paused band.
+-      !(sessionId && item.session_id === sessionId && item.kind === "prompt"),
++      !(sessionId && item.session_id === sessionId && item.kind === "prompt") &&
++      // So does its start card, above the message box.
++      !(sessionId && item.session_id === sessionId && item.kind === "start"),
+   );
+   if (!sessionId || !view) return listed;
+   const ids = new Set([...listed, ...(queued ?? [])].map((item) => item.id));
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 6c5dccf34a3e3ee1406887bf156b27fbd6267497..83f1860d97caa5a31ca92da4592a629bce6c0aa1 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -58,6 +58,7 @@ import { useAppName } from "@/lib/branding";
+ import { cn } from "@/lib/utils";
+ import { AeRabbitCard } from "@/components/AeRabbitCard";
+ import { AeStartCard } from "@/components/AeStartCard";
++import { AeStartRequestCard } from "@/components/AeStartRequestCard";
+ import { AE_START_PLACEHOLDER, aePendingHoldCard, useAeSwapOwns } from "@/lib/aeStartCard";
+ import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
+ import {
+@@ -3749,6 +3750,7 @@ function ComposerImpl(
+         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+         <AeRabbitCard sessionId={conversationId} />
+         <AeStartCard sessionId={conversationId} />
++        <AeStartRequestCard sessionId={conversationId} />
+         <ComposerWorkspaceBar
+           data-testid="composer-workspace-controls"
+           className={cn(

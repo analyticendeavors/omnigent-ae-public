@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:15:20 -0800
+Subject: [PATCH] [ae-patch] Let only a re-apply settle the tall card hold and
+ let a resize reopen it, with stronger hook tests
+
+---
+ web/src/hooks/useAeRevealTop.test.tsx | 64 ++++++++++++++++++++++++---
+ web/src/hooks/useAeRevealTop.ts       | 12 +++--
+ 2 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/hooks/useAeRevealTop.test.tsx b/web/src/hooks/useAeRevealTop.test.tsx
+index 8795c47f811bb105ecbdf66c895025efd5dc6817..9126a5fb424a3f6191188486033e989043683a79 100644
+--- a/web/src/hooks/useAeRevealTop.test.tsx
++++ b/web/src/hooks/useAeRevealTop.test.tsx
+@@ -13,6 +13,7 @@ let nextFrame: number;
+ let disconnect: ReturnType<typeof vi.fn>;
+ let scrollIntoView: ReturnType<typeof vi.fn>;
+ let idCounter = 0;
++let resizeCallback: () => void;
+ 
+ function Card({ id }: { id: string }) {
+   const ref = useRef<HTMLSpanElement>(null);
+@@ -36,23 +37,25 @@ function Harness({ lock, id }: { lock: ConversationScrollLock; id: string }) {
+   );
+ }
+ 
+-function setup() {
++function setup(isAtBottom = true) {
+   const lock: ConversationScrollLock = {
+     stopScroll: vi.fn(),
+-    state: { isAtBottom: true, escapedFromLock: false },
++    state: { isAtBottom, escapedFromLock: false },
+   };
+   const view = render(<Harness lock={lock} id={`reveal-test-${idCounter++}`} />);
+   const scroller = view.getByTestId("scroller");
+   const card = view.getByTestId("card");
+   // A 700 px card in a 600 px view.
+-  card.getBoundingClientRect = () => ({ top: 0, bottom: 700, height: 700 }) as DOMRect;
++  const pos = { top: 0 };
++  card.getBoundingClientRect = () =>
++    ({ top: pos.top, bottom: pos.top + 700, height: 700 }) as DOMRect;
+   Object.defineProperty(scroller, "clientHeight", { value: 600 });
+   const listeners = (el: HTMLElement) => {
+     const add = vi.spyOn(el, "addEventListener");
+     const remove = vi.spyOn(el, "removeEventListener");
+     return { add, remove };
+   };
+-  return { view, scroller, card, scrollerSpy: listeners(scroller), cardSpy: listeners(card) };
++  return { view, scroller, card, pos, scrollerSpy: listeners(scroller), cardSpy: listeners(card) };
+ }
+ const runFrame = () =>
+   act(() => {
+@@ -78,6 +81,9 @@ beforeEach(() => {
+   vi.stubGlobal(
+     "ResizeObserver",
+     class {
++      constructor(cb: () => void) {
++        resizeCallback = cb;
++      }
+       observe() {}
+       unobserve() {}
+       disconnect = disconnect;
+@@ -109,23 +115,67 @@ describe("useAeRevealTop", () => {
+ 
+   it("attaches each hand listener to a late scroller once", () => {
+     const s = setup();
++    scrollIntoView.mockImplementation(() => {
++      s.scroller.scrollTop += 10;
++    });
+     runFrame();
+     expect(countHand(s.scrollerSpy.add)).toBe(0);
+     s.scroller.style.overflowY = "auto";
++    for (let i = 0; i < 5; i++) runFrame();
++    expect(scrollIntoView).toHaveBeenCalled();
++    expect(countHand(s.scrollerSpy.add)).toBe(4);
++    s.view.unmount();
++  });
++
++  it("holds after a first apply that moved nothing, when the card then drifts", () => {
++    const s = setup();
++    s.scroller.style.overflowY = "auto";
+     runFrame();
++    expect(scrollIntoView).toHaveBeenCalledTimes(1);
++    s.pos.top = -40;
++    act(() => resizeCallback());
++    expect(scrollIntoView).toHaveBeenCalledTimes(2);
++    s.view.unmount();
++  });
++
++  it("stops writing after a re-apply that moved nothing, until a resize reopens the hold", () => {
++    const s = setup();
++    s.scroller.style.overflowY = "auto";
+     runFrame();
++    s.pos.top = -40;
+     runFrame();
+-    expect(countHand(s.scrollerSpy.add)).toBe(4);
++    expect(scrollIntoView).toHaveBeenCalledTimes(2);
++    runFrame();
++    runFrame();
++    expect(scrollIntoView).toHaveBeenCalledTimes(2);
++    act(() => resizeCallback());
++    expect(scrollIntoView).toHaveBeenCalledTimes(3);
++    s.view.unmount();
++  });
++
++  it("reads no scroller geometry and scrolls nothing while the chat is not at the bottom", () => {
++    const s = setup(false);
++    const rect = vi.spyOn(s.scroller, "getBoundingClientRect");
++    s.scroller.style.overflowY = "auto";
++    runFrame();
++    runFrame();
++    act(() => resizeCallback());
++    expect(rect).not.toHaveBeenCalled();
++    expect(scrollIntoView).not.toHaveBeenCalled();
+     s.view.unmount();
+   });
+ 
+   it("stops on a pointer press on the card and scrolls nothing afterwards", () => {
+     const s = setup();
+-    fireEvent.pointerDown(s.card);
+     s.scroller.style.overflowY = "auto";
+     runFrame();
++    expect(scrollIntoView).toHaveBeenCalledTimes(1);
++    fireEvent.pointerDown(s.card);
++    s.pos.top = -40;
+     runFrame();
+-    expect(scrollIntoView).not.toHaveBeenCalled();
++    runFrame();
++    act(() => resizeCallback());
++    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+     expect(frames.size).toBe(0);
+     s.view.unmount();
+   });
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index dec0e797ec314a0f82b4dc8b4575adfe7c6eb52b..8b3bd0be70c56f6216a414986d0aa69299c4eac1 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -87,6 +87,7 @@ export function useAeRevealTop(
+         ? aeShouldHoldTop({ ...size, topOffset })
+         : aeShouldRevealTop({ ...size, atBottom: lock.state.isAtBottom, done: false });
+       if (!go) return;
++      const wasHeld = held;
+       held = true;
+       revealed.add(elicitationId);
+       // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
+@@ -103,13 +104,18 @@ export function useAeRevealTop(
+       }, HOLD_MS);
+       const before = scroller.scrollTop;
+       card.scrollIntoView?.({ block: "start" });
+-      // The top cannot get any closer (nothing left to scroll): stop writing for the rest of the window.
+-      if (scroller.scrollTop === before) settled = true;
++      // A re-apply that moved nothing means the top cannot get any closer: stop writing until a resize.
++      if (wasHeld && scroller.scrollTop === before) settled = true;
+     };
+     for (const type of HAND_EVENTS) card.addEventListener(type, onHand, { passive: true });
+     const watchTimer = window.setTimeout(stop, WATCH_MS);
+     const observer =
+-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => attempt());
++      typeof ResizeObserver === "undefined"
++        ? null
++        : new ResizeObserver(() => {
++            settled = false;
++            attempt();
++          });
+     observer?.observe(card);
+     attempt();
+     frame = requestAnimationFrame(function again() {

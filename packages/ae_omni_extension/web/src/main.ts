@@ -55,6 +55,15 @@
 
 import { defineExtension, type Disposable, type ExtensionContext } from "@omnigent/extension-sdk";
 import "./style.css";
+import "./needsCards.css";
+import "./boxBands.css";
+import "./cloudBands.css";
+import "./activity.css";
+import "./spendBands.css";
+import "./repos.css";
+import "./repoRows.css";
+import "./deployLine.css";
+import "./ship/ship.css";
 import {
   type Capacity,
   describeError,
@@ -99,6 +108,7 @@ import { loadSnapshot, type Part, type Parts, saveSnapshot } from "./snapshot";
 import { setTagStyles } from "./tags";
 import { counts, renderYourMoveSection, shownInYourMove, type YourMoveView } from "./yourMove";
 import { activateFabric, deactivateFabric } from "./fabric";
+import { queuedContext, type RequestQueue } from "./requestQueue";
 
 const REFRESH_MS = 20_000;
 /** What a card's button says while its section shows this device's saved copy. */
@@ -659,12 +669,21 @@ export function deactivateDashboard(): void {
   onFocus = null;
 }
 
+let requestQueue: RequestQueue | null = null;
+
 defineExtension({
-  async activate(context) {
+  async activate(raw) {
+    // One queue for every request the page sends; a second activation starts with an empty one.
+    requestQueue?.dispose();
+    const queued = queuedContext(raw);
+    requestQueue = queued.queue;
+    const context = queued.context;
     if (context.view === "fabric") await activateFabric(context);
     else await activateDashboard(context);
   },
   deactivate() {
+    requestQueue?.dispose();
+    requestQueue = null;
     deactivateFabric();
     deactivateDashboard();
   },

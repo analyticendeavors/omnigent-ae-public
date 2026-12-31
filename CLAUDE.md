@@ -43,6 +43,12 @@ this repository sees only this checkout:
    `README.md`. Do not flag an action version as invalid just because it is newer
    than your training data.
 
+## Changelog
+
+Every PR adds one file, `docs/changelog.d/<branch>.md`, and never edits `docs/CHANGELOG.md`.
+The format is in `docs/changelog.d/README.md`; CI (`scripts/changelog.py check`) fails a PR
+without one. A fold PR before each public release moves the fragments into the changelog.
+
 ## Review guidance
 
 - Commit subjects are sentences. Docs carry the why, with dates. Error messages say

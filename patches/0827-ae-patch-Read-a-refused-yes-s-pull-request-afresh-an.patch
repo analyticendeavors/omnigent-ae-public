@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:59:48 -0800
+Subject: [PATCH] [ae-patch] Read a refused yes's pull request afresh, and say
+ when new commits overtake a stored yes
+
+The app keeps a read for 30 seconds, so the read after a refused yes returned
+the old card, and the yes stayed on for a pull request that was a draft by then.
+That read now always asks the server.
+
+A yes the server stored for a head the card no longer shows ended in silence.
+It now shows the toast a refused one shows: it does not count for the new
+commits.
+
+On a phone, or in a short window, a card with pictures is taller than the
+dock's list, and the line about a press and its answer sat behind the pinned
+reply row. A press made in the card now centres both in the list.
+---
+ .../aeProgress/AeLookApprove.test.tsx         | 71 +++++++++++++++++++
+ .../components/aeProgress/AeLookApprove.tsx   | 12 +++-
+ web/src/lib/aeProgressLookInView.ts           | 32 +++++++++
+ web/src/lib/aeProgressLookPress.ts            |  5 +-
+ 4 files changed, 117 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/lib/aeProgressLookInView.ts
+
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index b074d8f1c0440706a802c7afbf8901259b8eae9c..3cb9874f965452071d801d1e52bf12ea6ae79cc5 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -1159,6 +1159,77 @@ describe("AeLookApprove: a press never looks dead", () => {
+     ]);
+   });
+ 
++  it("says so when a yes the server stored was overtaken by new commits", async () => {
++    const post = held();
++    routes({ post: post.answer });
++    const client = newClient();
++    const view = render(show(client));
++    fireEvent.click(await screen.findByTestId("ae-q-look-merge"));
++    view.rerender(show(client, { sha: "e".repeat(40) }));
++    await act(tick);
++    post.release(json(200, { sha: SHA, at: 1_765_500_000, covers_look: true }));
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-approve")).toBeEnabled());
++    expect(toasts.seen).toEqual([
++      "New commits arrived while your press was on its way, so it does not count for them. Look again, then press again.",
++    ]);
++  });
++
++  it("reads the pull request again after a refused yes, however fresh the last read", async () => {
++    let card = { state: "open", draft: false };
++    routes({ post: refusal(DRAFT_REFUSAL) });
++    withPull(() => card);
++    // The app's own client keeps a read for 30 s.
++    const client = new QueryClient({
++      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
++    });
++    render(show(client));
++    const merge = await screen.findByTestId("ae-q-look-merge");
++    await waitFor(() => expect(calls(PR_READ_URL)).toHaveLength(1));
++    card = { state: "open", draft: true };
++    fireEvent.click(merge);
++    await screen.findByTestId("ae-q-look-error");
++    await waitFor(() => expect(merge).toBeDisabled());
++    expect(screen.getByTestId("ae-q-look-help").textContent).toBe(DRAFT_HELP);
++  });
++
++  it("brings a press's line and its outcome into view, and nothing on a plain draw", async () => {
++    const seen: (string | undefined)[] = [];
++    const had = Element.prototype.scrollIntoView;
++    Element.prototype.scrollIntoView = function scrolled(this: HTMLElement) {
++      seen.push(this.dataset.testid);
++    };
++    try {
++      let post = held();
++      routes({ post: () => post.answer() });
++      const client = newClient();
++      const view = render(show(client));
++      const press = async () => {
++        await waitFor(() => expect(screen.getByTestId("ae-q-look-merge")).toBeEnabled());
++        fireEvent.click(screen.getByTestId("ae-q-look-merge"));
++        await screen.findByTestId("ae-q-look-pending");
++      };
++      await press();
++      expect(seen).toEqual(["ae-q-look-pending"]);
++      post.release(refusal("Refused here."));
++      await screen.findByTestId("ae-q-look-error");
++      expect(seen).toEqual(["ae-q-look-pending", "ae-q-look-error"]);
++      // Drawn again with the refusal stored, and read again: no press, no scroll.
++      view.unmount();
++      render(show(client));
++      await screen.findByTestId("ae-q-look-merge");
++      expect(screen.getByTestId("ae-q-look-error")).toBeTruthy();
++      await act(() => client.refetchQueries({ queryKey: ["ae-pr"] }));
++      expect(seen).toHaveLength(2);
++      post = held();
++      await press();
++      post.release(json(200, { sha: SHA, at: 1_765_500_000, covers_look: true }));
++      await screen.findByTestId("ae-q-look-armed");
++      expect(seen.slice(2)).toEqual(["ae-q-look-pending", "ae-q-look-armed"]);
++    } finally {
++      Element.prototype.scrollIntoView = had;
++    }
++  });
++
+   it("never shows one card's refusal on another card or another pull request", async () => {
+     routes({ post: refusal("Refused here.") });
+     const client = newClient();
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index ff722f6b8c716c536cd470b38c60bbed838f0785..30c223e21f81df6799247c19d744459a3a734dde 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect } from "react";
++import { useEffect, useRef } from "react";
+ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { GitMergeIcon, GitPullRequestIcon } from "lucide-react";
+ import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+@@ -35,6 +35,7 @@ import {
+   aeRunLookPress,
+   useAeLookPress,
+ } from "@/lib/aeProgressLookPress";
++import { useAeLookInView } from "@/lib/aeProgressLookInView";
+ import { type AeBranchUpdate, aeBranchUpdatePending } from "@/lib/aeActionDock";
+ import { AE_PR_POLL_MS, type AePrCard, fetchAePrCard } from "@/lib/aePrs";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+@@ -102,6 +103,8 @@ export function AeLookApprove({
+   const press = useAeLookPress(cardId, aeLookScope(binding));
+   const { unsure, actedAt, done, yes: localYes } = press;
+   const busy = press.act !== null;
++  const root = useRef<HTMLDivElement>(null);
++  const followPress = useAeLookInView(root, busy);
+   const pullKey = ["ae-pr", binding.repo, binding.number] as const;
+   const gate = useQuery({
+     queryKey: gateKey(binding),
+@@ -111,7 +114,8 @@ export function AeLookApprove({
+     staleTime: 30_000,
+   });
+ 
+-  const run = (act: AeLookAct, work: () => Promise<AeLookTaken>) =>
++  const run = (act: AeLookAct, work: () => Promise<AeLookTaken>) => {
++    followPress();
+     void aeRunLookPress(client, { cardId, binding, act }, work, (refused) => {
+       void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+       void client.invalidateQueries({ queryKey: gateKey(binding) });
+@@ -125,10 +129,13 @@ export function AeLookApprove({
+             client.fetchQuery({
+               queryKey: pullKey,
+               queryFn: () => fetchAePrCard(binding.repo, binding.number, true),
++              // The app keeps a read for 30 s, and would hand that one back here.
++              staleTime: 0,
+             }),
+           )
+           .catch(() => {});
+     });
++  };
+   const approve = () => {
+     if (done || answered) return;
+     run("approve", async () => {
+@@ -279,6 +286,7 @@ export function AeLookApprove({
+ 
+   return (
+     <div
++      ref={root}
+       className="mt-1.5 mb-2"
+       data-testid="ae-q-look"
+       data-form={own ? "own" : yes !== null ? "armed" : offer ? "merge" : "plain"}
+diff --git a/web/src/lib/aeProgressLookInView.ts b/web/src/lib/aeProgressLookInView.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..810c7a410bc91daa1a1e9a12328bedd1b8a554f0
+--- /dev/null
++++ b/web/src/lib/aeProgressLookInView.ts
+@@ -0,0 +1,32 @@
++// Brings a look card's press line and its outcome into view (omnigent-ae, 2026-12-21). On a
++// phone, or in a short window, a card with pictures is taller than the dock's list, and the lines
++// under its buttons sit below the fold or behind the reply row pinned to the list's bottom edge.
++
++import { type RefObject, useLayoutEffect, useRef } from "react";
++
++const PENDING = '[data-testid="ae-q-look-pending"]';
++const REFUSED = '[data-testid="ae-q-look-error"]';
++const ARMED = '[data-testid="ae-q-look-armed"]';
++
++/**
++ * Scroll `card` to its pending line when a press made here starts, and to its refusal or its
++ * "yes is in" box when that press ends. Call the returned function on a press: a first draw, a
++ * poll or a press made in another copy of the card moves nothing.
++ *
++ * Centred, not "nearest": the browser counts a line behind the pinned row as in view, and the
++ * middle clears that row, which unpins before it fills half the list (`aePinRoom.ts`).
++ */
++export function useAeLookInView(card: RefObject<HTMLElement | null>, busy: boolean): () => void {
++  const mine = useRef(false);
++  useLayoutEffect(() => {
++    if (!mine.current) return;
++    if (!busy) mine.current = false;
++    const line = busy
++      ? card.current?.querySelector(PENDING)
++      : (card.current?.querySelector(REFUSED) ?? card.current?.querySelector(ARMED));
++    line?.scrollIntoView?.({ block: "center" });
++  }, [card, busy]);
++  return () => {
++    mine.current = true;
++  };
++}
+diff --git a/web/src/lib/aeProgressLookPress.ts b/web/src/lib/aeProgressLookPress.ts
+index d3c443bd1d7fd58cb13dcb1f92356fc3d5412a73..7eba418dca4269c6243afe64e45ebba145dfb9bc 100644
+--- a/web/src/lib/aeProgressLookPress.ts
++++ b/web/src/lib/aeProgressLookPress.ts
+@@ -190,7 +190,10 @@ export async function aeRunLookPress(
+     if (was.scope === scope) {
+       store({ ...was, failure: null, ...changed, act: null, actedAt: Date.now() });
+       onTaken?.();
+-    } else store({ ...was, act: null });
++    } else {
++      store({ ...was, act: null });
++      if (press.act === "yes") showToast(AE_LOOK_OVERTAKEN, { duration: AE_REFUSAL_TOAST_MS });
++    }
+   } catch (error: unknown) {
+     refused = true;
+     const failure = refusalOf(error, press.act, press.binding);

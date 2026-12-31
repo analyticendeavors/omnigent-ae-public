@@ -16,6 +16,8 @@ import {
   fetchSocial,
   fetchSocialSlot,
   reopenSocial,
+  saveSocialDraft,
+  sendSocialDbx,
   type SocialSlot,
   type SocialSlotDetail,
   type SocialView,
@@ -23,13 +25,16 @@ import {
 import { type Panel, reloadPanel } from "./attention";
 import { el } from "./dom";
 import { sayInRow } from "./rowMessages";
-import { checkIcon, copyIcon, downloadIcon, externalLinkIcon, photoIcon, skipIcon } from "./icons";
+import { checkIcon, copyIcon, downloadIcon, externalLinkIcon, photoIcon, sendIcon, skipIcon } from "./icons";
 import { forgetHistory } from "./historyCache";
 import { socialPictureFor, toast, toastLine } from "./needsMore";
 import { shareAvailable, usesShareSheet } from "./socialShare";
 import { canCopyFresh, copyDraft, openNeedsEditor, openPost, postPosted, postSkipped, startFreshCopy } from "./socialActions";
-import { rememberDraft } from "./socialDrafts";
-import { canCopyPicture, copyPicture, downloadPicture, loadedVisual, revokePictureUrls, visualState } from "./socialVisual";
+import { CLOSING_TOO_LONG, collabStrip, withClosingLine } from "./socialCollab";
+import { DBX_LABEL, DBX_TITLE } from "./socialDbx";
+import { forgetFullDraft, rememberDraft } from "./socialDrafts";
+import { countChars, LIMIT } from "./social/postText";
+import { canCopyPicture, copyPicture, downloadPicture, loadedVisual, motionOn, revokePictureUrls, sharedVisual, visualState } from "./socialVisual";
 
 // ── the post, read again each time its row draws ───────────────────────────
 
@@ -171,7 +176,8 @@ function lineHost(p: Panel, id: string): HTMLElement {
 const planBusy = new Set<string>();
 
 /** What the listed item says about its post: when it changes, the post is read again. */
-const itemSig = (item: AttentionItem): string => `${item.fingerprint}|${item.kind}`;
+// The picture's key is in it: a new pick changes the strip's diagram link, so the post is read again.
+const itemSig = (item: AttentionItem): string => `${item.fingerprint}|${item.kind}|${item.visual?.key ?? ""}`;
 const planButtons = new Map<string, Set<HTMLButtonElement>>();
 
 const mounted = new WeakSet<HTMLButtonElement>();
@@ -302,7 +308,15 @@ export function skipButton(p: Panel, item: AttentionItem): HTMLButtonElement {
 /**
  * The closed row's action: Copy text. The draft is read fresh (a closed row has not loaded the post), then copied.
  */
-export function closedCopyButton(p: Panel, item: AttentionItem): HTMLButtonElement {
+/**
+ * *say* (2026-12-10) takes the result words in place of the row's message line: the Overview's Copy oldest passes
+ * one that writes them on its own button when the oldest row is not drawn (its source or kind heading is folded).
+ */
+export function closedCopyButton(
+  p: Panel,
+  item: AttentionItem,
+  say: (text: string, kind: "error" | "info") => void = (text, kind) => sayInRow(p, item.id, text, kind, p.root),
+): HTMLButtonElement {
   const node = barButton("Copy text", copyIcon(), "Copy the draft", `${item.id}:copy`);
   node.addEventListener("click", () => {
     if (node.disabled) return;
@@ -313,9 +327,9 @@ export function closedCopyButton(p: Panel, item: AttentionItem): HTMLButtonEleme
         const state = postOf(item.slot as string);
         const text = state.status === "ready" ? state.text : null;
         if (state.status === "failed") {
-          sayInRow(p, item.id, `The post could not be loaded (${describeError(state.error)}). Open the row and try again.`, "error", p.root);
+          say(`The post could not be loaded (${describeError(state.error)}). Open the row and try again.`, "error");
         } else if (text === null) {
-          sayInRow(p, item.id, "No draft yet. Open the row, then Open the post to write it.", "info", p.root);
+          say("No draft yet. Open the row, then Open the post to write it.", "info");
         } else {
           setLabel(node, await copyDraft(text));
         }
@@ -427,6 +441,11 @@ export function socialRow(p: Panel, item: AttentionItem): SocialRow {
       foot.append(el("span", { class: "meta nt-post-meta" }, `${[...text].length} characters \u00b7 ${draftState}`));
       children.push(foot);
     }
+    // The "Before you post" strip of a LinkedIn Short or a matching LinkedIn video post (2026-11-30), under the draft.
+    if (ready) {
+      const link = ready.detail.diagram_steps;
+      children.push(collabStrip(ready.detail.collab_steps, context, line, link && { url: link.url, draft: text, add: addClosingLine }));
+    }
     post.replaceChildren(...children.filter((n): n is HTMLElement => n !== null));
     // The picture's identity can be only on the slot's detail: paint it again now that the detail may have it.
     made?.repaint();
@@ -447,6 +466,29 @@ export function socialRow(p: Panel, item: AttentionItem): SocialRow {
       if (state.status !== "ready" || state.text === null) throw new Error("There is no draft for this post any more");
       return { text: state.text, held: state.stale === true };
     });
+
+  /** The strip's "Add to post": onto the newest draft only, saved the way the Social card saves. */
+  const addClosingLine = async (): Promise<void> => {
+    try {
+      const fresh = await readFresh();
+      if (fresh.held) throw new Error("the newest draft could not be read");
+      const next = withClosingLine(fresh.text);
+      if (next === fresh.text) return;
+      if (countChars(next) > LIMIT) {
+        line(CLOSING_TOO_LONG, "error");
+        return;
+      }
+      const state = postOf(slotId);
+      await saveSocialDraft(context, slotId, next, state.status === "ready" ? state.detail.topic : null);
+    } catch (error) {
+      line(`Could not add the closing line (${describeError(error)}). Try again, or open the post to add it.`, "error");
+      return;
+    }
+    forgetFullDraft(slotId);
+    await loadPost(context, slotId, itemSig(item), true);
+    paint();
+    line("Added the closing line and saved the draft.", "ok");
+  };
 
   copy.addEventListener("click", () => {
     const held = heldDraft(slotId);
@@ -561,13 +603,14 @@ export function socialRow(p: Panel, item: AttentionItem): SocialRow {
     if (!blob) return;
     // Started here, inside the click, before any await (the PNG conversion runs inside the clipboard write).
     void copyPicture(blob).then((failure) => {
-      setLabel(copyPic, failure === null ? "Picture copied" : "Copy failed");
+      const still = motionOn(slotFor(item, postOf(slotId)));
+      setLabel(copyPic, failure === null ? (still ? "Still copied, not the GIF" : "Picture copied") : "Copy failed");
       if (failure !== null) line(`Could not copy the picture (${failure}).${/download/i.test(failure) ? "" : " Use Download instead."}`, "error");
     });
   });
 
   savePic.addEventListener("click", () => {
-    const blob = loadedVisual(slotFor(item, postOf(slotId)));
+    const blob = sharedVisual(slotFor(item, postOf(slotId)));
     if (!blob) return;
     if (downloadPicture(blob, nameOf())) setLabel(savePic, "Downloaded");
     else line("This page cannot save the picture here. Open the post and save it from there.", "error");
@@ -583,4 +626,63 @@ export function socialRow(p: Panel, item: AttentionItem): SocialRow {
     buttons,
     hint: "Skip post takes it out of the Social plan. Snooze hides this row for a while.",
   };
+}
+
+// ── DBX Tracker (2026-12-05) ────────────────────────────────────────────────
+
+export interface DbxRow {
+  /** The title, the link the send carries and, after a failed send, why. */
+  body: HTMLElement;
+  /** DBX Tracker (primary), then Open video. */
+  buttons: HTMLButtonElement[];
+}
+
+/**
+ * The opened row of an aired Databricks-topic video (kind dbx-live): one tap queues the submit through the Social
+ * card's own route, from the video's LinkedIn post (`item.dbx_slot`); the row leaves on the reload. The link shown is
+ * the server's; the video's own link (`item.url`) is built from its id there, never from text.
+ */
+export function dbxRow(p: Panel, item: AttentionItem): DbxRow {
+  const slotId = item.dbx_slot as string;
+  // Messages go to the row's line, which the phone sheet mirrors; a toast would sit behind the sheet.
+  const line = (text: string, tone: "error" | "info" | "ok"): void => sayInRow(p, item.id, text, tone, lineHost(p, item.id));
+  const send = barButton(DBX_LABEL, sendIcon(), DBX_TITLE, `${item.id}:dbx`);
+  send.classList.replace("btn-quiet", "btn-primary");
+  send.classList.add("dbx-btn");
+  send.addEventListener("click", () => {
+    if (send.disabled) return;
+    send.disabled = true;
+    void (async () => {
+      try {
+        await sendSocialDbx(p.context, slotId);
+      } catch (error) {
+        send.disabled = false;
+        line(`Could not queue it for the DBX Tracker (${describeError(error)}). Nothing changed; try again.`, "error");
+        return;
+      }
+      // On success the button stays off until the reload replaces the row, so a second tap cannot send again.
+      forgetHistory(item.id);
+      toastLine(p, `Queued for the DBX Tracker: ${item.title}`, "ok");
+      await reloadPanel(p).catch(() => undefined);
+    })();
+  });
+  const video = barButton("Open video", externalLinkIcon(), "Open the video on YouTube", `${item.id}:video`);
+  video.addEventListener("click", () => {
+    void (async () => {
+      try {
+        await p.context.navigation.openExternal(item.url);
+      } catch (error) {
+        line(`Could not open the video from here (${describeError(error)}): ${item.url}`, "error");
+      }
+    })();
+  });
+  const error = item.dbx?.error;
+  const body = el(
+    "section",
+    { class: "nt-post nt-dbx", "aria-label": "DBX Tracker" },
+    el("h3", { class: "nt-sec-h" }, item.title),
+    el("p", { class: "meta nt-dbx-link" }, `Sends: ${item.dbx?.link ?? item.url}`),
+    error ? el("p", { class: "nt-post-note nt-post-bad", role: "status" }, `The last send failed: ${error}`) : null,
+  );
+  return { body, buttons: [send, video] };
 }

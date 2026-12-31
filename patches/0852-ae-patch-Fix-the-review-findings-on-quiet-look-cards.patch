@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:40:24 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on quiet look cards
+
+One store holds a look card's typed reply in both of its forms, every quiet look card has its own line, a card turning ready sends a notification, and a conflicted draft shows no Mark ready while its chat works.
+---
+ web/src/components/AeActionDock.tsx           |  2 +-
+ .../aeProgress/AeGettingReadyRow.tsx          | 21 +++++----
+ .../aeProgress/AeHandedOffBand.test.tsx       | 15 ++++++-
+ .../components/aeProgress/AeHandedOffBand.tsx | 10 +++--
+ .../aeProgress/AeProgressTrack.test.tsx       | 14 ++++--
+ .../components/aeProgress/AeQuestionCards.tsx | 42 +++++++++++-------
+ web/src/hooks/useIdleNotifications.test.tsx   | 43 ++++++++++++++++++-
+ web/src/hooks/useIdleNotifications.ts         | 21 ++++++++-
+ web/src/lib/aeActionDock.test.ts              |  1 +
+ web/src/lib/aeActionDock.ts                   |  5 ++-
+ web/src/lib/aeWaitingCards.test.ts            |  3 ++
+ web/src/lib/aeWaitingInbox.ts                 |  9 ++--
+ 12 files changed, 145 insertions(+), 41 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index e509a1633c904b15ad7ac0c8de8653660c788919..2c68fd215f03671aa6e97164b11938657ff3a204 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -562,7 +562,7 @@ function ItemActions({
+       );
+     case "draft":
+       return aePrConflicts(item.card) ? (
+-        <DockFix url={item.url} fallback={<MarkReadyButton item={item} />} />
++        <DockFix url={item.url} fallback={item.working ? null : <MarkReadyButton item={item} />} />
+       ) : (
+         <MarkReadyButton item={item} />
+       );
+diff --git a/web/src/components/aeProgress/AeGettingReadyRow.tsx b/web/src/components/aeProgress/AeGettingReadyRow.tsx
+index b4142c89611d274a82c0f6df301d092479ca3f72..a9df266765b109a7a06a3719772a7b470b373472 100644
+--- a/web/src/components/aeProgress/AeGettingReadyRow.tsx
++++ b/web/src/components/aeProgress/AeGettingReadyRow.tsx
+@@ -18,7 +18,7 @@ import {
+ } from "@/lib/aeMergeForMe";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { useNavigate } from "@/lib/routing";
+-import { aeEarlyReplies, QuestionCard } from "./AeQuestionCards";
++import { aeKeepLookReply, aeLookReplies, QuestionCard } from "./AeQuestionCards";
+ import { AeKeptEndedNote, AeMergeYesFailure, useAeMergePress } from "./AeMergeForMe";
+ 
+ const LINK =
+@@ -129,12 +129,7 @@ export function AeGettingReadyRow({
+ /** The look card before it can be pressed: grey, since it is not one of the owner's waits yet. */
+ function EarlyLook({ item, onDone }: { item: AeWaitingItem; onDone: () => void }) {
+   const navigate = useNavigate();
+-  const [reply, setReply] = useState(() => aeEarlyReplies.get(item.id)?.text ?? "");
+-  const keep = (change: Partial<{ text: string; files: File[] }>) => {
+-    const next = { ...(aeEarlyReplies.get(item.id) ?? { text: "", files: [] }), ...change };
+-    if (next.text || next.files.length > 0) aeEarlyReplies.set(item.id, next);
+-    else aeEarlyReplies.delete(item.id);
+-  };
++  const [reply, setReply] = useState(() => aeLookReplies.get(item.id)?.text ?? "");
+   return (
+     <QuestionCard
+       item={item}
+@@ -142,12 +137,16 @@ function EarlyLook({ item, onDone }: { item: AeWaitingItem; onDone: () => void }
+       reply={reply}
+       onReply={(text) => {
+         setReply(text);
+-        keep({ text });
++        aeKeepLookReply(item.id, { text });
+       }}
+-      attached={aeEarlyReplies.get(item.id)?.files}
+-      onAttached={(files) => keep({ files })}
++      attached={aeLookReplies.get(item.id)?.files}
++      onAttached={(files) => aeKeepLookReply(item.id, { files })}
+       onDismiss={onDone}
+-      onAnswered={onDone}
++      onAnswered={() => {
++        // The card goes with this, before it can report its files sent.
++        aeLookReplies.delete(item.id);
++        onDone();
++      }}
+       onJump={() => navigate(item.url)}
+     />
+   );
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.test.tsx b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+index 9521e41f73a38777d9be7d50b0d928bd858ed263..25b4956cd00360004659b7c53e5bfe7c133ca7c1 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.test.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const fetchMock = vi.hoisted(() => vi.fn());
+@@ -12,7 +12,7 @@ vi.mock("@/lib/routing", async (original) => ({
+ 
+ import { aeHandedOffHoldKey, type AeHandedOff } from "@/lib/aeFamilyHandedOff";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+-import { aeCardHoldOf, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY, aeCardHoldOf, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AeHandedOffBand } from "./AeHandedOffBand";
+ 
+ const item = (over: Partial<AeWaitingItem> = {}): AeWaitingItem => ({
+@@ -126,6 +126,17 @@ describe("AeHandedOffBand", () => {
+     expect(navigateMock).toHaveBeenCalledWith("/c/h1");
+   });
+ 
++  it("keeps a look card a push made unready answerable while its reply is typed", () => {
++    const look = item({ id: "card_look", kind: "look", choices: [] });
++    const { client, poll } = show(handedOf([look]));
++    fireEvent.change(cardOf("card_look").getByRole("textbox"), { target: { value: "Bigger" } });
++    const unready = { ...look, getting_ready: true };
++    act(() => client.setQueryData(AE_WAITING_QUERY_KEY, { items: [unready] }));
++    poll(handedOf([]));
++    expect(cardOf("card_look").getByRole("textbox")).toHaveValue("Bigger");
++    expect(cardOf("card_look").queryByTestId("ae-q-dismiss")).toBeNull();
++  });
++
+   it("keeps each card's typed reply across polls, and holds it for the dock", () => {
+     const { client, poll } = show(handedOf([item(), OLDER]));
+     const hold = () => aeCardHoldOf(client, aeHandedOffHoldKey("me"))?.item.id ?? null;
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.tsx b/web/src/components/aeProgress/AeHandedOffBand.tsx
+index 969a3e5cf6a38a43b110fd313bfee3a6dfb360c4..9a693a263de2751b13115b81d0ef5890b1ab292d 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.tsx
+@@ -8,7 +8,7 @@ import { QuestionCard } from "@/components/aeProgress/AeQuestionCards";
+ import { AE_BTN, AE_BTN_OTHER, AE_NEUTRAL_CARD } from "@/lib/aeButtonLook";
+ import { type AeHandedOff, aeHandedOffHoldKey, aeHandedOffLabel } from "@/lib/aeFamilyHandedOff";
+ import { aeReadingNote } from "@/lib/aeReadingAnswer";
+-import { type AeWaitingItem, aeSetCardHold } from "@/lib/aeWaitingCards";
++import { type AeWaitingItem, aeSetCardHold, useAeWaitingShown } from "@/lib/aeWaitingCards";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+@@ -38,9 +38,13 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+-  const live = new Set(handed.cards.map((card) => card.id));
++  // A look card that stops being ready under a typed reply left the band, but is not answered.
++  const unready = (useAeWaitingShown() ?? []).filter(
++    (item) => item.getting_ready && item.id in drafts,
++  );
++  const live = new Set([...handed.cards, ...unready].map((card) => card.id));
+   const gone = Object.values(drafts).flatMap(({ item }) => (live.has(item.id) ? [] : [item]));
+-  const cards = [...handed.cards, ...gone].sort((a, b) => b.asked_at - a.asked_at);
++  const cards = [...handed.cards, ...unready, ...gone].sort((a, b) => b.asked_at - a.asked_at);
+   const queued = useChatStore((st) => st.queuedMessages);
+   const answered = (item: AeWaitingItem) => live.has(item.id) && aeReadingNote(item, queued);
+   const count = cards.filter((item) => !answered(item)).length + handed.prompts.length;
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 454eee9662375b35142e3ecb4bc7f62147ab408e..0c7b41a4a0abe74d42273211cff28193cc7d71c1 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -14,7 +14,7 @@ import { AeActionDock } from "@/components/AeActionDock";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+ import { AeProgressTrack } from "@/components/aeProgress/AeProgressTrack";
+-import { aeEarlyReplies } from "@/components/aeProgress/AeQuestionCards";
++import { aeLookReplies } from "@/components/aeProgress/AeQuestionCards";
+ import { parseAeProgress } from "@/lib/aeProgress";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+@@ -1301,9 +1301,17 @@ describe("a merge wait whose checks have not all passed", () => {
+     expect(screen.getByTestId("ae-questions")).toHaveTextContent("Look at the new pills");
+     expect(screen.queryByTestId("ae-getting-ready-row")).toBeNull();
+     expect(screen.queryByTestId("ae-q-dismiss")).toBeNull();
++    // Emptied to be written again, it stays too, until the tray closes.
+     fireEvent.change(field(), { target: { value: "" } });
+-    await waitFor(() => expect(screen.queryByTestId("ae-questions")).toBeNull());
+-    expect(aeEarlyReplies.size).toBe(0);
++    expect(field()).toHaveValue("");
++    fireEvent.change(field(), { target: { value: "Rounder pills" } });
++    fireEvent.click(await track());
++    await openSheet();
++    fireEvent.click(screen.getByTestId("ae-getting-ready-see"));
++    // The newest words, in whichever form the card has now.
++    expect(field()).toHaveValue("Rounder pills");
++    fireEvent.change(field(), { target: { value: "" } });
++    expect(aeLookReplies.size).toBe(0);
+   });
+ 
+   it("keeps its line in reach in a chat with no plan", async () => {
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index deb79b59eef9bece8891ee53bb62cbe5f617bbe8..f8be6c398aa6711f5dcd9001d7e7827e297b8425 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -180,18 +180,16 @@ export function AeQuestionCards({
+ }
+ 
+ /**
+- * Replies begun on a look card opened early from its quiet line (AeGettingReadyRow), by card id:
+- * when it turns ready mid-reply, its full card carries on from these.
++ * Replies begun on look cards, by card id. Such a card moves between its full form here and its
++ * quiet line (AeGettingReadyRow) as its pull request turns ready or not; both write a reply here,
++ * and only here, so a move never loses it or brings back older words.
+  */
+-export const aeEarlyReplies = new Map<string, { text: string; files: File[] }>();
++export const aeLookReplies = new Map<string, { text: string; files: File[] }>();
+ 
+-/** Once the full card has its own copy of a begun reply's part, that part is dropped here. */
+-function dropEarly(id: string, part: "text" | "files") {
+-  const early = aeEarlyReplies.get(id);
+-  if (!early) return;
+-  const left = part === "text" ? { ...early, text: "" } : { ...early, files: [] };
+-  if (left.text || left.files.length > 0) aeEarlyReplies.set(id, left);
+-  else aeEarlyReplies.delete(id);
++export function aeKeepLookReply(id: string, change: Partial<{ text: string; files: File[] }>) {
++  const next = { ...(aeLookReplies.get(id) ?? { text: "", files: [] }), ...change };
++  if (next.text || next.files.length > 0) aeLookReplies.set(id, next);
++  else aeLookReplies.delete(id);
+ }
+ 
+ const NO_STEPS: readonly AeWaitingItem[] = [];
+@@ -225,6 +223,7 @@ function Section({
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
+   // Files pasted into a card's reply by card id, kept across card switches like the drafts.
+   const [attached, setAttached] = useState<Record<string, File[]>>({});
++  const [, setLookEdits] = useState(0);
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+   const lastShown = useRef<AeWaitingItem | null>(null);
+   // The card opened from a row's Answer: its reply field takes the focus.
+@@ -235,8 +234,8 @@ function Section({
+   const steps = allSteps.filter((step) => !items.some((item) => item.id === step.id));
+   const live = all.find((c) => c.id === selected) ?? null;
+   const stale = lastShown.current;
+-  const replyOf = (id: string) => drafts[id] ?? aeEarlyReplies.get(id)?.text ?? "";
+-  const filesOf = (id: string) => attached[id] ?? aeEarlyReplies.get(id)?.files;
++  const replyOf = (id: string) => aeLookReplies.get(id)?.text ?? drafts[id] ?? "";
++  const filesOf = (id: string) => aeLookReplies.get(id)?.files ?? attached[id];
+   const replyHeld = (id: string) => Boolean(replyOf(id).trim() || filesOf(id)?.length);
+   const gone = !live && selected !== null && stale?.id === selected && replyHeld(selected);
+   const full = live ?? (gone ? stale : (all[0] ?? null));
+@@ -248,7 +247,9 @@ function Section({
+   const readingLines = reading.map(({ item, note }) => (
+     <AeReadingAnswer key={item.id} item={item} note={note} onJump={() => navigate(item.url)} />
+   ));
+-  const holding = Boolean(full && (gone || replyHeld(full.id)));
++  // A card that is no longer ready is here only by its hold, which emptying its reply to rewrite
++  // it must not end.
++  const holding = Boolean(full && (gone || replyHeld(full.id) || full.getting_ready));
+   useEffect(() => {
+     if (live) lastShown.current = live;
+     // Pin the card the section moved to, so the next poll keeps it.
+@@ -281,8 +282,14 @@ function Section({
+     );
+   }
+   const count = all.length + steps.length + (gone ? 1 : 0);
++  // A look card's reply lives in aeLookReplies; the redraw comes from its count here.
++  const isLook = (id: string) => full?.id === id && full.kind === "look";
+   const setDraft = (id: string, text: string) => {
+-    dropEarly(id, "text");
++    if (isLook(id)) {
++      aeKeepLookReply(id, { text });
++      setLookEdits((was) => was + 1);
++      return;
++    }
+     setDrafts((was) => {
+       if (text) return { ...was, [id]: text };
+       const { [id]: _dropped, ...others } = was;
+@@ -290,7 +297,12 @@ function Section({
+     });
+   };
+   const setFiles = (id: string, files: File[]) => {
+-    dropEarly(id, "files");
++    if (isLook(id)) {
++      if (filesOf(id) === files || (!filesOf(id)?.length && files.length === 0)) return;
++      aeKeepLookReply(id, { files });
++      setLookEdits((was) => was + 1);
++      return;
++    }
+     setAttached((was) => {
+       if (files.length > 0) return was[id] === files ? was : { ...was, [id]: files };
+       if (!(id in was)) return was;
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index a6d5bbb25b8473ffd425d3b5131bb23adc0542d3..f3147235770d8f727595ab16e3d92ea4aae16a0c 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -53,7 +53,7 @@ vi.mock("@/lib/aeWaitingCards", async (importOriginal) => ({
+ }));
+ 
+ import type { Conversation } from "@/hooks/useConversations";
+-import { aeWaitingCardFor } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY, aeWaitingCardFor } from "@/lib/aeWaitingCards";
+ import {
+   getNotificationPermission,
+   requestNotificationPermission,
+@@ -185,6 +185,47 @@ afterEach(() => {
+   vi.restoreAllMocks();
+ });
+ 
++describe("useIdleNotifications look cards", () => {
++  const look = (over: object = {}) => ({
++    id: "c1",
++    kind: "look",
++    text: "Look at the pills",
++    session_id: "a",
++    asked_at: 1,
++    url: "/c/a?message=m1",
++    ...over,
++  });
++  const list = (...items: object[]) =>
++    act(() => {
++      client.setQueryData(AE_WAITING_QUERY_KEY, { items });
++      vi.advanceTimersByTime(1); // the query tells its readers on a timer
++    });
++
++  it("notifies once when a card that could not be pressed turns ready", () => {
++    setConversations([conv("a", "idle")]);
++    list(look({ getting_ready: true }));
++    renderHook(() => useIdleNotifications());
++    expect(showMock).not.toHaveBeenCalled();
++    list(look());
++    list(look({ asked_at: 2 }));
++    expect(showMock).toHaveBeenCalledOnce();
++    expect(showMock.mock.calls[0][0]).toMatchObject({
++      title: "a",
++      body: "Look at the pills",
++      navigatePath: "/c/a?message=m1",
++    });
++  });
++
++  it("stays quiet for one ready from the start, one answered, and the chat in view", () => {
++    setConversations([conv("a", "idle"), conv("b", "idle")]);
++    setWindowFocused(true);
++    list(look({ getting_ready: true }), look({ id: "c2", session_id: "b", getting_ready: true }));
++    renderHook(() => useIdleNotifications("a"));
++    list(look(), look({ id: "c2", session_id: "b", merging: true }), look({ id: "c3" }));
++    expect(showMock).not.toHaveBeenCalled();
++  });
++});
++
+ describe("useIdleNotifications turn-end transitions", () => {
+   it("notifies when a session goes running -> idle while not actively viewed", async () => {
+     setConversations([conv("a", "running")]);
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index c662504e8ce7d8c69663d35c3090c0ae16b5b55d..eddd148edb350593c7988eaab4bf421bb16aa8ec 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -39,7 +39,8 @@ import { useEffect, useRef } from "react";
+ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+ import { cachedApprovalSummaryText } from "@/lib/aeApprovalToast";
+ import { useAeBadgeCount } from "@/lib/aeBadgeScope";
+-import { aeNotifyText, aeWaitingCardFor } from "@/lib/aeWaitingCards";
++import { aeNotifyText, aeWaitingCardFor, useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { aeWaitsOnOwner } from "@/lib/aeWaitsOnOwner";
+ import { useNavigate } from "@/lib/routing";
+ import type { Conversation } from "@/hooks/useConversations";
+ import {
+@@ -289,6 +290,24 @@ export function useIdleNotifications(activeConversationId?: string): void {
+     // pushBadge and the focus state are refs; rerun only when the map changes.
+   }, [unseenTick]);
+ 
++  // AE: a look card that could not be pressed when its chat stopped asks now that it can (its pull
++  // request turned ready with no turn of the chat), so this is its first notification.
++  const waitingItems = useAeWaitingShown();
++  const unreadyLooks = useRef<ReadonlySet<string>>(new Set());
++  useEffect(() => {
++    if (waitingItems === undefined) return;
++    const was = unreadyLooks.current;
++    const looks = waitingItems.filter((item) => item.kind === "look");
++    unreadyLooks.current = new Set(looks.filter((i) => i.getting_ready).map((i) => i.id));
++    if (!isNativeShell() && getNotificationPermission() !== "granted") return;
++    for (const item of looks) {
++      if (!was.has(item.id) || !aeWaitsOnOwner(item)) continue;
++      const chat = latestConversations.current?.find((one) => one.id === item.session_id);
++      if (!chat || (windowFocusedRef.current && chat.id === activeIdRef.current)) continue;
++      notify(chat, aeNotifyText(item.text), navigateRef.current, item.url);
++    }
++  }, [waitingItems]);
++
+   // A change in the working count (scope, helpers policy or list) resends the badge.
+   useEffect(() => {
+     const convs = latestConversations.current;
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 4f57f9626111b32e2b693e8e54dd50cab43c5e30..beede4ae935e1dc6f31306f861043603ea7c0d8d 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -173,6 +173,7 @@ describe("drafts", () => {
+     const clash = { ...draft, mergeable: { state: "conflicted", detail: "" } } as const;
+     const items = aeDockDrafts([pr(2, draft), pr(3, clash)], true);
+     expect(items.map((item) => item.number)).toEqual([3]);
++    expect(items[0]!.working).toBe(true); // no Mark ready beside it
+   });
+ 
+   it("ranks after merges and before deploys, with its own badge", () => {
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 2489167bf7ab4b2d38d927cbd7db71e46c672c2a..d080d71397d0907fde94393d63353b973d82478f 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -94,6 +94,8 @@ export interface AeDockDraft extends ItemBase {
+   repo: string;
+   number: number;
+   card: AePrCard;
++  /** Its chat is at work, so marking it ready is the chat's, not the user's. */
++  working: boolean;
+ }
+ 
+ /** An open pull request that is neither a draft nor ready: checks, conflicts, review, behind. */
+@@ -266,7 +268,8 @@ export function aeDockDrafts(prs: readonly AeDockPr[], working = false): AeDockD
+     if (pr.card?.state !== "open" || !pr.card.draft) return;
+     if (working && !aePrConflicts(pr.card)) return;
+     const anchor = aeDockPrAnchor(pr.repo, pr.number);
+-    items.push({ kind: "draft", key: `draft:${anchor}`, anchor, order, ...pr, card: pr.card });
++    const key = `draft:${anchor}`;
++    items.push({ kind: "draft", key, anchor, order, ...pr, card: pr.card, working });
+   });
+   return items;
+ }
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 7585541ba44371832e3d9158cdbebc94012a6160..2b3ff418a15406feb3f0e5d249c8d1a8a8b1e9fe 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -354,6 +354,9 @@ describe("a merge that is not ready yet (2026-12-22)", () => {
+     expect(aeInboxItems([look], null, "s1")).toEqual([]);
+     expect(aeCountsBySession({ items: [look] })).toEqual({});
+     expect(aeGettingReadyRows([quiet, look], "s1").map((r) => r.item.id)).toEqual(["c1"]);
++    const second = { ...look, id: "c2" };
++    const rows = aeGettingReadyRows([look, quiet, second], "s1");
++    expect(rows.map((r) => r.item.id)).toEqual(["c1", "c2"]);
+   });
+ 
+   it("is a quiet line in its own chat only, and not once the yes is in", () => {
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index fd7c3b57aff5a738fc90b7ceab2d051336e1e521..fdb6f2b8e5a7b2426a2e747775f5d17d6b5252db 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -111,8 +111,8 @@ export function aeMergingRows(
+ }
+ 
+ /**
+- * This chat's merges that are not ready: the timeline's quiet lines. A look card goes before a
+- * merge step on the same pull request, since its line can show the pictures.
++ * This chat's merges that are not ready: the timeline's quiet lines. Every look card has its own,
++ * since only its line opens it; a merge step has one unless a look card names its pull request.
+  */
+ export function aeGettingReadyRows(
+   items: readonly AeWaitingItem[] | undefined,
+@@ -122,7 +122,10 @@ export function aeGettingReadyRows(
+     (item) => item.getting_ready === true && !item.merging && item.session_id === sessionId,
+   );
+   const looks = quiet.filter((item) => item.kind === "look");
+-  return aeMergeRows([...looks, ...quiet.filter((item) => item.kind !== "look")], () => true);
++  const shown = looks.flatMap((item) => aeMergeRows([item], () => true));
++  const urls = new Set(shown.map(({ pr }) => pr.url));
++  const steps = aeMergeRows(quiet, (item) => item.kind !== "look");
++  return [...shown, ...steps.filter(({ pr }) => !urls.has(pr.url))];
+ }
+ 
+ /**

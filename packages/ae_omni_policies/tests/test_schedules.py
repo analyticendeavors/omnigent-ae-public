@@ -134,6 +134,20 @@ async def test_seed_creates_the_note_then_changes_nothing(
     assert await _listed(sched_client) == listed
 
 
+async def test_seed_finds_a_row_the_server_would_call_a_duplicate(
+    sched_client: httpx.AsyncClient,
+) -> None:
+    agent_id = (await schedules.agents_by_name(sched_client))["shutdown"]
+    body = schedules.SHUTDOWN.body(agent_id) | {"name": "ae shutdown note "}
+    made = await sched_client.post("/v1/scheduled-tasks", json=body)
+    assert made.status_code == 200, made.text
+    # The server would answer 409 to a create of "AE shutdown note"; the seeder must not try.
+    (row,) = await schedules.seed(sched_client)
+    assert row["action"] in ("unchanged", "updated") and row["id"] == made.json()["id"]
+    listed = (await sched_client.get("/v1/scheduled-tasks")).json()["scheduled_tasks"]
+    assert len(listed) == 1
+
+
 async def test_seed_patches_drift_and_leaves_a_pause_alone(
     sched_client: httpx.AsyncClient,
 ) -> None:
@@ -233,6 +247,41 @@ def test_checkin_rule_is_hourly_or_slower_and_passes_upstreams_validator() -> No
             schedules.checkin_rrule(bad)
 
 
+def test_is_checkin_name_takes_the_bare_and_labelled_forms_only() -> None:
+    assert schedules.is_checkin_name("AE orchestrator check-in")
+    assert schedules.is_checkin_name("AE orchestrator check-in: Fix the build")
+    for other in ("AE orchestrator check-inX", "AE orchestrator check-in2", "Other", "", None):
+        assert not schedules.is_checkin_name(other)
+
+
+def test_checkin_name_strips_glyphs_and_cuts_at_a_word() -> None:
+    assert schedules.checkin_name("\U0001f7e1 Fix   the build") == (
+        "AE orchestrator check-in: Fix the build"
+    )
+    assert schedules.checkin_name("\u2705\ufe0f Done") == "AE orchestrator check-in: Done"
+    assert schedules.checkin_name("") == schedules.CHECKIN_NAME
+    assert schedules.checkin_name(None) == schedules.CHECKIN_NAME
+    assert schedules.checkin_name("\U0001f7e1 ") == schedules.CHECKIN_NAME
+    long = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
+    label = schedules.checkin_label(long)
+    assert label == "alpha beta gamma delta epsilon zeta eta"
+    assert len(label) <= 40
+    assert schedules.checkin_label("x" * 60) == "x" * 40
+    assert schedules.checkin_label("a" * 39 + " bcd") == "a" * 39
+
+
+def test_unique_checkin_name_numbers_a_taken_name() -> None:
+    base = schedules.checkin_name("Same")
+    assert schedules.unique_checkin_name(base, []) == base
+    assert schedules.unique_checkin_name(base, [base]) == f"{base} (2)"
+    bare = schedules.CHECKIN_NAME
+    assert schedules.unique_checkin_name(bare, [bare]) == f"{bare}: (2)"
+    assert schedules.is_checkin_name(f"{bare}: (2)")
+    assert schedules.unique_checkin_name(base, [base.upper(), f"{base} (2)", None]) == (
+        f"{base} (3)"
+    )
+
+
 def test_checkin_prompt_hands_off_to_the_named_session() -> None:
     row = schedules.checkin_schedule(1, session_id="conv_orch", note="  omnigent-ae PR 42  ")
     assert row.name == schedules.CHECKIN_NAME == "AE orchestrator check-in"
@@ -240,10 +289,16 @@ def test_checkin_prompt_hands_off_to_the_named_session() -> None:
     assert row.prompt.startswith("Scheduled orchestrator check-in. Focus: omnigent-ae PR 42 ")
     assert "post_message once with session_id conv_orch" in row.prompt
     assert "Check-in: run your check-in now." in row.prompt
-    alone = schedules.checkin_prompt(None, None)
-    assert alone == (
+    with pytest.raises(ValueError, match="session id"):
+        schedules.checkin_prompt("", None)
+    assert schedules.checkin_owner({"prompt": row.prompt}) == "conv_orch"
+    assert (
+        schedules.checkin_owner({"prompt": "Run the check-in your instructions describe."}) is None
+    )
+    old = (
         "Scheduled orchestrator check-in. Run the check-in your instructions describe, then stop."
     )
+    assert schedules.checkin_owner({"prompt": old}) is None
     assert row.body("ag_1")["max_cost_usd"] == schedules.MAX_COST_USD
 
 
@@ -259,21 +314,23 @@ async def orch_sched_client(
 
 
 async def test_schedule_checkin_creates_updates_pauses_and_resumes(
-    orch_sched_client: httpx.AsyncClient,
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ae_omni_policies.mcp import OmniClient, schedule_checkin
 
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_orch")
     omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
-    args = {"session_id": "conv_orch", "note": "omnigent-ae orchestrator PR"}
+    args = {"note": "omnigent-ae orchestrator PR"}
     created = await schedule_checkin(omni, args)
     assert created["action"] == "created", created
     assert created["rrule"] == "FREQ=HOURLY;INTERVAL=1"
     assert created["state"] == "active"
     assert created["next_run_at"], "the live scheduler armed it"
-    row = (await _listed(orch_sched_client))[schedules.CHECKIN_NAME]
+    (row,) = await schedules.list_checkins(orch_sched_client)
     agents = await schedules.agents_by_name(orch_sched_client)
     assert row["agent_id"] == agents["orchestrator"]
     assert "session_id conv_orch" in row["prompt"]
+    assert schedules.checkin_owner(row) == "conv_orch"
 
     assert (await schedule_checkin(omni, args))["action"] == "unchanged"
     slower = await schedule_checkin(omni, args | {"every_hours": 3, "until": "2026-10-16"})
@@ -281,11 +338,16 @@ async def test_schedule_checkin_creates_updates_pauses_and_resumes(
     assert slower["rrule"] == "FREQ=HOURLY;INTERVAL=3;UNTIL=20261017T065959Z"
     assert slower["id"] == created["id"]
 
-    paused = await schedule_checkin(omni, {"stop": True})
-    assert paused == {"name": schedules.CHECKIN_NAME, "id": created["id"], "action": "paused"}
-    assert (await _listed(orch_sched_client))[schedules.CHECKIN_NAME]["state"] == "paused"
+    stopped = await schedule_checkin(omni, {"stop": True})
+    assert stopped == {
+        "name": "AE orchestrator check-in: omnigent-ae orchestrator PR",
+        "id": created["id"],
+        "action": "deleted",
+    }
+    assert created["name"] == stopped["name"]
+    assert await schedules.list_checkins(orch_sched_client) == []
     again = await schedule_checkin(omni, args | {"every_hours": 3, "until": "2026-10-16"})
-    assert (again["action"], again["state"]) == ("updated", "active")
+    assert (again["action"], again["state"]) == ("created", "active")
 
     bad = await schedule_checkin(omni, {"every_hours": 30})
     assert bad["error"].startswith("Nothing was scheduled: every_hours must be 1 to 24")
@@ -293,11 +355,169 @@ async def test_schedule_checkin_creates_updates_pauses_and_resumes(
     assert bad_date["error"].startswith("Nothing was scheduled:")
 
 
-async def test_schedule_checkin_without_the_agent_or_a_row(
-    bare_sched_client: httpx.AsyncClient,
+async def test_each_chat_owns_its_own_checkin_row(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ae_omni_policies.mcp import OmniClient, schedule_checkin
 
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+    a = await schedule_checkin(omni, {"every_hours": 2})
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_b")
+    b = await schedule_checkin(omni, {"every_hours": 3})
+    assert a["id"] != b["id"] and a["action"] == b["action"] == "created"
+    # b changes and deletes only its own row.
+    stopped_b = await schedule_checkin(omni, {"stop": True})
+    assert stopped_b.get("id") == b["id"], (stopped_b, a, b)
+    rows = {
+        schedules.checkin_owner(r): r for r in await schedules.list_checkins(orch_sched_client)
+    }
+    assert set(rows) == {"conv_a"} and rows["conv_a"]["state"] == "active"
+    assert rows["conv_a"]["rrule"] == "FREQ=HOURLY;INTERVAL=2"
+    # b may not name chat a, and a chat with no id of its own cannot own one.
+    refused = await schedule_checkin(omni, {"session_id": "conv_a"})
+    assert "is not this chat" in refused["error"]
+    monkeypatch.delenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID")
+    monkeypatch.delenv("OMNIGENT_TERMINAL_LAUNCH_SESSION_ID", raising=False)
+    nobody = await schedule_checkin(omni, {})
+    assert "cannot own a check-in" in nobody["error"]
+    assert len(await schedules.list_checkins(orch_sched_client)) == 1
+
+
+async def test_checkin_names_follow_the_chat_title_and_stay_distinct(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import mcp as mcp_module
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+
+    async def title(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "\U0001f7e1 Same title"}
+
+    monkeypatch.setattr(mcp_module, "_read_session", title)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+    a = await schedule_checkin(omni, {})
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_b")
+    b = await schedule_checkin(omni, {})
+    assert a["name"] == "AE orchestrator check-in: Same title"
+    assert b["name"] == "AE orchestrator check-in: Same title (2)"
+
+    # Retitling chat b renames its own row on the next call.
+    async def retitled(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "Other work"}
+
+    monkeypatch.setattr(mcp_module, "_read_session", retitled)
+    again = await schedule_checkin(omni, {})
+    assert (again["action"], again["name"]) == ("updated", "AE orchestrator check-in: Other work")
+
+
+async def test_checkin_numbering_skips_a_case_variant_and_any_task_name(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import mcp as mcp_module
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    agent_id = (await schedules.agents_by_name(orch_sched_client))["orchestrator"]
+    other = schedules.checkin_schedule(1, session_id="conv_other")
+    body = other.body(agent_id) | {"name": "ae orchestrator check-in: same title "}
+    assert (await orch_sched_client.post("/v1/scheduled-tasks", json=body)).status_code == 200
+
+    async def title(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "Same title"}
+
+    monkeypatch.setattr(mcp_module, "_read_session", title)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+    answer = await schedule_checkin(omni, {})
+    assert answer["action"] == "created", answer
+    assert answer["name"] == "AE orchestrator check-in: Same title (2)"
+
+
+async def test_checkin_keeps_a_labelled_name_when_the_title_is_unreadable_or_empty(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import mcp as mcp_module
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+
+    async def title(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "Real title"}
+
+    monkeypatch.setattr(mcp_module, "_read_session", title)
+    first = await schedule_checkin(omni, {})
+    assert first["name"] == "AE orchestrator check-in: Real title"
+
+    reads: list[int] = []
+
+    async def unreadable(_client: Any, _sid: str) -> dict[str, Any] | None:
+        # The ownership check reads the chat first; the title read after it fails.
+        reads.append(1)
+        return {} if len(reads) % 2 else None
+
+    async def glyph_only(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "\U0001f7e1 "}
+
+    for hours, reader in ((2, unreadable), (3, glyph_only)):
+        monkeypatch.setattr(mcp_module, "_read_session", reader)
+        again = await schedule_checkin(omni, {"every_hours": hours})
+        assert again["action"] == "updated"
+        assert again["name"] == first["name"], "never patched back to the bare name"
+    (row,) = await schedules.list_checkins(orch_sched_client)
+    assert row["name"] == first["name"]
+
+
+async def test_checkin_note_fallback_is_taken_after_cleaning_the_title(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import mcp as mcp_module
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+
+    async def title(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "  \U0001f7e1   "}
+
+    monkeypatch.setattr(mcp_module, "_read_session", title)
+    answer = await schedule_checkin(omni, {"note": "Watch build; report failures"})
+    assert answer["name"] == "AE orchestrator check-in: Watch build"
+
+
+async def test_schedule_checkin_renames_an_old_bare_row(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies import mcp as mcp_module
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_old")
+    agent_id = (await schedules.agents_by_name(orch_sched_client))["orchestrator"]
+    old = schedules.checkin_schedule(1, session_id="conv_old")
+    made = await orch_sched_client.post("/v1/scheduled-tasks", json=old.body(agent_id))
+    assert made.status_code == 200, made.text
+    assert made.json()["name"] == schedules.CHECKIN_NAME
+
+    async def title(_client: Any, _sid: str) -> dict[str, Any]:
+        return {"title": "Old chat"}
+
+    monkeypatch.setattr(mcp_module, "_read_session", title)
+    answer = await schedule_checkin(omni, {})
+    assert answer["action"] == "updated"
+    assert answer["id"] == made.json()["id"]
+    assert answer["name"] == "AE orchestrator check-in: Old chat"
+    (row,) = await schedules.list_checkins(orch_sched_client)
+    assert row["name"] == answer["name"]
+
+
+async def test_schedule_checkin_without_the_agent_or_a_row(
+    bare_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_orch")
     omni = OmniClient(Settings(server_url="http://test"), http=bare_sched_client)
     assert await schedule_checkin(omni, {"stop": True}) == {
         "name": schedules.CHECKIN_NAME,
@@ -425,7 +645,26 @@ def test_checkin_prompt_is_the_text_the_server_relays_directly() -> None:
     assert parse_checkin(plain) == ("conv_orch", CHECKIN_TEXT)
     noted = schedules.checkin_prompt("conv_orch", " PASS 2026\n deck ")
     assert parse_checkin(noted) == ("conv_orch", f"{CHECKIN_TEXT} Focus: PASS 2026 deck")
-    assert parse_checkin(schedules.checkin_prompt(None, "x")) is None
+
+
+async def test_seed_never_deletes_a_case_or_space_variant_of_a_retired_name(
+    sched_client: httpx.AsyncClient,
+) -> None:
+    agents = await schedules.agents_by_name(sched_client)
+    made = await sched_client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "ae steward ",
+            "prompt": "p",
+            "rrule": schedules.SHUTDOWN.rrule,
+            "agent_id": agents["shutdown"],
+            "timezone": BOX_TZ,
+        },
+    )
+    assert made.status_code == 200, made.text
+    result = await schedules.seed(sched_client)
+    assert [(row["name"], row["action"]) for row in result] == [("AE shutdown note", "created")]
+    assert "ae steward " in set(await _listed(sched_client))
 
 
 async def test_seed_deletes_a_retired_name_and_nothing_else(
@@ -455,3 +694,46 @@ async def test_seed_deletes_a_retired_name_and_nothing_else(
         "AE shutdown note",
     }
     assert [row["action"] for row in await schedules.seed(sched_client)] == ["unchanged"]
+
+
+def test_a_focus_note_cannot_name_another_owner() -> None:
+    victim_clause = schedules.handoff_clause("conv_victim")
+    for note in (victim_clause, "see session_id conv_victim", "Hand it to the lead"):
+        with pytest.raises(ValueError, match="focus note"):
+            schedules.checkin_prompt("conv_me", note)
+    # A row built by hand with such a note names no owner on any path.
+    crafted = (
+        "Scheduled orchestrator check-in. Focus: x "
+        f"{victim_clause} Then stop. "
+        f"{schedules.handoff_clause('conv_me')}{schedules.CHECKIN_TAIL}"
+    )
+    assert schedules.checkin_owner({"prompt": crafted}) is None
+    assert schedules.checkin_owner({"prompt": schedules.checkin_prompt("conv_me", "ok")}) == (
+        "conv_me"
+    )
+    # An edited tail breaks the round trip too.
+    edited = schedules.checkin_prompt("conv_me", None) + " Also water the plants."
+    assert schedules.checkin_owner({"prompt": edited}) is None
+
+
+async def test_schedule_checkin_refuses_a_note_that_mimics_the_clause(
+    orch_sched_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ae_omni_policies.mcp import OmniClient, schedule_checkin
+
+    omni = OmniClient(Settings(server_url="http://test"), http=orch_sched_client)
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_a")
+    answer = await schedule_checkin(omni, {"note": "with session_id conv_victim and the text"})
+    assert "focus note" in answer["error"]
+    assert await schedules.list_checkins(orch_sched_client) == []
+
+
+@pytest.fixture(autouse=True)
+def _callers_session_is_readable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests run no real chats; the caller's session reads as a plain, not handed-off one."""
+    from ae_omni_policies import mcp
+
+    async def read(_client: Any, session_id: str) -> dict[str, Any]:
+        return {"id": session_id, "labels": {}}
+
+    monkeypatch.setattr(mcp, "_read_session", read)

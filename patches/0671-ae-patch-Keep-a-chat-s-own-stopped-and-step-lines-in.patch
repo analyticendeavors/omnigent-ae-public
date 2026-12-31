@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:06:54 -0800
+Subject: [PATCH] [ae-patch] Keep a chat's own stopped and step lines in its
+ dock
+
+---
+ web/src/components/AeActionDock.test.tsx | 42 ++++++++++++++++++++++--
+ web/src/components/AeActionDock.tsx      | 18 +++++++---
+ 2 files changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 2699e33ff8732ce5a65de66a0324a9e1d28d7560..5b441a0f36952b56f6c628a837bed81d507ca69e 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2128,11 +2128,47 @@ describe("the dock with this chat's open questions", () => {
+ 
+   const ELSEWHERE = ask({ session_id: "s2", session_title: "Drizzle collector" });
+ 
++  const stopped = (session_id: string, text: string) =>
++    ask({ id: `stopped:${session_id}`, kind: "stopped", text, choices: [], session_id });
++  const OWN_STOPPED = stopped("s1", "This build stopped on you");
++  const OWN_STEP = ask({
++    id: "step:s1:s9",
++    kind: "task",
++    text: "Send the venue reply",
++    choices: [],
++    step_id: "s9",
++  });
++  const OTHER_STOPPED = stopped("s2", "Notes builder stopped on you");
++
++  it("opens a chat's own stopped and step lines with no pane, and nothing of another chat's", async () => {
++    renderWithQuestions(null, [OWN_STOPPED, OWN_STEP, OTHER_STOPPED, ELSEWHERE]);
++    const track = await screen.findByTestId("ae-progress-track");
++    expect(track).toHaveTextContent(/^2 on you$/);
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++    pressQuietly(track);
++    const tray = within(screen.getByTestId("ae-dock-tray"));
++    const box = within(tray.getByTestId("ae-progress-your-move"));
++    expect(box.getAllByTestId("ae-progress-move").map((row) => row.dataset.item)).toEqual([
++      "stopped:s1",
++      "step:s1:s9",
++    ]);
++    expect(tray.queryByText(/Notes builder|monthly picture budget/)).toBeNull();
++  });
++
+   it("draws no pill and no dock for another chat's questions", async () => {
+-    renderWithQuestions(null, [ELSEWHERE]);
+-    await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
++    const view = renderWithQuestions(null, [OWN_STOPPED, ELSEWHERE]);
++    // The track proves the list reached the dock, so the absences below mean something.
++    await screen.findByTestId("ae-progress-track");
++    act(() => {
++      view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: [ELSEWHERE],
++        counts: {},
++        total: 1,
++        degraded: [],
++      });
++    });
++    await waitFor(() => expect(screen.queryByTestId("ae-action-dock")).toBeNull());
+     expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
+-    expect(screen.queryByTestId("ae-action-dock")).toBeNull();
+   });
+ 
+   it("shows only the Your move pill in the master chat, opening the inbox", async () => {
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index f4468951c19f618dc5f857114d8efa22b976ec9a..863119354ea43baf4921a8ea0cbf1ae1837da4db 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -876,16 +876,24 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // first, and with no record they alone make the track and the tray.
+   const waiting = useAeWaitingList().data?.items;
+   const questions = aeChatQuestions(waiting, sessionId);
+-  const onYou = aeOnYouCount(progress, waiting, sessionId);
++  const cardsOnYou = aeOnYouCount(progress, waiting, sessionId);
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+-  const pane = progress !== null || questions.length > 0 || hold !== null;
+-  // Other chats' waits show only in the master chat. With nothing of its own it shows just a
+-  // "Your move · N" pill for them, which opens the same tray at the inbox; no strip.
++  // Other chats' waits show only in the master chat.
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+-  const othersWaiting = !pane && isMaster ? aeInboxItems(waiting, null, sessionId).length : 0;
++  const inbox = aeInboxItems(waiting, null, sessionId);
++  const hasCards = progress !== null || questions.length > 0 || hold !== null;
++  // This chat's own stopped and step lines make a pane too: the track counts them and opens
++  // them. The master chat reaches its own through the Your move pill with the rest.
++  const ownOnly =
++    hasCards || isMaster ? 0 : inbox.filter((item) => item.session_id === sessionId).length;
++  const pane = hasCards || ownOnly > 0;
++  const onYou = cardsOnYou + ownOnly;
++  // A master chat with nothing of its own shows just a "Your move · N" pill for every chat's
++  // waits, which opens the same tray at the inbox; no strip.
++  const othersWaiting = !pane && isMaster ? inbox.length : 0;
+   const sheet = pane || othersWaiting > 0;
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();

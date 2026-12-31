@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:57:08 -0800
+Subject: [PATCH] [ae-patch] Fix the fix-check findings on 0538: read offers
+ after otherwise, so and free to, in a code span that is the offer, after a
+ colon, and in brackets
+
+The clause-start word list gains so, otherwise, free/remember/need to and
+you should. An inline code span that starts with the verb ('`Say "go"`') is
+the offer itself, while a command span after other words stays skipped.
+'Reply: "go"' and 'Say "go" (or "hold")' are read. A conditional clause run
+straight into the verb with no comma still offers nothing, since 'If the docs
+say "x"' cannot be told apart from an offer.
+---
+ omnigent/harnesses/ae_prompt_suggest_core.py      | 15 ++++++++++-----
+ .../forwarder/test_ae_prompt_suggest.py           |  8 ++++++++
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/omnigent/harnesses/ae_prompt_suggest_core.py b/omnigent/harnesses/ae_prompt_suggest_core.py
+index 9e363b4fa755c616a952b0a5250876ad7d93e58c..da9a567420168a7cb41dbeac10e75ba2b7cdb301 100644
+--- a/omnigent/harnesses/ae_prompt_suggest_core.py
++++ b/omnigent/harnesses/ae_prompt_suggest_core.py
+@@ -103,16 +103,20 @@ _PHRASE: Final = (
+ # A phrase the reply offers the user to send: 'Say "ship it" to ...', "reply 'go'".
+ # "type" is left out: in a reply it is as often a shell command for the user to run.
+ _REPLY_OFFER_RE: Final = re.compile(
+-    r"(?<![\w'’])(?:say|reply|answer)[*_]{0,2}(?:\s+with)?\s+" + _PHRASE, re.IGNORECASE
++    r"(?<![\w'’])(?:say|reply|answer)[*_]{0,2}:?(?:\s+with)?\s+" + _PHRASE, re.IGNORECASE
+ )
+ # More phrases in the same offer: 'Say "ship it" or "hold"', 'Reply "1", "2"'.
+-_MORE_PHRASE_RE: Final = re.compile(r"\s*(?:,\s*(?:or\s+)?|/\s*|or\s+)" + _PHRASE, re.IGNORECASE)
++_MORE_PHRASE_RE: Final = re.compile(
++    r"\s*(?:,\s*(?:or\s+)?|/\s*|\(\s*or\s+|or\s+)" + _PHRASE, re.IGNORECASE
++)
+ # What an offer's verb may follow (after spaces and emphasis marks): the start of the
+ # text, a line, a list item or a clause, or one of these words. Prose that only
+ # describes a reply ("the reviewer may reply", "I wouldn't say", "the answer") fails.
+ _CLAUSE_END_CHARS: Final = ("\n", ".", ":", ";", "!", "?", ",", "(", "-", "–", "—", ">", "|")
+ _CLAUSE_WORD_RE: Final = re.compile(
+-    r"(?:^|\W)(?:or|and|then|just|please|simply|now|you\s+(?:can|could|may))$", re.IGNORECASE
++    r"(?:^|\W)(?:or|and|then|just|please|simply|now|so|otherwise"
++    r"|(?:free|remember|need)\s+to|you\s+(?:can|could|may|should))$",
++    re.IGNORECASE,
+ )
+ # A fenced code block: nothing in it is an offer.
+ _FENCE_RE: Final = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+@@ -229,7 +233,7 @@ def _bare_phrase(raw: str) -> str:
+ 
+ def _starts_clause(before: str) -> bool:
+     """Whether an offer verb after ``before`` opens a line, list item or clause."""
+-    before = before.rstrip(" \t*_")
++    before = before.rstrip(" \t*_`")
+     return not before or before.endswith(_CLAUSE_END_CHARS) or bool(_CLAUSE_WORD_RE.search(before))
+ 
+ 
+@@ -253,7 +257,8 @@ def reply_offers(assistant_text: str) -> list[str]:
+     seen: set[str] = set()
+     for match in _REPLY_OFFER_RE.finditer(tail):
+         verb_at = match.start()
+-        if any(start < verb_at < end for start, end in code_spans):
++        # Code holding the verb is a command, unless the span is the offer itself.
++        if any(start < verb_at < end and start != verb_at - 1 for start, end in code_spans):
+             continue
+         if not _starts_clause(tail[:verb_at]):
+             continue
+diff --git a/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py b/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
+index 9aa0b198bc745a33549c95a0e8dba2fe816f0418..55a4f9660f3d52c7cdab33c716352a407db998af 100644
+--- a/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
++++ b/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
+@@ -241,6 +241,14 @@ def test_clean_suggestions(raw: str, expected: list[str]) -> None:
+         ('Reply with "1", "2" or "3"', ["1", "2", "3"]),
+         ("Say 'bridge'/'hold'", ["bridge", "hold"]),
+         ('You can say "go" to start.', ["go"]),
++        ('Otherwise say "no".', ["no"]),
++        ('Feel free to say "go"', ["go"]),
++        ('`Say "ship it"` to open the PR', ["ship it"]),
++        ('Reply: "go"', ["go"]),
++        ('Say "go" (or "hold")', ["go", "hold"]),
++        # A conditional clause without a comma reads as prose: precision over recall.
++        ('If the docs say "required", fill it.', []),
++        ('When users reply "stop" they are unsubscribed.', []),
+         # Prose about a reply, negations and code offer nothing.
+         ('The docs say "required" for this field', []),
+         ('Use the answer "42" here', []),

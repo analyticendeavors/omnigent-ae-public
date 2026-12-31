@@ -222,6 +222,46 @@ def _login_grant_client(payload: dict[str, object]) -> bool:
     return isinstance(act, dict) and act.get("client_id") == LOGIN_GRANT_CLIENT_ID
 
 
+async def browser_problem(request: Request, user: str | None) -> tuple[str | None, bool]:
+    """``(why this request is not the browser's, whether the cookie and proof checks ran)``.
+
+    Shared by :func:`require_browser_caller` and :mod:`ae_omni_policies.browser_click`, so the
+    two cannot drift. The second value is ``False`` on a single-user runtime and with a
+    provider that has no session cookie, where ``None`` proves nothing about a browser.
+    """
+    if request.headers.get("sec-fetch-site", "").strip().lower() != "same-origin":
+        return "it did not come from a page of this server", False
+    if "authorization" in request.headers:
+        return "it carried a bearer credential, which is how an agent calls", False
+    if user is None or user == RESERVED_USER_LOCAL:
+        return None, False
+    prov = provider()
+    cookie_name = getattr(prov, "session_cookie_name", None)
+    if not cookie_name:
+        return None, False
+    token = request.cookies.get(cookie_name)
+    secret = _cookie_secret(prov)
+    payload = _decode_session(token, secret) if token and secret is not None else None
+    why: str | None = None
+    if not token:
+        why = "the sign-in did not come from the session cookie"
+    elif payload is None:
+        why = "the cookie holds a machine token, not a browser session"
+    elif payload.get("grant_id") is not None:
+        if not (
+            _login_grant_client(payload) and await desktop_signin.allows(secret, token, payload)
+        ):
+            why = "the cookie holds a machine token, not a browser session"
+    else:
+        secure = cookie_name.startswith("__Host-")
+        proof = request.cookies.get(browser_proof.proof_cookie_name(secure))
+        if not browser_proof.proof_matches(
+            browser_proof.derive_key(secret), token, proof
+        ) and not await desktop_signin.allows(secret, token, payload):
+            why = PROOF_MISSING
+    return why, True
+
+
 async def require_browser_caller(request: Request) -> str | None:
     """FastAPI dependency: the caller's identity, refusing the ways an agent usually calls.
 
@@ -254,9 +294,9 @@ async def require_browser_caller(request: Request) -> str | None:
     and 2026-11-09): an agent replaying any token a non-desktop, non-browser client received as
     the cookie, with forged ``Sec-Fetch-Site`` and ``Origin`` headers: the token ``omnigent
     login`` stores, a CLI refresh grant and its renewals, the loopback bootstrap token, a runner
-    token, a magic-link session, a device grant or a client-credentials token, and the iOS app
-    0.3.1's token (it signs in with the CLI ticket flow). In accounts mode this holds together
-    with the invite and reset guard in ``browser_proof``.
+    token, a magic-link session, a device grant, a client-credentials token and a CLI ticket
+    token (the iPhone app signs in through the recorded native flow). In accounts mode this holds
+    together with the invite and reset guard in ``browser_proof``.
 
     What stays open:
 
@@ -288,35 +328,7 @@ async def require_browser_caller(request: Request) -> str | None:
     :raises HTTPException: 403 when any check fails.
     """
     user = await require_ae_user(request)
-    why: str | None = None
-    if request.headers.get("sec-fetch-site", "").strip().lower() != "same-origin":
-        why = "it did not come from a page of this server"
-    elif "authorization" in request.headers:
-        why = "it carried a bearer credential, which is how an agent calls"
-    elif user is not None and user != RESERVED_USER_LOCAL:
-        prov = provider()
-        cookie_name = getattr(prov, "session_cookie_name", None)
-        if cookie_name:
-            token = request.cookies.get(cookie_name)
-            secret = _cookie_secret(prov)
-            payload = _decode_session(token, secret) if token and secret is not None else None
-            if not token:
-                why = "the sign-in did not come from the session cookie"
-            elif payload is None:
-                why = "the cookie holds a machine token, not a browser session"
-            elif payload.get("grant_id") is not None:
-                if not (
-                    _login_grant_client(payload)
-                    and await desktop_signin.allows(secret, token, payload)
-                ):
-                    why = "the cookie holds a machine token, not a browser session"
-            else:
-                secure = cookie_name.startswith("__Host-")
-                proof = request.cookies.get(browser_proof.proof_cookie_name(secure))
-                if not browser_proof.proof_matches(
-                    browser_proof.derive_key(secret), token, proof
-                ) and not await desktop_signin.allows(secret, token, payload):
-                    why = PROOF_MISSING
+    why, _checked_cookie = await browser_problem(request, user)
     if why is not None:
         if why == PROOF_MISSING:
             raise HTTPException(403, browser_proof.REFUSAL)

@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:54:48 -0800
+Subject: [PATCH] [ae-patch] Make the cut flag tests fail without the flag,
+ skip escaped-quote keys in a cut body, and keep a test helper private
+
+---
+ web/src/components/AeDockChildPrompt.test.tsx |  6 +-
+ .../components/blocks/ApprovalCard.test.tsx   | 87 +++++++++++--------
+ web/src/lib/aeApprovalSummary.test.ts         |  6 ++
+ web/src/lib/aeApprovalSummary.ts              |  5 +-
+ 4 files changed, 63 insertions(+), 41 deletions(-)
+
+diff --git a/web/src/components/AeDockChildPrompt.test.tsx b/web/src/components/AeDockChildPrompt.test.tsx
+index ae98927ee37e8663d70ac381656d90f089ddfaca..fe2ee44539671cf24ef5b07678f36fac51ff2dbc 100644
+--- a/web/src/components/AeDockChildPrompt.test.tsx
++++ b/web/src/components/AeDockChildPrompt.test.tsx
+@@ -24,7 +24,7 @@ const block = (over: Partial<ElicitationBlock>): ElicitationBlock => ({
+   message: "Claude wants to call **Bash**",
+   phase: "pre_tool_use",
+   policyName: "claude_native_permission",
+-  contentPreview: 'Bash({"command": "ls',
++  contentPreview: 'Bash({"command": "pnpm install"})',
+   requestedSchema: {},
+   status: "pending",
+   response: null,
+@@ -52,7 +52,7 @@ afterEach(() => {
+ });
+ 
+ describe("AeDockChildPrompt — a child's cut permission preview", () => {
+-  it("offers Approve once and Reject only when the server cut the preview", () => {
++  it("offers Approve once and Reject only when the server flagged a whole preview as cut", () => {
+     renderDock(block({ contentTruncated: true }));
+     expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
+     expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
+@@ -61,7 +61,7 @@ describe("AeDockChildPrompt — a child's cut permission preview", () => {
+   });
+ 
+   it("still offers remember on a whole preview the server did not flag", () => {
+-    renderDock(block({ contentPreview: 'Bash({"command": "pnpm install"})' }));
++    renderDock(block({}));
+     expect(screen.getByTestId("approval-card-remember")).toBeDefined();
+   });
+ });
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 341fdd16dbec1a4f9fd3214bbbde34bba24ce661..8d96d6fcb19d6724ec616909a43c308227e90a0c 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -221,55 +221,68 @@ describe("ApprovalCard — binary approve/reject", () => {
+   });
+ });
+ 
++const LASTING = /always allow|don't ask again|allow all edits|auto mode|this session/i;
++
+ /** A cut permission card offers Approve once and Reject and no lasting choice. */
+-export function expectApproveOnceOnly() {
++function expectApproveOnceOnly() {
+   expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
+   expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
+-  expect(
+-    screen.queryByRole("button", {
+-      name: /always allow|don't ask again|allow all edits|auto mode|this session/i,
+-    }),
+-  ).toBeNull();
++  expect(screen.queryByRole("button", { name: LASTING })).toBeNull();
+   expect(screen.queryByTestId("approval-card-remember")).toBeNull();
+ }
+ 
+-describe("ElicitationCard — a preview the server cut", () => {
+-  it.each([
+-    ["Bash", 'Bash({"command": "ls'],
+-    ["Edit", 'Edit({"file_path": "a/B.tsx", "old_string": "x'],
+-  ])(
+-    "carries content_truncated from the SSE event to a %s card with approve once only",
+-    (_t, preview) => {
+-      const events = parseEventLines([
+-        JSON.stringify({
+-          event: "response.elicitation_request",
+-          data: {
+-            type: "response.elicitation_request",
+-            elicitation_id: "elic_cut",
+-            params: {
+-              mode: "form",
+-              message: "Claude wants to call **Bash**",
+-              phase: "pre_tool_use",
+-              policy_name: "claude_native_permission",
+-              content_preview: preview,
+-              requestedSchema: {},
+-              content_truncated: true,
+-              remember_scope: { tool: "Bash" },
+-              allow_all_edits: true,
+-              allow_auto_mode: true,
+-            },
++describe("ElicitationCard — a preview the server flagged as cut", () => {
++  // The previews parse whole, so only the flag can make them approve once only.
++  const cases = [
++    ["Bash", 'Bash({"command": "pnpm install"})'],
++    ["Edit", 'Edit({"file_path":"a/B.tsx","old_string":"x","new_string":"y"})'],
++  ];
++  const cardFor = (preview: string, cut: boolean) => {
++    const events = parseEventLines([
++      JSON.stringify({
++        event: "response.elicitation_request",
++        data: {
++          type: "response.elicitation_request",
++          elicitation_id: "elic_cut",
++          params: {
++            mode: "form",
++            message: "Claude wants to call **Bash**",
++            phase: "pre_tool_use",
++            policy_name: "claude_native_permission",
++            content_preview: preview,
++            requestedSchema: {},
++            ...(cut ? { content_truncated: true } : {}),
++            remember_scope: { tool: "Bash" },
++            allow_all_edits: true,
++            allow_auto_mode: true,
+           },
+-        }),
+-      ]);
+-      const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+-      if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+-      const item = bubble.items[0];
+-      if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
++        },
++      }),
++    ]);
++    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
++    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
++    const item = bubble.items[0];
++    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
++    return item;
++  };
++
++  it.each(cases)(
++    "carries content_truncated from the event to a %s card: approve once only",
++    (_t, preview) => {
++      const item = cardFor(preview, true);
+       expect(item.contentTruncated).toBe(true);
+       render(<ElicitationCard item={item} />);
+       expectApproveOnceOnly();
+     },
+   );
++
++  it.each(cases)(
++    "keeps a lasting choice on the same whole %s preview with no flag",
++    (_t, preview) => {
++      render(<ElicitationCard item={cardFor(preview, false)} />);
++      expect(screen.getAllByRole("button", { name: LASTING }).length).toBeGreaterThan(0);
++    },
++  );
+ });
+ 
+ describe("ApprovalCard — approve & switch to auto mode", () => {
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index ec226b77e5a1c7ac1fcd374bf3464906cda2a712..7291b70914ba625c7054ef5d094aef4e5d39844a 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -203,6 +203,12 @@ describe("summarizeApproval", () => {
+       expect(decoyOnly).toMatchObject({ truncated: true, risk: "write" });
+     });
+ 
++    it("does not read a key whose own text holds an escaped quote as a command", () => {
++      const s = summarizeApproval(flagged(`Bash({"k\\"command": "ls", "x": "..cut`));
++      expect(s?.kind).not.toBe("command");
++      expect(s).toMatchObject({ truncated: true, risk: "write" });
++    });
++
+     it("keeps a destructive command destructive and does not cut Codex", () => {
+       expect(summarizeApproval(flagged(bash({ command: "rm -rf ~" })))).toMatchObject({
+         truncated: true,
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 0c432294af93dedb8c3adcb84b9dbe398e96680c..482aa0cf8b532c7c421abe5244b3967bbd686e18 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -224,7 +224,10 @@ function parseBody(body: string): ParsedInput | null {
+         else if (c === "{" || c === "[") depth += 1;
+         else if (c === "}" || c === "]") depth -= 1;
+       }
+-      if (depth === 1) fields[hit[1]] = unescapeJsonString(hit[2]);
++      // A match that starts at an escaped quote is inside a key's own text, not a key.
++      if (depth === 1 && body[hit.index - 1] !== "\\") {
++        fields[hit[1]] = unescapeJsonString(hit[2]);
++      }
+     }
+     return { fields, truncated: true, raw: body };
+   }

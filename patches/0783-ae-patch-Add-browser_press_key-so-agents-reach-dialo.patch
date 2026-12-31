@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 14:07:50 -0800
+Subject: [PATCH] [ae-patch] Add browser_press_key so agents reach dialogs the
+ snapshot leaves out
+
+The desktop app's own page walk (0.21 and later) leaves out dialogs inside a
+zero-size or hidden wrapper, a shadow root or an iframe, so an agent could not
+press Confirm on one. The app already takes a typed press_key action with
+trusted key events, and the server never offered it.
+
+browser_press_key takes a key and an optional ref or selector, is registered
+and offered wherever browser_click is, and goes only through the typed bridge.
+An app without it gets an error asking for an update; no page script stands in.
+The note on a desktop snapshot now names the tool.
+---
+ omnigent/runner/tool_dispatch.py              |  4 +-
+ omnigent/runtime/prompt.py                    |  2 +-
+ omnigent/tools/builtins/__init__.py           |  1 +
+ omnigent/tools/builtins/browser.py            | 84 ++++++++++++++++++-
+ omnigent/tools/manager.py                     |  4 +-
+ tests/runner/test_browser_tool_dispatch.py    | 48 +++++++++--
+ .../builtins/test_browser_agent_tab_note.py   |  6 +-
+ tests/tools/builtins/test_registry_unified.py |  1 +
+ tests/tools/test_manager.py                   |  1 +
+ web/src/hooks/useBrowserAgentRelay.test.tsx   | 35 +++++++-
+ web/src/hooks/useBrowserAgentRelay.ts         | 11 +++
+ web/src/lib/aeBrowserTypedAction.test.ts      | 43 ++++++++++
+ web/src/lib/aeBrowserTypedAction.ts           | 19 ++++-
+ web/src/lib/events.ts                         |  2 +-
+ 14 files changed, 244 insertions(+), 17 deletions(-)
+
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index 90bea1608705c304db5c4a9fc5203679df433479..1db71f998b15443ac99fdd1185d669e83eb512c8 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -4445,8 +4445,10 @@ async def _execute_browser_tool(
+         return json.dumps({"error": f"{tool_name} requires a session id"})
+ 
+     # Strip the ``browser_`` prefix so the wire ``action`` matches the
+-    # frozen contract (navigate / snapshot / click / type / screenshot).
++    # frozen contract (navigate / snapshot / click / type / press_key / screenshot).
+     action = tool_name[len("browser_") :]
++    if action == "press_key" and not (isinstance(args.get("key"), str) and args["key"]):
++        return json.dumps({"error": "browser_press_key requires a key, e.g. Tab or Enter"})
+     try:
+         resp = await server_client.post(
+             f"/v1/sessions/{conversation_id}/browser/action_request",
+diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
+index 78479a80ca6d07c83f8c775e76582edb261c5748..285a32afb44104c1f04d8cdfdc1751cd559d3335 100644
+--- a/omnigent/runtime/prompt.py
++++ b/omnigent/runtime/prompt.py
+@@ -48,7 +48,7 @@ SUBAGENT_WAKE_NOTICE_INSTRUCTION = (
+ # composed system prompt must carry the preference explicitly.
+ EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
+     "Embedded browser: the browser_navigate / browser_snapshot / "
+-    "browser_click / browser_type / browser_screenshot tools drive the "
++    "browser_click / browser_type / browser_press_key / browser_screenshot tools drive the "
+     "Omnigent app's embedded browser pane, which the user can watch "
+     "alongside the chat. When asked to look at, open, or interact with a "
+     "web page, prefer these embedded-browser tools over your own web "
+diff --git a/omnigent/tools/builtins/__init__.py b/omnigent/tools/builtins/__init__.py
+index 0466fb114caab3f1b89bb3bf6d543942fdcf9b2a..5cc453f5c57198e0811646b0b09520e834e9c7e3 100644
+--- a/omnigent/tools/builtins/__init__.py
++++ b/omnigent/tools/builtins/__init__.py
+@@ -293,6 +293,7 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
+     "browser_snapshot": None,
+     "browser_click": None,
+     "browser_type": None,
++    "browser_press_key": None,
+     "browser_screenshot": None,
+ }
+ 
+diff --git a/omnigent/tools/builtins/browser.py b/omnigent/tools/builtins/browser.py
+index b1a848462bdce0af95a4e14f987583955c50e3f1..d8ad95fc84ec97763bd304e3a8f225a3ec6f64dd 100644
+--- a/omnigent/tools/builtins/browser.py
++++ b/omnigent/tools/builtins/browser.py
+@@ -1,7 +1,7 @@
+ """Schema-only ``browser_*`` builtin tool classes.
+ 
+ These classes are the **tool surface only** — ``name()``,
+-``description()`` and ``get_schema()``. They exist so the five
++``description()`` and ``get_schema()``. They exist so the
+ embedded-browser tools are *advertised* to the LLM; they deliberately
+ do NOT implement ``invoke()``.
+ 
+@@ -13,7 +13,7 @@ no ``server_client``. Any call that reaches ``Tool.invoke`` here means
+ the tool was misrouted to the server-side path — the base class raises
+ ``NotImplementedError`` loudly in that case.
+ 
+-Descriptions for the five browser tools that drive the Omnigent
++Descriptions for the browser tools that drive the Omnigent
+ desktop app's embedded browser. Request-driven harnesses omit them when
+ the turn starts without a stream subscriber; native harnesses have a
+ session-scoped relay surface, but unclaimed calls still fail promptly.
+@@ -25,7 +25,7 @@ from typing import Any
+ 
+ from omnigent.tools.base import Tool
+ 
+-# The five browser tools. Kept as a module constant so the registration
++# The browser tools. Kept as a module constant so the registration
+ # factory in ``builtins/__init__.py`` and any test can reference the
+ # canonical name set without re-listing it.
+ BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
+@@ -34,6 +34,7 @@ BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
+         "browser_snapshot",
+         "browser_click",
+         "browser_type",
++        "browser_press_key",
+         "browser_screenshot",
+     }
+ )
+@@ -276,6 +277,82 @@ class BrowserTypeTool(Tool):
+         }
+ 
+ 
++class BrowserPressKeyTool(Tool):
++    """Press one key or key combination with trusted input (schema only)."""
++
++    @classmethod
++    def name(cls) -> str:
++        """:returns: ``"browser_press_key"``."""
++        return "browser_press_key"
++
++    @classmethod
++    def description(cls) -> str:
++        """:returns: Human-readable description of the tool."""
++        return (
++            "Press one key in the embedded browser, as the user's keyboard would. "
++            "Use it when a dialog or menu shows on a browser_screenshot but not in "
++            "browser_snapshot: an open dialog usually has the keyboard focus, so "
++            "press Tab (or Shift+Tab, or the arrows in a menu) until the button you "
++            "want has the focus, take a browser_screenshot to check which one has "
++            "it, then press Enter or Space. Escape closes most dialogs. Never press "
++            "Enter or Space on a button you have not seen focused. `key` is a key "
++            "name (Enter, Tab, Escape, Space, Backspace, Delete, Insert, ArrowUp, "
++            "ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, F1 to "
++            "F12; names ignore case; Esc, Return and Del also work) or a single "
++            "character, after any of the modifiers Shift, Control (Ctrl), Alt "
++            "(Option), Meta (Cmd, Command) or ControlOrMeta joined with +, for "
++            "example Shift+Tab or ControlOrMeta+a. Paste shortcuts are refused "
++            "(use browser_type), and so is a key that would open the popup of a "
++            "native select or date, time or color input. To focus an element "
++            "first, pass `ref` with `snapshot_id`, or `selector`. Needs a recent "
++            "desktop app; an older one returns an error asking for an update." + AGENT_TAB_NOTE
++        )
++
++    def get_schema(self) -> dict[str, Any]:
++        """
++        Return the OpenAI-format tool schema.
++
++        :returns: Dict with ``"type": "function"`` and a
++            ``"function"`` sub-dict.
++        """
++        return {
++            "type": "function",
++            "function": {
++                "name": BrowserPressKeyTool.name(),
++                "description": BrowserPressKeyTool.description(),
++                "parameters": {
++                    "type": "object",
++                    "properties": {
++                        "key": {
++                            "type": "string",
++                            "description": "The key to press, e.g. Tab, Shift+Tab or Enter.",
++                        },
++                        "ref": {
++                            "type": "integer",
++                            "description": (
++                                "Optional: element from a recent browser_snapshot "
++                                "to focus before the key."
++                            ),
++                        },
++                        "snapshot_id": {
++                            "type": "string",
++                            "description": "The snapshot_id the ref came from.",
++                        },
++                        "selector": {
++                            "type": "string",
++                            "description": (
++                                "Optional CSS selector of the element to focus before "
++                                "the key. Provide either ref or selector, not both."
++                            ),
++                        },
++                    },
++                    "required": ["key"],
++                    "additionalProperties": False,
++                },
++            },
++        }
++
++
+ class BrowserScreenshotTool(Tool):
+     """Capture a PNG screenshot of the browser pane (schema only)."""
+ 
+@@ -326,5 +403,6 @@ BROWSER_TOOL_CLASSES: tuple[type[Tool], ...] = (
+     BrowserSnapshotTool,
+     BrowserClickTool,
+     BrowserTypeTool,
++    BrowserPressKeyTool,
+     BrowserScreenshotTool,
+ )
+diff --git a/omnigent/tools/manager.py b/omnigent/tools/manager.py
+index 3ed2e4c7443458da2cd4df3846ec3800063596e6..b850e1ad96ba28e63116651e8b65879e17d364ef 100644
+--- a/omnigent/tools/manager.py
++++ b/omnigent/tools/manager.py
+@@ -561,7 +561,7 @@ class ToolManager:
+         """
+         Auto-register the embedded-browser tools (``browser_navigate`` /
+         ``browser_snapshot`` / ``browser_click`` / ``browser_type`` /
+-        ``browser_screenshot``).
++        ``browser_press_key`` / ``browser_screenshot``).
+ 
+         Framework-owned and always available so any agent can drive the
+         desktop app's embedded browser without the spec opting in. The
+@@ -574,6 +574,7 @@ class ToolManager:
+         from omnigent.tools.builtins.browser import (
+             BrowserClickTool,
+             BrowserNavigateTool,
++            BrowserPressKeyTool,
+             BrowserScreenshotTool,
+             BrowserSnapshotTool,
+             BrowserTypeTool,
+@@ -584,6 +585,7 @@ class ToolManager:
+             BrowserSnapshotTool,
+             BrowserClickTool,
+             BrowserTypeTool,
++            BrowserPressKeyTool,
+             BrowserScreenshotTool,
+         ):
+             self._tools[_cls.name()] = _cls()
+diff --git a/tests/runner/test_browser_tool_dispatch.py b/tests/runner/test_browser_tool_dispatch.py
+index 38f8fc236956ad6efb5b4cecbb516ae95f80cebf..414806b73e97a56d146b34c63e936c9e41ae4930 100644
+--- a/tests/runner/test_browser_tool_dispatch.py
++++ b/tests/runner/test_browser_tool_dispatch.py
+@@ -113,17 +113,21 @@ async def test_browser_tool_posts_action_request_with_stripped_prefix() -> None:
+ 
+ @pytest.mark.asyncio
+ async def test_browser_tool_strips_prefix_for_every_action() -> None:
+-    """Each of the five tools maps to the correct wire ``action``."""
++    """Each browser tool maps to the correct wire ``action``."""
+     expected = {
+         "browser_navigate": "navigate",
+         "browser_snapshot": "snapshot",
+         "browser_click": "click",
+         "browser_type": "type",
++        "browser_press_key": "press_key",
+         "browser_screenshot": "screenshot",
+     }
+     for tool_name, action in expected.items():
+         client = _RecordingClient()
+-        await _execute_browser_tool(tool_name, {}, server_client=client, conversation_id="conv_x")
++        args = {"key": "Tab"} if action == "press_key" else {}
++        await _execute_browser_tool(
++            tool_name, args, server_client=client, conversation_id="conv_x"
++        )
+         assert client.calls[0][1]["action"] == action
+ 
+ 
+@@ -188,6 +192,39 @@ async def test_browser_tool_requires_server_and_session() -> None:
+     assert "requires a session id" in json.loads(out_no_conv)["error"]
+ 
+ 
++@pytest.mark.asyncio
++async def test_press_key_forwards_its_arguments() -> None:
++    """The key and its optional focus target reach the relay unchanged."""
++    client = _RecordingClient()
++    args = {"key": "Shift+Tab", "ref": 3, "snapshot_id": "s1"}
++    await _execute_browser_tool(
++        "browser_press_key", args, server_client=client, conversation_id="conv_x"
++    )
++    assert client.calls[0][1] == {"action": "press_key", "args": args}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("args", [{}, {"key": ""}, {"key": 13}, {"selector": "button"}])
++async def test_press_key_without_a_key_never_reaches_the_app(args: dict) -> None:
++    """A call with no usable ``key`` is refused in the runner."""
++    client = _RecordingClient()
++    out = await _execute_browser_tool(
++        "browser_press_key", args, server_client=client, conversation_id="conv_x"
++    )
++    assert "requires a key" in json.loads(out)["error"]
++    assert client.calls == []
++
++
++def test_press_key_schema() -> None:
++    """``key`` is required and nothing outside the four names is accepted."""
++    from omnigent.tools.builtins.browser import BrowserPressKeyTool
++
++    params = BrowserPressKeyTool().get_schema()["function"]["parameters"]
++    assert set(params["properties"]) == {"key", "ref", "snapshot_id", "selector"}
++    assert params["required"] == ["key"]
++    assert params["additionalProperties"] is False
++
++
+ # ── Framework-owned registration (always on, no spec opt-in) ─────
+ 
+ _EXPECTED_BROWSER_NAMES = {
+@@ -195,13 +232,14 @@ _EXPECTED_BROWSER_NAMES = {
+     "browser_snapshot",
+     "browser_click",
+     "browser_type",
++    "browser_press_key",
+     "browser_screenshot",
+ }
+ 
+ 
+ def test_browser_names_reserved_framework_owned() -> None:
+     """
+-    The five ``browser_*`` names are reserved in the builtin registry so
++    The ``browser_*`` names are reserved in the builtin registry so
+     user specs can't shadow them, but they are FRAMEWORK-OWNED — like
+     ``list_comments`` / ``update_comment``, they are NOT instantiable via
+     ``get_builtin_tool`` (registration is ToolManager's job). This pins
+@@ -218,7 +256,7 @@ def test_browser_names_reserved_framework_owned() -> None:
+ def test_toolmanager_always_registers_browser_tools() -> None:
+     """
+     EVERY session — even a spec with NO ``tools.builtins`` declared — has
+-    all five ``browser_*`` tools registered on its ToolManager. This is
++    all ``browser_*`` tools registered on its ToolManager. This is
+     the invariant the earlier per-spec registration missed (agents fell
+     back to WebFetch because no shipped spec declared browser_*).
+     """
+@@ -243,7 +281,7 @@ def test_browser_tools_in_native_relay_union() -> None:
+ 
+ def test_native_relay_includes_browser_for_bare_spec() -> None:
+     """
+-    A spec with NO ``tools.builtins`` still surfaces all five
++    A spec with NO ``tools.builtins`` still surfaces all
+     ``browser_*`` schemas on the native relay — because ToolManager
+     always registers them, the relay (which filters ToolManager's
+     schemas by the union) always emits them. The desktop app runs native
+diff --git a/tests/tools/builtins/test_browser_agent_tab_note.py b/tests/tools/builtins/test_browser_agent_tab_note.py
+index 49e28dbda56a824d4d14d09bc422db6dba803fde..e9113ea2d16fabcb99bbb6820ab595e5fb8b50b7 100644
+--- a/tests/tools/builtins/test_browser_agent_tab_note.py
++++ b/tests/tools/builtins/test_browser_agent_tab_note.py
+@@ -6,12 +6,16 @@ import pytest
+ 
+ from omnigent.tools.builtins.browser import (
+     BrowserNavigateTool,
++    BrowserPressKeyTool,
+     BrowserScreenshotTool,
+     BrowserSnapshotTool,
+ )
+ 
+ 
+-@pytest.mark.parametrize("tool", [BrowserNavigateTool, BrowserSnapshotTool, BrowserScreenshotTool])
++@pytest.mark.parametrize(
++    "tool",
++    [BrowserNavigateTool, BrowserSnapshotTool, BrowserPressKeyTool, BrowserScreenshotTool],
++)
+ def test_description_names_agent_tab_and_reload(tool: type) -> None:
+     text = tool.description()
+     assert "Agent tab" in text
+diff --git a/tests/tools/builtins/test_registry_unified.py b/tests/tools/builtins/test_registry_unified.py
+index 798f3d1e20457c380dbebfb867ba9e6671b77f90..b6889bc88d21f26e34442530278d161d6f323da8 100644
+--- a/tests/tools/builtins/test_registry_unified.py
++++ b/tests/tools/builtins/test_registry_unified.py
+@@ -155,6 +155,7 @@ def test_builtin_names_size_matches_registry() -> None:
+                 "browser_snapshot",
+                 "browser_click",
+                 "browser_type",
++                "browser_press_key",
+                 "browser_screenshot",
+             }
+         )
+diff --git a/tests/tools/test_manager.py b/tests/tools/test_manager.py
+index 62c0c36b0362970d82f7bf98195db367f784c402..87a33b1d62b72c625d55068dfffc85c83b32db79 100644
+--- a/tests/tools/test_manager.py
++++ b/tests/tools/test_manager.py
+@@ -90,6 +90,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
+         "browser_snapshot",
+         "browser_click",
+         "browser_type",
++        "browser_press_key",
+         "browser_screenshot",
+     }
+ )
+diff --git a/web/src/hooks/useBrowserAgentRelay.test.tsx b/web/src/hooks/useBrowserAgentRelay.test.tsx
+index ddffe593832888b00c27b5e8ffb7e3ed868db129..10eb9dd23db45639f6949016277f504daf41d7dc 100644
+--- a/web/src/hooks/useBrowserAgentRelay.test.tsx
++++ b/web/src/hooks/useBrowserAgentRelay.test.tsx
+@@ -25,7 +25,7 @@ import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
+ import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+ import type { BrowserActionRequestEvent } from "@/lib/events";
+ import { SNAPSHOT_JS, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+-import { AE_DESKTOP_WALK_NOTE } from "@/lib/aeBrowserTypedAction";
++import { AE_DESKTOP_WALK_NOTE, AE_PRESS_KEY_UNSUPPORTED_ERROR } from "@/lib/aeBrowserTypedAction";
+ import { AE_AGENT_TAB_HIDDEN_HINT, aeResetBrowserHostActive } from "@/lib/aeBrowserRevealAgentTab";
+ import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+@@ -802,6 +802,39 @@ describe("useBrowserAgentRelay — action dispatch", () => {
+     expect((postedResult().result as { error: string }).error).toBe("ref 9 not in snapshot");
+   });
+ 
++  it("AE: press_key sends only the key and its target through the typed bridge", async () => {
++    const browserPerformAction = vi.fn().mockResolvedValue({ ok: true, result: "ok" });
++    const bridge = installBridge({ browserPerformAction });
++    await runAction(actionEvent("press_key", { key: "Enter", selector: "#ok", ref: null, x: 1 }));
++    expect(browserPerformAction).toHaveBeenCalledWith(CONV, "press_key", {
++      key: "Enter",
++      selector: "#ok",
++    });
++    expect(bridge.browserExecute).not.toHaveBeenCalled();
++    expect((postedResult().result as { ok: boolean }).ok).toBe(true);
++  });
++
++  it.each([
++    ["has no typed bridge", undefined],
++    ["answers null", vi.fn().mockResolvedValue(null)],
++    [
++      "does not know the action",
++      vi.fn().mockResolvedValue({ ok: false, error: "Unsupported browser action" }),
++    ],
++  ])("AE: press_key on a shell that %s asks for an update", async (_name, perform) => {
++    const bridge = installBridge(perform ? { browserPerformAction: perform } : {});
++    await runAction(actionEvent("press_key", { key: "Tab" }));
++    expect(bridge.browserExecute).not.toHaveBeenCalled();
++    expect(postedResult().result).toEqual({ ok: false, error: AE_PRESS_KEY_UNSUPPORTED_ERROR });
++  });
++
++  it("AE: press_key keeps the shell's own refusal", async () => {
++    const error = "Control+v would paste the user's clipboard; type text with browser_type";
++    installBridge({ browserPerformAction: vi.fn().mockResolvedValue({ ok: false, error }) });
++    await runAction(actionEvent("press_key", { key: "Control+v" }));
++    expect(postedResult().result).toEqual({ ok: false, error });
++  });
++
+   it("AE: screenshot reports a blank capture as an error that names the Browser pane", async () => {
+     const unmountPane = mountPane();
+     installBridge({
+diff --git a/web/src/hooks/useBrowserAgentRelay.ts b/web/src/hooks/useBrowserAgentRelay.ts
+index c232e7f9b0faa995e5e7137bbc0b9a3a9471cead..294c059a124d7a11591a8a2ae8bfb4d43c7d5897 100644
+--- a/web/src/hooks/useBrowserAgentRelay.ts
++++ b/web/src/hooks/useBrowserAgentRelay.ts
+@@ -19,6 +19,7 @@ import { AGENT_BROWSER_TAB_ID } from "@/hooks/useBrowserTabs";
+ import {
+   AE_BLANK_CAPTURE_ERROR,
+   AE_DESKTOP_WALK_NOTE,
++  AE_PRESS_KEY_UNSUPPORTED_ERROR,
+   aeIsBlankCapture,
+   aeTypedBrowserAction,
+   type AeTypedBrowserBridge,
+@@ -378,6 +379,16 @@ async function dispatch(
+         if (!r?.ok) return { ok: false, error: r?.error ?? "type failed" };
+         return { ok: true };
+       }
++      case "press_key": {
++        // AE: trusted keys only. A page script cannot press one, so there is no fallback.
++        const r = await aeTypedBrowserAction(desktop, conversationId, "press_key", args);
++        // A shell that predates the action says "Unsupported browser action".
++        if (!r || /unsupported browser action(?! argument)/i.test(r.error ?? "")) {
++          return { ok: false, error: AE_PRESS_KEY_UNSUPPORTED_ERROR };
++        }
++        if (!r.ok) return { ok: false, error: r.error ?? "key press failed" };
++        return { ok: true };
++      }
+       default:
+         return { ok: false, error: `Unknown browser action: ${action}` };
+     }
+diff --git a/web/src/lib/aeBrowserTypedAction.test.ts b/web/src/lib/aeBrowserTypedAction.test.ts
+index c84176eef741774db22c161db19325c0cae23c07..00cdb428133b32885d638a34e6b43873a408210a 100644
+--- a/web/src/lib/aeBrowserTypedAction.test.ts
++++ b/web/src/lib/aeBrowserTypedAction.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, it, vi } from "vitest";
+ import {
++  AE_DESKTOP_WALK_NOTE,
+   aeIsBlankCapture,
+   aeTypedActionParams,
+   aeTypedBrowserAction,
+@@ -46,6 +47,48 @@ describe("aeTypedActionParams", () => {
+   });
+ });
+ 
++describe("aeTypedActionParams for press_key", () => {
++  it("sends the key alone", () => {
++    expect(aeTypedActionParams("press_key", { key: "Tab", stray: 1 })).toEqual({ key: "Tab" });
++  });
++
++  it("sends a ref with its snapshot_id, or a selector", () => {
++    expect(aeTypedActionParams("press_key", { key: "Enter", ref: 4, snapshot_id: "s" })).toEqual({
++      key: "Enter",
++      ref: 4,
++      snapshot_id: "s",
++    });
++    expect(aeTypedActionParams("press_key", { key: "Enter", selector: "#ok" })).toEqual({
++      key: "Enter",
++      selector: "#ok",
++    });
++  });
++
++  it("drops null values", () => {
++    expect(
++      aeTypedActionParams("press_key", {
++        key: "Escape",
++        ref: null,
++        snapshot_id: null,
++        selector: null,
++      }),
++    ).toEqual({ key: "Escape" });
++  });
++
++  it("passes a bad ref through so the shell refuses it", () => {
++    expect(aeTypedActionParams("press_key", { key: "Enter", ref: "5" })).toEqual({
++      key: "Enter",
++      ref: "5",
++    });
++  });
++});
++
++describe("AE_DESKTOP_WALK_NOTE", () => {
++  it("names the tool that reaches a dialog the tree leaves out", () => {
++    expect(AE_DESKTOP_WALK_NOTE).toContain("browser_press_key");
++  });
++});
++
+ describe("aeTypedBrowserAction", () => {
+   it("returns undefined when the shell has no typed bridge", () => {
+     expect(aeTypedBrowserAction({}, "c", "snapshot", {})).toBeUndefined();
+diff --git a/web/src/lib/aeBrowserTypedAction.ts b/web/src/lib/aeBrowserTypedAction.ts
+index 5883f803ec6801aacdfa32c5b1b0b7b11dc193c4..5c14de47b2297178edc49839aa64275627f3556e 100644
+--- a/web/src/lib/aeBrowserTypedAction.ts
++++ b/web/src/lib/aeBrowserTypedAction.ts
+@@ -13,7 +13,7 @@
+  * desktop build) keep the `browserExecute` path and the AE snapshot walk.
+  */
+ 
+-export type AeTypedBrowserAction = "snapshot" | "click" | "type";
++export type AeTypedBrowserAction = "snapshot" | "click" | "type" | "press_key";
+ 
+ export interface AeTypedBrowserBridge {
+   browserPerformAction?: (
+@@ -26,13 +26,21 @@ export interface AeTypedBrowserBridge {
+ /** Build the params the way the legacy `findElJs` reads them: a numeric `ref`
+  *  wins and carries its `snapshot_id`; any other `ref` falls back to `selector`;
+  *  `type` always sends `text`, defaulting to "". The shell refuses any other key,
+- *  a null value, and a `selector` that is not a string. */
++ *  a null value, and a `selector` that is not a string. `press_key` passes its
++ *  target through as given, so the shell refuses a bad one instead of the key
++ *  landing on whatever has the focus. */
+ export function aeTypedActionParams(
+   action: AeTypedBrowserAction,
+   args: Record<string, unknown>,
+ ): Record<string, unknown> {
+   const params: Record<string, unknown> = {};
+   if (action === "snapshot") return params;
++  if (action === "press_key") {
++    for (const name of ["key", "ref", "snapshot_id", "selector"]) {
++      if (args[name] != null) params[name] = args[name];
++    }
++    return params;
++  }
+   if (typeof args.ref === "number") {
+     params.ref = args.ref;
+     if (typeof args.snapshot_id === "string") params.snapshot_id = args.snapshot_id;
+@@ -50,7 +58,12 @@ export const AE_DESKTOP_WALK_NOTE =
+   "This tree comes from the desktop app's own page walk (desktop 0.21 and later). It does " +
+   "not enter shadow roots or iframes, leaves out dialogs rendered inside a zero-size or " +
+   "hidden portal root, and has no size cap. If an element or dialog you expect is missing, " +
+-  "call browser_screenshot to see the page.";
++  "call browser_screenshot to see the page. To reach a dialog that is on the screenshot " +
++  "but not in this tree, press Tab with browser_press_key until a screenshot shows the " +
++  "button you want has the focus, then press Enter.";
++
++export const AE_PRESS_KEY_UNSUPPORTED_ERROR =
++  "This desktop app is too old for key presses. Ask the user to update the Omnigent desktop app.";
+ 
+ /** Run the action through the typed bridge, or return undefined when the shell
+  *  has none, so the caller falls back to `browserExecute`. */
+diff --git a/web/src/lib/events.ts b/web/src/lib/events.ts
+index 66598425814f1fd5033e0afd62fc7a13142cbb2d..8925ec42df5179a91cf504d49f979180231cec3d 100644
+--- a/web/src/lib/events.ts
++++ b/web/src/lib/events.ts
+@@ -989,7 +989,7 @@ export interface BrowserActionRequestEvent {
+   type: "browser_action_request";
+   /** Server-minted id; echoed on claim + result to resolve the parked Future. */
+   actionId: string;
+-  /** The bare verb: "navigate" | "snapshot" | "click" | "type" | "screenshot". */
++  /** The bare verb: "navigate" | "snapshot" | "click" | "type" | "press_key" | "screenshot". */
+   action: string;
+   /** Action-specific args (url, ref, selector, text, …); shape validated per-action. */
+   args: Record<string, unknown>;

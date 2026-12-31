@@ -11,8 +11,9 @@ presents the ticket and nothing else.
 
 Rules, each held by ``tests/test_owner_confirm.py``:
 
-- A ticket has a ``kind`` (``relay``, ``deploy``, ``hold_end``). Reading one needs
-  the id, the expected kind and the caller's key; any mismatch reads as "no such ticket".
+- A ticket has a ``kind`` (``relay``, ``deploy``, ``hold_end``, ``close``, ``fix``,
+  ``reply``, ``act``). Reading one needs the id, the expected kind and the caller's key; any
+  mismatch reads as "no such ticket".
 - The frame carries the ticket's own 4 character nonce (``ref 7Q2K``, an alphabet without
   look-alikes), so two tickets never share a frame and a pop-up matches only its own ticket.
 - A ticket lives :data:`TTL_S` seconds and is used once. At most :data:`OPEN_CAP` are open per
@@ -20,12 +21,18 @@ Rules, each held by ``tests/test_owner_confirm.py``:
 - A pick of a *closing* value (Skip, Stop) closes the ticket, so skipping through a list never
   fills the cap.
 - The first pick wins; the observer never raises into the resolve path.
+- A ticket takes an answer only when :mod:`ae_omni_policies.browser_click` marked it as the
+  owner's own browser or desktop app. Any other answer books nothing and closes nothing; the
+  ticket notes why, stops counting toward the cap, and the call that acts on it says so. A
+  server without that check (:func:`ae_omni_policies.browser_click.installed`) takes any
+  caller's answer for every kind but ``fix``, ``reply`` and ``act``, which then book nothing.
 
 Tickets live in memory. A server restart drops them; the owner is asked again.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import threading
@@ -36,6 +43,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
+
+from ae_omni_policies import browser_click, walk_run
 
 try:  # Patch 0216; absent on an unpatched upstream.
     from omnigent.server.elicitation_observers import (
@@ -52,11 +61,30 @@ _logger = logging.getLogger(__name__)
 TTL_S = 600.0
 #: Open tickets one user may hold at once.
 OPEN_CAP = 5
+#: The most tickets kept per user, whatever their state (2026-11-30): flagged and closed ones
+#: sit outside :data:`OPEN_CAP`, so a prepare loop would otherwise grow the store.
+HELD_CAP = 50
 #: No 0, 1, I, L or O: a nonce is read aloud and compared by eye.
 NONCE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 NONCE_LEN = 4
 #: The key of the one field the master chat's pop-up carries (``ask_user`` uses the same).
 FIELD = "choice"
+#: The ticket kind whose pick carries one tick per list row (:mod:`ae_omni_policies.finished`).
+CLOSE_KIND = "close"
+#: The kind of the watcher's fix list (:mod:`ae_omni_policies.watch_fix`).
+FIX_KIND = "fix"
+#: A Draft reply post (2026-12-11, :mod:`ae_omni_policies.community_draft`): like ``fix``, it books
+#: only the owner's own browser click, also on a server where the browser check is not installed.
+REPLY_KIND = "reply"
+#: An issues Review proposal (2026-12-18, :mod:`ae_omni_policies.review_act`): a GitHub write
+#: proposed by a chat that read outside text, so it too books only the owner's own click.
+ACT_KIND = "act"
+#: Kinds that always need the browser click (:func:`_unclicked`).
+CLICK_ONLY_KINDS = frozenset({FIX_KIND, REPLY_KIND, ACT_KIND})
+#: The kinds whose pick carries one tick per list row. A ticket is read by its own kind.
+ROW_KINDS = frozenset({CLOSE_KIND, FIX_KIND})
+#: The key of the question card's data inside a pop-up schema (2026-11-29).
+CARD_KEY = "x-ae-card"
 
 _clock: Callable[[], float] = time.monotonic
 
@@ -79,6 +107,8 @@ class Ticket:
     closing: frozenset[str]
     data: dict[str, Any]
     created: float
+    #: The whole pop-up schema the card draws from (2026-11-29); ``None`` for a plain pop-up.
+    schema: dict[str, Any] | None = None
     picked: str | None = None
     used: bool = False
     closed: bool = False
@@ -118,12 +148,43 @@ def _purge() -> None:
         del _tickets[key]
 
 
+def _make_room(user: str) -> None:
+    """Keep *user* under :data:`HELD_CAP` (caller holds the lock).
+
+    Dead tickets go first (expired, or closed with no pick or already used), then flagged ones
+    with no pick, oldest first. Within its life, a ticket that is open and unflagged or picked
+    (a closing pick such as Leave all still waits for its apply), or used and not closed (a
+    failed send gives it back), is never dropped.
+    """
+    held = [t for t in _tickets.values() if t.user == user]
+    excess = len(held) - HELD_CAP + 1
+    if excess <= 0:
+        return
+    dead = [
+        t
+        for t in held
+        if _clock() - t.created >= TTL_S or (t.closed and (t.picked is None or t.used))
+    ]
+    flagged = [
+        t for t in held if t.state() == "open" and t.picked is None and t.data.get("unclicked")
+    ]
+    spare = sorted(dead, key=lambda t: t.created) + sorted(flagged, key=lambda t: t.created)
+    if len(spare) < excess:
+        raise TicketError(
+            f"{HELD_CAP} master chat pop-ups are already held. One frees up within "
+            f"{int(2 * TTL_S // 60)} minutes."
+        )
+    for ticket in spare[:excess]:
+        del _tickets[ticket.id]
+
+
 def open_ticket(
     kind: str,
     user: str,
     master_id: str,
     build: Callable[[str], tuple[str, list[str], list[str]]],
     data: Mapping[str, Any] | None = None,
+    schema: Callable[[str, str, tuple[str, ...]], dict[str, Any]] | None = None,
 ) -> Ticket:
     """Open a ticket whose frame the server builds around its nonce.
 
@@ -134,6 +195,8 @@ def open_ticket(
         text (it must contain ``ref <nonce>``), every value the pop-up offers, and the values
         (Skip, Stop) whose pick closes the ticket. Called once the nonce is reserved.
     :param data: What the caller needs again at deliver time; never shown.
+    :param schema: ``schema(nonce, message, options)`` builds the whole pop-up schema the ticket
+        stores; a pick then counts only when the pending pop-up carries exactly that schema.
     :raises TicketError: *user* already has :data:`OPEN_CAP` open tickets, or *build* made a
         frame without its nonce or with no options.
     """
@@ -144,7 +207,10 @@ def open_ticket(
         waiting = sum(
             1
             for t in _tickets.values()
-            if t.user == user and t.state() == "open" and t.picked is None
+            if t.user == user
+            and t.state() == "open"
+            and t.picked is None
+            and not t.data.get("unclicked")
         )
         if waiting >= OPEN_CAP:
             raise TicketError(
@@ -152,10 +218,12 @@ def open_ticket(
                 f"{int(TTL_S // 60)} minutes and are still unanswered. One frees up within "
                 f"{int(TTL_S // 60)} minutes."
             )
+        _make_room(user)
         nonce = _fresh_nonce()
         message, options, closing = build(nonce)
         if f"ref {nonce}" not in message or not options or not set(closing) <= set(options):
             raise TicketError("the pop-up was built without its reference or its options")
+        built = schema(nonce, message, tuple(options)) if schema is not None else None
         ticket = Ticket(
             id=secrets.token_urlsafe(16),
             kind=kind,
@@ -167,9 +235,24 @@ def open_ticket(
             closing=frozenset(closing),
             data=dict(data or {}),
             created=_clock(),
+            schema=built,
         )
         _tickets[ticket.id] = ticket
         return ticket
+
+
+def waiting(kind: str, master_id: str) -> int:
+    """How many tickets of *kind* on *master_id* still wait: open, unused and not flagged as an
+    answer that was no click (a flagged one can book nothing)."""
+    with _lock:
+        return sum(
+            1
+            for t in _tickets.values()
+            if t.kind == kind
+            and t.master_id == master_id
+            and t.state() == "open"
+            and not t.data.get("unclicked")
+        )
 
 
 def get(ticket_id: str, kind: str, user: str) -> Ticket | None:
@@ -185,6 +268,15 @@ def claim(ticket: Ticket) -> bool:
     """Mark *ticket* used if it is open and has a pick; ``False`` for a second caller."""
     with _lock:
         if ticket.state() != "open" or ticket.picked is None:
+            return False
+        ticket.used = True
+        return True
+
+
+def claim_closing(ticket: Ticket, value: str) -> bool:
+    """Take a recorded closing pick *value* once, within the ticket's life."""
+    with _lock:
+        if ticket.used or ticket.picked != value or _clock() - ticket.created >= TTL_S:
             return False
         ticket.used = True
         return True
@@ -212,14 +304,93 @@ def _offered(pending: Mapping[str, Any]) -> list[Any] | None:
     return list(enum) if isinstance(enum, list) else None
 
 
-def record(session_id: str, data: Mapping[str, Any], pending: Mapping[str, Any] | None) -> None:
+def _canonical(value: Any) -> str | None:
+    """Stable JSON of *value* for comparing two schemas; ``None`` when it is not JSON."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pending_schema(pending: Mapping[str, Any]) -> Any:
+    params = pending.get("params")
+    return params.get("requestedSchema") if isinstance(params, Mapping) else None
+
+
+def _matches(ticket: Ticket, pending: Mapping[str, Any], offered: list[Any] | None) -> bool:
+    """Whether the pending pop-up is the one *ticket* built.
+
+    A ticket with a schema needs the whole schema equal (every word the card draws); one
+    without keeps the options comparison and refuses a pop-up that carries card data.
+    """
+    pending_schema = _pending_schema(pending)
+    if ticket.schema is not None:
+        mine = _canonical(ticket.schema)
+        return mine is not None and mine == _canonical(pending_schema)
+    if isinstance(pending_schema, Mapping) and CARD_KEY in pending_schema:
+        return False
+    return offered == list(ticket.options)
+
+
+def _unclicked(ticket: Ticket, session_id: str, elicitation_id: str | None) -> bool:
+    """Whether *ticket* needs the owner's browser for this answer and did not get it. The
+    ticket then stays open and notes why, so the lead is told and asks again."""
+    if ticket.kind not in CLICK_ONLY_KINDS and not browser_click.installed():
+        return False
+    mark = browser_click.came_from_browser.get()
+    if mark == (ticket.user, session_id, elicitation_id):
+        return False
+    if mark is not None:
+        why = "the browser sign-in was not the ticket owner's, or was for another pop-up"
+    else:
+        why = browser_click.why_not_browser.get() or "it did not come through the resolve route"
+    ticket.data["unclicked"] = why
+    _logger.info(
+        "owner confirm: a %s answer was not booked: no browser click recorded (%s)",
+        ticket.kind,
+        why,
+    )
+    return True
+
+
+def refuse_unclicked(ticket: Ticket, nothing: str) -> str | None:
+    """When the only answer to *ticket* was not the owner's click: close it and return the
+    refusal, saying with *nothing* what did not happen. Else ``None``."""
+    if ticket.picked is not None or not ticket.data.get("unclicked"):
+        return None
+    close(ticket)
+    return (
+        f"The pop-up was answered with {walk_run.NO_CLICK} ({ticket.data['unclicked']}). "
+        f"{nothing} Ask again and answer from the desktop app or a browser."
+    )
+
+
+def wait_for_pick(ticket: Ticket | None, seconds: float) -> None:
+    """In a worker thread: give the observer a moment to record the answer to *ticket*."""
+    if (
+        ticket is not None
+        and ticket.picked is None
+        and not ticket.data.get("unclicked")
+        and ticket.state() == "open"
+    ):
+        time.sleep(seconds)
+
+
+def record(
+    session_id: str,
+    data: Mapping[str, Any],
+    pending: Mapping[str, Any] | None,
+    elicitation_id: str | None = None,
+) -> None:
     """Record the pick of one verdict on the ticket it belongs to, if any (the observer's work).
 
     Accept needs, all at once: the verdict's session is the ticket's master chat, the pending
     prompt's ``params.message`` equals the ticket's frame, the prompt offered exactly the
-    ticket's options in order, and the picked value is one of them. A decline or cancel with
+    ticket's options in order (a ticket with a schema: the pending ``requestedSchema`` equals
+    it, compared as canonical JSON), and the picked value is one of them. A decline or cancel with
     the frame's message on the master chat closes the ticket and records no pick. Anything
-    else is ignored.
+    else is ignored. A ``close`` ticket's accept also carries one boolean per list row (see
+    :func:`_ticks`); they are stored on the ticket with the pick.
     """
     if pending is None:
         return
@@ -237,12 +408,13 @@ def record(session_id: str, data: Mapping[str, Any], pending: Mapping[str, Any] 
                         and ticket.message == message
                         and ticket.picked is None
                         and ticket.state() == "open"
+                        and not _unclicked(ticket, session_id, elicitation_id)
                     ):
                         ticket.closed = True
         return
     content = data.get("content")
-    value = content.get(FIELD) if isinstance(content, Mapping) and len(content) == 1 else None
-    if not isinstance(value, str):
+    value = content.get(FIELD) if isinstance(content, Mapping) else None
+    if not isinstance(value, str) or not isinstance(content, Mapping):
         return
     offered = _offered(pending)
     with _lock:
@@ -252,24 +424,49 @@ def record(session_id: str, data: Mapping[str, Any], pending: Mapping[str, Any] 
                 and ticket.message == message
                 and ticket.picked is None
                 and ticket.state() == "open"
-                and offered == list(ticket.options)
+                and _matches(ticket, pending, offered)
                 and value in ticket.options
             ):
+                ticks = _ticks(ticket, content)
+                if ticks is None:
+                    continue  # this content shape does not fit this ticket
+                if _unclicked(ticket, session_id, elicitation_id):
+                    return
+                if ticket.kind in ROW_KINDS:
+                    ticket.data["ticks"] = ticks
                 ticket.picked = value
                 if value in ticket.closing:
                     ticket.closed = True
                 return
 
 
+def _ticks(ticket: Ticket, content: Mapping[str, Any]) -> dict[str, bool] | None:
+    """The row ticks in *content* for a row kind, ``{}`` for any other kind, or ``None``.
+
+    Any other kind takes exactly ``{choice}``. A :data:`ROW_KINDS` ticket takes ``choice`` plus
+    tick keys:
+    every other key must be one of the ticket's row keys with a value that is exactly ``true``
+    or ``false``, or the whole answer is refused (``None``). A row key left out is not ticked.
+    """
+    if ticket.kind not in ROW_KINDS:
+        return {} if len(content) == 1 else None
+    rows = ticket.data.get("rows")
+    keys = set(rows) if isinstance(rows, Mapping) else set()
+    others = {k: v for k, v in content.items() if k != FIELD}
+    if any(k not in keys or not isinstance(v, bool) for k, v in others.items()):
+        return None
+    return {key: others.get(key) is True for key in keys}
+
+
 async def on_resolved(
     session_id: str,
-    elicitation_id: str,  # noqa: ARG001 (the observer signature)
+    elicitation_id: str,
     data: dict[str, Any],
     pending: dict[str, Any] | None,
 ) -> None:
     """Elicitation observer: :func:`record`, never raising into the resolve path."""
     try:
-        record(session_id, data, pending)
+        record(session_id, data, pending, elicitation_id)
     except Exception:  # an observer must never break the resolve (logged, so BLE001 is quiet)
         _logger.exception("owner confirm could not record a verdict for session=%s", session_id)
 
@@ -283,6 +480,11 @@ def reset() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: ARG001
     """Register the observer for the life of the server."""
+    if not browser_click.installed():
+        _logger.info(
+            "owner confirm: no browser check on this server, so relay, deploy, hold_end and "
+            "close pop-ups accept an answer from any caller (the fix list accepts none)"
+        )
     if register_elicitation_observer is None or unregister_elicitation_observer is None:
         _logger.info("owner confirm off: upstream has no elicitation observers (patch 0216)")
         yield
@@ -310,6 +512,9 @@ __all__ = [
     "on_resolved",
     "open_ticket",
     "record",
+    "refuse_unclicked",
     "release",
     "reset",
+    "wait_for_pick",
+    "waiting",
 ]

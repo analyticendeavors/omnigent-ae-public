@@ -21,7 +21,11 @@ Five sources, each isolated: one that fails answers ``{"ok": false,
   (:data:`STOPPED_REASONS`) and the clock time of its last update. The error's own message text
   is never returned: it is written by whatever failed, and the brief's agent reads this answer.
 - ``pulls``: open pull requests by or awaiting ``AE_GITHUB_LOGIN`` across
-  ``AE_GITHUB_REPOS``, with CI state (:mod:`ae_omni_policies.github`).
+  ``AE_GITHUB_REPOS``, with CI state (:mod:`ae_omni_policies.github`), plus every open
+  pull request a session of the caller tracks, whatever its repository
+  (:func:`ae_omni_policies.prs.open_pull_requests`, ``why: ["tracked"]``). Added
+  2026-12-02: seven ready pull requests of a repository outside ``AE_GITHUB_REPOS``
+  were attached to a session and the brief named none of them.
 
 In multi-user mode (2026-10-21, pre-publication audit A2) ``sessions`` lists
 only sessions the caller may open (upstream's ``accessible_by``, the filter
@@ -48,7 +52,15 @@ from zoneinfo import ZoneInfo
 
 from omnigent.entities.conversation import Conversation
 
-from ae_omni_policies import github, labels, master_chat, question_shape, sessions
+from ae_omni_policies import (
+    github,
+    labels,
+    master_chat,
+    prs,
+    question_shape,
+    sessions,
+    stop_dismissals,
+)
 from ae_omni_policies.taskstore import Settings, TaskStoreClient, TaskStoreError
 
 _logger = logging.getLogger(__name__)
@@ -64,6 +76,10 @@ STOPPED_REASONS = {
     "runner_disconnected": "lost its runner",
     "runner_error": "lost its runner",
     "rate_limit_exceeded": "hit a rate limit",
+    # Upstream's classifier files a 5xx or a cancelled gateway call under this code (2026-12-14).
+    "transient_upstream_error": "model service error",
+    # A Codex harness turn that failed with no more specific cause (2026-12-14).
+    "codex_turn_error": "Codex turn failed",
     "context_length_exceeded": "ran out of context",
     "budget_exhausted": "hit its budget",
 }
@@ -145,11 +161,15 @@ def waiting_sessions(rows: list[Conversation], *, now: float) -> list[dict[str, 
     return found
 
 
-async def sessions_source(now: float, user: str | None = None) -> dict[str, Any]:
+async def sessions_source(
+    now: float, user: str | None = None, *, with_rows: bool = False
+) -> dict[str, Any]:
+    """The waiting sessions; *with_rows* adds the whole listing for the family fold."""
     rows = await asyncio.to_thread(lambda: sessions.list_top_level(accessible_by=user))
     items = waiting_sessions(rows, now=now)
     counts = {kind: sum(1 for row in items if row["kind"] == kind) for kind in KINDS}
-    return {"ok": True, "items": items, "counts": counts}
+    part = {"ok": True, "items": items, "counts": counts}
+    return {**part, "rows": rows} if with_rows else part
 
 
 async def lot_source(today: str) -> dict[str, Any]:
@@ -195,20 +215,27 @@ def stopped_code(conv: Conversation) -> str:
 
 def stopped_reason(conv: Conversation) -> str:
     """The fixed phrase for why *conv* failed, from its last-error code alone."""
-    return STOPPED_REASONS.get(stopped_code(conv), STOPPED_OTHER)
+    return reason_for_code(stopped_code(conv))
+
+
+def reason_for_code(code: str) -> str:
+    """The fixed phrase for a last-error *code* (:data:`STOPPED_OTHER` for any other code)."""
+    return STOPPED_REASONS.get(code, STOPPED_OTHER)
 
 
 def episode_key(conv: Conversation) -> str:
     """One failure of *conv*: the runner that failed and the reason code (``runner:code``)."""
-    return f"{conv.labels.get(_ERROR_RUNNER_LABEL) or conv.runner_id or ''}:{stopped_code(conv)}"
+    runner = conv.labels.get(_ERROR_RUNNER_LABEL) or getattr(conv, "runner_id", "") or ""
+    return f"{runner}:{stopped_code(conv)}"
 
 
-def stopped_conversations(rows: list[Conversation]) -> list[Conversation]:
-    """The failed sessions among *rows*, newest first: the one list the brief and the urgent
-    notes (:mod:`ae_omni_policies.master_alerts`) both read, so they can never disagree.
+def failed_conversations(rows: list[Conversation]) -> list[Conversation]:
+    """The failed sessions among *rows*, newest first, whether or not the owner cleared them.
 
-    Not archived, not ``reference`` or ``parked``, not a master chat. Top level and owner are
-    the caller's (``sessions.list_top_level(owned_by=...)``).
+    Not archived, not ``reference`` or ``parked``, not a master chat. Readers that decide
+    whether a chat IS stopped (the nudge, the queue's 30 minute return, a card's
+    ``session_stopped``) read this: an owner's dismissal hides the item from the lists, it does
+    not make the chat run again (PR 869 review round 1, item 5).
     """
     found = [
         conv
@@ -220,6 +247,38 @@ def stopped_conversations(rows: list[Conversation]) -> list[Conversation]:
     ]
     found.sort(key=lambda conv: conv.updated_at or conv.created_at, reverse=True)
     return found
+
+
+def stopped_conversations(rows: list[Conversation]) -> list[Conversation]:
+    """The failed sessions among *rows* the owner has not cleared, newest first: the one list
+    the brief and the urgent notes (:mod:`ae_omni_policies.master_alerts`) both read, so they
+    can never disagree.
+
+    Top level and owner are the caller's (``sessions.list_top_level(owned_by=...)``). Reads the
+    dismissal store (a file), so an async caller runs it in a thread. A cleared chat that is
+    seen not stopped here loses its dismissal, so its next failure shows again however alike
+    (round 1 review, item 7).
+    """
+    failed = failed_conversations(rows)
+    cleared = stop_dismissals.entries()
+    if not cleared:
+        return failed
+    stopped_ids = {conv.id for conv in failed}
+    seen_running = [
+        conv.id
+        for conv in rows
+        if conv.id in cleared and conv.id not in stopped_ids and not sessions.is_failed(conv)
+    ]
+    if seen_running:
+        stop_dismissals.forget(seen_running)
+        cleared = {k: v for k, v in cleared.items() if k not in seen_running}
+    return [
+        conv
+        for conv in failed
+        if not stop_dismissals.is_dismissed(
+            cleared.get(conv.id), episode_key(conv), conv.updated_at or conv.created_at
+        )
+    ]
 
 
 def stopped_at(conv: Conversation, *, tz: ZoneInfo, now: datetime | None = None) -> str:
@@ -252,8 +311,11 @@ def stopped_sessions(
 
 
 async def stopped_source(tz_name: str, user: str | None = None) -> dict[str, Any]:
-    rows = await asyncio.to_thread(lambda: sessions.list_top_level(owned_by=user))
-    items, more = stopped_sessions(rows, tz=ZoneInfo(tz_name))
+    def read() -> tuple[list[dict[str, Any]], int]:
+        rows = sessions.list_top_level(owned_by=user)
+        return stopped_sessions(rows, tz=ZoneInfo(tz_name))
+
+    items, more = await asyncio.to_thread(read)
     return {"ok": True, "items": items, "more": more}
 
 
@@ -294,6 +356,119 @@ async def _read_pulls() -> dict[str, Any]:
     }
 
 
+def _tracked_item(card: dict[str, Any]) -> dict[str, Any]:
+    """A tracked pull request's card in the shape of a ``pulls`` item."""
+    return {
+        "repo": card.get("repo"),
+        "number": card.get("number"),
+        "title": card.get("title"),
+        "url": card.get("url"),
+        "author": card.get("author"),
+        "draft": bool(card.get("draft")),
+        "updated_at": card.get("updated_at"),
+        "why": ["tracked"],
+        "ci": (card.get("ci") or {}).get("state") or "unknown",
+    }
+
+
+async def with_tracked(
+    part: dict[str, Any], fetch: prs.LoopbackGet, user: str | None
+) -> dict[str, Any]:
+    """*part* plus the open pull requests the caller's sessions track that it does not list.
+
+    A failed read of the tracked ones adds one entry to ``errors`` and keeps *part* as it is.
+    The configured repositories' items keep their places; the tracked ones fill what is left
+    of :data:`github.MAX_PULLS`, newest first, so they never push out a pull request that
+    waits on the owner. A pull request the tracked read could not read is passed on in
+    ``errors``; the sessions it could not read are one line (:func:`_session_errors`).
+    """
+    if not part.get("ok"):
+        return part
+    try:
+        tracked = await prs.open_pull_requests(fetch, user=user)
+    except Exception as exc:  # noqa: BLE001 (isolation: the configured repos still render)
+        # The class name only: a message could carry a URL with a credential in it.
+        _logger.warning("your-move: the tracked pull requests failed: %s", type(exc).__name__)
+        failed = {
+            "repo": "sessions",
+            "message": f"the pull requests the sessions track were not read "
+            f"({type(exc).__name__}); reload, and check the server log if it repeats",
+        }
+        return {**part, "errors": [*part.get("errors", []), failed]}
+    if not tracked.get("configured"):
+        return part
+    own = list(part.get("items", []))
+    listed = {str(item.get("url") or "").lower() for item in own}
+    added = sorted(
+        (
+            _tracked_item(card)
+            for card in tracked.get("items", [])
+            if str(card.get("url") or "").lower() not in listed
+        ),
+        key=lambda item: str(item.get("updated_at") or ""),
+        reverse=True,
+    )[: max(0, github.MAX_PULLS - len(own))]
+    rows = tracked.get("errors", [])
+    errors = [_tracked_error(row) for row in rows if not row.get("session_id")]
+    errors += _session_errors([row for row in rows if row.get("session_id")])
+    if not added and not errors:
+        return part
+    merged = {**part, "errors": [*part.get("errors", []), *errors]}
+    if added:
+        merged |= {"configured": True, "items": [*own, *added]}
+        # With pull requests to show, "no repos to read" is no longer the answer.
+        for key in ("note", "missing"):
+            merged.pop(key, None)
+    return merged
+
+
+def _tracked_error(row: dict[str, Any]) -> dict[str, str]:
+    """A tracked pull request that could not be read, in the shape of a ``pulls`` error."""
+    parsed = prs.parse_pull_url(str(row.get("url") or ""))
+    where = f"{parsed[0]}#{parsed[1]}" if parsed else "sessions"
+    return {"repo": where, "message": str(row.get("message") or "could not be read")}
+
+
+#: How many unread sessions the one error line names before it counts the rest.
+SESSION_ERROR_NAMES = 3
+
+
+def _session_errors(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """The sessions whose tracked list was not read, as one ``pulls`` error at most.
+
+    A session that answers 404 is gone or not the caller's to read: it tracks nothing
+    the caller can act on, so it is left out (2026-12-02: three such lines sat in every
+    brief). The others share one line that names them, so the reader knows whose pull
+    requests may be missing.
+    """
+    # Sorted by name: the scan's order changes from one read to the next.
+    failed = sorted(
+        (row for row in rows if str(row.get("reason") or "") != "404"), key=_error_name
+    )
+    if not failed:
+        return []
+    clean = question_shape.link_safe_title
+    names = [
+        f"{_error_name(row)} ({clean(str(row.get('reason') or 'not read'))})"
+        for row in failed[:SESSION_ERROR_NAMES]
+    ]
+    more = len(failed) - len(names)
+    listed = ", ".join(names) + (f" and {more} more" if more > 0 else "")
+    return [
+        {
+            "repo": "sessions",
+            "message": f"tracked pull requests not read for {listed}; "
+            "theirs may be missing here until the session answers again",
+        }
+    ]
+
+
+def _error_name(row: dict[str, Any]) -> str:
+    """The session's title for an error line, cleaned: the line is handed to an agent too."""
+    title = question_shape.link_safe_title(str(row.get("title") or ""))
+    return title or str(row.get("session_id") or "a session")
+
+
 async def _members(part: dict[str, Any]) -> dict[str, Any]:
     return part
 
@@ -327,7 +502,11 @@ def _members_pulls() -> dict[str, Any]:
 
 
 async def build(
-    *, fresh: bool = False, user: str | None = None, admin: bool | None = True
+    *,
+    fresh: bool = False,
+    user: str | None = None,
+    admin: bool | None = True,
+    fetch: prs.LoopbackGet | None = None,
 ) -> dict[str, Any]:
     """The whole answer, from the cache when it is under :data:`CACHE_TTL_S` old.
 
@@ -338,6 +517,8 @@ async def build(
         told, which is answered like a non-admin and never cached. A non-admin gets no due lot
         items and no pull requests (2026-10-28): both are read with the server's own
         task-store and GitHub credentials, the box owner's.
+    :param fetch: The server's loopback GET as the caller; with it an admin's pull requests
+        include the ones their sessions track. ``None`` leaves those out.
     """
     now = time.time()
     held = _cache.get((user, admin))
@@ -354,6 +535,8 @@ async def build(
         _isolated("stopped", lambda: stopped_source(tz, user)),
         _isolated("pulls", pulls_source) if admin is True else _members(_members_pulls()),
     )
+    if admin is True and fetch is not None:
+        pulls_part = await with_tracked(pulls_part, fetch, user)
     total = 0
     if session_part.get("ok"):
         total += len(session_part["items"])
@@ -382,7 +565,9 @@ __all__ = [
     "PULLS_TTL_S",
     "build",
     "episode_key",
+    "failed_conversations",
     "forget_answer",
+    "reason_for_code",
     "reset_cache",
     "session_kinds",
     "stopped_at",

@@ -1,0 +1,649 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:22:34 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0720: hand over to
+ cards already pending, mark only a pressed card in view, and cancel on a
+ scrollbar drag or a Jump pill press
+
+Review round 1 on 0720 found five things.
+
+1. Cards that were already pending never took the handoff: every pending card mounts at once,
+   so the next card's 1.5 s watch had ended by the time the first was answered. Every pending
+   card now registers while pending; a mark wakes them in order (the next card below the
+   answered one, else the first pending card) one frame after the commit, and the first that
+   acts takes the mark.
+2. The mark fired on every effect cleanup of a card that was held or in view: an agent's cancel,
+   a chat switch, a remount, strict mode. It now needs a press inside the card (click or keyup)
+   and any part of the card in view at that moment, and it is keyed to the conversation id and
+   the card's id, so another chat or the same card coming back never takes it.
+3. A transcript scrollbar drag (transcript-scrollbar-drag) or a press on the Jump to the
+   question pill now cancels the mark like a wheel, touchmove or keydown.
+4. The mark and its scroller listeners go away when the 5 s window ends, on a timer.
+5. A handed-over card counts as following the bottom for the rest of its watch, so one that
+   grows taller than the view after its first frame still opens at its top.
+
+The drag event name lives in lib/aeRevealTop.ts as AE_SCROLLBAR_DRAG_EVENT, with a test that
+it matches TranscriptScrollbar's export. ApprovalCard passes its conversation id to the hook.
+---
+ web/src/components/blocks/ApprovalCard.tsx |   2 +-
+ web/src/hooks/useAeRevealTop.test.tsx      | 182 ++++++++++++++---
+ web/src/hooks/useAeRevealTop.ts            | 227 ++++++++++++++-------
+ web/src/lib/aeRevealTop.test.ts            |   8 +
+ web/src/lib/aeRevealTop.ts                 |   3 +
+ 5 files changed, 324 insertions(+), 98 deletions(-)
+
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 796b1584433934a75b1099df2e6f4e6843801cd4..748a2516876142982da8eec7e0850ae5c66c9e2f 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -404,7 +404,7 @@ export function ApprovalCard({
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // A pending card taller than the chat view opens at its top (AE).
+   const cardRef = useRef<HTMLSpanElement>(null);
+-  useAeRevealTop(cardRef, status === "pending", elicitationId);
++  useAeRevealTop(cardRef, status === "pending", elicitationId, conversationId);
+   // External URL: the elicitation points to a third-party page (OAuth,
+   // external MCP server, etc.) — show a link. Our own /approve/...
+   // paths are handled inline with approve/reject buttons.
+diff --git a/web/src/hooks/useAeRevealTop.test.tsx b/web/src/hooks/useAeRevealTop.test.tsx
+index e8eba4f9b25e8d283c37958eff400af1f4ade3c1..dd65417ce1f7655749a238431e7b264bc66eb649 100644
+--- a/web/src/hooks/useAeRevealTop.test.tsx
++++ b/web/src/hooks/useAeRevealTop.test.tsx
+@@ -182,13 +182,22 @@ describe("useAeRevealTop", () => {
+ });
+ 
+ // One chat scroller that answered cards leave and new cards join (the handoff, 2026-12-12).
+-function Stack({ lock, cards }: { lock: ConversationScrollLock; cards: [string, number][] }) {
++type CardSpec = [id: string, height: number];
++function Stack({
++  lock,
++  cards,
++  chat = "chat-1",
++}: {
++  lock: ConversationScrollLock;
++  cards: CardSpec[];
++  chat?: string;
++}) {
+   return (
+     <ConversationScrollLockContext.Provider value={lock}>
+       <div data-testid="chat" style={{ overflowY: "auto" }}>
+         <div>
+           {cards.map(([id, height]) => (
+-            <StackCard key={id} id={id} height={height} />
++            <StackCard key={id} id={id} height={height} chat={chat} />
+           ))}
+         </div>
+       </div>
+@@ -196,9 +205,9 @@ function Stack({ lock, cards }: { lock: ConversationScrollLock; cards: [string,
+   );
+ }
+ 
+-function StackCard({ id, height }: { id: string; height: number }) {
++function StackCard({ id, height, chat }: { id: string; height: number; chat: string }) {
+   const ref = useRef<HTMLSpanElement>(null);
+-  useAeRevealTop(ref, true, id);
++  useAeRevealTop(ref, true, id, chat);
+   return (
+     <div data-testid={id} data-h={height}>
+       <span ref={ref} />
+@@ -208,40 +217,61 @@ function StackCard({ id, height }: { id: string; height: number }) {
+ 
+ describe("useAeRevealTop after an answer", () => {
+   beforeEach(() => {
+-    // Each card's height comes from its data-h; everything sits at the top of a 600 px view.
++    // Each card's height comes from its data-h and its top from data-top; the view is 600 px.
+     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+       this: HTMLElement,
+     ) {
+       const h = Number(this.dataset.h ?? 0);
+-      return { top: 0, bottom: h, height: h } as DOMRect;
++      const top = Number(this.dataset.top ?? 0);
++      return { top, bottom: top + h, height: h } as DOMRect;
+     });
+   });
+   afterEach(() => vi.restoreAllMocks());
+ 
+-  function answerThenNext(nextHeight: number, between?: (chat: HTMLElement) => void) {
++  const ids = () => {
+     const n = idCounter++;
+-    const [a, b] = [`handoff-a-${n}`, `handoff-b-${n}`];
+-    const lock: ConversationScrollLock = {
+-      stopScroll: vi.fn(),
+-      scrollToBottom: vi.fn(),
+-      state: { isAtBottom: true, escapedFromLock: false },
+-    };
+-    const view = render(<Stack lock={lock} cards={[[a, 700]]} />);
++    return [`handoff-a-${n}`, `handoff-b-${n}`] as const;
++  };
++  const makeLock = (isAtBottom = true): ConversationScrollLock => ({
++    stopScroll: vi.fn(),
++    scrollToBottom: vi.fn(),
++    state: { isAtBottom, escapedFromLock: false },
++  });
++  /** A tap on the answer: a press, then the click. */
++  const tap = (el: HTMLElement) => {
++    fireEvent.pointerDown(el);
++    fireEvent.click(el);
++  };
++  function mountChat(lock: ConversationScrollLock, cards: CardSpec[]) {
++    const view = render(<Stack lock={lock} cards={cards} />);
+     const chat = view.getByTestId("chat");
+     Object.defineProperty(chat, "clientHeight", { value: 600 });
+     runFrame();
++    return { view, chat };
++  }
++
++  function answerThenNext(
++    nextHeight: number,
++    opts: { between?: (chat: HTMLElement) => void; press?: boolean; nextChat?: string } = {},
++  ) {
++    const [a, b] = ids();
++    const lock = makeLock();
++    const { view, chat } = mountChat(lock, [[a, 700]]);
+     expect(scrollIntoView).toHaveBeenCalledTimes(1);
+     expect(lock.state.isAtBottom).toBe(false);
+-    // The answer is a tap on the card: it must not count as a scroll by hand.
+-    fireEvent.pointerDown(view.getByTestId(a));
++    if (opts.press !== false) tap(view.getByTestId(a));
+     view.rerender(<Stack lock={lock} cards={[]} />);
+-    between?.(chat);
++    opts.between?.(chat);
+     scrollIntoView.mockClear();
+-    view.rerender(<Stack lock={lock} cards={[[b, nextHeight]]} />);
++    view.rerender(<Stack lock={lock} cards={[[b, nextHeight]]} chat={opts.nextChat} />);
+     runFrame();
+     runFrame();
+-    return { view, lock };
++    return { view, lock, chat, b };
+   }
++  const expectStill = (lock: ConversationScrollLock) => {
++    expect(scrollIntoView).not.toHaveBeenCalled();
++    expect(lock.scrollToBottom).not.toHaveBeenCalled();
++  };
+ 
+   it("opens the next tall card at its top", () => {
+     const { view, lock } = answerThenNext(900);
+@@ -259,17 +289,121 @@ describe("useAeRevealTop after an answer", () => {
+ 
+   it("leaves the view alone after a scroll by hand since the answer", () => {
+     for (const hand of [fireEvent.wheel, fireEvent.touchMove, fireEvent.keyDown]) {
+-      const { view, lock } = answerThenNext(900, (chat) => void hand(chat));
+-      expect(scrollIntoView).not.toHaveBeenCalled();
+-      expect(lock.scrollToBottom).not.toHaveBeenCalled();
++      const { view, lock } = answerThenNext(900, { between: (chat) => void hand(chat) });
++      expectStill(lock);
++      view.unmount();
++    }
++  });
++
++  it("leaves the view alone after a scrollbar drag or a Jump pill press since the answer", () => {
++    const drag = (chat: HTMLElement) =>
++      void chat.dispatchEvent(new CustomEvent("transcript-scrollbar-drag"));
++    const pill = (chat: HTMLElement) => {
++      const button = chat.appendChild(document.createElement("button"));
++      button.setAttribute("data-testid", "ask-user-question-jump");
++      fireEvent.click(button);
++    };
++    for (const between of [drag, pill]) {
++      const { view, lock } = answerThenNext(900, { between });
++      expectStill(lock);
+       view.unmount();
+     }
+   });
+ 
+   it("leaves the view alone once the window is over", () => {
+-    const { view, lock } = answerThenNext(300, () => void vi.advanceTimersByTime(5001));
++    const { view, lock } = answerThenNext(300, {
++      between: () => void vi.advanceTimersByTime(5001),
++    });
++    expectStill(lock);
++    view.unmount();
++  });
++
++  it("drops the mark and its listeners when the window ends", () => {
++    const [a] = ids();
++    const lock = makeLock();
++    const { view, chat } = mountChat(lock, [[a, 700]]);
++    tap(view.getByTestId(a));
++    const remove = vi.spyOn(chat, "removeEventListener");
++    view.rerender(<Stack lock={lock} cards={[]} />);
++    expect(remove).not.toHaveBeenCalledWith("transcript-scrollbar-drag", expect.anything());
++    act(() => void vi.advanceTimersByTime(5000));
++    for (const type of ["wheel", "touchmove", "keydown", "transcript-scrollbar-drag", "click"])
++      expect(remove).toHaveBeenCalledWith(type, expect.anything());
++    expect(vi.getTimerCount()).toBe(0);
++    view.unmount();
++  });
++
++  it("hands over to a card that was already pending, after its own watch ended", () => {
++    for (const nextHeight of [900, 300]) {
++      scrollIntoView.mockClear();
++      const [a, b] = ids();
++      const lock = makeLock();
++      const { view } = mountChat(lock, [
++        [a, 700],
++        [b, nextHeight],
++      ]);
++      expect(scrollIntoView).toHaveBeenCalledTimes(1);
++      act(() => void vi.advanceTimersByTime(1600));
++      runFrame();
++      tap(view.getByTestId(a));
++      scrollIntoView.mockClear();
++      view.rerender(<Stack lock={lock} cards={[[b, nextHeight]]} />);
++      runFrame();
++      runFrame();
++      if (nextHeight > 600) expect(scrollIntoView).toHaveBeenCalled();
++      else expect(lock.scrollToBottom).toHaveBeenCalledTimes(1);
++      view.unmount();
++    }
++  });
++
++  it("does not hand over on an unmount with no answer", () => {
++    const { view, lock } = answerThenNext(900, { press: false });
++    expectStill(lock);
++    view.unmount();
++  });
++
++  it("does not move a card that comes back with the same id", () => {
++    const [a] = ids();
++    const lock = makeLock(false);
++    const { view } = mountChat(lock, [[a, 300]]);
++    tap(view.getByTestId(a));
++    view.rerender(<Stack lock={lock} cards={[]} />);
++    view.rerender(<Stack lock={lock} cards={[[a, 300]]} />);
++    runFrame();
++    runFrame();
++    expectStill(lock);
++    view.unmount();
++  });
++
++  it("does not hand an answer in one chat to a card in another chat", () => {
++    const { view, lock } = answerThenNext(900, { nextChat: "chat-2" });
++    expectStill(lock);
++    view.unmount();
++  });
++
++  it("does not hand over a card answered while scrolled out of view", () => {
++    const [a, b] = ids();
++    const lock2 = makeLock();
++    const s = mountChat(lock2, [[a, 700]]);
++    const cardA = s.view.getByTestId(a);
++    cardA.dataset.top = "2000";
++    tap(cardA);
++    s.view.rerender(<Stack lock={lock2} cards={[]} />);
++    scrollIntoView.mockClear();
++    s.view.rerender(<Stack lock={lock2} cards={[[b, 900]]} />);
++    runFrame();
++    runFrame();
++    expectStill(lock2);
++    s.view.unmount();
++  });
++
++  it("opens at its top a handed-over card that grows taller than the view after its first frame", () => {
++    const { view, lock, b } = answerThenNext(0);
++    expect(lock.scrollToBottom).toHaveBeenCalledTimes(1);
+     expect(scrollIntoView).not.toHaveBeenCalled();
+-    expect(lock.scrollToBottom).not.toHaveBeenCalled();
++    view.getByTestId(b).dataset.h = "900";
++    act(() => resizeCallback());
++    expect(scrollIntoView).toHaveBeenCalled();
+     view.unmount();
+   });
+ });
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 03a9598de294ff1299f12f9686b87d17d5483ce7..838a69ce5ce9ac69cdd83000a7ffe80aac29efc9 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -3,52 +3,99 @@
+ // elicitation id, then for 1.5 s re-applies when a resize lets the chat's bottom pin move the card.
+ // A scroll by hand, an unmount or the end of the window stops everything. Does nothing outside a conversation.
+ // 2026-12-12: the reveal releases the bottom follow, so after an answer the next card opened under
+-// the composer. A card in view that is answered (or leaves the pending stack) leaves a handoff
+-// mark; a new card within aeFollowsAnswer's window comes into view anyway, unless a scroll by
+-// hand came in between.
++// the composer. A card pressed (click or keyup inside it) that leaves the pending stack while in
++// view leaves a handoff mark for its chat; within aeFollowsAnswer's window the next pending card
++// below it (else the first one) comes into view, unless a scroll by hand came in between.
+ 
+ import { useContext, useLayoutEffect, type RefObject } from "react";
+ import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+-import { aeFollowsAnswer, aeShouldHoldTop, aeShouldRevealTop } from "@/lib/aeRevealTop";
++import {
++  AE_ANSWER_HANDOFF_MS,
++  AE_SCROLLBAR_DRAG_EVENT,
++  aeFollowsAnswer,
++  aeShouldHoldTop,
++  aeShouldRevealTop,
++} from "@/lib/aeRevealTop";
+ 
+ const HOLD_MS = 400;
+ /** Watching for a tall card ends this long after mount, so a later tap that grows it cannot move the chat. */
+ const WATCH_MS = 1500;
+ const revealed = new Set<string>();
+ const HAND_EVENTS = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+-/** No pointerdown: the tap on the answer button is not a scroll by hand. */
+-const HANDOFF_HAND_EVENTS = ["wheel", "touchmove", "keydown"] as const;
++/** A scroll by hand after an answer: no pointerdown, since the tap on the answer is not one. */
++const HANDOFF_HAND_EVENTS = ["wheel", "touchmove", "keydown", AE_SCROLLBAR_DRAG_EVENT] as const;
++/** A press inside the card: how an answer is told from a chat switch or an agent's cancel. */
++const PRESS_EVENTS = ["click", "keyup"] as const;
++const JUMP_PILL = '[data-testid="ask-user-question-jump"]';
+ 
+-/** The last card in view that was answered: when, and in which chat scroller. */
+-let handoff: { at: number; scroller: HTMLElement; handScrolled: boolean } | null = null;
++/** The last card in view that was answered: when, in which chat, and which card. */
++interface Handoff {
++  at: number;
++  scroller: HTMLElement;
++  chat: string | null;
++  id: string;
++  /** Pending cards that sat above the answered one: they come after the ones below it. */
++  above: Set<HTMLElement>;
++  timer: number;
++  frame: number;
++}
++let handoff: Handoff | null = null;
+ 
+-function dropHandoffListeners() {
+-  for (const type of HANDOFF_HAND_EVENTS)
+-    handoff?.scroller.removeEventListener(type, onHandoffHand);
++/** Every pending card in a chat, so one whose watch has ended can still take a handoff. */
++interface Waiter {
++  card: HTMLElement;
++  chat: string | null;
++  wake: () => void;
+ }
+-function onHandoffHand() {
+-  if (!handoff) return;
+-  handoff.handScrolled = true;
+-  dropHandoffListeners();
++const waiters = new Set<Waiter>();
++
++function onHandoffHand(event: Event) {
++  if (event.type === "click" && !(event.target as Element | null)?.closest?.(JUMP_PILL)) return;
++  clearHandoff();
+ }
+ function clearHandoff() {
+-  dropHandoffListeners();
++  if (!handoff) return;
++  for (const type of [...HANDOFF_HAND_EVENTS, "click"])
++    handoff.scroller.removeEventListener(type, onHandoffHand);
++  window.clearTimeout(handoff.timer);
++  cancelAnimationFrame(handoff.frame);
+   handoff = null;
+ }
+-function markHandoff(scroller: HTMLElement) {
++function markHandoff(card: HTMLElement, scroller: HTMLElement, chat: string | null, id: string) {
+   clearHandoff();
+-  handoff = { at: Date.now(), scroller, handScrolled: false };
+-  for (const type of HANDOFF_HAND_EVENTS)
++  const above = new Set<HTMLElement>();
++  for (const w of waiters)
++    if (card.compareDocumentPosition(w.card) & Node.DOCUMENT_POSITION_PRECEDING) above.add(w.card);
++  const mark: Handoff = { at: Date.now(), scroller, chat, id, above, timer: 0, frame: 0 };
++  handoff = mark;
++  for (const type of [...HANDOFF_HAND_EVENTS, "click"])
+     scroller.addEventListener(type, onHandoffHand, { passive: true });
++  mark.timer = window.setTimeout(clearHandoff, AE_ANSWER_HANDOFF_MS);
++  // After the commit removes the answered card, so the next card is measured where it ends up.
++  mark.frame = requestAnimationFrame(() => {
++    const ready = [...waiters].filter(
++      (w) => w.chat === chat && w.card.isConnected && scrollParent(w.card) === scroller,
++    );
++    ready.sort((a, b) =>
++      a.card.compareDocumentPosition(b.card) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
++    );
++    const order = [
++      ...ready.filter((w) => !above.has(w.card)),
++      ...ready.filter((w) => above.has(w.card)),
++    ];
++    for (const w of order) {
++      if (handoff !== mark) break;
++      w.wake();
++    }
++  });
+ }
+-function followsHandoff(scroller: HTMLElement): boolean {
++function followsHandoff(scroller: HTMLElement, chat: string | null, id: string): boolean {
+   return (
+-    handoff?.scroller === scroller &&
+-    aeFollowsAnswer({
+-      now: Date.now(),
+-      handoffAt: handoff.at,
+-      handScrolledSince: handoff.handScrolled,
+-    })
++    handoff !== null &&
++    handoff.scroller === scroller &&
++    handoff.chat === chat &&
++    handoff.id !== id &&
++    aeFollowsAnswer({ now: Date.now(), handoffAt: handoff.at, handScrolledSince: false })
+   );
+ }
+ 
+@@ -67,29 +114,39 @@ function spaceBelow(card: HTMLElement, scroller: HTMLElement): number {
+   return Math.max(0, scroller.scrollHeight - bottomInContent);
+ }
+ 
+-function topInView(card: HTMLElement, scroller: HTMLElement): boolean {
+-  const top = card.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+-  return top >= 0 && top < scroller.clientHeight;
++/** Any part of the card inside the chat's view. */
++function inView(card: HTMLElement, scroller: HTMLElement): boolean {
++  const rect = card.getBoundingClientRect();
++  const top = scroller.getBoundingClientRect().top;
++  return rect.bottom > top && rect.top < top + scroller.clientHeight;
+ }
+ 
+ export function useAeRevealTop(
+   ref: RefObject<HTMLElement | null>,
+   pending: boolean,
+   elicitationId: string,
++  /** The chat the card is in: a handoff never crosses chats that share a scroller. */
++  conversationId?: string | null,
+ ) {
+   const lock = useContext(ConversationScrollLockContext);
+   useLayoutEffect(() => {
+     // `ref` marks a node inside the card; the card is its parent.
+     const card = ref.current?.parentElement;
+     if (!pending || !lock || !card || revealed.has(elicitationId)) return;
++    const chat = conversationId ?? null;
+     let scroller: HTMLElement | null = null;
+     let held = false;
+     let userScrolled = false;
+     let frame = 0;
+-    let stopped = false;
++    let stopped = true;
+     let settled = false;
+     let anchorTimer = 0;
+     let anchorSet = false;
++    let watchTimer = 0;
++    let observer: ResizeObserver | null = null;
++    /** This card took a handoff: it counts as following the bottom for the rest of its watch. */
++    let handedOver = false;
++    let pressed = false;
+     const stop = () => {
+       stopped = true;
+       window.clearTimeout(anchorTimer);
+@@ -106,23 +163,50 @@ export function useAeRevealTop(
+       userScrolled = true;
+       stop();
+     };
++    const onPress = () => {
++      pressed = true;
++    };
++    const listenScroller = (el: HTMLElement) => {
++      for (const type of HAND_EVENTS) el.addEventListener(type, onHand, { passive: true });
++      for (const node of [el, el.firstElementChild]) if (node) observer?.observe(node);
++    };
+     // The scroller can be missing at mount (the chat and the card render together), so look again on every attempt.
+     const findScroller = () => {
+       scroller = scrollParent(card);
+       if (!scroller) return false;
+-      for (const type of HAND_EVENTS) scroller.addEventListener(type, onHand, { passive: true });
+-      for (const el of [scroller, scroller.firstElementChild]) if (el) observer?.observe(el);
++      listenScroller(scroller);
+       return true;
+     };
++    const reveal = (el: HTMLElement) => {
++      const wasHeld = held;
++      held = true;
++      revealed.add(elicitationId);
++      // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
++      // Repeated on every re-apply: a scroll that ends near the bottom makes the library follow it again.
++      lock.stopScroll();
++      lock.state.isAtBottom = false;
++      lock.state.escapedFromLock = true;
++      el.style.overflowAnchor = "none";
++      anchorSet = true;
++      window.clearTimeout(anchorTimer);
++      anchorTimer = window.setTimeout(() => {
++        el.style.overflowAnchor = "";
++        anchorSet = false;
++      }, HOLD_MS);
++      const before = el.scrollTop;
++      card.scrollIntoView?.({ block: "start" });
++      // A re-apply that moved nothing means the top cannot get any closer: stop writing until a resize.
++      if (wasHeld && el.scrollTop === before) settled = true;
++    };
+     const attempt = () => {
+       if (stopped || settled) return;
+       // Not held and not following the bottom: skip every layout read (the frame loop checks
+       // again), unless a card in view in this chat was just answered.
+-      const afterAnswer = !held && !lock.state.isAtBottom;
++      const afterAnswer = !held && !handedOver && !lock.state.isAtBottom;
+       if (afterAnswer && !handoff) return;
+       if (!scroller && !findScroller()) return;
+       if (!scroller) return;
+-      if (afterAnswer && !followsHandoff(scroller)) return;
++      if (afterAnswer && !followsHandoff(scroller, chat, elicitationId)) return;
+       const size = {
+         cardHeight: card.getBoundingClientRect().height,
+         spaceBelow: spaceBelow(card, scroller),
+@@ -132,57 +216,54 @@ export function useAeRevealTop(
+       const topOffset = card.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+       const go = held
+         ? aeShouldHoldTop({ ...size, topOffset })
+-        : // Following the bottom, or handed over by an answer (afterAnswer).
++        : // Following the bottom, or handed over by an answer.
+           aeShouldRevealTop({ ...size, atBottom: true, done: false });
+       if (afterAnswer) {
+         clearHandoff();
++        handedOver = true;
+         // A card that fits: follow the bottom again, so it sits just above the composer.
+         if (!go) {
+           void lock.scrollToBottom?.("instant");
+           return;
+         }
+       }
+-      if (!go) return;
+-      const wasHeld = held;
+-      held = true;
+-      revealed.add(elicitationId);
+-      // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
+-      // Repeated on every re-apply: a scroll that ends near the bottom makes the library follow it again.
+-      lock.stopScroll();
+-      lock.state.isAtBottom = false;
+-      lock.state.escapedFromLock = true;
+-      scroller.style.overflowAnchor = "none";
+-      anchorSet = true;
+-      window.clearTimeout(anchorTimer);
+-      anchorTimer = window.setTimeout(() => {
+-        if (scroller) scroller.style.overflowAnchor = "";
+-        anchorSet = false;
+-      }, HOLD_MS);
+-      const before = scroller.scrollTop;
+-      card.scrollIntoView?.({ block: "start" });
+-      // A re-apply that moved nothing means the top cannot get any closer: stop writing until a resize.
+-      if (wasHeld && scroller.scrollTop === before) settled = true;
++      if (go) reveal(scroller);
+     };
+-    for (const type of HAND_EVENTS) card.addEventListener(type, onHand, { passive: true });
+-    const watchTimer = window.setTimeout(stop, WATCH_MS);
+-    const observer =
+-      typeof ResizeObserver === "undefined"
+-        ? null
+-        : new ResizeObserver(() => {
+-            settled = false;
+-            attempt();
+-          });
+-    observer?.observe(card);
+-    attempt();
+-    frame = requestAnimationFrame(function again() {
++    // Watch for WATCH_MS; a handoff to a card whose watch ended starts it again.
++    const start = () => {
++      if (!stopped) return;
++      stopped = false;
++      settled = false;
++      userScrolled = false;
++      for (const type of HAND_EVENTS) card.addEventListener(type, onHand, { passive: true });
++      watchTimer = window.setTimeout(stop, WATCH_MS);
++      observer =
++        typeof ResizeObserver === "undefined"
++          ? null
++          : new ResizeObserver(() => {
++              settled = false;
++              attempt();
++            });
++      observer?.observe(card);
++      if (scroller) listenScroller(scroller);
+       attempt();
+-      if (!stopped) frame = requestAnimationFrame(again);
+-    });
++      frame = requestAnimationFrame(function again() {
++        attempt();
++        if (!stopped) frame = requestAnimationFrame(again);
++      });
++    };
++    for (const type of PRESS_EVENTS) card.addEventListener(type, onPress, { passive: true });
++    // A card still watching tries the mark at once, so the first card in order takes it.
++    const waiter: Waiter = { card, chat, wake: () => (stopped ? start() : attempt()) };
++    waiters.add(waiter);
++    start();
+     return () => {
+-      // Answered or gone while in view (revealed here, or its top inside the scroller): hand over.
+-      const chat = scroller ?? scrollParent(card);
+-      if (chat && (held || topInView(card, chat))) markHandoff(chat);
++      waiters.delete(waiter);
++      for (const type of PRESS_EVENTS) card.removeEventListener(type, onPress);
++      // Answered (a press inside it) while in view: hand over to the next pending card.
++      const el = scroller ?? scrollParent(card);
++      if (pressed && el && inView(card, el)) markHandoff(card, el, chat, elicitationId);
+       stop();
+     };
+-  }, [ref, pending, elicitationId, lock]);
++  }, [ref, pending, elicitationId, lock, conversationId]);
+ }
+diff --git a/web/src/lib/aeRevealTop.test.ts b/web/src/lib/aeRevealTop.test.ts
+index 40f1ba6ed5ba48e6812fed14ebd4d9615b8ae5bf..8badb9aae3e80c26b5b2e6cdde7ccf0a357b5612 100644
+--- a/web/src/lib/aeRevealTop.test.ts
++++ b/web/src/lib/aeRevealTop.test.ts
+@@ -1,6 +1,8 @@
+ import { describe, expect, it } from "vitest";
++import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+ import {
+   AE_ANSWER_HANDOFF_MS,
++  AE_SCROLLBAR_DRAG_EVENT,
+   aeFollowsAnswer,
+   aeShouldHoldTop,
+   aeShouldRevealTop,
+@@ -84,3 +86,9 @@ describe("aeFollowsAnswer", () => {
+     expect(AE_ANSWER_HANDOFF_MS).toBe(5000);
+   });
+ });
++
++describe("AE_SCROLLBAR_DRAG_EVENT", () => {
++  it("is the transcript scrollbar's drag event", () => {
++    expect(AE_SCROLLBAR_DRAG_EVENT).toBe(TRANSCRIPT_SCROLLBAR_DRAG_EVENT);
++  });
++});
+diff --git a/web/src/lib/aeRevealTop.ts b/web/src/lib/aeRevealTop.ts
+index ea4de8e09378c54b6456f19f0995b893a8a8110b..d923bbf2a93aedb993eea28be9651f4d7ddc656f 100644
+--- a/web/src/lib/aeRevealTop.ts
++++ b/web/src/lib/aeRevealTop.ts
+@@ -66,3 +66,6 @@ export function aeFollowsAnswer(args: {
+     args.now - args.handoffAt < AE_ANSWER_HANDOFF_MS
+   );
+ }
++
++/** `TRANSCRIPT_SCROLLBAR_DRAG_EVENT` (pages/TranscriptScrollbar.tsx): a scrollbar drag counts as a scroll by hand. */
++export const AE_SCROLLBAR_DRAG_EVENT = "transcript-scrollbar-drag";

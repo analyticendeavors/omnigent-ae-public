@@ -37,6 +37,7 @@ import fcntl
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -53,6 +54,12 @@ from typing import Literal
 
 from ae_omni_policies import box_health_scan
 from ae_omni_policies.box_health import SKIP_REASONS
+from ae_omni_policies.tmp_litter_extra import (
+    ENV_NAME,
+    SUFFIX6_TIGHT,
+    TEMPFILE8,
+    host_env_value,
+)
 
 _logger = logging.getLogger("ae_omni_policies.box_cleanup")
 
@@ -82,7 +89,7 @@ REVIEW_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}-review\.[A-Za-z0-9]{6,}$")
 # digit (2026-11-05).
 #
 # 2026-11-25: 11 more shapes, from the ~11,000 old entries the card counted as "other" (tool
-# scratch folders: doodle-kit, stage-render, lightsync and the like). Their prefixes are generic
+# scratch folders: lightsync, chrome-glob and the like). Their prefixes are generic
 # words a person could also pick, so their random part must also look random: it must switch
 # character class (lowercase, capital, digit; for the eight-character tempfile shape, letter and
 # non-letter) at least three times (``_mixed``). That refuses names a person types, in any case:
@@ -93,9 +100,10 @@ REVIEW_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}-review\.[A-Za-z0-9]{6,}$")
 # socket in them, and which ``prove_tree`` cannot tell apart from a dead one. The sweep timer
 # shares this table, so these shapes are also removed unattended every six hours; the first sweep
 # after deploy clears the backlog, up to MAX_ITEMS per run.
+#
+# 2026-12-29: prefixes that belong to one box's own tools are not listed here; the box names
+# them in AE_TMP_LITTER_EXTRA (tmp_litter_extra.py), and they follow the built-ins.
 _SUFFIX6 = r"(?=[A-Za-z0-9]{0,5}[0-9]|[A-Za-z0-9][A-Za-z0-9]{0,4}[A-Z])[A-Za-z0-9]{6}"
-_SUFFIX6_TIGHT = r"(?P<rand>[A-Za-z0-9]{6})"
-_TEMPFILE8 = r"(?P<rand>(?=[a-z0-9_]{0,7}[0-9])[a-z0-9_]{8})"
 MIXED_MIN_SWITCHES = 3
 
 
@@ -112,7 +120,7 @@ def _mixed(rand: str) -> bool:
     return sum(a != b for a, b in itertools.pairwise(kinds)) >= MIXED_MIN_SWITCHES
 
 
-LITTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_BUILTIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sec-appr-*", re.compile(rf"^sec-appr-{_SUFFIX6}$")),
     ("sec-push-*", re.compile(rf"^sec-push-(?:get-)?{_SUFFIX6}$")),
     ("sec-*", re.compile(rf"^sec-{_SUFFIX6}$")),
@@ -122,22 +130,14 @@ LITTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("tmp*", re.compile(r"^tmp(?=[a-z0-9_]{0,7}[0-9])[a-z0-9_]{8}$")),
     ("omnigent-codex-skills-*", re.compile(rf"^omnigent-codex-skills-{_SUFFIX6}$")),
     ("omnigent-osenv-*", re.compile(rf"^omnigent-osenv-{_SUFFIX6}$")),
-    ("doodle-kit-bad-*", re.compile(rf"^doodle-kit-bad-{_SUFFIX6_TIGHT}\Z")),
-    ("doodle-kit-*", re.compile(rf"^doodle-kit-{_SUFFIX6_TIGHT}\Z")),
-    ("omnigent-navigation-test-*", re.compile(rf"^omnigent-navigation-test-{_SUFFIX6_TIGHT}\Z")),
-    ("stage-render-*", re.compile(rf"^stage-render-{_SUFFIX6_TIGHT}\Z")),
-    ("desk-reviewed-*", re.compile(rf"^desk-reviewed-{_SUFFIX6_TIGHT}\Z")),
-    ("omnigent-update-test-*", re.compile(rf"^omnigent-update-test-{_SUFFIX6_TIGHT}\Z")),
-    ("chrome-glob-*", re.compile(rf"^chrome-glob-{_SUFFIX6_TIGHT}\Z")),
-    ("lightsync-*", re.compile(rf"^lightsync-{_SUFFIX6_TIGHT}\Z")),
-    ("rotation-test-*", re.compile(rf"^rotation-test-{_SUFFIX6_TIGHT}\Z")),
-    ("wall-helper-tests-*", re.compile(rf"^wall-helper-tests-{_TEMPFILE8}\Z")),
-    ("omnigent-pytest-*", re.compile(rf"^omnigent-pytest-{_TEMPFILE8}\Z")),
+    ("omnigent-navigation-test-*", re.compile(rf"^omnigent-navigation-test-{SUFFIX6_TIGHT}\Z")),
+    ("desk-reviewed-*", re.compile(rf"^desk-reviewed-{SUFFIX6_TIGHT}\Z")),
+    ("omnigent-update-test-*", re.compile(rf"^omnigent-update-test-{SUFFIX6_TIGHT}\Z")),
+    ("chrome-glob-*", re.compile(rf"^chrome-glob-{SUFFIX6_TIGHT}\Z")),
+    ("lightsync-*", re.compile(rf"^lightsync-{SUFFIX6_TIGHT}\Z")),
+    ("rotation-test-*", re.compile(rf"^rotation-test-{SUFFIX6_TIGHT}\Z")),
+    ("omnigent-pytest-*", re.compile(rf"^omnigent-pytest-{TEMPFILE8}\Z")),
     ("wdbg-prof-*", re.compile(r"^wdbg-prof-[0-9a-f]{8,16}\Z")),
-    (
-        "wall<n>-db-test-*",
-        re.compile(r"^wall[0-9]{1,3}-db-test-[0-9a-f]{1,10}-[0-9a-f]{10,24}-[0-9]{1,3}\Z"),
-    ),
     ("uv-setuptools-*.lock", re.compile(r"^uv-setuptools-[0-9a-f]{16}\.lock\Z")),
     ("uv-*.lock", re.compile(r"^uv-[0-9a-f]{16}\.lock\Z")),
     ("pi-usage-*.json", re.compile(r"^pi-usage-[0-9]{1,10}\.json\Z")),
@@ -147,6 +147,15 @@ LITTER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"^clr-debug-pipe-(?P<pid>[0-9]{1,10})-[0-9]+-(?:in|out)$"),
     ),
 )
+
+
+def litter_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """The built-in shapes, then the box's own (``AE_TMP_LITTER_EXTRA``)."""
+    extras = box_health_scan.box_extras()
+    return _BUILTIN_PATTERNS + tuple((extra.label, extra.cleanup) for extra in extras)
+
+
+LITTER_PATTERNS = litter_patterns()
 
 
 def litter_group(name: str) -> tuple[str, re.Match[str]] | None:
@@ -181,6 +190,13 @@ class Candidate:
     newest: float = 0.0
     """The newest mtime the scan proved for the item; the cap on a confirmed count keeps
     the oldest items first."""
+    parent_dev: int = 0
+    parent_ino: int = 0
+    session_dev: int = 0
+    session_ino: int = 0
+    """For a scratch item: the ``scratchpad`` folder it sits in and the chat folder above it.
+    The Remover opens both without following a link and refuses the item when either is no
+    longer the planned one."""
 
 
 @dataclass
@@ -190,6 +206,18 @@ class Plan:
     candidates: list[Candidate] = field(default_factory=list)
     skipped: Counter[str] = field(default_factory=Counter)
     partial: bool = False
+    item_skipped: Counter[str] = field(default_factory=Counter)
+    items: list[Candidate] = field(default_factory=list)
+    """Old top-level ``scratchpad`` entries of chat folders that are kept whole. Counted apart:
+    never in :attr:`count`, :attr:`files` or :attr:`bytes`, and never cut by ``cap``."""
+
+    @property
+    def item_count(self) -> int:
+        return len(self.items)
+
+    @property
+    def item_bytes(self) -> int:
+        return sum(c.bytes for c in self.items)
 
     @property
     def count(self) -> int:
@@ -207,6 +235,7 @@ class Plan:
         """Oldest first by proven newest mtime, ties by path, so every limit that follows
         (the item clock, the confirmed count) keeps the same, oldest items."""
         self.candidates.sort(key=lambda c: (c.newest, c.path))
+        self.items.sort(key=lambda c: (c.newest, c.path))
 
     def cap(self, expected: int | None) -> None:
         """Keep only the *expected* oldest candidates; the rest stay for a later run and
@@ -236,6 +265,9 @@ class Outcome:
     removed_groups: Counter[str] = field(default_factory=Counter)
     errors: list[str] = field(default_factory=list)
     partial: bool = False
+    removed_items: int = 0
+    bytes_items: int = 0
+    """Scratch items removed and their size; never part of ``removed`` or ``bytes_freed``."""
 
     def error(self, exc: OSError) -> None:
         code = errno.errorcode.get(exc.errno or 0, "EIO")
@@ -356,13 +388,69 @@ class Proof:
         return None
 
 
+ITEM_GROUP = "scratch_items"
+ITEM_DAYS_DEFAULT = 7.0
+ITEM_DAYS_MIN = 2.0
+SCRATCH_NAME = "scratchpad"
+_VCS_NAMES = frozenset({".git", ".hg", ".svn"})
+_BARE_REPO = frozenset({"HEAD", "objects", "refs"})
+
+
+def _vcs_name(name: str) -> bool:
+    return name in _VCS_NAMES or name.endswith(".git")
+
+
+def item_days_for(item_days: float, stale_days: float) -> float:
+    """The item age in days: *item_days* (the default when it is not a finite number above
+    zero), never below the stale age or two days."""
+    if not isinstance(item_days, (int, float)) or not math.isfinite(item_days) or item_days <= 0:
+        item_days = ITEM_DAYS_DEFAULT
+    return max(float(item_days), stale_days, ITEM_DAYS_MIN)
+
+
+@dataclass
+class ItemScan:
+    """What one session walk found in its ``scratchpad`` folder: a proof per top-level entry."""
+
+    dev: int = 0
+    ino: int = 0
+    proofs: dict[str, Proof] = field(default_factory=dict)
+    symlinks: int = 0
+    ok: bool = False
+    """The scratchpad is a real folder, ours, on the session's filesystem."""
+
+
+def _add(proof: Proof, info: os.stat_result, top_dev: int, uid: int, *, atime: bool) -> None:
+    proof.files += 1
+    is_dir = stat.S_ISDIR(info.st_mode)
+    if is_dir or info.st_nlink <= 1:
+        proof.bytes += info.st_blocks * 512  # a hard link's data lives on elsewhere
+    proof.newest = max(proof.newest, info.st_mtime)
+    if atime and not is_dir:
+        # Folder atime is always fresh (the scans read folders); a file's shows a read.
+        proof.newest = max(proof.newest, info.st_atime)
+    if info.st_uid != uid:
+        proof.foreign = True
+    if info.st_dev != top_dev:
+        proof.crossdev = True
+
+
 def prove_tree(
-    path: str, uid: int, *, top_git: bool = False, budget: box_health_scan.Budget | None = None
+    path: str,
+    uid: int,
+    *,
+    top_git: bool = False,
+    budget: box_health_scan.Budget | None = None,
+    items: ItemScan | None = None,
 ) -> Proof:
     """Walk *path* (symlinks listed, never followed) and report its newest mtime, its size,
     and whether any entry belongs to another user, sits on another filesystem, or is a
     ``.git`` (below the top level when *top_git*). An unreadable folder or a cap hit makes
-    the walk ``partial``: its age cannot be proven."""
+    the walk ``partial``: its age cannot be proven.
+
+    With *items* the same walk also proves each top-level entry of ``<path>/scratchpad`` on
+    its own (newest mtime or file atime, size, owner, filesystem, any VCS checkout), so the
+    tree is never walked twice."""
     proof = Proof()
     budget = budget or box_health_scan.Budget(WALK_ENTRIES, WALK_SECONDS)
     try:
@@ -372,14 +460,28 @@ def prove_tree(
         return proof
     proof.newest = top.st_mtime
     proof.bytes = top.st_blocks * 512
-    stack = [(path, 0)]
+    scratch = os.path.join(path, SCRATCH_NAME)
+    if items is not None:
+        try:
+            sp = os.lstat(scratch)
+        except OSError:
+            sp = None
+        if sp and stat.S_ISDIR(sp.st_mode) and sp.st_uid == uid and sp.st_dev == top.st_dev:
+            items.ok, items.dev, items.ino = True, sp.st_dev, sp.st_ino
+    # Frame: folder, depth, the item proof it belongs to, whether it is the scratchpad.
+    stack: list[tuple[str, int, Proof | None, bool]] = [(path, 0, None, False)]
     while stack:
-        here, depth = stack.pop()
+        here, depth, item, is_scratch = stack.pop()
         try:
             handle = os.scandir(here)
         except OSError:
             proof.partial = True
+            if item is not None:
+                item.partial = True
+            elif is_scratch and items is not None:
+                items.ok = False
             continue
+        names: set[str] = set()
         with handle:
             for entry in handle:
                 if not budget.spend():
@@ -389,7 +491,19 @@ def prove_tree(
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
                     proof.partial = True
+                    if item is not None:
+                        item.partial = True
                     continue
+                sub = item
+                if is_scratch and items is not None:
+                    if stat.S_ISLNK(info.st_mode):
+                        items.symlinks += 1
+                    else:
+                        sub = Proof(newest=info.st_mtime)
+                        sub.git = _vcs_name(entry.name)
+                        items.proofs[entry.name] = sub
+                if item is not None or sub is not None:
+                    names.add(entry.name)
                 proof.files += 1
                 proof.bytes += info.st_blocks * 512
                 proof.newest = max(proof.newest, info.st_mtime)
@@ -397,11 +511,87 @@ def prove_tree(
                     proof.foreign = True
                 if entry.name == ".git" and not (top_git and depth == 0):
                     proof.git = True
+                if sub is not None:
+                    _add(sub, info, top.st_dev, uid, atime=True)
+                    if item is not None and _vcs_name(entry.name):
+                        sub.git = True
                 if info.st_dev != top.st_dev:
                     proof.crossdev = True
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    stack.append((entry.path, depth + 1))
+                    stack.append(
+                        (
+                            entry.path,
+                            depth + 1,
+                            sub,
+                            items is not None
+                            and items.ok
+                            and depth == 0
+                            and entry.path == scratch,
+                        )
+                    )
+        if item is not None and names >= _BARE_REPO:
+            item.git = True
+    return proof
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_MAX_FD_DEPTH = 200
+
+
+def prove_item_fd(fd: int, name: str, uid: int, budget: box_health_scan.Budget) -> Proof:
+    """Prove the folder open as *fd* (an item named *name*) the way an item is judged at
+    planning: newest mtime or file atime, owner, filesystem, VCS names and bare-repo shape.
+    Every step goes through descriptors opened without following links, never a path, so a
+    rename after the open cannot make this prove one tree while the removal takes another."""
+    proof = Proof()
+    top = os.fstat(fd)
+    proof.newest = top.st_mtime
+    proof.bytes = top.st_blocks * 512
+    proof.git = _vcs_name(name)
+
+    def walk(dfd: int, depth: int) -> bool:
+        """``False`` when the budget ran out (the proof is partial)."""
+        try:
+            handle = os.scandir(dfd)
+        except OSError:
+            proof.partial = True
+            return True
+        names: set[str] = set()
+        with handle:
+            for entry in handle:
+                if not budget.spend():
+                    proof.partial = True
+                    return False
+                names.add(entry.name)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    proof.partial = True
+                    continue
+                _add(proof, info, top.st_dev, uid, atime=True)
+                if _vcs_name(entry.name):
+                    proof.git = True
+                if info.st_dev != top.st_dev or not stat.S_ISDIR(info.st_mode):
+                    continue
+                if depth >= _MAX_FD_DEPTH:
+                    proof.partial = True
+                    continue
+                try:
+                    child = os.open(entry.name, _DIR_FLAGS, dir_fd=dfd)
+                except OSError:
+                    proof.partial = True
+                    continue
+                try:
+                    if not walk(child, depth + 1):
+                        return False
+                finally:
+                    os.close(child)
+        if names >= _BARE_REPO:
+            proof.git = True
+        return True
+
+    walk(fd, 0)
     return proof
 
 
@@ -417,13 +607,23 @@ def plan_claude_scratch(
     live: frozenset[str] | set[str] = frozenset(),
     targets: Sequence[str] = (),
     group_max_entries: int = box_health_scan.GROUP_MAX_ENTRIES,
+    item_days: float | None = None,
 ) -> Plan:
     """Session folders ``<root>/<project>/<session uuid>`` that are provably older than the
     stale age and not in use. Each session walks under its own share of *budget*
     (*group_max_entries*): one past its share is left alone (its age cannot be proven) and
-    planning goes on with the next; only *budget* or *clock* running out ends planning."""
+    planning goes on with the next; only *budget* or *clock* running out ends planning.
+
+    With *item_days* (see :func:`item_days_for` for the floor) a session kept only because it
+    is ``recent`` or holds a ``git`` checkout also yields its old top-level ``scratchpad``
+    entries as ``plan.items``, proven in the same walk."""
     plan = Plan()
     cutoff = now - stale_days * box_health_scan.DAY_S
+    item_cutoff = (
+        None
+        if item_days is None
+        else now - item_days_for(item_days, stale_days) * box_health_scan.DAY_S
+    )
     for root in roots:
         if not check_root(root):
             plan.skipped["symlink"] += 1 if os.path.lexists(root) else 0
@@ -457,6 +657,7 @@ def plan_claude_scratch(
                     live,
                     targets,
                     group_max_entries,
+                    item_cutoff,
                 ):
                     return plan
     return plan
@@ -473,6 +674,7 @@ def _plan_sessions(
     live: frozenset[str] | set[str],
     targets: Sequence[str],
     group_max_entries: int,
+    item_cutoff: float | None = None,
 ) -> bool:
     """Plan the sessions of one project. ``True`` when the whole plan must stop (the scan
     budget or the item clock ran out); a session over its own share only sets ``partial``."""
@@ -502,7 +704,10 @@ def _plan_sessions(
                 plan.skipped["locked"] += 1
                 continue
             share = budget.child(group_max_entries)
-            proof = prove_tree(session.path, uid, budget=share)
+            scan = ItemScan()
+            proof = prove_tree(
+                session.path, uid, budget=share, items=scan if item_cutoff is not None else None
+            )
             if budget.exhausted:
                 plan.skipped["unproven"] += 1
                 plan.partial = True
@@ -513,6 +718,17 @@ def _plan_sessions(
                 continue
             if reason := proof.reason(cutoff):
                 plan.skipped[reason] += 1
+                if (
+                    item_cutoff is not None
+                    and reason in ("recent", "git")
+                    and scan.ok
+                    and not (proof.foreign or proof.crossdev or proof.partial)
+                    and not in_use(session.path, targets)
+                    and _plan_items(
+                        plan, session.path, info, scan, uid, item_cutoff, clock, targets
+                    )
+                ):
+                    return True
                 continue
             if in_use(session.path, targets):
                 plan.skipped["running"] += 1
@@ -529,6 +745,70 @@ def _plan_sessions(
                     newest=proof.newest,
                 )
             )
+    return False
+
+
+def _plan_items(
+    plan: Plan,
+    session_path: str,
+    session: os.stat_result,
+    scan: ItemScan,
+    uid: int,
+    item_cutoff: float,
+    clock: Clock,
+    targets: Sequence[str],
+) -> bool:
+    """Add the old, whole, ours, VCS-free top-level ``scratchpad`` entries of a kept session
+    to ``plan.items``. ``True`` when the item clock ran out (planning must stop)."""
+    plan.item_skipped["symlink"] += scan.symlinks
+    scratch = os.path.join(session_path, SCRATCH_NAME)
+    for name, proof in sorted(scan.proofs.items()):
+        if proof.foreign:
+            reason: str | None = "foreign"
+        elif proof.git:
+            reason = "git"
+        elif proof.crossdev:
+            reason = "mount"
+        elif proof.partial:
+            reason = "unproven"
+        elif proof.newest >= item_cutoff:
+            reason = "recent"
+        else:
+            reason = None
+        if reason:
+            plan.item_skipped[reason] += 1
+            continue
+        path = os.path.join(scratch, name)
+        if in_use(path, targets):
+            plan.item_skipped["running"] += 1
+            continue
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not _owned(info, uid):
+            plan.item_skipped["changed"] += 1
+            continue
+        if not clock.spend():
+            plan.partial = True
+            return True
+        plan.items.append(
+            Candidate(
+                path=path,
+                dev=info.st_dev,
+                ino=info.st_ino,
+                is_dir=stat.S_ISDIR(info.st_mode),
+                group=ITEM_GROUP,
+                files=proof.files,
+                bytes=proof.bytes,
+                cutoff=item_cutoff,
+                newest=proof.newest,
+                parent_dev=scan.dev,
+                parent_ino=scan.ino,
+                session_dev=session.st_dev,
+                session_ino=session.st_ino,
+            )
+        )
     return False
 
 
@@ -753,6 +1033,111 @@ class Remover:
     def _inside_root(self, path: str) -> bool:
         return any(path.startswith(root + "/") for root in self._roots)
 
+    def _remove_item(self, candidate: Candidate, outcome: Outcome) -> bool:
+        """Remove one scratchpad item of a kept chat. Everything runs from descriptors opened
+        without following links: the chat folder (held under an exclusive lock, which the temp
+        guard's shared lock on a live chat makes fail), the scratchpad inside it, then the item
+        inside that. The age and VCS proof is taken from the item's own descriptor, so a rename
+        after the open cannot make it prove one tree while the delete takes another."""
+        path = candidate.path
+        scratch_path = os.path.dirname(path)
+        session_path = os.path.dirname(scratch_path)
+        name = os.path.basename(path)
+        session_fd = scratch_fd = item_fd = -1
+        try:
+            session_fd = os.open(session_path, _DIR_FLAGS)
+            held = os.fstat(session_fd)
+            if (held.st_dev, held.st_ino) != (candidate.session_dev, candidate.session_ino) or (
+                not _owned(held, self._uid)
+            ):
+                outcome.skipped["changed"] += 1
+                return False
+            try:
+                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                outcome.skipped["locked"] += 1
+                return False
+            targets = busy_targets(self._uid, self._proc)
+            if in_use(session_path, targets):
+                outcome.skipped["running"] += 1
+                return False
+            scratch_fd = os.open(SCRATCH_NAME, _DIR_FLAGS, dir_fd=session_fd)
+            sheld = os.fstat(scratch_fd)
+            if (sheld.st_dev, sheld.st_ino) != (candidate.parent_dev, candidate.parent_ino):
+                outcome.skipped["changed"] += 1
+                return False
+            info = os.stat(name, dir_fd=scratch_fd, follow_symlinks=False)
+            if (
+                (info.st_dev, info.st_ino) != (candidate.dev, candidate.ino)
+                or stat.S_ISLNK(info.st_mode)
+                or not _owned(info, self._uid)
+            ):
+                outcome.skipped["changed"] += 1
+                return False
+            if in_use(path, targets):
+                outcome.skipped["running"] += 1
+                return False
+            if not candidate.is_dir:
+                if max(info.st_mtime, info.st_atime) >= candidate.cutoff:
+                    outcome.skipped["recent"] += 1
+                    return False
+            else:
+                item_fd = os.open(name, _DIR_FLAGS, dir_fd=scratch_fd)
+                iheld = os.fstat(item_fd)
+                if (iheld.st_dev, iheld.st_ino) != (candidate.dev, candidate.ino):
+                    outcome.skipped["changed"] += 1
+                    return False
+                proof = prove_item_fd(
+                    item_fd,
+                    name,
+                    self._uid,
+                    box_health_scan.Budget(self._walk_entries, WALK_SECONDS),
+                )
+                if reason := self._item_reason(proof, candidate):
+                    outcome.skipped[reason] += 1
+                    return False
+            # The scratchpad's name must still lead to the folder held open, or this proved
+            # and would delete a tree that is no longer where the plan found it.
+            now = os.lstat(scratch_path)
+            if (now.st_dev, now.st_ino) != (sheld.st_dev, sheld.st_ino):
+                outcome.skipped["changed"] += 1
+                return False
+            if not candidate.is_dir:
+                os.unlink(name, dir_fd=scratch_fd)
+                return True
+            failures: list[OSError] = []
+            shutil.rmtree(
+                name,
+                dir_fd=scratch_fd,
+                onexc=lambda _fn, _p, exc: failures.append(exc),  # type: ignore[arg-type]
+            )
+            for exc in failures:
+                if isinstance(exc, OSError):
+                    outcome.error(exc)
+            return not failures
+        except FileNotFoundError:
+            outcome.skipped["changed"] += 1
+            return False
+        except OSError as exc:
+            outcome.error(exc)
+            return False
+        finally:
+            for fd in (item_fd, scratch_fd, session_fd):
+                if fd >= 0:
+                    os.close(fd)
+
+    @staticmethod
+    def _item_reason(proof: Proof, candidate: Candidate) -> str | None:
+        if proof.foreign:
+            return "foreign"
+        if proof.git:
+            return "git"
+        if proof.crossdev:
+            return "mount"
+        if proof.partial:
+            return "unproven"
+        return "recent" if proof.newest >= candidate.cutoff else None
+
     def remove(self, candidate: Candidate, outcome: Outcome) -> bool:
         """Remove *candidate*; ``True`` when it is gone. A reason word or an error code is
         added to *outcome* otherwise."""
@@ -760,6 +1145,8 @@ class Remover:
         if not self._inside_root(path):
             outcome.skipped["changed"] += 1
             return False
+        if candidate.parent_ino:
+            return self._remove_item(candidate, outcome)
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -874,11 +1261,15 @@ def run_plan(plan: Plan, remover: Remover, clock: Clock | None = None) -> Outcom
     """Remove every candidate of *plan*, then fold the plan's skips into the outcome."""
     outcome = Outcome(skipped=Counter(plan.skipped), partial=plan.partial)
     clock = clock or Clock()
-    for candidate in plan.candidates:
+    for candidate in (*plan.candidates, *plan.items):
         if not clock.spend():
             outcome.partial = True
             break
         if remover.remove(candidate, outcome):
+            if candidate.group == ITEM_GROUP:
+                outcome.removed_items += 1
+                outcome.bytes_items += candidate.bytes
+                continue
             outcome.removed += 1
             outcome.bytes_freed += candidate.bytes
             if candidate.group:
@@ -967,8 +1358,13 @@ def host_run(
     expected: int | None = None,
     remove_seconds: float = MAX_SECONDS,
     group_max_entries: int = box_health_scan.GROUP_MAX_ENTRIES,
+    item_days: float | None = None,
 ) -> Outcome:
     """One host-side action, start to finish.
+
+    With *item_days* (the hourly auto-clean passes it; a button press never does, since the
+    confirm text names folders only) ``claude_scratch`` also removes old scratchpad items of
+    chats it keeps. They share the run's removal clock; what is left waits for the next run.
 
     With *expected* (the count the admin confirmed) a fresh plan holding more items than
     that removes only the *expected* oldest (ties by path) and counts the rest as
@@ -997,6 +1393,7 @@ def host_run(
             live=live,
             targets=targets,
             group_max_entries=group_max_entries,
+            item_days=item_days,
         )
     elif action == "tmp_litter":
         plan = plan_tmp_litter(
@@ -1035,8 +1432,10 @@ def dry_run_counts(
     proc: str = "/proc",
     locks_path: str = "/proc/locks",
     group_max_entries: int = box_health_scan.GROUP_MAX_ENTRIES,
+    item_days: float | None = None,
 ) -> dict[str, dict[str, object]]:
-    """What each host action would remove, as counts only. Deletes nothing."""
+    """What each host action would remove, as counts only. Deletes nothing. With *item_days*
+    the old scratchpad items of kept chats are counted apart, under ``scratch_items``."""
     uid = os.getuid() if uid is None else uid
     clock = Clock(max_entries, max_seconds)
     targets = busy_targets(uid, proc)
@@ -1051,6 +1450,7 @@ def dry_run_counts(
         live=box_health_scan.live_session_dirs(roots, uid, proc),
         targets=targets,
         group_max_entries=group_max_entries,
+        item_days=item_days,
     )
     litter = plan_tmp_litter(
         tmp,
@@ -1083,6 +1483,14 @@ def dry_run_counts(
         }
         if name == "tmp_litter":
             out[name]["groups"] = plan.groups()
+    if item_days is not None:
+        out[ITEM_GROUP] = {
+            "count": scratch.item_count,
+            "files": sum(c.files for c in scratch.items),
+            "bytes": scratch.item_bytes,
+            "skipped": dict(scratch.item_skipped),
+            "partial": scratch.partial,
+        }
     return out
 
 
@@ -1229,6 +1637,17 @@ def append_sweep_record(path: Path, outcome: Outcome, now: float) -> bool:
         return False
 
 
+def _load_box_shapes() -> None:
+    """Take the box's own shapes from host.env when no unit put them in the environment, so a
+    dry run typed in a shell or a Fix chat lists what the timer sweep would remove."""
+    global LITTER_PATTERNS
+    if ENV_NAME in os.environ or (value := host_env_value()) is None:
+        return
+    os.environ[ENV_NAME] = value
+    box_health_scan.LITTER_GROUPS = box_health_scan.litter_groups()
+    LITTER_PATTERNS = litter_patterns()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m ae_omni_policies.box_cleanup",
@@ -1248,6 +1667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="age in days; --sweep never uses less than 2",
     )
     args = parser.parse_args(argv)
+    _load_box_shapes()
     from ae_omni_policies import box_health_relay
 
     settings = box_health_relay.settings_from_env()
