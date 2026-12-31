@@ -17,7 +17,8 @@ import pytest
 from omnigent.runtime import get_conversation_store
 from tests.server.helpers import create_test_session
 
-from ae_omni_policies import env_drift, labels, limits, your_move
+from ae_omni_policies import env_drift, labels, limits, master_chat, your_move
+from ae_omni_policies import router as router_module
 from ae_omni_policies.limits import LimitSnapshot
 
 OWNER = {"X-Forwarded-Email": "owner@example.com"}
@@ -143,6 +144,7 @@ async def test_every_lot_route_is_admin_only(
             "/v1/ae/lot/create",
             {"title": "Check the scan", "quadrant": "neither", "est": "15"},
         ),
+        ("POST", "/v1/ae/lot/T1/update", {"title": "Check the scan"}),
         ("POST", "/v1/ae/lot/T1/cancel", None),
         ("POST", "/v1/ae/lot/T1/resume", None),
         ("POST", "/v1/ae/lot/T1/session", None),
@@ -430,6 +432,20 @@ async def test_health_names_the_task_store_url_to_an_admin_only(
         assert "url" not in anonymous.json()["task_store"]
 
 
+async def test_session_done_is_the_same_404_for_a_session_you_cannot_open(
+    client: httpx.AsyncClient, ae_permissions: set[str]
+) -> None:
+    sid = await _session(client, OWNER, "Owner's merged work", {labels.STATUS: "working"})
+    assert (await client.post(f"/v1/ae/sessions/{sid}/done")).status_code == 401
+    theirs = await client.post(f"/v1/ae/sessions/{sid}/done", headers=MEMBER)
+    absent = await client.post(f"/v1/ae/sessions/conv_{'f' * 32}/done", headers=MEMBER)
+    assert theirs.status_code == absent.status_code == 404
+    assert theirs.json()["error"]["code"] == absent.json()["error"]["code"]
+    conv = get_conversation_store().get_conversation(sid)
+    assert conv is not None
+    assert conv.labels[labels.STATUS] == "working"
+
+
 async def test_a_gate_reply_is_the_same_404_for_a_session_you_cannot_open(
     client: httpx.AsyncClient, ae_permissions: set[str]
 ) -> None:
@@ -552,3 +568,36 @@ async def test_a_box_admin_who_is_not_an_omnigent_admin_keeps_only_the_box_monit
         refused = await client.get(f"/v1/ae{path}", headers=MEMBER)
         assert refused.status_code == 403, (path, refused.text)
         assert refused.json()["error"]["code"] == "admin_only", path
+
+
+# ── session families: every count folds only the caller's own (2026-11-30) ──
+
+
+async def test_every_family_count_leaves_a_shared_wait_out(
+    client: httpx.AsyncClient, ae_permissions: set[str]
+) -> None:
+    from omnigent.server.auth import LEVEL_MANAGE
+
+    # An earlier test file can leave its permission store open here; grants must reach this one.
+    router_module._owner_identity._permissions = None
+    member = MEMBER["X-Forwarded-Email"]
+    mine = await _session(client, MEMBER, "My wait", {labels.STATUS: "blocked"})
+    shared = await _session(client, OWNER, "Shared wait", {labels.STATUS: "blocked"})
+    held = await _session(client, OWNER, "Shared review", {labels.STATUS: "review"})
+    store = router_module._permission_store()
+    for session_id in (shared, held):
+        store.grant(member, session_id, LEVEL_MANAGE)
+    master = await _session(client, MEMBER, "Master chat", {labels.STATUS: "reference"})
+    master_chat.store().set(member, master)
+    router_module.reset_master_chat_view()
+    your_move.reset_cache()
+    open_to_member = (await client.get("/v1/ae/your-move", headers=MEMBER)).json()
+    assert shared in {row["id"] for row in open_to_member["sessions"]["items"]}
+
+    sidebar = (await client.get("/v1/ae/master-chat", headers=MEMBER)).json()
+    queue = (await client.get("/v1/ae/queue", headers=MEMBER)).json()
+    read = (await client.get("/v1/ae/your-move/families", headers=MEMBER)).json()
+    assert sidebar["waiting"] == 1
+    assert queue["counts"] == {"questions": 0, "finished": 0, "there": 1}
+    assert [row["id"] for row in queue["there"]] == [mine]
+    assert [row["id"] for row in read["sessions"]["items"]] == [mine]

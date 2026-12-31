@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:39:07 -0800
+Subject: [PATCH] [ae-patch] Add a Refresh usage button beside the plan limits'
+ age that runs the host relay now
+
+---
+ web/src/components/AeLimitsRefresh.tsx    |  93 ++++++++++++++++++
+ web/src/components/AePlanLimits.test.tsx  | 110 ++++++++++++++++++++++
+ web/src/components/AePlanLimits.tsx       |  38 +++++---
+ web/src/components/aeRail/AeRailUsage.tsx |   1 +
+ 4 files changed, 231 insertions(+), 11 deletions(-)
+ create mode 100644 web/src/components/AeLimitsRefresh.tsx
+
+diff --git a/web/src/components/AeLimitsRefresh.tsx b/web/src/components/AeLimitsRefresh.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1533f2fee78efa73578ca86a453dc204b498f00f
+--- /dev/null
++++ b/web/src/components/AeLimitsRefresh.tsx
+@@ -0,0 +1,93 @@
++// The "Refresh usage" button beside the plan limits' "Updated ..." age (omnigent-ae,
++// 2026-12-01). A reading can be a day old, so a click asks the box host to run its limits
++// relay now (`POST /v1/ae/limits/refresh`), then reloads the reading. Only an admin gets
++// the button: the server sends `can_refresh` with the limits answer to one.
++
++import { useMutation, useQueryClient } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++import { cn } from "@/lib/utils";
++import { AeRailIcon } from "./aeRail/aeRailUi";
++
++export const AE_LIMITS_REFRESH_PATH = "/v1/ae/limits/refresh";
++
++const FAILED = "Could not refresh. Showing the last reading.";
++
++/** The server's short reason: `error.message` on a 503, `message` on a run that failed. */
++function reasonFrom(body: unknown): string | null {
++  if (!body || typeof body !== "object") return null;
++  const { error, message } = body as { error?: unknown; message?: unknown };
++  const nested =
++    error && typeof error === "object" ? (error as { message?: unknown }).message : error;
++  for (const text of [nested, message]) {
++    if (typeof text === "string" && text.trim()) return text.trim();
++  }
++  return null;
++}
++
++async function postRefresh(): Promise<void> {
++  const res = await authenticatedFetch(AE_LIMITS_REFRESH_PATH, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: "{}",
++  });
++  const body: unknown = await res.json().catch(() => null);
++  if (!res.ok) throw new Error(reasonFrom(body) ?? FAILED);
++  if ((body as { ok?: unknown } | null)?.ok === false) throw new Error(reasonFrom(body) ?? FAILED);
++}
++
++export interface AeLimitsRefresh {
++  refresh: () => void;
++  pending: boolean;
++  /** One short line for the last failed attempt; null when none, or after a good one. */
++  error: string | null;
++}
++
++export function useAeLimitsRefresh(): AeLimitsRefresh {
++  const client = useQueryClient();
++  const mutation = useMutation({
++    mutationFn: postRefresh,
++    onSettled: () =>
++      // Even a failed run may have posted some readings, so reload either way.
++      Promise.all([
++        client.invalidateQueries({ queryKey: ["ae-limits"] }),
++        client.invalidateQueries({ queryKey: ["ae-limit-accounts"] }),
++      ]),
++  });
++  return {
++    refresh: () => mutation.mutate(),
++    pending: mutation.isPending,
++    error: mutation.isError ? mutation.error.message || FAILED : null,
++  };
++}
++
++export function AeLimitsRefreshButton({ state }: { state: AeLimitsRefresh }) {
++  return (
++    <button
++      type="button"
++      aria-label="Refresh usage"
++      title="Get a new reading now"
++      data-testid="ae-limits-refresh"
++      disabled={state.pending}
++      onClick={state.refresh}
++      className="-my-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-60 pointer-coarse:size-9"
++    >
++      <AeRailIcon
++        name={state.pending ? "loader" : "refresh"}
++        className={cn("size-3.5", state.pending && "animate-spin")}
++      />
++    </button>
++  );
++}
++
++export function AeLimitsRefreshError({ state }: { state: AeLimitsRefresh }) {
++  if (!state.error) return null;
++  return (
++    <p
++      className="text-xs text-muted-foreground"
++      role="status"
++      data-testid="ae-limits-refresh-error"
++    >
++      {state.error}
++    </p>
++  );
++}
+diff --git a/web/src/components/AePlanLimits.test.tsx b/web/src/components/AePlanLimits.test.tsx
+index 8e4d646db61680af192183d2de2cacbe8b8eb0eb..7f7b080fe6e239702dceb5bbf9555b17a07651af 100644
+--- a/web/src/components/AePlanLimits.test.tsx
++++ b/web/src/components/AePlanLimits.test.tsx
+@@ -1450,3 +1450,113 @@ describe("AePlanLimitsPopover", () => {
+     expect(authenticatedFetch).not.toHaveBeenCalled();
+   });
+ });
++
++describe("AeLimitsHarnessBlock refresh button", () => {
++  const claude = ANSWER.harnesses.claude!;
++
++  /** A render that keeps its QueryClient, so the test can see which keys were invalidated. */
++  function renderWithClient(ui: ReactElement) {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    const invalidate = vi.spyOn(client, "invalidateQueries");
++    const view = rtlRender(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
++    return { ...view, invalidate };
++  }
++
++  beforeEach(() => {
++    vi.mocked(authenticatedFetch).mockReset();
++  });
++
++  it("sits right of the age in the popover and the rail, for Claude and an admin only", () => {
++    const { unmount } = renderWithClient(
++      <AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} canRefresh />,
++    );
++    const button = screen.getByRole("button", { name: "Refresh usage" });
++    expect(button.getAttribute("title")).toBe("Get a new reading now");
++    const age = screen.getByText(formatAgo(claude.observed_at, NOW));
++    expect(age.parentElement?.contains(button)).toBe(true);
++    unmount();
++
++    renderWithClient(
++      <AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} canRefresh short />,
++    );
++    expect(screen.getByRole("button", { name: "Refresh usage" })).toBeTruthy();
++    cleanup();
++
++    // A non-admin (no flag) and a Codex block get no button.
++    renderWithClient(<AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} />);
++    expect(screen.queryByRole("button", { name: "Refresh usage" })).toBeNull();
++    cleanup();
++    renderWithClient(
++      <AeLimitsHarnessBlock harness="codex" snapshot={claude} now={NOW} canRefresh />,
++    );
++    expect(screen.queryByRole("button", { name: "Refresh usage" })).toBeNull();
++  });
++
++  it("spins and disables while the host reads, then reloads the readings", async () => {
++    let finish: (res: Response) => void = () => {};
++    vi.mocked(authenticatedFetch).mockImplementation(
++      () =>
++        new Promise<Response>((resolve) => {
++          finish = resolve;
++        }),
++    );
++    const { invalidate } = renderWithClient(
++      <AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} canRefresh />,
++    );
++    fireEvent.click(screen.getByRole("button", { name: "Refresh usage" }));
++    await waitFor(() =>
++      expect(
++        (screen.getByRole("button", { name: "Refresh usage" }) as HTMLButtonElement).disabled,
++      ).toBe(true),
++    );
++    expect(
++      screen.getByRole("button", { name: "Refresh usage" }).querySelector(".animate-spin"),
++    ).not.toBeNull();
++    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
++    expect(url).toBe("/v1/ae/limits/refresh");
++    expect(init?.method).toBe("POST");
++    finish(new Response(JSON.stringify({ ok: true, status: 0 }), { status: 200 }));
++    await waitFor(() =>
++      expect(
++        (screen.getByRole("button", { name: "Refresh usage" }) as HTMLButtonElement).disabled,
++      ).toBe(false),
++    );
++    const keys = invalidate.mock.calls.map(([filters]) => filters?.queryKey);
++    expect(keys).toContainEqual(["ae-limits"]);
++    expect(keys).toContainEqual(["ae-limit-accounts"]);
++    expect(screen.queryByTestId("ae-limits-refresh-error")).toBeNull();
++  });
++
++  it("says why on one muted line when the host cannot refresh", async () => {
++    vi.mocked(authenticatedFetch).mockResolvedValue(
++      new Response(
++        JSON.stringify({
++          error: { code: "refresh_unavailable", message: "The refresh service is not set up." },
++        }),
++        { status: 503 },
++      ),
++    );
++    renderWithClient(
++      <AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} canRefresh />,
++    );
++    fireEvent.click(screen.getByRole("button", { name: "Refresh usage" }));
++    const line = await screen.findByTestId("ae-limits-refresh-error");
++    expect(line.textContent).toBe("The refresh service is not set up.");
++    expect(line.className).toContain("text-muted-foreground");
++  });
++
++  it("reports a relay that ran but failed, without a toast", async () => {
++    vi.mocked(authenticatedFetch).mockResolvedValue(
++      new Response(JSON.stringify({ ok: false, status: 1, message: "Did not finish." }), {
++        status: 200,
++      }),
++    );
++    renderWithClient(
++      <AeLimitsHarnessBlock harness="claude" snapshot={claude} now={NOW} canRefresh />,
++    );
++    fireEvent.click(screen.getByRole("button", { name: "Refresh usage" }));
++    expect((await screen.findByTestId("ae-limits-refresh-error")).textContent).toBe(
++      "Did not finish.",
++    );
++  });
++});
+diff --git a/web/src/components/AePlanLimits.tsx b/web/src/components/AePlanLimits.tsx
+index 18038d0911f56d8cbbb8de7d6dcce259617e8b87..487b93bd8cdc7a2b730d4560ebfc52caac289c8c 100644
+--- a/web/src/components/AePlanLimits.tsx
++++ b/web/src/components/AePlanLimits.tsx
+@@ -40,6 +40,7 @@ import {
+   useAeSessionContexts,
+ } from "./aeSessionContext";
+ import { AeCategoryBar, AeCategoryLegend } from "./AeContextCategories";
++import { AeLimitsRefreshButton, AeLimitsRefreshError, useAeLimitsRefresh } from "./AeLimitsRefresh";
+ import {
+   type AeContextSnapshotState,
+   aeContextIdentity,
+@@ -101,6 +102,8 @@ export interface AeLimitSnapshot {
+ 
+ export interface AeLimitsAnswer {
+   now: string;
++  /** Sent to an admin only: the "Refresh usage" button shows for them. */
++  can_refresh?: boolean;
+   harnesses: Partial<Record<AeHarness, AeLimitSnapshot | null>>;
+ }
+ 
+@@ -877,6 +880,8 @@ interface AeLimitsBlockProps {
+   lead?: boolean;
+   /** Narrow rows: resets without the "Resets" word. */
+   short?: boolean;
++  /** Show the "Refresh usage" button (a Claude block, for an admin). */
++  canRefresh?: boolean;
+   infoOpen?: boolean;
+   onInfoOpenChange?: (open: boolean) => void;
+ }
+@@ -901,6 +906,7 @@ function AeLimitsBlockView({
+   inUse = false,
+   lead = false,
+   short = false,
++  canRefresh = false,
+   infoOpen,
+   onInfoOpenChange,
+   accountMenu,
+@@ -911,6 +917,8 @@ function AeLimitsBlockView({
+   /** What to say while there is no snapshot to draw, instead of "No reading yet". */
+   pending?: string;
+ }) {
++  const refresh = useAeLimitsRefresh();
++  const showRefresh = canRefresh && harness === "claude" && !!snapshot;
+   return (
+     <section
+       className="flex flex-col gap-2.5"
+@@ -956,11 +964,14 @@ function AeLimitsBlockView({
+         onInfoOpenChange={onInfoOpenChange}
+         right={
+           snapshot && !short ? (
+-            <span
+-              className="text-sm text-muted-foreground"
+-              title={`Updated ${new Date(snapshot.observed_at).toLocaleString()}`}
+-            >
+-              {formatAgo(snapshot.observed_at, now)}
++            <span className="flex items-center gap-1">
++              <span
++                className="text-sm text-muted-foreground"
++                title={`Updated ${new Date(snapshot.observed_at).toLocaleString()}`}
++              >
++                {formatAgo(snapshot.observed_at, now)}
++              </span>
++              {showRefresh && <AeLimitsRefreshButton state={refresh} />}
+             </span>
+           ) : null
+         }
+@@ -985,13 +996,17 @@ function AeLimitsBlockView({
+           )}
+           {snapshot.note && <p className="text-sm text-muted-foreground">{snapshot.note}</p>}
+           {short && (
+-            <p
+-              className="text-xs text-muted-foreground"
+-              title={`Updated ${new Date(snapshot.observed_at).toLocaleString()}`}
+-            >
+-              Updated {formatAgo(snapshot.observed_at, now)}
+-            </p>
++            <div className="flex items-center gap-1">
++              <p
++                className="text-xs text-muted-foreground"
++                title={`Updated ${new Date(snapshot.observed_at).toLocaleString()}`}
++              >
++                Updated {formatAgo(snapshot.observed_at, now)}
++              </p>
++              {showRefresh && <AeLimitsRefreshButton state={refresh} />}
++            </div>
+           )}
++          {showRefresh && <AeLimitsRefreshError state={refresh} />}
+           {snapshot.hint && (
+             <p className="text-sm text-muted-foreground" data-testid="ae-limits-hint">
+               {snapshot.hint}
+@@ -1196,6 +1211,7 @@ export function AePlanLimitsPanel({
+             snapshot={data?.harnesses[primary]}
+             sessionId={conversationId}
+             now={now}
++            canRefresh={data?.can_refresh}
+             lead
+             {...planInfo}
+           />
+diff --git a/web/src/components/aeRail/AeRailUsage.tsx b/web/src/components/aeRail/AeRailUsage.tsx
+index bbf42041fa1db95c7ca09fc6c282eb363bb187ce..053981b0ebce79773c2c04a66764fb99964282d3 100644
+--- a/web/src/components/aeRail/AeRailUsage.tsx
++++ b/web/src/components/aeRail/AeRailUsage.tsx
+@@ -75,6 +75,7 @@ export function AeRailUsage({ sessionId }: AeRailSectionProps) {
+               sessionId={sessionId}
+               now={now}
+               inUse={inUse === h}
++              canRefresh={data.can_refresh}
+               short
+             />
+           ))

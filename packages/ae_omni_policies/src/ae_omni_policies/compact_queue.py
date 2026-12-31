@@ -1052,11 +1052,17 @@ class CompactQueue:
 # ── live wiring: the server's own routes, as the chat's owner ───────────
 
 
+#: ``post_event``'s reason when it never made the call (no owner identity): nothing was sent.
+NOT_OWNER_REASON = "the server cannot act as this chat's owner"
+
+
 async def post_event(
     app: FastAPI,
     identity: merge_watch.OwnerIdentity,
     session_id: str,
     body: dict[str, Any],
+    *,
+    timeout: float | None = None,
 ) -> tuple[int, str]:
     """POST *body* to the chat's events route as its owner; ``(0, reason)`` on no answer.
 
@@ -1065,7 +1071,7 @@ async def post_event(
     """
     headers = await identity.headers(session_id)
     if headers is None:
-        return 0, "the server cannot act as this chat's owner"
+        return 0, NOT_OWNER_REASON
     try:
         response = await merge_watch._call(
             app,
@@ -1073,6 +1079,7 @@ async def post_event(
             f"/v1/sessions/{session_id}/events",
             {**headers, "content-type": "application/json"},
             body,
+            timeout=timeout,
         )
     except httpx.HTTPError as exc:
         return 0, repr(exc)

@@ -68,7 +68,7 @@ All of it sits on Omnigent's own seams: a series of small core patches that CI r
 - [Upstream sync](docs/UPSTREAM-SYNC.md): how the pin moves to a new Omnigent release
 - [Session labels](docs/LABELS.md): the ae.* labels the policies read and write
 - [Plan limits](docs/PLAN-LIMITS.md): where the Claude Code and Codex plan limits come from
-- [Changelog](docs/CHANGELOG.md): the dated build diary
+- [Changelog](docs/CHANGELOG.md): the dated build diary, and [how a PR adds its entry](docs/changelog.d/README.md)
 
 <!-- showcase:end -->
 
@@ -112,7 +112,9 @@ unavoidable core changes are a small patch series that CI re-applies on every ru
 ## Status
 
 The dated build diary (Phase 0 to Phase 7, then entry by entry) is
-[docs/CHANGELOG.md](docs/CHANGELOG.md). The current pin is `upstream.lock`.
+[docs/CHANGELOG.md](docs/CHANGELOG.md). Since 2026-12-15 a pull request adds its entry as one
+file under [docs/changelog.d/](docs/changelog.d/README.md), folded into the diary before a
+public release. The current pin is `upstream.lock`.
 
 ## Requirements
 
@@ -188,7 +190,7 @@ optional, and each says what is missing instead of failing:
 
 | Integration | Variables | Without them |
 |---|---|---|
-| task-store: the Parking Lot page, Your move's lot block, `park_fork` and `list_parked` in the agents' MCP server | `AE_TASK_STORE_URL`, `AE_CF_ACCESS_CLIENT_ID`, `AE_CF_ACCESS_CLIENT_SECRET` | `/v1/ae/lot*` answers 503 "task-store is not configured" naming the two variables; everything else runs. task-store is Analytic Endeavors' own task app behind Cloudflare Access and is not published, so these features need an equivalent service or stay off |
+| task-store: the Parking Lot page, Your move's lot block, `park_fork`, `list_parked`, `create_task`, `update_task` and `complete_task` in the agents' MCP server | `AE_TASK_STORE_URL`, `AE_CF_ACCESS_CLIENT_ID`, `AE_CF_ACCESS_CLIENT_SECRET` | `/v1/ae/lot*` answers 503 "task-store is not configured" naming the two variables; everything else runs. task-store is Analytic Endeavors' own task app behind Cloudflare Access and is not published, so these features need an equivalent service or stay off |
 | GitHub: Your move's pull requests, the PR cards' Merge button | `AE_GITHUB_TOKEN`, `AE_GITHUB_REPOS`, `AE_GITHUB_LOGIN` | both sections say how to add the token; without `AE_GITHUB_REPOS` Your move asks for the repos, and without `AE_GITHUB_LOGIN` it counts the token's own login |
 | Fabric capacities in the Admin Center | `AE_FABRIC_WAKE_URL_<NAME>`, `AE_FABRIC_SUSPEND_KEY_<NAME>`; for every capacity with Pause, Start and resize, `AE_FABRIC_CAPACITIES_URL` and `AE_FABRIC_CAPACITIES_KEY` (2026-10-21) | `GET /v1/ae/fabric` says how to add one; a capacity with no suspend key has Wake only; without the fleet pair only the wake URL capacities show and resize answers 409 |
 | Databricks spend in the Admin Center | `AE_DATABRICKS_HOST`, `AE_DATABRICKS_CLIENT_ID`, `AE_DATABRICKS_CLIENT_SECRET` | the section is off; `GET /v1/ae/databricks` says how to add them |
@@ -227,8 +229,8 @@ cutover, its daily use) live in a private repository.
 
 ```
 upstream/                 submodule: analyticendeavors/omnigent @ ae/v0.18.0-public (= upstream tag + patches)
-upstream.lock             the pin: tag, sha, fork branch, PATCH_COUNT
-patches/                  git format-patch form of the fork branch: NNNN-*.patch, one per commit (the count is PATCH_COUNT in `upstream.lock`); the list and the why per patch are in patches/README.md
+upstream.lock             the pin: tag, sha, fork branch (the patch count is derived from patches/)
+patches/                  git format-patch form of the fork branch: NNNN-*.patch, one per commit (the count is the number of files; Subjects are unnumbered); the list and the why per patch are in patches/README.md
 packages/ae_omni_policies the AE layer: labels, slot cap, hurry modes, the observer, the fork classifier, the rabbit-hole check, task-store client, GitHub client, the Fabric Logic App client, /v1/ae routes (Your move included), the stdio MCP server, the schedule seeder, the plan limits store and host relay
 packages/ae_omni_extension the Dashboard (the Parking Lot and Your move pages until 2026-09-24) and the Admin Center (2026-10-16 as Fabric Admin): manifest, the committed bundle, its vite source under web/
 agents/                   shutdown, orchestrator, reviewer-codex, preset-reviewer and steward as single-file agent.yaml specs (OMNIGENT_BUILTIN_AGENT_DIRS); steward stays and stays registered, only its scheduled run and its Dashboard card are retired
@@ -244,11 +246,12 @@ docs/LEAK-SCAN.md         what the leak scan blocks, where it runs, how to clear
 docs/PLAN-LIMITS.md       where the Claude Code and Codex plan limits come from, the relay, turning it on (2026-09-24)
 docs/screenshots/         evidence per phase (phase-2: the sidebar; plan-limits: the popover and the strip; usage-panel: the full popover and the login hint; each at 1009x719, 375x667, 430x932)
 docs/UPSTREAM-SYNC.md     the sync procedure and what CI enforces
-docs/CHANGELOG.md         the history, newest first
+docs/CHANGELOG.md         the history, not in date order; changed only by a fold before a public release
+docs/changelog.d/         one changelog fragment per pull request, folded by `just changelog-fold`
 docs/design/              design notes (dashboard-review.md)
 docs/features/            the feature gallery: one page per area, each feature with its clip or screenshot, where to find it, and the core patch or package that builds it
 docs/media/               the gallery's animated WebP clips, screenshots and the README banner, cut from renders of the fork's real UI on made-up data
-.github/workflows/        ci.yml (patches, upstream-smoke, python, web, image, rules, leaks) leak-pr.yml (the `leaks` check of a pull request, re-run on edits and on the allowlist approval label) fork-backstop.yml (hourly scan of the public fork's branches) image.yml (publish on an ae-v* tag), release.yml (tag main after green CI, or at once when a merge matches its tested PR head) and patch-rebase.yml (rebase open patch PRs after a merge)
+.github/workflows/        ci.yml (patches, upstream-smoke, python, web, image, leaks) leak-pr.yml (the `leaks` check of a pull request, re-run on edits and on the allowlist approval label) fork-backstop.yml (hourly scan of the public fork's branches) image.yml (publish on an ae-v* tag), release.yml (tag main after green CI, or at once when a merge matches its tested PR head) and patch-rebase.yml (rebase open patch PRs after a merge)
 CLAUDE.md                 rules for Claude sessions here, plus the managed branch-discipline block
 ```
 
@@ -303,7 +306,7 @@ just schedules-seed https://<box-hostname>.<tailnet>.ts.net:8010                
 |---|---|---|---|---|
 | `shutdown` | claude-sdk | weekdays 17:30, server's `AE_TASK_STORE_TZ` | `omni_capacity`, `omni_transcript`; box memory's read tools | nothing: one THREAD / STATE / NEXT / SLOT / QUADRANT note per working session; the operator flips the status from the Parking Lot page |
 | `reviewer-codex` | codex | on request, off by default | none (read-only `os_env`) | nothing: findings with file and line |
-| `orchestrator` | claude-sdk | when the operator talks to it; its own hourly check-in | `omni_capacity`, `omni_transcript`, `omni_set_status`, `list_parked`, `create_session`, `post_message`, `answer_child_question`, `schedule_checkin`, `list_prs`, `ask_user` | sessions it starts and briefs, messages to them, its one check-in schedule, review on merged work; never a merge |
+| `orchestrator` | claude-sdk | when the operator talks to it; its own hourly check-in (one row per chat since 2026-12-02) | `omni_capacity`, `omni_transcript`, `omni_set_status`, `list_parked`, `create_session`, `post_message`, `answer_child_question`, `schedule_checkin`, `list_prs`, `ask_user` | sessions it starts and briefs, messages to them, its one check-in schedule, review on merged work; never a merge |
 
 Where a run happens is decided at fire time: a task with no pinned host runs on the
 owner's online host and defaults its workspace to that host's home directory, and
@@ -366,15 +369,18 @@ reachability checks and the known gaps) is "Second user's host (container)" in
 
 | Job | What it proves |
 |---|---|
-| `patches` | the committed `patches/` match a fresh export, and the series applies onto the pristine tag and reproduces the fork branch tree |
+| `patches` | the committed `patches/` match a fresh export, and the series applies onto the pristine tag and reproduces the fork branch tree; on a pull request, it also adds a well-formed changelog fragment and edits `docs/CHANGELOG.md` only as a fold (`scripts/changelog.py check`); on the private repository, the managed block in `CLAUDE.md` matches its source in ae-claude-skills (its own job, `rules`, until 2026-12-23) |
 | `upstream-smoke` | upstream's `tests/policies` and `tests/extensions` pass in the pinned tree, plus `tests/server/test_item_observers.py`, the suite patch P3 adds |
 | `python` | `just lint`, `just test` and `just ext-doctor`: both AE packages against the pinned tree, on upstream's fixtures (the MCP server over the memory transport and a real stdio subprocess, the agent YAMLs through upstream's loader, the schedule seed against the app with the agents registered); `tests/deploy` over the compose override (`docker compose config` on the merged files), the systemd units, the scripts (`bash -n`, shellcheck), `image.yml` and `release.yml` (the repo's standards, actionlint), the release tag decision in `scripts/next-release-tag.sh` and the fast-path check in `scripts/tree-match-release.sh`; the extension installs and its bundle resolves |
 | `web` | `just web-lint`, `just web-test` and `just ext-build`: upstream's web workspace, patches applied, passes its own lint and type-check, the vitest suites the patch series adds or touches are green, and the Parking Lot page's committed bundle matches a fresh build (node 22, pnpm 11.15.1 pinned). The vitest suites ran as four parallel jobs from 2026-10-20 to 2026-11-01; each repeated the install and cost more billed minutes than it saved |
 | `image` | the two-stage image builds; `omni --version` prints the pinned version; the extension catalog lists `analyticendeavors.parking-lot` and `doctor` resolves its bundle; both AE packages import; the agent specs are at `/opt/ae/agents` |
-| `rules` | the managed block in `CLAUDE.md` matches its source in ae-claude-skills |
 | `leaks` | `scripts/leak-scan.py` finds no internal identifier (IP, host, e-mail, home path, cloud id, private repository link, secret, binary or image metadata, a commit author that is not a noreply address, or a string from the private denylist) in any commit a PR brings (each one on its own, so a value added and removed still fails), its paths, messages, title and body; on a push to `main` it also scans the pushed commits and the whole tree. The base commit's scanner and allowlist run on a PR (`leak-pr.yml`); an allowlist entry a PR adds fails unless an approver labels it. Without the denylist secret it warns and runs the generic classes only. `docs/LEAK-SCAN.md` (added 2026-10-28) |
 
-Since 2026-11-01 the `patches`, `upstream-smoke`, `python`, `web` and `rules` jobs can run on
+On a push to `main`, `leaks` runs first. When the merged tree is exactly the one the pull
+request's CI tested and passed (`scripts/tree-match-release.sh`), the other jobs are skipped,
+except `image` when the patch series or the upstream pin moved (2026-12-23).
+
+Since 2026-11-01 the `upstream-smoke`, `python` and `web` jobs can run on
 self-hosted runners on the owner's box, with an automatic rerun on GitHub-hosted runners when
 the box is lost. It is off until the repository variable `CI_BOX_RUNNER` is `on`; the install,
 the kill switch and the drills are in `deploy/ci-runner/README.md`. The job names above do not change.
@@ -428,8 +434,7 @@ tagged.
 
 `.github/workflows/patch-rebase.yml` (2026-10-20) keeps open patch PRs current. Each
 patch PR claims the next patch number when it is written, so once one merges, every
-other open one conflicts; PR 164 and PR 171 were each rebased by hand three times
-on 2026-10-20. On every push to `main` (or by hand, for one PR number), it finds
+other open one conflicts. On every push to `main` that moves the series (or by hand, for one PR number), it finds
 the open PRs into `main` that touch `patches/` and that GitHub reads as
 conflicting, runs `scripts/rebase-patches.sh origin/main --ci` on each, then `just
 patches-check` and `just lint`, pushes the fork topic branch and the PR branch with
@@ -447,9 +452,10 @@ and the upstream submodule is left to `upstream.lock`. When a public repository
 publishes, `image.yml` also records a build provenance attestation for each
 image in GitHub's attestation store, not in GHCR (`gh attestation verify
 oci://<image>:<tag> -R <owner>/<repo>` checks it), and
-`.github/workflows/scorecard.yml` runs OpenSSF Scorecard weekly and on every push to
-`main` for the badge above; a private copy skips both. `.github/CODEOWNERS` requests
-the maintainer's review on every pull request.
+`.github/workflows/scorecard.yml` runs OpenSSF Scorecard weekly
+for the badge above; a private copy skips both. `.github/CODEOWNERS` requests
+the maintainer's review on pull requests that touch the leak scanner, the release and fork
+workflows, or CODEOWNERS itself.
 
 ## Secrets
 
@@ -457,7 +463,7 @@ Never in the repo. The workflows read these repository secrets:
 
 | Secret | Used by | What it is |
 |---|---|---|
-| `RULES_SOURCE_TOKEN` | `rules` job (private repository only) | fine-grained PAT, Contents: read on `analyticendeavors/ae-claude-skills`. Without it the job only checks that the managed markers are present, warns, and passes; with it, any drift from the source fails the PR. |
+| `RULES_SOURCE_TOKEN` | `patches` job (private repository only) | fine-grained PAT, Contents: read on `analyticendeavors/ae-claude-skills`. Without it the job only checks that the managed markers are present, warns, and passes; with it, any drift from the source fails the PR. |
 | `PATCH_BOT_TOKEN` | `patch-rebase.yml` | fine-grained PAT on `analyticendeavors/omnigent-ae` and `analyticendeavors/omnigent`: Contents, Pull requests and Workflows read and write. `GITHUB_TOKEN` cannot push to the fork, and its pushes start no CI. Without it the workflow warns and passes. Setup: `docs/UPSTREAM-SYNC.md`, "Patch rebase bot". |
 | `AE_LEAK_DENYLIST_B64` (secret) and `AE_LEAK_DENYLIST_SHA256` (variable) | `leaks` jobs (`ci.yml` on a push, `leak-pr.yml` on a PR), `fork-backstop.yml` (private repository only) | the private denylist bundle as one base64 line, and the sha256 of its decoded text. A secret without the variable, or a mismatch, fails the job. Without the secret they warn and run the generic classes only. Set both together; `docs/LEAK-SCAN.md`. |
 | `AE_LEAK_ALLOWLIST_APPROVERS` (variable) and the label `leak-allowlist-approved` | `leak-pr.yml` | comma-separated numeric GitHub user ids who may approve a PR's new allowlist entries by applying the label. Unset or empty means nobody can, so new entries always fail. A push that changes `scripts/leak-allowlist.txt` removes the label. Not created yet; `docs/LEAK-SCAN.md` (added 2026-10-28). |

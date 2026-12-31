@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:50:20 -0800
+Subject: [PATCH] [ae-patch] Keep a prompt's wait inside the hook limit its
+ chat was started with
+
+A chat started before the hook had its own timeout still has Claude's 30 second limit for a prompt check, and Claude lets the prompt through when it ends. The hook now says when its timeout is long; without that word the relay gives a prompt 20 seconds and never starts over. With it, a prompt waits out a server restart like a tool call does.
+---
+ omnigent/harnesses/claude_native/bridge.py    | 18 ++++--
+ omnigent/harnesses/claude_native/hook.py      |  7 ++-
+ omnigent/native/native_policy_hook.py         |  4 +-
+ .../test_claude_native_bridge.py              | 60 +++++++++++++++++--
+ 4 files changed, 77 insertions(+), 12 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 8e73a0eac35f41a9d4296112e7d66e6a630d0257..2e4ce0335091c8c22f15cc9dcc546394cdeb5562 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -2621,7 +2621,11 @@ def build_hook_settings(
+         # replayed into the Python hook, which owns the direct-server
+         # path and the phase-aware fail-closed contract — exactly the
+         # pre-curl behavior.
+-        from omnigent.native.native_policy_hook import CLAUDE_CURL_LIMIT_S, CLAUDE_HOOK_TIMEOUT_S
++        from omnigent.native.native_policy_hook import (
++            CLAUDE_CURL_LIMIT_S,
++            CLAUDE_HOOK_TIMEOUT_S,
++            CLAUDE_LONG_HOOK_HEADER,
++        )
+ 
+         relay_env_quoted = shlex.quote(str(bridge_dir / _TOOL_RELAY_ENV_FILE))
+         evaluate_policy_python = _python_hook_command(
+@@ -2640,7 +2644,8 @@ def build_hook_settings(
+             f"if [ -r {relay_env_quoted} ]; then . {relay_env_quoted}; "
+             f"out=$(printf '%s' \"$p\" | curl -sf --max-time {CLAUDE_CURL_LIMIT_S} "
+             '-H "Authorization: Bearer $OMNIGENT_RELAY_TOKEN" '
+-            "-H 'Content-Type: application/json' --data-binary @- "
++            f"-H 'Content-Type: application/json' -H '{CLAUDE_LONG_HOOK_HEADER}: 1' "
++            "--data-binary @- "
+             '"$OMNIGENT_RELAY_URL/hook/claude/evaluate-policy" 2>/dev/null) '
+             "&& { printf '%s' \"$out\"; exit 0; }; fi; "
+             f"printf '%s' \"$p\" | {evaluate_policy_python}"
+@@ -6946,6 +6951,7 @@ def _tool_relay_handler_factory(
+                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
+                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                 _HELD_POLL_SEVER_ERRORS,
++                CLAUDE_LONG_HOOK_HEADER,
+                 CLAUDE_RELAY_LIMIT_S,
+                 evaluation_response_to_hook_output,
+                 fail_ask_hook_output,
+@@ -6981,7 +6987,11 @@ def _tool_relay_handler_factory(
+             attempts = 0
+             non_connect_failures = 0
+             budget_s = _EVALUATE_POLICY_RETRY_BUDGET_S
+-            if hook_event == "UserPromptSubmit":
++            # Without the header, Claude may kill this prompt's hook at 30 s and let it through.
++            short_hook = hook_event == "UserPromptSubmit" and not self.headers.get(
++                CLAUDE_LONG_HOOK_HEADER
++            )
++            if short_hook:
+                 budget_s = min(budget_s, _CLAUDE_PROMPT_RETRY_BUDGET_S)
+             deadline = time.monotonic() + budget_s
+             give_up = time.monotonic() + CLAUDE_RELAY_LIMIT_S
+@@ -7028,7 +7038,7 @@ def _tool_relay_handler_factory(
+                         continue
+                 # A long-parked approval that gets cut starts a fresh budget.
+                 held_s = time.monotonic() - attempt_started
+-                if held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
++                if held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S and not short_hook:
+                     deadline = min(time.monotonic() + budget_s, give_up)
+                     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+                 # Restarts and resolver failures outlast three quick attempts.
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 088fdf2b437cad624a40a48909b5acad09c214bb..09a9e080d6295a1c55e2eb519bff428f89d2abed 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -1122,7 +1122,12 @@ def _main_evaluate_policy(argv: list[str]) -> int:
+         _EVALUATE_POLICY_TIMEOUT_S,
+         "evaluate-policy hook",
+         reauth=reauth,
+-        max_budget_s=_CLAUDE_PROMPT_RETRY_BUDGET_S if hook_event == "UserPromptSubmit" else None,
++        # Only a hook with its own long timeout sets the start time.
++        max_budget_s=(
++            _CLAUDE_PROMPT_RETRY_BUDGET_S
++            if hook_event == "UserPromptSubmit" and not os.environ.get("OMNIGENT_HOOK_STARTED")
++            else None
++        ),
+         max_total_s=_policy_time_left_s(),
+     )
+     if resp is None:
+diff --git a/omnigent/native/native_policy_hook.py b/omnigent/native/native_policy_hook.py
+index 84b49d6371321732338836762c407364813efbf5..9849d46c6c5092ec97efc294846d73c3fe612b5b 100644
+--- a/omnigent/native/native_policy_hook.py
++++ b/omnigent/native/native_policy_hook.py
+@@ -40,8 +40,10 @@ from omnigent.util.http_retry import bounded_retry_after_seconds
+ _EVALUATE_POLICY_RETRY_BUDGET_S = 120.0
+ # Claude Code's default kills a UserPromptSubmit hook at 30 s and lets the prompt
+ # through. A chat started before the hook had its own timeout still has that
+-# default, so a prompt gate makes its last try, with time to answer, before it.
++# default, so there a prompt gate gives up (and blocks) well before it.
+ _CLAUDE_PROMPT_RETRY_BUDGET_S = 20.0
++# Sent by a hook that carries CLAUDE_HOOK_TIMEOUT_S, so its prompts may wait too.
++CLAUDE_LONG_HOOK_HEADER = "X-Omnigent-Long-Hook"
+ # A Claude policy hook killed at its timeout gives no verdict, and the call runs.
+ # So each wait ends before the one around it: the server's own day-long deny, the
+ # relay, curl, the Python fallback, then the hook.
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index 25ec63497c9e173de1e50325928546fbecb7111f..ae6843c99f25c1359e519576d86012e0394e2baf 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -4113,6 +4113,7 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
+     assert all(hook["timeout"] == native_policy_hook.CLAUDE_HOOK_TIMEOUT_S for hook in gates)
+     curl_limit = native_policy_hook.CLAUDE_CURL_LIMIT_S
+     assert all(f"--max-time {curl_limit} " in hook["command"] for hook in gates)
++    assert all(native_policy_hook.CLAUDE_LONG_HOOK_HEADER in hook["command"] for hook in gates)
+     limits = [
+         DEFAULT_ASK_TIMEOUT,
+         native_policy_hook.CLAUDE_RELAY_LIMIT_S,
+@@ -12043,7 +12044,9 @@ def _hook_relay(tmp_path, monkeypatch, client):
+     return relay, bridge_dir
+ 
+ 
+-def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
++def _relay_request_raw(
++    bridge_dir: Path, path: str, payload: dict[str, object], *, long_hook: bool = False
++) -> str:
+     """POST to the relay and return the raw response body text."""
+     import urllib.request
+ 
+@@ -12054,6 +12057,7 @@ def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object])
+         headers={
+             "Content-Type": "application/json",
+             "Authorization": f"Bearer {info['token']}",
++            **({native_policy_hook.CLAUDE_LONG_HOOK_HEADER: "1"} if long_hook else {}),
+         },
+     )
+     with urllib.request.urlopen(req, timeout=15) as resp:
+@@ -12345,9 +12349,21 @@ async def test_hook_evaluate_endpoint_rides_out_a_server_restart(
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("hook_event", ["PreToolUse", "UserPromptSubmit"])
++@pytest.mark.parametrize(
++    ("hook_event", "long_hook", "waited"),
++    [
++        ("PreToolUse", False, 115),
++        ("UserPromptSubmit", True, 115),
++        ("UserPromptSubmit", False, 15),  # Claude's default kills this hook at 30 s
++    ],
++)
+ async def test_hook_evaluate_endpoint_fails_closed_when_restart_outlasts_budget(
+-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, hook_event: str
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    _policy_retry_clock: Mock,
++    hook_event: str,
++    long_hook: bool,
++    waited: int,
+ ) -> None:
+     """A 502 for the whole budget still ends in ask or block, never allow."""
+     client = _ScriptedPolicyClient(502)
+@@ -12358,15 +12374,18 @@ async def test_hook_evaluate_endpoint_fails_closed_when_restart_outlasts_budget(
+         )
+         output = json.loads(
+             await asyncio.to_thread(
+-                _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", payload
++                _relay_request_raw,
++                bridge_dir,
++                "/hook/claude/evaluate-policy",
++                payload,
++                long_hook=long_hook,
+             )
+         )
+         if hook_event == "PreToolUse":
+             assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
+-            assert _policy_retry_clock.monotonic.return_value == 115
+         else:
+             assert output["decision"] == "block"
+-            assert _policy_retry_clock.monotonic.return_value == 15
++        assert _policy_retry_clock.monotonic.return_value == waited
+     finally:
+         relay.close()
+ 
+@@ -12399,6 +12418,34 @@ async def test_hook_evaluate_endpoint_gives_up_before_its_hook_is_killed(
+         relay.close()
+ 
+ 
++@pytest.mark.asyncio
++async def test_hook_evaluate_endpoint_blocks_a_cut_prompt_before_a_short_hook_is_killed(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock
++) -> None:
++    """A held prompt cut at 15 s is answered before Claude's default 30 s, not retried past it."""
++
++    class _CutAt15(_ScriptedPolicyClient):
++        async def post(self, url: str, json: dict[str, object] | None = None) -> SimpleNamespace:
++            if self.calls == 0:
++                _policy_retry_clock.monotonic.return_value += 15.0
++            return await super().post(url, json)
++
++    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, _CutAt15(502))
++    try:
++        output = json.loads(
++            await asyncio.to_thread(
++                _relay_request_raw,
++                bridge_dir,
++                "/hook/claude/evaluate-policy",
++                _USER_PROMPT_SUBMIT_PAYLOAD,
++            )
++        )
++        assert output["decision"] == "block"
++        assert _policy_retry_clock.monotonic.return_value < 25
++    finally:
++        relay.close()
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("payload_name", ["tool", "prompt"])
+ async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
+@@ -12420,6 +12467,7 @@ async def test_hook_evaluate_endpoint_held_poll_sever_restarts_the_budget(
+             bridge_dir,
+             "/hook/claude/evaluate-policy",
+             _PRE_TOOL_USE_PAYLOAD if payload_name == "tool" else _USER_PROMPT_SUBMIT_PAYLOAD,
++            long_hook=True,
+         )
+         assert body == ""
+         assert client.calls == 2

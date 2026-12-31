@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:15:44 -0800
+Subject: [PATCH] [ae-patch] Keep a parked chat's refusal on its card, drop a
+ turn-end overtaken by a rerun, and cut strip names in CSS only
+
+---
+ .../aeAttention/AeAttentionStrip.test.tsx     | 50 ++++++++++++--
+ .../aeAttention/AeAttentionStrip.tsx          | 40 ++++++++++--
+ web/src/hooks/useIdleNotifications.test.tsx   | 31 ++++++++-
+ web/src/hooks/useIdleNotifications.ts         | 27 ++++++--
+ web/src/lib/aeWaitingCards.test.ts            | 65 +++++++++++++++----
+ web/src/lib/aeWaitingCards.ts                 | 23 +++----
+ 6 files changed, 195 insertions(+), 41 deletions(-)
+
+diff --git a/web/src/components/aeAttention/AeAttentionStrip.test.tsx b/web/src/components/aeAttention/AeAttentionStrip.test.tsx
+index 4a6b1febfdf97fd059c372e714c464f79ae82b13..de4e075daa87f8d84adfd8d1b2e40b53e54e5a25 100644
+--- a/web/src/components/aeAttention/AeAttentionStrip.test.tsx
++++ b/web/src/components/aeAttention/AeAttentionStrip.test.tsx
+@@ -114,11 +114,16 @@ describe("AeAttentionStrip", () => {
+     renderStrip();
+     const strip = await screen.findByTestId("ae-wait-strip");
+     expect(strip).toHaveTextContent("4 wait on you");
+-    // The oldest question first, then the newer one, then the step, each cut to about 28
+-    // characters; one more is "+1".
+-    expect(screen.getByTestId("ae-wait-names")).toHaveTextContent(
+-      "Ship the same beak fix on Ha… · Pick on the design vote · Mark ideas 7 to 17 in the pr… · +1",
++    // The oldest question first, then the newer one, then the step; one more is "+1". Each
++    // name is cut by CSS alone, so a cut name never shows two ellipses.
++    const names = screen.getByTestId("ae-wait-names");
++    expect(names).toHaveTextContent(
++      "Ship the same beak fix on Happy, Penny and Riff, or redo some? · Pick on the design vote · Mark ideas 7 to 17 in the prototype · +1",
+     );
++    expect(names.textContent).not.toContain("…");
++    const parts = within(names).getAllByTestId("ae-wait-name");
++    expect(parts).toHaveLength(3);
++    for (const part of parts) expect(part).toHaveClass("truncate");
+     const toggle = screen.getByTestId("ae-wait-toggle");
+     expect(toggle).toHaveTextContent("Open");
+     expect(toggle).toHaveAttribute("aria-expanded", "false");
+@@ -292,7 +297,7 @@ describe("AeAttentionStrip", () => {
+     const card = within(panel).getByTestId("ae-wait-card");
+     expect(card).toHaveAttribute("data-item", "card_1");
+     expect(within(card).getByTestId("ae-wait-reply")).toHaveValue("Redo Riff");
+-    expect(within(card).getByTestId("ae-wait-reply")).toBeDisabled();
++    expect(within(card).getByTestId("ae-wait-reply")).toHaveAttribute("readonly");
+     expect(within(card).getByRole("button", { name: "Ship all" })).toBeDisabled();
+   });
+ 
+@@ -313,16 +318,49 @@ describe("AeAttentionStrip", () => {
+     const panel = await openPanel();
+     const reply = within(panel).getByTestId("ae-wait-reply");
+     fireEvent.change(reply, { target: { value: "Redo Riff" } });
++    // The server leaves a parked chat's cards out of the list, so the refetch drops it.
++    list = { items: SAMPLE.filter((one) => one.id !== "card_1"), degraded: [] };
+     const before = waitingReads().length;
+     fireEvent.keyDown(reply, { key: "Enter" });
++    await waitFor(() => expect(waitingReads().length).toBeGreaterThan(before));
++    await act(async () => {});
+     expect(
+-      await within(panel).findByText(
++      within(panel).getByText(
+         "Drizzle List is parked, so it takes no new messages from you; nothing was posted.",
+       ),
+     ).toBeInTheDocument();
+     expect(within(panel).queryByText("Already answered")).toBeNull();
++    expect(within(panel).queryByText("Answered elsewhere")).toBeNull();
+     expect(within(panel).getByTestId("ae-wait-reply")).toHaveValue("Redo Riff");
++  });
++
++  it("keeps the card and the server's words after a tapped choice on a parked chat", async () => {
++    answerStatus = 409;
++    answerMessage = "Drizzle List is archived, so it takes no new messages from you; nothing was posted.";
++    renderStrip();
++    const panel = await openPanel();
++    list = { items: SAMPLE.filter((one) => one.id !== "card_1"), degraded: [] };
++    const before = waitingReads().length;
++    fireEvent.click(within(panel).getByRole("button", { name: "Ship all" }));
+     await waitFor(() => expect(waitingReads().length).toBeGreaterThan(before));
++    await act(async () => {});
++    expect(within(panel).getByTestId("ae-wait-card")).toHaveAttribute("data-item", "card_1");
++    expect(
++      within(panel).getByText(
++        "Drizzle List is archived, so it takes no new messages from you; nothing was posted.",
++      ),
++    ).toBeInTheDocument();
++  });
++
++  it("leaves the rescued reply selectable, not disabled, once its card is gone", async () => {
++    renderStrip();
++    const panel = await openPanel();
++    fireEvent.change(within(panel).getByTestId("ae-wait-reply"), { target: { value: "Redo Riff" } });
++    await refetchWith(SAMPLE.filter((one) => one.id !== "card_1"));
++    expect(await within(panel).findByText("Answered elsewhere")).toBeInTheDocument();
++    const reply = within(panel).getByTestId("ae-wait-reply");
++    expect(reply).not.toBeDisabled();
++    expect(reply).toHaveAttribute("readonly");
+   });
+ 
+   it("lets a long choice wrap inside the card on a phone", async () => {
+diff --git a/web/src/components/aeAttention/AeAttentionStrip.tsx b/web/src/components/aeAttention/AeAttentionStrip.tsx
+index 171bf3a4e191b36fd0fa2a4b96bc4e103296b15a..762260d7ba1111c90759fa6bd38c6fa373b44862 100644
+--- a/web/src/components/aeAttention/AeAttentionStrip.tsx
++++ b/web/src/components/aeAttention/AeAttentionStrip.tsx
+@@ -13,6 +13,7 @@ import {
+ import {
+   type KeyboardEvent as ReactKeyboardEvent,
+   type MouseEvent as ReactMouseEvent,
++  Fragment,
+   useContext,
+   useEffect,
+   useId,
+@@ -30,7 +31,7 @@ import {
+   type AeWaitingPicture,
+   AeCardAnswerError,
+   aeAcquireWaitingPicture,
+-  aeStripNames,
++  aeStripParts,
+   aeWaitingIsCard,
+   aeWaitingKindLabel,
+   aeWaitingOrder,
+@@ -98,11 +99,15 @@ function Strip() {
+   const lastShown = useRef<AeWaitingItem | null>(null);
+   // A row asked for from the timeline that is not a card: scrolled to and marked.
+   const [marked, setMarked] = useState<string | null>(null);
++  // A card kept on screen after the server refused its answer (a parked or archived chat),
++  // so the refusal stays readable once the refetch drops the card.
++  const [kept, setKept] = useState<string | null>(null);
+   const panelId = useId();
+   const wrapRef = useRef<HTMLDivElement>(null);
+   const toggleRef = useRef<HTMLButtonElement>(null);
+   const items = aeWaitingOrder(data?.items ?? []);
+   const total = data?.total ?? items.length;
++  const strip = aeStripParts(items, total);
+ 
+   useAeOpenWaitingItem((itemId) => {
+     const item = itemId === null ? undefined : items.find((i) => i.id === itemId);
+@@ -137,7 +142,10 @@ function Strip() {
+   // The pinned card left the list (answered elsewhere): stay on it while a reply is typed,
+   // else move to the next card.
+   const gone =
+-    !live && selected !== null && stale?.id === selected && Boolean(drafts[selected]?.trim());
++    !live &&
++    selected !== null &&
++    stale?.id === selected &&
++    (Boolean(drafts[selected]?.trim()) || kept === selected);
+   const full = live ?? (gone ? stale : (cards[0] ?? null));
+   const rest = items.filter((item) => item.id !== full?.id);
+   useEffect(() => {
+@@ -179,8 +187,20 @@ function Strip() {
+         <span className={cn("shrink-0 font-semibold whitespace-nowrap", AMBER_TEXT)}>
+           {total} wait on you
+         </span>
+-        <span className="min-w-0 flex-1 truncate text-foreground/85" data-testid="ae-wait-names">
+-          {aeStripNames(items, total)}
++        {/* Each name cut by CSS alone (no hand-cut "…"), so a name never shows two ellipses. */}
++        <span
++          className="flex min-w-0 flex-1 overflow-hidden whitespace-nowrap text-foreground/85"
++          data-testid="ae-wait-names"
++        >
++          {strip.names.map((name, index) => (
++            <Fragment key={name.id}>
++              {index > 0 && <span className="shrink-0 whitespace-pre">{" · "}</span>}
++              <span className="max-w-[28ch] min-w-0 truncate" data-testid="ae-wait-name">
++                {name.text}
++              </span>
++            </Fragment>
++          ))}
++          {strip.more > 0 && <span className="shrink-0 whitespace-pre">{` · +${strip.more}`}</span>}
+         </span>
+         <button
+           ref={toggleRef}
+@@ -191,6 +211,7 @@ function Strip() {
+           onClick={() => {
+             if (!open) {
+               setSelected(cards[0]?.id ?? null);
++              setKept(null);
+               setMarked(null);
+               aeOpenWaitingItem(null);
+             }
+@@ -217,6 +238,7 @@ function Strip() {
+               gone={gone}
+               reply={drafts[full.id] ?? ""}
+               onReply={(text) => setDraft(full.id, text)}
++              onKeep={() => setKept(full.id)}
+               onJump={() => jump(full.url)}
+             />
+           )}
+@@ -266,6 +288,7 @@ function FullCard({
+   gone,
+   reply,
+   onReply,
++  onKeep,
+   onJump,
+ }: {
+   item: AeWaitingItem;
+@@ -273,6 +296,8 @@ function FullCard({
+   gone: boolean;
+   reply: string;
+   onReply: (text: string) => void;
++  /** Keep this card on screen with its refusal after the list drops it. */
++  onKeep: () => void;
+   onJump: () => void;
+ }) {
+   const queryClient = useQueryClient();
+@@ -297,6 +322,7 @@ function FullCard({
+           ? error.message
+           : "Could not post the answer; try again.",
+       );
++      if (!(error instanceof AeCardAnswerError && error.answered)) onKeep();
+       if (error instanceof AeCardAnswerError && (error.status === 409 || error.status === 404)) {
+         void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+       }
+@@ -357,7 +383,8 @@ function FullCard({
+         <input
+           type="text"
+           value={reply}
+-          disabled={busy}
++          disabled={busy && !gone}
++          readOnly={gone}
+           maxLength={AE_CARD_ANSWER_MAX}
+           enterKeyHint="send"
+           aria-label={`Answer: ${item.text}`}
+@@ -382,7 +409,8 @@ function FullCard({
+           className={cn("mt-1.5 text-xs", gone || note ? AMBER_TEXT : "text-muted-foreground")}
+           data-testid="ae-wait-note"
+         >
+-          {gone ? "Answered elsewhere" : (note ?? (answer.data === "posted" ? "Sent" : "Sending…"))}
++          {note ??
++            (gone ? "Answered elsewhere" : answer.data === "posted" ? "Sent" : "Sending…")}
+         </p>
+       )}
+     </article>
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index 0892bd57d251b6037a3dfd65cb8491d92fd8ce59..a6d5bbb25b8473ffd425d3b5131bb23adc0542d3 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -366,7 +366,8 @@ describe("useIdleNotifications question cards (AE)", () => {
+     await settle();
+     await flushPreview();
+ 
+-    const since = vi.mocked(aeWaitingCardFor).mock.calls[0]![2]!;
++    // The run's start less 30 s of slack for the server's clock.
++    const since = vi.mocked(aeWaitingCardFor).mock.calls[0]![2]! + 30_000;
+     expect(since).toBeGreaterThanOrEqual(before);
+     expect(since).toBeLessThanOrEqual(after);
+     expect(showMock.mock.calls[0][0].body).toBe("Done with the redraws.");
+@@ -401,6 +402,34 @@ describe("useIdleNotifications question cards (AE)", () => {
+     expect(showMock).toHaveBeenCalledOnce();
+   });
+ 
++  it("drops a turn-end overtaken by a fast rerun and lets the newer finish notify", async () => {
++    let resolvePreview!: (text: string) => void;
++    fetchPreviewMock.mockReturnValueOnce(
++      new Promise((resolve) => {
++        resolvePreview = resolve;
++      }),
++    );
++    fetchPreviewMock.mockResolvedValue("Second run done.");
++    setConversations([conv("a", "running")]);
++    const { rerender } = renderHook(() => useIdleNotifications());
++    setConversations([conv("a", "idle")]);
++    rerender();
++    await settle();
++    // While the first finish's fetch is out, the chat runs again and finishes again.
++    setConversations([conv("a", "running")]);
++    rerender();
++    setConversations([conv("a", "idle")]);
++    rerender();
++    await act(async () => resolvePreview("First run words"));
++    await flushPreview();
++    expect(showMock).not.toHaveBeenCalled();
++
++    await settle();
++    await flushPreview();
++    expect(showMock).toHaveBeenCalledOnce();
++    expect(showMock.mock.calls[0][0].body).toBe("Second run done.");
++  });
++
+   it("drops a turn-end whose fetches resolve after the user opened the chat (review round 1)", async () => {
+     let resolvePreview!: (text: string) => void;
+     fetchPreviewMock.mockReturnValue(
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index 6f85b9e6a76736769621c3b87494ff5f2d688d41..c662504e8ce7d8c69663d35c3090c0ae16b5b55d 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -74,6 +74,8 @@ const ELICITATION_BODY = "Agent is asking for your input.";
+ // agent resuming to `running`) cancels the cue, so step-by-step agents don't
+ // fire a notification per step.
+ const IDLE_SETTLE_MS = 10_000;
++// A card asked this long before the chat started running still counts as this run's.
++const CARD_CLOCK_SLACK_MS = 30_000;
+ 
+ /**
+  * Attach a one-shot listener that requests notification permission on the
+@@ -156,6 +158,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
+   // AE: when each chat was last seen to start running, so a turn-end only says a card
+   // filed during that run.
+   const runningSince = useRef<Map<string, number>>(new Map());
++  // Counts each chat's runs, so a cue can tell a newer run from its own (two starts may share
++  // a millisecond).
++  const runCount = useRef<Map<string, number>>(new Map());
++  // Chats whose turn-end cue is still fetching its words, by the run it belongs to.
++  const cueing = useRef<Map<string, number>>(new Map());
+   // Sessions we've already beeped a turn-end for and the user hasn't viewed
+   // since. A session that finishes again while its notification is still
+   // outstanding must NOT beep again — "sound only when a new banner appears,
+@@ -324,6 +331,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
+         prevStatus.current.get(conversation.id) !== "running"
+       ) {
+         runningSince.current.set(conversation.id, Date.now());
++        runCount.current.set(conversation.id, (runCount.current.get(conversation.id) ?? 0) + 1);
++        // A cue for the run before is still fetching: it will be dropped (stillDue), so
++        // clear its mark and let this run's finish notify on its own.
++        if (cueing.current.has(conversation.id)) notifiedSessions.current.delete(conversation.id);
+       }
+     }
+     prevStatus.current = buildStatusMap(conversations);
+@@ -395,20 +406,28 @@ export function useIdleNotifications(activeConversationId?: string): void {
+             // Mark it beeped so a later finish stays silent until the user has
+             // viewed this session.
+             notifiedSessions.current.add(id);
++            const since = runningSince.current.get(id);
++            const run = runCount.current.get(id) ?? 0;
++            cueing.current.set(id, run);
+             // An open question card's words when the chat has one (AE), else the
+             // agent's final words when fetchable, else IDLE_BODY.
+             notifyWithPreview(
+               conversation,
+               navigateRef.current,
+               queryClient,
+-              runningSince.current.get(id) ?? Date.now(),
++              // Slack for a server clock a little behind this one.
++              (since ?? Date.now()) - CARD_CLOCK_SLACK_MS,
+               () => {
+-                // The fetches take time: drop the cue if the chat resumed or is being
+-                // viewed now, and clear its mark so the next finish may notify.
++                // The fetches take time: drop the cue if the chat resumed, ran again, or is
++                // being viewed now, and clear its mark so the next finish may notify.
++                if (cueing.current.get(id) === run) cueing.current.delete(id);
++                const sameRun = (runCount.current.get(id) ?? 0) === run;
+                 const due =
++                  sameRun &&
+                   prevStatus.current.get(id) !== "running" &&
+                   !(windowFocusedRef.current && id === activeIdRef.current);
+-                if (!due) notifiedSessions.current.delete(id);
++                // A newer run cleared the mark when it started; its own cue may have set it since.
++                if (!due && sameRun) notifiedSessions.current.delete(id);
+                 return due;
+               },
+             );
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 137dd58793525b480ef0f236a8cbc3223d2c005b..1b6b6fd65095ff42e7f365adb6a67efb9ccdce52 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -6,9 +6,11 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ 
+ import {
+   type AeWaitingItem,
++  aeCardAnswerPending,
+   answerAeCard,
++  answerAeCardOnce,
+   aeNotifyText,
+-  aeStripNames,
++  aeStripParts,
+   aeWaitingCardFor,
+   aeWaitingForStep,
+   aeWaitingIsCard,
+@@ -55,8 +57,12 @@ describe("aeWaitingCards", () => {
+ 
+   it("names the first three and counts the rest", () => {
+     const items = ["a", "b", "c", "d", "e"].map((t) => item({ id: t, text: t }));
+-    expect(aeStripNames(items)).toBe("a · b · c · +2");
+-    expect(aeStripNames(items.slice(0, 2))).toBe("a · b");
++    const text = (parts: { names: { text: string }[]; more: number }) => [
++      ...parts.names.map((name) => name.text),
++      parts.more,
++    ];
++    expect(text(aeStripParts(items))).toEqual(["a", "b", "c", 2]);
++    expect(text(aeStripParts(items.slice(0, 2)))).toEqual(["a", "b", 0]);
+   });
+ 
+   it("reads a merge item's pull request and writes its lines", () => {
+@@ -146,16 +152,16 @@ describe("aeWaitingCards", () => {
+     });
+   });
+ 
+-  it("cuts each strip name to about 28 characters (review round 1)", () => {
++  it("leaves the strip names whole for the strip to cut, one ellipsis each", () => {
+     const items = [
+-      item({ id: "a", text: "Ship the same beak fix on Happy, Penny and Riff, or redo some?" }),
+-      item({ id: "b", text: "Regulars vote" }),
+-      item({ id: "c", text: "Pick on the design vote please" }),
+-      item({ id: "d", text: "d" }),
++      item({ id: "a", text: "Ship the same beak fix\n on Happy, Penny and Riff, or redo some?" }),
++      item({ id: "b", text: "d" }),
+     ];
+-    expect(aeStripNames(items)).toBe(
+-      "Ship the same beak fix on Ha… · Regulars vote · Pick on the design vote plea… · +1",
+-    );
++    expect(aeStripParts(items, 5).names).toEqual([
++      { id: "a", text: "Ship the same beak fix on Happy, Penny and Riff, or redo some?" },
++      { id: "b", text: "d" },
++    ]);
++    expect(aeStripParts(items, 5).more).toBe(3);
+   });
+ 
+   it("answers none when the list cannot be read", async () => {
+@@ -163,3 +169,40 @@ describe("aeWaitingCards", () => {
+     expect(await aeWaitingCardFor(new QueryClient(), "s1")).toBeNull();
+   });
+ });
++
++describe("answerAeCardOnce", () => {
++  it("sends one post per card while the first is out, and allows a new one once it settles", async () => {
++    let finish!: (response: Response) => void;
++    fetchMock.mockReset();
++    fetchMock.mockReturnValueOnce(
++      new Promise<Response>((resolve) => {
++        finish = resolve;
++      }),
++    );
++    const first = answerAeCardOnce("card_g", "Ship all");
++    expect(first).not.toBeNull();
++    expect(answerAeCardOnce("card_g", "Ship all")).toBeNull();
++    expect(aeCardAnswerPending("card_g")).toBe(true);
++    // Another card is not held up by it.
++    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await answerAeCardOnce("card_other", "Yes");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    finish({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await first;
++    expect(aeCardAnswerPending("card_g")).toBe(false);
++
++    // After an error the card is free again too.
++    fetchMock.mockResolvedValueOnce({
++      ok: false,
++      status: 500,
++      json: async () => ({ error: { message: "boom" } }),
++    } as Response);
++    await expect(answerAeCardOnce("card_g", "Ship all")).rejects.toThrow("boom");
++    expect(aeCardAnswerPending("card_g")).toBe(false);
++    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await answerAeCardOnce("card_g", "Ship all");
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++});
++
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index ff395ea6d89090a0e3e84858d1bc0456d1a1468c..cd6dff72187345fe26ed4a7e6035c27a5b5cdef2 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -47,8 +47,6 @@ export const AE_WAITING_POLL_MS = 30_000;
+ export const AE_WAITING_NOTIFY_CHARS = 120;
+ /** Names shown on the closed strip before "+K". */
+ export const AE_STRIP_NAMES = 3;
+-/** Longest name in the closed strip, so several items fit on one line. */
+-export const AE_STRIP_NAME_CHARS = 28;
+ /**
+  * Longest answer the server takes: `cards.ANSWER_MAX` in ae_omni_policies, checked by
+  * `answer_card` (the `CardAnswer.answer` field's own bound, 20000, is looser).
+@@ -93,17 +91,16 @@ export function aeWaitingOrder(items: readonly AeWaitingItem[]): AeWaitingItem[]
+   return [...cards, ...items.filter((item) => !aeWaitingIsCard(item))];
+ }
+ 
+-/** The closed strip's line: the first names, then "+K" for the rest. */
+-export function aeStripNames(items: readonly AeWaitingItem[], total = items.length): string {
+-  const names = items.slice(0, AE_STRIP_NAMES).map((item) => aeStripName(aeWaitingTitle(item)));
+-  const more = total - names.length;
+-  return [...names, ...(more > 0 ? [`+${more}`] : [])].join(" · ");
+-}
+-
+-function aeStripName(text: string): string {
+-  const clean = text.replace(/\s+/g, " ").trim();
+-  if (clean.length <= AE_STRIP_NAME_CHARS) return clean;
+-  return `${clean.slice(0, AE_STRIP_NAME_CHARS).trimEnd()}…`;
++/** The closed strip's line: the first names (the strip cuts each), then K more for "+K". */
++export function aeStripParts(
++  items: readonly AeWaitingItem[],
++  total = items.length,
++): { names: { id: string; text: string }[]; more: number } {
++  const names = items.slice(0, AE_STRIP_NAMES).map((item) => ({
++    id: item.id,
++    text: aeWaitingTitle(item).replace(/\s+/g, " ").trim(),
++  }));
++  return { names, more: Math.max(0, total - names.length) };
+ }
+ 
+ /** `owner/repo` and the number of a merge item (`merge:owner/repo#12`), else null. */

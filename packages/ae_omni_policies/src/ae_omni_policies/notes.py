@@ -1,6 +1,6 @@
 """Parking Lot note assembly, ported from the task-store worker.
 
-Source: ``task-store-worker/src/index.ts`` in analyticendeavors/ae-claude-skills
+Source: ``task-store-worker/src/index.ts`` in the owner's skills repository
 (constants, ``oneLine``, ``firstSentence``, ``repoSlug``, ``normalizeTags``,
 ``estimateFor``, ``resurfaceDate``, ``buildNotes``, ``nextFromNotes``). The worker
 stays the canonical route C on chat surfaces; this port lets the server file and

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:13:14 -0800
+Subject: [PATCH] [ae-patch] Release a chat's held question card when its
+ section closes, so a closed tray on a kept refusal leaves no empty bar
+
+---
+ web/src/components/AeActionDock.test.tsx      | 22 ++++++++++++++++
+ .../aeProgress/AeProgressTrack.test.tsx       |  2 ++
+ .../components/aeProgress/AeQuestionCards.tsx | 25 ++++++-------------
+ 3 files changed, 32 insertions(+), 17 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 2c9c286249793078f9682e34fd15fd901744809e..ff122ed5f7d250487c721107e10f67ac0b748754 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1972,6 +1972,28 @@ describe("the dock with this chat's open questions", () => {
+     await waitFor(() => expect(screen.queryByTestId("ae-action-dock")).toBeNull());
+   });
+ 
++  it("with no progress record, closing the tray on a kept refusal leaves no empty bar", async () => {
++    const view = renderWithQuestions(null, [ask()]);
++    pressQuietly(await screen.findByTestId("ae-progress-track"));
++    const tray = within(screen.getByTestId("ae-dock-tray"));
++    pressQuietly(tray.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(tray.getByTestId("ae-q-note")).toHaveTextContent("This question is gone"),
++    );
++    act(() => {
++      view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: [],
++        counts: {},
++        total: 0,
++        degraded: [],
++      });
++    });
++    await screen.findByTestId("ae-q-dismiss");
++    fireEvent.keyDown(document, { key: "Escape" });
++    await waitFor(() => expect(screen.queryByTestId("ae-action-dock")).toBeNull());
++    expect(screen.queryByTestId("ae-progress-track")).toBeNull();
++  });
++
+   it("draws nothing for another chat's questions", async () => {
+     renderWithQuestions(null, [ask({ session_id: "s2" })]);
+     await waitFor(() => expect(vi.mocked(authenticatedFetch)).toHaveBeenCalled());
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 1d14e839a75869353cb3658848a6b2bf8e9c478e..da003eb1a848251d081dfacf930e9dacd2649521 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -702,6 +702,8 @@ describe("questions first in the open pane", () => {
+     expect(within(questions).getByTestId("ae-q-reply")).toHaveValue("half typed");
+     fireEvent.click(within(questions).getByTestId("ae-q-dismiss"));
+     expect(within(sheet).queryByTestId("ae-questions")).toBeNull();
++    // Dismiss releases the hold itself, not only the card on screen.
++    expect(client.getQueryData(["ae", "card-hold", SID]) ?? null).toBeNull();
+     // The timeline itself stays open.
+     expect(screen.getByRole("region", { name: "Progress timeline" })).toBeTruthy();
+   });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 219aa467b8326a1f52f87b0026ab47e17dabd41c..85064425c2c25515d8bb716d9bf032e149c40fbb 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -15,7 +15,6 @@ import {
+   aeAcquireWaitingPicture,
+   aeCardAnswerPending,
+   aeQuestionParts,
+-  aeCardHoldOf,
+   aeSetCardHold,
+   aeSetCardOutcome,
+   aeWaitingKindLabel,
+@@ -69,8 +68,8 @@ function choicesOf(item: AeWaitingItem): string[] {
+  * (`aeChatQuestions`). The open card, typed replies and kept refusals belong to `sessionId`'s
+  * chat and start over when the chat changes; an answer's outcome is kept by card id
+  * (`useAeCardOutcome`), so it outlives the pane and a chat switch. A card answered elsewhere
+- * under a typed reply, or kept with a refusal, is held for the chat (`useAeCardHold`), so the
+- * pane stays open on it after the list drops it.
++ * under a typed reply, or kept with a refusal, is held for the chat (`useAeCardHold`) while the
++ * section is open, so the pane stays open on it after the list drops it.
+  */
+ export function AeQuestionCards({
+   items,
+@@ -89,19 +88,14 @@ export function AeQuestionCards({
+ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessionId: string }) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+-  // Read once: a section opened again over a held card starts on it.
+-  const [held] = useState(() => aeCardHoldOf(queryClient, sessionId));
+-  // Only a kept refusal comes back: a typed reply does not outlive the section.
+-  const [selected, setSelected] = useState<string | null>(
+-    (held?.kept ? held.item.id : null) ?? items[0]?.id ?? null,
+-  );
++  const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
+   // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+-  const lastShown = useRef<AeWaitingItem | null>(held?.kept ? held.item : null);
++  const lastShown = useRef<AeWaitingItem | null>(null);
+   // A card kept on screen after the server refused its answer (a parked or archived chat), so
+   // the refusal stays readable once the refetch drops the card.
+-  const [kept, setKept] = useState<string | null>(held?.kept ? held.item.id : null);
++  const [kept, setKept] = useState<string | null>(null);
+   // The card opened from a row's Answer: its reply field takes the focus.
+   const [focusId, setFocusId] = useState<string | null>(null);
+   const sectionRef = useRef<HTMLElement>(null);
+@@ -130,13 +124,10 @@ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessio
+       holding && full ? { item: full, kept: kept === full.id } : null,
+     );
+   }, [queryClient, sessionId, holding, full, kept]);
+-  // A typed reply goes with the section (a closed tray, another chat), so its hold goes too.
++  // The hold goes with the section (a closed tray, another chat): a typed reply is lost with
++  // it, and a refusal read is the end of that card.
+   useEffect(
+-    () => () => {
+-      if (aeCardHoldOf(queryClient, sessionId)?.kept === false) {
+-        aeSetCardHold(queryClient, sessionId, null);
+-      }
+-    },
++    () => () => aeSetCardHold(queryClient, sessionId, null),
+     [queryClient, sessionId],
+   );
+ 

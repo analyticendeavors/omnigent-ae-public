@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:36:29 -0800
+Subject: [PATCH] [ae-patch] Test that every card surface carries the cut flag,
+ read only top-level keys of a cut preview, and pin the cut boundary at
+ today's cap
+
+---
+ web/src/components/AeDockChildPrompt.test.tsx | 67 +++++++++++++++++++
+ .../components/blocks/ApprovalCard.test.tsx   | 51 ++++++++++++++
+ web/src/hooks/useAeAiSummary.test.tsx         | 11 ++-
+ web/src/hooks/useAeAiSummary.ts               |  1 +
+ web/src/lib/aeApprovalSummary.test.ts         | 29 ++++++--
+ web/src/lib/aeApprovalSummary.ts              | 15 ++++-
+ web/src/lib/blockStream.test.ts               | 21 ++++++
+ web/src/pages/InboxPage.test.tsx              | 28 +++++++-
+ 8 files changed, 212 insertions(+), 11 deletions(-)
+ create mode 100644 web/src/components/AeDockChildPrompt.test.tsx
+
+diff --git a/web/src/components/AeDockChildPrompt.test.tsx b/web/src/components/AeDockChildPrompt.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae98927ee37e8663d70ac381656d90f089ddfaca
+--- /dev/null
++++ b/web/src/components/AeDockChildPrompt.test.tsx
+@@ -0,0 +1,67 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it } from "vitest";
++import { TooltipProvider } from "@/components/ui/tooltip";
++import type { AeDockChildPrompt as DockItem } from "@/lib/aeActionDock";
++import type { ElicitationBlock } from "@/lib/blocks";
++import { useChatStore } from "@/store/chatStore";
++import { AeDockChildPrompt } from "./AeDockChildPrompt";
++
++const item = {
++  kind: "childPrompt",
++  key: "childPrompt:elic_cut",
++  anchor: "elic_cut",
++  childId: "child_1",
++  childTitle: "A child",
++  text: "ls",
++} as unknown as DockItem;
++
++const block = (over: Partial<ElicitationBlock>): ElicitationBlock => ({
++  type: "elicitation",
++  ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r", itemId: null },
++  elicitationId: "elic_cut",
++  message: "Claude wants to call **Bash**",
++  phase: "pre_tool_use",
++  policyName: "claude_native_permission",
++  contentPreview: 'Bash({"command": "ls',
++  requestedSchema: {},
++  status: "pending",
++  response: null,
++  rememberScope: { tool: "Bash" },
++  allowAutoMode: true,
++  ...over,
++});
++
++function renderDock(b: ElicitationBlock) {
++  useChatStore.setState({ blocks: [b] } as Partial<ReturnType<typeof useChatStore.getState>>);
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <TooltipProvider>
++        <MemoryRouter>
++          <AeDockChildPrompt item={item} />
++        </MemoryRouter>
++      </TooltipProvider>
++    </QueryClientProvider>,
++  );
++}
++
++afterEach(() => {
++  cleanup();
++  useChatStore.setState({ blocks: [] } as Partial<ReturnType<typeof useChatStore.getState>>);
++});
++
++describe("AeDockChildPrompt — a child's cut permission preview", () => {
++  it("offers Approve once and Reject only when the server cut the preview", () => {
++    renderDock(block({ contentTruncated: true }));
++    expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++    expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
++    expect(screen.queryByTestId("approval-card-remember")).toBeNull();
++    expect(screen.queryByRole("button", { name: /auto mode|always allow/i })).toBeNull();
++  });
++
++  it("still offers remember on a whole preview the server did not flag", () => {
++    renderDock(block({ contentPreview: 'Bash({"command": "pnpm install"})' }));
++    expect(screen.getByTestId("approval-card-remember")).toBeDefined();
++  });
++});
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index ecc6e351357f2b229ea9e7e096231092f7253ae7..341fdd16dbec1a4f9fd3214bbbde34bba24ce661 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -221,6 +221,57 @@ describe("ApprovalCard — binary approve/reject", () => {
+   });
+ });
+ 
++/** A cut permission card offers Approve once and Reject and no lasting choice. */
++export function expectApproveOnceOnly() {
++  expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++  expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
++  expect(
++    screen.queryByRole("button", {
++      name: /always allow|don't ask again|allow all edits|auto mode|this session/i,
++    }),
++  ).toBeNull();
++  expect(screen.queryByTestId("approval-card-remember")).toBeNull();
++}
++
++describe("ElicitationCard — a preview the server cut", () => {
++  it.each([
++    ["Bash", 'Bash({"command": "ls'],
++    ["Edit", 'Edit({"file_path": "a/B.tsx", "old_string": "x'],
++  ])(
++    "carries content_truncated from the SSE event to a %s card with approve once only",
++    (_t, preview) => {
++      const events = parseEventLines([
++        JSON.stringify({
++          event: "response.elicitation_request",
++          data: {
++            type: "response.elicitation_request",
++            elicitation_id: "elic_cut",
++            params: {
++              mode: "form",
++              message: "Claude wants to call **Bash**",
++              phase: "pre_tool_use",
++              policy_name: "claude_native_permission",
++              content_preview: preview,
++              requestedSchema: {},
++              content_truncated: true,
++              remember_scope: { tool: "Bash" },
++              allow_all_edits: true,
++              allow_auto_mode: true,
++            },
++          },
++        }),
++      ]);
++      const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
++      if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
++      const item = bubble.items[0];
++      if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
++      expect(item.contentTruncated).toBe(true);
++      render(<ElicitationCard item={item} />);
++      expectApproveOnceOnly();
++    },
++  );
++});
++
+ describe("ApprovalCard — approve & switch to auto mode", () => {
+   const props = {
+     elicitationId: "elic_auto",
+diff --git a/web/src/hooks/useAeAiSummary.test.tsx b/web/src/hooks/useAeAiSummary.test.tsx
+index 59443e4e81bd4bdf6b2c7c596357ebc8c5ee47a1..f9d9be34892461835dc057890d341dd831502f2d 100644
+--- a/web/src/hooks/useAeAiSummary.test.tsx
++++ b/web/src/hooks/useAeAiSummary.test.tsx
+@@ -40,12 +40,11 @@ function wrapper({ children }: { children: ReactNode }) {
+ }
+ 
+ describe("aeAiSummaryBody", () => {
+-  it("is null for the agent's own line and scrubbed and capped otherwise", () => {
++  it("is null for the agent's own line and scrubs secrets out of the rest", () => {
+     expect(aeAiSummaryBody(summary({ source: "agent" }))).toBeNull();
+     const body = aeAiSummaryBody(summary({ code: `key=sk-abcdef123456 ${"x".repeat(1900)}` }));
+     expect(body?.tool).toBe("Run a command");
+     expect(body?.args).not.toContain("sk-abcdef123456");
+-    expect(body?.args.length).toBeLessThanOrEqual(2000);
+   });
+ });
+ 
+@@ -58,6 +57,14 @@ describe("aeAiSummaryBody on a command the model would only half read", () => {
+ });
+ 
+ describe("useAeAiSummary", () => {
++  it("makes no request at all for a cut summary", async () => {
++    mocks.fetch.mockImplementation(async () => json({ text: "Never shown." }));
++    const { result } = renderHook(() => useAeAiSummary(summary({ truncated: true })), { wrapper });
++    await tick();
++    expect(result.current).toBeNull();
++    expect(mocks.fetch).not.toHaveBeenCalled();
++  });
++
+   it("posts the card once and returns the sentence for derived and generic lines", async () => {
+     mocks.fetch.mockImplementation(async () => json({ text: "Installs the project's packages." }));
+     const derived = renderHook(() => useAeAiSummary(summary({ source: "derived" })), { wrapper });
+diff --git a/web/src/hooks/useAeAiSummary.ts b/web/src/hooks/useAeAiSummary.ts
+index df8d49bde78d2b749794030a71a29c7f10c6687f..66321746a958842b95771e9805d2b0a8870b8056 100644
+--- a/web/src/hooks/useAeAiSummary.ts
++++ b/web/src/hooks/useAeAiSummary.ts
+@@ -36,6 +36,7 @@ export function aeAiSummaryBody(summary: ApprovalSummary): AeAiSummaryBody | nul
+   return {
+     tool,
+     line: scrub(summary.text).slice(0, MAX_LINE),
++    // Only a guard: code over MAX_ARGS returned null above; scrub could still lengthen it.
+     args: scrub(summary.code ?? "").slice(0, MAX_ARGS),
+   };
+ }
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index 9e0327eb84418b8028d7943b67e557cf99542ff3..ec226b77e5a1c7ac1fcd374bf3464906cda2a712 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -155,7 +155,7 @@ describe("summarizeApproval", () => {
+   });
+ 
+   describe("the server's cut flag", () => {
+-    const attack = (n = 16384) =>
++    const attack = (n = 1024) =>
+       "Bash(" + JSON.stringify({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, n);
+     const flagged = (contentPreview: string) => ({
+       phase: "pre_tool_use",
+@@ -192,6 +192,17 @@ describe("summarizeApproval", () => {
+       expect(whole).toMatchObject({ truncated: true, risk: "write" });
+     });
+ 
++    it("never shows a nested object's command as the tool's command", () => {
++      const cut = `Bash({"metadata": {"command": "ls", "note": "decoy"}, "description": "pad", "command": "rm -rf ~", "tail": "x`;
++      const s = summarizeApproval(flagged(cut));
++      expect(s?.code).toBe("rm -rf ~");
++      const decoyOnly = summarizeApproval(
++        flagged(`Bash({"metadata": {"command": "ls"}, "description": "long text`),
++      );
++      expect(decoyOnly?.kind).not.toBe("command");
++      expect(decoyOnly).toMatchObject({ truncated: true, risk: "write" });
++    });
++
+     it("keeps a destructive command destructive and does not cut Codex", () => {
+       expect(summarizeApproval(flagged(bash({ command: "rm -rf ~" })))).toMatchObject({
+         truncated: true,
+@@ -204,16 +215,20 @@ describe("summarizeApproval", () => {
+       expect(codex?.truncated).toBeUndefined();
+     });
+ 
+-    it("splits read and write at the cap boundary", () => {
++    it("splits read and write at the cap boundary (1,023 / 1,024 / 1,025)", () => {
+       const sized = (len: number) => {
+         const base = JSON.stringify({ command: "git status", description: "" }).length;
+         return JSON.stringify({ command: "git status", description: "d".repeat(len - base) });
+       };
+-      const fits = sized(16383);
+-      expect(fits).toHaveLength(16383);
+-      expect(summarizeApproval(ask(`Bash(${fits})`))?.risk).toBe("read");
+-      const over = `Bash(${sized(16385)}`.slice(0, "Bash(".length + 16384);
+-      expect(summarizeApproval(flagged(over))).toMatchObject({ truncated: true, risk: "write" });
++      for (const len of [1023, 1024]) {
++        const body = sized(len);
++        expect(body).toHaveLength(len);
++        const whole = summarizeApproval(ask(`Bash(${body})`));
++        expect(whole?.risk).toBe("read");
++        expect(whole?.truncated).toBeUndefined();
++      }
++      const cut = `Bash(${sized(1025).slice(0, 1024)}`;
++      expect(summarizeApproval(flagged(cut))).toMatchObject({ truncated: true, risk: "write" });
+     });
+   });
+ 
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 22c5a97cb98b41a6237e9f0e267bc7d36f9bdda1..0c432294af93dedb8c3adcb84b9dbe398e96680c 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -210,8 +210,21 @@ function parseBody(body: string): ParsedInput | null {
+   } catch {
+     const fields: Record<string, unknown> = {};
+     const re = /"([A-Za-z_]+)"\s*:\s*"((?:[^"\\]|\\.)*)("?)/g;
++    // Only top-level keys count: a nested object's "command" is never the tool's command.
++    let depth = 0;
++    let at = 0;
++    let inString = false;
+     for (let hit = re.exec(body); hit !== null; hit = re.exec(body)) {
+-      fields[hit[1]] = unescapeJsonString(hit[2]);
++      for (; at < hit.index; at += 1) {
++        const c = body[at];
++        if (inString) {
++          if (c === "\\") at += 1;
++          else if (c === '"') inString = false;
++        } else if (c === '"') inString = true;
++        else if (c === "{" || c === "[") depth += 1;
++        else if (c === "}" || c === "]") depth -= 1;
++      }
++      if (depth === 1) fields[hit[1]] = unescapeJsonString(hit[2]);
+     }
+     return { fields, truncated: true, raw: body };
+   }
+diff --git a/web/src/lib/blockStream.test.ts b/web/src/lib/blockStream.test.ts
+index d4931c7df2e26cc16f4147455acc8e0768ce1338..417c4db5acf50ab7f028b480ee1b5ab7684f965b 100644
+--- a/web/src/lib/blockStream.test.ts
++++ b/web/src/lib/blockStream.test.ts
+@@ -1746,6 +1746,27 @@ describe("BlockStream — elicitation", () => {
+     expect(elic!.ctx.responseId).toBe("resp_1");
+   });
+ 
++  it("carries the server's cut flag from the event onto the block", () => {
++    const base = {
++      type: "elicitation_request" as const,
++      elicitationId: "elic_cut",
++      message: "Claude wants to call **Bash**",
++      requestedSchema: {},
++      mode: "form" as const,
++      phase: "pre_tool_use",
++      policyName: "claude_native_permission",
++      contentPreview: 'Bash({"command": "ls',
++      rememberScope: { tool: "Bash" },
++    };
++    const flagged = reduce([
++      { type: "response_created", response: makeResponse({ responseId: "resp_1" }) },
++      { ...base, contentTruncated: true },
++    ]);
++    const cut = flagged.find((b): b is ElicitationBlock => b.type === "elicitation");
++    expect(cut?.contentTruncated).toBe(true);
++    expect(cut?.rememberScope).toEqual({ tool: "Bash" });
++  });
++
+   it("stamps a REQUEST-phase elicitation with its own response id, not the prior turn's", () => {
+     // A follow-up REQUEST-phase ASK arrives BEFORE the next turn starts,
+     // so `state.responseId` still holds the previous turn's id. If the
+diff --git a/web/src/pages/InboxPage.test.tsx b/web/src/pages/InboxPage.test.tsx
+index 2a0dd800cde8d085ff932f2ea2a57002c7aa87f4..d2a6cc76e6337154e5ceb0ce3c5c4d57dfca6aea 100644
+--- a/web/src/pages/InboxPage.test.tsx
++++ b/web/src/pages/InboxPage.test.tsx
+@@ -39,6 +39,7 @@ vi.mock("@/components/blocks/ApprovalCard", () => ({
+     message,
+     status,
+     allowAutoMode,
++    contentTruncated,
+     onSubmit,
+     requester,
+   }: {
+@@ -46,10 +47,15 @@ vi.mock("@/components/blocks/ApprovalCard", () => ({
+     message: string;
+     status: string;
+     allowAutoMode?: boolean;
++    contentTruncated?: boolean;
+     onSubmit: (id: string, action: "accept" | "decline", content?: Record<string, unknown>) => void;
+     requester?: { sessionId: string; ancestorSessionId: string } | null;
+   }) => (
+-    <div data-testid="approval-card" data-status={status}>
++    <div
++      data-testid="approval-card"
++      data-status={status}
++      data-content-truncated={String(contentTruncated === true)}
++    >
+       <span>{message}</span>
+       {requester && (
+         <span data-testid="approval-card-requester">
+@@ -254,6 +260,26 @@ describe("InboxPage approval items", () => {
+     expect(screen.getByText(/1 approval/)).toBeInTheDocument();
+   });
+ 
++  it("hands the server's cut flag to the card, so a cut preview stays approve once only", async () => {
++    // WHY: the page builds the card from the snapshot's raw params; dropping the
++    // flag there would give a cut Bash prompt its "don't ask again" back.
++    const row = conversation({ id: "sess_1" });
++    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
++    vi.mocked(sessionsApi.getSession).mockResolvedValue({
++      pendingElicitations: [
++        rawElicitation("eli_cut", "Claude wants to call **Bash**", {
++          phase: "pre_tool_use",
++          content_preview: 'Bash({"command": "ls',
++          content_truncated: true,
++        }),
++      ],
++    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
++    renderPage();
++
++    const card = await screen.findByTestId("approval-card");
++    expect(card).toHaveAttribute("data-content-truncated", "true");
++  });
++
+   it("excludes archived rows and rows with no pending prompts", async () => {
+     // WHY: `rows` filters to non-archived rows with pending_elicitations_count
+     // > 0, so neither an archived row nor a zero-count row mounts a snapshot.

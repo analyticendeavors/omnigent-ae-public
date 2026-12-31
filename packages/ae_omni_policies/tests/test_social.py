@@ -142,7 +142,8 @@ def test_each_upload_rule_and_its_switch() -> None:
             _item("ccccccccccc", "live", NOW + timedelta(days=3, hours=-1)),
         ]
     )
-    planned = social.plan(_state(data), NOW)
+    # No daily limit: the posts below share a day, and each is due by its own rule.
+    planned = social.plan(_state(data, max_per_day=0), NOW)
     video = planned.slots["li-video-ae-aaaaaaaaaaa"]
     assert (video.platform, video.due, video.skippable) == ("linkedin", when, False)
     assert planned.slots["yc-video-ae-aaaaaaaaaaa"].platform == "yt_community"
@@ -205,8 +206,9 @@ def test_a_posted_drafted_or_rescheduled_slot_is_never_changed() -> None:
         ),
     )
     after = social.plan(state, NOW)
-    for vid in ("aaaaaaaaaaa", "bbbbbbbbbbb"):
-        assert after.slots[f"li-video-ae-{vid}"].due == soon
+    assert after.slots["li-video-ae-aaaaaaaaaaa"].due == soon
+    # Drafted, but not posted: it follows its postponed video, so it never goes out before it.
+    assert after.slots["li-video-ae-bbbbbbbbbbb"].due == moved
     assert after.slots["li-video-ae-ccccccccccc"].due == NOW + timedelta(days=6)
     # The upload vanishes: the drafted slot stays as an orphan, the posted one is untouched.
     social.apply_uploads(after, social.UploadsPost.model_validate(_lister(ae=[])))
@@ -298,7 +300,7 @@ def test_history_older_than_63_days_goes_with_its_draft_and_mark() -> None:
 def test_add_expert_uses_a_free_number_and_refuses_the_past() -> None:
     state = social.plan(_state(), NOW)
     sid = social.add_expert(state, date(2026, 11, 20), NOW)
-    assert sid.startswith("li-expert-2026w47-") and sid in state.slots
+    assert sid.startswith("new-expert-20261120-") and sid in state.slots
     assert social.add_expert(state, date(2026, 11, 20), NOW) != sid
     with pytest.raises(social.SocialError):
         social.add_expert(state, date(2026, 11, 1), NOW)
@@ -480,6 +482,7 @@ ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("GET", "/v1/ae/social", None),
     ("GET", "/v1/ae/social/week", None),
     ("GET", "/v1/ae/social/week-redraft", None),
+    ("GET", "/v1/ae/social/recent-posts", None),
     ("GET", "/v1/ae/social/visual/li-tool-2026w46/0", None),
     ("POST", "/v1/ae/social/slot", {"id": "li-tool-2026w46"}),
     ("POST", "/v1/ae/social/uploads", _lister()),
@@ -496,6 +499,7 @@ ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("POST", "/v1/ae/social/rules", {"li_weekly_target": 4}),
     ("POST", "/v1/ae/social/tools", {"tools": []}),
     ("POST", "/v1/ae/social/drafts", {"drafts": [], "errors": []}),
+    ("POST", "/v1/ae/social/media", {"items": []}),
 ]
 
 
@@ -545,6 +549,44 @@ async def test_mark_posted_changes_the_score_and_reopen_undoes_it(
     assert missing.status_code == 404
 
 
+async def test_a_posted_posts_link_is_added_changed_and_removed_on_its_own(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    await _seed(client)
+    page = (await client.get("/v1/ae/social", headers=OWNER)).json()
+    slot_id = next(s["id"] for s in page["slots"] if s["platform"] == "linkedin")
+
+    async def send(status: int = 200, **more: Any) -> tuple[dict[str, Any], int]:
+        """Send it, then read the stored record and the week's count."""
+        body = {"id": slot_id} | more
+        got = await client.post("/v1/ae/social/posted", json=body, headers=OWNER)
+        assert got.status_code == status, got.text
+        after = (await client.get("/v1/ae/social", headers=OWNER)).json()
+        row = next(s for s in after["slots"] if s["id"] == slot_id)
+        return row["posted"], after["score"]["week_posted"]
+
+    # Not posted: a link save never marks it posted.
+    one, two = "https://example.com/1", "https://example.com/2"
+    assert await send(409, url=one, edit_link=True) == (None, 0)
+    assert await send(409, edit_link=True) == (None, 0)
+    first, count = await send(url=one)
+    assert first["url"] == one and count == 1
+    changed = {**first, "url": two}
+    assert await send(url=two, edit_link=True) == (changed, 1)
+    # The first Posted again (a retry, a second press), with its link or without: nothing changes.
+    assert await send(url=one) == (changed, 1)
+    assert await send() == (changed, 1)
+    assert await send(422, url="http://x", edit_link=True) == (changed, 1)
+    removed = {**first, "url": None}
+    assert await send(edit_link=True) == (removed, 1)
+    assert await send(url=one) == (removed, 1)
+    assert await send(url=two, edit_link=True) == (changed, 1)
+    assert await send(url=None, edit_link=True) == (removed, 1)
+    # Reopened elsewhere while the field was open here.
+    await client.post("/v1/ae/social/reopen", json={"id": slot_id}, headers=OWNER)
+    assert await send(409, url=one, edit_link=True) == (None, 0)
+
+
 async def test_draft_edit_skip_reschedule_expert_rules_and_tools(
     client: httpx.AsyncClient, admin: dict[str, str]
 ) -> None:
@@ -578,7 +620,7 @@ async def test_draft_edit_skip_reschedule_expert_rules_and_tools(
         json={"date": (today + timedelta(days=3)).isoformat()},
         headers=OWNER,
     )
-    assert made.status_code == 200 and made.json()["id"].startswith("li-expert-")
+    assert made.status_code == 200 and made.json()["id"].startswith("new-expert-")
     past = await client.post("/v1/ae/social/expert", json={"date": "2020-01-01"}, headers=OWNER)
     assert past.status_code == 422
     rules = await client.post(
@@ -732,6 +774,54 @@ async def test_a_draft_row_carries_a_revision_that_follows_the_whole_text(
         if not r["has_draft"]
     )
     assert "draft_rev" not in other
+
+
+async def test_an_edit_from_an_old_revision_is_refused_and_writes_nothing(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    # Two screens on one post (2026-12-21): the second save starts from a draft that moved on.
+    await _seed(client)
+    sid = "li-video-ae-aaaaaaaaaaa"
+
+    async def save(text: str, **extra: str) -> httpx.Response:
+        body = {"id": sid, "text": text, **extra}
+        return await client.post("/v1/ae/social/draft", json=body, headers=OWNER)
+
+    async def stored() -> dict[str, Any]:
+        return (await client.post("/v1/ae/social/slot", json={"id": sid}, headers=OWNER)).json()
+
+    assert (await save("Not mine", rev="00000000")).status_code == 409  # there is no draft yet
+    assert (await stored())["draft"] is None
+    first = await save("From the first screen", rev="")
+    assert first.status_code == 200, first.text
+    rev = first.json()["draft_rev"]
+    assert rev == (await stored())["draft_rev"]
+    late = await save("From the second screen", rev="")
+    assert late.status_code == 409
+    assert "changed elsewhere" in late.json()["error"]["message"]
+    assert (await stored())["draft"]["text"] == "From the first screen"
+    assert (await save("Next words", rev=rev)).status_code == 200
+    assert (await save("An older client")).status_code == 200  # no revision: always written
+    assert (await save("x", rev="not a rev")).status_code == 422
+
+
+async def test_a_late_write_is_refused_after_the_old_text_was_put_back(
+    client: httpx.AsyncClient, admin: dict[str, str]
+) -> None:
+    # The revision is of the save, not only of its words: the same text again is new (2026-12-21).
+    await _seed(client)
+    sid = "li-video-ae-aaaaaaaaaaa"
+
+    async def save(text: str, rev: str) -> httpx.Response:
+        body = {"id": sid, "text": text, "rev": rev}
+        return await client.post("/v1/ae/social/draft", json=body, headers=OWNER)
+
+    old = (await save("Old text", "")).json()["draft_rev"]
+    again = await save("Old text", old)  # an undo while the write below was on its way
+    assert again.status_code == 200 and again.json()["draft_rev"] != old
+    assert (await save("Late", old)).status_code == 409
+    body = (await client.post("/v1/ae/social/slot", json={"id": sid}, headers=OWNER)).json()
+    assert (body["draft"]["text"], body["draft_rev"]) == ("Old text", again.json()["draft_rev"])
 
 
 async def test_the_page_names_the_channels_from_the_env_and_falls_back(
@@ -913,6 +1003,36 @@ def _week16(state: social.State, kind: str | None = None) -> list[social.Slot]:
         ),
         key=lambda s: s.due,
     )
+
+
+def test_the_late_count_covers_every_open_past_post_even_when_the_list_is_cut() -> None:
+    state = social.State()
+
+    def add(sid: str, channel: str | None, hours: int, kind: str = "open") -> None:
+        state.slots[sid] = social.Slot(
+            id=sid,
+            kind="expert",
+            platform="linkedin",
+            channel=channel,
+            due=NOW + timedelta(hours=hours),
+            state="skipped" if kind == "skipped" else "planned",
+        )
+        if kind == "posted":
+            _post(state, sid, NOW)
+
+    for n in range(150):
+        add(f"ae{n}", "ae", -1 - n)
+    for n in range(100):
+        add(f"hc{n}", "hc", -1 - n)
+    add("none", None, -1)
+    add("posted", "ae", -1, "posted")
+    add("skipped", "hc", -1, "skipped")
+    add("future", "ae", 1)
+    add("now", "hc", 0)
+    page = social.view(state, NOW)
+    assert page["late"] == {"total": 251, "ae": 150, "hc": 100}
+    assert page["truncated"] is True and len(page["slots"]) < page["late"]["total"]
+    assert len(json.dumps(page, ensure_ascii=False)) < social.RESPONSE_CAP
 
 
 def _weekday(state: social.State, slot: social.Slot) -> int:
@@ -1245,7 +1365,7 @@ def test_an_overdue_open_post_older_than_last_monday_stays_in_the_view() -> None
     assert page["truncated"] is False
     # Closed posts that old stay out; only open ones are carried back.
     social.mark_posted(planned, "li-video-ae-aaaaaaaaaaa", None, NOW)
-    social.skip(planned, "yc-video-ae-aaaaaaaaaaa")
+    social.skip(planned, "yc-video-ae-aaaaaaaaaaa", NOW)
     ids = {row["id"] for row in social.view(planned, NOW)["slots"]}
     assert not ids & {"li-video-ae-aaaaaaaaaaa", "yc-video-ae-aaaaaaaaaaa"}
 
@@ -1842,3 +1962,370 @@ async def test_a_missing_channel_an_empty_read_or_a_future_read_is_never_fresh(
     assert future.unknown and not future.scopes[0].ok
     # And a vanished item is then never counted as done: its scope is not clean.
     assert "social:all" not in {s.id for s in future.scopes if s.ok}
+
+
+# ── no repeats: a replaced video's post skips itself (2026-12-29) ─────────────
+
+OLD_VID, NEW_VID = "xxxxxxxxxxx", "yyyyyyyyyyy"
+OLD = f"li-short-ae-{OLD_VID}"
+NEW = f"li-short-ae-{NEW_VID}"
+MOVED = NOW + timedelta(days=2)
+
+
+def _twice(state: social.State, now: datetime = NOW) -> social.State:
+    once = social.plan(state, now)
+    assert social.plan(once, now) == once
+    return once
+
+
+def _reading(
+    state: social.State,
+    *items: dict[str, Any],
+    hidden: tuple[str, ...] = (),
+    ok: bool = True,
+    now: datetime = NOW,
+) -> social.State:
+    body = _lister(ae=list(items), read_at=now)
+    body["channels"]["ae"] |= {"hidden": list(hidden), "ok": ok}
+    social.apply_uploads(state, social.UploadsPost.model_validate(body))
+    return state
+
+
+def _old(when: datetime = NOW - timedelta(days=1)) -> dict[str, Any]:
+    return _item(OLD_VID, "short", when, "The clip")
+
+
+def _new() -> dict[str, Any]:
+    return _item(NEW_VID, "short", NOW - timedelta(days=1), "The clip again")
+
+
+def _drafted_and_moved(**rules: Any) -> social.State:
+    """The old upload's post, drafted and rescheduled by the owner."""
+    state = _twice(_reading(_state(**rules), _old()))
+    state.drafts[OLD] = social.Draft(text="the old draft", by="auto", at=NOW)
+    social.reschedule(state, OLD, MOVED, NOW)
+    return _twice(state)
+
+
+def _auto_skipped(**rules: Any) -> social.State:
+    state = _twice(_reading(_drafted_and_moved(**rules), _new(), hidden=(OLD_VID,)))
+    assert (state.slots[OLD].state, state.slots[OLD].auto_skipped) == ("skipped", True)
+    return state
+
+
+def test_a_replaced_videos_post_skips_itself_and_keeps_its_text() -> None:
+    state = _auto_skipped()
+    assert state.drafts[OLD].text == "the old draft"
+    assert state.slots[NEW].state == "planned"
+
+
+def _not_ok_reading(state: social.State) -> None:
+    _reading(state, _new(), hidden=(OLD_VID,), ok=False)
+
+
+def _stored_list_of_a_channel_that_fails(state: social.State) -> None:
+    reading = state.uploads["ae"]
+    reading.items, reading.hidden, reading.ok = [], [OLD_VID], False
+
+
+def _rule_off(state: social.State) -> None:
+    social.apply_rules(state, social.RulesPatch(short_li=False))
+    _reading(state, _old(), _new())
+
+
+def _gone(change: Any) -> Any:
+    """The video is on the hidden list, but *change* protects the post."""
+
+    def apply(state: social.State) -> None:
+        change(state)
+        _reading(state, _new(), hidden=(OLD_VID,))
+
+    return apply
+
+
+KEPT: dict[str, Any] = {
+    "absent and not hidden": lambda s: _reading(s, _new()),
+    "public over 60 days ago": lambda s: _reading(s, _old(NOW - timedelta(days=90)), _new()),
+    "reading not ok": _not_ok_reading,
+    "stored list, failed channel": _stored_list_of_a_channel_that_fails,
+    "empty items": lambda s: _reading(s),
+    "rule switched off": _rule_off,
+    "active request": _gone(
+        lambda s: s.draft_requests.update({OLD: social.DraftRequest(requested_at=NOW, topic="t")})
+    ),
+    "active check": _gone(lambda s: s.checks.update({OLD: social.CheckRequest(requested_at=NOW)})),
+    "manual": _gone(lambda s: setattr(s.slots[OLD], "manual", True)),
+    "keep open": _gone(lambda s: setattr(s.slots[OLD], "keep_open", True)),
+    "posted": _gone(lambda s: _post(s, OLD, NOW)),
+}
+
+
+@pytest.mark.parametrize("case", KEPT)
+def test_nothing_else_counts_as_gone(case: str) -> None:
+    state = _drafted_and_moved()
+    KEPT[case](state)
+    state = _twice(state)
+    slot = state.slots[OLD]
+    assert slot.state == ("posted" if case == "posted" else "planned")
+    assert not slot.auto_skipped
+
+
+def test_a_failed_reading_leaves_the_stored_hidden_list() -> None:
+    state = _reading(_state(), _old(), hidden=(NEW_VID,))
+    _reading(state, hidden=(OLD_VID,), ok=False)
+    assert state.uploads["ae"].hidden == [NEW_VID]
+
+
+def test_a_video_that_comes_back_brings_its_post_back_and_never_before_it() -> None:
+    public = NOW + timedelta(days=9)
+    state = _twice(_reading(_auto_skipped(), _old(public), _new()))
+    slot = state.slots[OLD]
+    assert (slot.state, slot.auto_skipped) == ("planned", False)
+    assert slot.due >= public
+    assert state.drafts[OLD].text == "the old draft"
+
+
+def test_a_reopened_auto_skipped_post_stays_open() -> None:
+    state = _auto_skipped()
+    social.reopen(state, OLD)
+    state = _twice(_twice(state))
+    slot = state.slots[OLD]
+    assert (slot.state, slot.auto_skipped, slot.keep_open) == ("planned", False, True)
+
+
+@pytest.mark.parametrize("closed", ["skipped", "posted"])
+def test_reopening_a_closed_post_of_a_hidden_video_keeps_it_open(closed: str) -> None:
+    state = _drafted_and_moved()
+    if closed == "posted":
+        social.mark_posted(state, OLD, None, NOW)
+    else:
+        social.skip(state, OLD, NOW)
+    state = _twice(_reading(state, _new(), hidden=(OLD_VID,)))
+    social.reopen(state, OLD)
+    state = _twice(state)
+    assert (state.slots[OLD].state, state.slots[OLD].keep_open) == ("planned", True)
+
+
+def test_a_reading_that_arrives_late_changes_nothing() -> None:
+    state = _reading(_drafted_and_moved(), _old(), _new())
+    _reading(state, _new(), hidden=(OLD_VID,), now=NOW - timedelta(days=1))
+    assert state.uploads["ae"].hidden == []
+    assert state.uploads["ae"].read_at == NOW
+    _reading(state, ok=False, now=NOW - timedelta(days=2))  # nor does a late failed one
+    assert (state.uploads["ae"].ok, state.uploads["ae"].read_at) == (True, NOW)
+    assert _twice(state).slots[OLD].state == "planned"
+    _reading(state, _new(), hidden=(OLD_VID,))  # an equal time is taken
+    assert state.uploads["ae"].hidden == [OLD_VID]
+
+
+def test_an_old_hidden_list_skips_nothing_once_the_check_ends() -> None:
+    state = _drafted_and_moved()
+    state.checks[OLD] = social.CheckRequest(requested_at=NOW)
+    state = _twice(_reading(state, _new(), hidden=(OLD_VID,)))
+    del state.checks[OLD]
+    later = NOW + timedelta(hours=social.STALE_HOURS, minutes=1)
+    assert _twice(state, later).slots[OLD].state == "planned"
+    assert _twice(state).slots[OLD].auto_skipped
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_post_that_came_back_follows_its_video_when_postponed(moved: bool) -> None:
+    state = _twice(_reading(_auto_skipped(), _old(), _new()))
+    state.slots[OLD].rescheduled = moved
+    public = NOW + timedelta(days=9)
+    state = _twice(_reading(state, _old(public), _new()))
+    assert (state.slots[OLD].state, state.slots[OLD].due) == ("planned", public)
+    later = public + timedelta(days=1)
+    social.reschedule(state, OLD, later, NOW)
+    assert _twice(state).slots[OLD].due == later
+    with pytest.raises(social.SocialError, match="not public by then"):
+        social.reschedule(state, OLD, public - timedelta(hours=1), NOW)
+    assert state.slots[OLD].due == later
+
+
+def test_a_livestreams_post_comes_back_on_the_day_before_it() -> None:
+    sid = f"li-live-ae-{OLD_VID}"
+    live = _item(OLD_VID, "live", NOW + timedelta(days=2))
+    state = _twice(_reading(_state(), live))
+    state.drafts[sid] = social.Draft(text="soon", by="auto", at=NOW)
+    state = _twice(_reading(state, hidden=(OLD_VID,)))
+    assert state.slots[sid].auto_skipped
+    public = NOW + timedelta(days=9)
+    state = _twice(_reading(state, _item(OLD_VID, "live", public)))
+    due = state.slots[sid].due
+    assert timedelta(0) < public - due <= timedelta(days=2)
+
+
+def test_the_owners_own_skip_never_comes_back_by_itself() -> None:
+    state = _auto_skipped()
+    social.skip(state, OLD, NOW)
+    state = _twice(_reading(_twice(state), _old(), _new()))
+    assert state.slots[OLD].state == "skipped"
+
+
+def test_marking_an_auto_skipped_post_posted_clears_the_mark() -> None:
+    state = _auto_skipped()
+    social.mark_posted(state, OLD, None, NOW)
+    state = _twice(_reading(_twice(state), _old(), _new()))
+    assert (state.slots[OLD].state, state.slots[OLD].auto_skipped) == ("posted", False)
+
+
+def test_the_week_gets_its_filler_back_when_a_post_skips_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(social.TOOLS_ENV, "[]")
+
+    def fillers(state: social.State) -> list[str]:
+        return [sid for sid in state.slots if sid.startswith("li-expert-2026w46-")]
+
+    state = _drafted_and_moved(li_weekly_target=1, expert_per_week=0)
+    assert fillers(state) == []
+    state = _twice(_reading(state, hidden=(OLD_VID,)))
+    assert state.slots[OLD].auto_skipped
+    assert len(fillers(state)) == 1
+
+
+def test_an_old_auto_skipped_post_is_still_in_the_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(social.TOOLS_ENV, "[]")
+    later = NOW + timedelta(days=30)
+    state = _twice(_auto_skipped(li_weekly_target=0, expert_per_week=0), later)
+    assert OLD in [row["id"] for row in social.view(state, later)["slots"]]
+
+
+def test_old_state_files_and_lister_bodies_load_without_the_new_fields() -> None:
+    state = _drafted_and_moved()
+    old = state.model_dump(mode="json")
+    for slot in old["slots"].values():
+        del slot["auto_skipped"], slot["keep_open"]
+    for reading in old["uploads"].values():
+        del reading["hidden"]
+    assert social.State.model_validate(old) == state
+    body = social_relay.build_body(_lister(ae=[_old()]))
+    assert body.channels["ae"].hidden == []
+
+
+def test_the_relay_carries_hidden_and_refuses_a_bad_list() -> None:
+    data = _lister()
+    data["channels"]["ae"]["hidden"] = [OLD_VID]
+    sent = social_relay.build_body(data).model_dump(mode="json")
+    assert sent["channels"]["ae"]["hidden"] == [OLD_VID]
+    for bad in (["short"], [OLD_VID] * 201):
+        data["channels"]["ae"]["hidden"] = bad
+        with pytest.raises(social_relay.RelayError):
+            social_relay.build_body(data)
+
+
+def _written(book: social.State, sid: str, due: datetime, text: str = "text", **slot: Any) -> None:
+    fields: dict[str, Any] = {"kind": "expert", "platform": "linkedin", **slot}
+    book.slots[sid] = social.Slot(id=sid, due=due, **fields)
+    if text:
+        book.drafts[sid] = social.Draft(text=text, topic=f"topic {sid}", by="auto", at=NOW)
+
+
+def test_recent_posts_lists_what_is_out_or_written_and_nothing_else() -> None:
+    state = social.State()
+    _written(state, "planned", NOW + timedelta(days=50), "a" * 700)
+    _written(state, "posted-29", NOW - timedelta(days=40), "")
+    _post(state, "posted-29", NOW - timedelta(days=29))
+    _written(state, "posted-31", NOW)
+    _post(state, "posted-31", NOW - timedelta(days=31))
+    _written(state, "unwritten", NOW, "")
+    _written(state, "skipped", NOW, state="skipped")
+    _written(state, "auto-skipped", NOW, state="skipped", auto_skipped=True)
+    _written(state, "community", NOW, platform="yt_community")
+    posts = social.recent_posts(state, NOW)["posts"]
+    assert [p["id"] for p in posts] == ["posted-29", "planned"]
+    assert posts[1] == {
+        "id": "planned",
+        "kind": "expert",
+        "state": "planned",
+        "due": (NOW + timedelta(days=50)).isoformat().replace("+00:00", "Z"),
+        "title": "topic planned",
+        "text": "a" * 600,
+    }
+
+
+def test_recent_posts_lists_a_planned_upload_post_with_no_text_by_its_title() -> None:
+    # 2026-12-30: an expert draft covered the feature a Short was about two weeks later, because
+    # the Short's post had no text yet and so was not on the list.
+    soon = NOW + timedelta(days=9)
+    state = _twice(
+        _reading(
+            _state(video_community=True),
+            _item(NEW_VID, "short", soon, "What each bookmark sets"),
+            _item("longlonglon", "long", soon + timedelta(days=1), "The full video"),
+            _item("liveliveliv", "live", soon + timedelta(days=5), "The stream"),
+            _item("untitledvid", "short", soon, " "),
+        )
+    )
+    _written(state, "own", NOW, "", kind="own", channel="ae")
+    # A tool whose id is also a video's: its post is not about that video.
+    _written(state, "tool", NOW, "", kind="tool", channel="ae", anchor=NEW_VID)
+    assert not state.drafts and {s.kind for s in state.slots.values()} >= {"tool", "expert"}
+    assert any(s.platform == "yt_community" for s in state.slots.values())
+    posts = social.recent_posts(state, NOW)["posts"]
+    # No tool, expert or own post: it has no subject before it has text. No community post either.
+    assert {(p["kind"], p["title"], p["text"]) for p in posts} == {
+        ("short", "What each bookmark sets", ""),
+        ("video", "The full video", ""),
+        ("live", "The stream", ""),
+    }
+    assert len(posts) == 3
+    short = next(p["id"] for p in posts if p["kind"] == "short")
+    state.slots[short].due = NOW - timedelta(days=31)  # left open; it most likely never goes out
+    assert short not in {p["id"] for p in social.recent_posts(state, NOW)["posts"]}
+    state.slots[short].due = soon
+    state.slots[short].state = "skipped"
+    assert short not in {p["id"] for p in social.recent_posts(state, NOW)["posts"]}
+
+
+def test_recent_posts_never_gives_a_written_posts_place_to_a_title() -> None:
+    state = _twice(_reading(_state(), _item(NEW_VID, "short", NOW, "The clip")))
+    for n in range(39):
+        _written(state, f"post-{n:02}", NOW + timedelta(days=20, hours=n))
+    ids = [p["id"] for p in social.recent_posts(state, NOW)["posts"]]
+    assert len(ids) == 40 and ids[-1] == f"li-short-ae-{NEW_VID}"  # nearer in time, still last
+    _written(state, "post-39", NOW + timedelta(days=30))
+    ids = [p["id"] for p in social.recent_posts(state, NOW)["posts"]]
+    assert len(ids) == 40 and ids[-1] == "post-39"
+
+
+def test_recent_posts_keeps_the_40_nearest_and_stays_under_the_cap() -> None:
+    state = social.State()
+    for n in range(45):
+        _written(state, f"post-{n:02}", NOW + timedelta(hours=45 - n))
+    ids = [p["id"] for p in social.recent_posts(state, NOW)["posts"]]
+    assert len(ids) == 40 and ids[0] == "post-44" and "post-04" not in ids
+    for draft in state.drafts.values():
+        draft.text = '"' * 700
+    answer = social.recent_posts(state, NOW)
+    assert 0 < len(answer["posts"]) < 40
+    assert len(json.dumps(answer, ensure_ascii=False)) <= social.RESPONSE_CAP
+
+
+async def test_recent_posts_is_served_and_refused_like_the_week(
+    client: httpx.AsyncClient, admin: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = await client.get("/v1/ae/social/recent-posts", headers=OWNER)
+    assert got.status_code == 200 and got.json() == {"posts": []}
+    monkeypatch.delenv("AE_PRIVATE_CARDS")
+    week = await client.get("/v1/ae/social/week", headers=OWNER)
+    off = await client.get("/v1/ae/social/recent-posts", headers=OWNER)
+    assert (off.status_code, off.json()) == (week.status_code, week.json())
+
+
+async def test_the_relay_recent_posts_command_prints_the_list() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"posts": []})
+
+    settings = omni.Settings(server_url="https://omni.test", token="t")
+    out = io.StringIO()
+    code = await social_relay.run_recent_posts(
+        settings, transport=httpx.MockTransport(handler), out=out
+    )
+    assert code == 0, out.getvalue()
+    assert seen == ["/v1/ae/social/recent-posts"]
+    assert json.loads(out.getvalue()) == {"posts": []}

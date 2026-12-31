@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 18:58:47 -0800
+Subject: [PATCH] [ae-patch] Question card reply takes pasted files and sends
+ them with the answer
+
+Ctrl+V of files into a waiting card's reply box (the one-line input and a run
+card's textarea) attaches them as the chat composer's chips, with its rejection
+row. An answer with files goes as the chat's line with its card marker, the way
+an over-long answer does, because the card answer route takes text only; files
+with no words send "see the attached file(s)". A choice tile or Done sends the
+pasted files too. The section keeps each card's files beside its typed reply, so
+they survive a card switch and hold a card answered elsewhere until Dismiss.
+---
+ .../aeProgress/AeQuestionCards.test.tsx       | 126 +++++++++++++++++-
+ .../components/aeProgress/AeQuestionCards.tsx |  59 +++++++-
+ web/src/hooks/useComposerAttachments.test.tsx |  23 ++++
+ web/src/hooks/useComposerAttachments.ts       |  16 ++-
+ web/src/lib/aeWaitingInbox.ts                 |  52 +++++---
+ web/src/store/chatStore.test.ts               |  30 +++++
+ web/src/store/chatStore.ts                    |  10 +-
+ 7 files changed, 286 insertions(+), 30 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 81da86a51a37bb3934101208910f67f13bd5ea09..e5e1517e166954eb2ea467deebd50cc16d7b09e7 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -25,18 +25,25 @@ vi.mock("@/store/chatStore", async () => {
+     text: string;
+     requiresRetry?: boolean;
+     aeAction?: unknown;
++    files?: File[];
+   }
+   let seq = 0;
+   const useChatStore = create<{
+     queuedMessages: Queued[];
+-    enqueueFor: (conversationId: string, text: string, aeAction?: unknown) => void;
++    enqueueFor: (conversationId: string, text: string, aeAction?: unknown, files?: File[]) => void;
+   }>()((set) => ({
+     queuedMessages: [],
+-    enqueueFor: (conversationId, text, aeAction) =>
++    enqueueFor: (conversationId, text, aeAction, files) =>
+       set((st) => ({
+         queuedMessages: [
+           ...st.queuedMessages,
+-          { queueId: `q_${++seq}`, conversationId, text, ...(aeAction ? { aeAction } : {}) },
++          {
++            queueId: `q_${++seq}`,
++            conversationId,
++            text,
++            ...(aeAction ? { aeAction } : {}),
++            ...(files && files.length > 0 ? { files } : {}),
++          },
+         ],
+       })),
+   }));
+@@ -104,6 +111,18 @@ const texts = () => queue().map((m) => m.text);
+ const LINE = (answer: string, id = "card_budget", q = item({}).text) =>
+   `Answer to your question "${q}": ${answer} [card ${id}]`;
+ 
++const png = (name = "shot.png") => new File([new Uint8Array(10)], name, { type: "image/png" });
++/** A Ctrl+V into *field*: file items for *files*, a text item for *text*; true when not claimed. */
++function paste(field: HTMLElement, { files = [], text }: { files?: File[]; text?: string }) {
++  const items = [
++    ...(text === undefined ? [] : [{ kind: "string", type: "text/plain", getAsFile: () => null }]),
++    ...files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
++  ];
++  const getData = (type: string) => (type === "text/plain" ? (text ?? "") : "");
++  return fireEvent.paste(field, { clipboardData: { items, getData } });
++}
++const chips = () => screen.queryAllByRole("button", { name: /^Remove / });
++
+ beforeEach(() => {
+   useChatStore.setState({ queuedMessages: [] });
+   aeResetActionsInFlight();
+@@ -855,4 +874,105 @@ describe("AeQuestionCards round 3", () => {
+     expect(tile.className).toContain("rounded-lg");
+     expect(tile.className).toContain("bg-primary");
+   });
++
++  describe("files pasted into the reply", () => {
++    it("shows a pasted picture as a chip and sends it with the typed line, never to the answer route", async () => {
++      renderCards([item({})]);
++      const reply = screen.getByTestId("ae-q-reply");
++      const shot = png();
++      expect(paste(reply, { files: [shot] })).toBe(false);
++      expect(chips().map((chip) => chip.getAttribute("aria-label"))).toEqual(["Remove shot.png"]);
++      fireEvent.change(reply, { target: { value: "Keep $5, see the chart" } });
++      fireEvent.keyDown(reply, { key: "Enter" });
++      await act(async () => {});
++      expect(posts()).toEqual([]);
++      expect(queue()).toHaveLength(1);
++      expect(queue()[0]).toMatchObject({
++        conversationId: SID,
++        text: LINE("Keep $5, see the chart"),
++        files: [shot],
++        aeAction: { kind: "answer", itemId: "card_budget", sessionId: SID, lineOnly: true },
++      });
++      expect(chips()).toEqual([]);
++      expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered, in your queue (1st)");
++    });
++
++    it("sends files with no words as the attached-files answer", async () => {
++      renderCards([item({})]);
++      const reply = screen.getByTestId("ae-q-reply");
++      const shot = png();
++      paste(reply, { files: [shot] });
++      fireEvent.keyDown(reply, { key: "Enter" });
++      await act(async () => {});
++      expect(posts()).toEqual([]);
++      expect(texts()).toEqual([LINE("see the attached file(s)")]);
++      expect(queue()[0].files).toEqual([shot]);
++    });
++
++    it("leaves a text paste to the box", () => {
++      renderCards([item({})]);
++      expect(paste(screen.getByTestId("ae-q-reply"), { text: "plain words" })).toBe(true);
++      expect(chips()).toEqual([]);
++    });
++
++    it("names a file too large to attach and keeps it off the card", () => {
++      renderCards([item({})]);
++      const big = new File(["x"], "huge.txt", { type: "text/plain" });
++      Object.defineProperty(big, "size", { value: 10 * 1024 * 1024 * 1024 });
++      paste(screen.getByTestId("ae-q-reply"), { files: [big] });
++      expect(screen.getByTestId("ae-q-attach-error").textContent).toContain(
++        '"huge.txt" is too large',
++      );
++      expect(chips()).toEqual([]);
++    });
++
++    it("keeps a card's files while another card is open", () => {
++      renderCards([item({}), OWNERS]);
++      paste(screen.getByTestId("ae-q-reply"), { files: [png()] });
++      fireEvent.click(screen.getByTestId("ae-q-answer"));
++      expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++      expect(chips()).toEqual([]);
++      fireEvent.click(screen.getByTestId("ae-q-answer"));
++      expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++      expect(chips()).toHaveLength(1);
++    });
++
++    it("holds a card answered elsewhere under pasted files alone until Dismiss", () => {
++      const view = renderCards([item({}), TASK]);
++      paste(screen.getByTestId("ae-q-reply"), { files: [png()] });
++      view.rerender([TASK]);
++      expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++      expect(screen.getByTestId("ae-q-note").textContent).toBe("Answered elsewhere");
++      fireEvent.click(screen.getByTestId("ae-q-dismiss"));
++      expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++      expect(chips()).toEqual([]);
++    });
++
++    it("sends a choice tile and the pasted files together", async () => {
++      renderCards([item({})]);
++      const shot = png();
++      paste(screen.getByTestId("ae-q-reply"), { files: [shot] });
++      fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
++      await act(async () => {});
++      expect(posts()).toEqual([]);
++      expect(texts()).toEqual([LINE("$20 a month")]);
++      expect(queue()[0].files).toEqual([shot]);
++    });
++
++    it("takes a paste in a run card's box, and Send goes with files alone", async () => {
++      renderCards([item({ id: "card_run", kind: "run", choices: [], more: "Open the report" })]);
++      const send = screen.getByTestId("ae-q-send");
++      expect((send as HTMLButtonElement).disabled).toBe(true);
++      const results = png("results.png");
++      paste(screen.getByTestId("ae-q-reply"), { files: [results] });
++      expect((send as HTMLButtonElement).disabled).toBe(false);
++      fireEvent.click(send);
++      await act(async () => {});
++      expect(posts()).toEqual([]);
++      expect(queue()[0]).toMatchObject({
++        text: LINE("see the attached file(s)", "card_run"),
++        files: [results],
++      });
++    });
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 1a2c0ae9290670954f9c140a44a7cbf74da7ad08..fbb555d21a5b2492d524a4d41df0399fd158e491 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -60,6 +60,9 @@ import { AeLookApprove } from "@/components/aeProgress/AeLookApprove";
+ import { aeLookBinding } from "@/lib/aeLookApprove";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
++import { useComposerAttachments } from "@/hooks/useComposerAttachments";
++import { ComposerAttachments } from "@/components/ComposerAttachments";
++import { ComposerFeedbackRow } from "@/components/composer/ChatComposer";
+ 
+ const AMBER_TEXT = "text-amber-700 dark:text-[#e8a23a]";
+ const CAPTION = "text-[11px] font-normal tracking-[0.08em] text-muted-foreground uppercase";
+@@ -176,6 +179,8 @@ function Section({
+   const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
+   // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
++  // Files pasted into a card's reply by card id, kept across card switches like the drafts.
++  const [attached, setAttached] = useState<Record<string, File[]>>({});
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+   const lastShown = useRef<AeWaitingItem | null>(null);
+   // The card opened from a row's Answer: its reply field takes the focus.
+@@ -187,11 +192,11 @@ function Section({
+   const steps = allSteps.filter((step) => !items.some((item) => item.id === step.id));
+   const live = all.find((c) => c.id === selected) ?? null;
+   const stale = lastShown.current;
+-  const gone =
+-    !live && selected !== null && stale?.id === selected && Boolean(drafts[selected]?.trim());
++  const replyHeld = (id: string) => Boolean(drafts[id]?.trim() || attached[id]?.length);
++  const gone = !live && selected !== null && stale?.id === selected && replyHeld(selected);
+   const full = live ?? (gone ? stale : (items[0] ?? null));
+   const rest = all.filter((item) => item.id !== full?.id);
+-  const holding = Boolean(full && (gone || drafts[full.id]?.trim()));
++  const holding = Boolean(full && (gone || replyHeld(full.id)));
+   useEffect(() => {
+     if (live) lastShown.current = live;
+     // Pin the card the section moved to, so the next poll keeps it.
+@@ -229,8 +234,16 @@ function Section({
+       const { [id]: _dropped, ...others } = was;
+       return others;
+     });
++  const setFiles = (id: string, files: File[]) =>
++    setAttached((was) => {
++      if (files.length > 0) return was[id] === files ? was : { ...was, [id]: files };
++      if (!(id in was)) return was;
++      const { [id]: _dropped, ...others } = was;
++      return others;
++    });
+   const dismiss = (id: string) => {
+     setDraft(id, "");
++    setFiles(id, []);
+     lastShown.current = null;
+     setSelected(items[0]?.id ?? null);
+   };
+@@ -259,6 +272,8 @@ function Section({
+         focus={focusId === full.id}
+         reply={drafts[full.id] ?? ""}
+         onReply={(text) => setDraft(full.id, text)}
++        attached={attached[full.id]}
++        onAttached={(files) => setFiles(full.id, files)}
+         onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
+         from={childName(full, sessionId)}
+@@ -303,6 +318,8 @@ export function QuestionCard({
+   focus = false,
+   reply,
+   onReply,
++  attached,
++  onAttached,
+   onDismiss,
+   onJump,
+   from = null,
+@@ -316,6 +333,10 @@ export function QuestionCard({
+   focus?: boolean;
+   reply: string;
+   onReply: (text: string) => void;
++  /** Files pasted into the reply, sent with the answer; the card starts from these. */
++  attached?: File[];
++  /** Every change to the pasted files, so the owner keeps them across card switches. */
++  onAttached?: (files: File[]) => void;
+   /** Drop a gone card and its typed reply. */
+   onDismiss: () => void;
+   onJump: () => void;
+@@ -332,6 +353,13 @@ export function QuestionCard({
+   const lookBinding = item.kind === "look" ? aeLookBinding(item.merge_pr) : null;
+   // The full-size viewer: a choice's picture (with Pick) or one of the plain pictures.
+   const [viewer, setViewer] = useState<{ index: number; pick: boolean } | null>(null);
++  // Ctrl+V of files into the reply attaches them, as the chat composer does.
++  const attachments = useComposerAttachments({ initialFiles: attached });
++  const onAttachedRef = useRef(onAttached);
++  onAttachedRef.current = onAttached;
++  useEffect(() => {
++    onAttachedRef.current?.(attachments.files);
++  }, [attachments.files]);
+   useEffect(() => {
+     if (focus) replyRef.current?.focus();
+   }, [focus]);
+@@ -348,11 +376,14 @@ export function QuestionCard({
+   }, [done]);
+   const send = (text: string) => {
+     const clean = text.trim();
+-    if (!clean || gone || done || queuedRef.current) return;
++    const files = attachments.files;
++    if ((!clean && files.length === 0) || gone || done || queuedRef.current) return;
+     try {
+-      aeAnswerItem(item, clean);
++      aeAnswerItem(item, clean, undefined, files);
+       queuedRef.current = true;
+       onReply("");
++      // Cleared only once queued: a throw above keeps the files for another try.
++      attachments.clear();
+     } catch (error) {
+       showToast(error instanceof Error ? error.message : "Could not queue the answer; try again.");
+     }
+@@ -476,6 +507,7 @@ export function QuestionCard({
+     readOnly: gone,
+     "aria-label": `Answer: ${item.text}`,
+     onChange: (event: { target: { value: string } }) => onReply(event.target.value),
++    onPaste: busy ? undefined : attachments.onPaste,
+     "data-testid": "ae-q-reply",
+   };
+   const tail = (
+@@ -695,7 +727,7 @@ export function QuestionCard({
+               <button
+                 type="button"
+                 className={cn(AE_BTN, PRIMARY)}
+-                disabled={busy || !reply.trim()}
++                disabled={busy || (!reply.trim() && attachments.files.length === 0)}
+                 onClick={() => send(reply)}
+                 data-testid="ae-q-send"
+               >
+@@ -726,6 +758,21 @@ export function QuestionCard({
+             <span className="flex shrink-0 items-center justify-end gap-2">{tail}</span>
+           </div>
+         )}
++        <ComposerAttachments
++          files={attachments.files}
++          onRemove={attachments.removeFile}
++          className="mt-1.5 px-0 pb-0"
++        />
++        {attachments.attachmentError !== null && (
++          <ComposerFeedbackRow
++            tone="error"
++            role="alert"
++            className="mx-0 mt-1 pb-0 text-[12.5px]"
++            data-testid="ae-q-attach-error"
++          >
++            {attachments.attachmentError}
++          </ComposerFeedbackRow>
++        )}
+         {prompt && <div className="mt-1 flex items-center justify-end gap-2">{tail}</div>}
+       </div>
+       {busy && (
+diff --git a/web/src/hooks/useComposerAttachments.test.tsx b/web/src/hooks/useComposerAttachments.test.tsx
+index 3da9b308a55da5e9a44f4f15fba242477933ed3a..8e455b57ad1d9f27e849c00bdb8357f353ca8639 100644
+--- a/web/src/hooks/useComposerAttachments.test.tsx
++++ b/web/src/hooks/useComposerAttachments.test.tsx
+@@ -204,6 +204,29 @@ describe("useComposerAttachments", () => {
+     expect(field.value).toBe("thread: ok\na: b");
+   });
+ 
++  it("onPaste works on a one-line input: files attach, a note range-inserts", () => {
++    Object.defineProperty(document, "execCommand", {
++      configurable: true,
++      value: () => false,
++    });
++    const { result } = renderHook(() => useComposerAttachments());
++    const field = document.createElement("input");
++    field.type = "text";
++    const withFile = pasteEvent({ files: [pngFile()] });
++    const asInput = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
++      (event as unknown as { currentTarget: HTMLInputElement }).currentTarget = field;
++      return event as unknown as React.ClipboardEvent<HTMLInputElement>;
++    };
++
++    act(() => result.current.onPaste(asInput(withFile.event)));
++    expect(withFile.preventDefault).toHaveBeenCalledTimes(1);
++    expect(result.current.files.map((f) => f.name)).toEqual(["shot.png"]);
++
++    act(() => result.current.onPaste(asInput(pasteEvent({ text: "thread:%20ok%0Aa:%20b" }).event)));
++    // An input drops the newline the way a typed one would; the decoded words land.
++    expect(field.value).toContain("thread: ok");
++  });
++
+   it("onPaste ignores non-file kinds and null file payloads", () => {
+     const { result } = renderHook(() => useComposerAttachments());
+     const { event, preventDefault } = pasteEvent({ text: "hi", nullFile: true });
+diff --git a/web/src/hooks/useComposerAttachments.ts b/web/src/hooks/useComposerAttachments.ts
+index 7a1f29b7d5f3e1b5ab76e5d6bad7c3582bae82d6..c3a69b0c270b6fcc67700bf547146b4b2b27c2f2 100644
+--- a/web/src/hooks/useComposerAttachments.ts
++++ b/web/src/hooks/useComposerAttachments.ts
+@@ -38,9 +38,10 @@ export interface ComposerAttachmentsApi {
+   /**
+    * Attach file-kind clipboard items instead of letting them insert as
+    * text. The event is claimed only when a usable file was present, so a
+-   * plain-text paste keeps its native behavior.
++   * plain-text paste keeps its native behavior. Works on a textarea or a
++   * one-line text input.
+    */
+-  onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
++  onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement | HTMLInputElement>) => void;
+   clearError: () => void;
+   clear: () => void;
+ }
+@@ -92,7 +93,7 @@ export function useComposerAttachments({
+   }, []);
+ 
+   const onPaste = useCallback(
+-    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
++    (e: React.ClipboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
+       const items = e.clipboardData?.items;
+       if (!items) return;
+       const pasted: File[] = [];
+@@ -121,7 +122,14 @@ export function useComposerAttachments({
+         }
+         if (!inserted) {
+           const field = e.currentTarget;
+-          field.setRangeText(repaired, field.selectionStart, field.selectionEnd, "end");
++          // A text input's selection reads null only for types without one; then append.
++          const end = field.value.length;
++          field.setRangeText(
++            repaired,
++            field.selectionStart ?? end,
++            field.selectionEnd ?? end,
++            "end",
++          );
+           field.dispatchEvent(new Event("input", { bubbles: true }));
+         }
+         return;
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index c141d6647f48d439294af118a29c135940420b1f..78c1cc171a58636bf77636c48264efc6700b0b75 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -192,11 +192,22 @@ export function aeInboxTitle(count: number, chats: number): string {
+ 
+ // ── what the user does to a row or a card ──────────────────────────────
+ 
+-/** Queue a line into a chat, behind what already waits there; *action* posts once it sends. */
+-export function aeDeliver(sessionId: string, line: string, action?: AeQueuedAction): void {
+-  useChatStore.getState().enqueueFor(sessionId, line, action);
++/**
++ * Queue a line into a chat, behind what already waits there; *action* posts once it sends, and
++ * *files* upload with the line.
++ */
++export function aeDeliver(
++  sessionId: string,
++  line: string,
++  action?: AeQueuedAction,
++  files?: File[],
++): void {
++  useChatStore.getState().enqueueFor(sessionId, line, action, files);
+ }
+ 
++/** The words an answer carries when its files say it all. */
++export const AE_FILES_ONLY_ANSWER = "see the attached file(s)";
++
+ /** A refused act: the item is open again, and the toast says why. */
+ function refused(error: unknown) {
+   showToast(
+@@ -206,19 +217,23 @@ function refused(error: unknown) {
+ 
+ /**
+  * Answer a card or mark a step done: the server records it at once and sends it with the chat's
+- * other queued acts when the chat is free. A step's pasted results, and an answer too long for
+- * the route, go as the chat's line; the list shows the item queued until that line sends.
++ * other queued acts when the chat is free. A step's pasted results, an answer too long for the
++ * route, and an answer with files go as the chat's line (the route takes text only); the list
++ * shows the item queued until that line sends.
+  */
+ export function aeAnswerItem(
+   item: AeWaitingItem,
+   text: string,
+   // A refused answer: what to do besides the toast (the composer takes its words back).
+   onRefused?: () => void,
++  files?: File[],
+ ): void {
+   const sessionId = item.session_id;
+   if (!sessionId) throw new Error("This item names no chat.");
+-  const done = text === "Done";
+-  if (!aeWaitingIsCard(item) && done && aeIsStepId(item.id)) {
++  const attached = files && files.length > 0 ? files : undefined;
++  const words = attached && !text ? AE_FILES_ONLY_ANSWER : text;
++  const done = words === "Done";
++  if (!attached && !aeWaitingIsCard(item) && done && aeIsStepId(item.id)) {
+     const act = {
+       kind: "step",
+       stepId: aeStepIdOf(item),
+@@ -228,18 +243,25 @@ export function aeAnswerItem(
+     aeQueueAct(item, act, aeStepDoneLine(item, "")).catch(refused);
+     return;
+   }
+-  if (aeWaitingIsCard(item) && text.length <= AE_CARD_ANSWER_MAX) {
+-    aeQueueAct(item, { kind: "answer", answer: text }, aeAnswerLine(item, text)).catch((error) => {
+-      refused(error);
+-      onRefused?.();
+-    });
++  if (!attached && aeWaitingIsCard(item) && words.length <= AE_CARD_ANSWER_MAX) {
++    aeQueueAct(item, { kind: "answer", answer: words }, aeAnswerLine(item, words)).catch(
++      (error) => {
++        refused(error);
++        onRefused?.();
++      },
++    );
+     return;
+   }
+   const line = aeWaitingIsCard(item)
+-    ? aeAnswerLine(item, text)
+-    : aeStepDoneLine(item, done ? "" : text);
++    ? aeAnswerLine(item, words)
++    : aeStepDoneLine(item, done ? "" : words);
+   // The line alone carries it; the action holds the item and reports a failed send.
+-  aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, lineOnly: true });
++  aeDeliver(
++    sessionId,
++    line,
++    { kind: "answer", itemId: item.id, sessionId, lineOnly: true },
++    attached,
++  );
+ }
+ 
+ /** Ask the chat to explain a card more; the card's explain stamp is posted when the line sends. */
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index b43c3586e83649fad049463cc6bbd138cd7c056a..74942801fc74db4fe5cd832879d4b15c1e94d222 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -18100,6 +18100,36 @@ describe("chatStore — background cross-session flush", () => {
+     expect(eventPosts()).toEqual([]);
+   });
+ 
++  it("enqueueFor carries files on the queued line, and an idle chat uploads them with it", async () => {
++    const file = new File(["png!"], "shot.png", { type: "image/png" });
++    const uploads: string[] = [];
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      if (String(input).endsWith("/resources/files")) {
++        uploads.push(String(input));
++        return mockResponse({
++          id: "file_card",
++          name: file.name,
++          metadata: { filename: file.name, bytes: 4, created_at: 0 },
++        });
++      }
++      return defaultFetchHandler(input, init);
++    });
++    seedConversationsCache([
++      conv("conv_active", "running"),
++      conv("conv_busy", "running"),
++      conv("conv_idle", "idle"),
++    ]);
++    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [] });
++    useChatStore.getState().enqueueFor("conv_busy", "no files", undefined, []);
++    expect(useChatStore.getState().queuedMessages[0]).not.toHaveProperty("files");
++    useChatStore.setState({ queuedMessages: [] });
++
++    const line = "see the attached file(s) [card c1]";
++    useChatStore.getState().enqueueFor("conv_idle", line, undefined, [file]);
++    await vi.waitFor(() => expect(eventPosts()).toEqual([{ id: "conv_idle", text: line }]));
++    expect(uploads).toEqual(["/v1/sessions/conv_idle/resources/files"]);
++  });
++
+   describe("an inbox line's server write posts only when the line sends", () => {
+     const ACTION = { kind: "answer" as const, itemId: "c1", sessionId: "conv_bg", answer: "Yes" };
+     const LINE = 'Answer to your question "Ship it?": Yes [card c1]';
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 8f293faaff75b0e4d2954ee2b0d85484bfbdbb22..779db4197ef4706b21372a0abee6b841f2613f66 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -1184,7 +1184,12 @@ export interface ChatActions {
+    */
+   enqueueMessage: (text: string, files?: File[], replyDraft?: StoredReplyDraft) => void;
+   /** Queue a line for any chat (the inbox's answers and clears); the composer is untouched. */
+-  enqueueFor: (conversationId: string, text: string, aeAction?: AeQueuedAction) => void;
++  enqueueFor: (
++    conversationId: string,
++    text: string,
++    aeAction?: AeQueuedAction,
++    files?: File[],
++  ) => void;
+   /** Remove a queued message by id (the strip's per-row delete). */
+   dequeueMessage: (queueId: string) => void;
+   /**
+@@ -1997,7 +2002,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     get().maybeFlushQueuedHead();
+   },
+ 
+-  enqueueFor: (conversationId, text, aeAction) => {
++  enqueueFor: (conversationId, text, aeAction, files) => {
+     queueSeq += 1;
+     const message: QueuedMessage = {
+       queueId: `q_${queueSeq}`,
+@@ -2005,6 +2010,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       stableId: randomUUID().replace(/-/g, ""),
+       conversationId,
+       ...(aeAction ? { aeAction } : {}),
++      ...(files && files.length > 0 ? { files } : {}),
+     };
+     setActive((s) => ({ queuedMessages: [...s.queuedMessages, message] }));
+     if (conversationId === get().conversationId) get().maybeFlushQueuedHead();

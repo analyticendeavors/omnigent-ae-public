@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:12:38 -0800
+Subject: [PATCH] [ae-patch] Show local and raster data images inline in chat
+ markdown
+
+---
+ .../ai-elements/aeChatImages.test.ts          |  91 +++++++++++++++
+ .../components/ai-elements/aeChatImages.ts    |  92 ++++++++++++++++
+ .../ai-elements/streamdown-security.ts        |  12 +-
+ .../blocks/AeChatWorkspaceImage.tsx           | 104 ++++++++++++++++++
+ .../blocks/ChatMarkdown.inlineImages.test.tsx |  72 ++++++++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  16 ++-
+ web/src/hooks/useFileContent.ts               |   2 +-
+ 7 files changed, 385 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/ai-elements/aeChatImages.test.ts
+ create mode 100644 web/src/components/ai-elements/aeChatImages.ts
+ create mode 100644 web/src/components/blocks/AeChatWorkspaceImage.tsx
+ create mode 100644 web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+
+diff --git a/web/src/components/ai-elements/aeChatImages.test.ts b/web/src/components/ai-elements/aeChatImages.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd0a6fa34e725c873f2f03f96a0508bec47b1b40
+--- /dev/null
++++ b/web/src/components/ai-elements/aeChatImages.test.ts
+@@ -0,0 +1,91 @@
++// Which image srcs chat markdown may render. A remote image URL leaks data the
++// moment the browser fetches it, so only local raster files and raster data
++// URLs survive; every other src is stripped and harden blocks the image.
++
++import { describe, expect, it } from "vitest";
++import {
++  CHAT_IMAGE_PATH_ATTR,
++  filterChatImages,
++  PARKED_IMAGE_SRC,
++  withDataImageSrc,
++} from "./aeChatImages";
++
++interface TestNode {
++  type: string;
++  tagName?: string;
++  properties?: Record<string, unknown>;
++  children?: TestNode[];
++}
++
++/** Runs the filter over a one-image tree and returns that image's properties. */
++function filterSrc(src: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
++  const node: TestNode = {
++    type: "element",
++    tagName: "img",
++    properties: { src, alt: "sheet", ...extra },
++    children: [],
++  };
++  filterChatImages()({ type: "root", children: [node] });
++  return node.properties ?? {};
++}
++
++const PNG =
++  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
++
++describe("filterChatImages", () => {
++  it.each([
++    ["/home/u/Videos/x/sheet.png", "/home/u/Videos/x/sheet.png"],
++    ["out/render.JPG", "out/render.JPG"],
++    ["~/shots/a.webp", "~/shots/a.webp"],
++    ["out/My%20Shot.gif", "out/My Shot.gif"],
++  ])("parks the local image path %s", (src, path) => {
++    const props = filterSrc(src);
++    expect(props.src).toBe(PARKED_IMAGE_SRC);
++    expect(props[CHAT_IMAGE_PATH_ATTR]).toBe(path);
++    expect(props.alt).toBe("sheet");
++  });
++
++  it.each(["png", "jpeg", "gif", "webp"])("keeps a base64 %s data URL", (type) => {
++    const src = `data:image/${type};base64,AAAA`;
++    expect(filterSrc(src)).toEqual({ src, alt: "sheet" });
++    expect(filterSrc(PNG).src).toBe(PNG);
++  });
++
++  it.each([
++    "https://attacker.example/pixel.png",
++    "http://localhost:8000/x.png",
++    "//attacker.example/pixel.png",
++    "\\\\attacker.example\\pixel.png",
++    "javascript:alert(1)//x.png",
++    "file:///home/u/x.png",
++    "out/diagram.svg",
++    "data:image/svg+xml;base64,PHN2Zz4=",
++    "data:text/html;base64,PGgxPg==",
++    "data:image/png,rawbytes",
++    "out/notes.md",
++    "out/x.png?q=secret",
++    "out/x.png#frag",
++    "../outside/x.png",
++    "out/%2E%2E/x.png",
++  ])("refuses %s and keeps the alt text", (src) => {
++    const props = filterSrc(src);
++    expect(props.src).toBeUndefined();
++    expect(props[CHAT_IMAGE_PATH_ATTR]).toBeUndefined();
++    expect(props.alt).toBe("sheet");
++  });
++
++  it("drops a marker the markdown author supplied", () => {
++    const props = filterSrc("https://attacker.example/x.png", {
++      [CHAT_IMAGE_PATH_ATTR]: "/etc/x.png",
++    });
++    expect(props[CHAT_IMAGE_PATH_ATTR]).toBeUndefined();
++    expect(props.src).toBeUndefined();
++  });
++});
++
++describe("withDataImageSrc", () => {
++  it("adds data to the src protocols and leaves href alone", () => {
++    const schema = withDataImageSrc({ protocols: { src: ["http", "https"], href: ["https"] } });
++    expect(schema.protocols).toEqual({ src: ["http", "https", "data"], href: ["https"] });
++  });
++});
+diff --git a/web/src/components/ai-elements/aeChatImages.ts b/web/src/components/ai-elements/aeChatImages.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..88f647d58fa8bf534d24da10341bb9d2d4d71d56
+--- /dev/null
++++ b/web/src/components/ai-elements/aeChatImages.ts
+@@ -0,0 +1,92 @@
++// Inline images in chat markdown, limited to sources that cannot leak data.
++//
++// Chat text comes from agents that read outside content, so a remote image URL
++// is an exfiltration channel: the browser fetches it the moment it renders.
++// Only two kinds of image survive this pass:
++//
++//   1. A local file the agent names by path (`/abs/x.png`, `out/x.png`,
++//      `~/x.png`) with a raster image extension. Its path moves to
++//      CHAT_IMAGE_PATH_ATTR and the src is parked on an inert placeholder; the
++//      chat renderer loads it through the authenticated, same-origin workspace
++//      filesystem route.
++//   2. A `data:image/{png,jpeg,gif,webp};base64,` URL.
++//
++// Every other src is removed, so the harden step blocks the image exactly as
++// before. SVG is refused in both forms (it can carry script).
++
++// Attribute carrying the local image path, percent-decoded.
++export const CHAT_IMAGE_PATH_ATTR = "data-omnigent-image";
++
++// A 1x1 transparent GIF. Harden passes data images, so a parked local image
++// keeps its <img> through harden; the renderer never shows this src.
++export const PARKED_IMAGE_SRC =
++  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
++
++const LOCAL_IMAGE_EXTENSION = /\.(?:png|jpe?g|gif|webp)$/i;
++const DATA_IMAGE_URL = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]*$/i;
++// A scheme (http:, javascript:, ...) or a protocol-relative URL.
++const NON_LOCAL_SRC = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|\\\\)/;
++
++interface HastElement {
++  type: string;
++  tagName?: string;
++  properties?: Record<string, unknown>;
++  children?: HastElement[];
++}
++
++/** The decoded local image path `src` names, or null when it is not one. */
++export function localChatImagePath(src: string): string | null {
++  if (!src || NON_LOCAL_SRC.test(src) || /[?#]/.test(src)) return null;
++  let path: string;
++  try {
++    path = decodeURIComponent(src);
++  } catch {
++    return null;
++  }
++  if (/[?#\\]/.test(path) || path.startsWith("//")) return null;
++  if (path.split("/").some((segment) => segment === "..")) return null;
++  return LOCAL_IMAGE_EXTENSION.test(path) ? path : null;
++}
++
++/** Whether `src` is an allowed inline raster data image. */
++export function isAllowedDataImage(src: string): boolean {
++  return DATA_IMAGE_URL.test(src);
++}
++
++/**
++ * Rehype pass, run after sanitize and before harden: parks allowed local image
++ * paths, keeps allowed data images, and strips every other image src.
++ */
++export function filterChatImages() {
++  return (tree: HastElement) => {
++    visit(tree, (node) => {
++      if (node.tagName !== "img") return;
++      const props = { ...node.properties };
++      const src = props.src;
++      delete props[CHAT_IMAGE_PATH_ATTR];
++      if (typeof src === "string" && isAllowedDataImage(src)) {
++        node.properties = props;
++        return;
++      }
++      const path = typeof src === "string" ? localChatImagePath(src) : null;
++      if (path) {
++        node.properties = { ...props, src: PARKED_IMAGE_SRC, [CHAT_IMAGE_PATH_ATTR]: path };
++        return;
++      }
++      delete props.src;
++      node.properties = props;
++    });
++  };
++}
++
++/** Sanitize schema that also lets `data:` image srcs reach the filter pass. */
++export function withDataImageSrc<T extends { protocols?: Record<string, unknown> }>(schema: T): T {
++  const src = schema.protocols?.src;
++  const protocols = Array.isArray(src) ? src : [];
++  return { ...schema, protocols: { ...schema.protocols, src: [...protocols, "data"] } };
++}
++
++function visit(node: HastElement, visitor: (node: HastElement) => void): void {
++  if (node.type === "element") visitor(node);
++  for (const child of node.children ?? []) visit(child, visitor);
++}
+diff --git a/web/src/components/ai-elements/streamdown-security.ts b/web/src/components/ai-elements/streamdown-security.ts
+index c76f432bfec792da6a13b05bad9082120ea2097b..25ea18247280a3a1cb0cb394b199e0db642adce3 100644
+--- a/web/src/components/ai-elements/streamdown-security.ts
++++ b/web/src/components/ai-elements/streamdown-security.ts
+@@ -3,6 +3,7 @@ import { createMathPlugin } from "@streamdown/math";
+ import { mermaid } from "@streamdown/mermaid";
+ import { defaultRehypePlugins, type LinkSafetyConfig, type StreamdownProps } from "streamdown";
+ import { isSessionPath } from "@/lib/aeSessionLinks";
++import { filterChatImages, withDataImageSrc } from "./aeChatImages";
+ import { lazyCodePlugin } from "./lazyCodePlugin";
+ 
+ type StreamdownRehypePlugins = NonNullable<StreamdownProps["rehypePlugins"]>;
+@@ -239,6 +240,13 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+       if (markFileLinks) plugins.push(rewriteFileUriLinks);
+     }
+ 
++    // Chat lets data image srcs through sanitize; `filterChatImages` then keeps
++    // only raster ones and local image paths, and harden blocks the rest.
++    if (key === "sanitize" && markFileLinks && Array.isArray(plugin)) {
++      plugins.push([plugin[0], withDataImageSrc(plugin[1])] as StreamdownPluginTuple);
++      continue;
++    }
++
+     if (key !== "harden") {
+       plugins.push(plugin);
+       continue;
+@@ -248,7 +256,7 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+     // which drops the marker attribute as unknown. Sanitize has also already
+     // stripped any dangerous href, leaving nothing to hand over for such a link.
+     if (markFileLinks) {
+-      plugins.push(markWorkspaceFileLinks);
++      plugins.push(markWorkspaceFileLinks, filterChatImages);
+     }
+ 
+     if (!isStreamdownHardenPlugin(plugin)) {
+@@ -257,7 +265,7 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+ 
+     plugins.push([
+       plugin[0],
+-      { ...plugin[1], allowedImagePrefixes: [] },
++      { ...plugin[1], allowedImagePrefixes: [], ...(markFileLinks && { allowDataImages: true }) },
+     ] satisfies StreamdownPluginTuple);
+   }
+ 
+diff --git a/web/src/components/blocks/AeChatWorkspaceImage.tsx b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a541834fa5476b109a114ec0fe4b710bfc55b477
+--- /dev/null
++++ b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+@@ -0,0 +1,104 @@
++// A local image an agent names in chat markdown (`![sheet](out/sheet.png)`),
++// loaded through the same authenticated workspace filesystem route the
++// FileViewer uses. `filterChatImages` decides which paths reach here.
++
++import { useEffect, useState } from "react";
++import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
++import { workspaceFileUrl } from "@/hooks/useFileContent";
++import { withBasePath } from "@/lib/basePath";
++import { isDatabricksWorkspace } from "@/lib/host";
++import { authenticatedFetch } from "@/lib/identity";
++import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
++import { isTempConvId } from "@/lib/tempConversationId";
++import {
++  useFileViewer,
++  useFileViewerConversationId,
++  useWorkspacePaths,
++} from "@/shell/FileViewerContext";
++
++/** Whether a plain same-origin <img> request carries the viewer's identity. */
++function loadsDirectly(): boolean {
++  return !isDatabricksWorkspace() && !isIOSShell() && !isAndroidShell();
++}
++
++/**
++ * The src to show for a workspace file URL. A browser loads the raw file route
++ * directly (the session cookie rides along); the managed embed and the mobile
++ * shells fetch the bytes with their auth headers and show a blob URL.
++ */
++function useImageSrc(url: string | null): string | null {
++  const direct = loadsDirectly();
++  const [blobSrc, setBlobSrc] = useState<string | null>(null);
++  useEffect(() => {
++    setBlobSrc(null);
++    if (!url || direct) return;
++    let objectUrl: string | null = null;
++    let cancelled = false;
++    void authenticatedFetch(url)
++      .then((res) => (res.ok ? res.blob() : null))
++      .then((blob) => {
++        if (cancelled || !blob) return;
++        objectUrl = URL.createObjectURL(blob);
++        setBlobSrc(objectUrl);
++      })
++      .catch(() => {});
++    return () => {
++      cancelled = true;
++      if (objectUrl) URL.revokeObjectURL(objectUrl);
++    };
++  }, [url, direct]);
++  if (!url) return null;
++  return direct ? withBasePath(url) : blobSrc;
++}
++
++export function AeChatWorkspaceImage({
++  path,
++  alt,
++  title,
++}: {
++  path: string;
++  alt?: string;
++  title?: string;
++}) {
++  const conversationId = useFileViewerConversationId();
++  const openFile = useFileViewer();
++  const { root, home } = useWorkspacePaths();
++  const resolved = resolveChatFilePath(path, root, home)?.path ?? null;
++  const url =
++    conversationId && !isTempConvId(conversationId) && resolved
++      ? workspaceFileUrl(conversationId, resolved, { download: "true" })
++      : null;
++  const src = useImageSrc(url);
++  const [failedSrc, setFailedSrc] = useState<string | null>(null);
++
++  // Unresolved, still loading or failed: keep the alt text, as a refused image does.
++  if (!src || failedSrc === src) {
++    return (
++      <span className="text-muted-foreground" title={path}>
++        {alt || path}
++      </span>
++    );
++  }
++
++  const image = (
++    <img
++      src={src}
++      alt={alt ?? ""}
++      title={title ?? path}
++      loading="lazy"
++      className="my-1 block h-auto max-w-full rounded-md"
++      onError={() => setFailedSrc(src)}
++    />
++  );
++  if (!openFile || !resolved) return image;
++  return (
++    <button
++      type="button"
++      aria-label={alt ? `Open image: ${alt}` : `Open image ${path}`}
++      className="m-0 inline-flex max-w-full cursor-pointer appearance-none border-0 bg-transparent p-0 leading-none"
++      onClick={() => openFile(resolved)}
++    >
++      {image}
++    </button>
++  );
++}
+diff --git a/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..83dd302813f513ff2cbb5898f0ea4b1d614ca7df
+--- /dev/null
++++ b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+@@ -0,0 +1,72 @@
++// Images in chat markdown render inline only from sources that cannot leak:
++// a local file through the same-origin workspace filesystem route, or a raster
++// data URL. A remote image stays blocked, showing its alt text.
++
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { FileViewerContext } from "@/shell/FileViewerContext";
++import { FilePathAwareMessageResponse } from "./ChatMarkdown";
++
++afterEach(cleanup);
++
++const openFile = vi.fn();
++const FILE_VIEWER = {
++  openFile,
++  openGithubTab: () => {},
++  isChangedPath: () => false,
++  conversationId: "conv_1" as string | undefined,
++  workspaceRoot: "/home/u/ws" as string | null,
++  workspaceHome: "/home/u",
++};
++
++function renderMarkdown(markdown: string): HTMLElement {
++  openFile.mockClear();
++  return render(
++    <FileViewerContext.Provider value={FILE_VIEWER}>
++      <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
++    </FileViewerContext.Provider>,
++  ).container;
++}
++
++const FS_ROUTE = "/v1/sessions/conv_1/resources/environments/default/filesystem";
++
++describe("inline chat images", () => {
++  it("loads a workspace image through the same-origin filesystem route", async () => {
++    renderMarkdown("![contact sheet](/home/u/ws/out/sheet.png)");
++
++    const img = await screen.findByRole("img", { name: "contact sheet" });
++    expect(img.getAttribute("src")).toBe(`${FS_ROUTE}/out/sheet.png?download=true`);
++
++    fireEvent.click(screen.getByRole("button", { name: "Open image: contact sheet" }));
++    expect(openFile).toHaveBeenCalledWith("out/sheet.png");
++  });
++
++  it("loads an image outside the workspace with the host base", async () => {
++    renderMarkdown("![render](/home/u/Videos/x/frame.jpg)");
++
++    const img = await screen.findByRole("img", { name: "render" });
++    expect(img.getAttribute("src")).toBe(
++      `${FS_ROUTE}/home/u/Videos/x/frame.jpg?download=true&base=host`,
++    );
++  });
++
++  it("renders a raster data URL inline", async () => {
++    const src = "data:image/png;base64,AAAA";
++    renderMarkdown(`![dot](${src})`);
++
++    const img = await screen.findByRole("img", { name: "dot" });
++    expect(img.getAttribute("src")).toBe(src);
++  });
++
++  it.each([
++    "https://attacker.example/pixel.png",
++    "//attacker.example/pixel.png",
++    "/home/u/ws/out/diagram.svg",
++    "data:image/svg+xml;base64,PHN2Zz4=",
++  ])("blocks %s and keeps the alt text", async (src) => {
++    const container = renderMarkdown(`![leak](${src})`);
++
++    expect(await screen.findByText("[Image blocked: leak]")).toBeTruthy();
++    expect(container.querySelector("img")).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index a84378800ceb5580f14d775316060ad128aab820..fe6eb9d2db8f462b03253c6c1844bbcea34637c4 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -22,7 +22,9 @@ import {
+   splitWorkspaceFileCitation,
+   WORKSPACE_FILE_LINK_ATTR,
+ } from "@/components/ai-elements/streamdown-security";
++import { CHAT_IMAGE_PATH_ATTR } from "@/components/ai-elements/aeChatImages";
+ import { ZoomableImage } from "@/components/ImageLightbox";
++import { AeChatWorkspaceImage } from "@/components/blocks/AeChatWorkspaceImage";
+ import { AePrLinkHoverCard } from "@/components/AePrLinkHoverCard";
+ import { useThrottledValue } from "@/hooks/useThrottledValue";
+ import { withBasePath } from "@/lib/basePath";
+@@ -458,8 +460,20 @@ function ZoomableMarkdownImage({
+   node: _node,
+   ...props
+ }: WithHastNode<React.ComponentProps<"img">>) {
++  // A local image path parked by `filterChatImages` loads from the workspace.
++  const localPath = (props as Record<string, unknown>)[CHAT_IMAGE_PATH_ATTR];
++  if (typeof localPath === "string") {
++    return <AeChatWorkspaceImage path={localPath} alt={alt} title={props.title} />;
++  }
+   const resolvedSrc = typeof src === "string" ? src : undefined;
+-  return <ZoomableImage {...props} src={resolvedSrc} alt={alt ?? ""} />;
++  return (
++    <ZoomableImage
++      {...props}
++      className={cn("h-auto max-w-full", props.className)}
++      src={resolvedSrc}
++      alt={alt ?? ""}
++    />
++  );
+ }
+ 
+ // Stable module-level override map so MessageResponse's shallow prop compare
+diff --git a/web/src/hooks/useFileContent.ts b/web/src/hooks/useFileContent.ts
+index e73f3657641f856e07584910950ed2e15b4c1c4c..1d4f8a6349b468d59d69a9939f9993e8f4f792f1 100644
+--- a/web/src/hooks/useFileContent.ts
++++ b/web/src/hooks/useFileContent.ts
+@@ -46,7 +46,7 @@ export interface FileContentResponse {
+  * :param path: Workspace-relative or host-absolute file path.
+  * :param query: Extra query parameters, e.g. ``{ download: "true" }``.
+  */
+-function workspaceFileUrl(
++export function workspaceFileUrl(
+   conversationId: string,
+   path: string,
+   query: Record<string, string> = {},

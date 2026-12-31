@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import configparser
 import fcntl
+import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -22,8 +24,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "auto-update.sh"
+HELPER = ROOT / "deploy" / "host-code-moved.py"
 USER_UNITS = ROOT / "deploy" / "systemd" / "user"
 IMAGE = "ghcr.io/analyticendeavors/omnigent-ae"
+# Session ids in the default busy query's answer (bare 32-char hex, as psql prints a bytea
+# after its \x), built here so no literal id sits in the file.
+ID_A, ID_B = "a" * 32, "b" * 32
 
 # `compose ... exec -T postgres` is the pre-upgrade pg_dump (run_dump);
 # $FAKE_DOCKER_EXEC picks what it prints: ok (a dump), empty, or fail. The
@@ -66,6 +72,12 @@ case " $* " in
     esac
     ;;
 esac
+# `ps ... status=running` is heal_if_down's running-container check; it prints $FAKE_DOCKER_PS
+# and exits $FAKE_DOCKER_PS_RC.
+if [ "$1" = ps ]; then
+  case " $* " in *" status=running "*) printf '%s\\n' "${FAKE_DOCKER_PS:-}"; exit "${FAKE_DOCKER_PS_RC:-0}" ;; esac
+  exit 0
+fi
 if [ "$1" = pull ]; then
   case "${FAKE_DOCKER_PULL:-ok}" in
     ok) echo "$3"; exit 0 ;;
@@ -90,6 +102,12 @@ exit "$code"
 
 FAKE_LOGGER = """#!/usr/bin/env bash
 printf '%s %s\\n' "$(basename "$0")" "$*" >>"$FAKE_CALLS"
+"""
+
+# systemctl: logged like FAKE_LOGGER; `is-active` prints $FAKE_UNIT_STATE (active when unset).
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+printf 'systemctl %s\\n' "$*" >>"$FAKE_CALLS"
+[ "$1" != is-active ] || printf '%s\\n' "${FAKE_UNIT_STATE:-active}"
 """
 
 FAILING = """#!/usr/bin/env bash
@@ -188,7 +206,7 @@ class Box:
         for name, body in {
             "docker": FAKE_DOCKER,
             "curl": FAKE_CURL,
-            "systemctl": FAKE_LOGGER,
+            "systemctl": FAKE_SYSTEMCTL,
             "rebuild-host": FAKE_LOGGER,
             "rebuild-host-broken": FAILING,
             "rebuild-host-at-head": REBUILD_AT_HEAD,
@@ -224,6 +242,10 @@ class Box:
             "AE_AUTO_UPDATE_WRAPUP_S": "0",
             # Tests run failing passes back to back; the backoff has its own tests.
             "AE_AUTO_UPDATE_FAIL_BACKOFF": "0",
+            # The drafter context check has its own tests; every other test skips it.
+            "AE_AUTO_UPDATE_DRAFTER_SCRIPT": "",
+            # Restarting a dead server has its own tests; every other test keeps it off.
+            "AE_AUTO_UPDATE_SERVER_UNIT": "",
             "FAKE_CALLS": str(self.calls_log),
             "FAKE_CURL_PLAN": str(self.curl_plan),
         }
@@ -337,6 +359,8 @@ def test_new_tag_deploys_and_passes_health(box: Box) -> None:
     assert "from=ae-v0.13.0.1 to=ae-v0.13.0.2 result=ok" in box.last()
     assert (box.state / "log").read_text() == box.last()
     assert (box.state / "previous").read_text().strip() == "ae-v0.13.0.1"
+    # last-ok is the newest deploy that finished: the server's fleet snapshot reads its time.
+    assert (box.state / "last-ok").read_text().strip().endswith("result=ok")
     assert f"docker pull --quiet {IMAGE}:ae-v0.13.0.2" in box.calls()
     assert len(box.compose_ups()) == 1
     # compose.sh hands both env files and both compose files to docker compose.
@@ -373,6 +397,7 @@ def test_health_failure_rolls_back_and_is_not_retried(box: Box) -> None:
     assert "to=ae-v0.13.0.2 result=rolled-back" in box.last()
     assert "result=rolled-back" in (box.state / "log").read_text()
     assert (box.state / "failed").read_text().strip() == "ae-v0.13.0.2"
+    assert not (box.state / "last-ok").exists(), "a rolled-back deploy is not a release"
     assert len(box.compose_ups()) == 2
 
     box.calls_log.unlink()
@@ -446,6 +471,398 @@ def test_upstream_pin_move_rebuilds_the_host(box: Box) -> None:
     calls = box.calls()
     assert "rebuild-host " in calls
     assert "systemctl --user restart ae-omnigent-host.service" in calls
+
+
+# ── the host stays up for a release it does not load (2026-12-02) ──────────
+#
+# deploy/host-code-moved.py reads the two pinned submodule commits. These tests
+# give the box a real submodule (a local repository named in .gitmodules) so
+# the pass runs the same git commands as on the box.
+
+UPSTREAM_TREE = {
+    "omnigent/__init__.py": "",
+    "omnigent/host/__init__.py": "",
+    "omnigent/host/runner.py": "def go():\n    from omnigent.server.routes import used_by_host\n",
+    "omnigent/server/__init__.py": "",
+    "omnigent/server/routes/__init__.py": "",
+    "omnigent/server/routes/used_by_host.py": "from . import helper_of_used\nX = 1\n",
+    "omnigent/server/routes/helper_of_used.py": "Y = 1\n",
+    "omnigent/server/routes/lonely.py": "Z = 1\n",
+    "web/src/app.ts": "export const a = 1;\n",
+    "docs/guide.md": "one\n",
+}
+LOCK = (
+    "UPSTREAM_REPO=https://example.invalid/up.git\nUPSTREAM_TAG=v0.18.0\n"
+    "UPSTREAM_SHA=aaaa\nAE_FORK=https://example.invalid/fork.git\nAE_BRANCH=ae/v0.18.0\n"
+    "AE_BRANCH_SHA=bbbb\nPATCH_COUNT=1\n"
+)
+
+
+POLICIES_INIT = "packages/ae_omni_policies/src/ae_omni_policies/__init__.py"
+
+
+class Pinned:
+    """A Box whose repository pins a local submodule at upstream/, deployed once."""
+
+    def __init__(self, box: Box) -> None:
+        self.box = box
+        self.up = box.tmp / "up"
+        self.n = 2
+        box.env["GIT_ALLOW_PROTOCOL"] = "file"
+        box.git(box.tmp, "init", "--quiet", "--initial-branch=main", str(self.up))
+        self.up_commit(UPSTREAM_TREE)
+        (box.dev / ".gitmodules").write_text(
+            f'[submodule "upstream"]\n\tpath = upstream\n\turl = {self.up}\n'
+        )
+        (box.dev / "upstream.lock").write_text(LOCK)
+        box.git(box.dev, "add", ".gitmodules", "upstream.lock")
+        # The helper walks the policies sources too and answers moved without any (2026-12-03).
+        self.release(None, **{POLICIES_INIT: ""})
+        assert box.run().returncode == 0
+        box.calls_log.unlink(missing_ok=True)
+
+    def up_commit(self, files: dict[str, str | None]) -> str:
+        """A commit in the submodule repository; None deletes a file."""
+        for name, body in files.items():
+            path = self.up / name
+            if body is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        self.box.git(self.up, "add", "-A")
+        self.box.git(self.up, "commit", "--quiet", "--allow-empty", "-m", "up change")
+        return self.box.git(self.up, "rev-parse", "HEAD")
+
+    def release(self, sha: str | None, **outer: str) -> str:
+        """Tag a release that pins SHA (None: the submodule's head)."""
+        box = self.box
+        sha = sha or box.git(self.up, "rev-parse", "HEAD")
+        box.git(box.dev, "update-index", "--add", "--cacheinfo", f"160000,{sha},upstream")
+        for name, body in outer.items():
+            (box.dev / name).parent.mkdir(parents=True, exist_ok=True)
+            (box.dev / name).write_text(body)
+            box.git(box.dev, "add", name)
+        tag = f"ae-v0.13.0.{self.n}"
+        self.n += 1
+        box.commit("release-note")
+        box.git(box.dev, "tag", tag)
+        box.git(box.dev, "push", "--quiet", "origin", "main", tag)
+        return tag
+
+    def deploy(
+        self, files: dict[str, str | None], **outer: str
+    ) -> subprocess.CompletedProcess[str]:
+        self.release(self.up_commit(files), **outer)
+        return self.box.run()
+
+
+@pytest.fixture
+def pinned(box: Box) -> Pinned:
+    return Pinned(box)
+
+
+def _host_calls(box: Box) -> list[str]:
+    return [c for c in box.calls() if c.startswith(("rebuild-host", "systemctl"))]
+
+
+def _helper(
+    args: list[str], env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(HELPER), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+def test_a_lock_that_only_lost_patch_count_leaves_the_host_up(pinned: Pinned) -> None:
+    # PATCH_COUNT left upstream.lock on 2026-12-15; the first deploy after that
+    # must not read the missing line as a lock change (it would restart the host).
+    lock = LOCK.replace("PATCH_COUNT=1\n", "")
+    assert "PATCH_COUNT" not in lock
+    result = pinned.deploy({"docs/guide.md": "two\n"}, **{"upstream.lock": lock})
+    assert result.returncode == 0, result.stderr
+    assert pinned.box.tag() == "ae-v0.13.0.3"
+    assert _host_calls(pinned.box) == []
+
+
+def test_a_web_only_upstream_bump_leaves_the_host_up(pinned: Pinned) -> None:
+    # The pin lines of upstream.lock move with the pointer and do not count.
+    lock = LOCK.replace("AE_BRANCH_SHA=bbbb", "AE_BRANCH_SHA=cccc").replace(
+        "PATCH_COUNT=1", "PATCH_COUNT=2"
+    )
+    result = pinned.deploy(
+        {"web/src/app.ts": "export const a = 2;\n", "docs/guide.md": "two\n"},
+        **{"upstream.lock": lock},
+    )
+    assert result.returncode == 0, result.stderr
+    assert pinned.box.tag() == "ae-v0.13.0.3"
+    assert _host_calls(pinned.box) == []
+    assert "the host stays up for ae-v0.13.0.3: host not moved" in result.stdout
+    assert len(pinned.box.compose_ups()) == 1, "the server container is still redeployed"
+
+
+def test_a_server_module_no_host_code_imports_leaves_the_host_up(pinned: Pinned) -> None:
+    result = pinned.deploy(
+        {
+            "omnigent/server/routes/lonely.py": "Z = 2\n",
+            "omnigent/server/tests/test_x.py": "pass\n",
+        }
+    )
+    assert result.returncode == 0, result.stderr
+    assert _host_calls(pinned.box) == []
+
+
+def test_a_server_module_a_runner_imports_rebuilds_the_host(pinned: Pinned) -> None:
+    result = pinned.deploy(
+        {"omnigent/server/routes/used_by_host.py": "from . import helper_of_used\nX = 2\n"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert "rebuild-host " in pinned.box.calls()
+    assert "systemctl --user restart ae-omnigent-host.service" in pinned.box.calls()
+
+
+def test_a_server_module_reached_through_another_server_module_rebuilds_the_host(
+    pinned: Pinned,
+) -> None:
+    result = pinned.deploy({"omnigent/server/routes/helper_of_used.py": "Y = 2\n"})
+    assert result.returncode == 0, result.stderr
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_a_non_server_upstream_file_rebuilds_the_host(pinned: Pinned) -> None:
+    pinned.deploy({"omnigent/host/runner.py": "def go():\n    pass\n"})
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_a_dependency_file_change_rebuilds_the_host(pinned: Pinned) -> None:
+    pinned.deploy({"web/pyproject.toml": "[project]\nname = 'x'\n"})
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_an_upstream_lock_change_beyond_the_pin_rebuilds_the_host(pinned: Pinned) -> None:
+    pinned.deploy(
+        {"web/src/app.ts": "export const a = 3;\n"},
+        **{"upstream.lock": LOCK.replace("v0.18.0\n", "v0.19.0\n", 1)},
+    )
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_a_policies_tests_only_change_leaves_the_host_up(pinned: Pinned) -> None:
+    # 2026-12-02: ae-v0.18.0.438 to .439 restarted the host for a change under tests/.
+    tag = pinned.release(
+        None,
+        **{
+            "packages/ae_omni_policies/tests/test_x.py": "pass\n",
+            "packages/ae_omni_policies/README.md": "words\n",
+        },
+    )
+    assert pinned.box.run().returncode == 0
+    assert pinned.box.tag() == tag
+    assert _host_calls(pinned.box) == []
+
+
+def test_a_policies_source_change_still_rebuilds_the_host(pinned: Pinned) -> None:
+    pinned.release(None, **{"packages/ae_omni_policies/src/ae_omni_policies/x.py": "X = 1\n"})
+    assert pinned.box.run().returncode == 0
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_a_missing_submodule_commit_fails_safe_to_moved(pinned: Pinned) -> None:
+    # The new pin names a commit the submodule does not have (and cannot fetch): moved.
+    box = pinned.box
+    old = box.git(box.dev, "rev-parse", "HEAD")
+    box.git(box.dev, "update-index", "--cacheinfo", f"160000,{'1' * 40},upstream")
+    box.commit("note-2")
+    box.git(box.dev, "push", "--quiet", "origin", "main")
+    box.git(box.box, "fetch", "--quiet", "--no-recurse-submodules", "origin")
+    done = _helper([str(box.box), old, "origin/main"], box.env)
+    assert done.returncode == 0, done.stdout
+    assert f"upstream commit {'1' * 12} is not in the submodule" in done.stdout
+
+
+def test_runtime_markdown_in_upstream_rebuilds_the_host(pinned: Pinned) -> None:
+    # Review round 1, 2026-12-02: the package ships SKILL.md and AGENTS.md and the runtime
+    # loads them, so Markdown is docs only under docs/, tests/, web/ or at the root.
+    pinned.deploy({"examples/x/skills/y/SKILL.md": "skill\n"})
+    assert "rebuild-host " in pinned.box.calls()
+    pinned.box.calls_log.unlink()
+    pinned.deploy({"omnigent/onboarding/agent/AGENTS.md": "agent\n"})
+    assert "rebuild-host " in pinned.box.calls()
+
+
+def test_docs_markdown_in_upstream_leaves_the_host_up(pinned: Pinned) -> None:
+    result = pinned.deploy({"README.md": "root\n", "docs/a/b.md": "doc\n", "web/notes.md": "w\n"})
+    assert result.returncode == 0, result.stderr
+    assert _host_calls(pinned.box) == []
+
+
+def test_a_root_pyproject_change_rebuilds_the_host(pinned: Pinned) -> None:
+    pinned.deploy({"pyproject.toml": "[project]\nname = 'x'\n"})
+    assert "rebuild-host " in pinned.box.calls()
+
+
+# 2026-12-03: the host venv installs packages/ae_omni_policies, so a server module that only
+# policies code imports is host code too. A release first adds the policies module, then a
+# server-only bump changes the server module it imports.
+POLICIES_SRC = "packages/ae_omni_policies/src/ae_omni_policies"
+
+
+# Server modules only policies code reaches: solo (imported as `from omnigent.server import
+# solo`, the form the real policies modules use) and chain_a, which imports chain_b.
+POLICIES_ONLY_SERVER = {
+    "omnigent/server/solo.py": "S = 1\n",
+    "omnigent/server/routes/chain_a.py": "from . import chain_b\n",
+    "omnigent/server/routes/chain_b.py": "B = 1\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "changed"),
+    [
+        ("from omnigent.server.routes import lonely\n", "omnigent/server/routes/lonely.py"),
+        (
+            "def go():\n    from omnigent.server.routes.lonely import Z\n    return Z\n",
+            "omnigent/server/routes/lonely.py",
+        ),
+        ("from omnigent.server import solo\n", "omnigent/server/solo.py"),
+        ('HANDLER = "omnigent.server.routes.lonely:Z"\n', "omnigent/server/routes/lonely.py"),
+        ("from omnigent.server.routes import chain_a\n", "omnigent/server/routes/chain_b.py"),
+    ],
+    ids=["top-level", "inside-a-function", "from-server-import", "module-attr-string", "two-hops"],
+)
+def test_a_server_module_only_policies_code_imports_rebuilds_the_host(
+    pinned: Pinned, body: str, changed: str
+) -> None:
+    pinned.release(
+        pinned.up_commit(POLICIES_ONLY_SERVER), **{f"{POLICIES_SRC}/uses_server.py": body}
+    )
+    assert pinned.box.run().returncode == 0
+    pinned.box.calls_log.unlink(missing_ok=True)
+    result = pinned.deploy({changed: "# changed\n"})
+    assert result.returncode == 0, result.stderr
+    assert "rebuild-host " in pinned.box.calls()
+    assert "systemctl --user restart ae-omnigent-host.service" in pinned.box.calls()
+
+
+def test_policies_code_that_imports_another_server_module_still_leaves_the_host_up(
+    pinned: Pinned,
+) -> None:
+    pinned.release(
+        None,
+        **{f"{POLICIES_SRC}/uses_server.py": "from omnigent.server.routes import used_by_host\n"},
+    )
+    assert pinned.box.run().returncode == 0
+    pinned.box.calls_log.unlink(missing_ok=True)
+    result = pinned.deploy({"omnigent/server/routes/lonely.py": "Z = 3\n"})
+    assert result.returncode == 0, result.stderr
+    assert _host_calls(pinned.box) == []
+
+
+def test_a_release_without_policies_sources_fails_safe_to_moved(pinned: Pinned) -> None:
+    # Review fix 2026-12-03: git ls-tree answers nothing for a missing path, so without this
+    # check a release with no package sources would walk no policies roots at all.
+    box = pinned.box
+    box.git(box.dev, "rm", "--quiet", "-r", "packages")
+    pinned.release(None)
+    assert box.run().returncode == 0
+    box.calls_log.unlink(missing_ok=True)
+    pinned.deploy({"omnigent/server/routes/lonely.py": "Z = 5\n"})
+    assert "rebuild-host " in box.calls()
+
+
+def test_a_policies_file_that_does_not_parse_fails_safe_to_moved(pinned: Pinned) -> None:
+    pinned.release(None, **{f"{POLICIES_SRC}/broken.py": "def (:\n"})
+    assert pinned.box.run().returncode == 0
+    pinned.box.calls_log.unlink(missing_ok=True)
+    pinned.deploy({"omnigent/server/routes/lonely.py": "Z = 4\n"})
+    assert "rebuild-host " in pinned.box.calls()
+
+
+# The helper's answer is trusted only as exit 10 plus a first line "host not moved:"
+# (review round 1, 2026-12-02: Python exits 1 on a startup failure).
+STUBS = {
+    "stay-up": "#!/usr/bin/env bash\necho 'host not moved: stub'\nexit 10\n",
+    "crash-1": "#!/usr/bin/env bash\necho 'Traceback (most recent call last):'\nexit 1\n",
+    "crash-1-marker": "#!/usr/bin/env bash\necho 'host not moved: stub'\nexit 1\n",
+    "exit-2": "#!/usr/bin/env bash\necho 'host not moved: stub'\nexit 2\n",
+    "exit-0": "#!/usr/bin/env bash\necho 'host not moved: stub'\nexit 0\n",
+    "no-marker": "#!/usr/bin/env bash\necho 'all is well'\nexit 10\n",
+    "silent": "#!/usr/bin/env bash\nexit 10\n",
+    "late-marker": "#!/usr/bin/env bash\necho 'noise'\necho 'host not moved: stub'\nexit 10\n",
+}
+
+
+def _stubbed_pass(box: Box, stub: str | None) -> subprocess.CompletedProcess[str]:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    if stub is None:
+        path = str(box.tmp / "no-such-helper")  # exit 127 from timeout
+    else:
+        file = box.bin / f"helper-{stub}"
+        file.write_text(STUBS[stub])
+        file.chmod(0o755)
+        path = str(file)
+    return box.run(AE_AUTO_UPDATE_HOST_CODE_MOVED=path)
+
+
+def test_a_helper_that_answers_exit_10_with_the_marker_leaves_the_host_up(box: Box) -> None:
+    result = _stubbed_pass(box, "stay-up")
+    assert result.returncode == 0, result.stderr
+    assert _host_calls(box) == []
+    assert "the host stays up for ae-v0.13.0.2: host not moved: stub" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "stub",
+    ["crash-1", "crash-1-marker", "exit-2", "exit-0", "no-marker", "silent", "late-marker", None],
+)
+def test_any_other_helper_result_rebuilds_the_host(box: Box, stub: str | None) -> None:
+    result = _stubbed_pass(box, stub)
+    assert result.returncode == 0, result.stderr
+    assert "rebuild-host " in box.calls()
+    assert "the host stays up" not in result.stdout
+
+
+def test_a_second_host_answer_never_restarts_the_host_the_wait_judged_up(box: Box) -> None:
+    # Review fix 2026-12-04: the helper is asked once per pass. A second call that timed out or
+    # answered moved would restart the host over the running turns the wait let through.
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    count = box.tmp / "helper-count"
+    helper = box.bin / "helper-once"
+    helper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo x >>{count}\n"
+        f'if [ "$(wc -l <{count})" -gt 1 ]; then exit 1; fi\n'
+        "echo 'host not moved: stub'\nexit 10\n"
+    )
+    helper.chmod(0o755)
+    result = box.run(AE_AUTO_UPDATE_HOST_CODE_MOVED=str(helper), FAKE_BUSY=_rows((2, ID_A)))
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2", box.last()
+    assert _host_calls(box) == []
+    assert count.read_text().count("x") == 1, "asked once per pass"
+    assert (box.state / "host-verdict").read_text().split()[2] == "stays"
+
+
+def test_the_helper_fails_safe_on_bad_arguments_and_refs(tmp_path: Path) -> None:
+    for args in ([], [str(tmp_path), "nope", "nada"]):
+        done = _helper(args)
+        assert done.returncode == 0, done.stdout
+        assert done.stdout.startswith("host moved:")
+
+
+def test_the_helper_and_the_script_agree_on_the_host_paths() -> None:
+    script = re.search(r"^HOST_PATHS=\((.*)\)$", SCRIPT.read_text(), re.MULTILINE)
+    assert script is not None
+    spec = importlib.util.spec_from_file_location("host_code_moved", HELPER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert tuple(script.group(1).split()) == module.HOST_PATHS
 
 
 def test_host_rebuild_survives_a_waiting_pass(box: Box) -> None:
@@ -703,12 +1120,14 @@ def _claude_status(
     actual_start: int = 5000,
     json_pid: int | None = None,
     env_pad: int = 0,
+    launch: str = "conv1",
 ) -> dict[str, str]:
     """Write a Claude status file for PID and its /proc entries; returns the env pointing at them.
 
     ``recorded_start`` is the file's ``procStart`` (``None`` leaves it out), ``actual_start``
     field 22 of the fake ``/proc/<pid>/stat``, ``json_pid`` the file's ``pid`` (PID by
-    default) and ``env_pad`` bytes of padding after the launch variable in the environ.
+    default), ``env_pad`` bytes of padding after the launch variable in the environ and
+    ``launch`` the launch variable's value (the OmniGent session the runner started).
     """
     sessions, proc = box.tmp / "claude-sessions", box.tmp / "proc"
     sessions.mkdir(exist_ok=True)
@@ -718,9 +1137,9 @@ def _claude_status(
         f'"pidDomain":"linux:x","kind":"interactive","status":"{status}"}}'
     )
     (proc / str(pid)).mkdir(parents=True, exist_ok=True)
-    launch = "OMNIGENT_TERMINAL_LAUNCH_SESSION_ID=conv1\0" if runner else ""
+    var = f"OMNIGENT_TERMINAL_LAUNCH_SESSION_ID={launch}\0" if runner else ""
     pad = f"PAD={'x' * env_pad}\0" if env_pad else ""
-    (proc / str(pid) / "environ").write_text(f"{launch}{pad}HOME=/home/x\0TERM=xterm\0")
+    (proc / str(pid) / "environ").write_text(f"{var}{pad}HOME=/home/x\0TERM=xterm\0")
     fields = " ".join(["0"] * 18)
     (proc / str(pid) / "stat").write_text(f"{pid} (claude (x)) S {fields} {actual_start} 0 0\n")
     (proc / "stat").write_text(f"cpu 1 2 3\nbtime {int(time.time()) - 600}\n")
@@ -744,16 +1163,16 @@ def test_a_background_shell_defers_a_deploy_that_restarts_the_host(box: Box) -> 
     assert box.tag() == "ae-v0.13.0.2"
 
 
-@pytest.mark.parametrize("case", ["server-only", "not-runner", "dead", "busy-status"])
+@pytest.mark.parametrize("case", ["server-only", "server-only-busy", "not-runner", "dead"])
 def test_a_background_shell_does_not_count_when_it_would_survive(box: Box, case: str) -> None:
-    # A server-only deploy leaves runners alone; a Claude started by hand does not die
-    # with the host; a dead pid's file is stale; a busy turn is the database's to count.
-    if case == "server-only":
+    # A server-only deploy leaves runners, their shells and their subagents alone; a Claude
+    # started by hand does not die with the host; a dead pid's file is stale.
+    if case.startswith("server-only"):
         box.release("ae-v0.13.0.2")
     else:
         _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
     env = _claude_status(
-        box, 4242, "busy" if case == "busy-status" else "shell", runner=case != "not-runner"
+        box, 4242, "busy" if case == "server-only-busy" else "shell", runner=case != "not-runner"
     )
     if case == "dead":
         shutil.rmtree(box.tmp / "proc" / "4242")
@@ -793,6 +1212,83 @@ def test_a_live_background_shell_still_counts(box: Box, case: str) -> None:
     assert result.returncode == 0, result.stderr
     assert "result=deferred" in box.last()
     assert box.tag() == "ae-v0.13.0.1"
+
+
+# ── server-only passes and background subagents (2026-12-04) ──────────────
+
+
+def _rows(*rows: tuple[int, str]) -> str:
+    """The default busy query's answer: one ``STATUS|\\xID`` line per session mid-turn."""
+    return "\n".join(f"{state}|\\x{sid}" for state, sid in rows)
+
+
+def test_a_server_only_pass_goes_ahead_over_running_turns(box: Box) -> None:
+    # 2026-12-04: ae-v0.18.0.454 restarted only the server over a running turn, which kept going.
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY=_rows((2, ID_A), (2, ID_B)))
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2", box.last()
+    assert (box.state / "host-verdict").read_text() == "ae-v0.13.0.1 ae-v0.13.0.2 stays\n"
+
+
+def test_a_server_only_pass_waits_for_a_session_on_an_approval(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY=_rows((2, ID_A), (3, ID_B)))
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last()
+    assert (
+        "1 session(s) waiting on an approval; running turns do not hold a server-only deploy"
+        in box.last()
+    )
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+def test_a_host_pass_still_waits_for_running_turns(box: Box) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY=_rows((2, ID_A)))
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last() and "1 session(s) mid-turn;" in box.last()
+    assert box.tag() == "ae-v0.13.0.1"
+    assert (box.state / "host-verdict").read_text() == "ae-v0.13.0.1 ae-v0.13.0.2 restart\n"
+
+
+def test_a_bare_count_still_holds_a_server_only_pass(box: Box) -> None:
+    # The root gate's `omnigent busy` verb answers a bare count, which names no statuses.
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_BUSY="1")
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last() and "1 session(s) mid-turn;" in box.last()
+
+
+@pytest.mark.parametrize("busy", ["0", ""])
+def test_a_background_subagent_defers_a_host_pass(box: Box, busy: str) -> None:
+    # A turn ended with a run_in_background subagent still running: the status file stays
+    # "busy" while the server row reads idle, and a host restart kills the subagent.
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    env = _claude_status(box, 4242, "busy", launch=f"conv_{ID_A}")
+    result = box.run(FAKE_BUSY=busy, **env)
+    assert result.returncode == 0, result.stderr
+    assert "result=deferred" in box.last()
+    assert "1 of them waiting on a background shell or subagent" in box.last()
+    assert box.tag() == "ae-v0.13.0.1"
+
+
+@pytest.mark.parametrize("launch", [f"conv_{ID_A}", ID_A.upper(), "-".join([ID_A[:8], ID_A[8:]])])
+def test_a_busy_status_file_is_not_counted_twice(box: Box, launch: str) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    env = _claude_status(box, 4242, "busy", launch=launch)
+    result = box.run(FAKE_BUSY=_rows((2, ID_A)), **env)
+    assert result.returncode == 0, result.stderr
+    assert "1 session(s) mid-turn;" in box.last(), box.last()
+    assert "of them waiting" not in box.last()
+
+
+def test_a_busy_status_file_of_another_session_counts_beside_the_rows(box: Box) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    env = _claude_status(box, 4242, "busy", launch=f"conv_{ID_B}")
+    result = box.run(FAKE_BUSY=_rows((2, ID_A)), **env)
+    assert result.returncode == 0, result.stderr
+    assert "2 session(s) mid-turn (1 of them waiting on a background shell" in box.last()
 
 
 def test_a_background_shell_defers_the_pending_host_retry(box: Box) -> None:
@@ -983,7 +1479,7 @@ def test_a_zero_limit_deploys_at_once_with_sessions_mid_turn(box: Box) -> None:
     assert not (box.state / "deferred").exists()
 
 
-@pytest.mark.parametrize("busy", ["not a number", "-1"])
+@pytest.mark.parametrize("busy", ["not a number", "-1", "2|zz", f"4|\\x{ID_A}"])
 def test_a_count_that_is_not_a_number_deploys_as_before(box: Box, busy: str) -> None:
     box.release("ae-v0.13.0.2")
     result = box.run(FAKE_BUSY=busy)
@@ -1002,11 +1498,13 @@ def test_a_failing_count_deploys_as_before(box: Box) -> None:
 
 def test_the_default_count_asks_postgres_for_running_sessions(box: Box) -> None:
     box.release("ae-v0.13.0.2")
-    result = box.run(AE_AUTO_UPDATE_BUSY="", FAKE_PSQL="3")
+    rows = f"3|\\x{ID_A}\n2|\\x{ID_B}"
+    result = box.run(AE_AUTO_UPDATE_BUSY="", FAKE_PSQL=rows)
     assert result.returncode == 0, result.stderr
-    assert "3 session(s) mid-turn" in box.last()
+    assert "1 session(s) waiting on an approval" in box.last()
     (query,) = [c for c in box.calls() if "psql" in c]
     assert " exec -T postgres " in query
+    assert "SELECT live_status, id FROM" in query
     assert "live_status IN (2, 3)" in query and "runner_last_seen >=" in query
     assert "- 300" in query
     assert box.tag() == "ae-v0.13.0.1"
@@ -1301,6 +1799,71 @@ def test_a_held_pass_leaves_a_pending_host_rebuild_alone(box: Box) -> None:
     assert not (box.state / "host-pending").exists()
 
 
+# ── chat holds (2026-12-11): a chat holds for itself, a server-only release goes ahead ──
+
+
+def _chat_held(session: str = "conv_1") -> tuple[str, str]:
+    line, ends = _held(3600, "owner")
+    return f"chat {session}\n{line}", ends
+
+
+def test_a_chat_hold_lets_a_server_only_release_through(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_HOLD=_chat_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2", box.last()
+    assert "chat conv_1 holds deploys until" in result.stdout + result.stderr
+    assert "chat hold conv_1 skipped: ae-v0.13.0.2 is a server-only release" in (
+        result.stdout + result.stderr
+    )
+
+
+def test_a_chat_hold_stops_a_host_moving_release_and_names_the_chat(box: Box) -> None:
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    box.state.mkdir()
+    (box.state / "deferred-host").write_text(f"ae-v0.13.0.1 {int(time.time()) - 600}\n")
+    line, ends = _chat_held()
+    result = box.run(FAKE_HOLD=line)
+    assert result.returncode == 0, result.stderr
+    last = box.last()
+    assert "to=ae-v0.13.0.2 result=on-hold" in last
+    assert f"chat conv_1 holds deploys until {ends}" in last
+    assert "Admin Center" not in last
+    assert box.tag() == "ae-v0.13.0.1"
+    assert (box.state / "host-verdict").read_text() == "ae-v0.13.0.1 ae-v0.13.0.2 restart\n"
+    assert not (box.state / "deferred-host").exists()
+    assert not any(c.startswith("rebuild-host") for c in box.calls()), "no host restart"
+
+    # Lifted (the chat went idle): the next pass deploys it.
+    done = box.run()
+    assert done.returncode == 0, done.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+
+
+def test_a_chat_hold_skips_the_pending_host_retry(box: Box) -> None:
+    box.state.mkdir()
+    (box.state / "host-pending").write_text("ae-v0.13.0.1\n")
+    result = box.run(FAKE_HOLD=_chat_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert not any(c.startswith(("rebuild-host", "systemctl")) for c in box.calls())
+    assert (box.state / "host-pending").exists()
+
+
+def test_an_owner_hold_still_ends_the_pass_for_a_server_only_release(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_HOLD=_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert "result=on-hold" in box.last() and "(Admin Center, Deploys)" in box.last()
+    assert box.tag() == "ae-v0.13.0.1" and box.calls() == []
+
+
+def test_noise_before_an_owner_hold_is_not_a_chat_hold(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(FAKE_HOLD="chat is not an id line\n" + _held()[0])
+    assert result.returncode == 0, result.stderr
+    assert "result=on-hold" in box.last() and box.tag() == "ae-v0.13.0.1"
+
+
 @pytest.mark.parametrize(
     ("answer", "says"),
     [
@@ -1417,6 +1980,7 @@ def test_user_units_are_the_expected_set() -> None:
         "ae-approval-summary.service",
         "ae-host-config-sync@.service",
         "ae-host-config-sync@.timer",
+        "ae-limits-refresh.service",
         "ae-omnigent-auto-update.service",
         "ae-omnigent-auto-update.timer",
         "ae-omnigent-box-health.service",
@@ -1432,9 +1996,36 @@ def test_user_units_are_the_expected_set() -> None:
         "ae-omnigent-social.service",
         "ae-omnigent-social.timer",
         "ae-rocky-tts.service",
+        "ae-secret-store.service",
         "ae-tmp-litter-sweep.service",
         "ae-tmp-litter-sweep.timer",
     ]
+
+
+def test_secret_store_unit_serves_a_private_socket_and_loads_the_vault_name() -> None:
+    service = _unit(USER_UNITS / "ae-secret-store.service")["Service"]
+    assert service["UMask"] == "0077"
+    assert service["EnvironmentFile"] == "-%h/deploy/omnigent-ae/config/host.env"
+    assert "%h/.local/bin" in service["Environment"]
+    assert service["ExecStart"].endswith(
+        "-m ae_omni_policies.secret_store_bridge "
+        "--socket %h/.local/state/ae-secret-store/store.sock"
+    )
+
+
+def test_limits_refresh_unit_serves_a_private_socket_and_loads_the_relays_env() -> None:
+    service = _unit(USER_UNITS / "ae-limits-refresh.service")["Service"]
+    assert service["Type"] == "simple"
+    assert service["UMask"] == "0077"
+    assert service["EnvironmentFile"] == "-%h/deploy/omnigent-ae/config/host.env"
+    assert "%h/.local/node/bin" in service["Environment"]
+    assert service["ExecStart"].endswith(
+        "-m ae_omni_policies.limits_refresh_bridge "
+        "--socket %h/.local/state/ae-limits-refresh/refresh.sock"
+    )
+    assert (
+        _unit(USER_UNITS / "ae-limits-refresh.service")["Install"]["WantedBy"] == "default.target"
+    )
 
 
 def test_tmp_litter_sweep_units_run_only_the_sweep_every_six_hours() -> None:
@@ -2037,7 +2628,8 @@ def test_a_request_for_this_tag_ends_the_wait_and_deploys(box: Box) -> None:
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.2"
     assert "a deploy was requested from the master chat" in result.stdout + result.stderr
-    assert _request_log(box) == ["take ae-v0.13.0.2"], "one ask for the tag, no more"
+    # The pass's host verdict goes with the ask: this release leaves the host up.
+    assert _request_log(box) == ["take ae-v0.13.0.2 stays"], "one ask for the tag, no more"
 
 
 def test_a_request_for_another_tag_is_dropped_and_the_pass_defers(box: Box) -> None:
@@ -2046,6 +2638,19 @@ def test_a_request_for_another_tag_is_dropped_and_the_pass_defers(box: Box) -> N
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
     assert "named another release and was dropped" in result.stdout + result.stderr
+
+
+def test_a_request_approved_for_a_server_only_restart_is_dropped_on_a_host_pass(
+    box: Box,
+) -> None:
+    # Review fix 2026-12-04: the pop-up named only approval waits; this pass restarts the host,
+    # which would cut running turns the owner was not shown. The wait rules apply as before.
+    _release_touching(box, "upstream.lock", "ae-v0.13.0.2")
+    result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="narrower")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+    assert "approved for a server-only restart was dropped" in result.stdout + result.stderr
+    assert _request_log(box) == ["take ae-v0.13.0.2 restart"]
 
 
 def test_an_idle_pass_never_asks_for_a_request(box: Box) -> None:
@@ -2206,7 +2811,7 @@ def test_a_request_while_a_wrapup_call_is_out_deploys_and_reports_done_ok_once(
     assert box.tag() == "ae-v0.13.0.2"
     assert [c for c in _wrapup_calls(box) if c.startswith("done")] == ["done ok"]
     # Both waits of the pass (before and after the pull) share one answer: one take only.
-    assert _request_log(box).count("take ae-v0.13.0.2") == 1
+    assert _request_log(box).count("take ae-v0.13.0.2 stays") == 1
 
 
 def test_the_host_rebuild_wait_never_asks_for_a_request(box: Box) -> None:
@@ -2214,7 +2819,7 @@ def test_the_host_rebuild_wait_never_asks_for_a_request(box: Box) -> None:
     result = _asked(box, FAKE_BUSY="1", FAKE_REQUEST_TAKE="deploy")
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.2"
-    assert set(_request_log(box)) == {"take ae-v0.13.0.2"}
+    assert set(_request_log(box)) == {"take ae-v0.13.0.2 restart"}
 
 
 def test_the_pending_host_retry_wait_never_takes_a_request(box: Box) -> None:
@@ -2236,7 +2841,9 @@ def test_with_the_compose_exec_the_request_cli_is_called_by_module(box: Box) -> 
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.2"
     assert any(
-        c.endswith("exec -T omnigent python -m ae_omni_policies.deploy_request take ae-v0.13.0.2")
+        c.endswith(
+            "exec -T omnigent python -m ae_omni_policies.deploy_request take ae-v0.13.0.2 stays"
+        )
         for c in box.calls()
     )
 
@@ -2246,7 +2853,7 @@ def test_with_the_gate_the_request_goes_through_the_deploy_request_verb(box: Box
     result = _gate_run(box, busy=1, FAKE_REQUEST_TAKE="deploy")
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.2"
-    assert "gate omnigent deploy-request take ae-v0.13.0.2" in box.calls()
+    assert "gate omnigent deploy-request take ae-v0.13.0.2 stays" in box.calls()
     assert not any(c.startswith("docker") and "deploy_request" in c for c in box.calls())
 
 
@@ -2286,3 +2893,240 @@ def test_a_hanging_request_cli_times_out_on_the_compose_branch(box: Box) -> None
     )
     assert result.returncode == 0, result.stderr
     assert box.tag() == "ae-v0.13.0.1" and "result=deferred" in box.last()
+
+
+# ── the Draft reply launch gate's check (2026-12-11) ──────────────────────
+#
+# The fake stands in for deploy/drafter-context-check.py, run by bash in place of the
+# host venv's python: --versions prints the pair, --check-file records what the file
+# held when the check started (auto-update.sh writes stale first) and writes ok.
+
+FAKE_DRAFTER = """#!/usr/bin/env bash
+pair="${FAKE_DRAFTER_VERSIONS:-cli=2.1.341 sdk=0.2.159}"
+case "$1" in
+  --versions) printf '%s\\n' "$pair" ;;
+  --check-file)
+    printf 'drafter-check started on: %s\\n' "$(cat "$2")" >>"$FAKE_CALLS"
+    printf 'ok %s at=2026-12-11T00:00:00Z\\n' "$pair" >"$2" ;;
+esac
+"""
+STALE_RE = re.compile(r"^stale at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def _drafter(box: Box) -> dict[str, str]:
+    fake = box.bin / "drafter-check"
+    fake.write_text(FAKE_DRAFTER)
+    fake.chmod(0o755)
+    return {"AE_AUTO_UPDATE_DRAFTER_SCRIPT": str(fake), "AE_AUTO_UPDATE_DRAFTER_PY": "bash"}
+
+
+def _drafter_runs(box: Box) -> list[str]:
+    return [c.split(": ", 1)[1] for c in box.calls() if c.startswith("drafter-check started on")]
+
+
+def test_the_drafter_check_runs_once_per_cli_and_sdk_pair(box: Box) -> None:
+    env = _drafter(box)
+    first = box.run(**env)
+    assert first.returncode == 0, first.stderr
+    runs = _drafter_runs(box)
+    assert len(runs) == 1 and STALE_RE.match(runs[0]), runs
+    check = (box.state / "drafter-check").read_text()
+    assert check == "ok cli=2.1.341 sdk=0.2.159 at=2026-12-11T00:00:00Z\n"
+    assert box.run(**env).returncode == 0
+    assert len(_drafter_runs(box)) == 1, "the same pair is not checked again"
+    moved = box.run(**env, FAKE_DRAFTER_VERSIONS="cli=2.1.342 sdk=0.2.159")
+    assert moved.returncode == 0, moved.stderr
+    assert len(_drafter_runs(box)) == 2, "a new CLI version is checked"
+    assert "drafter check passed (cli=2.1.342 sdk=0.2.159)" in moved.stdout
+
+
+def test_a_new_confined_agent_reruns_the_drafter_check(box: Box) -> None:
+    """A line from before agents= (2026-12-12) names fewer agents than --versions: rerun once."""
+    env = _drafter(box)
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "drafter-check").write_text(
+        "ok cli=2.1.341 sdk=0.2.159 at=2026-12-11T00:00:00Z\n"
+    )
+    both = "cli=2.1.341 sdk=0.2.159 agents=community-drafter,issues-reviewer"
+    result = box.run(**env, FAKE_DRAFTER_VERSIONS=both)
+    assert result.returncode == 0, result.stderr
+    assert len(_drafter_runs(box)) == 1
+    assert (box.state / "drafter-check").read_text().startswith(f"ok {both} at=")
+    assert box.run(**env, FAKE_DRAFTER_VERSIONS=both).returncode == 0
+    assert len(_drafter_runs(box)) == 1, "the same versions and agents are not checked again"
+
+
+def test_a_tool_added_to_a_confined_agent_reruns_the_drafter_check(box: Box) -> None:
+    """agents= names each agent's tools since 2026-12-18 (``a:t+t``), read whole by the sed."""
+    env = _drafter(box)
+    tools = "community-drafter:draft_thread+draft_ready+draft_post,issues-reviewer:review_items"
+    before = f"cli=2.1.341 sdk=0.2.159 agents={tools}+review_ready"
+    assert box.run(**env, FAKE_DRAFTER_VERSIONS=before).returncode == 0
+    assert box.run(**env, FAKE_DRAFTER_VERSIONS=before).returncode == 0
+    assert len(_drafter_runs(box)) == 1, "the same tools are not checked again"
+    after = f"cli=2.1.341 sdk=0.2.159 agents={tools}+review_propose+review_ready"
+    assert box.run(**env, FAKE_DRAFTER_VERSIONS=after).returncode == 0
+    assert len(_drafter_runs(box)) == 2, "a new tool is checked"
+    assert (box.state / "drafter-check").read_text().startswith(f"ok {after} at=")
+
+
+def test_a_failed_drafter_check_does_not_rerun_or_fail_the_pass(box: Box) -> None:
+    env = _drafter(box)
+    (box.state).mkdir(parents=True, exist_ok=True)
+    line = "fail cli=2.1.341 sdk=0.2.159 at=2026-12-11T00:00:00Z why=init has memory_paths\n"
+    (box.state / "drafter-check").write_text(line)
+    script = hashlib.sha256((box.bin / "drafter-check").read_bytes()).hexdigest()
+    (box.state / "drafter-check.script").write_text(script + "\n")
+    result = box.run(**env)
+    assert result.returncode == 0, result.stderr
+    assert _drafter_runs(box) == []
+    assert (box.state / "drafter-check").read_text() == line
+
+
+def test_a_changed_drafter_check_script_reruns_a_cached_fail(box: Box) -> None:
+    """A fix to the check itself takes effect on deploy, with no version or agent change."""
+    env = _drafter(box)
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "drafter-check").write_text(
+        "fail cli=2.1.341 sdk=0.2.159 at=2026-12-11T00:00:00Z why=unknown plugin\n"
+    )
+    assert box.run(**env).returncode == 0
+    assert len(_drafter_runs(box)) == 1, "a line with no recorded script hash is stale"
+    assert box.run(**env).returncode == 0
+    assert len(_drafter_runs(box)) == 1, "the same script is not run again"
+    (box.bin / "drafter-check").write_text(FAKE_DRAFTER + "# changed\n")
+    assert box.run(**env).returncode == 0
+    assert len(_drafter_runs(box)) == 2, "a changed script is run again"
+
+
+def test_a_host_rebuild_reruns_the_drafter_check(box: Box) -> None:
+    env = _drafter(box)
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "drafter-check").write_text(
+        "ok cli=2.1.341 sdk=0.2.159 at=2026-12-10T00:00:00Z\n"
+    )
+    box.commit("upstream.lock", "UPSTREAM_TAG=v0.14.0\n")
+    box.git(box.dev, "tag", "ae-v0.14.0.1")
+    box.git(box.dev, "push", "--quiet", "origin", "main", "ae-v0.14.0.1")
+    result = box.run(**env)
+    assert result.returncode == 0, result.stderr
+    calls = box.calls()
+    restart = calls.index("systemctl --user restart ae-omnigent-host.service")
+    started = [i for i, c in enumerate(calls) if c.startswith("drafter-check started on")]
+    assert started and started[-1] > restart, calls
+    assert STALE_RE.match(_drafter_runs(box)[-1])
+
+
+# heal_if_down (2026-12-11): after a reboot the system unit failed to start the server, and every
+# pass said noop for hours because the running tag was the newest.
+HEAL = {"AE_AUTO_UPDATE_SERVER_UNIT": "ae-omnigent.service"}
+
+
+def test_a_dead_server_on_the_newest_tag_is_started_again(box: Box) -> None:
+    box.curl_plan.write_text("7\n")  # the quick probe fails; the health check after up -d passes
+    result = box.run(**HEAL, FAKE_UNIT_STATE="failed")
+    assert result.returncode == 0, result.stderr
+    assert "from=ae-v0.13.0.1 to=none result=restarted" in box.last(), "it runs before the fetch"
+    assert "result=restarted" in (box.state / "log").read_text(), "a restart is logged"
+    assert "still shows failed" in box.last()
+    assert len(box.compose_ups()) == 1
+    assert box.tag() == "ae-v0.13.0.1"
+    assert "systemctl is-active ae-omnigent.service" in box.calls()
+
+
+def test_a_healthy_server_costs_one_probe_and_no_docker_call(box: Box) -> None:
+    result = box.run(**HEAL)
+    assert result.returncode == 0, result.stderr
+    assert "result=noop" in box.last()
+    assert len([c for c in box.calls() if c.startswith("curl")]) == 1
+    assert not any(c.startswith(("docker", "systemctl")) for c in box.calls())
+
+
+@pytest.mark.parametrize("unit_state", ["inactive", "activating", "unknown"])
+def test_a_stopped_or_starting_unit_keeps_the_server_as_it_is(box: Box, unit_state: str) -> None:
+    box.curl_plan.write_text("7\n")
+    result = box.run(**HEAL, FAKE_UNIT_STATE=unit_state)
+    assert result.returncode == 0, result.stderr
+    assert "result=noop" in box.last()
+    assert box.compose_ups() == []
+
+
+def test_a_running_container_is_left_alone(box: Box) -> None:
+    box.curl_plan.write_text("7\n")
+    result = box.run(**HEAL, FAKE_DOCKER_PS="0123456789ab")
+    assert result.returncode == 0, result.stderr
+    assert "result=noop" in box.last()
+    assert box.compose_ups() == []
+
+
+def test_a_failed_restart_fails_the_unit_and_backs_off(box: Box) -> None:
+    box.curl_plan.write_text("7\n22\n")
+    result = box.run(**HEAL)
+    assert result.returncode == 1
+    assert "result=restart-failed" in box.last()
+    assert "AUTO-UPDATE restart-failed" in result.stderr
+    assert len(box.compose_ups()) == 1
+
+    box.calls_log.unlink()
+    box.curl_plan.write_text("7\n")
+    again = box.run(**HEAL, AE_AUTO_UPDATE_FAIL_BACKOFF="600")
+    assert again.returncode == 1
+    assert "backing off" in again.stderr
+    assert "result=restart-failed" in box.last(), "the failure record stays"
+    assert box.compose_ups() == []
+
+
+def test_a_new_tag_on_a_healthy_server_deploys_as_before(box: Box) -> None:
+    box.release("ae-v0.13.0.2")
+    result = box.run(**HEAL)
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "result=ok" in box.last()
+    assert not any(c.startswith("systemctl is-active") for c in box.calls())
+
+
+def test_a_newer_tag_still_deploys_during_the_restart_backoff(box: Box) -> None:
+    box.curl_plan.write_text("7\n22\n")
+    assert box.run(**HEAL).returncode == 1
+    box.release("ae-v0.13.0.2")
+    box.curl_plan.write_text("7\n")  # still down; the deploy's health check then passes
+    result = box.run(**HEAL, AE_AUTO_UPDATE_FAIL_BACKOFF="600")
+    assert result.returncode == 0, result.stderr
+    assert box.tag() == "ae-v0.13.0.2"
+    assert "result=ok" in box.last()
+    assert len(box.compose_ups()) == 2, "the failed restart, then the deploy; no second restart"
+
+
+def test_a_failed_docker_ps_changes_nothing(box: Box) -> None:
+    # Under the root gate the deploy user has no docker access: unknown is not "not running".
+    box.curl_plan.write_text("7\n")
+    result = box.run(**HEAL, FAKE_DOCKER_PS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert "result=noop" in box.last()
+    assert box.compose_ups() == []
+
+
+def test_a_checkout_ahead_of_the_running_tag_is_not_started(box: Box) -> None:
+    # A rolled-back tag leaves the checkout on its compose files; the server runs the old tag.
+    (box.dev / "deploy").mkdir()
+    box.commit("deploy/compose.sh", "changed\n")
+    box.git(box.dev, "tag", "ae-v0.13.0.2")
+    box.git(box.dev, "push", "--quiet", "origin", "main", "ae-v0.13.0.2")
+    box.git(box.box, "fetch", "--quiet", "--tags", "origin")
+    box.git(box.box, "merge", "--quiet", "--ff-only", "origin/main")
+    box.state.mkdir(parents=True, exist_ok=True)
+    (box.state / "failed").write_text("ae-v0.13.0.2\n")
+    box.curl_plan.write_text("7\n")
+    result = box.run(**HEAL)
+    assert result.returncode == 0, result.stderr
+    assert "result=skipped" in box.last()
+    assert box.compose_ups() == []
+    assert "compose files differ" in result.stdout
+
+
+def test_the_deploy_hold_never_restarts_the_server(box: Box) -> None:
+    box.curl_plan.write_text("7\n")
+    result = box.run(**HEAL, FAKE_HOLD=_held()[0])
+    assert result.returncode == 0, result.stderr
+    assert "result=on-hold" in box.last()
+    assert box.compose_ups() == []

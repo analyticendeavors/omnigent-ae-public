@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:17:58 -0800
+Subject: [PATCH] [ae-patch] On a phone the open progress pane fills the chat
+ below its header and the message box hides, draft kept, until Close
+
+---
+ web/src/components/AeActionDock.test.tsx      | 65 ++++++++++++++++++-
+ web/src/components/AeActionDock.tsx           | 40 ++++++++++--
+ .../aeProgress/AeQuestionPane.stories.tsx     | 62 +++++++++++++++---
+ .../components/composer/ComposerControls.tsx  |  2 +
+ web/src/lib/aeFullPane.test.ts                | 26 ++++++++
+ web/src/lib/aeFullPane.ts                     | 40 ++++++++++++
+ web/src/pages/ChatPage.tsx                    |  6 +-
+ 7 files changed, 224 insertions(+), 17 deletions(-)
+ create mode 100644 web/src/lib/aeFullPane.test.ts
+ create mode 100644 web/src/lib/aeFullPane.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index ff122ed5f7d250487c721107e10f67ac0b748754..2fad62fee3337a73d84e455375d8b8175ef4c8cb 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -17,7 +17,12 @@ vi.mock("@/lib/aeFamilyRead", () => ({
+   aeFamilyOf: () => [],
+ }));
+ 
++// A phone's width opens the timeline as the full pane; the default is a desktop.
++const viewport = vi.hoisted(() => ({ mobile: false }));
++vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => viewport.mobile }));
++
+ import { useAePublishDockQuestions } from "@/hooks/useAeActionDockItems";
++import { AE_FULL_PANE_FORM_CLASS } from "@/lib/aeFullPane";
+ import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { dismissAeSwitchFamily, useAeSwitchFamilyRequest } from "@/lib/aeSwitchFamily";
+@@ -119,12 +124,15 @@ function renderDock(texts: string[], pending: Question[] = [], labels?: Record<s
+       <MemoryRouter>
+         <Questions pending={pending} />
+         {/* Mounted where ChatPage mounts it: in the workspace bar, inside the form. */}
+-        <form onSubmit={composerSubmit}>
++        <form onSubmit={composerSubmit} className={AE_FULL_PANE_FORM_CLASS} data-testid="form">
+           <ComposerWorkspaceBar data-testid="composer-workspace-controls">
+             <ComposerPrLink state="ready" prCount={7} prNumber={180} onOpen={() => {}} />
+             <AeActionDock sessionId="s1" />
+             <div className="ml-auto" data-testid="bar-right-cluster" />
+           </ComposerWorkspaceBar>
++          <div data-composer-card="" data-testid="composer-card">
++            <textarea aria-label="Message" defaultValue="" />
++          </div>
+         </form>
+       </MemoryRouter>
+     </QueryClientProvider>,
+@@ -203,6 +211,7 @@ const question: Question = {
+ beforeEach(() => {
+   vi.mocked(authenticatedFetch).mockReset();
+   window.localStorage.clear();
++  viewport.mobile = false;
+ });
+ 
+ afterEach(() => {
+@@ -1570,6 +1579,60 @@ describe("the dock with the chat's progress", () => {
+     expect(screen.getByTestId("ae-dock-row")).toHaveTextContent("Run the inotify fix now");
+   });
+ 
++  describe("on a phone the open timeline fills the screen", () => {
++    beforeEach(() => {
++      viewport.mobile = true;
++    });
++
++    it("marks the tray full, drops the cap and hides the message box until Close", async () => {
++      const { track } = await renderBoth();
++      const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
++      fireEvent.change(box, { target: { value: "half a thought" } });
++      box.setSelectionRange(4, 4);
++      const form = screen.getByTestId("form");
++      // The form's class hides its card while anything in it carries the marker.
++      expect(form).toHaveClass("has-[[data-ae-full]]:[&_[data-composer-card]]:hidden");
++      expect(form.matches(":has([data-ae-full])")).toBe(false);
++      fireEvent.click(track);
++      const tray = screen.getByTestId("ae-dock-tray");
++      expect(tray).toHaveAttribute("data-ae-full");
++      expect(form.matches(":has([data-ae-full])")).toBe(true);
++      expect(screen.getByTestId("ae-dock-scroll")).not.toHaveClass("max-h-[60dvh]");
++      expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("overflow-y-auto");
++      // The dock row moves up for the Close row under it.
++      expect(screen.getByTestId("ae-dock-row")).toHaveClass("bottom-[34px]");
++      const close = screen.getByTestId("ae-full-close");
++      expect(close).toHaveAttribute("type", "button");
++      expect(close).toHaveTextContent("Close to type a message");
++      pressQuietly(close);
++      expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++      expect(screen.queryByTestId("ae-full-close")).toBeNull();
++      expect(form.matches(":has([data-ae-full])")).toBe(false);
++      expect(screen.getByTestId("ae-dock-row")).toHaveClass("bottom-0");
++      // Hidden, never unmounted: the same box with its draft and cursor.
++      expect(screen.getByRole("textbox", { name: "Message" })).toBe(box);
++      expect(box.value).toBe("half a thought");
++      expect(box.selectionStart).toBe(4);
++      expect(document.activeElement).toBe(track);
++    });
++
++    it("keeps the dock's list tray as it is", async () => {
++      const { listCaret } = await renderBoth();
++      fireEvent.click(listCaret);
++      expect(screen.getByTestId("ae-dock-tray")).not.toHaveAttribute("data-ae-full");
++      expect(screen.queryByTestId("ae-full-close")).toBeNull();
++    });
++  });
++
++  it("on a desktop the timeline keeps its cap and the message box", async () => {
++    const { track } = await renderBoth();
++    fireEvent.click(track);
++    expect(screen.getByTestId("ae-dock-tray")).not.toHaveAttribute("data-ae-full");
++    expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-h-[60dvh]");
++    expect(screen.queryByTestId("ae-full-close")).toBeNull();
++    expect(screen.getByTestId("form").matches(":has([data-ae-full])")).toBe(false);
++  });
++
+   it("the dock tray never renders the timeline", async () => {
+     const { listCaret } = await renderBoth();
+     fireEvent.click(listCaret);
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 51871d1d8ccdde320d0180fa6e062b95d64639c9..38624c53f29e109f2b43b16f8e4708ab48a42cd8 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -42,6 +42,8 @@ import { useAeMarkReady } from "@/hooks/useAeMarkReady";
+ import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeSwitchClaudeAccount } from "@/hooks/useAeSwitchClaudeAccount";
+ import { useAeUpdateBranch } from "@/hooks/useAeUpdateBranch";
++import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { aeChatHeaderBottom, aeFullPaneHeight } from "@/lib/aeFullPane";
+ import {
+   type AeBranchUpdate,
+   type AeDockDraft,
+@@ -727,7 +729,7 @@ function useAeBadgeCompaction(
+  * The timeline tray also stops short of the viewport's top. The
+  * cap is written to the element, so it holds before the scroll to the timeline.
+  */
+-function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean) {
++function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full = false) {
+   useLayoutEffect(() => {
+     const scroller = ref.current;
+     const tray = scroller?.parentElement;
+@@ -737,7 +739,10 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean) {
+       // The tray sits on the bar, so its bottom is the bar's top. Its own
+       // padding and border take room above the scroll area.
+       const chrome = scroller.getBoundingClientRect().top - box.top;
+-      const cap = aeTrayMaxHeight(window.innerHeight, box.bottom, chrome);
++      // On a phone the pane fills the chat down from its header: a set height, no cap.
++      const fill = full ? aeFullPaneHeight(box.bottom, aeChatHeaderBottom(tray), chrome) : null;
++      const cap = full ? null : aeTrayMaxHeight(window.innerHeight, box.bottom, chrome);
++      scroller.style.height = fill === null ? "" : `${fill}px`;
+       scroller.style.maxHeight = cap === null ? "" : `${cap}px`;
+     };
+     measure();
+@@ -757,9 +762,10 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean) {
+     return () => {
+       observer?.disconnect();
+       window.removeEventListener("resize", measure);
++      scroller.style.height = "";
+       scroller.style.maxHeight = "";
+     };
+-  }, [ref, open]);
++  }, [ref, open, full]);
+ }
+ 
+ /** Nothing outside a query client (isolated composer tests render without one). */
+@@ -855,6 +861,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const now = Date.now();
+   const summary = aeDockSummary(items);
+   const timelineOpen = openTray === "timeline" && pane;
++  // The viewport, not the container: split view on a desktop keeps the desktop pane.
++  const full = useIsMobileViewport() && timelineOpen;
+   // "confirm": opened by Merge on the strip. With the track the tray holds only
+   // that confirm; without one it is the list, the confirm in its line.
+   const confirmOnly = openTray === "confirm" && pane;
+@@ -867,7 +875,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const open = timelineOpen || dockOpen;
+   const listOpen = dockOpen && !confirmOnly;
+   // Before paint, so the capped height holds from the first frame.
+-  useAeTrayCap(scrollerRef, timelineOpen);
++  useAeTrayCap(scrollerRef, timelineOpen, full);
+   useLayoutEffect(() => {
+     const scroller = listRef.current;
+     if (!dockOpen || !scrollTo || !scroller) return;
+@@ -1021,7 +1029,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           data-ae-dock-row=""
+           data-testid="ae-dock-row"
+           className={cn(
+-            "absolute inset-x-0 bottom-0 flex h-7 items-center gap-1.5 border-t border-border/60 md:h-[30px] md:gap-2",
++            "absolute inset-x-0 flex h-7 items-center gap-1.5 border-t border-border/60 md:h-[30px] md:gap-2",
++            full ? "bottom-[34px]" : "bottom-0",
+             COMPOSER_CONTENT_INSET_CLASS,
+           )}
+         >
+@@ -1115,6 +1124,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           ref={setTray}
+           data-testid="ae-dock-tray"
+           data-ae-tray={timelineOpen ? "timeline" : "dock"}
++          data-ae-full={full ? "" : undefined}
+         >
+           <div
+             ref={scrollerRef}
+@@ -1125,7 +1135,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+                   // when it reached past the scroller (2026-12-09). A thin bar on a
+                   // clear track (the sidebar's colours, always shown) keeps any
+                   // track colour off the card.
+-                  "relative -mx-2 max-h-[60dvh] overflow-x-hidden overflow-y-auto overscroll-contain border-b border-border/60 px-2 [scrollbar-color:var(--muted-foreground)_transparent] [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground [&::-webkit-scrollbar-track]:bg-transparent"
++                  cn(
++                    "relative -mx-2 overflow-x-hidden overflow-y-auto overscroll-contain border-b border-border/60 px-2 [scrollbar-color:var(--muted-foreground)_transparent] [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground [&::-webkit-scrollbar-track]:bg-transparent",
++                    !full && "max-h-[60dvh]",
++                  )
+                 : // Under the track a line parts the list from row 1.
+                   pane
+                   ? "border-b border-border/60"
+@@ -1183,6 +1196,21 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           </div>
+         </div>
+       )}
++      {full && (
++        // Where the message box was, which comes back (draft kept) when this closes.
++        <button
++          type="button"
++          className="absolute inset-x-0 bottom-0 flex h-[34px] items-center justify-center border-t border-border/60 text-[13px] text-muted-foreground hover:text-foreground"
++          onClick={() => {
++            toggle(null);
++            // The button goes with the pane: focus lands on the track that opened it.
++            trackRef.current?.focus();
++          }}
++          data-testid="ae-full-close"
++        >
++          Close to type a message
++        </button>
++      )}
+     </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index 61c3bde2e5d31404547bb2d7702d53fbaf14e2b5..b4785937055bce4c43acf8cf51b8c123fe085417 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -4,7 +4,9 @@ import { useEffect, useState } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { AeActionDock } from "@/components/AeActionDock";
+ import { ComposerWorkspaceBar } from "@/components/composer/ComposerControls";
++import { AE_FULL_PANE_FORM_CLASS } from "@/lib/aeFullPane";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+ import {
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -57,9 +59,11 @@ interface FrameProps {
+   answer: object | null;
+   questions: AeWaitingItem[];
+   open: boolean;
++  /** Drawn as the chat page draws it: header on top, the dock and message box in a form. */
++  page?: boolean;
+ }
+ 
+-function Frame({ answer, questions, open }: FrameProps) {
++function Frame({ answer, questions, open, page = false }: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+     Date.now = () => AE_PROGRESS_PLAN_NOW_MS;
+@@ -99,17 +103,51 @@ function Frame({ answer, questions, open }: FrameProps) {
+     );
+     return () => clearTimeout(timer);
+   }, [open]);
++  const bar = (
++    <MemoryRouter>
++      <ComposerWorkspaceBar data-testid="composer-workspace-controls">
++        <AeActionDock sessionId={SESSION} />
++        <div className="ml-auto flex shrink-0 items-center gap-1">
++          <span aria-hidden className="size-4 rounded-full border-2 border-muted-foreground" />
++        </div>
++      </ComposerWorkspaceBar>
++    </MemoryRouter>
++  );
++  if (page) {
++    return (
++      <QueryClientProvider client={client}>
++        <div className="fixed inset-0 flex flex-col bg-background">
++          <header className="chat-header absolute inset-x-0 top-0 z-30 flex h-14 items-center px-4 text-base md:h-12">
++            Drizzle List
++          </header>
++          <div className="flex-1 space-y-3 overflow-y-auto px-6 pt-16 text-sm text-muted-foreground">
++            <p>Checked the queue: three builds are on their final test runs.</p>
++            <p>The holiday template and the event dates build both have commits in.</p>
++          </div>
++          <form
++            className={cn("relative px-6 pb-5", AE_FULL_PANE_FORM_CLASS)}
++            onSubmit={(event) => event.preventDefault()}
++          >
++            <div className="mx-auto w-full max-w-[44rem]">{bar}</div>
++            <div
++              data-composer-card=""
++              className="mx-auto w-full max-w-[44rem] rounded-2xl border border-border bg-card px-3 pt-3 pb-8"
++            >
++              <textarea
++                aria-label="Message"
++                className="w-full resize-none bg-transparent text-sm outline-none"
++                placeholder="Send a follow-up"
++              />
++            </div>
++          </form>
++        </div>
++      </QueryClientProvider>
++    );
++  }
+   return (
+     <QueryClientProvider client={client}>
+       <div className="flex h-[820px] w-[min(520px,100vw-2rem)] flex-col justify-end">
+-        <MemoryRouter>
+-          <ComposerWorkspaceBar data-testid="composer-workspace-controls">
+-            <AeActionDock sessionId={SESSION} />
+-            <div className="ml-auto flex shrink-0 items-center gap-1">
+-              <span aria-hidden className="size-4 rounded-full border-2 border-muted-foreground" />
+-            </div>
+-          </ComposerWorkspaceBar>
+-        </MemoryRouter>
++        {bar}
+         <div className="relative rounded-2xl border border-border bg-card px-3 pt-3 pb-8 text-sm text-muted-foreground">
+           Send a follow-up
+         </div>
+@@ -131,3 +169,9 @@ export const Closed: Story = {};
+ export const Open: Story = { args: { open: true } };
+ export const NoRecordClosed: Story = { args: { answer: null } };
+ export const NoRecordOpen: Story = { args: { answer: null, open: true } };
++/** The chat page: on a phone the open pane fills it and the message box hides until Close. */
++export const PageClosed: Story = { args: { page: true }, parameters: { layout: "fullscreen" } };
++export const PageOpen: Story = {
++  args: { page: true, open: true },
++  parameters: { layout: "fullscreen" },
++};
+diff --git a/web/src/components/composer/ComposerControls.tsx b/web/src/components/composer/ComposerControls.tsx
+index 73eb2737437555c7f27f9149870d3deb024d7934..f0ab233b65421eff719757234bc356cfef650c53 100644
+--- a/web/src/components/composer/ComposerControls.tsx
++++ b/web/src/components/composer/ComposerControls.tsx
+@@ -17,6 +17,7 @@ import {
+   DropdownMenuTrigger,
+ } from "@/components/ui/dropdown-menu";
+ import { cn } from "@/lib/utils";
++import { AE_FULL_PANE_BAR_CLASS } from "@/lib/aeFullPane";
+ import { permissionModeConcept } from "@/lib/nativeHarnessModes";
+ import {
+   COMPOSER_COLLAPSED_LABEL_CLASS,
+@@ -43,6 +44,7 @@ export function ComposerWorkspaceBar({ className, ...props }: ComponentPropsWith
+         "composer-workspace-surface group/composer-workspace relative z-0 -mb-px flex has-[[data-ae-dock-open]]:rounded-tl-none has-[[data-ae-dock-open]]:rounded-tr-none has-[[data-ae-dock-open]]:z-20 has-[[data-ae-dock-row]]:h-14 has-[[data-ae-dock-row]]:pb-[30px] md:has-[[data-ae-dock-row]]:h-[67px] md:has-[[data-ae-dock-row]]:pb-9 h-7 min-w-0 items-center gap-0.5 rounded-t-2xl border border-b-0 border-border py-0.5 md:h-[37px] md:gap-2 md:py-1.5",
+         COMPOSER_CONTENT_INSET_CLASS,
+         COMPOSER_TRAY_INSET_CLASS,
++        AE_FULL_PANE_BAR_CLASS,
+         className,
+       )}
+       {...props}
+diff --git a/web/src/lib/aeFullPane.test.ts b/web/src/lib/aeFullPane.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac5942ae6de7af42d222db0bf88167b30765152a
+--- /dev/null
++++ b/web/src/lib/aeFullPane.test.ts
+@@ -0,0 +1,26 @@
++import { describe, expect, it } from "vitest";
++import { aeChatHeaderBottom, aeFullPaneHeight } from "./aeFullPane";
++
++describe("aeFullPaneHeight", () => {
++  it("fills from under the header to the bar, less the gap and the tray's chrome", () => {
++    // A 390x844 phone: header bottom 56, bar top 760, 5 px of tray chrome.
++    expect(aeFullPaneHeight(760, 56, 5)).toBe(695);
++  });
++
++  it("keeps a floor, and waits for a measured bar", () => {
++    expect(aeFullPaneHeight(120, 100, 5)).toBe(96);
++    expect(aeFullPaneHeight(0, 56, 5)).toBeNull();
++  });
++});
++
++describe("aeChatHeaderBottom", () => {
++  it("finds the nearest chat header up the tree, or 0 without one", () => {
++    document.body.innerHTML =
++      '<div><header class="chat-header"></header><form><div id="tray"></div></form></div>';
++    const header = document.querySelector(".chat-header")!;
++    header.getBoundingClientRect = () => ({ bottom: 56 }) as DOMRect;
++    expect(aeChatHeaderBottom(document.getElementById("tray")!)).toBe(56);
++    document.body.innerHTML = '<div id="alone"></div>';
++    expect(aeChatHeaderBottom(document.getElementById("alone")!)).toBe(0);
++  });
++});
+diff --git a/web/src/lib/aeFullPane.ts b/web/src/lib/aeFullPane.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..024a42c2f89f4b987ff62c383917976cbe41e0ca
+--- /dev/null
++++ b/web/src/lib/aeFullPane.ts
+@@ -0,0 +1,40 @@
++// On a phone the open timeline fills the chat below its header, and the message
++// box hides (never unmounts, so the draft and its cursor stay) until it closes.
++// The dock's tray carries data-ae-full while it does; the bar and the composer's
++// form key their looks on that marker. Desktop keeps the 60% tray. omnigent-ae, 2026-12-09.
++
++/** The gap between the chat header and the full pane's top edge, in px. */
++const AE_FULL_PANE_GAP = 4;
++
++/** The least the full pane scrolls in, in px, should the header sit over the bar. */
++const AE_FULL_PANE_MIN = 96;
++
++/**
++ * The full pane's scroll height in px: from just under the chat header down to the
++ * bar's top, less the tray's own chrome above the scroll area. Null while the bar
++ * is unmeasured.
++ */
++export function aeFullPaneHeight(barTop: number, headerBottom: number, chrome: number) {
++  if (barTop <= 0) return null;
++  return Math.max(AE_FULL_PANE_MIN, Math.floor(barTop - headerBottom - AE_FULL_PANE_GAP - chrome));
++}
++
++/** The chat header nearest the tray: the full pane stops under it. */
++export function aeChatHeaderBottom(from: Element): number {
++  for (let up = from.parentElement; up; up = up.parentElement) {
++    const header = up.querySelector(".chat-header");
++    if (header) return header.getBoundingClientRect().bottom;
++  }
++  return 0;
++}
++
++/** The message box's form: its card hides while the full pane is open. */
++export const AE_FULL_PANE_FORM_CLASS = "has-[[data-ae-full]]:[&_[data-composer-card]]:hidden";
++
++/**
++ * The workspace bar while the full pane is open: one 34 px row more for "Close to
++ * type a message", and a closed bottom edge where the message box was. The double
++ * `has` outranks the bar's own dock-row height.
++ */
++export const AE_FULL_PANE_BAR_CLASS =
++  "has-[[data-ae-full]]:mb-0 has-[[data-ae-full]]:h-[62px] has-[[data-ae-full]]:pb-[36px] has-[[data-ae-full]]:has-[[data-ae-dock-row]]:h-[90px] has-[[data-ae-full]]:has-[[data-ae-dock-row]]:pb-[64px] has-[[data-ae-full]]:rounded-b-2xl has-[[data-ae-full]]:border-b";
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 461b18c14ca0fc5ec82a6be4035575a996eaefe3..13fc729ac1d0288fd6e8ae1a38c58bb83a54f6a8 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -74,6 +74,7 @@ import { AE_MENU_NOTE_CLASS, AE_MENU_WIDTH_CLASS } from "@/lib/aeMenuRow";
+ import { aeModelRowForDigit } from "@/lib/aeModelShortcut";
+ import { AePlanLimitsPopover } from "@/components/AePlanLimits";
+ import { AeActionDock } from "@/components/AeActionDock";
++import { AE_FULL_PANE_FORM_CLASS } from "@/lib/aeFullPane";
+ import { AeTokenDefrag } from "@/components/AeTokenDefrag";
+ import { SessionTeamControl } from "@/components/AeTeamControl";
+ import { aeNoteStartOn } from "@/hooks/useAeSessionPreset";
+@@ -3659,7 +3660,10 @@ function ComposerImpl(
+   return (
+     <form
+       onSubmit={handleSubmit}
+-      className="chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]"
++      className={cn(
++        "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
++        AE_FULL_PANE_FORM_CLASS,
++      )}
+     >
+       {/* Hidden file input for the attach button */}
+       <input

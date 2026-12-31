@@ -117,6 +117,12 @@ STARTUP_DELAY_S = 30.0
 POLL_S = 60.0
 FABRIC_EVERY_S = 3600.0
 FABRIC_RETRY_S = 300.0
+# 2026-12-19: after a restart the capacities Logic App is cold and misses the 8 s list
+# call, so the first Fabric pass is unread and the Admin Center showed "cost targets could
+# not be read" for the whole 300 s wait. The first FABRIC_QUICK_RETRIES retries after an
+# unread pass come this soon instead.
+FABRIC_QUICK_RETRY_S = 60.0
+FABRIC_QUICK_RETRIES = 2
 FABRIC_REFRESH_WAIT_S = 60.0
 AZURE_KICK_EVERY = timedelta(hours=1)
 LIST_SCOPE_MAX = 100
@@ -1588,22 +1594,33 @@ def _fabric_unread() -> bool:
     return bool(note) or any(r.get("error") for r in rows)
 
 
+def _fabric_wait(unread: bool, misses: int) -> tuple[float, int]:
+    """The wait before the next Fabric pass and the updated count of unread passes in a row.
+    The first :data:`FABRIC_QUICK_RETRIES` retries are quick; a read pass resets the count."""
+    if not unread:
+        return FABRIC_EVERY_S, 0
+    wait = FABRIC_QUICK_RETRY_S if misses < FABRIC_QUICK_RETRIES else FABRIC_RETRY_S
+    return wait, misses + 1
+
+
 async def _loop() -> None:
     await asyncio.sleep(STARTUP_DELAY_S)
     next_fabric = 0.0
+    misses = 0
     while True:
         due = _dirty or time.monotonic() >= next_fabric
         try:
             await tick(fabric_due=due)
             if due:
-                wait = FABRIC_RETRY_S if _fabric_unread() else FABRIC_EVERY_S
+                wait, misses = _fabric_wait(_fabric_unread(), misses)
                 next_fabric = time.monotonic() + wait
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001  the loop must outlive any one bad pass
             _logger.warning("cost targets: tick failed (%s)", type(exc).__name__)
             if due:
-                next_fabric = time.monotonic() + FABRIC_RETRY_S
+                wait, misses = _fabric_wait(True, misses)
+                next_fabric = time.monotonic() + wait
         await asyncio.sleep(POLL_S)
 
 

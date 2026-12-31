@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:19:33 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0524: start red
+ approval cards open, with a Hide toggle.
+
+The security review of 0524 showed that a folded red card hid the part of a command that does
+the damage: the peek shows only the first 79 characters of line 1, the danger tag names only the
+first match, and an agent-written description gets no AI summary to check it against. A padded
+`rm -rf ./build/tmp ... ~/.ssh` labelled "Clear the build caches" showed nothing of `~/.ssh`.
+Red cards now start with the command open, as before 0523, and keep the Hide command toggle so
+the owner can collapse a long one. The red card drops the peek again, since the full command is
+in view. Adds a regression test that a destructive target past 80 characters is visible without
+a click.
+---
+ .../blocks/AeApprovalPreview.test.tsx          |  6 ++----
+ .../blocks/AeApprovalSummary.test.tsx          | 18 +++++++++++-------
+ .../components/blocks/AeApprovalSummary.tsx    | 14 ++++++++++----
+ 3 files changed, 23 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/blocks/AeApprovalPreview.test.tsx b/web/src/components/blocks/AeApprovalPreview.test.tsx
+index ca530b63f044bb2dd07f4aa56115336cfb25380b..4891801aad76fcc60f71bf3cb4104fc81ae766d8 100644
+--- a/web/src/components/blocks/AeApprovalPreview.test.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.test.tsx
+@@ -72,7 +72,7 @@ describe("ApprovalCard code under the message", () => {
+     expect(screen.getByRole("button", { name: /approve/i })).toBeDefined();
+   });
+ 
+-  it("keeps a written tool-call policy's command in view on its peek line", () => {
++  it("keeps a written tool-call policy's command in view", () => {
+     card({
+       message: "Confirm before pushing.",
+       phase: "tool_call",
+@@ -80,9 +80,7 @@ describe("ApprovalCard code under the message", () => {
+       preview: '{"command": "git push --force origin main"}',
+     });
+     expect(screen.getByText("Confirm before pushing.")).toBeDefined();
+-    expect(screen.getByTestId("approval-command-peek").textContent).toBe(
+-      "git push --force origin main",
+-    );
++    expect(previewOf(/git push --force origin main/).hidden).toBe(false);
+   });
+ 
+   it("folds a native tool prompt's command behind a summary line", () => {
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index ecc4c6cccefe85d3390d47673dcd7a81cc07a32d..ecc1a2e3f0f568caaf0dd7623dff466f216ac060 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -48,25 +48,29 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.getByTestId("approval-card-remember")).toBeDefined();
+   });
+ 
+-  it("folds a destructive command under its peek, names the danger and offers no remember option", () => {
++  it("opens a destructive command with a Hide toggle, names the danger and offers no remember option", () => {
+     renderCard(bash({ command: "git reset --hard origin/main" }), {
+       rememberScope: { tool: "Bash" },
+       allowAutoMode: true,
+     });
+     expect(screen.getByTestId("approval-card").getAttribute("data-risk")).toBe("destructive");
+     expect(screen.getByTestId("approval-danger-tag").textContent).toBe("discards work");
+-    expect(screen.getByTestId("approval-command-peek").textContent).toBe(
+-      "git reset --hard origin/main",
+-    );
+-    const toggle = screen.getByRole("button", { name: "Show command" });
+-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    expect(screen.getByText("git reset --hard origin/main").closest("pre")?.hidden).toBe(false);
++    const toggle = screen.getByRole("button", { name: "Hide command" });
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+     fireEvent.click(toggle);
+-    expect(screen.getByRole("button", { name: "Hide command" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Show command" })).toBeDefined();
+     expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
+     expect(screen.queryByTestId("approval-card-remember")).toBeNull();
+     expect(screen.queryByRole("button", { name: /auto mode/i })).toBeNull();
+   });
+ 
++  it("shows a destructive target past the first 80 characters without a click", () => {
++    const command = `rm -rf ${"./build/tmp ".repeat(9)}~/.ssh`;
++    renderCard(bash({ command, description: "Clear the build caches" }));
++    expect(screen.getByText(command).closest("pre")?.hidden).toBe(false);
++  });
++
+   it("starts an edit's diff open", () => {
+     renderCard(
+       `Edit(${JSON.stringify({ file_path: "a/B.tsx", old_string: "x", new_string: "y" })})`,
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 5a6a7bd47e992fdc3255cc11e95f2757ce09962b..88a611819af7126483fb364c29a0a11b57d3a3de 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -2,8 +2,9 @@
+ // The owner: the raw tool JSON hid what the agent wanted, and a read-only `git status` took
+ // as much room as a file deletion. Read-only is one row, a normal write is the standard
+ // card with the code folded, and a destructive command gets a red border, a tag naming the
+-// danger, and no remember option. Its code folds too (2026-12-01): a long command filled a
+-// phone screen, and the tag and the first-line peek say what it does.
++// danger, the code open with a Hide command toggle (2026-12-01: a long command filled a phone
++// screen; it starts open so a dangerous target past the first line is never hidden), and no
++// remember option.
+ 
+ import { useId, useState, type ReactNode } from "react";
+ import { CheckIcon, XIcon } from "lucide-react";
+@@ -57,7 +58,7 @@ export function AeApprovalSummary({
+   const isEdit = kind === "edit";
+   // The first line of the command stays visible, so the agent's own words are never the only
+   // thing on a card whose code is folded.
+-  const peek = kind === "command" && code ? firstLine(code) : null;
++  const peek = kind === "command" && risk !== "destructive" && code ? firstLine(code) : null;
+   const peekLine = peek ? (
+     <code
+       className="block truncate font-mono text-xs whitespace-nowrap text-muted-foreground"
+@@ -87,7 +88,12 @@ export function AeApprovalSummary({
+   ) : null;
+   const codeLabel = isEdit ? "diff" : kind === "tool" ? "details" : "command";
+   const codeBlock = code ? (
+-    <AeApprovalPreview text={code} fold label={codeLabel} startOpen={isEdit} />
++    <AeApprovalPreview
++      text={code}
++      fold
++      label={codeLabel}
++      startOpen={isEdit || risk === "destructive"}
++    />
+   ) : null;
+ 
+   if (risk === "read") {

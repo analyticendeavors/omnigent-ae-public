@@ -311,19 +311,65 @@ async def test_apply_then_undo_through_the_routes(client: httpx.AsyncClient, wor
     assert again.status_code == 409
 
 
-async def test_apply_after_the_preset_changed_is_a_409(
-    client: httpx.AsyncClient, world: World
-) -> None:
-    sugs = await _filed(client, world, {})
+async def _edit_mine(client: httpx.AsyncClient, change: Any) -> None:
     state = (await client.get("/v1/ae/roles")).json()
     state.pop("starters")
     state.pop("builtin_personas")
-    state["presets"][0]["description"] = "edited by hand"
+    mine = next(p for p in state["presets"] if p["id"] == "mine")
+    change(mine)
     assert (await client.put("/v1/ae/roles", json=state)).status_code == 200
-    refused = await client.post(f"/v1/ae/preset-suggestions/{sugs['own']['id']}/apply", json={})
+
+
+async def _listed(client: httpx.AsyncClient, sid: str) -> dict[str, Any]:
+    listed = (await client.get("/v1/ae/preset-suggestions")).json()["suggestions"]
+    return next(s for s in listed if s["id"] == sid)
+
+
+async def test_apply_is_a_409_only_when_its_own_field_changed(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    sugs = await _filed(client, world, {})
+    sid = sugs["own"]["id"]
+    assert sugs["own"]["stale"] is False and sugs["own"]["stale_message"] is None
+    await _edit_mine(client, lambda p: p.update(description="edited by hand"))
+    assert (await _listed(client, sid))["stale"] is False
+    await _edit_mine(client, lambda p: p["roles"].update(planner={**SONNET_HIGH, "effort": "low"}))
+    shown = await _listed(client, sid)
+    assert shown["stale"] is True and shown["can_apply"] is False
+    assert "Planner changed since the review" in shown["stale_message"]
+    refused = await client.post(f"/v1/ae/preset-suggestions/{sid}/apply", json={})
     assert refused.status_code == 409
     assert refused.json()["error"]["code"] == "preset_changed"
     assert "Dismiss it or edit the preset yourself" in refused.json()["error"]["message"]
+
+
+async def test_apply_all_through_the_route(client: httpx.AsyncClient, world: World) -> None:
+    await _enable(client, {})
+    world.reviewer("conv_all", owner=None)
+    builder = {"mode": "fixed", "model": role_prefs.HAIKU, "effort": "low"}
+    filed = await client.post(
+        "/v1/ae/sessions/conv_all/preset-suggestions",
+        json=_submit_body(
+            _own(),
+            _own(title="Build on Haiku", changes=[{"path": "roles.builder", "value": builder}]),
+        ),
+    )
+    assert filed.status_code == 200, filed.text
+    review_id = filed.json()["review_id"]
+    done = await client.post("/v1/ae/preset-suggestions/apply-all", json={"review_id": review_id})
+    assert done.status_code == 200, done.text
+    body = done.json()
+    assert sorted(s["title"] for s in body["applied"]) == ["Build on Haiku", "Plan on Sonnet"]
+    assert all(s["can_undo"] for s in body["applied"]) and body["skipped"] == []
+    mine = next(p for p in body["roles"]["presets"] if p["id"] == "mine")
+    assert mine["roles"]["builder"] == builder
+    assert mine["roles"]["planner"]["model"] == role_prefs.SONNET
+    missing = await client.post("/v1/ae/preset-suggestions/apply-all", json={"review_id": "rv_x"})
+    assert missing.status_code == 404
+    extra = await client.post(
+        "/v1/ae/preset-suggestions/apply-all", json={"review_id": review_id, "x": 1}
+    )
+    assert extra.status_code == 422
 
 
 async def test_the_actions_need_the_right_user(
@@ -379,15 +425,11 @@ async def test_the_issue_route_is_admin_only_and_posts_to_the_private_repo(
     assert off.status_code == 503 and off.json()["error"]["code"] == "github_off"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     with respx.mock(assert_all_called=True) as mock:
-        mock.get("https://api.github.com/repos/analyticendeavors/omnigent-ae").respond(
-            200, json={"private": True}
-        )
-        route = mock.post("https://api.github.com/repos/analyticendeavors/omnigent-ae/issues")
-        route.respond(
-            201, json={"html_url": "https://github.com/analyticendeavors/omnigent-ae/issues/9"}
-        )
+        mock.get("https://api.github.com/repos/acme/ideas").respond(200, json={"private": True})
+        route = mock.post("https://api.github.com/repos/acme/ideas/issues")
+        route.respond(201, json={"html_url": "https://github.com/acme/ideas/issues/9"})
         ok = await client.post(url, json={}, headers=OWNER)
         sent = json.loads(route.calls[0].request.content)
     assert ok.status_code == 200, ok.text
@@ -403,6 +445,36 @@ async def test_the_issue_route_is_admin_only_and_posts_to_the_private_repo(
     assert (await client.post(url, json={}, headers=OWNER)).status_code == 409
     own_url = f"/v1/ae/preset-suggestions/{sugs['own']['id']}/issue"
     assert (await client.post(own_url, json={}, headers=OWNER)).status_code == 409
+
+
+async def test_the_issue_route_refuses_while_no_issue_repo_is_set(
+    client: httpx.AsyncClient,
+    world: World,
+    ae_admins: set[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No built-in repo since 2026-12-29: unset, the click is refused and nothing is reserved."""
+    sugs = await _filed(client, world, OWNER)
+    sid = sugs["starter"]["id"]
+    monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
+    monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
+    for unset in (None, "  "):
+        if unset is None:
+            monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+        else:
+            monkeypatch.setenv("AE_PRESET_ISSUE_REPO", unset)
+        with respx.mock(assert_all_called=False) as mock:
+            refused = await client.post(
+                f"/v1/ae/preset-suggestions/{sid}/issue", json={}, headers=OWNER
+            )
+            assert not mock.calls
+        assert refused.status_code == 503
+        error = refused.json()["error"]
+        assert error["code"] == "issue_repo_unset"
+        assert "AE_PRESET_ISSUE_REPO" in error["message"]
+    listed = (await client.get("/v1/ae/preset-suggestions", headers=OWNER)).json()
+    starter = next(s for s in listed["suggestions"] if s["id"] == sid)
+    assert starter["status"] == "open"
 
 
 async def test_the_issue_route_reports_a_github_failure_and_a_custom_repo(
@@ -615,10 +687,8 @@ async def test_apply_and_undo_sync_the_task_and_show_the_changes(
 
 
 def _starter_issue_mocks(mock: respx.MockRouter, *, private: bool = True) -> respx.Route:
-    mock.get("https://api.github.com/repos/analyticendeavors/omnigent-ae").respond(
-        200, json={"private": private}
-    )
-    return mock.post("https://api.github.com/repos/analyticendeavors/omnigent-ae/issues")
+    mock.get("https://api.github.com/repos/acme/ideas").respond(200, json={"private": private})
+    return mock.post("https://api.github.com/repos/acme/ideas/issues")
 
 
 async def test_a_public_issue_repo_is_refused_and_the_answer_is_cached(
@@ -631,7 +701,7 @@ async def test_a_public_issue_repo_is_refused_and_the_answer_is_cached(
     url = f"/v1/ae/preset-suggestions/{sugs['starter']['id']}/issue"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     with respx.mock(assert_all_called=False) as mock:
         create = _starter_issue_mocks(mock, private=False)
         refused = await client.post(url, json={}, headers=OWNER)
@@ -655,7 +725,7 @@ async def test_a_second_click_during_an_open_issue_is_409_in_progress(
     url = f"/v1/ae/preset-suggestions/{sid}/issue"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     preset_suggestions.store().reserve_issue(sid)
     second = await client.post(url, json={}, headers=OWNER)
     assert second.status_code == 409 and second.json()["error"]["code"] == "issue_in_progress"
@@ -697,7 +767,7 @@ async def test_a_failed_issue_call_puts_the_suggestion_back_to_open(
     url = f"/v1/ae/preset-suggestions/{sugs['starter']['id']}/issue"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     with respx.mock() as mock:
         create = _starter_issue_mocks(mock)
         create.respond(500, json={"message": "down"})
@@ -784,7 +854,7 @@ async def test_a_stale_issue_reservation_counts_as_free(
     url = f"/v1/ae/preset-suggestions/{sid}/issue"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     store = preset_suggestions.store()
     held = datetime.now(UTC) - timedelta(minutes=5)
     store.reserve_issue(sid, now=held)
@@ -808,7 +878,7 @@ async def test_a_mark_failure_after_the_issue_is_retried_and_logs_the_url(
     url = f"/v1/ae/preset-suggestions/{sid}/issue"
     monkeypatch.setenv("AE_GITHUB_TOKEN", "gh-test")
     monkeypatch.delenv("AE_GITHUB_API_URL", raising=False)
-    monkeypatch.delenv("AE_PRESET_ISSUE_REPO", raising=False)
+    monkeypatch.setenv("AE_PRESET_ISSUE_REPO", "acme/ideas")
     real = preset_suggestions.SuggestionStore.mark_issue
     fails = {"left": 1}
 

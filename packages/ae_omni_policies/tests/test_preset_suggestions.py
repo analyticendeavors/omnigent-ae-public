@@ -265,7 +265,7 @@ def test_apply_writes_the_preset_and_undo_restores_it(
     mine = next(p for p in state.presets if p.id == "mine")
     assert mine.roles.planner.model == role_prefs.SONNET
     assert next(p.id for p in state.presets if p.id != "mine") == "other"
-    assert ps.public(done, "ann")["can_undo"] is True
+    assert ps.public(done, "ann", now=NOW)["can_undo"] is True
     assert "before" not in ps.public(done, "ann")
     undone, revision = sugs.undo("ann", record["id"], roles=roles, now=NOW)
     assert undone["status"] == "undone" and revision == 3
@@ -276,19 +276,46 @@ def test_apply_writes_the_preset_and_undo_restores_it(
     assert again["status"] == "applied"
 
 
-def test_apply_refuses_a_preset_that_changed_or_went(
+def _edit(
+    store: RolePrefsStore,
+    preset_id: str = "mine",
+    *,
+    set_roles: dict[str, Any] | None = None,
+    **update: Any,
+) -> None:
+    """Change ann's preset *preset_id* by hand: top-level fields, or entries of ``roles``."""
+    state = store.get("ann")
+    edited = []
+    for p in state.presets:
+        if p.id == preset_id:
+            raw = p.model_dump(mode="json")
+            raw["roles"] = raw["roles"] | (set_roles or {})
+            p = role_prefs.Preset.model_validate(raw | update)
+        edited.append(p)
+    store.put("ann", RolesPut(**{**state.model_dump(), "presets": edited}))
+
+
+def _live(roles: RolePrefsStore, preset_id: str = "mine") -> dict[str, Any]:
+    return next(p for p in roles.get("ann").presets if p.id == preset_id).model_dump(mode="json")
+
+
+HAIKU_LOW = {"mode": "fixed", "model": role_prefs.HAIKU, "effort": "low"}
+OPUS_LOW = {"mode": "fixed", "model": "claude-opus-5-5", "effort": "low"}
+
+
+def test_apply_refuses_when_its_own_field_moved_or_the_preset_went(
     sugs: ps.SuggestionStore, roles: RolePrefsStore
 ) -> None:
     record = _applied(sugs, roles)
-    state = roles.get("ann")
-    edited = [
-        p.model_copy(update={"description": "edited"}) if p.id == "mine" else p
-        for p in state.presets
-    ]
-    roles.put("ann", RolesPut(**{**state.model_dump(), "presets": edited}))
-    with pytest.raises(ps.SuggestionError, match="changed since the review on 2026-10-24") as err:
+    _edit(roles, set_roles={"planner": OPUS_LOW})
+    with pytest.raises(
+        ps.SuggestionError, match="Planner changed since the review on 2026-10-24"
+    ) as err:
         sugs.apply("ann", record["id"], roles=roles)
     assert (err.value.status, err.value.code) == (409, "preset_changed")
+    assert "claude-opus-5-5 low" in err.value.message
+    assert _live(roles)["roles"]["planner"] == OPUS_LOW
+    assert sugs.get(record["id"])["status"] == "open"
     state = roles.get("ann")
     gone = [p for p in state.presets if p.id != "mine"]
     roles.put(
@@ -300,20 +327,178 @@ def test_apply_refuses_a_preset_that_changed_or_went(
     assert err.value.code == "preset_gone"
 
 
-def test_undo_refuses_when_the_preset_is_no_longer_what_apply_wrote(
+def test_edits_to_other_fields_keep_a_suggestion_applicable(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    record = _applied(sugs, roles)
+    _edit(roles, description="edited", set_roles={"builder": HAIKU_LOW})
+    done, _ = sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    assert done["status"] == "applied"
+    live = _live(roles)
+    assert live["roles"]["planner"] == SONNET_HIGH
+    assert live["description"] == "edited" and live["roles"]["builder"] == HAIKU_LOW
+
+
+def test_applying_one_suggestion_leaves_its_siblings_applicable(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    _submit(
+        sugs,
+        roles,
+        _own(title="Planner on Sonnet"),
+        _own(title="Builder on Haiku", changes=[{"path": "roles.builder", "value": HAIKU_LOW}]),
+        _own(
+            title="Reviewer 1 on Haiku",
+            changes=[{"path": "roles.reviewer.reviewers.0", "value": HAIKU_LOW}],
+        ),
+    )
+    listed, _ = sugs.list_for("ann")
+    by_title = {r["title"]: r for r in listed}
+    sugs.apply("ann", by_title["Reviewer 1 on Haiku"]["id"], roles=roles, now=NOW)
+    listed, _ = sugs.list_for("ann")
+    assert sugs.stale_messages(listed, roles) == {}
+    sugs.apply("ann", by_title["Builder on Haiku"]["id"], roles=roles, now=NOW)
+    sugs.apply("ann", by_title["Planner on Sonnet"]["id"], roles=roles, now=NOW)
+    live = _live(roles)
+    assert live["roles"]["planner"] == SONNET_HIGH
+    assert live["roles"]["builder"] == HAIKU_LOW
+    assert live["roles"]["reviewer"]["reviewers"][0] == HAIKU_LOW
+    # Undo of the first one puts back only its own field.
+    sugs.undo("ann", by_title["Reviewer 1 on Haiku"]["id"], roles=roles, now=NOW)
+    live = _live(roles)
+    assert live["roles"]["reviewer"]["reviewers"][0]["model"] == role_prefs.SONNET
+    assert live["roles"]["planner"] == SONNET_HIGH and live["roles"]["builder"] == HAIKU_LOW
+
+
+def test_stale_messages_name_only_suggestions_whose_field_moved(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    record = _applied(sugs, roles)
+    _edit(roles, description="edited")
+    listed, _ = sugs.list_for("ann")
+    assert sugs.stale_messages(listed, roles) == {}
+    _edit(roles, set_roles={"planner": OPUS_LOW})
+    listed, _ = sugs.list_for("ann")
+    stale = sugs.stale_messages(listed, roles)
+    assert list(stale) == [record["id"]] and "Planner changed" in stale[record["id"]]
+    shown = ps.public(listed[0], "ann", stale.get(record["id"]))
+    assert shown["stale"] is True and shown["can_apply"] is False
+
+
+def test_undo_refuses_when_its_field_is_no_longer_what_apply_wrote(
     sugs: ps.SuggestionStore, roles: RolePrefsStore
 ) -> None:
     record = _applied(sugs, roles)
     sugs.apply("ann", record["id"], roles=roles)
-    state = roles.get("ann")
-    edited = [
-        p.model_copy(update={"description": "later"}) if p.id == "mine" else p
-        for p in state.presets
-    ]
-    roles.put("ann", RolesPut(**{**state.model_dump(), "presets": edited}))
-    with pytest.raises(ps.SuggestionError) as err:
+    _edit(roles, description="later")
+    _edit(roles, set_roles={"planner": OPUS_LOW})
+    with pytest.raises(
+        ps.SuggestionError, match="changed after this suggestion was applied"
+    ) as err:
         sugs.undo("ann", record["id"], roles=roles)
     assert (err.value.status, err.value.code) == (409, "preset_changed")
+    assert _live(roles)["roles"]["planner"] == OPUS_LOW
+
+
+def test_undo_keeps_other_fields_edited_after_apply(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    record = _applied(sugs, roles)
+    before_planner = _live(roles)["roles"]["planner"]
+    sugs.apply("ann", record["id"], roles=roles)
+    _edit(roles, description="later")
+    undone, _ = sugs.undo("ann", record["id"], roles=roles)
+    assert undone["status"] == "undone"
+    live = _live(roles)
+    assert live["roles"]["planner"] == before_planner and live["description"] == "later"
+
+
+def test_apply_all_applies_skips_stale_and_conflicts(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    review = _submit(
+        sugs,
+        roles,
+        _own(title="Planner on Sonnet"),
+        _own(title="Builder on Haiku", changes=[{"path": "roles.builder", "value": HAIKU_LOW}]),
+        _own(title="Helper on Opus", changes=[{"path": "roles.helper", "value": OPUS_LOW}]),
+        _own(
+            title="Helper on Sonnet",
+            changes=[{"path": "roles.helper", "value": SONNET_HIGH}],
+        ),
+        _own(
+            title="Other builder on Haiku",
+            preset_id="other",
+            changes=[{"path": "roles.builder", "value": HAIKU_LOW}],
+        ),
+    )
+    _edit(roles, set_roles={"planner": OPUS_LOW})
+    applied, skipped = sugs.apply_all("ann", review["id"], roles=roles, now=NOW)
+    assert sorted(r["title"] for r in applied) == ["Builder on Haiku", "Other builder on Haiku"]
+    titles = {r["id"]: r["title"] for r in sugs.list_for("ann")[0]}
+    reasons = {titles[s["id"]]: s["reason"] for s in skipped}
+    assert reasons == {
+        "Planner on Sonnet": "stale",
+        "Helper on Opus": "conflict",
+        "Helper on Sonnet": "conflict",
+    }
+    live = _live(roles)
+    assert live["roles"]["builder"] == HAIKU_LOW and live["roles"]["planner"] == OPUS_LOW
+    assert live["roles"]["helper"]["model"] == role_prefs.HAIKU
+    assert _live(roles, "other")["roles"]["builder"] == HAIKU_LOW
+    # Each applied item keeps its own Undo.
+    mine = next(r for r in applied if r["preset_id"] == "mine")
+    undone, _ = sugs.undo("ann", mine["id"], roles=roles, now=NOW)
+    assert undone["status"] == "undone"
+    # A second run finds nothing left to apply and skips the same items again.
+    again, skipped_again = sugs.apply_all("ann", review["id"], roles=roles, now=NOW)
+    assert again == [] and len(skipped_again) == 3
+
+
+def test_apply_all_is_all_or_nothing_per_preset(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    review = _submit(
+        sugs,
+        roles,
+        _own(title="Planner on Sonnet"),
+        _own(title="Builder on Haiku", changes=[{"path": "roles.builder", "value": HAIKU_LOW}]),
+        _own(
+            title="Other builder on Haiku",
+            preset_id="other",
+            changes=[{"path": "roles.builder", "value": HAIKU_LOW}],
+        ),
+    )
+    put = roles.put
+    calls = {"n": 0}
+
+    def flaky(user: str, body: RolesPut) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise role_prefs.RolesSaveError("disk full")
+        return put(user, body)
+
+    monkeypatch.setattr(roles, "put", flaky)
+    before = _live(roles)
+    applied, skipped = sugs.apply_all("ann", review["id"], roles=roles, now=NOW)
+    assert [r["preset_id"] for r in applied] == ["other"]
+    assert sorted(s["reason"] for s in skipped) == ["failed", "failed"]
+    assert _live(roles) == before
+    statuses = {r["title"]: r["status"] for r in sugs.list_for("ann")[0]}
+    assert statuses == {
+        "Planner on Sonnet": "open",
+        "Builder on Haiku": "open",
+        "Other builder on Haiku": "applied",
+    }
+
+
+def test_apply_all_refuses_a_review_with_nothing_of_yours(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    review = _submit(sugs, roles, _own())
+    with pytest.raises(ps.SuggestionError) as err:
+        sugs.apply_all("bob", review["id"], roles=roles)
+    assert err.value.status == 404
 
 
 def test_apply_keeps_the_insights_setting(sugs: ps.SuggestionStore, roles: RolePrefsStore) -> None:
@@ -478,6 +663,10 @@ def test_apply_that_loses_its_final_write_is_settled_by_the_next_try(
     settled, _ = sugs.apply("ann", record["id"], roles=roles, now=NOW)
     assert settled["status"] == "applied"
     assert roles.get("ann").revision == 2  # nothing was applied twice
+    # The recovered Apply can still be undone (it takes the live preset as its after copy).
+    undone, _ = sugs.undo("ann", record["id"], roles=roles, now=NOW)
+    assert undone["status"] == "undone"
+    assert _live(roles)["roles"]["planner"] == record["before"]["roles"]["planner"]
 
 
 def test_undo_that_loses_its_final_write_is_settled_by_the_next_try(
@@ -579,12 +768,16 @@ def test_changes_text_reads_a_role_row_and_other_paths() -> None:
         "changes": [
             {"path": "roles.planner", "value": SONNET_HIGH},
             {"path": "rules.auto_raises", "value": 1},
+            {"path": "roles.reviewer.reviewers.0", "value": HAIKU_LOW},
         ],
     }
     text = ps.changes_text(record)
-    first, second = text.splitlines()
+    first, second, third = text.splitlines()
     assert first.startswith("Planner: ") and f"{role_prefs.SONNET} high" in first
     assert " to " in first and second.startswith("rules.auto_raises: ")
+    assert third == f"Reviewer 1: {role_prefs.SONNET} medium to {role_prefs.HAIKU} low"
+    record["changes"] = [{"path": "roles.reviewer.reviewers.2", "value": HAIKU_LOW}]
+    assert ps.changes_text(record) == f"Reviewer 3: persona security to {role_prefs.HAIKU} low"
 
 
 def test_an_own_suggestion_on_an_unchanged_starter_copy_is_refused(
@@ -757,3 +950,210 @@ def test_submit_refuses_a_title_that_is_only_the_preset_name(
     with pytest.raises(ps.SuggestionError) as err:
         _submit(sugs, roles, _own(title="Mine:"))
     assert err.value.status == 422 and "only the preset name" in str(err.value)
+
+
+def test_undo_of_a_rule_moved_off_its_default_puts_the_default_back(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    _submit(
+        sugs,
+        roles,
+        _own(
+            title="Separate lists", changes=[{"path": "rules.review_merge", "value": "separate"}]
+        ),
+    )
+    (record,), _ = sugs.list_for("ann")
+    assert "review_merge" not in record["before"]["rules"]  # the default is left out
+    sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    assert _live(roles)["rules"]["review_merge"] == "separate"
+    undone, _ = sugs.undo("ann", record["id"], roles=roles, now=NOW)
+    assert undone["status"] == "undone"
+    assert _live(roles)["rules"].get("review_merge", "merged") == "merged"
+
+
+def test_apply_all_checks_stale_before_conflicts(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    reviewer = copy.deepcopy(_live(roles)["roles"]["reviewer"])
+    whole = copy.deepcopy(reviewer)
+    whole["reviewers"] = whole["reviewers"][:1]
+    review = _submit(
+        sugs,
+        roles,
+        _own(title="One reviewer", changes=[{"path": "roles.reviewer", "value": whole}]),
+        _own(
+            title="Reviewer 2 on Haiku",
+            changes=[{"path": "roles.reviewer.reviewers.1", "value": HAIKU_LOW}],
+        ),
+    )
+    edited = copy.deepcopy(reviewer)
+    edited["reviewers"][0] = OPUS_LOW
+    _edit(roles, set_roles={"reviewer": edited})
+    applied, skipped = sugs.apply_all("ann", review["id"], roles=roles, now=NOW)
+    assert [r["title"] for r in applied] == ["Reviewer 2 on Haiku"]
+    assert [s["reason"] for s in skipped] == ["stale"]
+
+
+def test_apply_all_stops_when_the_suggestions_file_cannot_be_written(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    review = _submit(
+        sugs,
+        roles,
+        _own(title="Planner on Sonnet"),
+        _own(
+            title="Other builder on Haiku",
+            preset_id="other",
+            changes=[{"path": "roles.builder", "value": HAIKU_LOW}],
+        ),
+    )
+    _fail_nth_save(sugs, monkeypatch, 2)  # the first group's applying write lands, applied fails
+    applied, skipped = sugs.apply_all("ann", review["id"], roles=roles, now=NOW)
+    assert applied == []
+    assert [s["reason"] for s in skipped] == ["failed", "failed"]
+    assert "Press Apply on it to finish" in skipped[0]["message"]
+    assert _live(roles)["roles"]["planner"] == SONNET_HIGH  # the first preset did change
+    assert _live(roles, "other")["roles"]["builder"] != HAIKU_LOW  # the second was never written
+    first = next(r for r in sugs.list_for("ann")[0] if r["title"] == "Planner on Sonnet")
+    assert first["status"] == "applying"
+    settled, _ = sugs.apply("ann", first["id"], roles=roles, now=NOW)
+    assert settled["status"] == "applied"
+    undone, _ = sugs.undo("ann", first["id"], roles=roles, now=NOW)
+    assert undone["status"] == "undone"
+
+
+# -- Undo window and history (vote preset-history-r1, 2026-12-21)
+
+
+def test_undo_ends_24_hours_after_apply(sugs: ps.SuggestionStore, roles: RolePrefsStore) -> None:
+    record = _applied(sugs, roles)
+    done, _ = sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    assert done["applied_at"] == "2026-10-24T12:00:00Z"
+    almost = NOW + ps.UNDO_WINDOW - timedelta(seconds=1)
+    shown = ps.public(done, "ann", now=almost)
+    assert shown["can_undo"] is True
+    assert shown["undo_until"] == "2026-10-25T12:00:00Z"
+    assert shown["done_at"] == "2026-10-24T12:00:00Z"
+    late = NOW + ps.UNDO_WINDOW
+    assert ps.public(done, "ann", now=late)["can_undo"] is False
+    with pytest.raises(ps.SuggestionError) as err:
+        sugs.undo("ann", record["id"], roles=roles, now=late)
+    assert err.value.status == 409 and err.value.code == "undo_expired"
+    # The refusal changes nothing: still applied, preset still on the new value.
+    (still,), _ = sugs.list_for("ann")
+    assert still["status"] == "applied"
+    assert _live(roles)["roles"]["planner"]["model"] == role_prefs.SONNET
+    # Inside the window Undo still works.
+    undone, _ = sugs.undo("ann", record["id"], roles=roles, now=almost)
+    assert undone["status"] == "undone"
+
+
+def test_reapply_starts_a_new_window(sugs: ps.SuggestionStore, roles: RolePrefsStore) -> None:
+    record = _applied(sugs, roles)
+    sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    sugs.undo("ann", record["id"], roles=roles, now=NOW + timedelta(hours=1))
+    later = NOW + timedelta(hours=30)
+    again, _ = sugs.apply("ann", record["id"], roles=roles, now=later)
+    assert ps.undo_until(again) == later + ps.UNDO_WINDOW
+    assert ps.public(again, "ann", now=later + timedelta(hours=2))["can_undo"] is True
+
+
+def test_stamp_rules() -> None:
+    stamped = {"applied_at": "2026-10-20T00:00:00Z"}
+    assert ps._stamp({"status": "undoing", **stamped}, "applied", NOW) == {}
+    assert ps._stamp({"status": "applied", **stamped}, "undoing", NOW) == {}
+    assert ps._stamp({"status": "open"}, "applied", NOW) == {"applied_at": ps._iso(NOW)}
+    began = {"updated_at": "2026-10-21T08:00:00Z"}
+    assert ps._stamp({"status": "applying", **began}, "applied", NOW) == {
+        "applied_at": "2026-10-21T08:00:00Z"
+    }
+    # A record from before the stamp: its updated_at is frozen on the next write.
+    assert ps._stamp({"status": "applied", **began}, "undoing", NOW) == {
+        "applied_at": "2026-10-21T08:00:00Z"
+    }
+    assert ps._stamp({"status": "open"}, "dismissed", NOW) == {}
+
+
+def _stored(sugs: ps.SuggestionStore, sid: str) -> dict[str, Any]:
+    return next(r for r in sugs._data["suggestions"] if r["id"] == sid)
+
+
+def test_a_failed_undo_does_not_renew_a_legacy_window(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    record = _applied(sugs, roles)
+    sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    legacy = _stored(sugs, record["id"])
+    legacy.pop("applied_at")
+    legacy["updated_at"] = ps._iso(NOW)
+    # The field moved by hand, so Undo fails after writing undoing and putting applied back.
+    _edit(roles, set_roles={"planner": {**SONNET_HIGH, "effort": "low"}})
+    with pytest.raises(ps.SuggestionError) as err:
+        sugs.undo("ann", record["id"], roles=roles, now=NOW + timedelta(hours=23))
+    assert err.value.code == "preset_changed"
+    after = _stored(sugs, record["id"])
+    assert after["status"] == "applied"
+    assert ps.undo_until(after) == NOW + ps.UNDO_WINDOW
+
+
+def test_a_recovered_apply_keeps_its_start(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    """The preset changed at NOW but the final write failed; recovery days later settles it."""
+    record = _applied(sugs, roles)
+    sugs.apply("ann", record["id"], roles=roles, now=NOW)
+    stuck = _stored(sugs, record["id"])
+    stuck.pop("applied_at")
+    stuck.update(status="applying", prev_status="open", updated_at=ps._iso(NOW))
+    later = NOW + timedelta(days=3)
+    settled, _ = sugs.apply("ann", record["id"], roles=roles, now=later)
+    assert settled["status"] == "applied" and settled["applied_at"] == ps._iso(NOW)
+    assert ps.public(settled, "ann", now=later)["can_undo"] is False
+
+
+def test_a_time_without_an_offset_reads_as_utc() -> None:
+    naive = {"status": "applied", "updated_at": "2026-10-24T12:00:00"}
+    assert ps.undo_until(naive) == NOW + ps.UNDO_WINDOW
+    assert ps.public({**naive, "kind": "own"}, None, now=NOW)["undo_until"] == (
+        "2026-10-25T12:00:00Z"
+    )
+
+
+def test_undo_window_falls_back_to_updated_at_and_spares_undoing() -> None:
+    old = {"status": "applied", "updated_at": "2026-10-24T12:00:00Z"}
+    assert ps.undo_until(old) == NOW + ps.UNDO_WINDOW
+    assert ps.undo_open(old, NOW + timedelta(hours=1)) is True
+    assert ps.undo_open(old, NOW + timedelta(hours=25)) is False
+    # A half-finished Undo is always settled, whatever the clock says.
+    assert ps.undo_open({**old, "status": "undoing"}, NOW + timedelta(days=90)) is True
+    assert ps.undo_until({"status": "dismissed", "updated_at": "2026-10-24T12:00:00Z"}) is None
+    assert ps.undo_until({"status": "applied"}) is None
+
+
+def test_history_text_reads_short_model_names(
+    sugs: ps.SuggestionStore, roles: RolePrefsStore
+) -> None:
+    record = _applied(sugs, roles)
+    text = ps.history_text(record)
+    assert text.startswith("Planner: ") and "claude-" not in text
+    assert ps.public(record, "ann", now=NOW)["history_text"] == text
+    sonnet55 = {"mode": "fixed", "model": "claude-sonnet-5-5", "effort": "medium"}
+    sonnet56 = {**sonnet55, "model": "claude-sonnet-5-6"}
+    assert ps._short_role(sonnet55, sonnet56) == "Sonnet 5.5 to Sonnet 5.6"
+    assert ps._short_role(sonnet55, {**sonnet55, "effort": "low"}) == "effort medium to low"
+    assert (
+        ps._short_role(sonnet55, {**sonnet56, "effort": "low"})
+        == "Sonnet 5.5 medium to Sonnet 5.6 low"
+    )
+    assert ps._short_role({"mode": "auto"}, sonnet55) == "auto to claude-sonnet-5-5 medium"
+
+
+def test_public_for_a_dismissed_record(sugs: ps.SuggestionStore, roles: RolePrefsStore) -> None:
+    record = _applied(sugs, roles)
+    # Applied and undone first: History dates the dismissal, not the old Apply.
+    sugs.apply("ann", record["id"], roles=roles, now=NOW - timedelta(days=5))
+    sugs.undo("ann", record["id"], roles=roles, now=NOW - timedelta(days=5))
+    gone = sugs.dismiss("ann", record["id"], False, now=NOW)
+    shown = ps.public(gone, "ann", now=NOW)
+    assert shown["undo_until"] is None and shown["can_undo"] is False
+    assert shown["done_at"] == "2026-10-24T12:00:00Z"

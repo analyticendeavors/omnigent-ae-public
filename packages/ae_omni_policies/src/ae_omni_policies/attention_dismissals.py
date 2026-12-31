@@ -9,7 +9,8 @@ clock for an item missing from a scope that read fresh and clean, and drops the 
 an hour of that, so a problem that was fixed and later recurs shows again.
 
 Snooze (2026-11-16, D2 phase 2) lives in the same file under the same lock: a record with
-``kind: "snooze"`` and ``until`` hides the item until that time, or sooner when the item gets
+``kind: "snooze"`` and ``until`` hides the item until that time (a preset slot or, for
+``pick``, a time the viewer chose), or sooner when the item gets
 worse (the same comparators), and a dismissal and a snooze of one item replace each other.
 A record without ``kind`` is a dismissal.
 
@@ -44,7 +45,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ae_omni_policies import taskstore
+from ae_omni_policies import community_issues, git_issues, taskstore
 
 _logger = logging.getLogger(__name__)
 
@@ -142,6 +143,16 @@ def _stepped(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
     return "it grew a step" if int(now.get("step") or 0) > int(old.get("step") or 0) else None
 
 
+def _kill(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
+    # 2026-12-17: the kill's time is read time minus an age in whole seconds, so it wobbles by a
+    # second or two between readings; the guard never stops two renders that close together.
+    return (
+        "another render was stopped"
+        if int(now.get("kill_at") or 0) > int(old.get("kill_at") or 0) + 2
+        else None
+    )
+
+
 def _units(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
     added = _numbers(now, "units") - _numbers(old, "units")
     if added:
@@ -214,6 +225,29 @@ def _post_today(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
     return "its time moved" if now.get("due") != old.get("due") else None
 
 
+def _dbx_live(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
+    if now.get("state") != "failed":
+        return None
+    if old.get("state") != "failed":
+        return "its send to the tracker failed"
+    # Dismissed while failed: a later failure (new text or time) still comes back.
+    return (
+        "another send to the tracker failed" if now.get("failure") != old.get("failure") else None
+    )
+
+
+def _yt_comments(old: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
+    # Back only when a comment newer than any open one arrives (review round 1, 2026-12-09):
+    # answering the newest one moves the fingerprint back, which must not resurface the row.
+    try:
+        newer = datetime.fromisoformat(str(now["newest"])) > datetime.fromisoformat(
+            str(old["newest"])
+        )
+    except (KeyError, TypeError, ValueError):
+        newer = now.get("newest") != old.get("newest")
+    return "a new comment came in" if newer else None
+
+
 #: Kind to comparator. A kind with none (a stale or unreadable box reading) is never dismissible.
 COMPARATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], str | None]] = {
     "pr-failing": _pr_failing,
@@ -230,6 +264,9 @@ COMPARATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], str | No
     "memory": _amber_to_red,
     "container": _amber_to_red,
     "guard": _amber_to_red,
+    "kill": _kill,
+    "queue": _stepped,
+    "frozen": _stepped,
     "mount": _stepped,
     "temp": _stepped,
     "litter": _stepped,
@@ -253,6 +290,18 @@ COMPARATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], str | No
     "family-over": _family,
     "post-overdue": _post_late,
     "post-today": _post_today,
+    "dbx-live": _dbx_live,
+    "yt-comments": _yt_comments,
+    # Livestreams (2026-12-10): back when a task it did not have is open on the stream.
+    **dict.fromkeys(("stream-empty", "stream-tasks"), git_issues.worse),
+    # Shorts to link (2026-12-10): back when another Short of that episode is ready.
+    "studio-link": git_issues.worse,
+    # Shorts review (2026-12-19): back when another clip of the stream needs the owner.
+    "shorts-review": git_issues.worse,
+    # GitHub issues (2026-12-09): one comparator for every kind, so a tier change keeps the record.
+    **dict.fromkeys(git_issues.KINDS, git_issues.worse),
+    # From the community (2026-12-10): back only when they write again, not when it turns red.
+    **dict.fromkeys(community_issues.KINDS, community_issues.worse),
 }
 
 _SECRET_BACK = "it expires, goes missing or is refused, or its date moves"
@@ -275,6 +324,9 @@ BACK_IF = {
     "memory": "it turns red",
     "container": "it turns red",
     "guard": "it turns red",
+    "kill": "another render is stopped",
+    "queue": "the wait doubles",
+    "frozen": "twice as many are frozen",
     "mount": "it turns red or fills another 5 points",
     "temp": "it turns red or the pile doubles again",
     "litter": "it turns red or the pile doubles again",
@@ -296,6 +348,13 @@ BACK_IF = {
     "family-over": "it is over the flag again on another day",
     "post-overdue": "it is 3 days late, or a week late",
     "post-today": "its time moves",
+    "dbx-live": "a send to the tracker fails",
+    "yt-comments": "a new comment comes in",
+    **dict.fromkeys(("stream-empty", "stream-tasks"), "something new is open on that stream"),
+    "studio-link": "another Short of that episode is ready to link",
+    "shorts-review": "another Short of that stream needs you, or its publish fails",
+    **dict.fromkeys(git_issues.KINDS, git_issues.BACK_IF),
+    **dict.fromkeys(community_issues.KINDS, community_issues.BACK_IF),
 }
 
 
@@ -346,33 +405,151 @@ def judge(
     return (why is None), why
 
 
-#: The three snooze choices, as the page sends them.
-SNOOZE_CHOICES = ("tomorrow", "monday", "week")
+#: The snooze choices a page sends (2026-12-15): each id names the slot, not the menu word, so a
+#: menu drawn at 10:59 and pressed at 11:01 still gets the 1:00 PM it showed.
+SNOOZE_CHOICES = (
+    "today_1pm",
+    "today_6pm",
+    "tomorrow_am",
+    "tomorrow_pm",
+    "weekend",
+    "next_monday",
+    "next_tuesday",
+    "pick",
+)
+#: Older pages and a rollback still send these; they keep their old meaning.
+LEGACY_SNOOZE_CHOICES = ("tomorrow", "monday", "week")
 SNOOZE_HOUR = 9
+CODE_SNOOZE_TIME = "attention_snooze_time"
+CODE_SNOOZE_PAST = "attention_snooze_past"
+#: ``at`` must be at least this far ahead and at most this far.
+PICK_MIN = timedelta(seconds=60)
+PICK_MAX = timedelta(days=366)
+_AT_MAX_CHARS = 40
+_SLOTS = {
+    "today_1pm": (13, "Later today 1:00 PM"),
+    "today_6pm": (18, "Later today 6:00 PM"),
+}
+
+
+class SnoozeRefused(Exception):
+    """A snooze choice the server will not take: 422 for a malformed one, 409 for a slot that
+    has passed. The route answers it through ``_error`` (status, code, message)."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
 
 
 def is_snooze(record: Mapping[str, Any]) -> bool:
     return record.get("kind") == "snooze"
 
 
+def _local(day: Any, hour: int, zone: ZoneInfo) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, 0, tzinfo=zone).astimezone(UTC)
+
+
 def snooze_until(choice: str, now: datetime, tz: str | None = None) -> datetime:
-    """When a snooze of *choice* ends, as a UTC instant.
+    """When a snooze of *choice* ends, as a UTC instant (every choice but ``pick``).
 
-    ``tomorrow`` is 09:00 the next day and ``monday`` is 09:00 on the next Monday (a week away
-    when today is Monday), both on the home clock (``AE_TASK_STORE_TZ``, read the way
-    ``secret_alerts`` reads it); ``week`` is seven days from now.
+    ``tomorrow`` and ``tomorrow_am`` are 09:00 the next day, ``tomorrow_pm`` 13:00; ``monday`` and
+    ``next_monday`` are 09:00 on the next Monday (a week away when today is Monday, and
+    ``next_monday`` also skips a Monday that is tomorrow, as My Task does), ``next_tuesday`` the
+    day after that; ``weekend`` is Saturday 09:00; ``today_1pm`` and ``today_6pm`` are today at
+    13:00 and 18:00; all on the home clock (``AE_TASK_STORE_TZ``, read the way ``secret_alerts``
+    reads it). ``week`` is seven days from now. Presets never land in a DST gap.
 
-    :raises ValueError: for a choice that is not one of :data:`SNOOZE_CHOICES`.
+    :raises ValueError: for a choice that is not a preset (``pick`` included).
     """
-    if choice not in SNOOZE_CHOICES:
-        raise ValueError(f"snooze until one of: {', '.join(SNOOZE_CHOICES)}")
     if choice == "week":
         return now + timedelta(days=7)
+    known = (*SNOOZE_CHOICES, *LEGACY_SNOOZE_CHOICES)
+    if choice not in known or choice == "pick":
+        raise ValueError(f"snooze until one of: {', '.join(known)}")
     zone = ZoneInfo(tz or taskstore.Settings.from_env().tz)
     today = now.astimezone(zone).date()
-    days = 1 if choice == "tomorrow" else 7 - today.weekday()
-    day = today + timedelta(days=days)
-    return datetime(day.year, day.month, day.day, SNOOZE_HOUR, 0, tzinfo=zone).astimezone(UTC)
+    if choice in ("tomorrow", "tomorrow_am"):
+        return _local(today + timedelta(days=1), SNOOZE_HOUR, zone)
+    if choice == "tomorrow_pm":
+        return _local(today + timedelta(days=1), 13, zone)
+    if choice in _SLOTS:
+        return _local(today, _SLOTS[choice][0], zone)
+    if choice == "weekend":
+        return _local(today + timedelta(days=5 - today.weekday()), SNOOZE_HOUR, zone)
+    days = 7 - today.weekday()
+    if choice != "monday" and days == 1:
+        days += 7  # Sunday: Monday is tomorrow, so the "next" one is the week after
+    if choice == "next_tuesday":
+        days += 1
+    return _local(today + timedelta(days=days), SNOOZE_HOUR, zone)
+
+
+def _time_refusal(message: str) -> SnoozeRefused:
+    return SnoozeRefused(422, CODE_SNOOZE_TIME, message)
+
+
+def _parse_at(at: Any, now: datetime, zone: ZoneInfo) -> datetime:
+    """The picked instant in UTC. Strict on purpose: :func:`parse` accepts naive text."""
+    if at is None:
+        raise _time_refusal(
+            "Pick a date needs at: a time with a UTC offset, such as 2026-12-31T17:00:00Z."
+        )
+    stamp = "at must be an ISO 8601 time such as 2026-12-31T17:00:00Z; got "
+    if not isinstance(at, str) or len(at) > _AT_MAX_CHARS:
+        raise _time_refusal(f"{stamp}{repr(at)[:_AT_MAX_CHARS]}.")
+    try:
+        value = datetime.fromisoformat(at)
+    except ValueError:
+        raise _time_refusal(f"{stamp}{repr(at)[:_AT_MAX_CHARS]}.") from None
+    if value.utcoffset() is None:
+        raise _time_refusal(
+            "at has no UTC offset; add Z or an offset such as -08:00, so the time is not guessed."
+        )
+    try:
+        value = value.astimezone(UTC)
+    except (OverflowError, ValueError):
+        raise _time_refusal(f"{stamp}{repr(at)[:_AT_MAX_CHARS]}.") from None
+    if value < now + PICK_MIN:
+        raise _time_refusal("Pick a time at least a minute from now.")
+    if value > now + PICK_MAX:
+        limit = (now + PICK_MAX).astimezone(zone).date().isoformat()
+        raise _time_refusal(f"Pick a time within a year (before {limit}).")
+    return value
+
+
+def resolve_snooze(choice: str, at: Any, now: datetime, tz: str | None = None) -> datetime:
+    """The one entry both snooze routes use: *choice* (and *at* for ``pick``) to a UTC instant.
+
+    :raises SnoozeRefused: 422 for an unknown choice or a bad ``at``; 409 when ``today_1pm``,
+        ``today_6pm`` or ``weekend`` has already passed on the home clock.
+    """
+    known = (*SNOOZE_CHOICES, *LEGACY_SNOOZE_CHOICES)
+    if choice not in known:
+        raise _time_refusal(
+            f"until must be one of: {', '.join(SNOOZE_CHOICES)} (older pages may still send "
+            "tomorrow, monday or week)."
+        )
+    zone = ZoneInfo(tz or taskstore.Settings.from_env().tz)
+    if choice == "pick":
+        return _parse_at(at, now, zone)
+    if at is not None:
+        raise _time_refusal("at goes only with until pick; drop at or send pick.")
+    until = snooze_until(choice, now, tz)
+    if choice in _SLOTS and until < now + PICK_MIN:
+        raise SnoozeRefused(
+            409,
+            CODE_SNOOZE_PAST,
+            f"{_SLOTS[choice][1]} has already passed on the home clock; pick another time.",
+        )
+    if choice == "weekend" and now.astimezone(zone).weekday() >= 5:
+        raise SnoozeRefused(
+            409,
+            CODE_SNOOZE_PAST,
+            "This weekend has already passed on the home clock; pick another time.",
+        )
+    return until
 
 
 def judge_snooze(

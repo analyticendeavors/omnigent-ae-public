@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:35:37 -0800
+Subject: [PATCH] [ae-patch] Fix the fix check findings on 0721: the first card
+ woken takes the mark, only a sent answer marks, and a dependency re-run never
+ marks
+
+The fix check on 0721 found two things and two nits.
+
+1. A woken card that took the plain at-bottom path left the mark live, so the wake loop went on
+   and the next tall card took it as well: the view ended on the second card below the answer.
+   A wake now always takes the mark, whatever path the card acts on, so the loop stops at the
+   first card in order.
+2. Any click or keyup inside the card counted as an answer (a fold, a choice not yet sent, typing
+   in the Other box), so an agent's cancel after one still handed over. The card's answer sender
+   is now wrapped with aeAnswerVia (ApprovalCard's submit), and only a sent answer marks: an
+   option, Submit, Approve or Deny, Explain more, and a card key such as Enter on a picked choice.
+3. The mark is set from its own effect keyed only to pending, so a re-run for a new scroll lock or
+   conversation id while the card is still pending never marks.
+4. A card revealed before (a chat switch back) now registers as a waiter without moving on mount,
+   so it can take a handoff.
+
+AeAnswerHandoff.test.tsx checks the answer paths on real cards.
+---
+ .../blocks/AeAnswerHandoff.test.tsx           | 184 ++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |   7 +-
+ web/src/hooks/useAeRevealTop.test.tsx         | 120 +++++++++++-
+ web/src/hooks/useAeRevealTop.ts               |  68 ++++---
+ 4 files changed, 345 insertions(+), 34 deletions(-)
+ create mode 100644 web/src/components/blocks/AeAnswerHandoff.test.tsx
+
+diff --git a/web/src/components/blocks/AeAnswerHandoff.test.tsx b/web/src/components/blocks/AeAnswerHandoff.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbdd04ee33ddd103420683373288055610175289
+--- /dev/null
++++ b/web/src/components/blocks/AeAnswerHandoff.test.tsx
+@@ -0,0 +1,184 @@
++import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  ConversationScrollLockContext,
++  type ConversationScrollLock,
++} from "@/components/ai-elements/conversation";
++import { useAeCardKeys } from "@/hooks/useAeCardKeys";
++import { useChatStore } from "@/store/chatStore";
++import { ApprovalCard } from "./ApprovalCard";
++
++// The handoff after an answer, on real cards (2026-12-12): only an answer the card sends
++// (an option, Submit, Enter on a picked choice) hands over to the next pending card.
++
++let frames: Map<number, FrameRequestCallback>;
++let nextFrame: number;
++let scrollIntoView: ReturnType<typeof vi.fn>;
++let n = 0;
++
++const QUESTION = {
++  questions: [
++    {
++      question: "Which framework?",
++      header: "Framework",
++      options: [{ label: "React" }, { label: "Vue" }],
++      multiSelect: false,
++    },
++  ],
++};
++
++function Keys() {
++  useAeCardKeys();
++  return null;
++}
++
++function Chat({
++  lock,
++  first,
++  firstStatus,
++  next,
++}: {
++  lock: ConversationScrollLock;
++  first: string;
++  firstStatus: "pending" | "responded";
++  next: string;
++}) {
++  return (
++    <ConversationScrollLockContext.Provider value={lock}>
++      <Keys />
++      <div data-testid="chat" style={{ overflowY: "auto" }}>
++        <div>
++          <div data-testid="first">
++            <ApprovalCard
++              elicitationId={first}
++              message="Which framework?"
++              phase="ask_user_question"
++              policyName="claude_native_ask_user_question"
++              contentPreview=""
++              requestedSchema={{}}
++              status={firstStatus}
++              response={null}
++              askUserQuestion={QUESTION}
++              conversationId="conv_handoff"
++              onSubmit={vi.fn()}
++            />
++          </div>
++          <div data-testid="next">
++            <ApprovalCard
++              elicitationId={next}
++              message="Run the build?"
++              phase="tool_call"
++              policyName="approve_shell_commands"
++              contentPreview="Run the build?"
++              requestedSchema={{}}
++              status="pending"
++              response={null}
++              conversationId="conv_handoff"
++              onSubmit={vi.fn()}
++            />
++          </div>
++        </div>
++      </div>
++    </ConversationScrollLockContext.Provider>
++  );
++}
++
++const runFrame = () =>
++  act(() => {
++    const due = [...frames.entries()];
++    frames.clear();
++    for (const [, cb] of due) cb(0);
++  });
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  useChatStore.setState({ conversationId: "conv_handoff", blocks: [] });
++  frames = new Map();
++  nextFrame = 1;
++  scrollIntoView = vi.fn();
++  HTMLElement.prototype.scrollIntoView = scrollIntoView as never;
++  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
++    frames.set(nextFrame, cb);
++    return nextFrame++;
++  });
++  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
++  // Every node 900 px tall at the top of a 600 px view.
++  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
++    top: 0,
++    bottom: 900,
++    left: 0,
++    right: 100,
++    width: 100,
++    height: 900,
++    x: 0,
++    y: 0,
++    toJSON: () => ({}),
++  });
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++});
++
++/** Mounts both cards, lets every watch end, runs `act` on the first card, then marks it answered. */
++function answerFirst(actOnFirst: (first: HTMLElement) => void) {
++  const [first, next] = [`handoff-first-${n}`, `handoff-next-${n++}`];
++  const lock: ConversationScrollLock = {
++    stopScroll: vi.fn(),
++    scrollToBottom: vi.fn(),
++    state: { isAtBottom: true, escapedFromLock: false },
++  };
++  const view = render(<Chat lock={lock} first={first} firstStatus="pending" next={next} />);
++  Object.defineProperty(view.getByTestId("chat"), "clientHeight", { value: 600 });
++  runFrame();
++  act(() => void vi.advanceTimersByTime(1600));
++  runFrame();
++  actOnFirst(view.getByTestId("first"));
++  scrollIntoView.mockClear();
++  view.rerender(<Chat lock={lock} first={first} firstStatus="responded" next={next} />);
++  runFrame();
++  runFrame();
++  const nextCard = view.getByTestId("next");
++  const moved = scrollIntoView.mock.contexts.some((el) => nextCard.contains(el as Node));
++  view.unmount();
++  return moved;
++}
++
++describe("ApprovalCard handoff after an answer", () => {
++  it("hands over after an option press", () => {
++    expect(answerFirst((first) => fireEvent.click(within(first).getByText("React")))).toBe(true);
++  });
++
++  // Card keys skip a focused text box, so Enter from the Other choice (or Submit) sends it.
++  it("hands over after an Other answer sent with Enter or with Submit", () => {
++    const typeOther = (first: HTMLElement) => {
++      const toggle = within(first).getByTestId("ask-user-question-custom-toggle");
++      fireEvent.click(toggle);
++      fireEvent.change(within(first).getByTestId("ask-user-question-custom-input"), {
++        target: { value: "Svelte" },
++      });
++      return toggle;
++    };
++    const enter = (first: HTMLElement) => {
++      const toggle = typeOther(first);
++      toggle.focus();
++      fireEvent.keyDown(toggle, { key: "Enter" });
++    };
++    const submit = (first: HTMLElement) => {
++      typeOther(first);
++      fireEvent.click(within(first).getByTestId("ask-user-question-submit"));
++    };
++    expect(answerFirst(enter)).toBe(true);
++    expect(answerFirst(submit)).toBe(true);
++  });
++
++  it("does not hand over after a press that sends no answer", () => {
++    const moved = answerFirst((first) => {
++      fireEvent.click(within(first).getByTestId("ask-user-question-custom-toggle"));
++      fireEvent.keyUp(within(first).getByTestId("ask-user-question-custom-input"), { key: "a" });
++    });
++    expect(moved).toBe(false);
++  });
++});
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 748a2516876142982da8eec7e0850ae5c66c9e2f..d1f45ee461c4e46570c3e0b1ce07691917106471 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -53,7 +53,7 @@ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+ import { aeChoiceCardParts } from "@/lib/aeChoiceCard";
+ import { aeOptionLabel, aeSplitReading } from "@/lib/aeReadFirst";
+-import { useAeRevealTop } from "@/hooks/useAeRevealTop";
++import { aeAnswerVia, useAeRevealTop } from "@/hooks/useAeRevealTop";
+ import { AE_EXPLAIN_MORE_FEEDBACK, aeIsExplainMore } from "@/lib/aeExplainMore";
+ import {
+   useAeAskCard,
+@@ -303,7 +303,8 @@ export function ApprovalCard({
+   // the child's elicitation rather than the main conversation's. null (the main
+   // transcript) leaves submitApproval on its active-conversation default.
+   const scopedConversationId = useContext(ConversationScopeContext);
+-  const submit: SubmitApprovalFn =
++  const cardRef = useRef<HTMLSpanElement>(null);
++  const submitVerdict: SubmitApprovalFn =
+     onSubmit ??
+     ((id, action, content, meta) => {
+       const store = useChatStore.getState();
+@@ -316,6 +317,7 @@ export function ApprovalCard({
+         void store.submitApproval(id, action, content, withSource);
+       }
+     });
++  const submit = aeAnswerVia(cardRef, submitVerdict);
+   const submitBinary = (action: "accept" | "decline") => {
+     submit(elicitationId, action);
+   };
+@@ -403,7 +405,6 @@ export function ApprovalCard({
+   const aeBrief = useAeBriefCard(requestedSchema, conversationId, requester != null, toolName);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // A pending card taller than the chat view opens at its top (AE).
+-  const cardRef = useRef<HTMLSpanElement>(null);
+   useAeRevealTop(cardRef, status === "pending", elicitationId, conversationId);
+   // External URL: the elicitation points to a third-party page (OAuth,
+   // external MCP server, etc.) — show a link. Our own /approve/...
+diff --git a/web/src/hooks/useAeRevealTop.test.tsx b/web/src/hooks/useAeRevealTop.test.tsx
+index dd65417ce1f7655749a238431e7b264bc66eb649..3fa2a5c87fde19d34b8f6318d12903a43a1aca98 100644
+--- a/web/src/hooks/useAeRevealTop.test.tsx
++++ b/web/src/hooks/useAeRevealTop.test.tsx
+@@ -5,7 +5,7 @@ import {
+   ConversationScrollLockContext,
+   type ConversationScrollLock,
+ } from "@/components/ai-elements/conversation";
+-import { useAeRevealTop } from "./useAeRevealTop";
++import { aeAnswerVia, useAeRevealTop } from "./useAeRevealTop";
+ 
+ const HAND = ["wheel", "touchmove", "keydown", "pointerdown"];
+ let frames: Map<number, FrameRequestCallback>;
+@@ -208,9 +208,12 @@ function Stack({
+ function StackCard({ id, height, chat }: { id: string; height: number; chat: string }) {
+   const ref = useRef<HTMLSpanElement>(null);
+   useAeRevealTop(ref, true, id, chat);
++  const send = aeAnswerVia(ref, () => undefined);
+   return (
+     <div data-testid={id} data-h={height}>
+       <span ref={ref} />
++      <button type="button" data-testid={`${id}-answer`} onClick={() => send()} />
++      <button type="button" data-testid={`${id}-more`} />
+     </div>
+   );
+ }
+@@ -237,11 +240,13 @@ describe("useAeRevealTop after an answer", () => {
+     scrollToBottom: vi.fn(),
+     state: { isAtBottom, escapedFromLock: false },
+   });
+-  /** A tap on the answer: a press, then the click. */
++  /** A tap on a card's button: a press, then the click. */
+   const tap = (el: HTMLElement) => {
+     fireEvent.pointerDown(el);
+     fireEvent.click(el);
+   };
++  const answer = (view: ReturnType<typeof render>, id: string) =>
++    tap(view.getByTestId(`${id}-answer`));
+   function mountChat(lock: ConversationScrollLock, cards: CardSpec[]) {
+     const view = render(<Stack lock={lock} cards={cards} />);
+     const chat = view.getByTestId("chat");
+@@ -259,7 +264,7 @@ describe("useAeRevealTop after an answer", () => {
+     const { view, chat } = mountChat(lock, [[a, 700]]);
+     expect(scrollIntoView).toHaveBeenCalledTimes(1);
+     expect(lock.state.isAtBottom).toBe(false);
+-    if (opts.press !== false) tap(view.getByTestId(a));
++    if (opts.press !== false) answer(view, a);
+     view.rerender(<Stack lock={lock} cards={[]} />);
+     opts.between?.(chat);
+     scrollIntoView.mockClear();
+@@ -322,7 +327,7 @@ describe("useAeRevealTop after an answer", () => {
+     const [a] = ids();
+     const lock = makeLock();
+     const { view, chat } = mountChat(lock, [[a, 700]]);
+-    tap(view.getByTestId(a));
++    answer(view, a);
+     const remove = vi.spyOn(chat, "removeEventListener");
+     view.rerender(<Stack lock={lock} cards={[]} />);
+     expect(remove).not.toHaveBeenCalledWith("transcript-scrollbar-drag", expect.anything());
+@@ -345,7 +350,7 @@ describe("useAeRevealTop after an answer", () => {
+       expect(scrollIntoView).toHaveBeenCalledTimes(1);
+       act(() => void vi.advanceTimersByTime(1600));
+       runFrame();
+-      tap(view.getByTestId(a));
++      answer(view, a);
+       scrollIntoView.mockClear();
+       view.rerender(<Stack lock={lock} cards={[[b, nextHeight]]} />);
+       runFrame();
+@@ -366,7 +371,7 @@ describe("useAeRevealTop after an answer", () => {
+     const [a] = ids();
+     const lock = makeLock(false);
+     const { view } = mountChat(lock, [[a, 300]]);
+-    tap(view.getByTestId(a));
++    answer(view, a);
+     view.rerender(<Stack lock={lock} cards={[]} />);
+     view.rerender(<Stack lock={lock} cards={[[a, 300]]} />);
+     runFrame();
+@@ -387,7 +392,7 @@ describe("useAeRevealTop after an answer", () => {
+     const s = mountChat(lock2, [[a, 700]]);
+     const cardA = s.view.getByTestId(a);
+     cardA.dataset.top = "2000";
+-    tap(cardA);
++    answer(s.view, a);
+     s.view.rerender(<Stack lock={lock2} cards={[]} />);
+     scrollIntoView.mockClear();
+     s.view.rerender(<Stack lock={lock2} cards={[[b, 900]]} />);
+@@ -406,4 +411,105 @@ describe("useAeRevealTop after an answer", () => {
+     expect(scrollIntoView).toHaveBeenCalled();
+     view.unmount();
+   });
++
++  /** Where each scrollIntoView call went. */
++  const movedCards = () =>
++    scrollIntoView.mock.contexts.map((el) => (el as HTMLElement).dataset.testid);
++
++  it("hands the mark to the first card below only, when the view is at the bottom at the wake", () => {
++    const n = idCounter++;
++    const [x, a, b] = [`first-x-${n}`, `first-a-${n}`, `first-b-${n}`];
++    const lock = makeLock();
++    const { view } = mountChat(lock, [
++      [x, 700],
++      [a, 900],
++      [b, 900],
++    ]);
++    act(() => void vi.advanceTimersByTime(1600));
++    runFrame();
++    answer(view, x);
++    lock.state.isAtBottom = true;
++    scrollIntoView.mockClear();
++    view.rerender(
++      <Stack
++        lock={lock}
++        cards={[
++          [a, 900],
++          [b, 900],
++        ]}
++      />,
++    );
++    runFrame();
++    runFrame();
++    runFrame();
++    expect(new Set(movedCards())).toEqual(new Set([a]));
++    view.unmount();
++  });
++
++  it("does not hand over after a press that is not an answer (Show the rest)", () => {
++    const [a, b] = ids();
++    const lock = makeLock();
++    const { view } = mountChat(lock, [[a, 700]]);
++    tap(view.getByTestId(`${a}-more`));
++    fireEvent.keyUp(view.getByTestId(`${a}-more`), { key: "Enter" });
++    view.rerender(<Stack lock={lock} cards={[]} />);
++    scrollIntoView.mockClear();
++    view.rerender(<Stack lock={lock} cards={[[b, 900]]} />);
++    runFrame();
++    runFrame();
++    expectStill(lock);
++    view.unmount();
++  });
++
++  it("does not mark on a re-run for a new lock or chat while the answered card is still pending", () => {
++    const [a, b] = ids();
++    const lock = makeLock();
++    const { view } = mountChat(lock, [
++      [a, 700],
++      [b, 900],
++    ]);
++    act(() => void vi.advanceTimersByTime(1600));
++    runFrame();
++    answer(view, a);
++    scrollIntoView.mockClear();
++    const lock2 = makeLock(false);
++    const both: CardSpec[] = [
++      [a, 700],
++      [b, 900],
++    ];
++    view.rerender(<Stack lock={lock2} cards={both} />);
++    view.rerender(<Stack lock={lock2} cards={both} chat="chat-1b" />);
++    runFrame();
++    runFrame();
++    expectStill(lock2);
++    // The real end of pending still hands over.
++    view.rerender(<Stack lock={lock2} cards={[[b, 900]]} chat="chat-1b" />);
++    runFrame();
++    runFrame();
++    expect(movedCards()).toContain(b);
++    view.unmount();
++  });
++
++  it("hands over to a card revealed before, without moving it when it mounts again", () => {
++    const n = idCounter++;
++    const [x, a] = [`again-x-${n}`, `again-a-${n}`];
++    const lock = makeLock();
++    const first = mountChat(lock, [[a, 900]]);
++    expect(movedCards()).toEqual([a]);
++    first.view.unmount();
++    scrollIntoView.mockClear();
++    const { view } = mountChat(lock, [
++      [x, 300],
++      [a, 900],
++    ]);
++    expect(movedCards()).not.toContain(a);
++    act(() => void vi.advanceTimersByTime(1600));
++    runFrame();
++    answer(view, x);
++    view.rerender(<Stack lock={lock} cards={[[a, 900]]} />);
++    runFrame();
++    runFrame();
++    expect(movedCards()).toContain(a);
++    view.unmount();
++  });
+ });
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 838a69ce5ce9ac69cdd83000a7ffe80aac29efc9..37839d2c5354e2aec92cad2472c2ac8f63a0336d 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -3,11 +3,11 @@
+ // elicitation id, then for 1.5 s re-applies when a resize lets the chat's bottom pin move the card.
+ // A scroll by hand, an unmount or the end of the window stops everything. Does nothing outside a conversation.
+ // 2026-12-12: the reveal releases the bottom follow, so after an answer the next card opened under
+-// the composer. A card pressed (click or keyup inside it) that leaves the pending stack while in
+-// view leaves a handoff mark for its chat; within aeFollowsAnswer's window the next pending card
+-// below it (else the first one) comes into view, unless a scroll by hand came in between.
++// the composer. A card answered through aeAnswerVia that stops pending while in view leaves a
++// handoff mark for its chat; within aeFollowsAnswer's window the next pending card below it (else
++// the first one) takes it and comes into view, unless a scroll by hand came in between.
+ 
+-import { useContext, useLayoutEffect, type RefObject } from "react";
++import { useContext, useLayoutEffect, useRef, type RefObject } from "react";
+ import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+ import {
+   AE_ANSWER_HANDOFF_MS,
+@@ -24,8 +24,6 @@ const revealed = new Set<string>();
+ const HAND_EVENTS = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+ /** A scroll by hand after an answer: no pointerdown, since the tap on the answer is not one. */
+ const HANDOFF_HAND_EVENTS = ["wheel", "touchmove", "keydown", AE_SCROLLBAR_DRAG_EVENT] as const;
+-/** A press inside the card: how an answer is told from a chat switch or an agent's cancel. */
+-const PRESS_EVENTS = ["click", "keyup"] as const;
+ const JUMP_PILL = '[data-testid="ask-user-question-jump"]';
+ 
+ /** The last card in view that was answered: when, in which chat, and which card. */
+@@ -48,6 +46,20 @@ interface Waiter {
+   wake: () => void;
+ }
+ const waiters = new Set<Waiter>();
++/** Cards whose answer went out through aeAnswerVia: an answer, not an agent's cancel or a chat switch. */
++const answered = new WeakSet<HTMLElement>();
++
++/** Wraps a card's answer sender so the card counts as answered; `ref` is the hook's marker node. */
++export function aeAnswerVia<A extends unknown[], R>(
++  ref: RefObject<HTMLElement | null>,
++  send: (...args: A) => R,
++): (...args: A) => R {
++  return (...args) => {
++    const card = ref.current?.parentElement;
++    if (card) answered.add(card);
++    return send(...args);
++  };
++}
+ 
+ function onHandoffHand(event: Event) {
+   if (event.type === "click" && !(event.target as Element | null)?.closest?.(JUMP_PILL)) return;
+@@ -83,6 +95,7 @@ function markHandoff(card: HTMLElement, scroller: HTMLElement, chat: string | nu
+       ...ready.filter((w) => !above.has(w.card)),
+       ...ready.filter((w) => above.has(w.card)),
+     ];
++    // The first card in order takes the mark, whatever path it acts on.
+     for (const w of order) {
+       if (handoff !== mark) break;
+       w.wake();
+@@ -129,11 +142,14 @@ export function useAeRevealTop(
+   conversationId?: string | null,
+ ) {
+   const lock = useContext(ConversationScrollLockContext);
++  /** What the last pending run saw, for the mark when pending ends. */
++  const seen = useRef<{ card: HTMLElement; chat: string | null; id: string } | null>(null);
+   useLayoutEffect(() => {
+     // `ref` marks a node inside the card; the card is its parent.
+     const card = ref.current?.parentElement;
+-    if (!pending || !lock || !card || revealed.has(elicitationId)) return;
++    if (!pending || !lock || !card) return;
+     const chat = conversationId ?? null;
++    seen.current = { card, chat, id: elicitationId };
+     let scroller: HTMLElement | null = null;
+     let held = false;
+     let userScrolled = false;
+@@ -146,7 +162,6 @@ export function useAeRevealTop(
+     let observer: ResizeObserver | null = null;
+     /** This card took a handoff: it counts as following the bottom for the rest of its watch. */
+     let handedOver = false;
+-    let pressed = false;
+     const stop = () => {
+       stopped = true;
+       window.clearTimeout(anchorTimer);
+@@ -163,9 +178,6 @@ export function useAeRevealTop(
+       userScrolled = true;
+       stop();
+     };
+-    const onPress = () => {
+-      pressed = true;
+-    };
+     const listenScroller = (el: HTMLElement) => {
+       for (const type of HAND_EVENTS) el.addEventListener(type, onHand, { passive: true });
+       for (const node of [el, el.firstElementChild]) if (node) observer?.observe(node);
+@@ -198,11 +210,12 @@ export function useAeRevealTop(
+       // A re-apply that moved nothing means the top cannot get any closer: stop writing until a resize.
+       if (wasHeld && el.scrollTop === before) settled = true;
+     };
+-    const attempt = () => {
++    const attempt = (woken = false) => {
++      if (woken) settled = false;
+       if (stopped || settled) return;
+       // Not held and not following the bottom: skip every layout read (the frame loop checks
+-      // again), unless a card in view in this chat was just answered.
+-      const afterAnswer = !held && !handedOver && !lock.state.isAtBottom;
++      // again), unless a card in view in this chat was just answered. A woken card takes the mark.
++      const afterAnswer = woken || (!held && !handedOver && !lock.state.isAtBottom);
+       if (afterAnswer && !handoff) return;
+       if (!scroller && !findScroller()) return;
+       if (!scroller) return;
+@@ -230,7 +243,7 @@ export function useAeRevealTop(
+       if (go) reveal(scroller);
+     };
+     // Watch for WATCH_MS; a handoff to a card whose watch ended starts it again.
+-    const start = () => {
++    const start = (woken = false) => {
+       if (!stopped) return;
+       stopped = false;
+       settled = false;
+@@ -246,24 +259,31 @@ export function useAeRevealTop(
+             });
+       observer?.observe(card);
+       if (scroller) listenScroller(scroller);
+-      attempt();
++      attempt(woken);
+       frame = requestAnimationFrame(function again() {
+         attempt();
+         if (!stopped) frame = requestAnimationFrame(again);
+       });
+     };
+-    for (const type of PRESS_EVENTS) card.addEventListener(type, onPress, { passive: true });
+-    // A card still watching tries the mark at once, so the first card in order takes it.
+-    const waiter: Waiter = { card, chat, wake: () => (stopped ? start() : attempt()) };
++    const waiter: Waiter = { card, chat, wake: () => (stopped ? start(true) : attempt(true)) };
+     waiters.add(waiter);
+-    start();
++    // A card revealed before (a chat switch back) still waits for a handoff, but does not move on mount.
++    if (!revealed.has(elicitationId)) start();
+     return () => {
+       waiters.delete(waiter);
+-      for (const type of PRESS_EVENTS) card.removeEventListener(type, onPress);
+-      // Answered (a press inside it) while in view: hand over to the next pending card.
+-      const el = scroller ?? scrollParent(card);
+-      if (pressed && el && inView(card, el)) markHandoff(card, el, chat, elicitationId);
+       stop();
+     };
+   }, [ref, pending, elicitationId, lock, conversationId]);
++  // Only the end of pending (an answer, a cancel or an unmount) leaves a mark, never a re-run on
++  // another dependency; after this effect's sibling above, so the card is off the waiter list.
++  useLayoutEffect(() => {
++    if (!pending) return;
++    return () => {
++      const last = seen.current;
++      if (!last || !answered.has(last.card)) return;
++      answered.delete(last.card);
++      const el = scrollParent(last.card);
++      if (el && inView(last.card, el)) markHandoff(last.card, el, last.chat, last.id);
++    };
++  }, [pending]);
+ }

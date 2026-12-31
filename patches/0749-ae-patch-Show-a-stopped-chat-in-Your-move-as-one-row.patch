@@ -1,0 +1,644 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:42:44 -0800
+Subject: [PATCH] [ae-patch] Show a stopped chat in Your move as one row with
+ Retry and Fix it
+
+A stopped chat drew as a nested card (a stopped-on-you heading, a STOPPED
+badge, the title again with the cause, Open chat, Dismiss and Jump). It is
+now one row: a red dot, the title on one line, the short cause in red, the
+time, then Retry, Fix it, Open and x, stacking below 560 px.
+
+Retry continues the failed turn for the error banner's continue codes and
+resumes the runner otherwise, and shows Retry sent with the time; it is
+hidden for a context overflow or an exhausted budget, where Fix it is the
+main button. Fix it queues a line in the chat that draws the list asking it
+to find the root cause of the stopped chat and fix it. The row reads the
+server's new code and reason fields and falls back to the text.
+---
+ .../components/aeProgress/AeStoppedRow.tsx    | 196 ++++++++++++++++++
+ .../aeProgress/AeWaitingInbox.test.tsx        |  95 ++++++++-
+ .../components/aeProgress/AeWaitingInbox.tsx  |  52 +----
+ web/src/lib/aeStoppedRow.test.ts              |  57 +++++
+ web/src/lib/aeStoppedRow.ts                   |  92 ++++++++
+ web/src/lib/aeWaitingCards.ts                 |   4 +
+ 6 files changed, 448 insertions(+), 48 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeStoppedRow.tsx
+ create mode 100644 web/src/lib/aeStoppedRow.test.ts
+ create mode 100644 web/src/lib/aeStoppedRow.ts
+
+diff --git a/web/src/components/aeProgress/AeStoppedRow.tsx b/web/src/components/aeProgress/AeStoppedRow.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..98921e85434fdeafb16ca63ca1aaa119e9e3e64d
+--- /dev/null
++++ b/web/src/components/aeProgress/AeStoppedRow.tsx
+@@ -0,0 +1,196 @@
++// A stopped chat in Your move as one row (omnigent-ae, 2026-12-14, vote A "One row each"): a red
++// dot, the title on one line, the short cause in red, the time, then Retry (filled), Fix it,
++// Open and x. Below 560 px (the row's own width) it stacks: title and time, the cause, then the buttons.
++
++import { useState } from "react";
++import { useQueryClient } from "@tanstack/react-query";
++import { LoaderCircleIcon } from "lucide-react";
++import { showToast } from "@/components/ui/toast";
++import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
++import { aeClock } from "@/lib/aeProgress";
++import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
++import {
++  aeFixStopped,
++  aeMarkStoppedSent,
++  aeRetryStopped,
++  aeStoppedParts,
++  aeStoppedRetry,
++  aeStoppedSentAt,
++} from "@/lib/aeStoppedRow";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { useNavigate } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++
++// Wide, the buttons are a compact 24 px; a phone keeps the 44 px tap height from AE_BTN.
++const BTN = cn(AE_BTN, "shrink-0 whitespace-nowrap md:h-6 md:px-2.5 md:py-0 md:text-[12.5px]");
++const TEXT_BTN =
++  "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md px-1.5 whitespace-nowrap focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none max-md:min-h-11 max-md:min-w-11";
++
++export function AeStoppedRow({
++  item,
++  here,
++  nowMs,
++}: {
++  item: AeWaitingItem;
++  /** The chat whose pane draws the list: Fix it queues there; its own row needs no Open. */
++  here: string | null;
++  nowMs: number;
++}) {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const [sentAt, setSentAt] = useState(() => aeStoppedSentAt(item));
++  const [fixed, setFixed] = useState(false);
++  const sessionId = item.session_id;
++  if (!sessionId) return null;
++  const { title, cause } = aeStoppedParts(item);
++  const how = aeStoppedRetry(item);
++  const canFix = Boolean(here) && here !== sessionId;
++  const retry = async () => {
++    if (!how) return;
++    setBusy(true);
++    try {
++      await aeRetryStopped(sessionId, how);
++      const at = Date.now();
++      aeMarkStoppedSent(item, at);
++      setSentAt(at);
++    } catch (error) {
++      showToast(`Retry not sent: ${error instanceof Error ? error.message : "try again"}.`);
++    } finally {
++      setBusy(false);
++    }
++  };
++  const fix = () => {
++    if (!here) return;
++    try {
++      aeFixStopped(here, item);
++      setFixed(true);
++    } catch (error) {
++      showToast(`Fix it not queued: ${error instanceof Error ? error.message : "try again"}.`);
++    }
++  };
++  const dismiss = () =>
++    aeDismissStopped(queryClient, sessionId).catch((error: unknown) =>
++      showToast(`Could not dismiss it: ${error instanceof Error ? error.message : "try again"}.`),
++    );
++  const when = item.asked_at ? aeClock(item.asked_at, undefined, nowMs) : "";
++  return (
++    <li
++      className="border-t border-foreground/10 first:border-t-0"
++      data-testid="ae-progress-move"
++      data-item={item.id}
++      data-kind={item.kind}
++    >
++      <article
++        aria-label={`${title}: ${cause}`}
++        className="@container/srow py-1.5"
++        data-testid="ae-stopped-row"
++      >
++        <div
++          className={cn(
++            "grid grid-cols-[8px_minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-1",
++            "@min-[560px]/srow:flex @min-[560px]/srow:items-center @min-[560px]/srow:gap-x-2.5",
++          )}
++        >
++          <span
++            aria-hidden="true"
++            className={cn(
++              "col-start-1 row-start-1 inline-block size-2 shrink-0 self-start rounded-full bg-red-500",
++              "mt-[6px]",
++              "@min-[560px]/srow:mt-0 @min-[560px]/srow:self-center",
++            )}
++          />
++          <b
++            className={cn(
++              "col-start-2 row-start-1 min-w-0 text-sm leading-snug font-semibold wrap-anywhere text-foreground dark:text-[#f1f1f3]",
++              "@min-[560px]/srow:flex-1 @min-[560px]/srow:truncate",
++            )}
++            title={title}
++            data-testid="ae-stopped-title"
++          >
++            {title}
++          </b>
++          {sentAt ? (
++            <span
++              role="status"
++              className="col-span-2 col-start-2 row-start-2 inline-flex shrink-0 items-center gap-1.5 text-[12.5px] whitespace-nowrap text-muted-foreground"
++              data-testid="ae-stopped-sent"
++            >
++              <LoaderCircleIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
++              Retry sent {aeClock(sentAt / 1000, undefined, Math.max(nowMs, sentAt))}
++            </span>
++          ) : (
++            <>
++              <span
++                className="col-span-2 col-start-2 row-start-2 shrink-0 text-[12.5px] whitespace-nowrap text-red-600 dark:text-red-400"
++                data-testid="ae-stopped-cause"
++              >
++                {cause}
++              </span>
++              {when && (
++                <span
++                  className="col-start-3 row-start-1 shrink-0 text-xs whitespace-nowrap text-muted-foreground"
++                  data-testid="ae-stopped-time"
++                >
++                  {when}
++                </span>
++              )}
++            </>
++          )}
++          <div
++            className={cn(
++              "col-span-2 col-start-2 row-start-3 flex flex-wrap items-center gap-1.5 pt-1",
++              "@min-[560px]/srow:contents",
++            )}
++          >
++            {!sentAt && how && (
++              <button
++                type="button"
++                className={cn(BTN, AE_BTN_MAIN)}
++                disabled={busy}
++                onClick={() => void retry()}
++                data-testid="ae-stopped-retry"
++              >
++                {busy ? "Retrying…" : "Retry"}
++              </button>
++            )}
++            {!sentAt && canFix && (
++              <button
++                type="button"
++                className={cn(BTN, how ? AE_BTN_OTHER : AE_BTN_MAIN)}
++                disabled={fixed}
++                aria-label={fixed ? "Fix it, queued in this chat" : undefined}
++                onClick={fix}
++                data-testid="ae-stopped-fix"
++              >
++                Fix it
++              </button>
++            )}
++            {sessionId !== here && (
++              <button
++                type="button"
++                className={cn(TEXT_BTN, "text-[13px] text-link hover:underline")}
++                onClick={() => navigate(`/c/${encodeURIComponent(sessionId)}`)}
++                data-testid="ae-row-open-chat"
++              >
++                Open ›
++              </button>
++            )}
++            <button
++              type="button"
++              aria-label={`Dismiss: ${title}`}
++              className={cn(
++                TEXT_BTN,
++                "text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground",
++              )}
++              onClick={() => void dismiss()}
++              data-testid="ae-row-dismiss-stopped"
++            >
++              ×
++            </button>
++          </div>
++        </div>
++      </article>
++    </li>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 5e1e207fdd27eabac950a54f574eca480160387d..00762bfaadded33644f3168c8fb5aa0823c07347 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -14,6 +14,15 @@ vi.mock("@/lib/routing", () => ({
+   ),
+ }));
+ const copyMock = vi.hoisted(() => vi.fn(async (_text: string) => {}));
++const continueMock = vi.hoisted(() => vi.fn(async (_sid: string) => {}));
++const retryMock = vi.hoisted(() =>
++  vi.fn(async (_sid: string) => ({ queued: true, recovered: true }) as Record<string, unknown>),
++);
++vi.mock("@/lib/sessionsApi", async (orig) => ({
++  ...(await orig<Record<string, unknown>>()),
++  continueFailedTurn: continueMock,
++  retrySession: retryMock,
++}));
+ vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
+ // The chat's queue, live: every line the inbox hands a chat lands here and re-renders the rows.
+ vi.mock("@/store/chatStore", async () => {
+@@ -45,6 +54,7 @@ vi.mock("@/store/chatStore", async () => {
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { aeBindWaitingClient } from "@/lib/aeServerQueue";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
++import { aeResetStoppedSent } from "@/lib/aeStoppedRow";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { aeInboxGroups, aeInboxItems } from "@/lib/aeWaitingInbox";
+@@ -142,6 +152,9 @@ beforeEach(() => {
+   aeResetActionsInFlight();
+   navigateMock.mockReset();
+   copyMock.mockClear();
++  continueMock.mockClear();
++  retryMock.mockClear();
++  aeResetStoppedSent();
+   fetchMock.mockReset();
+   fetchMock.mockImplementation(okPost);
+ });
+@@ -577,23 +590,91 @@ describe("the grouped inbox across the 720 px switch", () => {
+   });
+ });
+ 
+-describe("W5: a stopped chat's row (vote 4A)", () => {
++describe("a stopped chat's one row (vote A)", () => {
+   const STOPPED = item({
+     id: "stopped:conv_s",
+     kind: "stopped",
+-    text: "Stopped: needs a new Krisp sign-in code",
++    text: "Codex review: PR 443: model service error",
++    code: "transient_upstream_error",
++    reason: "model service error",
+     choices: [],
+     session_id: "conv_s",
+-    session_title: "Krisp notes",
++    session_title: "Codex review: PR 443",
+     session_stopped: true,
++    asked_at: 1_700_000_000,
++  });
++  const stoppedRow = () => within(screen.getByTestId("ae-stopped-row"));
++
++  it("draws the title, the cause and the buttons on one row, with no group heading", () => {
++    renderInbox([STOPPED, item({ session_id: "conv_b", session_title: "Other chat" })]);
++    expect(screen.queryByText("stopped on you")).toBeNull();
++    const r = stoppedRow();
++    expect(r.getByTestId("ae-stopped-title")).toHaveTextContent(/^Codex review: PR 443$/);
++    expect(r.getByTestId("ae-stopped-cause")).toHaveTextContent(/^model service error$/);
++    expect(r.getByTestId("ae-stopped-time")).toBeTruthy();
++    expect(r.getAllByRole("button").map((b) => b.textContent)).toEqual([
++      "Retry",
++      "Fix it",
++      "Open ›",
++      "×",
++    ]);
++  });
++
++  it("Retry continues a model service error in place and shows it sent", async () => {
++    renderInbox([STOPPED]);
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
++    expect(await stoppedRow().findByTestId("ae-stopped-sent")).toHaveTextContent(/^Retry sent /);
++    expect(continueMock).toHaveBeenCalledWith("conv_s");
++    expect(retryMock).not.toHaveBeenCalled();
++    expect(stoppedRow().queryByTestId("ae-stopped-retry")).toBeNull();
++    expect(stoppedRow().queryByTestId("ae-stopped-fix")).toBeNull();
++    expect(stoppedRow().getByTestId("ae-row-open-chat")).toBeTruthy();
++  });
++
++  it("Retry resumes a lost runner", async () => {
++    renderInbox([{ ...STOPPED, code: "runner_unavailable", reason: "lost its runner" }]);
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
++    await stoppedRow().findByTestId("ae-stopped-sent");
++    expect(retryMock).toHaveBeenCalledWith("conv_s");
++    expect(continueMock).not.toHaveBeenCalled();
++  });
++
++  it("offers no Retry when it ran out of context, and Fix it is the main button", () => {
++    renderInbox([{ ...STOPPED, code: "context_length_exceeded", reason: "ran out of context" }]);
++    expect(stoppedRow().queryByTestId("ae-stopped-retry")).toBeNull();
++    expect(stoppedRow().getByTestId("ae-stopped-fix").className).toContain("bg-primary");
++  });
++
++  it("Fix it queues the root-cause line in this chat, naming and linking the stopped one", () => {
++    renderInbox([STOPPED], "lead_1");
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-fix"));
++    const [line] = queue();
++    expect(line.conversationId).toBe("lead_1");
++    expect(line.text).toContain('"Codex review: PR 443" (/c/conv_s)');
++    expect(line.text).toContain("model service error");
++    expect(line.text).toMatch(/root cause/);
++    expect(stoppedRow().getByTestId("ae-stopped-fix")).toBeDisabled();
+   });
+ 
+-  it("offers Open chat and Dismiss, and Dismiss clears it on the server", async () => {
++  it("falls back to the text when an older server sends no code or reason", () => {
++    renderInbox([
++      {
++        ...STOPPED,
++        code: undefined,
++        reason: undefined,
++        text: "Codex review: PR 443: lost its runner",
++      },
++    ]);
++    expect(stoppedRow().getByTestId("ae-stopped-cause")).toHaveTextContent(/^lost its runner$/);
++    expect(stoppedRow().getByTestId("ae-stopped-retry")).toBeTruthy();
++  });
++
++  it("Open goes to the chat, and x clears it on the server", async () => {
+     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+     renderInbox([STOPPED]);
+-    const line = screen.getByTestId("ae-progress-move");
+-    expect(within(line).getByTestId("ae-row-open-chat")).toHaveTextContent("Open chat");
+-    fireEvent.click(within(line).getByTestId("ae-row-dismiss-stopped"));
++    fireEvent.click(stoppedRow().getByTestId("ae-row-open-chat"));
++    expect(navigateMock).toHaveBeenCalledWith("/c/conv_s");
++    fireEvent.click(stoppedRow().getByRole("button", { name: "Dismiss: Codex review: PR 443" }));
+     await vi.waitFor(() =>
+       expect(fetchMock.mock.calls.some(([path]) => path === "/v1/ae/stopped/dismiss")).toBe(true),
+     );
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index f2260ea3470411ffce43634f1b66330337761d03..376ca601fb85d650369ccb0bc7cd75c472156f89 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -16,9 +16,7 @@ import {
+   useRef,
+   useState,
+ } from "react";
+-import { useQueryClient } from "@tanstack/react-query";
+ import { showToast } from "@/components/ui/toast";
+-import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
+@@ -65,6 +63,7 @@ import {
+   AE_EXPLAIN_Q,
+ } from "@/lib/aeButtonLook";
+ import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
++import { AeStoppedRow } from "@/components/aeProgress/AeStoppedRow";
+ import { AeMergeForMe } from "@/components/aeProgress/AeMergeForMe";
+ import { AE_MERGE_FOR_ME_WORDS, aeMergePr } from "@/lib/aeMergeForMe";
+ 
+@@ -122,7 +121,6 @@ function KindButtons({
+   const here = useContext(HereChat);
+   const isStep = aeIsStepId(item.id);
+   if (item.kind === "merge") return null;
+-  if (item.kind === "stopped") return <StoppedActions item={item} here={here} />;
+   if (item.kind === "prompt" || item.kind === "stuck") {
+     return <PromptActions item={item} here={here} />;
+   }
+@@ -463,6 +461,7 @@ export function AeWaitingRow({
+     xRef.current?.focus();
+     setRefocusX(false);
+   }, [refocusX, asking]);
++  if (item.kind === "stopped") return <AeStoppedRow item={item} here={here} nowMs={nowMs} />;
+   const clearable = aeCanClear(item);
+   // A line the queue took and is sending still counts as answered until the list is read again.
+   const sending = aeActionInFlight(item.id)?.kind === "answer";
+@@ -718,42 +717,6 @@ function RowExplain({ item }: { item: AeWaitingItem }) {
+ }
+ 
+ /** Jump: a chat link in the app, a pull request in a new tab. */
+-/** A stopped chat's Open chat and Dismiss (vote 4A); Dismiss clears it on the server. */
+-function StoppedActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
+-  const navigate = useNavigate();
+-  const queryClient = useQueryClient();
+-  const sessionId = item.session_id;
+-  if (!sessionId) return null;
+-  return (
+-    <span className="contents">
+-      {sessionId !== here && (
+-        <button
+-          type="button"
+-          className={OTHER_BTN}
+-          onClick={() => navigate(`/c/${encodeURIComponent(sessionId)}`)}
+-          data-testid="ae-row-open-chat"
+-        >
+-          Open chat ›
+-        </button>
+-      )}
+-      <button
+-        type="button"
+-        className={OTHER_BTN}
+-        onClick={() =>
+-          aeDismissStopped(queryClient, sessionId).catch((error: unknown) =>
+-            showToast(
+-              `Could not dismiss it: ${error instanceof Error ? error.message : "try again"}.`,
+-            ),
+-          )
+-        }
+-        data-testid="ae-row-dismiss-stopped"
+-      >
+-        Dismiss
+-      </button>
+-    </span>
+-  );
+-}
+-
+ /** A pop-up is answered where its ApprovalCard shows what it would run: its chat, or the dock's
+  * helper card. The row shows only "wants to call Bash", so it offers Open chat, never Allow. */
+ function PromptActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
+@@ -983,9 +946,16 @@ function Group({
+   nowMs: number;
+   onClear: (item: AeWaitingItem, reason: AeDismissReason) => void;
+ }) {
++  // A stopped row carries its own dot and title, so a chat of only that needs no heading; a rule
++  // parts it from the row above, as the rows of one list.
++  const onlyStopped = group.items.every((item) => item.kind === "stopped");
+   return (
+-    <div data-testid="ae-inbox-group" data-stopped={group.stopped ? "" : undefined}>
+-      {heading && (
++    <div
++      data-testid="ae-inbox-group"
++      data-stopped={group.stopped ? "" : undefined}
++      className={onlyStopped ? "border-t border-foreground/10 first-of-type:border-t-0" : undefined}
++    >
++      {heading && !onlyStopped && (
+         <div className="mt-1.5 mb-px flex items-center gap-2 text-xs text-foreground/80 first:mt-0 dark:text-[#c9ccd4]">
+           <span
+             aria-hidden="true"
+diff --git a/web/src/lib/aeStoppedRow.test.ts b/web/src/lib/aeStoppedRow.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6170e4a1b3f59f353a125689c6db0a7ecd09b8c0
+--- /dev/null
++++ b/web/src/lib/aeStoppedRow.test.ts
+@@ -0,0 +1,57 @@
++import { describe, expect, it } from "vitest";
++import { CONTINUE_TURN_ERROR_CODES } from "@/components/blocks/StatusBlocks";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import {
++  AE_CONTINUE_CODES,
++  aeStoppedFixLine,
++  aeStoppedParts,
++  aeStoppedRetry,
++} from "@/lib/aeStoppedRow";
++
++const stopped = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
++  id: "stopped:s1",
++  kind: "stopped",
++  text: "Notes builder: stopped with an error",
++  choices: [],
++  pictures: [],
++  session_id: "s1",
++  session_title: "Notes builder",
++  asked_at: 0,
++  url: "/c/s1",
++  ...over,
++});
++
++describe("a stopped row's cause and Retry", () => {
++  it("keeps the continue codes equal to the error banner's", () => {
++    expect([...AE_CONTINUE_CODES].sort()).toEqual([...CONTINUE_TURN_ERROR_CODES].sort());
++  });
++
++  it.each([
++    ["transient_upstream_error", "model service error", "continue"],
++    ["rate_limit_exceeded", "hit a rate limit", "continue"],
++    ["runner_unavailable", "lost its runner", "resume"],
++    ["native_turn_error", "stopped with an error", "resume"],
++    ["context_length_exceeded", "ran out of context", null],
++    ["budget_exhausted", "hit its budget", null],
++  ])("code %s (%s) retries by %s", (code, reason, how) => {
++    expect(aeStoppedRetry(stopped({ code, reason }))).toBe(how);
++  });
++
++  it("reads an older server's text, which has no code or reason", () => {
++    const old = stopped({ text: "Notes builder: ran out of context" });
++    expect(aeStoppedParts(old)).toEqual({ title: "Notes builder", cause: "ran out of context" });
++    expect(aeStoppedRetry(old)).toBeNull();
++    expect(aeStoppedRetry(stopped({ text: "Notes builder: hit a rate limit" }))).toBe("continue");
++    expect(aeStoppedParts(stopped({ session_title: null, text: "Odd" }))).toEqual({
++      title: "Odd",
++      cause: "stopped with an error",
++    });
++  });
++
++  it("asks for the root cause, naming and linking the chat", () => {
++    expect(aeStoppedFixLine(stopped({ reason: "lost its runner" }))).toBe(
++      'The chat "Notes builder" (/c/s1) stopped: lost its runner. Find the root cause of why it ' +
++        "stopped, name it, and fix it.",
++    );
++  });
++});
+diff --git a/web/src/lib/aeStoppedRow.ts b/web/src/lib/aeStoppedRow.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..454e52ae832f7fa46d0a01d293b66be5b447d9a7
+--- /dev/null
++++ b/web/src/lib/aeStoppedRow.ts
+@@ -0,0 +1,92 @@
++// A stopped chat's one row in Your move (omnigent-ae, 2026-12-14, vote A "One row each"): its
++// title, a short cause, the time, then Retry, Fix it, Open and x. Retry does what the chat's own
++// error banner does; Fix it asks the chat that draws the list to find the cause and fix it.
++
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { aeDeliver } from "@/lib/aeWaitingInbox";
++import { continueFailedTurn, retrySession } from "@/lib/sessionsApi";
++
++/**
++ * The codes whose retry continues the turn in place, as CONTINUE_TURN_ERROR_CODES in
++ * components/blocks/StatusBlocks.tsx (a component module, so not imported here; a test keeps the
++ * two equal).
++ */
++export const AE_CONTINUE_CODES: ReadonlySet<string> = new Set([
++  "rate_limit_exceeded",
++  "transient_upstream_error",
++  "connection_error",
++]);
++
++/** Causes a retry fails on the same way: the row offers Fix it alone. */
++const NO_RETRY_CODES = new Set(["context_length_exceeded", "budget_exhausted"]);
++const NO_RETRY_REASONS = new Set(["ran out of context", "hit its budget"]);
++/** An older server sends no code: these phrases stand for a continue code. */
++const CONTINUE_REASONS = new Set(["model service error", "hit a rate limit"]);
++
++/** The server's phrase for a cause it has no phrase for. */
++export const AE_STOPPED_OTHER = "stopped with an error";
++
++/** The chat's title and the short cause; an older server sends only "title: cause" as text. */
++export function aeStoppedParts(item: AeWaitingItem): { title: string; cause: string } {
++  const title = item.session_title?.trim() || item.text;
++  const reason = item.reason?.trim();
++  if (reason) return { title, cause: reason };
++  const prefix = `${title}: `;
++  const cause = item.text.startsWith(prefix) ? item.text.slice(prefix.length).trim() : "";
++  return { title, cause: cause || AE_STOPPED_OTHER };
++}
++
++/**
++ * What Retry does: continue the failed turn, resume the runner (the error banner's choice for
++ * every other code), or nothing when a retry would fail the same way.
++ */
++export function aeStoppedRetry(item: AeWaitingItem): "continue" | "resume" | null {
++  const code = item.code?.trim() ?? "";
++  const { cause } = aeStoppedParts(item);
++  if (NO_RETRY_CODES.has(code) || NO_RETRY_REASONS.has(cause)) return null;
++  if (AE_CONTINUE_CODES.has(code)) return "continue";
++  if (!code && CONTINUE_REASONS.has(cause)) return "continue";
++  return "resume";
++}
++
++/** Retry the stopped chat the way its own error banner would; throws what went wrong. */
++export async function aeRetryStopped(sessionId: string, how: "continue" | "resume"): Promise<void> {
++  if (how === "continue") {
++    await continueFailedTurn(sessionId);
++    return;
++  }
++  const result = await retrySession(sessionId);
++  if (!result.recovered) throw new Error("the chat is already connected; nothing to retry");
++}
++
++/** The line Fix it queues in the chat that draws the list. */
++export function aeStoppedFixLine(item: AeWaitingItem): string {
++  const { title, cause } = aeStoppedParts(item);
++  const sid = item.session_id ?? "";
++  return (
++    `The chat "${title}" (/c/${sid}) stopped: ${cause}. Find the root cause of why it stopped, ` +
++    "name it, and fix it."
++  );
++}
++
++/** Fix it: the line goes through *here*'s own queue, like Fix conflicts. */
++export function aeFixStopped(here: string, item: AeWaitingItem): void {
++  aeDeliver(here, aeStoppedFixLine(item));
++}
++
++// Retry's sent time per failure, so a row drawn again keeps its sent state; a new failure has a
++// new time and shows Retry again.
++const sentAt = new Map<string, number>();
++const sentKey = (item: AeWaitingItem) => `${item.id}@${item.asked_at}`;
++
++export const aeStoppedSentAt = (item: AeWaitingItem): number | null =>
++  sentAt.get(sentKey(item)) ?? null;
++
++export function aeMarkStoppedSent(item: AeWaitingItem, atMs: number): void {
++  sentAt.set(sentKey(item), atMs);
++}
++
++/** Tests only. */
++export function aeResetStoppedSent(): void {
++  sentAt.clear();
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 408b4c55f229b3a8b731b5b6e003184b8ff4b57d..370a05d7518b5da4cec5d454b49586d3970a33bb 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -63,6 +63,10 @@ export interface AeWaitingItem {
+   answered_pending?: boolean;
+   /** The item's chat is stopped. */
+   session_stopped?: boolean;
++  /** A `stopped` item: its last-error code ("" when none); missing from an older server. */
++  code?: string | null;
++  /** A `stopped` item: the bare cause phrase; missing from an older server. */
++  reason?: string | null;
+   /** A step's own id and chat, apart from the prefixed `id`. */
+   step_id?: string;
+   /** The recommended choice's index; null or missing when the asker recommends none. */

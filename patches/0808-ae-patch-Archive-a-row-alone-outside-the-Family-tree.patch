@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:44:30 -0800
+Subject: [PATCH] [ae-patch] Archive a row alone outside the Family tree; read
+ the family only for a lead or a nested handoff lead
+
+---
+ web/src/shell/AeFamilyArchive.tsx         | 26 ++++++++----
+ web/src/shell/Sidebar.aeFamilies.test.tsx | 48 +++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/web/src/shell/AeFamilyArchive.tsx b/web/src/shell/AeFamilyArchive.tsx
+index 27261f02ea9ed2b8a38f7d8e239674a9ac86883c..ac0393d1386a64b7892db697f3d35ed5730abebe 100644
+--- a/web/src/shell/AeFamilyArchive.tsx
++++ b/web/src/shell/AeFamilyArchive.tsx
+@@ -61,16 +61,18 @@ interface Seen {
+   tree: AeFamilyTree | null | undefined;
+   /** The plain grouping, without opener links. */
+   plain: AeFamilies;
++  /** The grouping the tree is drawn from, with opener links. */
++  display: AeFamilies | undefined;
+   activeId: string | undefined;
+ }
+ 
+ /** Keeps the tree and the open session in reach, so the row itself does not re-render on them. */
+ function Source({ into }: { into: RefObject<Seen> }) {
+-  const { tree, families: plain } = useContext(AeFamilyContext);
++  const { tree, families: plain, display } = useContext(AeFamilyContext);
+   const { conversationId } = useParams<{ conversationId: string }>();
+   useLayoutEffect(() => {
+-    into.current = { tree, plain, activeId: conversationId };
+-  }, [into, tree, plain, conversationId]);
++    into.current = { tree, plain, display, activeId: conversationId };
++  }, [into, tree, plain, display, conversationId]);
+   return null;
+ }
+ 
+@@ -213,7 +215,12 @@ export function useAeFamilyArchive(
+   requestArchive: RequestArchive,
+   { gate }: { gate: "tree" | "read" },
+ ): { archiveFamily: (alone: () => void) => void; source: ReactNode; dialog: ReactNode } {
+-  const seen = useRef<Seen>({ tree: null, plain: NO_FAMILIES, activeId: undefined });
++  const seen = useRef<Seen>({
++    tree: null,
++    plain: NO_FAMILIES,
++    display: undefined,
++    activeId: undefined,
++  });
+   // A second Archive click while the read runs does nothing.
+   const reading = useRef(false);
+   const { archiveAll, ask, dialog } = useArchiveAll(requestArchive, () => seen.current.activeId);
+@@ -221,10 +228,13 @@ export function useAeFamilyArchive(
+ 
+   const archiveFamily = (alone: () => void) => {
+     if (gate === "tree") {
+-      // The plain grouping decides: a handoff chat drawn under its opener is still the lead of
+-      // its own helpers, and `ae.opened_by` is never read here.
+-      const treeLead = seen.current.tree?.leads.get(lead.id);
+-      if (!seen.current.plain.byRoot.has(lead.id) || treeLead?.standIn) {
++      // No tree, no read. In the tree a lead reads its family; so does a handoff chat drawn under
++      // its opener that leads helpers of its own (the plain grouping). Nothing reads the label.
++      const { tree, plain, display } = seen.current;
++      const treeLead = tree?.leads.get(lead.id);
++      const nested = tree != null && display?.byRow.get(lead.id)?.opened === true;
++      const reads = treeLead ? !treeLead.standIn : nested && plain.byRoot.has(lead.id);
++      if (!reads) {
+         alone();
+         return;
+       }
+diff --git a/web/src/shell/Sidebar.aeFamilies.test.tsx b/web/src/shell/Sidebar.aeFamilies.test.tsx
+index 3afa722d6b453aadd94483a51ad10627179ad1ec..ad74394d50db5c9ee44b93b827027a0bd3040168 100644
+--- a/web/src/shell/Sidebar.aeFamilies.test.tsx
++++ b/web/src/shell/Sidebar.aeFamilies.test.tsx
+@@ -906,6 +906,54 @@ describe("Grouping > Family", () => {
+       });
+     });
+ 
++    describe("outside the Family tree", () => {
++      it("archives only the lead in flat grouping with the dots on, whatever its helpers", async () => {
++        family([child("Escalation tool", "working"), child("Families PR", "working")]);
++        setView({ grouping: "default" });
++        renderSidebar();
++        rightClickArchive("Role routing build");
++        expect(mocks.archiveOne).toHaveBeenCalledTimes(1);
++        expect(mocks.archiveMany).not.toHaveBeenCalled();
++      });
++
++      it.each([true, false])(
++        "archives only a handoff chat whose label names no chat, flat grouping, dots %s",
++        async (familyDots) => {
++          family([
++            mine(row("Handoff", 45, { "ae.orch": "1", "ae.opened_by": sid("No such chat") })),
++            child("Helper of handoff", "reference", sid("Handoff")),
++          ]);
++          setView({ grouping: "default", familyDots });
++          renderSidebar();
++          rightClickArchive("Handoff");
++          expect(mocks.archiveOne).toHaveBeenCalledTimes(1);
++          expect(mocks.archiveMany).not.toHaveBeenCalled();
++        },
++      );
++    });
++
++    describe("a nested handoff chat with two helpers, Family grouping", () => {
++      const rows = (label: Record<string, string>) => [
++        mine(row("Handoff", 45, { "ae.orch": "1", ...label })),
++        child("Helper one", "reference", sid("Handoff")),
++        child("Helper two", "reference", sid("Handoff")),
++      ];
++
++      it.each([
++        ["drawn under its opener", { "ae.opened_by": lead }],
++        ["with its label removed", {}],
++      ])("archives it and both helpers and leaves the opener open, %s", async (_name, label) => {
++        family(rows(label));
++        renderSidebar();
++        rightClickArchive("Handoff");
++        await waitFor(() => expect(mocks.archiveMany).toHaveBeenCalledTimes(1));
++        expect(archivedIds().sort()).toEqual(
++          [sid("Handoff"), sid("Helper one"), sid("Helper two")].sort(),
++        );
++        expect(archivedIds()).not.toContain(lead);
++      });
++    });
++
+     describe("a handoff chat opened by another chat", () => {
+       const handoffRows = (openedBy = lead) => [
+         child("Helper of opener", "reference"),

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -10,8 +12,9 @@ from omnigent.entities.conversation import Conversation
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from sqlalchemy.exc import OperationalError
 
-from ae_omni_policies import labels, master_chat, sessions
+from ae_omni_policies import cards, labels, master_chat, sessions
 from ae_omni_policies import slot_cap as slot_cap_module
+from ae_omni_policies.continuation import DONE_CLEANUP_TEXT
 from ae_omni_policies.slot_cap import slot_cap
 
 NOW = 1_800_000_000
@@ -86,8 +89,16 @@ def store(monkeypatch: pytest.MonkeyPatch) -> _Store:
     monkeypatch.setattr(sessions, "current_session_id", lambda: OWN)
     monkeypatch.setattr(slot_cap_module, "_now", lambda: float(NOW))
     slot_cap_module.reset_pending_claims()
+    monkeypatch.setenv(cards.STATE_FILE_ENV, "")
+    cards.reset_shared()
     yield stub
+    cards.reset_shared()
     slot_cap_module.reset_pending_claims()
+
+
+@pytest.fixture()
+def count_open_chats(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(slot_cap_module.ENABLED_ENV, "0")
 
 
 def _request(text: str = "hello", own: dict[str, str] | None = None) -> dict[str, Any]:
@@ -171,8 +182,9 @@ def test_working_and_reference_pass_without_a_count(store: _Store, status: str) 
     assert store.calls == []
 
 
+@pytest.mark.usefixtures("count_open_chats")
 @pytest.mark.parametrize("status", ["blocked", "parked", "review"])
-def test_other_statuses_go_through_the_count_again(store: _Store, status: str) -> None:
+def test_with_the_switch_off_open_chats_go_through_the_count(store: _Store, status: str) -> None:
     store.rows = THREE
     store.own[OWN] = _conv(OWN, "Placed", {labels.STATUS: status})
     assert slot_cap(mode="block")(_request())["result"] == "DENY"
@@ -370,6 +382,7 @@ MERGE_NOTE = (
 )
 
 
+@pytest.mark.usefixtures("count_open_chats")
 @pytest.mark.parametrize("mode", ["warn", "block"])
 def test_a_merge_watcher_note_passes_full_slots_without_a_claim(store: _Store, mode: str) -> None:
     # 2026-10-21: the note continues a session in review; it must wake it, not ASK.
@@ -383,6 +396,7 @@ def test_a_merge_watcher_note_passes_full_slots_without_a_claim(store: _Store, m
     assert typed is not None and typed["result"] in ("ASK", "DENY")
 
 
+@pytest.mark.usefixtures("count_open_chats")
 @pytest.mark.parametrize("mode", ["warn", "block"])
 def test_the_compact_save_prompt_passes_full_slots_and_words_before_it_do_not(
     store: _Store, mode: str
@@ -414,6 +428,7 @@ def test_the_compact_save_prompt_passes_full_slots_and_words_before_it_do_not(
         assert typed is not None and typed["result"] in ("ASK", "DENY")
 
 
+@pytest.mark.usefixtures("count_open_chats")
 @pytest.mark.parametrize("mode", ["warn", "block"])
 def test_the_old_lead_handoff_words_get_no_exemption(store: _Store, mode: str) -> None:
     # The sweep no longer posts that note, so a prompt starting with its words is ordinary.
@@ -424,6 +439,55 @@ def test_the_old_lead_handoff_words_get_no_exemption(store: _Store, mode: str) -
         _request("Lead handoff: this chat's context is about 412,000 tokens.", own)
     )
     assert typed is not None and typed["result"] in ("ASK", "DENY")
+
+
+@pytest.mark.parametrize("mode", ["warn", "block"])
+@pytest.mark.parametrize("taken", [1, 3], ids=["slots-free", "slots-full"])
+def test_the_cleanup_question_leaves_a_done_session_in_review(
+    store: _Store, mode: str, taken: int
+) -> None:
+    # 2026-11-30, the owner's choice: Mark session done frees the slot and still asks.
+    store.rows = THREE[:taken]
+    own = {labels.STATUS: "review"}
+    store.own[OWN] = _conv(OWN, "Ship the card", own)
+    result = slot_cap(mode=mode)(_request(DONE_CLEANUP_TEXT, own))
+    # No set_labels: nothing rewrites the status, so no slot is claimed. No count either.
+    assert result == {"result": "ALLOW"}
+    assert store.calls == []
+
+
+@pytest.mark.usefixtures("count_open_chats")
+@pytest.mark.parametrize("mode", ["warn", "block"])
+def test_one_more_character_makes_the_cleanup_question_an_ordinary_prompt(
+    store: _Store, mode: str
+) -> None:
+    own = {labels.STATUS: "review"}
+    store.own[OWN] = _conv(OWN, "Ship the card", own)
+    typed = DONE_CLEANUP_TEXT + "!"
+    store.rows = THREE
+    held = slot_cap(mode=mode)(_request(typed, own))
+    assert held is not None and held["result"] == ("ASK" if mode == "warn" else "DENY")
+    store.rows = THREE[:1]
+    claimed = slot_cap(mode=mode)(_request(typed, own))
+    assert claimed is not None and claimed["result"] == "ALLOW"
+    assert claimed["set_labels"][labels.STATUS] == "working"
+
+
+def test_the_cleanup_question_with_outer_whitespace_is_still_the_server_note(
+    store: _Store,
+) -> None:
+    store.rows = THREE
+    own = {labels.STATUS: "review"}
+    store.own[OWN] = _conv(OWN, "Ship the card", own)
+    padded = f"\n  {DONE_CLEANUP_TEXT}  \n"
+    assert slot_cap(mode="warn")(_request(padded, own)) == {"result": "ALLOW"}
+
+
+def test_the_cleanup_question_gets_no_exemption_without_a_status(store: _Store) -> None:
+    store.rows = THREE
+    result = slot_cap(mode="warn")(_request(DONE_CLEANUP_TEXT))
+    assert result is not None and result["result"] == "ASK"
+    assert result["set_labels"][labels.STATUS] == "working"
 
 
 def test_a_first_prompt_in_the_merge_watcher_words_still_counts(store: _Store) -> None:
@@ -510,7 +574,9 @@ def test_the_event_names_the_session_even_without_the_ambient_id(
     assert store.calls == []
 
 
-def test_a_lead_whose_family_holds_a_slot_rides_in_it(store: _Store) -> None:
+def test_a_lead_whose_family_holds_a_slot_rides_in_it(
+    store: _Store, count_open_chats: None
+) -> None:
     lead = _conv(OWN, "Lead in review", {labels.STATUS: "review"})
     store.own[OWN] = lead
     store.rows = [
@@ -1053,3 +1119,122 @@ def test_a_fork_of_the_master_chat_holds_a_slot(store: _Store) -> None:
         "fork", "Fork of master", 1, **{"ae.master": "1", "omnigent.fork.source_id": "m"}
     )
     assert [row.id for row in sessions.working_sessions([fork])] == ["fork"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "parked", "review"])
+def test_an_open_chat_passes_full_slots_and_goes_to_working(store: _Store, status: str) -> None:
+    store.rows = THREE
+    store.own[OWN] = _conv(OWN, "Placed", {labels.STATUS: status})
+    result = slot_cap()(_request())
+    assert result is not None and result["result"] == "ALLOW"
+    assert result["set_labels"] == {labels.STATUS: "working", labels.STARTED: str(NOW)}
+    # A new chat still asks, and the claim above counts against it.
+    store.own[OWN] = _conv(OWN, "Fresh")
+    assert slot_cap()(_request())["result"] == "ASK"
+
+
+def test_a_server_note_leaves_a_review_chat_in_review(store: _Store) -> None:
+    store.rows = THREE
+    store.own[OWN] = _conv(OWN, "Ship the card", {labels.STATUS: "review"})
+    assert slot_cap()(_request(MERGE_NOTE)) == {"result": "ALLOW"}
+
+
+def test_no_line_waits_on_the_card_store(store: _Store) -> None:
+    store.rows = THREE
+    card = cards.file_card(cards.shared_state(), OWN, kind="decide", text="Go?", now=NOW)
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with cards.shared_state().locked():
+            held.set()
+            release.wait(60)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(5)
+    try:
+        started = time.monotonic()
+        store.own[OWN] = _conv(OWN, "Placed", {labels.STATUS: "review"})
+        assert slot_cap()(_request())["result"] == "ALLOW"
+        slot_cap_module.reset_pending_claims()
+        store.own[OWN] = _conv(OWN, "Fresh")
+        assert slot_cap()(_request())["result"] == "ASK"
+        assert time.monotonic() - started < 5
+        # A line that may be an answer is read without the card store's lock too (2026-12-23).
+        slot_cap_module.reset_pending_claims()
+        assert slot_cap()(_request(f"yes [card {card['id']}]"))["result"] == "ALLOW"
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
+        holder.join(5)
+
+
+@pytest.mark.parametrize("mode", ["warn", "block"])
+@pytest.mark.parametrize("own", [{}, {labels.STATUS: "review"}], ids=["new", "review"])
+def test_a_card_answer_passes_full_slots_even_with_the_switch_off(
+    store: _Store, count_open_chats: None, mode: str, own: dict[str, str]
+) -> None:
+    store.rows = THREE
+    store.own[OWN] = _conv(OWN, "Asked", own)
+    card = cards.file_card(cards.shared_state(), OWN, kind="decide", text="Go?", now=NOW)
+    result = slot_cap(mode=mode)(_request(f"yes [card {card['id']}]"))
+    assert result is not None and result["result"] == "ALLOW"
+    assert result["set_labels"] == {labels.STATUS: "working", labels.STARTED: str(NOW)}
+
+
+# ── 2026-12-17: quiet chats rest ──
+
+
+def _rested(monkeypatch: pytest.MonkeyPatch, store: _Store) -> None:
+    """Three working chats at the limit, ``OWN`` among the rows but quiet for hours."""
+    monkeypatch.setattr(sessions, "_STARTED_AT", NOW - 36_000)
+    monkeypatch.setattr(sessions.time, "time", lambda: float(NOW))
+    quiet = _working(OWN, "Fresh", NOW - 7_200)
+    quiet.updated_at = NOW - 7_200
+    busy = [_working(f"b{i}", f"Busy {i}", NOW - 30) for i in range(3)]
+    store.own[OWN] = quiet
+    store.rows = [quiet, *busy]
+    store.list_child_conversation_ids_by_parent = lambda ids, **_: {}  # type: ignore[attr-defined]
+
+
+def test_a_resting_chat_takes_a_message_without_a_question(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rested(monkeypatch, store)
+    assert slot_cap(mode="block")(_request()) == {"result": "ALLOW"}
+
+
+def test_a_waking_chat_counts_before_its_item_lands(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rested(monkeypatch, store)
+    policy = slot_cap(mode="block")
+    store.own["conv_new"] = _conv("conv_new", "New")
+    store.rows = store.rows[:3]  # the resting one and two at work: a slot is free
+    policy(_request())
+    monkeypatch.setattr(sessions, "current_session_id", lambda: "conv_new")
+    held = policy(_request())
+    assert held["result"] == "DENY"
+    assert "1 more claimed a slot a moment ago." in held["reason"]
+
+
+def test_a_busy_chat_makes_no_claim(store: _Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rested(monkeypatch, store)
+    store.own[OWN].updated_at = NOW - 10
+    slot_cap(mode="block")(_request())
+    assert slot_cap_module.claimed_slots("", []) == 0
+
+
+def test_reserve_runs_no_query_under_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    locked: list[bool] = []
+    real = sessions.working_sessions
+
+    def counting(rows: list[Conversation]) -> list[Conversation]:
+        locked.append(slot_cap_module._lock.locked())
+        return real(rows)
+
+    monkeypatch.setattr(sessions, "working_sessions", counting)
+    slot_cap_module.reset_pending_claims()
+    slot_cap_module.reserve("orch:x", [], 3)
+    slot_cap_module.reset_pending_claims()
+    assert locked == [False]

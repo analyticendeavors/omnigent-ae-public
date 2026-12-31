@@ -26,6 +26,8 @@ import {
 } from "../src/attention";
 import {
   getFilter,
+  homeInvestigator,
+  onAttention,
   resetAttention,
   setAttention,
   setFilter,
@@ -422,7 +424,7 @@ describe("the rows", () => {
     expect(clean.textContent).toBe("Remove 268 folders");
     expect(clean.title).toBe(BOX_OFFER.hint);
     clean.click();
-    expect(openCleanup).toHaveBeenCalledWith(BOX_OFFER, clean);
+    expect(openCleanup).toHaveBeenCalledWith(BOX_OFFER, clean, expect.any(Function));
   });
 
   it("says so, under the row, when the card no longer lists that cleanup", async () => {
@@ -484,7 +486,9 @@ describe("the rows", () => {
     const node = await mount(context);
     const row = all(node, ".attn-row").find((r) => r.dataset.id === "held")!;
     expect(text(row, ".attn-working")).toContain("Claude is on it: Review of PR 5");
-    expect(q(row, ".btn-icon")).toBeNull();
+    expect(q(row, ".btn-icon:not([data-focus$=\":dismiss\"])")).toBeNull();
+    // Dismiss never depends on a chat: exactly one, held row or not.
+    expect(all(row, '[data-focus$=":dismiss"]')).toHaveLength(1);
     await click(q(row, ".attn-open-chat"));
     expect(openSession).toHaveBeenCalledWith("s5");
     // The count leaves it out: one urgent item is free.
@@ -500,6 +504,16 @@ describe("the rows", () => {
     expect(text(node, ".attn-counts")).toBe("0 to review, 1 chat working");
     expect(text(node, ".attn-parent-line .attn-n")).toBe("0 to review, 1 chat working");
     expect(node.textContent).not.toContain("held by chats");
+  });
+
+  it("shows the server's note on a row a finished confined chat holds", async () => {
+    const note = "Report written from issue text by a chat that could only read.";
+    const hold = { session_id: "s7", title: "Review: 1 item", path: "/s/s7", status: "waiting" as const, note };
+    const { context } = stubContext({ [LIST]: ok(overview([item("held", { working: hold })])) });
+    const node = await mount(context);
+    const row = all(node, ".attn-row").find((r) => r.dataset.id === "held")!;
+    expect(text(row, ".attn-working")).toBe(`Review: 1 item finished. ${note} Open chat`);
+    expect(row.textContent).not.toContain("Copy brief");
   });
 
   it("counts an item a finished chat holds, and says the answer is in the chat", async () => {
@@ -567,7 +581,7 @@ describe("Review", () => {
     expect(post.body).toEqual({ id, action: "review" });
     const row = q(node, ".attn-row")!;
     expect(row.textContent).toContain("Claude is on it");
-    expect(q(row, ".btn-icon")).toBeNull();
+    expect(q(row, ".btn-icon:not([data-focus$=\":dismiss\"])")).toBeNull();
     await click(q(row, ".attn-open-chat"));
     expect(openSession).toHaveBeenCalledWith("s9");
   });
@@ -586,7 +600,7 @@ describe("Review", () => {
   it("says a failure under the row", async () => {
     const { context } = stubContext({
       [LIST]: ok(overview([item(id)])),
-      [SESSION]: failed(500, "boom", "The server could not start it."),
+      [SESSION]: failed(422, "boom", "The server could not start it."),
     });
     const node = await mount(context);
     await click(q(node, '[data-focus$=":review"]'));
@@ -1143,6 +1157,13 @@ describe("reviewGroups", () => {
     expect(ids(reviewGroups([mk("g1", "git"), mk("h1", "home"), mk("v1", "vault")]))).toEqual([["g1", "v1"], ["h1"]]);
   });
 
+  it("keeps GitHub issues alone, apart from every other source", () => {
+    expect(ids(reviewGroups([mk("i1", "issues", "issue-hold"), mk("g1", "git"), mk("i2", "issues", "issue-review")]))).toEqual([
+      ["g1"],
+      ["i1", "i2"],
+    ]);
+  });
+
   it("keeps units alone beside an item with outside text, together with box items", () => {
     expect(ids(reviewGroups([mk("u1", "box", "units"), mk("g1", "git")]))).toEqual([["g1"], ["u1"]]);
     expect(ids(reviewGroups([mk("u1", "box", "units"), mk("t1", "box", "temp")]))).toEqual([["u1", "t1"]]);
@@ -1159,6 +1180,99 @@ describe("reviewGroups", () => {
   it("caps each group at 20", () => {
     const many = Array.from({ length: 25 }, (_, i) => mk(`g${i}`, "git"));
     expect(reviewGroups(many).map((g) => g.length)).toEqual([20, 5]);
+  });
+});
+
+describe("the Overview's Home security button (2026-12-10, homeInvestigatorFor)", () => {
+  const BATCH = "POST /v1/ae/attention/batch";
+  const home = (id: string, fields: Partial<AttentionItem> = {}) =>
+    item(id, { source: "home", kind: "home-alert", tone: "review", url: "", ...fields });
+
+  it("starts one Investigate chat on every open home alert through the source batch, then opens that chat", async () => {
+    const { context, calls, openSession } = stubContext({
+      [LIST]: ok(overview([home("home:a"), home("home:b"), item("pr-failing-x")])),
+      [BATCH]: ok({ session_id: "s9", path: "/s/s9", item_ids: ["home:a", "home:b"] }),
+    });
+    await mount(context);
+    const investigator = homeInvestigator()!;
+    expect(investigator.action()).toBe("investigate");
+    const opener = document.createElement("button");
+    const host = document.createElement("div");
+    await investigator.run(opener, host);
+    await flush();
+    const posts = calls.filter((call) => call.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.path).toBe("/v1/ae/attention/batch");
+    // Only the home items, never the Git one: the same body as the Home security source's own Review.
+    expect(posts[0]!.body).toEqual({ source: "home", ids: ["home:a", "home:b"] });
+    expect(opener.hasAttribute("aria-disabled")).toBe(false);
+    // The chat now holds them: a second click opens it instead of starting another.
+    expect(investigator.action()).toBe("chat");
+    await investigator.run(opener, host);
+    expect(openSession).toHaveBeenCalledWith("s9");
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+  });
+
+  it("keeps keyboard focus on the button while the chat starts, and tells the wall at once (review round 1)", async () => {
+    let answer: (reply: Reply) => void = () => undefined;
+    const pending = new Promise<Reply>((resolve) => (answer = resolve));
+    let started = false;
+    let heardBeforeReread: number | null = null;
+    const heard = vi.fn();
+    const { context, calls } = stubContext({
+      [LIST]: () => {
+        if (started && heardBeforeReread === null) heardBeforeReread = heard.mock.calls.length;
+        return ok(overview([home("home:a")]));
+      },
+      [BATCH]: (() => pending.then((reply) => ((started = true), reply))) as unknown as () => Reply,
+    });
+    await mount(context);
+    const investigator = homeInvestigator()!;
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const stop = onAttention(heard);
+    const running = investigator.run(opener, document.createElement("div"));
+    await flush();
+    // Busy is aria-disabled, never disabled: a disabled button would drop the focus to the page.
+    expect(opener.getAttribute("aria-disabled")).toBe("true");
+    expect(opener.disabled).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    // A second press while it starts posts nothing more.
+    await investigator.run(opener, document.createElement("div"));
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+    answer(ok({ session_id: "s9", path: "/s/s9", item_ids: ["home:a"] }));
+    await running;
+    expect(opener.hasAttribute("aria-disabled")).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    await flush();
+    // The wall heard the start before the list was read again, and the button now offers the chat.
+    expect(heardBeforeReread ?? heard.mock.calls.length).toBeGreaterThan(0);
+    expect(investigator.action()).toBe("chat");
+    stop();
+    opener.remove();
+  });
+
+  it("opens the chat a working session already holds, and offers nothing without home alerts or chat rights", async () => {
+    const held = stubContext({
+      [LIST]: ok(overview([home("home:a", { working: { session_id: "s4", title: "Investigate", path: "/s/s4" } })])),
+    });
+    await mount(held.context);
+    expect(homeInvestigator()!.action()).toBe("chat");
+    deactivateAttention();
+    // The panel's going takes the answerer with it.
+    expect(homeInvestigator()).toBeNull();
+    document.body.querySelector(".attn")?.remove();
+    const none = stubContext({ [LIST]: ok(overview([item("pr-failing-x")])) });
+    await mount(none.context);
+    expect(homeInvestigator()!.action()).toBe("open");
+    deactivateAttention();
+    document.body.querySelector(".attn")?.remove();
+    const noChat = stubContext({ [LIST]: ok(overview([home("home:a")], { can_chat: false })) });
+    await mount(noChat.context);
+    expect(homeInvestigator()!.action()).toBe("open");
+    await homeInvestigator()!.run(document.createElement("button"), document.createElement("div"));
+    expect(noChat.calls.filter((call) => call.method === "POST")).toHaveLength(0);
   });
 });
 
@@ -1410,19 +1524,36 @@ describe("Fix", () => {
     expect(node.textContent).toContain("Claude is on it");
   });
 
-  it("opens a confirm with the item, what the chat does and the approval; Cancel starts nothing", async () => {
+  it("opens a confirm with the item and what the chat does, said once; Cancel starts nothing", async () => {
     const { context, calls } = stubContext({ [LIST]: ok(overview([fixable()])) });
     const node = await mount(context);
     await click(q(node, '[data-focus$=":fix"]'));
     const dialog = q(document.body, '[role="dialog"]')!;
     expect(dialog).not.toBeNull();
     expect(text(dialog, ".attn-dlg-item")).toContain("Fix #");
-    expect(text(dialog, ".attn-fix-job")).toMatch(/fixes the failing checks/);
-    expect(text(dialog, ".attn-fix-note")).toBe(`Approval: ${NOTE}`);
+    expect(text(dialog, ".attn-fix-job")).toMatch(/fixes what stops it \(failing checks or conflicts\).*It does not merge\./);
+    expect(dialog.textContent).not.toContain("Approval:");
+    expect(dialog.textContent).not.toContain(NOTE);
     expect(buttonByText(dialog, "Start Fix chat").getAttribute("title")).toMatch(/still asks you/);
     await click(buttonByText(dialog, "Cancel"));
     expect(q(document.body, '[role="dialog"]')).toBeNull();
     expect(calls.filter((c) => c.path.endsWith("/session"))).toHaveLength(0);
+  });
+
+  it("offers a behind pull request a direct Update button and no Update chat; a blocked one keeps Fix", async () => {
+    const behind = fixable({ kind: "pr-update", title: "Update #7 Bump thing" });
+    const { context } = stubContext({ [LIST]: ok(overview([behind])) });
+    const node = await mount(context);
+    const buttons = all(q(node, ".attn-row")!, ".attn-actions > button");
+    expect(buttons.map((b) => b.dataset.focus!.split(":").pop())).toEqual(["review", "update", "dismiss"]);
+    expect(q(node, '[data-focus$=":update"]')!.getAttribute("aria-label")).toBe("Update #7 Bump thing");
+    expect(q(node, '[data-focus$=":fix"]')).toBeNull();
+    deactivateAttention();
+    document.body.replaceChildren(Object.assign(document.createElement("div"), { id: "root" }));
+    const blocked = fixable({ kind: "pr-update", title: "Fix #7 Bump thing" });
+    const second = await mount(stubContext({ [LIST]: ok(overview([blocked])) }).context);
+    expect(q(second, '[data-focus$=":fix"]')).not.toBeNull();
+    expect(q(second, '[data-focus$=":update"]')).toBeNull();
   });
 
   it("posts the fix action on Start, then shows Claude is on it", async () => {
@@ -1472,7 +1603,7 @@ describe("Fix", () => {
   it("says a failure under the row in the Fix chat's own words", async () => {
     const { context } = stubContext({
       [LIST]: ok(overview([fixable()])),
-      [SESSION]: failed(500, "boom", "The server could not start it."),
+      [SESSION]: failed(422, "boom", "The server could not start it."),
     });
     const node = await mount(context);
     await click(q(node, '[data-focus$=":fix"]'));
@@ -1560,6 +1691,36 @@ describe("Merge on a ready pull request", () => {
   const mergeBtn = (node: ParentNode) => q<HTMLButtonElement>(node, '[data-focus$=":merge"]');
   const merged = () => ({ merged: true, repo: "contoso/web", number: num, method: "squash", sha: SHA, message: "ok", session: null });
 
+  const behindItem = () =>
+    item("pr-update-1", { kind: "pr-update", title: `Update #${num} Bump thing`, url: URL, actions: ["review", "fix", "dismiss"] });
+  const updateBtn = (node: ParentNode) => q<HTMLButtonElement>(node, '[data-focus$=":update"]');
+
+  it("Update reads the fresh card and sends update-branch at its head, with no chat", async () => {
+    const UPDATE = `POST /v1/ae/prs/contoso/web/${num}/update-branch`;
+    const { context, calls } = stubContext({
+      [LIST]: ok(overview([behindItem()])),
+      [`${CARD_PATH}?fresh=true`]: ok(prCard({ update_branch: { allowed: true, reason: null } })),
+      [UPDATE]: ok({ accepted: true, message: "queued", head_sha: SHA }),
+    });
+    const node = await mount(context);
+    await click(updateBtn(node));
+    const sent = calls.filter((c) => c.path.endsWith("/update-branch"));
+    expect(sent.map((c) => c.body)).toEqual([{ sha: SHA }]);
+    expect(calls.filter((c) => c.path.endsWith("/session"))).toHaveLength(0);
+    expect(q(document.body, '[role="dialog"]')).toBeNull();
+  });
+
+  it("Update says why when the gate is shut and sends nothing", async () => {
+    const { context, calls } = stubContext({
+      [LIST]: ok(overview([behindItem()])),
+      [`${CARD_PATH}?fresh=true`]: ok(prCard({ update_branch: { allowed: false, reason: "It has conflicts." } })),
+    });
+    const node = await mount(context);
+    await click(updateBtn(node));
+    expect(calls.filter((c) => c.path.endsWith("/update-branch"))).toHaveLength(0);
+    expect(node.textContent).toContain("It has conflicts.");
+  });
+
   it("shows a Merge button with its tooltip to an admin, and not to a box-only viewer", async () => {
     const yes = stubContext({ [LIST]: ok(overview([ready()])) });
     let node = await mount(yes.context);
@@ -1601,7 +1762,7 @@ describe("Merge on a ready pull request", () => {
     });
     const node = await mount(context);
     await click(mergeBtn(node));
-    await click(buttonByText(q(node, ".pr-confirm")!, "Squash into main"));
+    await click(buttonByText(q(node, ".pr-confirm")!, "Merge as one commit into main"));
     const posts = calls.filter((c) => c.path.endsWith("/merge"));
     expect(posts).toHaveLength(1);
     expect(posts[0]!.body).toEqual({ sha: SHA, method: "squash" });
@@ -1670,7 +1831,7 @@ describe("Merge on a ready pull request", () => {
     const node = await mount(context);
     await click(mergeBtn(node));
     const asked = q(node, ".attn-row")!;
-    await click(buttonByText(q(node, ".pr-confirm")!, "Squash into main"));
+    await click(buttonByText(q(node, ".pr-confirm")!, "Merge as one commit into main"));
     read = "2026-11-03T20:09:00Z";
     window.dispatchEvent(new Event("focus"));
     await flush();
@@ -1704,6 +1865,40 @@ describe("Merge on a ready pull request", () => {
     expect(text(node, ".attn-row .flash")).toBeUndefined();
   });
 
+  for (const [name, change, words] of [
+    ["new commits arrive", { head_sha: "ffff999" }, "New commits arrived. Press Merge again to merge them."],
+    ["it becomes a draft", { draft: true }, "It is a draft now"],
+    ["it closes", { state: "closed" as const }, "It is closed now"],
+  ] as const)
+    it(`closes the confirm and says why when ${name}`, async () => {
+      let extra: Partial<PrCard> = {};
+      let read = "2026-11-03T20:00:00Z";
+      const { context, calls } = stubContext({
+        [LIST]: () => ok({ ...overview([ready()]), read_at: read }),
+        [CARD_PATH]: () => ok(prCard(extra)),
+      });
+      const node = await mount(context);
+      await click(mergeBtn(node));
+      extra = change;
+      vi.setSystemTime(new Date(NOON.getTime() + 61_000));
+      read = "2026-11-03T20:08:00Z";
+      window.dispatchEvent(new Event("focus"));
+      await flush();
+      await flush();
+      expect(q(node, ".pr-confirm")).toBeNull();
+      expect(text(node, ".attn-row .flash")).toContain(words);
+      expect(calls.filter((c) => c.path.endsWith("/merge"))).toHaveLength(0);
+    });
+
+  it("says whether missing approvals stand in the way", async () => {
+    const none = { state: "none" as const, approvals: 0, changes_requested: 0, requested: [] };
+    const { context } = stubContext({ [LIST]: ok(overview([ready()])), [CARD_PATH]: ok(prCard({ review: none })) });
+    const node = await mount(context);
+    await click(mergeBtn(node));
+    expect(node.textContent).toContain("No approvals, and it can merge without");
+    expect(node.textContent).not.toContain("0 approvals");
+  });
+
   it("says so, and forgets the confirm, when the card read behind it shuts the gate", async () => {
     let allowed = true;
     let read = "2026-11-03T20:00:00Z";
@@ -1729,7 +1924,7 @@ describe("Merge on a ready pull request", () => {
     expect(q(node, ".pr-confirm")).toBeNull();
     expect(text(node, ".attn-row .flash")).toBe("The merge confirm closed; press Merge again.");
     const { confirmIsOpen } = await import("../src/prs");
-    expect(confirmIsOpen(URL)).toBe(false);
+    expect(confirmIsOpen(URL, "needs-you")).toBe(false);
   });
 
   it("drops the confirm when the list no longer has that pull request", async () => {
@@ -1741,11 +1936,11 @@ describe("Merge on a ready pull request", () => {
     const node = await mount(context);
     await click(mergeBtn(node));
     const { confirmIsOpen } = await import("../src/prs");
-    expect(confirmIsOpen(URL)).toBe(true);
+    expect(confirmIsOpen(URL, "needs-you")).toBe(true);
     items = [];
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(confirmIsOpen(URL)).toBe(false);
+    expect(confirmIsOpen(URL, "needs-you")).toBe(false);
   });
 
   const recordPath = () => `GET /v1/ae/prs/contoso/web/${num}/compliance`;
@@ -1788,7 +1983,7 @@ describe("Merge on a ready pull request", () => {
     };
     const stale = await run(ok({ report: report({ revision: "stale", verdict: "blocked" }) }));
     expect(stale.words).toBe("Review record: blocked, stale: the head commit changed since");
-    expect((await run(ok({ report: null }))).words).toBe("No review record on this PR");
+    expect((await run(ok({ report: null }))).words).toBe("No review record. It can still be merged.");
     const failedRead = await run(failed(502, "github", "GitHub did not answer."));
     expect(failedRead.words).toMatch(/^Review record not read \(/);
     expect(failedRead.confirm).not.toBeNull();
@@ -1841,6 +2036,38 @@ describe("Fix meeting a Review that already holds the item", () => {
   });
 });
 
+
+// An issue row has no per-row Review since 2026-12-12 (the group line's Review N starts it), so a Git row carries the
+// holder answers here: the message code is the same for every source.
+describe("Review on an item another chat already holds (2026-12-12)", () => {
+  const SESSION = "POST /v1/ae/attention/session";
+  const id = "git:pr-failing:contoso/web#1";
+  const issue = () => item(id, { actions: ["review", "dismiss"] });
+
+  it("opens that chat as a Review, with no message", async () => {
+    const { context } = stubContext({
+      [LIST]: ok(overview([issue()])),
+      [SESSION]: ok({ session_id: "s9", path: "/s/s9", existing: true, item_id: id, holder_action: "review" }),
+    });
+    const node = await mount(context);
+    await click(q(node, '[data-focus$=":review"]'));
+    expect(q(node, ".attn-row .flash")).toBeNull();
+    expect(node.textContent).not.toContain("undefined");
+    expect(q(node, ".attn-open-chat")).not.toBeNull();
+  });
+
+  it("names an action it does not know as another chat, never undefined", async () => {
+    const { context } = stubContext({
+      [LIST]: ok(overview([issue()])),
+      [SESSION]: ok({ session_id: "s9", path: "/s/s9", existing: true, item_id: id, holder_action: "issues-review" }),
+    });
+    const node = await mount(context);
+    await click(q(node, '[data-focus$=":review"]'));
+    expect(text(node, ".attn-row .flash")).toBe(
+      "Another chat already holds this item; open it, or wait for it to finish before Review.",
+    );
+  });
+});
 
 describe("the verdict, the Dashboard link and the empty state (2026-11-06)", () => {
   const counts = (urgent: number, review: number) => ({ urgent, review, by_source: {} });
@@ -1981,10 +2208,10 @@ describe("the verdict, the Dashboard link and the empty state (2026-11-06)", () 
   });
 });
 
-describe("the twelve sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, social 2026-11-16)", () => {
-  const SOURCES = ["git", "git-mine", "box", "host", "home", "cost", "databricks", "secrets", "vault", "accounts", "family", "social"] as const;
+describe("the seventeen sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, social 2026-11-16, issues 2026-12-09, community, streams and studio 2026-12-10, shorts 2026-12-19)", () => {
+  const SOURCES = ["git", "git-mine", "box", "host", "home", "cost", "databricks", "secrets", "vault", "accounts", "family", "social", "streams", "studio", "shorts", "issues", "community"] as const;
 
-  it("names every source, and the groups and the names cover the same twelve", () => {
+  it("names every source, and the groups and the names cover the same seventeen", () => {
     expect(Object.keys(SOURCE_NAMES).sort()).toEqual([...SOURCES].sort());
     expect(Object.keys(GROUPS).sort()).toEqual([...SOURCES].sort());
     expect(SOURCE_NAMES).toMatchObject({
@@ -1997,6 +2224,9 @@ describe("the twelve sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, 
       home: "Home security",
       accounts: "Accounts",
       family: "Spend families",
+      issues: "GitHub issues",
+      community: "From the community",
+      studio: "YouTube Studio",
     });
   });
 
@@ -2014,6 +2244,11 @@ describe("the twelve sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, 
       accounts: "account-full",
       family: "family-over",
       social: "post-overdue",
+      streams: "stream-empty",
+      studio: "studio-link",
+      shorts: "shorts-review",
+      issues: "issue-hold",
+      community: "community-new",
     };
     // Built in reverse, to prove the order is the table's and not the input's.
     const items = [...SOURCES].reverse().map((source) => item(`${source}-1`, { source, kind: kinds[source]! }));
@@ -2097,5 +2332,40 @@ describe("personal Git items (git-mine, 2026-11-08)", () => {
     const node = await mount(context);
     expect(node.textContent).toContain("My Git repos");
     expect(labelled(node, "Review ").length).toBeGreaterThan(0);
+  });
+});
+
+// ── Take it on (2026-12-11): the shared row builder ─────────────────────────────────
+
+describe("Take it on in the shared row", () => {
+  const TAKE = "POST /v1/ae/attention/take-on";
+  const comm = (id: string, can_take?: boolean): AttentionItem =>
+    item(id, {
+      source: "community",
+      kind: "community-new",
+      tone: "review",
+      title: `Outside ask ${id}`,
+      url: "https://github.com/contoso/skins/issues/1",
+      actions: ["dismiss"],
+      can_take,
+    });
+
+  it("draws the button only for a community row with can_take, and hands a failure to the row's message", async () => {
+    const message = "task-store did not file it: down. Nothing was filed; try again.";
+    const { context, calls } = stubContext({
+      [LIST]: ok(overview([comm("c-1", true), comm("c-2", false), comm("c-3"), item("g-1", { can_take: true })], { sources: ["git", "community"] })),
+      [TAKE]: failed(503, "taskstore", message),
+    });
+    const node = await mount(context);
+    for (const fold of all(node, '[aria-expanded="false"]')) fold.click();
+    await flush();
+    const takes = all(node, '[data-focus$=":take"]');
+    expect(takes.map((b) => b.dataset.focus)).toEqual(["c-1:take"]);
+    expect(takes[0]!.getAttribute("aria-label")).toBe("Take it on: Outside ask c-1");
+    takes[0]!.click();
+    takes[0]!.click();
+    await flush();
+    expect(calls.filter((c) => `${c.method} ${c.path}` === TAKE)).toHaveLength(1);
+    expect(node.textContent).toContain(message);
   });
 });

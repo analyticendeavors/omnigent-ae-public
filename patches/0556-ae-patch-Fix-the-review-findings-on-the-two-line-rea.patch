@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:21:11 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the two-line read-only
+ approval row: open cut-off code, wrap by card width, wrap long values,
+ steadier stories and tests.
+
+---
+ .../blocks/AeApprovalSummary.test.tsx         | 48 +++++++++++++++----
+ .../components/blocks/AeApprovalSummary.tsx   | 26 ++++++----
+ .../blocks/AeApprovalSummaryAi.test.tsx       | 37 +++++++++++++-
+ .../blocks/AeApprovalSummaryRow.stories.tsx   | 32 +++++++++++--
+ 4 files changed, 120 insertions(+), 23 deletions(-)
+
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index 4bf5d598397b7b1dbb10d6dc24d3725017d7066c..dc62c7dd837fc1ff763567310128a999c94b60fb 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -2,8 +2,15 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import { describe, expect, it, vi } from "vitest";
+ import { ApprovalCard } from "./ApprovalCard";
+ import { AeApprovalSummary } from "./AeApprovalSummary";
++import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
+ import { useChatStore } from "@/store/chatStore";
+ 
++function renderRead(summary: ApprovalSummary) {
++  render(
++    <AeApprovalSummary summary={summary} onApprove={vi.fn()} onReject={vi.fn()} actions={[]} />,
++  );
++}
++
+ const bash = (obj: Record<string, unknown>) => `Bash(${JSON.stringify(obj)})`;
+ 
+ function renderCard(contentPreview: string, extra: Record<string, unknown> = {}) {
+@@ -217,26 +224,47 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     const meta = screen.getByTestId("approval-meta-line");
+     expect(meta.contains(details) && meta.contains(more)).toBe(true);
+     expect(details.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    const panel = (toggle: HTMLElement) =>
++      document.getElementById(toggle.getAttribute("aria-controls") ?? "");
++    expect(panel(details)).not.toBeNull();
++    expect(panel(more)).not.toBeNull();
++    expect(panel(details)?.hidden).toBe(true);
++    expect(panel(more)?.hidden).toBe(true);
+     fireEvent.click(details);
+     expect(details.getAttribute("aria-expanded")).toBe("true");
+     expect(more.getAttribute("aria-expanded")).toBe("false");
++    expect(panel(details)?.hidden).toBe(false);
++    expect(panel(more)?.hidden).toBe(true);
+     fireEvent.click(more);
+     expect(more.getAttribute("aria-expanded")).toBe("true");
++    expect(panel(more)?.hidden).toBe(false);
+     expect(details.getAttribute("aria-expanded")).toBe("true");
+     expect(submit).not.toHaveBeenCalled();
+   });
+ 
+-  it("draws no meta line when a read row has no code and no extras", () => {
+-    render(
+-      <AeApprovalSummary
+-        summary={{ risk: "read", kind: "tool", text: "Read a file", source: "derived" }}
+-        onApprove={vi.fn()}
+-        onReject={vi.fn()}
+-        actions={[]}
+-      />,
+-    );
++  it("draws a bare read row as one row with no meta line", () => {
++    renderRead({ risk: "read", kind: "tool", text: "Read a file", source: "derived" });
+     expect(screen.queryByTestId("approval-meta-line")).toBeNull();
+-    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Read a file");
++    const text = screen.getByTestId("approval-summary-text");
++    const approve = screen.getByRole("button", { name: /^Approve/ });
++    // The sentence and both buttons share the one row.
++    const row = screen.getByTestId("approval-read-row");
++    expect(row.contains(text) && row.contains(approve)).toBe(true);
++    expect(row.contains(screen.getByRole("button", { name: /^Reject/ }))).toBe(true);
++  });
++
++  it("starts a cut-off read row's code open", () => {
++    renderRead({
++      risk: "read",
++      kind: "tool",
++      text: "Read a file",
++      source: "derived",
++      code: "cut off code",
++      truncated: true,
++    });
++    const toggle = screen.getByTestId("ae-approval-details-toggle");
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(screen.getByText("cut off code").closest("pre")?.hidden).toBe(false);
+   });
+ 
+   it.each(["request", "pre_tool_use"])("starts a cut card's code open in the %s phase", (phase) => {
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 851584cc72ef4f3bc7d1b519d3348ac4619a72bf..fbd4ac697d74b43094de69b55f1671ed6dfef819 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -73,7 +73,7 @@ export function AeApprovalSummary({
+   const { risk, kind, text, cwd, code, danger, truncated } = summary;
+   const [moreOpen, setMoreOpen] = useState(false);
+   const moreId = useId();
+-  const [detailsOpen, setDetailsOpen] = useState(false);
++  const [detailsOpen, setDetailsOpen] = useState(truncated === true);
+   const detailsId = useId();
+   // Haiku's plain-English rewrite of a line no agent wrote. It leads; the derived line stays
+   // visible under it, so a line steered by crafted arguments is never the only description.
+@@ -132,7 +132,11 @@ export function AeApprovalSummary({
+     if (aiText) metaParts.push(<span key="ai">AI summary</span>);
+     if (aiText)
+       metaParts.push(
+-        <span key="own" data-testid="approval-summary-text">
++        <span
++          key="own"
++          className="min-w-0 [overflow-wrap:anywhere]"
++          data-testid="approval-summary-text"
++        >
+           {text}
+         </span>,
+       );
+@@ -173,25 +177,31 @@ export function AeApprovalSummary({
+         data-testid="approval-card"
+         data-state="pending"
+         data-risk="read"
+-        className={cn("flex flex-col gap-1 py-2 px-4", className)}
++        className={cn("@container/read flex flex-col gap-1 py-2 px-4", className)}
+       >
+         {requester}
+-        <div className="flex flex-wrap items-center gap-2">
++        <div className="flex flex-wrap items-center gap-2" data-testid="approval-read-row">
+           <div className="flex min-w-0 flex-1 basis-60 gap-2">
+             <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full bg-success" />
+             <span className="flex min-w-0 flex-1 flex-col">
+               {aiText ? (
+-                <span className="text-base text-foreground" data-testid="approval-ai-summary">
++                <span
++                  className="text-base text-foreground [overflow-wrap:anywhere]"
++                  data-testid="approval-ai-summary"
++                >
+                   <span data-testid="approval-ai-text">{scrub(aiText)}</span>
+                 </span>
+               ) : (
+-                <span className="text-ui" data-testid="approval-summary-text">
++                <span
++                  className="text-ui [overflow-wrap:anywhere]"
++                  data-testid="approval-summary-text"
++                >
+                   {text}
+                 </span>
+               )}
+               {metaParts.length > 0 && (
+                 <span
+-                  className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground"
++                  className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground"
+                   data-testid="approval-meta-line"
+                 >
+                   {metaParts.map((part, i) => (
+@@ -204,7 +214,7 @@ export function AeApprovalSummary({
+               )}
+             </span>
+           </div>
+-          <div className="flex max-[480px]:w-full max-[480px]:[&>button]:flex-1 gap-2">
++          <div className="flex @max-[30rem]/read:w-full @max-[30rem]/read:[&>button]:flex-1 gap-2">
+             <Button
+               size="sm"
+               onClick={onApprove}
+diff --git a/web/src/components/blocks/AeApprovalSummaryAi.test.tsx b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+index 01b4df406fc2722e97682e349b637c4a222fea15..5c6c64369ad0fbf0d2a335dc659595d75823982d 100644
+--- a/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummaryAi.test.tsx
+@@ -2,7 +2,7 @@
+ // and a failed or absent answer keeps today's card (omnigent-ae, 2026-11-27).
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { render, screen, waitFor } from "@testing-library/react";
++import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+@@ -18,6 +18,14 @@ const json = (body: unknown, status = 200) =>
+ 
+ function renderCard(contentPreview: string, status: "pending" | "responded" = "pending") {
+   const client = new QueryClient();
++  return renderWith(client, contentPreview, status);
++}
++
++function renderWith(
++  client: QueryClient,
++  contentPreview: string,
++  status: "pending" | "responded" = "pending",
++) {
+   render(
+     <QueryClientProvider client={client}>
+       <ApprovalCard
+@@ -35,6 +43,7 @@ function renderCard(contentPreview: string, status: "pending" | "responded" = "p
+ }
+ 
+ const derived = `Bash(${JSON.stringify({ command: "pnpm install" })})`;
++const readCmd = `Bash(${JSON.stringify({ command: "git status" })})`;
+ const agentWritten = `Bash(${JSON.stringify({ command: "pnpm install", description: "Install packages" })})`;
+ 
+ const tick = () =>
+@@ -94,4 +103,30 @@ describe("AI summary on an approval card", () => {
+     await tick();
+     expect(mocks.fetch).not.toHaveBeenCalled();
+   });
++
++  it("puts the AI label, the own line and Details on the meta line in that order", async () => {
++    mocks.fetch.mockResolvedValue(json({ text: "Installs the project's packages." }));
++    renderCard(readCmd);
++    await waitFor(() => expect(screen.getByTestId("approval-ai-text")).toBeDefined());
++    const meta = screen.getByTestId("approval-meta-line");
++    expect(meta.textContent).toBe("AI summary·Run a command·Details");
++  });
++
++  it("keeps Details open when the AI sentence arrives after it was opened", async () => {
++    let resolve: (r: Response) => void = () => undefined;
++    mocks.fetch.mockReturnValue(
++      new Promise<Response>((r) => {
++        resolve = r;
++      }),
++    );
++    renderCard(readCmd);
++    const toggle = screen.getByTestId("ae-approval-details-toggle");
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    resolve(json({ text: "Installs the project's packages." }));
++    await waitFor(() => expect(screen.getByTestId("approval-ai-text")).toBeDefined());
++    const after = screen.getByTestId("ae-approval-details-toggle");
++    expect(after.getAttribute("aria-expanded")).toBe("true");
++    expect(document.getElementById(after.getAttribute("aria-controls") ?? "")?.hidden).toBe(false);
++  });
+ });
+diff --git a/web/src/components/blocks/AeApprovalSummaryRow.stories.tsx b/web/src/components/blocks/AeApprovalSummaryRow.stories.tsx
+index f34d506246aa9b580917ad8a8963dff78aae7c01..01cbeaa1cee70a616389bff24aba92530344c275 100644
+--- a/web/src/components/blocks/AeApprovalSummaryRow.stories.tsx
++++ b/web/src/components/blocks/AeApprovalSummaryRow.stories.tsx
+@@ -63,12 +63,36 @@ export const LongSentence: Story = {
+   args: { ...rowArgs, summary: base, hasMore: true, extras },
+ };
+ 
++// An agent-written line never asks the model, so these two stay the same in any environment.
++const agentBase: ApprovalSummary = { ...base, source: "agent" };
++
+ export const NoAiSummary: Story = {
+-  decorators: [withAi(base, null)],
+-  args: { ...rowArgs, summary: base, hasMore: true, extras },
++  decorators: [withAi(agentBase, null)],
++  args: { ...rowArgs, summary: agentBase, hasMore: true, extras },
+ };
+ 
+ export const NoExtras: Story = {
+-  decorators: [withAi({ ...base, code: undefined }, null)],
+-  args: { ...rowArgs, summary: { ...base, code: undefined } },
++  decorators: [withAi({ ...agentBase, code: undefined }, null)],
++  args: { ...rowArgs, summary: { ...agentBase, code: undefined } },
++};
++
++const narrow = (Story: () => React.ReactElement) => (
++  <div className="w-[358px]">
++    <Story />
++  </div>
++);
++
++// A 358 px column on a wide screen: the buttons share their own row by card width.
++export const NarrowColumn: Story = {
++  decorators: [narrow, withAi(base, "Reads the project's README file.")],
++  args: { ...rowArgs, summary: base, hasMore: true, extras },
++};
++
++const longToken =
++  "/home/user/projects/a-very-long-folder-name/another-long-folder/deep/file-name-without-breaks.tsx";
++const longSummary: ApprovalSummary = { ...agentBase, text: `Read ${longToken}` };
++
++export const LongUnbrokenValue: Story = {
++  decorators: [narrow, withAi(longSummary, null)],
++  args: { ...rowArgs, summary: longSummary, hasMore: true, extras },
+ };

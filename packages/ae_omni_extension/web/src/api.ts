@@ -5,6 +5,13 @@
 // system of record behind `/v1/ae/lot`; this page is a view over it.
 
 import type {
+  Field as LivestreamField,
+  FieldValue as LivestreamFieldValue,
+  LivestreamsAnswer,
+  SlotDetail as LivestreamSlotDetail,
+} from "./livestreams/model";
+import type { ResultAnswer as ShortsResultAnswer, ShortsAnswer, Tracker as ShortsTracker } from "./shorts/model";
+import type {
   ExtensionContext,
   ExtensionSessionSummary,
 } from "@omnigent/extension-sdk";
@@ -47,12 +54,16 @@ export interface CapacitySession {
   task: string | null;
   /** The family it counts against: a lead and the sessions it started hold one slot (2026-10-23). */
   family?: string;
+  /** Resting rows only: epoch seconds anything in the chat or its family last moved. */
+  quiet_since?: number;
 }
 
 export interface Capacity {
   limit: number;
   slots_used: number;
   working: CapacitySession[];
+  /** Working but quiet (2026-12-17): holds no slot until its next message. */
+  resting?: CapacitySession[];
   blocked: CapacitySession[];
   review: CapacitySession[];
   parked: CapacitySession[];
@@ -176,6 +187,14 @@ export class AeRequestError extends Error {
   }
 }
 
+/** True when the server itself said no to *error*'s request, so nothing was done. False when the
+ *  answer is unknown: a dropped connection, a timeout, a server that failed half way. */
+export const saidNo = (error: unknown): boolean => error instanceof AeRequestError && error.status >= 400 && error.status < 500 && error.status !== 408;
+
+/** The same for a merge: the server relays GitHub's own refusal (no right, a rate limit) as a 502 with this code. */
+export const mergeRefused = (error: unknown): boolean =>
+  saidNo(error) || (error instanceof AeRequestError && ["merge_refused", "github_not_configured"].includes(error.code));
+
 function errorOf(body: unknown): { code: string; message: string } | null {
   if (!body || typeof body !== "object") return null;
   const error = (body as { error?: unknown }).error;
@@ -281,8 +300,34 @@ export const setStatus = (
     "PATCH",
     `/v1/sessions/${encodeURIComponent(sessionId)}`,
     {
-      labels: { "ae.status": status },
+      // A move to Working starts the clock, so the chat does not read as resting at once.
+      labels:
+        status === "working"
+          ? {
+              "ae.status": status,
+              "ae.started": String(Math.floor(Date.now() / 1000)),
+            }
+          : { "ae.status": status },
     },
+  );
+
+export interface SessionDoneResult {
+  status: "review" | "reference";
+  /** Whether the cleanup question reached the session. */
+  asked: boolean;
+  /** Why it was not asked: `already-done`, or what failed. */
+  reason?: string;
+}
+
+/**
+ * "Mark session done" after a merge (2026-11-30): the server sets review and
+ * posts one fixed turn asking the session to ask before it cleans anything up.
+ */
+export const markSessionDone = (context: ExtensionContext, sessionId: string) =>
+  call<SessionDoneResult>(
+    context,
+    "POST",
+    `/v1/ae/sessions/${encodeURIComponent(sessionId)}/done`,
   );
 
 /** Every top-level, non-archived session with its `ae.*` labels. */
@@ -415,7 +460,8 @@ export interface WaitingPull {
   author: string | null;
   draft: boolean;
   updated_at: string | null;
-  why: ("author" | "review_requested")[];
+  /** "tracked": a session tracks it; it is not from the configured repos. */
+  why: ("author" | "review_requested" | "tracked")[];
   ci: CiState;
 }
 
@@ -555,7 +601,9 @@ export const fetchPrs = (context: ExtensionContext, fresh = false) =>
 export const fetchPrCard = (
   context: ExtensionContext,
   pull: Pick<PrCard, "repo" | "number">,
-) => call<PrCard>(context, "GET", `/v1/ae/prs/${pull.repo}/${pull.number}`);
+  /** Ask GitHub now instead of taking the card the server holds (up to five minutes old when it saves calls). */
+  fresh = false,
+) => call<PrCard>(context, "GET", `/v1/ae/prs/${pull.repo}/${pull.number}${fresh ? "?fresh=true" : ""}`);
 
 /** Merge pinned to the head the card showed; a 409 carries the fresh card in `error.card`. */
 export const mergePr = (
@@ -896,6 +944,11 @@ export interface DeployHold {
   /** The hours a hold can be set for: 1, 2 and 3. */
   choices: number[];
   error: string | null;
+  /** `chat` for a hold one chat set for itself (it ends when that chat goes idle, closes or fails), else `owner`. */
+  kind?: "owner" | "chat" | null;
+  session_id?: string | null;
+  /** The chat's title, for a chat hold. */
+  title?: string | null;
 }
 
 export const fetchDeployHold = (context: ExtensionContext) =>
@@ -1127,6 +1180,11 @@ export interface BoxHistory {
   cpu_c: Array<number | null>;
   nvme_c: Array<number | null>;
   load1: Array<number | null>;
+  /** The mean load of each step; `load1` holds the highest (2026-12-23). An older server sends none. */
+  load1_mean?: Array<number | null>;
+  /** Busy percents (2026-12-29). An older server sends none. */
+  cpu_busy_pct?: Array<number | null>;
+  gpu_busy_pct?: Array<number | null>;
   mem_pct: Array<number | null>;
   disk_pct: Array<number | null>;
 }
@@ -1141,6 +1199,23 @@ export interface BoxGuard {
   claude_remote: number;
 }
 
+/** The render lane's numbers (2026-12-17): counts, sizes and ages, never a name. */
+export interface BoxRenders {
+  avail_b: number | null;
+  avail_min_b: number | null;
+  avail_max_b: number | null;
+  lines: number;
+  span_s: number;
+  gpu_b: number | null;
+  frozen: number;
+  running: number | null;
+  waiting: number | null;
+  longest_wait_s: number | null;
+  last_kill_age_s: number | null;
+  kills_24h: number;
+  restart_services: number | null;
+}
+
 export interface BoxHealthDetails {
   heat?: {
     cpu_c: number | null;
@@ -1148,6 +1223,8 @@ export interface BoxHealthDetails {
     chassis_c: number | null;
     gpu_c: number | null;
     gpu_power_w: number | null;
+    /** Mean of a few seconds; null without an AMD GPU, missing from an older server. */
+    gpu_busy_pct?: number | null;
   };
   cpu?: {
     threads: number;
@@ -1182,6 +1259,8 @@ export interface BoxHealthDetails {
   journal_b?: number | null;
   stale_days?: number | null;
   guard?: BoxGuard;
+  /** Absent when the box has no render lane readings (an older relay, or the lane is off). */
+  renders?: BoxRenders;
   system?: {
     uptime_s: number | null;
     failed_units: string[];
@@ -1194,6 +1273,8 @@ export interface BoxHealthDetails {
   cleanup?: {
     enabled: boolean;
     auto_aged: Array<{ owner: string; count: number }>;
+    /** Old scratchpad items the last hourly pass removed from chats it keeps; apart from folders. */
+    auto_items?: { count: number; bytes: number };
     /** The last six-hourly /tmp sweep, counts only; absent when the box has not posted one. */
     last_sweep?: {
       at: string;
@@ -1527,6 +1608,14 @@ export interface AccountRow {
   plan: string | null;
   five_hour: AccountWindow | null;
   weekly: AccountWindow | null;
+  /** Extra usage in the currency's smallest unit; null without one, absent from an older server. */
+  credits?: {
+    enabled: boolean;
+    used_minor: number | null;
+    limit_minor: number | null;
+    used_percent: number | null;
+    currency: string | null;
+  } | null;
   observed_at: string | null;
   live_sessions: number | null;
 }
@@ -1751,6 +1840,8 @@ export interface GitAccount {
   repos: number;
   connected: boolean;
   note: string | null;
+  /** On an All answer: whose list the account is on. */
+  scope?: GitScope;
 }
 
 export interface GitPull {
@@ -1764,6 +1855,8 @@ export interface GitPull {
   checks: string | null;
   /** Null for a deleted user. */
   author: string | null;
+  /** True when its branch is in another repository (a fork). */
+  cross_repo?: boolean;
   updated_at: string;
 }
 
@@ -1783,6 +1876,8 @@ export interface GitAlert {
   created_at?: string | null;
   /** "waiting" only: the later of created_at and the lockfile's last commit on the default branch. */
   waiting_since?: string | null;
+  /** The pull request merged from this page that fixed it, until a newer answer says how it stands (gitStore.ts). */
+  fixed_by?: number;
 }
 
 export interface GitBranch {
@@ -1850,6 +1945,8 @@ export interface GitOverview {
   /** Set when the server trimmed the lists to fit the bridge; the totals stay complete. */
   list_cut?: boolean;
   scope?: GitScope;
+  /** On a Mine answer: whether the server's company list is set up (2026-12-18). */
+  company_configured?: boolean;
 }
 
 /** `all` sends no query: it is the server's default, and an older server knows no other. */
@@ -1862,7 +1959,8 @@ export const fetchGit = (context: ExtensionContext, scope: GitScope = "all") =>
 
 export interface SocialSlot {
   id: string;
-  kind: "video" | "short" | "live" | "community" | "tool" | "expert";
+  /** "own" is a post you added yourself with New post (2026-12-04). */
+  kind: "video" | "short" | "live" | "community" | "tool" | "expert" | "own";
   platform: "linkedin" | "yt_community";
   channel: "ae" | "hc" | null;
   anchor: string | null;
@@ -1898,6 +1996,92 @@ export interface SocialSlot {
   visual_choice?: string;
   /** "auto" while it is the drafter's pick, "reid" once you picked. */
   visual_choice_by?: "auto" | "reid";
+  /** Set on a LinkedIn video post whose title holds a collaborator word (2026-11-29). */
+  collab?: { page: string; short: boolean; word: string };
+  /** "video_file" on a matching Short: the post carries the video file, not the thumbnail. */
+  visual_label?: "video_file";
+  /** The post's "Draft it for me" request (2026-12-04): null without one, absent from an older server. */
+  draft_request?: SocialDraftRequest | null;
+  /** What was last asked of the box for this post (2026-12-22), kept as long as the post: null when nothing was,
+   *  absent from an older server. The topic is empty for a post about its own tool or video. */
+  asked?: { at: string; topic: string } | null;
+  /** The post can be deleted for good (2026-12-22): one written here, planned or skipped. Absent from an older server. */
+  deletable?: boolean;
+  /** DBX Tracker (2026-12-05): set on a LinkedIn video post whose title holds a title word. */
+  dbx?: SocialDbx;
+}
+
+/** A matching post's tracker submit: live once the video aired; queued covers a claim in flight;
+ *  link is what is sent (the stored one once queued). */
+export interface SocialDbx {
+  live: boolean;
+  state: "none" | "queued" | "done" | "failed";
+  link: string;
+  error?: string;
+}
+
+/** queued and claimed are active; expired (never picked up in a day) and lost (claimed, no
+ *  answer in 30 minutes) are failures the editor offers Try again for. */
+export type SocialDraftRequestState = "queued" | "claimed" | "done" | "failed" | "expired" | "lost";
+
+export interface SocialDraftRequest {
+  state: SocialDraftRequestState;
+  topic: string;
+  /** The box makes pictures too (absent from a server before it said so). */
+  pictures?: boolean;
+  requested_at: string;
+  claimed_at: string | null;
+  error: string | null;
+  /** The whole idea, when it was longer than its topic; absent unless the server keeps it. */
+  note?: string | null;
+  /** On the row (2026-12-22) when the server can ask once more with all it stored: `again`. */
+  picture_style?: string | null;
+  picture_count?: number | null;
+  /** How many pictures were sent beside the idea. */
+  refs?: number;
+}
+
+/** A page a draft or a check read (2026-12-22). The screen links it only when `sourceLink` says so. */
+export interface SocialSource {
+  title: string;
+  url: string;
+}
+
+/** One claim of the text; *source* counts into `sources`, null when no page was found that says it. */
+export interface SocialFact {
+  text: string;
+  source: number | null;
+  /** The sentence of that page that says the opposite; null when the page backs the claim, absent from an older server. */
+  against?: string | null;
+}
+
+/** "Check facts and hashtags" on a post (2026-12-22). A check never changes the text. */
+export interface SocialCheck {
+  state: SocialDraftRequestState;
+  error?: string | null;
+  at?: string | null;
+  /** The text changed since it was read. */
+  stale?: boolean;
+  hashtags?: string[];
+}
+
+/** The "Before you post" strip's data, on every LinkedIn Short's detail and on a matching video or livestream post's detail. */
+export interface SocialCollabSteps {
+  /** The Collaborators row: set only on a collaborator match, else null. */
+  page: string | null;
+  word: string | null;
+  /** A Short only: the archived LinkedIn file (name and link are null until it is archived). */
+  video: { name: string | null; url: string | null } | null;
+  /** A Short only: the comment to paste under the post. */
+  first_comment: { text: string; full: boolean } | null;
+  draft_has_link: boolean;
+  /** A Short only: the full episode's archived file (2026-12-04); absent until the box sends its link. */
+  full_file?: { name: string | null; url: string };
+}
+
+/** The chosen picture's public Diagram Tool link, for the strip's two rows. */
+export interface SocialDiagramSteps {
+  url: string;
 }
 
 /** One made picture: `key` is its identity (it changes only when the picture does). */
@@ -1906,6 +2090,9 @@ export interface SocialMadeVisual {
   kind: "diagram" | "picture" | "screenshot";
   label: string;
   key: string;
+  diagram_url?: string;
+  /** An animated GIF is stored beside the still (2026-12-01). */
+  motion?: boolean;
 }
 
 export interface SocialGap {
@@ -1955,9 +2142,14 @@ export interface SocialRules {
   expert_per_week: number;
   expert_weekday: number;
   li_weekly_target: number;
+  /** The most posts planned for one day, 0 for no limit (2026-12-24); absent from an older server. */
+  max_per_day?: number;
   gap_days: number;
   alarm_hhmm: string;
   tz: string;
+  /** The collaborator reminder (2026-11-29); absent from an older server. */
+  collab_page?: string;
+  collab_words?: string[];
 }
 
 export interface SocialTool {
@@ -1976,16 +2168,42 @@ export interface SocialView {
   uploads_meta: Record<string, { read_at: string | null; ok: boolean; error: string | null; count: number }>;
   gaps: Record<string, SocialGap>;
   score: SocialScore;
+  /** Every open post past its time, counted before the answer is cut to size; absent from an older server. */
+  late?: { total: number; ae: number; hc: number };
   slots: SocialSlot[];
   slot_count: number;
   truncated: boolean;
   channel_ids: Record<string, string>;
   /** The channels' names as a post says them (starter text); absent from an older server. */
   channel_names?: Record<string, string>;
+  /** The box is listening, so a draft starts at once (2026-12-22). A server without this key takes no note, no
+   *  pasted pictures and no picture kind either. */
+  drafter_live?: boolean;
+}
+
+/** A thumbnail of the post's video, to download (2026-12-29). `key` is its video id. */
+export interface SocialThumb {
+  id: "short" | "video";
+  name: string;
+  key: string;
 }
 
 export interface SocialSlotDetail extends SocialSlot {
-  draft: { text: string; topic: string | null; by: string; edited: boolean } | null;
+  /** `at` is when the draft was saved (by the weekly run or by you); absent from an older server. */
+  draft: { text: string; topic: string | null; by: string; edited: boolean; at?: string } | null;
+  collab_steps?: SocialCollabSteps;
+  /** Set only when the chosen picture has a link; the picker keeps it in step with the pick. */
+  diagram_steps?: SocialDiagramSteps;
+  /** 2026-12-22; all four are absent from an older server. A check's sources and facts replace the draft's. */
+  sources?: SocialSource[];
+  facts?: SocialFact[];
+  /** The owner's own places a source may be on (`github.com/<owner>/<repo>` or a host); absent from an older server. */
+  own_sources?: string[];
+  /** The whole first comment, ready to paste; empty for none. */
+  first_comment_text?: string | null;
+  check?: SocialCheck | null;
+  /** Only on a post about a video, a Short or a livestream; absent from an older server. */
+  thumbnails?: SocialThumb[];
 }
 
 export const fetchSocial = (context: ExtensionContext) =>
@@ -1994,6 +2212,75 @@ export const fetchSocial = (context: ExtensionContext) =>
 export const fetchSocialSlot = (context: ExtensionContext, id: string) =>
   call<SocialSlotDetail>(context, "POST", "/v1/ae/social/slot", { id });
 
+// ── Livestreams (2026-12-11): `/v1/ae/livestreams` (ae_omni_policies/livestreams.py, admins only) ──────
+// The schedule card on the Social tab (livestreams/). A card turned off answers {"off": true}, and until the
+// server with the routes deploys they answer 404: both read as off, so the card leaves the board quietly.
+// A slot key is `ae-YYYY-MM-DD` or `hc-YYYY-MM-DD`, safe in a path; it is encoded anyway.
+
+export async function fetchLivestreams(context: ExtensionContext): Promise<LivestreamsAnswer> {
+  try {
+    const answer = await call<LivestreamsAnswer | null>(context, "GET", "/v1/ae/livestreams");
+    if (!answer || (answer as { off?: unknown }).off === true) return { off: true };
+    return answer;
+  } catch (error) {
+    if ((error instanceof AeRequestError && error.status === 404) || isAdminOnly(error)) return { off: true };
+    throw error;
+  }
+}
+
+export const fetchLivestreamSlot = (context: ExtensionContext, key: string) =>
+  call<LivestreamSlotDetail>(context, "GET", `/v1/ae/livestreams/slot/${encodeURIComponent(key)}`);
+
+/** Set one field of a slot (a tick, the host or skip); null clears a value set by hand. The answer is the new detail. */
+export const setLivestreamField = (context: ExtensionContext, key: string, field: LivestreamField, value: LivestreamFieldValue) =>
+  call<LivestreamSlotDetail>(context, "POST", "/v1/ae/livestreams/slot", { key, field, value });
+
+// ── Shorts Related video (2026-12-10): `/v1/ae/shorts-related` (ae_omni_policies/shorts_related.py, admins only) ──
+// The tracker card on the Social tab (shorts/). A card turned off or a source file that is missing answers
+// {"off": true}, and until the server with the routes deploys they answer 404: both read as off, so the card
+// leaves the board quietly. Each write answers the fresh tracker under `tracker`.
+
+export async function fetchShortsRelated(context: ExtensionContext): Promise<ShortsAnswer> {
+  try {
+    const answer = await call<ShortsAnswer | null>(context, "GET", "/v1/ae/shorts-related");
+    if (!answer || (answer as { off?: unknown }).off === true) return { off: true };
+    return answer;
+  } catch (error) {
+    if ((error instanceof AeRequestError && error.status === 404) || isAdminOnly(error)) return { off: true };
+    throw error;
+  }
+}
+
+/** Tick a Short as linked (true), or take the tick back (null). The answer is the fresh tracker. */
+export async function tickShortRelated(context: ExtensionContext, short: string, linked: true | null): Promise<ShortsTracker> {
+  const answer = await call<{ tracker: ShortsTracker }>(context, "POST", "/v1/ae/shorts-related/tick", { short, linked });
+  return answer.tracker;
+}
+
+/** Store an episode for one Short (an 11 character id), or clear it (null). The answer is the fresh tracker. */
+export async function setShortEpisode(context: ExtensionContext, short: string, episode: string | null): Promise<ShortsTracker> {
+  const answer = await call<{ tracker: ShortsTracker }>(context, "POST", "/v1/ae/shorts-related/episode", { short, episode });
+  return answer.tracker;
+}
+
+/** Forget a Short's "not offered" result (Retry), so it is back in the next prompt. The answer is the fresh tracker. */
+export async function retryShortRelated(context: ExtensionContext, short: string): Promise<ShortsTracker> {
+  const answer = await call<{ tracker: ShortsTracker }>(context, "POST", "/v1/ae/shorts-related/retry", { short });
+  return answer.tracker;
+}
+
+/** Leave a Short that can never be matched out of the tracker for good (true), or take that back (null). The answer is the fresh tracker. */
+export async function dismissShortRelated(context: ExtensionContext, short: string, dismissed: true | null): Promise<ShortsTracker> {
+  const answer = await call<{ tracker: ShortsTracker }>(context, "POST", "/v1/ae/shorts-related/dismiss", { short, dismissed });
+  return answer.tracker;
+}
+
+/** Apply the pasted result table: what was applied, what was skipped and why, and the fresh tracker. */
+export async function applyShortsResult(context: ExtensionContext, text: string): Promise<ShortsResultAnswer> {
+  const answer = await call<ShortsResultAnswer>(context, "POST", "/v1/ae/shorts-related/result", { text });
+  return { tracker: answer.tracker, applied: answer.applied ?? [], skipped: answer.skipped ?? [] };
+}
+
 /** One base64 piece of a post's picture; the server keeps each answer under the bridge's cap. */
 export interface SocialVisualPart {
   type: string;
@@ -2001,31 +2288,213 @@ export interface SocialVisualPart {
   parts: number;
   part: number;
   data: string;
+  /** On a `thumb` answer: the video the piece is from. Absent from an older server. */
+  video_id?: string;
 }
 
-/** `c` asks for one made picture (else the post's chosen one); `preview` for its small tile. */
+/**
+ * `c` asks for one made picture (else the post's chosen one); `preview` for its small tile;
+ * `motion` for its animated GIF, which needs `c` and the still's `sha`.
+ */
 export const fetchSocialVisual = (
   context: ExtensionContext,
   id: string,
   part: number,
-  pick: { c?: string; preview?: boolean } = {},
+  pick: { c?: string; preview?: boolean; motion?: boolean; sha?: string; thumb?: SocialThumb["id"] } = {},
 ) => {
-  const query = [pick.c ? `c=${encodeURIComponent(pick.c)}` : "", pick.preview ? "preview=true" : ""].filter(Boolean).join("&");
+  const query = [
+    pick.c ? `c=${encodeURIComponent(pick.c)}` : "",
+    pick.preview ? "preview=true" : "",
+    pick.motion ? "motion=1" : "",
+    pick.sha ? `sha=${encodeURIComponent(pick.sha)}` : "",
+    pick.thumb ? `thumb=${pick.thumb}` : "",
+  ]
+    .filter(Boolean)
+    .join("&");
   return call<SocialVisualPart>(context, "GET", `/v1/ae/social/visual/${id}/${part}${query ? `?${query}` : ""}`);
 };
 
-/** Pick a post's picture among the made ones (2026-11-15), or "none". */
-export const chooseSocialVisual = (context: ExtensionContext, id: string, choice: string) =>
-  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/visual-choice", { id, choice });
+/** Pick a post's picture among the made ones (2026-11-15), or "none". *sha* is the picture that was tapped: a replaced set uses the same ids. */
+export const chooseSocialVisual = (context: ExtensionContext, id: string, choice: string, sha?: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/visual-choice", { id, choice, ...(sha ? { sha } : {}) });
+
+/** Queue the post's video for the Databricks MVP Content Tracker (2026-12-05). */
+export const sendSocialDbx = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/dbx", { id });
+
+/** YouTube comments inbox (2026-12-09, social_comments.py): one viewer comment with no reply yet. */
+export type SocialCommentKind = "question" | "remark" | "thanks" | "generic" | "noise";
+export interface SocialComment {
+  id: string;
+  channel: "ae" | "hc";
+  thread: string;
+  parent: string;
+  video: string;
+  video_title: string;
+  author: string;
+  /** Plain text as YouTube gave it: untrusted, always drawn with textContent. */
+  text: string;
+  published_at: string;
+  likes: number;
+  follow_up: boolean;
+  /** Null while the worker has not classified it yet (no replies are ready). */
+  kind: SocialCommentKind | null;
+  draft: string | null;
+  /** The ready replies as the worker filed them; read `replies` instead when it is there. */
+  options: string[] | null;
+  /** What the reply needs that only Reid has ("a link to the deck"). */
+  needs: string | null;
+  state: "open" | "queued" | "sending" | "error";
+  error: string | null;
+  /** New replies are asked for and not written yet. */
+  redrafting: boolean;
+  /** The text was cut: one comment too long for a page of its own. */
+  clipped?: boolean;
+  /** The queued or sending reply's text (null when no send is queued). */
+  reply?: string | null;
+  /** 0 to 3 ready replies, in order (2026-12-15); missing from an older server. */
+  replies?: string[];
+  /** Can join Quick thanks: no question in it, nothing needed, a reply ready (2026-12-15). */
+  quick?: boolean;
+  /** A queued send still inside its undo window: when that window closes. */
+  hold_until?: string | null;
+}
+
+export interface SocialComments {
+  items: SocialComment[];
+  counts: Record<SocialCommentKind | "unclassified", number>;
+  checked_at: { ae: string | null; hc: string | null };
+  month: { replied: number; skipped: number };
+  /** Items left out to fit the answer (the oldest non-questions). */
+  more?: number;
+  /** Open items with no queued or running send (review round 1, 2026-12-09). */
+  to_reply?: number;
+  /** Open items whose reply is queued or posting. */
+  sending?: number;
+  /** The box asked for work within the last 90 seconds, so a send or new replies start at once. */
+  live?: boolean;
+  /** The cursor of the next page, or null on the last one. After fetchSocialComments: null when
+   *  the list is whole, the next cursor when it was cut at COMMENT_PAGES_MAX. */
+  next?: string | null;
+}
+
+/** A guard on the page loop: a list this long is a server that never ends it. */
+export const COMMENT_PAGES_MAX = 100;
+
+/** The whole list: every page is read and joined by id, in the server's order. The server cuts
+ *  the list into pages of whole rows instead of trimming the comments (2026-12-15). A page that
+ *  fails fails the read, so the caller keeps its last whole list. */
+export async function fetchSocialComments(context: ExtensionContext): Promise<SocialComments> {
+  const first = await call<SocialComments>(context, "GET", "/v1/ae/social/comments");
+  if (!first?.next || !Array.isArray(first.items)) return first;
+  const rows = new Map(first.items.map((item) => [item.id, item]));
+  const asked = new Set<string>();
+  let next: string | null | undefined = first.next;
+  while (next && !asked.has(next) && asked.size < COMMENT_PAGES_MAX) {
+    asked.add(next);
+    const page: SocialComments = await call<SocialComments>(context, "GET", `/v1/ae/social/comments?after=${queryValue(next)}`);
+    if (!Array.isArray(page?.items)) throw new Error("a page of the comments answer had no items");
+    for (const item of page.items) rows.set(item.id, item);
+    next = page.next;
+  }
+  // A cursor still here means the guard stopped the loop: the list is cut, and the page says so.
+  return { ...first, items: [...rows.values()], next: next ?? null };
+}
+
+export const sendSocialComment = (context: ExtensionContext, id: string, text: string, close: boolean) =>
+  call<{ ok: boolean; hold_until?: string | null }>(context, "POST", "/v1/ae/social/comments/send", { id, text, close });
+
+export interface RefusedComment {
+  id: string;
+  error: string;
+}
+
+/** Quick thanks: 1 to 100 replies in one call; each is checked on its own. */
+export const sendManySocialComments = (context: ExtensionContext, items: { id: string; text: string }[]) =>
+  call<{ ok: boolean; sent: string[]; refused: RefusedComment[]; hold_until: string | null }>(context, "POST", "/v1/ae/social/comments/send-many", { items });
+
+/** Undo for a Quick thanks batch: 1 to 100 ids. */
+export const cancelManySocialComments = (context: ExtensionContext, ids: string[]) =>
+  call<{ ok: boolean; cancelled: string[]; refused: RefusedComment[] }>(context, "POST", "/v1/ae/social/comments/cancel-many", { ids });
+
+export const skipSocialComment = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/comments/skip", { id });
+
+export const redraftSocialComment = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/comments/redraft", { id });
+
+/** Cancel send: take back a queued reply the box has not taken yet; answers with its text. */
+export const cancelSocialComment = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean; text: string }>(context, "POST", "/v1/ae/social/comments/cancel", { id });
 
 export const markSocialPosted = (context: ExtensionContext, id: string, url?: string) =>
   call<{ ok: boolean }>(context, "POST", "/v1/ae/social/posted", url ? { id, url } : { id });
 
-export const saveSocialDraft = (context: ExtensionContext, id: string, text: string, topic?: string | null) =>
-  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/draft", topic ? { id, text, topic } : { id, text });
+/** Change the link of a post that is already posted; an empty *url* removes it (2026-12-23). */
+export const linkSocialPosted = (context: ExtensionContext, id: string, url: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/posted", { id, edit_link: true, ...(url ? { url } : {}) });
+
+/** Save a post's text. With *rev* (the `draft_rev` it started from, empty for no draft) the server answers 409 and
+ *  writes nothing when the stored text is another by now. The answer carries the new revision (2026-12-21). */
+export const saveSocialDraft = (context: ExtensionContext, id: string, text: string, topic?: string | null, rev?: string) =>
+  call<{ ok: boolean; draft_rev?: string }>(context, "POST", "/v1/ae/social/draft", { id, text, ...(topic ? { topic } : {}), ...(rev === undefined ? {} : { rev }) });
+
+/** What a request for a draft may carry beside its topic (2026-12-22; a server with `drafter_live` takes them). */
+export interface SocialAskExtras {
+  /** The whole idea, up to 2,000 characters over many lines. Sent in place of `topic`: the server makes that from it. */
+  note?: string;
+  /** Pasted pictures the box looks at, as `uploadSocialRefPart` named them. */
+  refs?: string[];
+  picture_style?: string;
+  picture_count?: number;
+}
+
+/** What New post sends (2026-12-04): a post you plan yourself; empty text leaves it to the drafter. */
+export interface SocialNewPost extends SocialAskExtras {
+  kind: "own" | "expert" | "tool" | "video";
+  platform: SocialSlot["platform"];
+  channel: "ae" | "hc";
+  due: string;
+  text: string;
+  tool?: string;
+  video_id?: string;
+  /** Draft it for me (2026-12-04): an own post with empty text, drafted by the box from this line. */
+  topic?: string;
+  /** With topic: make pictures too (LinkedIn, and no picture of your own). */
+  pictures?: boolean;
+}
+
+/** Add your own post; the answer is the new post as POST /social/slot gives it. */
+export const addSocialPost = (context: ExtensionContext, post: SocialNewPost) =>
+  call<SocialSlotDetail>(context, "POST", "/v1/ae/social/new", post);
+
+/** Ask the box to draft a saved own post from a topic; the answer is the post. `again` (Try again) asks once more with
+ *  the idea, the pictures and the picture choice the server stored, and goes alone. */
+export const requestSocialDraft = (context: ExtensionContext, body: { id: string; again: true } | (SocialAskExtras & { id: string; topic?: string; pictures: boolean })) =>
+  call<SocialSlotDetail>(context, "POST", "/v1/ae/social/draft-request", body);
+
+/** Cancel a draft request the box has not picked up yet. */
+export const cancelSocialDraft = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/draft-request/cancel", { id });
+
+/** One base64 part of your picture for a post (each at most 24,000 characters, in order from 0). */
+export const uploadSocialPicturePart = (context: ExtensionContext, part: { id: string; token: string; part: number; parts: number; data: string }) =>
+  call<{ ok: boolean; id: string; received?: number; parts?: number; c?: string; sha?: string }>(context, "POST", "/v1/ae/social/upload-picture", part);
+
+/** One base64 part of a picture the box should look at, like the parts above but for no post yet; the last part's answer has its id. */
+export const uploadSocialRefPart = (context: ExtensionContext, part: { token: string; part: number; parts: number; data: string }) =>
+  call<{ ok?: boolean; ref?: string }>(context, "POST", "/v1/ae/social/ref-picture", part);
+
+/** Have the box check the saved text's facts and suggest hashtags. */
+export const checkSocialPost = (context: ExtensionContext, id: string) =>
+  call<unknown>(context, "POST", "/v1/ae/social/check", { id });
 
 export const skipSocial = (context: ExtensionContext, id: string) =>
   call<{ ok: boolean }>(context, "POST", "/v1/ae/social/skip", { id });
+
+/** Delete the post with its text, pictures and sources; there is no way back. 404 when it is gone already. */
+export const deleteSocial = (context: ExtensionContext, id: string) =>
+  call<{ ok: boolean }>(context, "POST", "/v1/ae/social/delete", { id });
 
 export const reopenSocial = (context: ExtensionContext, id: string) =>
   call<{ ok: boolean }>(context, "POST", "/v1/ae/social/reopen", { id });
@@ -2056,9 +2525,14 @@ export type AttentionSource =
   | "vault"
   | "accounts"
   | "family"
-  | "social";
+  | "social"
+  | "streams"
+  | "studio"
+  | "shorts"
+  | "issues"
+  | "community";
 export type AttentionTone = "urgent" | "review";
-export type AttentionAction = "review" | "fix" | "merge" | "dismiss" | "cleanup";
+export type AttentionAction = "review" | "fix" | "merge" | "dismiss" | "cleanup" | "draft";
 
 /** The box cleanup an item can run: BoxActionOffer's fields the panel needs. */
 export interface AttentionOffer {
@@ -2086,6 +2560,8 @@ export interface AttentionItem {
   actions: AttentionAction[];
   /** The worse rule in words: "a new commit still fails". */
   back_if: string;
+  /** The open tasks by name, in our own words (livestream rows only). */
+  tasks?: string[];
   expires_days: number;
   offer?: AttentionOffer | null;
   /** What a Fix does to shared state, in the server's words: the Fix button's tooltip. */
@@ -2097,7 +2573,10 @@ export interface AttentionItem {
    * the chat is on it, so it is not counted. "waiting": the chat blocked or finished, so the
    * owner has to act and it is counted.
    */
-  working?: { session_id: string; title: string; path: string; status?: "working" | "waiting" };
+  /** `note`: the server's words for a finished confined chat (the issues reviewer, 2026-12-12). */
+  working?: { session_id: string; title: string; path: string; status?: "working" | "waiting"; note?: string };
+  /** The fingerprint of an issue action the server has carried out, on a row that no longer offers it. */
+  done_fp?: string;
   /** Why a dismissed item came back, e.g. "3 days passed". */
   back?: string | null;
   dismissed?: { at: string; reason: string; expires_at: string };
@@ -2105,13 +2584,69 @@ export interface AttentionItem {
   snoozed?: { at: string; until: string };
   /** The first time any read listed the item (D2 phase 2); null when the server's log is unreadable. */
   first_seen?: string | null;
+  /**
+   * A community item (2026-12-10): when the outside person last wrote. The box host's offline card (2026-12-23): when
+   * the host was last seen. The row's age counts from it.
+   */
+  since?: string;
+  /** A key's dates (secrets items, 2026-12-23): the card's own words are made from them (needsCards.ts). */
+  secret?: { expires?: string | null; days_left?: number | null; checked_at?: string | null };
+  /** A community item (2026-12-11): true only for the owner, who alone gets the row's Draft reply button. */
+  can_draft?: boolean;
+  /**
+   * A community item (2026-12-11): true only for an admin, on an issue (not a pull request), with task-store set up;
+   * the row then shows Take it on.
+   */
+  can_take?: boolean;
   /** Who the item is assigned to (D2 phase 3): an admin's id, who set it and when. Absent when unassigned. */
   assigned?: AttentionAssigned;
+  /**
+   * A studio item's server-built desktop prompt (2026-12-10), which its Copy desktop prompt copies. The item's id is
+   * `studio:<episode id>`; without a prompt the row reads it from the Shorts tracker by that episode.
+   */
+  prompt?: string;
+  /** Studio items: how many Shorts the row covers (2026-12-10 contract; the title says it until the server sends this). */
+  count?: number;
   /** A Social post's slot id (its row shows the post's picture); never a link. */
   slot?: string;
   /** The Social card's picture identity for that slot, or why there is none. */
   visual?: { kind: "thumbnail" | "tool" | "made"; key: string } | null;
   visual_note?: string | null;
+  /** A dbx-live item (2026-12-05): the matching LinkedIn post the DBX Tracker button sends from. */
+  dbx_slot?: string;
+  /** What that send carries, and why the last one failed. */
+  dbx?: { link: string; error: string | null };
+  /** A yt-comments item (2026-12-09): how many comments wait, and how many are questions. */
+  comments?: { total: number; questions: number; sending?: number };
+  /** A GitHub issue (2026-12-09): the configured people it is for, by name ("No one" when empty). */
+  people?: string[];
+  /** False when the issue is only someone else's: listed, dimmed, not counted unless assigned here. */
+  for_you?: boolean;
+  /** Where the row's one button goes (the issue, or a failing run in the same repo) and its words. */
+  open_url?: string;
+  open_label?: string;
+  /**
+   * The row's in-place GitHub action (2026-12-09, phase 2), when the server offers one to this viewer: Mark
+   * reviewed, Approve or Run prune. `fp` goes back with the click (a changed issue answers 409); `confirm` is
+   * the dialog text Run prune asks with first.
+   */
+  act?: AttentionIssueAction;
+}
+
+/** An issue row's in-place action (see `AttentionItem.act`). */
+export interface AttentionIssueAction {
+  do: "reviewed" | "approve" | "prune";
+  label: string;
+  fp: string;
+  confirm?: string;
+}
+
+/** What an issue action answers: done now, or `already` done on GitHub; `message` says which. */
+export interface AttentionIssueActed {
+  id: string;
+  action: AttentionIssueAction["do"];
+  already: boolean;
+  message: string;
 }
 
 /** An assignment: the admin it is for, the admin who made it and when. */
@@ -2135,8 +2670,16 @@ export function assignedElsewhere(item: Pick<AttentionItem, "assigned">, me: str
  * The page's one rule for "listed but not counted": a chat that is still working holds the item, or it
  * is assigned to another admin. Every count, pill, cut, Review all and reopen rule uses this one.
  */
-export function notCounted(item: Pick<AttentionItem, "working" | "assigned">, me: string | undefined): boolean {
-  return heldByWorkingChat(item) || assignedElsewhere(item, me);
+export function notCounted(item: Pick<AttentionItem, "working" | "assigned" | "for_you">, me: string | undefined): boolean {
+  return heldByWorkingChat(item) || assignedElsewhere(item, me) || notForYou(item);
+}
+
+/**
+ * A GitHub issue that is only someone else's (2026-12-09) and that no Admin Center assignment gives to anyone:
+ * listed, dimmed, out of the counts. The server's `not_for_you` in attention.py is the same rule.
+ */
+export function notForYou(item: Pick<AttentionItem, "assigned" | "for_you">): boolean {
+  return item.for_you === false && !(item.assigned && !item.assigned.hidden);
 }
 
 /** True when a chat that is still working holds *item* (a waiting chat leaves it counted). */
@@ -2155,10 +2698,21 @@ export interface AttentionOverview {
   can_chat: boolean;
   /** The viewer's own login (D2 phase 3), which an assignment's `to` is compared with; absent from an older server. */
   me?: string;
+  /** The server still rereads GitHub: this is the held list (2026-12-23). */
+  rereading?: boolean;
   items: AttentionItem[];
   dismissed: AttentionItem[];
   /** Items the viewer snoozed (D2 phase 2); absent from an older server. */
   snoozed?: AttentionItem[];
+  /** Hidden-tier GitHub issues (reports, trackers with nothing due): behind "N reports hidden", never counted. */
+  quiet?: AttentionItem[];
+  /** How many hidden-tier issues there are, the rows the size budget cut from `quiet` included. */
+  quiet_total?: number;
+  /** The home clock's zone (AE_TASK_STORE_TZ) the snooze menu labels its times in; absent from an older server. */
+  home_tz?: string;
+  /** How many items the viewer snoozed and dismissed, the rows the size budget cut included; absent from an older server. */
+  snoozed_total?: number;
+  dismissed_total?: number;
   counts: AttentionCounts;
   /** Words for each source that could not be read, e.g. "Git repos could not be read; the count may be low". */
   unknown: string[];
@@ -2185,6 +2739,80 @@ export const dismissAttention = (context: ExtensionContext, id: string, reason: 
     reason ? { id, reason } : { id },
   );
 
+/** Mark reviewed, Approve or Run prune on one GitHub issue row, with the fingerprint the row was drawn with. */
+export const actOnIssue = (context: ExtensionContext, id: string, action: AttentionIssueAction["do"], fingerprint: string) =>
+  call<AttentionIssueActed>(context, "POST", "/v1/ae/attention/issue-act", { id, action, fingerprint });
+
+// ── the issue reader (2026-12-11) ───────────────────────────────────────────
+// The opened row of a GitHub issue (sources `issues` and `community`) reads the issue itself. The server resolves the
+// repository, number and every address from the item id; the page sends nothing else.
+
+export interface IssueAuthor {
+  login: string;
+  bot: boolean;
+}
+
+export interface IssueReply {
+  author: IssueAuthor;
+  created_at: string;
+  /** Raw markdown, cut at 2,000 characters (`cut`). */
+  body: string;
+  cut: boolean;
+}
+
+/** GET /attention/issue: one issue or pull request, its text written by outside people (data, never markup). */
+export interface IssueRead {
+  id: string;
+  url: string;
+  repo: string;
+  number: number;
+  pr: boolean;
+  title: string;
+  state: "open" | "closed" | "merged";
+  author: IssueAuthor;
+  created_at: string;
+  updated_at: string;
+  labels: string[];
+  /** Raw markdown as plain text, pictures and HTML comments already removed. */
+  body: string;
+  body_cut: boolean;
+  body_chars: number;
+  tasks: { done: number; total: number } | null;
+  /** At most 4 pictures in body order; ask for one by `n`. */
+  pictures: { n: number; alt: string }[];
+  pictures_more: number;
+  replies_total: number;
+  /** The last 3 replies, oldest first. */
+  replies: IssueReply[];
+  read_at: string;
+}
+
+/** One base64 part of an issue's picture, the same shape as /social/visual. */
+export interface IssuePicturePart {
+  type: string;
+  size: number;
+  parts: number;
+  part: number;
+  data: string;
+}
+
+/** POST /attention/take-on: the Parking Lot task filed for a community request, or the one that already links it. */
+export interface TakeOnResult {
+  outcome: "filed" | "exists";
+  task_id: string;
+  title: string;
+  warnings?: string[];
+}
+
+export const fetchIssue = (context: ExtensionContext, id: string) =>
+  call<IssueRead>(context, "GET", `/v1/ae/attention/issue?id=${encodeURIComponent(id)}`);
+
+export const fetchIssuePicture = (context: ExtensionContext, id: string, n: number, part: number) =>
+  call<IssuePicturePart>(context, "GET", `/v1/ae/attention/issue/picture?id=${encodeURIComponent(id)}&n=${n}&part=${part}`);
+
+export const takeOnIssue = (context: ExtensionContext, id: string) =>
+  call<TakeOnResult>(context, "POST", "/v1/ae/attention/take-on", { id });
+
 export const restoreAttention = (context: ExtensionContext, id: string) =>
   call<{ id: string; restored: boolean }>(
     context,
@@ -2202,8 +2830,11 @@ export interface AttentionSession {
   holder_action?: AttentionChatAction;
 }
 
-/** Which button opens the chat: Review reads and reports, Fix changes what the item needs. */
-export type AttentionChatAction = "review" | "fix";
+/**
+ * Which button opens the chat: Review reads and reports, Fix changes what the item needs, Draft reply
+ * (2026-12-11, a community item) drafts a reply that is posted only after the owner approves it in the chat.
+ */
+export type AttentionChatAction = "review" | "fix" | "draft";
 
 /** `POST /v1/ae/attention/session`: a Review or Fix chat on one item (2026-11-05: Fix). */
 export const startAttentionChat = (
@@ -2255,10 +2886,32 @@ export const startAttentionBatch = (
 // ── D2 phase 2 (2026-11-16): snooze, bulk, Review across sources, history and the Done log ──
 
 /** How long a snooze lasts: tomorrow 09:00, next Monday 09:00 or a week (the home clock). */
-export type SnoozeChoice = "tomorrow" | "monday" | "week";
+/**
+ * A snooze choice (2026-12-15): the server turns the id into an instant on the home clock; `pick` goes with an `at`
+ * the person chose. The ids name the slot, not the menu word, so a menu drawn at 10:59 still gets the 1:00 PM it
+ * showed. tomorrow, monday and week are the older ids, still accepted for old pages.
+ */
+export type SnoozeChoice =
+  | "today_1pm"
+  | "today_6pm"
+  | "tomorrow_am"
+  | "tomorrow_pm"
+  | "weekend"
+  | "next_monday"
+  | "next_tuesday"
+  | "pick"
+  | "tomorrow"
+  | "monday"
+  | "week";
 
-export const snoozeAttention = (context: ExtensionContext, id: string, until: SnoozeChoice) =>
-  call<{ id: string; until: string }>(context, "POST", "/v1/ae/attention/snooze", { id, until });
+/** A snooze request's time: a choice id, plus the picked instant (ISO with an offset) for `pick`. */
+export interface SnoozeUntil {
+  until: SnoozeChoice;
+  at?: string;
+}
+
+export const snoozeAttention = (context: ExtensionContext, id: string, until: SnoozeChoice, at?: string) =>
+  call<{ id: string; until: string }>(context, "POST", "/v1/ae/attention/snooze", at ? { id, until, at } : { id, until });
 
 export const wakeAttention = (context: ExtensionContext, id: string) =>
   call<{ id: string; woke: boolean }>(context, "POST", "/v1/ae/attention/wake", { id });
@@ -2284,12 +2937,13 @@ export const bulkAttention = (
   action: "dismiss" | "snooze",
   ids: string[],
   until?: SnoozeChoice,
+  at?: string,
 ) =>
   call<BulkAnswer>(
     context,
     "POST",
     "/v1/ae/attention/bulk",
-    until ? { action, ids, until } : { action, ids },
+    until ? (at ? { action, ids, until, at } : { action, ids, until }) : { action, ids },
   );
 
 /** What a Review across sources skipped, and why (a held item names the chat that holds it). */
@@ -2334,6 +2988,8 @@ export interface AttentionEvent {
   by: string | null;
   /** Who an `assigned` event gave the item to. */
   to?: string;
+  /** The session a `chat-started` event started, named only when the viewer may open it. */
+  chat?: string;
 }
 
 /** One admin the picker offers. OmniGent has no display name, so `name` is the id. */
@@ -2355,6 +3011,8 @@ export interface AttentionHistory {
   events: AttentionEvent[];
   /** True when the server's log could not be read: say so, never "no history". */
   unknown?: boolean;
+  /** Older events that did not fit the answer; absent from an older server. */
+  more?: number;
 }
 
 /** A query value the bridge's pattern takes: percent-encoded, with ! ' ( ) * escaped too. */
@@ -2401,7 +3059,84 @@ export interface DoneAnswer {
 export const fetchAttentionDone = (context: ExtensionContext, days: number) =>
   call<DoneAnswer>(context, "GET", `/v1/ae/attention/done?days=${days}`);
 
-/** What a 409 slots_full carries: who holds the slots, the limit and the brief to copy. */
+/** One of the last seven days in numbers (`GET /v1/ae/attention/days`, 2026-12-23). */
+export interface DayCount {
+  /** YYYY-MM-DD in the answer's `tz`. */
+  day: string;
+  /** Things that left the list, by source; a pull request counts once whatever its kind. */
+  things: Partial<Record<AttentionSource, number>>;
+  /** How often anything left (one thing can leave more than once). */
+  left: number;
+  /** What the viewer did, and what other people did. */
+  you: number;
+  others: number;
+}
+
+/** What the three Activity answers share. */
+interface ActivityFrame {
+  /** The zone the days are in: the one asked for, or UTC when the server does not know it. */
+  tz: string;
+  /** "The activity log could not be read": say so, never seven quiet days. */
+  unknown: string[];
+  read_at: string;
+}
+
+export interface DaysAnswer extends ActivityFrame {
+  me: string;
+  /** Changes with what the caller may see (their sources, and whether assignments are among them). */
+  view: string;
+  /** Newest first, the empty days too. */
+  days: DayCount[];
+}
+
+/** One thing that left the list on one day: its newest kind and title, and how often it left. */
+export interface DayThing {
+  id: string;
+  /** Every id with a history of its own (a pull request that was blocked, then ready). */
+  ids?: string[];
+  source: AttentionSource;
+  kind: string;
+  title: string;
+  times: number;
+  first_at: string;
+  last_at: string;
+}
+
+/** What a person did to an item; `mine` marks the viewer's own. */
+export interface DayAction extends ActivityEvent {
+  ids?: string[];
+  mine: boolean;
+  /** The chat this started, when the viewer may open it. */
+  chat?: string;
+}
+
+/** A page of rows, newest first; `more` counts the older ones it left out. */
+export interface ActivityRows<T> extends ActivityFrame {
+  rows: T[];
+  total: number;
+  more: number;
+  /** Which list these rows were cut from: another value in a later part means the list moved. */
+  rev: string;
+}
+
+const dayQuery = (parts: Record<string, string | number | null>): string =>
+  Object.entries(parts)
+    .filter(([, value]) => value !== null)
+    .map(([key, value]) => `${key}=${queryValue(String(value))}`)
+    .join("&");
+
+export const fetchActivityDays = (context: ExtensionContext, tz: string) =>
+  call<DaysAnswer>(context, "GET", `/v1/ae/attention/days?${dayQuery({ tz })}`);
+
+/** The things of *day*; *oldest* asks for the rows an answer before this one left out. */
+export const fetchDayRows = (context: ExtensionContext, day: string, tz: string, oldest: number | null = null) =>
+  call<ActivityRows<DayThing>>(context, "GET", `/v1/ae/attention/days/rows?${dayQuery({ day, tz, oldest })}`);
+
+/** What people did in the seven days; *oldest* as above. */
+export const fetchDayActions = (context: ExtensionContext, tz: string, oldest: number | null = null) =>
+  call<ActivityRows<DayAction>>(context, "GET", `/v1/ae/attention/days/actions?${dayQuery({ tz, oldest })}`);
+
+/** What a 409 slots_full carries: who holds the slots, the limit and the brief to copy ("" for a draft, which has none). */
 export interface SlotsFull {
   working: Array<{ session_id?: string; id?: string; title: string; path?: string }>;
   limit: number;

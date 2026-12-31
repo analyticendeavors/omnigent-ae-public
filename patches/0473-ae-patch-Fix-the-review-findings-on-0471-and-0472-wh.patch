@@ -1,0 +1,629 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:17:06 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0471 and 0472: whole
+ labels, wrapping text, honest answered lines
+
+Ordinary single choice buttons show every label whole (the shared tail trim is retired, so the asserts that pinned it changed). Every string from a session wraps inside the question card, the meaning sits under the label, the link ends in the external link icon, the folded line says what really happened (a check mark only for a pick), and an ordinary answered card names the pick's display name. The fixture strings are neutral examples.
+---
+ .../components/blocks/AeQuestionCard.test.tsx | 114 ++++++++++++++++--
+ web/src/components/blocks/AeQuestionCard.tsx  |  73 +++++++----
+ .../components/blocks/ApprovalCard.test.tsx   |  27 ++++-
+ web/src/components/blocks/ApprovalCard.tsx    |   4 +-
+ web/src/lib/aeChoiceButtons.test.ts           |   9 +-
+ web/src/lib/aeChoiceButtons.ts                |   5 +-
+ web/src/lib/aeMasterCard.test.ts              |  54 ++++++---
+ web/src/lib/aeMasterCard.ts                   |  28 +++--
+ web/src/lib/aeMasterCardFixture.ts            |  28 ++++-
+ 9 files changed, 272 insertions(+), 70 deletions(-)
+
+diff --git a/web/src/components/blocks/AeQuestionCard.test.tsx b/web/src/components/blocks/AeQuestionCard.test.tsx
+index 404c26ebbd2c364830632b25a8fc5f3a547c1b3c..d9e0c82cad37477f997c0fd65e5c0d1658b85c3a 100644
+--- a/web/src/components/blocks/AeQuestionCard.test.tsx
++++ b/web/src/components/blocks/AeQuestionCard.test.tsx
+@@ -27,8 +27,16 @@ describe("AeQuestionCard", () => {
+     expect(screen.getByText("waiting 12 m")).toBeDefined();
+     expect(screen.getByText("Refunds")).toBeDefined();
+     expect(screen.getByText("Before it asked, the session wrote:")).toBeDefined();
+-    expect(screen.getByText("The export works for orders.")).toBeDefined();
+-    expect(screen.getByRole("group", { name: "Export refunds too?" })).toBeDefined();
++    expect(
++      screen.getByText(
++        "The export works for orders and line items. Refunds need a join on the returns table that this branch does not have yet.",
++      ),
++    ).toBeDefined();
++    expect(
++      screen.getByRole("group", {
++        name: "Export refunds and partial returns in this pull request too, or file them for later?",
++      }),
++    ).toBeDefined();
+     const tile = screen.getByRole("button", { name: "1. File it (the session recommends)" });
+     expect(tile.getAttribute("data-recommended")).toBe("true");
+     expect(within(tile).getByText("1")).toBeDefined();
+@@ -36,7 +44,7 @@ describe("AeQuestionCard", () => {
+     expect(within(tile).getByText("The session recommends")).toBeDefined();
+     expect(tile.getAttribute("aria-describedby")).toBeTruthy();
+     expect(document.getElementById(tile.getAttribute("aria-describedby")!)?.textContent).toBe(
+-      "Ship without refunds",
++      "Ship the export without refunds; the refunds join goes to the Parking Lot",
+     );
+     const other = screen.getByRole("button", { name: "2. Add it now" });
+     expect(within(other).queryByText("The session recommends")).toBeNull();
+@@ -62,9 +70,9 @@ describe("AeQuestionCard", () => {
+     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
+     const open = screen.getByRole("link", { name: /Open the session/ });
+     expect(open.getAttribute("href")).toContain(`/c/${SESSION_ID}`);
+-    expect(screen.getByRole("link", { name: "Add CSV export" }).getAttribute("href")).toContain(
+-      `/c/${SESSION_ID}`,
+-    );
++    expect(
++      screen.getByRole("link", { name: "Add CSV export to orders report" }).getAttribute("href"),
++    ).toContain(`/c/${SESSION_ID}`);
+   });
+ 
+   it("submits exactly the tile's value once and disables every control", () => {
+@@ -104,6 +112,61 @@ describe("AeQuestionCard", () => {
+   });
+ });
+ 
++describe("AeQuestionCard layout", () => {
++  it("puts the meaning in the label's column, under the label and not under the number", () => {
++    draw();
++    const tile = screen.getByRole("button", { name: "2. Add it now" });
++    const label = within(tile).getByText("Add it now");
++    const means = within(tile).getByText(/About an hour more/);
++    expect(label.parentElement).toBe(means.parentElement);
++    expect(means.className).toContain("col-start-2");
++    expect(within(tile).getByText("2").parentElement).toBe(label.parentElement);
++  });
++
++  it("ends the link with the external link icon, not an arrow character", () => {
++    draw();
++    const open = screen.getByRole("link", { name: /Open the session/ });
++    expect(open.textContent).toBe("Open the session");
++    expect(open.querySelector("svg")).not.toBeNull();
++  });
++
++  it("wraps or cuts every string that comes from the data, so none can widen the card", () => {
++    const schema = cardSchema(
++      [{ label: "L".repeat(120), means: "M".repeat(200), recommended: true }, { label: "b" }],
++      {
++        topic: "T".repeat(80),
++        quote: "Q".repeat(200),
++        question: "X".repeat(400),
++        session: { id: SESSION_ID, title: "S".repeat(80) },
++      },
++    );
++    const card = aeMasterCardOf(schema);
++    expect(card).not.toBeNull();
++    render(
++      <MemoryRouter>
++        <AeQuestionCard card={card!} onChoose={vi.fn()} />
++      </MemoryRouter>,
++    );
++    const wraps = (el: HTMLElement | null) => el?.className ?? "";
++    for (const text of ["T".repeat(80), "S".repeat(80), "X".repeat(400)]) {
++      expect(wraps(screen.getByText(text))).toContain("[overflow-wrap:anywhere]");
++    }
++    expect(screen.getByText("T".repeat(80)).className).not.toContain("whitespace-nowrap");
++    expect(screen.getByTestId("ae-clamped-message").className).toContain("break-words");
++    const tile = screen.getByRole("button", { name: /^1\. L+/ });
++    for (const el of [
++      within(tile).getByText("L".repeat(120)),
++      within(tile).getByText("M".repeat(200)),
++    ]) {
++      expect(el.className).toContain("[overflow-wrap:anywhere]");
++      expect(el.className).toContain("min-w-0");
++    }
++    const skip = screen.getByRole("button", { name: "Skip this one (ask me again later)" });
++    expect(skip.className).toContain("whitespace-normal");
++    expect(skip.className).toContain("[overflow-wrap:anywhere]");
++  });
++});
++
+ describe("AeAnsweredQuestion", () => {
+   it("is one line with the session title and the pick, and never says sent", () => {
+     const card = aeMasterCardOf(cardSchema())!;
+@@ -114,7 +177,44 @@ describe("AeAnsweredQuestion", () => {
+       />,
+     );
+     const line = screen.getByTestId("ae-question-answered");
+-    expect(line.textContent).toBe('Add CSV export· You picked "File it"');
++    expect(line.textContent).toBe('Add CSV export to orders report· You picked "File it"');
+     expect(line.textContent).not.toMatch(/sent|delivered/i);
+   });
++
++  const draw1 = (response: Parameters<typeof AeAnsweredQuestion>[0]["response"]) => {
++    const card = aeMasterCardOf(cardSchema())!;
++    render(<AeAnsweredQuestion card={card} response={response} />);
++    return screen.getByTestId("ae-question-answered");
++  };
++
++  it("shows the check mark only for a pick", () => {
++    const card = aeMasterCardOf(cardSchema())!;
++    const pick = draw1({ action: "accept", content: { choice: card.choices[0].value } });
++    expect(pick.getAttribute("data-kind")).toBe("pick");
++    expect(pick.querySelector("svg")?.getAttribute("class")).toContain("lucide-check");
++    cleanup();
++    for (const response of [
++      { action: "decline" },
++      { action: "cancel" },
++      { action: "auto_resolved", reason: "unanswered" },
++      { action: "auto_resolved" },
++      { action: "accept", content: { choice: card.skip.value } },
++    ]) {
++      const line = draw1(response);
++      expect(line.querySelector("svg")?.getAttribute("class")).not.toContain("lucide-check");
++      cleanup();
++    }
++  });
++
++  it("says what really happened when nobody picked", () => {
++    expect(draw1({ action: "decline" }).textContent).toContain("· Dismissed");
++    cleanup();
++    expect(draw1({ action: "cancel" }).textContent).toContain("· Dismissed");
++    cleanup();
++    expect(draw1({ action: "auto_resolved", reason: "unanswered" }).textContent).toContain(
++      "· Expired, not answered",
++    );
++    cleanup();
++    expect(draw1({ action: "auto_resolved" }).textContent).toContain("· Closed elsewhere");
++  });
+ });
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+index 841e2b0536061663eda2e3bd49960e329ff29a3c..c4b44a82059dea148e8d56abe9718a03c7706df4 100644
+--- a/web/src/components/blocks/AeQuestionCard.tsx
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -3,13 +3,19 @@
+ // whole tile is the button. Drawn only from the parsed card data (`@/lib/aeMasterCard`); every
+ // word is a plain text node, and the one link is built here from the session id.
+ 
+-import { CheckIcon, MessageCircleQuestionMark } from "lucide-react";
++import {
++  CheckIcon,
++  ClockIcon,
++  ExternalLinkIcon,
++  InfoIcon,
++  MessageCircleQuestionMark,
++} from "lucide-react";
+ import { useId, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import {
+   AE_CARD_FIELD,
+   AE_CARD_MAX_PIPS,
+-  aeAnsweredPick,
++  aeAnsweredLine,
+   type AeQuestionCardData,
+ } from "@/lib/aeMasterCard";
+ import { Link, useLocation } from "@/lib/routing";
+@@ -17,6 +23,9 @@ import { sessionNavigationSearch } from "@/lib/sessionNavigation";
+ import { cn } from "@/lib/utils";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ 
++// Text from a session may have no spaces at all; every such string wraps inside the card.
++const WRAP = "[overflow-wrap:anywhere]";
++
+ function SessionLink({
+   id,
+   className,
+@@ -94,13 +103,18 @@ export function AeQuestionCard({
+       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
+         <SessionLink
+           id={card.session.id}
+-          className="min-w-0 break-words font-medium text-foreground underline underline-offset-4 decoration-muted-foreground"
++          className={cn(
++            WRAP,
++            "min-w-0 font-medium text-foreground underline underline-offset-4 decoration-muted-foreground",
++          )}
+         >
+           {card.session.title}
+         </SessionLink>
+         <span className="whitespace-nowrap">waiting {card.waited}</span>
+         {card.topic && (
+-          <span className="rounded-full border px-2 text-xs leading-5 whitespace-nowrap">
++          <span
++            className={cn(WRAP, "min-w-0 max-w-full rounded-2xl border px-2 text-xs leading-5")}
++          >
+             {card.topic}
+           </span>
+         )}
+@@ -117,7 +131,9 @@ export function AeQuestionCard({
+         </div>
+       )}
+       <fieldset className="flex min-w-0 flex-col gap-2.5 border-0 p-0" disabled={sent}>
+-        <legend className="mb-2.5 p-0 text-base leading-snug font-semibold">{card.question}</legend>
++        <legend className={cn(WRAP, "mb-2.5 max-w-full p-0 text-base leading-snug font-semibold")}>
++          {card.question}
++        </legend>
+         <div className="grid grid-cols-1 gap-2.5 pt-1 @md/mcard:grid-cols-2">
+           {card.choices.map((choice) => {
+             const meansId = `${ids}-${choice.n}`;
+@@ -131,7 +147,7 @@ export function AeQuestionCard({
+                 onClick={pick(choice.value)}
+                 data-recommended={choice.recommended ? "true" : "false"}
+                 className={cn(
+-                  "relative flex h-full min-w-0 flex-col items-start gap-1 rounded-lg border bg-muted/40 px-3 py-2.5 text-left",
++                  "relative flex h-full w-full min-w-0 flex-col items-start rounded-lg border bg-muted/40 px-3 py-2.5 text-left",
+                   "hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60",
+                   choice.recommended && "border-primary",
+                 )}
+@@ -144,20 +160,23 @@ export function AeQuestionCard({
+                     The session recommends
+                   </span>
+                 )}
+-                <span className="flex min-w-0 items-start gap-2">
++                <span className="grid w-full min-w-0 grid-cols-[22px_minmax(0,1fr)] items-start gap-x-2 gap-y-1">
+                   <span
+                     aria-hidden="true"
+-                    className="flex size-[22px] shrink-0 items-center justify-center rounded-md bg-border text-xs font-bold"
++                    className="flex size-[22px] items-center justify-center rounded-md bg-border text-xs font-bold"
+                   >
+                     {choice.n}
+                   </span>
+-                  <span className="min-w-0 break-words font-semibold">{choice.label}</span>
++                  <span className={cn(WRAP, "min-w-0 font-semibold")}>{choice.label}</span>
++                  {choice.means && (
++                    <span
++                      id={meansId}
++                      className={cn(WRAP, "col-start-2 min-w-0 text-sm text-muted-foreground")}
++                    >
++                      {choice.means}
++                    </span>
++                  )}
+                 </span>
+-                {choice.means && (
+-                  <span id={meansId} className="text-sm break-words text-muted-foreground">
+-                    {choice.means}
+-                  </span>
+-                )}
+               </button>
+             );
+           })}
+@@ -169,7 +188,10 @@ export function AeQuestionCard({
+             key={footer.value}
+             size="sm"
+             variant="ghost"
+-            className="text-muted-foreground"
++            className={cn(
++              WRAP,
++              "h-auto min-h-8 max-w-full min-w-0 py-1 text-left whitespace-normal text-muted-foreground",
++            )}
+             aria-label={footer.value}
+             disabled={sent}
+             onClick={pick(footer.value)}
+@@ -179,9 +201,10 @@ export function AeQuestionCard({
+         ))}
+         <SessionLink
+           id={card.session.id}
+-          className="ml-auto text-sm whitespace-nowrap text-muted-foreground hover:text-foreground"
++          className="ml-auto inline-flex items-center gap-1 text-sm whitespace-nowrap text-muted-foreground hover:text-foreground"
+         >
+-          Open the session ↗
++          Open the session
++          <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
+         </SessionLink>
+       </div>
+     </div>
+@@ -195,21 +218,29 @@ export function AeAnsweredQuestion({
+   className,
+ }: {
+   card: AeQuestionCardData;
+-  response: { action: string; content?: Record<string, unknown> | null };
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null };
+   className?: string;
+ }) {
++  const { text, kind } = aeAnsweredLine(card, response);
++  const Icon = kind === "pick" ? CheckIcon : kind === "expired" ? ClockIcon : InfoIcon;
+   return (
+     <div
+       data-testid="ae-question-answered"
+       data-state="responded"
++      data-kind={kind}
+       className={cn(
+         "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
+         className,
+       )}
+     >
+-      <CheckIcon className="size-4 shrink-0 text-success" />
+-      <span className="min-w-0 break-words font-medium text-foreground">{card.session.title}</span>
+-      <span>· {aeAnsweredPick(card, response)}</span>
++      <Icon
++        className={cn(
++          "size-4 shrink-0",
++          kind === "pick" ? "text-success" : "text-muted-foreground",
++        )}
++      />
++      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>{card.session.title}</span>
++      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
+     </div>
+   );
+ }
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 2844c09ca9cc14fdfce134a6347018b9c4d2c071..834c3fce3929a5db8d02ab8fba1efe2ab2203100 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -1871,10 +1871,10 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+     );
+ 
+     const continueBtn = screen.getByRole("button", { name: "Continue the operation" });
+-    expect(continueBtn.textContent).toBe("Continue");
++    expect(continueBtn.textContent).toBe("Continue the operation");
+     expect(continueBtn.getAttribute("title")).toBe("Continue the operation");
+     expect(screen.getByRole("button", { name: "Decline the operation" }).textContent).toBe(
+-      "Decline",
++      "Decline the operation",
+     );
+     expect(screen.queryByRole("combobox")).toBeNull();
+     expect(screen.queryByRole("button", { name: /submit|reject/i })).toBeNull();
+@@ -2019,6 +2019,29 @@ describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
+     expect(screen.getByText(/Selected: Long/)).toBeDefined();
+     expect(screen.queryByText(/A long unique question text/)).toBeNull();
+   });
++
++  it("names the pick by its display name, not its raw value", () => {
++    const { props } = choose(["p", "l"], "Which format?", "Q?", {
++      enumNames: ["Plain text", "Long form"],
++    });
++    render(
++      <ApprovalCard
++        {...props}
++        status="responded"
++        response={{ action: "accept", content: { choice: "l" } }}
++      />,
++    );
++    expect(screen.getByText("Selected: Long form")).toBeDefined();
++  });
++
++  it("keeps two labels that share a tail whole", () => {
++    const { props } = choose(["a", "b"], "Index", "Which index?", {
++      enumNames: ["Keep the current index", "Rebuild the current index"],
++    });
++    render(<ApprovalCard {...props} status="pending" response={null} />);
++    expect(screen.getByRole("button", { name: "Keep the current index" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Rebuild the current index" })).toBeDefined();
++  });
+ });
+ 
+ describe("ApprovalCard — the master chat's question card, patch B (2026-11-29)", () => {
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index e7c3aefc407194924c36c318aefc8ae104262708..f0515c729432ae5add9d6cfc9bf874aeba26d4d3 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -615,7 +615,9 @@ export function ApprovalCard({
+       label = "Submitted";
+     } else if (selectedAnswer !== null) {
+       icon = <CheckIcon className="size-4 text-success" />;
+-      label = `Selected: ${selectedAnswer}`;
++      label = `Selected: ${
++        aeChoice?.choices.find((c) => c.value === selectedAnswer)?.fullLabel ?? selectedAnswer
++      }`;
+     } else if (acceptedWithExecPolicy) {
+       icon = <CheckIcon className="size-4 text-success" />;
+       label = "Approved and remembered";
+diff --git a/web/src/lib/aeChoiceButtons.test.ts b/web/src/lib/aeChoiceButtons.test.ts
+index 4963ebe6468c64d599dbaead863db40d7389271a..ac53da5d6ec4f3c9789e06695acc57c9b4d53aa4 100644
+--- a/web/src/lib/aeChoiceButtons.test.ts
++++ b/web/src/lib/aeChoiceButtons.test.ts
+@@ -60,7 +60,7 @@ describe("aeChoiceField", () => {
+     expect(aeChoiceField(schema({ enum: ["Nothing", "Now"] }))?.needsReject).toBe(true);
+   });
+ 
+-  it("uses enumNames, trims the shared tail and keeps the full label", () => {
++  it("uses enumNames and shows every label whole, shared tail included", () => {
+     const field = aeChoiceField(
+       schema({
+         enum: ["Yes", "No"],
+@@ -73,8 +73,8 @@ describe("aeChoiceField", () => {
+     expect(field?.title).toBe("Confirm");
+     expect(field?.description).toBe("Pick one");
+     expect(field?.choices).toEqual([
+-      { value: "Yes", label: "Continue", fullLabel: "Continue the operation" },
+-      { value: "No", label: "Decline", fullLabel: "Decline the operation" },
++      { value: "Yes", label: "Continue the operation", fullLabel: "Continue the operation" },
++      { value: "No", label: "Decline the operation", fullLabel: "Decline the operation" },
+     ]);
+   });
+ });
+@@ -134,7 +134,8 @@ describe("aeShortChoiceLabel", () => {
+   });
+ 
+   it("never cuts the label a choice button shows (2026-11-29: the label is what is delivered)", () => {
+-    const long = "Fix it now: one builder changes the scheduler so a check-in reuses your chat";
++    const long =
++      "Retry twice: call the token endpoint again up to two times, one second apart, before failing";
+     const field = aeChoiceField(schema({ enum: ["a", "b"], enumNames: [long, "Park it"] }));
+     expect(field?.choices[0]).toMatchObject({ label: long, fullLabel: long });
+     const hundred = "x".repeat(100);
+diff --git a/web/src/lib/aeChoiceButtons.ts b/web/src/lib/aeChoiceButtons.ts
+index a17098ab3eb81c00bc84eedf91b4814b3c67b186..9e9ac77f512ff0da5cf50aef2df1408b27b75173 100644
+--- a/web/src/lib/aeChoiceButtons.ts
++++ b/web/src/lib/aeChoiceButtons.ts
+@@ -130,9 +130,8 @@ export function aeChoiceField(
+   const values = prop.enum as string[];
+   if (new Set(values).size !== values.length) return null;
+   const full = values.map((value, i) => enumLabel(prop, i, value));
+-  // A label is never cut to a clause: a button wraps the whole label inside the card.
+-  const short = trimSharedSuffix(full);
+-  const choices = values.map((value, i) => ({ value, label: short[i], fullLabel: full[i] }));
++  // A label is shown whole, never cut to a clause or trimmed of a shared tail.
++  const choices = values.map((value, i) => ({ value, label: full[i], fullLabel: full[i] }));
+   return {
+     name,
+     title: typeof prop.title === "string" ? prop.title : "",
+diff --git a/web/src/lib/aeMasterCard.test.ts b/web/src/lib/aeMasterCard.test.ts
+index 0533bfd23657a9262935ff9c34eb1d1ba65196d5..06934b5ea5cc14626727019735da0ff214c9aa1b 100644
+--- a/web/src/lib/aeMasterCard.test.ts
++++ b/web/src/lib/aeMasterCard.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeAnsweredPick, aeMasterCardOf } from "./aeMasterCard";
++import { aeAnsweredLine, aeMasterCardOf } from "./aeMasterCard";
+ import { cardSchema, changed } from "./aeMasterCardFixture";
+ 
+ type Obj = Record<string, unknown>;
+@@ -11,8 +11,12 @@ describe("aeMasterCardOf accepts", () => {
+     const card = aeMasterCardOf(cardSchema());
+     expect(card?.choices).toHaveLength(2);
+     expect(card?.choices[0]).toMatchObject({ n: 1, label: "File it", recommended: true });
+-    expect(card).toMatchObject({ topic: "Refunds", quote: "The export works for orders." });
+-    expect(card?.session.title).toBe("Add CSV export");
++    expect(card).toMatchObject({
++      topic: "Refunds",
++      quote:
++        "The export works for orders and line items. Refunds need a join on the returns table that this branch does not have yet.",
++    });
++    expect(card?.session.title).toBe("Add CSV export to orders report");
+   });
+   it("three choices without topic, quote or meanings", () => {
+     const schema = changed(cardSchema([{ label: "A" }, { label: "B" }, { label: "C" }]), (card) => {
+@@ -120,21 +124,37 @@ describe("aeMasterCardOf refuses", () => {
+   });
+ });
+ 
+-describe("aeAnsweredPick", () => {
++describe("aeAnsweredLine", () => {
+   const card = aeMasterCardOf(cardSchema())!;
+-  it("names a choice by its label, not its number", () => {
+-    expect(
+-      aeAnsweredPick(card, { action: "accept", content: { choice: card.choices[1].value } }),
+-    ).toBe('You picked "Add it now"');
++  const pickOf = (value: string) => ({ action: "accept", content: { choice: value } });
++  it("names a choice by its label, not its number, and only a pick is a pick", () => {
++    expect(aeAnsweredLine(card, pickOf(card.choices[1].value))).toEqual({
++      text: 'You picked "Add it now"',
++      kind: "pick",
++    });
+   });
+-  it("says Skipped, Stopped here, Dismissed and Cancelled, and never sent", () => {
+-    expect(aeAnsweredPick(card, { action: "accept", content: { choice: card.skip.value } })).toBe(
+-      "Skipped",
+-    );
+-    expect(aeAnsweredPick(card, { action: "accept", content: { choice: card.stop.value } })).toBe(
+-      "Stopped here",
+-    );
+-    expect(aeAnsweredPick(card, { action: "decline" })).toBe("Dismissed");
+-    expect(aeAnsweredPick(card, { action: "cancel" })).toBe("Cancelled");
++  it("says Skipped and Stopped here for the two fixed buttons", () => {
++    expect(aeAnsweredLine(card, pickOf(card.skip.value))).toEqual({
++      text: "Skipped",
++      kind: "skip",
++    });
++    expect(aeAnsweredLine(card, pickOf(card.stop.value))).toEqual({
++      text: "Stopped here",
++      kind: "stop",
++    });
++  });
++  it("does not claim an answer for a decline, a cancel, an expiry or a closure elsewhere", () => {
++    expect(aeAnsweredLine(card, { action: "decline" }).text).toBe("Dismissed");
++    expect(aeAnsweredLine(card, { action: "cancel" }).text).toBe("Dismissed");
++    expect(aeAnsweredLine(card, { action: "auto_resolved", reason: "unanswered" })).toEqual({
++      text: "Expired, not answered",
++      kind: "expired",
++    });
++    expect(aeAnsweredLine(card, { action: "auto_resolved" })).toEqual({
++      text: "Closed elsewhere",
++      kind: "elsewhere",
++    });
++    expect(aeAnsweredLine(card, pickOf("not one of the values")).kind).toBe("elsewhere");
++    expect(aeAnsweredLine(card, { action: "accept" }).kind).toBe("elsewhere");
+   });
+ });
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index 4da6b78dee7c61248f64c2692f8cb90e33f61144..f58bfe0ab261511e16912b9586951765f6aea54b 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -182,21 +182,29 @@ export function aeMasterCardOf(
+   };
+ }
+ 
++export type AeAnsweredKind = "pick" | "skip" | "stop" | "dismissed" | "expired" | "elsewhere";
++
+ /**
+- * What an answered card says: the session's title and the owner's pick, never that anything was
+- * sent or delivered (only the server's delivery knows that).
++ * What an answered card says, never that anything was sent or delivered (only the server's
++ * delivery knows that). `kind` tells the card whether anybody actually picked a choice.
+  */
+-export function aeAnsweredPick(
++export function aeAnsweredLine(
+   card: AeQuestionCardData,
+-  response: { action: string; content?: Record<string, unknown> | null },
+-): string {
+-  if (response.action === "decline") return "Dismissed";
+-  if (response.action === "cancel") return "Cancelled";
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null },
++): { text: string; kind: AeAnsweredKind } {
++  if (response.action === "decline" || response.action === "cancel")
++    return { text: "Dismissed", kind: "dismissed" };
++  if (response.action === "auto_resolved")
++    return response.reason === "unanswered"
++      ? { text: "Expired, not answered", kind: "expired" }
++      : { text: "Closed elsewhere", kind: "elsewhere" };
+   const picked = response.content?.[AE_CARD_FIELD];
+-  if (picked === card.skip.value) return "Skipped";
+-  if (picked === card.stop.value) return "Stopped here";
++  if (picked === card.skip.value) return { text: "Skipped", kind: "skip" };
++  if (picked === card.stop.value) return { text: "Stopped here", kind: "stop" };
+   const choice = card.choices.find((c) => c.value === picked);
+-  return choice ? `You picked "${choice.label}"` : "Answered";
++  return choice
++    ? { text: `You picked "${choice.label}"`, kind: "pick" }
++    : { text: "Closed elsewhere", kind: "elsewhere" };
+ }
+ 
+ /**
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+index 8853f542c3822ef1d5c91d49ea93c8e4d153dbe9..badd02ffecf801d88de84390e7c0dcbc6224a520 100644
+--- a/web/src/lib/aeMasterCardFixture.ts
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -3,6 +3,18 @@ export const SESSION_ID = "0123456789abcdef0123456789abcdef";
+ 
+ type Obj = Record<string, unknown>;
+ 
++/** Four choices for the login test question in the design reference. */
++export const LOGIN_CHOICES: FixtureChoice[] = [
++  {
++    label: "Retry twice",
++    means: "Call again up to two times, one second apart",
++    recommended: true,
++  },
++  { label: "Poll for it", means: "Check every 200 ms for up to five seconds" },
++  { label: "Freeze the clock", means: "Fake the time in the test so the token never expires" },
++  { label: "Raise the timeout", means: "Wait once, for up to ten seconds" },
++];
++
+ export interface FixtureChoice {
+   label: string;
+   means?: string;
+@@ -11,8 +23,12 @@ export interface FixtureChoice {
+ 
+ export function cardSchema(
+   choices: FixtureChoice[] = [
+-    { label: "File it", means: "Ship without refunds", recommended: true },
+-    { label: "Add it now", means: "About an hour more" },
++    {
++      label: "File it",
++      means: "Ship the export without refunds; the refunds join goes to the Parking Lot",
++      recommended: true,
++    },
++    { label: "Add it now", means: "About an hour more on this branch before the pull request" },
+   ],
+   extra: Obj = {},
+ ): Record<string, unknown> {
+@@ -41,11 +57,13 @@ export function cardSchema(
+       ref: "7Q2K",
+       position: 2,
+       total: 3,
+-      session: { id: SESSION_ID, title: "Add CSV export" },
++      session: { id: SESSION_ID, title: "Add CSV export to orders report" },
+       waited: "12 m",
+       topic: "Refunds",
+-      quote: "The export works for orders.",
+-      question: "Export refunds too?",
++      quote:
++        "The export works for orders and line items. Refunds need a join on the returns table that this branch does not have yet.",
++      question:
++        "Export refunds and partial returns in this pull request too, or file them for later?",
+       choices: rows,
+       skip,
+       stop,

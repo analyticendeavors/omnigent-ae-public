@@ -20,6 +20,13 @@
 # once a day, and any run is forced full when the last clean full scan is over 26 hours
 # old. A manual run uses the gate only with use_gate=true. The new STATE is saved only
 # after a clean scan, so a red result stays red until it is fixed.
+#
+# Passenger (2026-12-23): the first step after the checkout restarts CI runs whose box jobs
+# have waited over 45 minutes (scripts/ci-stuck-sweep.sh, owned by leak-approvers because it
+# runs in this job). It has nothing to do with the
+# fork; it rides here because this is the only hourly job, and a job of its own would bill
+# a minute an hour. It can neither fail nor skip the scan, and it reads no secret but the
+# workflow token (contents read, actions write, pull requests read).
 # docs/LEAK-SCAN.md
 # ============================================================
 
@@ -48,9 +55,40 @@ jobs:
     if: github.repository_id == 1366749882
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write   # restart a stuck CI run (the first step below)
+      pull-requests: read   # the sweep asks which pull request a run's commit belongs to
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # the token can write to Actions; the scan needs no login
+      # What an earlier sweep cancelled and could not start again (ci-stuck-sweep.sh).
+      - name: Restore the runs still waiting for a restart
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-stuck-sweep/pending.txt
+          key: ci-stuck-sweep-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ci-stuck-sweep-
+      - name: Restart CI runs whose box jobs never started
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          scripts/ci-stuck-sweep.sh
+      # always(): a sweep that failed or was cut off is the one whose file matters.
+      - name: Keep the runs still waiting for a restart
+        if: ${{ always() && hashFiles('ci-stuck-sweep/pending.txt') != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-stuck-sweep/pending.txt
+          key: ci-stuck-sweep-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Restore the last clean gate state
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:26:29 -0800
+Subject: [PATCH] [ae-patch] Keep a question card's outcome by card id and add
+ the helpers the questions-first pane counts with
+
+A card's Sent or error note now lives in the query cache keyed by card id, so closing
+the pane or switching chats while an answer posts no longer drops it and re-enables the
+choices. An Also waiting row's button is named by its visible word and the question.
+New helpers count what is on the user once per question and per uncovered step, list the
+Your move steps no open card covers, link a step to the message that set its ask, and
+shorten long step names for the starts-when line.
+---
+ .../aeProgress/AeQuestionCards.test.tsx       | 57 ++++++++++++-
+ .../components/aeProgress/AeQuestionCards.tsx | 45 ++++-------
+ web/src/lib/aeProgress.test.ts                | 52 ++++++++++++
+ web/src/lib/aeProgress.ts                     | 29 ++++++-
+ web/src/lib/aeWaitingCards.test.ts            | 63 +++++++++++++++
+ web/src/lib/aeWaitingCards.ts                 | 79 +++++++++++++++++++
+ 6 files changed, 289 insertions(+), 36 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index a208d97c4a97e3fb80cb946f7a5ec4e927a7a252..d9eb6729b468b6f0b2473a9df97444c9fdbb4a47 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -78,8 +78,11 @@ beforeEach(() => {
+ });
+ afterEach(cleanup);
+ 
+-function renderCards(items: AeWaitingItem[], sessionId = SID) {
+-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++function renderCards(
++  items: AeWaitingItem[],
++  sessionId = SID,
++  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
++) {
+   const view = render(
+     <QueryClientProvider client={client}>
+       <AeQuestionCards items={items} sessionId={sessionId} />
+@@ -291,4 +294,54 @@ describe("AeQuestionCards", () => {
+     expect(errors.mock.calls.some((call) => String(call[0]).includes("same key"))).toBe(false);
+     errors.mockRestore();
+   });
++  it("names a row's button by its visible word", () => {
++    const LOOK = item({
++      id: "card_look",
++      kind: "look",
++      text: "Look at the new header",
++      asked_at: 1,
++    });
++    renderCards([item({}), LOOK]);
++    const open = screen.getByTestId("ae-q-answer");
++    expect(open.textContent).toBe("Open");
++    expect(open).toHaveAccessibleName(`Open: ${LOOK.text}`);
++  });
++
++  it("never answers from a row: Answer opens the whole question first", () => {
++    const long = `${"Which of the three picture vendors should the calendar use ".repeat(4)}?`;
++    renderCards([item({}), { ...TASK, text: long, choices: ["Vendor A", "Vendor B"] }]);
++    const row = screen.getByTestId("ae-q-row");
++    expect(within(row).queryAllByTestId("ae-q-choice")).toEqual([]);
++    expect(within(row).queryByTestId("ae-q-reply")).toBeNull();
++    expect(within(row).getByTitle(long).className).toContain("line-clamp-2");
++    fireEvent.click(within(row).getByTestId("ae-q-answer"));
++    const card = screen.getByTestId("ae-q-card");
++    expect(card.dataset.item).toBe("card_owners");
++    expect(within(card).getByTestId("ae-q-text").textContent).toBe(long);
++    expect(within(card).getByTestId("ae-q-text").className).not.toContain("line-clamp");
++    expect(answers).toHaveLength(0);
++  });
++
++  it("keeps Sent and the choices off when the pane closes or the chat changes while posting", async () => {
++    let open!: () => void;
++    answerGate = new Promise<void>((resolve) => {
++      open = resolve;
++    });
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    const first = renderCards([item({}), TASK], SID, client);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() => expect(answers).toHaveLength(1));
++    // The pane closes while the answer is out, and the answer lands with no card on screen.
++    first.unmount();
++    await act(async () => open());
++    const again = renderCards([item({}), TASK], SID, client);
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent");
++    for (const choice of screen.getAllByTestId("ae-q-choice")) expect(choice).toBeDisabled();
++    // Off to another chat and back: the outcome is kept by card id, not by chat.
++    again.rerender([item({ id: "card_elsewhere", session_id: "conv_other" })], "conv_other");
++    again.rerender([item({}), TASK], SID);
++    expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent");
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[1]);
++    expect(answers).toHaveLength(1);
++  });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index c490a0f5e464cea4dc1eac466d6531d63185030b..8e409ae37293223cd57dd0b8f9087b7db81723c2 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -8,16 +8,19 @@ import type { ChatImageResult } from "@/lib/aeChatImageCache";
+ import {
+   AE_CARD_ANSWER_MAX,
+   AE_WAITING_QUERY_KEY,
++  type AeCardOutcome,
+   type AeWaitingItem,
+   type AeWaitingPicture,
+   AeCardAnswerError,
+   aeAcquireWaitingPicture,
+   aeCardAnswerPending,
+   aeQuestionParts,
++  aeSetCardOutcome,
+   aeWaitingKindLabel,
+   aeWaitingPictureName,
+   aeWaitingWhen,
+   answerAeCardOnce,
++  useAeCardOutcome,
+ } from "@/lib/aeWaitingCards";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+@@ -59,20 +62,11 @@ function choicesOf(item: AeWaitingItem): string[] {
+   return item.choices.length === 0 && item.kind === "task" ? [TASK_DONE] : item.choices;
+ }
+ 
+-/** What became of a card's answer; held by the section, so a card remount keeps it. */
+-export interface AeCardOutcome {
+-  /** The answer posted from here. */
+-  sent?: boolean;
+-  /** The note under the card: a refusal or an error. */
+-  note?: string;
+-  /** The server says the card was already answered or closed: nothing more can post. */
+-  answered?: boolean;
+-}
+-
+ /**
+  * The "Waiting on you" section: `items` are one chat's open questions, newest first
+- * (`aeChatQuestions`). Every per-card state belongs to `sessionId`'s chat and starts over when
+- * the chat changes.
++ * (`aeChatQuestions`). The open card, typed replies and kept refusals belong to `sessionId`'s
++ * chat and start over when the chat changes; an answer's outcome is kept by card id
++ * (`useAeCardOutcome`), so it outlives the pane and a chat switch.
+  */
+ export function AeQuestionCards({
+   items,
+@@ -90,11 +84,10 @@ export function AeQuestionCards({
+  */
+ function Section({ items }: { items: readonly AeWaitingItem[] }) {
+   const navigate = useNavigate();
++  const queryClient = useQueryClient();
+   const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
+   // Typed replies by card id, kept across polls and card switches.
+   const [drafts, setDrafts] = useState<Record<string, string>>({});
+-  // Answer outcomes by card id, so leaving a card while its answer is out keeps the result.
+-  const [outcomes, setOutcomes] = useState<Record<string, AeCardOutcome>>({});
+   // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
+   const lastShown = useRef<AeWaitingItem | null>(null);
+   // A card kept on screen after the server refused its answer (a parked or archived chat), so
+@@ -127,15 +120,9 @@ function Section({ items }: { items: readonly AeWaitingItem[] }) {
+       const { [id]: _dropped, ...others } = was;
+       return others;
+     });
+-  const setOutcome = (id: string, outcome: AeCardOutcome | null) =>
+-    setOutcomes((was) => {
+-      if (outcome) return { ...was, [id]: outcome };
+-      const { [id]: _dropped, ...others } = was;
+-      return others;
+-    });
+   const dismiss = (id: string) => {
+     setDraft(id, "");
+-    setOutcome(id, null);
++    aeSetCardOutcome(queryClient, id, null);
+     setKept(null);
+     lastShown.current = null;
+     setSelected(items[0]?.id ?? null);
+@@ -156,8 +143,6 @@ function Section({ items }: { items: readonly AeWaitingItem[] }) {
+         focus={focusId === full.id}
+         reply={drafts[full.id] ?? ""}
+         onReply={(text) => setDraft(full.id, text)}
+-        outcome={outcomes[full.id] ?? null}
+-        onOutcome={(outcome) => setOutcome(full.id, outcome)}
+         onKeep={() => setKept(full.id)}
+         onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
+@@ -193,8 +178,6 @@ export function QuestionCard({
+   focus = false,
+   reply,
+   onReply,
+-  outcome,
+-  onOutcome,
+   onKeep,
+   onDismiss,
+   onJump,
+@@ -206,8 +189,6 @@ export function QuestionCard({
+   focus?: boolean;
+   reply: string;
+   onReply: (text: string) => void;
+-  outcome: AeCardOutcome | null;
+-  onOutcome: (outcome: AeCardOutcome | null) => void;
+   /** Keep this card on screen with its refusal after the list drops it. */
+   onKeep: () => void;
+   /** Drop a gone card and its typed reply. */
+@@ -215,6 +196,9 @@ export function QuestionCard({
+   onJump: () => void;
+ }) {
+   const queryClient = useQueryClient();
++  const outcome = useAeCardOutcome(item.id);
++  // Written to the cache, not to this card, which may be gone when the answer settles.
++  const onOutcome = (next: AeCardOutcome | null) => aeSetCardOutcome(queryClient, item.id, next);
+   const replyRef = useRef<HTMLInputElement>(null);
+   // Set on the tap itself: a second tap before the next render must not start a second post.
+   const sending = useRef(false);
+@@ -222,7 +206,7 @@ export function QuestionCard({
+     if (focus) replyRef.current?.focus();
+   }, [focus]);
+   // Skipped posts resolve as "skipped" so they neither clear the reply nor show an error. The
+-  // callbacks write to the section, which outlives this card if the reader moves to another.
++  // callbacks write to the section and the cache, which outlive this card.
+   const answer = useMutation({
+     mutationKey: ["ae-card-answer", item.id],
+     mutationFn: async (text: string) => {
+@@ -381,6 +365,7 @@ export function AlsoWaitingRow({
+   onJump: () => void;
+ }) {
+   const when = aeWaitingWhen(item.asked_at);
++  const action = item.kind === "look" ? "Open" : "Answer";
+   return (
+     // Stacks on a narrow pane: the buttons go under the words, at the right.
+     <li
+@@ -403,10 +388,10 @@ export function AlsoWaitingRow({
+             type="button"
+             className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
+             onClick={onAnswer}
+-            aria-label={`Answer: ${item.text}`}
++            aria-label={`${action}: ${item.text}`}
+             data-testid="ae-q-answer"
+           >
+-            {item.kind === "look" ? "Open" : "Answer"}
++            {action}
+           </button>
+           <button
+             type="button"
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index cc10947a4bfde21de8c09423ed9a6c45d5a49977..98b6b71a1db037fed34a34d1e0093d02b09430c8 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -31,6 +31,7 @@ import {
+   aeProgressSegments,
+   aeProgressShows,
+   aeProgressSteps,
++  aeShortStepName,
+   aeStartsAfter,
+   aeSinceLines,
+   aeStepTime,
+@@ -490,3 +491,54 @@ describe("since the user looked", () => {
+     expect(aeMovedSince(null)).toBeNull();
+   });
+ });
++
++describe("the questions-first pane's words", () => {
++  const plan = parseAeProgress(AE_PROGRESS_PLAN_SAMPLE)!;
++
++  it("reads a step's card and an ask's message, null when absent", () => {
++    const raw = {
++      ...AE_PROGRESS_PLAN_SAMPLE,
++      asks: AE_PROGRESS_PLAN_SAMPLE.asks.map((ask) => ({
++        ...ask,
++        message_id: ask.id === "r6" ? "item_reply" : ask.message_id,
++        checkpoints: ask.checkpoints.map((step) =>
++          step.id === "s17" ? { ...step, card_id: "card_reply" } : step,
++        ),
++      })),
++    };
++    const view = parseAeProgress(raw)!;
++    expect(view.asks.find((ask) => ask.id === "r6")!.messageId).toBe("item_reply");
++    expect(byId("s17", view).cardId).toBe("card_reply");
++    expect(plan.asks.find((ask) => ask.id === "r6")!.messageId).toBeNull();
++    expect(byId("s17", plan).cardId).toBeNull();
++  });
++
++  it("cuts a long step name to 24 characters with an ellipsis", () => {
++    expect(aeShortStepName("Button and menu built")).toBe("Button and menu built");
++    expect(aeShortStepName("Polish audit on the live site and vote page")).toBe(
++      "Polish audit on the live…",
++    );
++    expect(aeShortStepName("A".repeat(24))).toBe("A".repeat(24));
++  });
++
++  it("names the steps a wait follows by short labels when asked", () => {
++    expect(aeStartsAfter(byId("s15", plan), aeProgressSteps(plan), 24)).toBe(
++      "starts when Polish audit on the live… is done",
++    );
++    expect(aeStartsAfter(byId("s15", plan), aeProgressSteps(plan))).toBe(
++      "starts when Polish audit on the live site and vote page is done",
++    );
++  });
++
++  it("names the track by its pill's count, and the pill alone with no record", () => {
++    expect(aeTrackLabel(plan, undefined, EVENING, false, 3)).toMatch(
++      /^Progress: 15 left, 3 on you,/,
++    );
++    expect(aeTrackLabel(null, undefined, EVENING, false, 2)).toBe(
++      "Waiting on you: 2. Open your questions",
++    );
++    expect(aeTrackLabel(null, undefined, EVENING, true, 1)).toBe(
++      "Waiting on you: 1. Close your questions",
++    );
++  });
++});
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 39241af8db409468d8924f8df26d16252b172e8a..5da280b6671ad97cdf10f5065815e2bcfc887a62 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -40,6 +40,8 @@ export interface AeProgressCheckpoint extends AeProgressRow {
+   unlocksAt: number | null;
+   /** A wait on the user: when it became reachable. */
+   waitingSince: number | null;
++  /** The question card this user step waits on; null when it names none. */
++  cardId: string | null;
+ }
+ 
+ export interface AeProgressAsk {
+@@ -51,6 +53,8 @@ export interface AeProgressAsk {
+   finishAt: number | null;
+   /** An open step of the user's in this ask is reachable now. */
+   waitsOnYou: boolean;
++  /** The chat message that set this ask; null when the server names none. */
++  messageId: string | null;
+   checkpoints: AeProgressCheckpoint[];
+ }
+ 
+@@ -142,6 +146,7 @@ function parseCheckpoint(raw: Json): AeProgressCheckpoint {
+     after: Array.isArray(raw.after) ? raw.after.filter((v) => typeof v === "string") : [],
+     unlocksAt: num(raw.unlocks_at),
+     waitingSince: num(raw.waiting_since),
++    cardId: text(raw.card_id) || null,
+   };
+ }
+ 
+@@ -175,6 +180,7 @@ export function parseAeProgress(raw: unknown): AeProgressView | null {
+     addedMin: num(ask.added_min),
+     finishAt: num(ask.finish_at),
+     waitsOnYou: ask.waits_on_you === true,
++    messageId: text(ask.message_id) || null,
+     checkpoints: objects(ask.checkpoints).map(parseCheckpoint),
+   }));
+   const rows = objects(raw.rows).map(parseRow);
+@@ -309,16 +315,26 @@ export function aeRunningFor(step: AeProgressRow, nowMs: number): string | null
+     : null;
+ }
+ 
+-/** "starts when <step> is done", for a waiting step that names what it follows. */
++/** A step's name cut to `max` characters with an ellipsis, for a line that names it again. */
++export function aeShortStepName(name: string, max = 24): string {
++  const clean = name.trim();
++  return clean.length > max ? `${clean.slice(0, max).trimEnd()}…` : clean;
++}
++
++/**
++ * "starts when <step> is done", for a waiting step that names what it follows; with `max`,
++ * each name is cut to that many characters (`aeShortStepName`).
++ */
+ export function aeStartsAfter(
+   step: AeProgressCheckpoint,
+   steps: AeProgressCheckpoint[],
++  max?: number,
+ ): string | null {
+   if (step.state !== "next") return null;
+   const names = step.after
+     .map((id) => steps.find((other) => other.id === id))
+     .filter((other) => other !== undefined && other.state !== "done")
+-    .map((other) => other!.name);
++    .map((other) => (max === undefined ? other!.name : aeShortStepName(other!.name, max)));
+   if (names.length === 0) return null;
+   return `starts when ${names.join(" and ")} ${names.length === 1 ? "is" : "are"} done`;
+ }
+@@ -367,13 +383,18 @@ export function aeTrackFinish(
+   return view.finishUnknown && view.plan.left > 0 ? "finish unknown" : null;
+ }
+ 
++/**
++ * The track button's name. `onYou` is what its pill counts (`aeOnYouCount`: this chat's open
++ * questions and the steps on the user no question covers); with no view, the pill is alone.
++ */
+ export function aeTrackLabel(
+-  view: AeProgressView,
++  view: AeProgressView | null,
+   locale?: string,
+   nowMs?: number,
+   open = false,
++  onYou = view?.plan?.onYou ?? 0,
+ ): string {
+-  const onYou = view.plan?.onYou ?? 0;
++  if (!view) return `Waiting on you: ${onYou}. ${open ? "Close" : "Open"} your questions`;
+   const at = view.plan?.machineFinishAt ?? null;
+   const finish = view.plan
+     ? at === null
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index ed248b70898cb45fbdfc54c9e54cd4ffc11dc2bd..690278a6bcdebca3c3722a7ecf9d85c42c95c364 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -8,6 +8,9 @@ import {
+   type AeWaitingItem,
+   aeCardAnswerPending,
+   aeChatQuestions,
++  aeMovesWithoutCard,
++  aeOnYouCount,
++  aeStepMessageUrl,
+   aeNotifyText,
+   aeOpenCardCounts,
+   aeQuestionParts,
+@@ -33,6 +36,9 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+   ...over,
+ });
+ 
++import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
++import { aeProgressSteps, parseAeProgress } from "@/lib/aeProgress";
++
+ beforeEach(() => fetchMock.mockReset());
+ 
+ describe("aeWaitingCards", () => {
+@@ -214,3 +220,60 @@ describe("answerAeCardOnce", () => {
+     expect(fetchMock).toHaveBeenCalledTimes(4);
+   });
+ });
++
++describe("what is on the user in one chat", () => {
++  /** The plan sample (reachable user steps s11 and s17, server on_you 2) with cards and messages. */
++  function view(cards: Record<string, string> = {}, messages: Record<string, string> = {}) {
++    return parseAeProgress({
++      ...AE_PROGRESS_PLAN_SAMPLE,
++      asks: AE_PROGRESS_PLAN_SAMPLE.asks.map((ask) => ({
++        ...ask,
++        message_id: messages[ask.id] ?? ask.message_id,
++        checkpoints: ask.checkpoints.map((step) =>
++          cards[step.id] ? { ...step, card_id: cards[step.id] } : step,
++        ),
++      })),
++    })!;
++  }
++  const budget = item({ id: "card_budget", asked_at: 200 });
++
++  it("counts each question once and each step no question covers", () => {
++    expect(aeOnYouCount(view(), [budget], "s1")).toBe(3);
++    expect(aeOnYouCount(view({ s11: "card_budget" }), [budget], "s1")).toBe(2);
++    expect(aeOnYouCount(view({ s11: "card_budget", s17: "card_x" }), [budget], "s1")).toBe(2);
++    // Another chat's card, a step item and a merge are not this chat's questions.
++    const others = [
++      item({ id: "card_budget", session_id: "s2" }),
++      item({ id: "step:s1:s17", kind: "task" }),
++      item({ id: "merge:o/r#1", kind: "merge" }),
++    ];
++    expect(aeOnYouCount(view({ s11: "card_budget" }), others, "s1")).toBe(2);
++  });
++
++  it("counts the questions alone with no record or an older server's view", () => {
++    expect(aeOnYouCount(null, [budget], "s1")).toBe(1);
++    expect(aeOnYouCount(undefined, undefined, "s1")).toBe(0);
++    expect(aeOnYouCount(view(), [budget], null)).toBe(0 + 2);
++  });
++
++  it("leaves out of Your move the steps whose card is listed", () => {
++    const names = (moves: { name: string }[]) => moves.map((step) => step.name);
++    expect(names(aeMovesWithoutCard(view(), [budget], "s1"))).toEqual([
++      "Vote on Follow, On-sale, Access",
++      "Send the Find the Others reply",
++    ]);
++    expect(names(aeMovesWithoutCard(view({ s11: "card_budget" }), [budget], "s1"))).toEqual([
++      "Send the Find the Others reply",
++    ]);
++    // A card that is not open any more covers nothing.
++    expect(names(aeMovesWithoutCard(view({ s11: "card_gone" }), [budget], "s1"))).toHaveLength(2);
++  });
++
++  it("jumps a step to the message that set its ask, when the record names one", () => {
++    const named = view({}, { r6: "item 7" });
++    const step = (id: string) => aeProgressSteps(named).find((one) => one.id === id)!;
++    expect(aeStepMessageUrl(named, "s1", step("s17"))).toBe("/c/s1?message=item%207");
++    expect(aeStepMessageUrl(named, "s1", step("s11"))).toBeNull();
++    expect(aeStepMessageUrl(named, null, step("s17"))).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 9a448676054504005d484db8bc6a20164e3385a7..e904fb763b85e895ef0b1734969629a061458416 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -8,6 +8,7 @@
+ import { type QueryClient, useQuery } from "@tanstack/react-query";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
++import { aeYourMoves, type AeProgressCheckpoint, type AeProgressView } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export type AeWaitingKind = "decide" | "task" | "look" | "merge" | "stopped";
+@@ -141,6 +142,49 @@ export function aeChatQuestions(
+     .sort((a, b) => b.asked_at - a.asked_at);
+ }
+ 
++/**
++ * The waits on the user that can be answered now and that no open question card covers: a
++ * step whose card is listed shows as that card, so it is left out here.
++ */
++export function aeMovesWithoutCard(
++  view: AeProgressView | null | undefined,
++  questions: readonly AeWaitingItem[],
++  sessionId: string | null | undefined,
++): AeProgressCheckpoint[] {
++  if (!view?.plan) return [];
++  return aeYourMoves(view).filter((step) => !aeWaitingForStep(questions, sessionId, step));
++}
++
++/**
++ * The track's "N on you": this chat's open questions plus the server's reachable steps on the
++ * user less those a listed question covers, so a step and its card count once.
++ */
++export function aeOnYouCount(
++  view: AeProgressView | null | undefined,
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++): number {
++  const questions = aeChatQuestions(items, sessionId);
++  if (!view?.plan) return questions.length;
++  const covered = aeYourMoves(view).filter((step) =>
++    aeWaitingForStep(questions, sessionId, step),
++  ).length;
++  return questions.length + Math.max(0, view.plan.onYou - covered);
++}
++
++/** Where a step's Jump goes: the message that set its ask; null when none is named. */
++export function aeStepMessageUrl(
++  view: AeProgressView,
++  sessionId: string | null | undefined,
++  step: AeProgressCheckpoint,
++): string | null {
++  if (!sessionId) return null;
++  const messageId = view.asks.find((ask) => ask.checkpoints.includes(step))?.messageId;
++  return messageId
++    ? `/c/${encodeURIComponent(sessionId)}?message=${encodeURIComponent(messageId)}`
++    : null;
++}
++
+ /**
+  * A card's words as a bold question and a muted detail: the server stores one line, so the
+  * split is after the first "?" that more words follow; otherwise it is all question.
+@@ -319,6 +363,41 @@ export async function answerAeCard(cardId: string, answer: string): Promise<void
+ // Answers in flight, by card id: one post per card however often its card view remounts.
+ const answering = new Set<string>();
+ 
++/** What became of a card's answer, from any card view of it. */
++export interface AeCardOutcome {
++  /** The answer posted from here. */
++  sent?: boolean;
++  /** The note under the card: a refusal or an error. */
++  note?: string;
++  /** The server says the card was already answered or closed: nothing more can post. */
++  answered?: boolean;
++}
++
++const outcomeKey = (cardId: string) => ["ae", "card-outcome", cardId] as const;
++
++/**
++ * A card's answer outcome, kept in the query cache by card id rather than in a card view, so
++ * closing the pane or switching chats while an answer posts keeps "Sent" and the choices off.
++ */
++export function useAeCardOutcome(cardId: string): AeCardOutcome | null {
++  return (
++    useQuery({
++      queryKey: outcomeKey(cardId),
++      queryFn: () => null as AeCardOutcome | null,
++      enabled: false,
++      staleTime: Infinity,
++    }).data ?? null
++  );
++}
++
++export function aeSetCardOutcome(
++  queryClient: QueryClient,
++  cardId: string,
++  outcome: AeCardOutcome | null,
++): void {
++  queryClient.setQueryData(outcomeKey(cardId), outcome);
++}
++
+ /** True while an answer to this card is out. */
+ export function aeCardAnswerPending(cardId: string): boolean {
+   return answering.has(cardId);

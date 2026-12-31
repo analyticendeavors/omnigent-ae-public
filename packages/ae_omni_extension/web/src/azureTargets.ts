@@ -34,6 +34,7 @@ import {
   saveCostTarget,
 } from "./api";
 import { liveNeedsLink } from "./attentionStore";
+import { publishTargets } from "./cloudBill";
 import { button, type Child, el, notice, replaceChildren } from "./dom";
 import { chevronIcon } from "./icons";
 import { isOpen, setOpen } from "./sections";
@@ -658,7 +659,7 @@ export function mountTargets(context: ExtensionContext, root: HTMLElement): Targ
       },
       dot(rule.status),
       el("span", { class: "sr-only" }, `${statusLabel(rule.status)}. `),
-      el("span", { class: "azure-target-name" }, rule.name, el("small", {}, measureWords(rule))),
+      el("span", { class: "azure-target-name", title: rule.name }, rule.name, el("small", {}, measureWords(rule))),
       el(
         "span",
         { class: `azure-meter azure-meter-${meter.tone}`, "data-tone": meter.tone },
@@ -873,6 +874,7 @@ export function mountTargets(context: ExtensionContext, root: HTMLElement): Targ
   }
 
   const redraw = () => {
+    publishTargets({ rules: state.answer?.rules ?? null, error: state.error });
     drawHead();
     drawStatus();
     drawRows();

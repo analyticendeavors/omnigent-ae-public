@@ -10,7 +10,11 @@ the owner wanted one. Two steps, both answered as ``(status, body)``:
   and archived rows included and uncapped, by the rule ``busy_count`` in
   ``deploy/auto-update.sh`` applies; a sub-agent is named by its parent), plus sessions with a
   background shell (the script counts those only when the host restarts, so the pop-up may
-  name more than is cut), the hold it would end, and the ticket's reference. Two choices whose
+  name more than is cut), the hold it would end, and the ticket's reference. When the release
+  leaves the host up (added 2026-12-04; the connector reads the script's ``host-verdict`` and
+  sends ``host_restart``, true when unsure), only the server restarts and running turns keep
+  going, so the list is only the sessions waiting on an approval, and the ticket stores which
+  rule it used for :func:`confirm`. Two choices whose
   values carry the reference, so they never equal a relay ticket's values. When nothing but this
   chat is mid-turn, no hold is on and no failure backoff may apply, no ticket opens: the
   deploy goes by itself on the next pass.
@@ -56,15 +60,23 @@ def _no(status: int, message: str, **extra: Any) -> Result:
     return status, {"message": message, **extra}
 
 
-def _cut_rows(*, now: float | None = None) -> tuple[list[Any], dict[str, Any]]:
+def _cut_rows(
+    *, now: float | None = None, host_restart: bool = True
+) -> tuple[list[Any], dict[str, Any]]:
     """``(busy rows, every row by id)``: mid-turn by the script's rule, or a background shell.
 
-    Every conversation row counts, sub-agent rows included, as ``busy_count`` does.
+    Every conversation row counts, sub-agent rows included, as ``busy_count`` does. With
+    *host_restart* false (only the server restarts), only rows waiting on an approval count.
     """
     rows = sessions.list_every_row()
-    busy = [
-        row for row in rows if release.is_mid_turn(row, now=now) or background_shells.pending(row)
-    ]
+    if host_restart:
+        busy = [
+            row
+            for row in rows
+            if release.is_mid_turn(row, now=now) or background_shells.pending(row)
+        ]
+    else:
+        busy = [row for row in rows if release.is_waiting_on_approval(row, now=now)]
     return busy, {row.id: row for row in rows}
 
 
@@ -111,6 +123,8 @@ def _hold_line(hold: deploy_hold.Hold | None, now: float | None = None) -> str:
         return ""
     who = plain(hold.set_by)[:SETTER_CAP]
     line = f"\nIt also ends the hold until {deploy_hold.clock(hold.until)} set by {who}"
+    if hold.kind == deploy_hold.KIND_CHAT:
+        line += f" for the chat {plain(hold.title or hold.session_id or '')[:SETTER_CAP]}"
     covers = hold.covers
     if covers is not None and covers.until > (time.time() if now is None else now):
         line += (
@@ -126,6 +140,7 @@ def prepare(
     store: Any,
     tag: str,
     backoff: bool = True,
+    host_restart: bool = True,
     *,
     now: float | None = None,
 ) -> Result:
@@ -133,6 +148,9 @@ def prepare(
 
     :param backoff: Whether the last pass failed in a way that backs off (the connector reads
         it on the host; the server cannot). ``True`` is the safe default: it opens a ticket.
+    :param host_restart: Whether the release restarts the host (the connector reads the
+        script's verdict on the host). ``True`` is the safe default: it names every running
+        turn.
     :returns: ``(200, {"ticket": false, "message"})`` when the deploy needs no pick,
         ``(200, {"ticket": true, "id", "message", "options"})``, or a refusal.
     """
@@ -141,22 +159,28 @@ def prepare(
     master_id, refusal = relay.usable_master(user_key, who, store)
     if refusal is not None or master_id is None:
         return refusal or _no(409, "You have no master chat yet.")
-    rows, by_id = _cut_rows(now=now)
+    rows, by_id = _cut_rows(now=now, host_restart=host_restart)
     hold = deploy_hold.store().read().hold
     others = [row for row in rows if row.id != master_id]
     if not others and hold is None and not backoff:
+        busy = "mid-turn" if host_restart else "waiting on an approval"
         return 200, {
             "ticket": False,
-            "message": f"Nothing else is mid-turn and no hold is on, so {tag} goes by itself "
+            "message": f"Nothing else is {busy} and no hold is on, so {tag} goes by itself "
             "on the next pass, a minute away at most, once this chat's turn ends.",
         }
     cut = _names(rows, master_id, by_id) if rows else "none right now"
+    scope = (
+        "The restart cuts these turns"
+        if host_restart
+        else "Only the server restarts, so running turns keep going. "
+        "It cuts these turns waiting on an approval"
+    )
 
     def build(nonce: str) -> tuple[str, list[str], list[str]]:
         deploy, wait = f"{DEPLOY_NOW} (ref {nonce})", f"{WAIT} (ref {nonce})"
         message = (
-            f"Deploy {tag} now? · ref {nonce}\n"
-            f"The restart cuts these turns: {cut}.{_hold_line(hold, now)}\n{NOTE}"
+            f"Deploy {tag} now? · ref {nonce}\n{scope}: {cut}.{_hold_line(hold, now)}\n{NOTE}"
         )
         return message, [deploy, wait], [wait]
 
@@ -170,6 +194,7 @@ def prepare(
                 "tag": tag,
                 "ids": sorted(row.id for row in rows),
                 "hold_until": hold.until if hold is not None else None,
+                "host_restart": host_restart,
             },
         )
     except owner_confirm.TicketError as exc:
@@ -192,6 +217,8 @@ def _checks(
     state = ticket.state()
     if state != "open":
         return _no(409, f"That pop-up's ticket is {state}. Ask for the deploy again.")
+    if why := owner_confirm.refuse_unclicked(ticket, "Nothing was deployed."):
+        return _no(409, why)
     picked = ticket.picked
     if picked is None or picked in ticket.closing or picked not in ticket.options:
         return _no(
@@ -206,7 +233,8 @@ def _checks(
         owner_confirm.close(ticket)
         return _no(409, "The master chat changed since the pop-up was shown. Ask again.")
     named = set(ticket.data["ids"])
-    extra = [row for row in _cut_rows(now=now)[0] if row.id not in named]
+    rule = ticket.data.get("host_restart", True) is not False
+    extra = [row for row in _cut_rows(now=now, host_restart=rule)[0] if row.id not in named]
     if extra:
         return _no(
             409,
@@ -238,6 +266,8 @@ def confirm(
     pick was not recorded, or that is used, expired or closed, is a 409; a grown busy list is
     a 409 with ``busy_grew`` (the connector asks once more).
     """
+    # Observers run as background tasks: the pick may land a moment after the click.
+    owner_confirm.wait_for_pick(owner_confirm.get(ticket_id, KIND, user_key), relay.PICK_WAIT_S)
     outcome = _checks(user_key, who, store, ticket_id, now=now)
     if isinstance(outcome[0], int):
         return outcome  # type: ignore[return-value]
@@ -247,7 +277,12 @@ def confirm(
     # The request first, the hold second: a request under a hold is harmless (the hold wins and
     # the view says `held`), while a hold cleared before a failed write would leave neither.
     try:
-        request = deploy_request.store().write(ticket.data["tag"], setter)
+        rule = ticket.data.get("host_restart", True) is not False
+        request = deploy_request.store().write(
+            ticket.data["tag"],
+            setter,
+            host=deploy_request.RESTART if rule else deploy_request.STAYS,
+        )
     except (OSError, ValueError) as exc:
         owner_confirm.release(ticket)
         return _no(502, f"The deploy request was not saved: {exc}")

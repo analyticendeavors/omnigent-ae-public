@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:40:05 -0800
+Subject: [PATCH] [ae-patch] Let a settled question go, and clear Undo at once
+
+A question the agent closed stayed in the list until its next read, and a
+press on it said "It is open again". The page now drops a card when the
+close_card result lands in the open chat. A press the server refuses as
+settled takes the card off the list, says it was already answered or closed,
+and offers the answer as a chat message.
+
+An Undo opened the item only on the next read, so a second press got a 404
+for an act already taken back. The item is open again when the server takes
+it back, and a second press during the first posts nothing.
+---
+ web/src/components/AeActionDock.test.tsx      |   2 +
+ web/src/components/AeActionDock.tsx           |   2 +
+ .../aeProgress/AeQuestionPane.stories.tsx     |  30 ++++-
+ .../aeProgress/AeQueuedAnswers.test.tsx       |  25 ++++-
+ .../components/aeProgress/AeQueuedAnswers.tsx |  16 ++-
+ .../components/aeProgress/AeStoppedRow.tsx    |   9 +-
+ .../SessionUpdatesProvider.aeCards.test.tsx   |  28 +++++
+ web/src/hooks/SessionUpdatesProvider.tsx      |   3 +
+ web/src/hooks/useAeClosedCards.test.tsx       |  91 ++++++++++++++++
+ web/src/hooks/useAeClosedCards.ts             |  64 +++++++++++
+ web/src/lib/aeOneList.test.ts                 |  85 +++++++++++++++
+ web/src/lib/aeServerQueue.ts                  | 103 ++++++++++++++++--
+ web/src/lib/aeStoppedDismiss.test.ts          |  67 +++++++++++-
+ web/src/lib/aeStoppedDismiss.ts               |  48 +++++++-
+ web/src/lib/aeWaitingCards.ts                 |  16 ++-
+ web/src/lib/aeWaitingInbox.ts                 |  55 ++++++----
+ web/src/lib/aeWaitingMemo.ts                  |   4 +
+ web/src/lib/aeWaitingRefresher.test.ts        |  37 +++++++
+ web/src/lib/aeWaitingRefused.test.ts          |  69 ++++++++++++
+ 19 files changed, 704 insertions(+), 50 deletions(-)
+ create mode 100644 web/src/hooks/useAeClosedCards.test.tsx
+ create mode 100644 web/src/hooks/useAeClosedCards.ts
+ create mode 100644 web/src/lib/aeWaitingRefresher.test.ts
+ create mode 100644 web/src/lib/aeWaitingRefused.test.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index f37b2547387f42ee6a0c3f0047b860f4f499667e..c5219791c67998c0d89c6d80536c1e9892c31b90 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2273,6 +2273,8 @@ describe("the dock with this chat's open questions", () => {
+       const line = await screen.findByTestId("ae-queued-answers");
+       fireEvent.click(within(line).getByTestId("ae-queued-show"));
+       const list = within(line).getByTestId("ae-queued-list");
++      // It lies over the chat, so its ground is solid: the theme's popover colour lets text through.
++      expect(list).toHaveClass("bg-card-solid");
+       expect(line.className).not.toMatch(/\brelative\b/);
+       expect(list.className).toMatch(/\babsolute\b/);
+       expect(list.className).toMatch(/\binset-x-0\b/);
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index b85974da01693a0f3e118046919eb27b63ce9a5d..a713c7f4833cfd02c7f1228de9de6e1c16b0176c 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -47,6 +47,7 @@ import {
+ } from "@/hooks/useAeActionDockItems";
+ import { useAeDockLift } from "@/hooks/useAeDockLift";
+ import { useAeMarkReady } from "@/hooks/useAeMarkReady";
++import { useAeClosedCards } from "@/hooks/useAeClosedCards";
+ import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeSwitchClaudeAccount } from "@/hooks/useAeSwitchClaudeAccount";
+ import { useAeUpdateBranch } from "@/hooks/useAeUpdateBranch";
+@@ -914,6 +915,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // What opened the tray: Escape hands focus back to it.
+   const openerRef = useRef<HTMLElement | null>(null);
+   const { data: view } = useAeProgress(sessionId ?? null);
++  useAeClosedCards(sessionId ?? null);
+   const progress = aeProgressShows(view) ? view : null;
+   // This chat's open questions, from the list the sidebar already polls: they open the tray
+   // first, and with no record they alone make the track and the tray.
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index 2482b5042b5b362866cc3b29ff48b8e934916694..df89695203e98e8be18cda2fad380cc42ca2652d 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -227,9 +227,11 @@ interface FrameProps {
+   page?: boolean;
+   /** Prompts that pause the chat. */
+   popups?: ElicitationBlock[];
++  /** Answers the server holds until the chat is free. */
++  queued?: AeWaitingItem[];
+ }
+ 
+-function Frame({ answer, questions, open, page = false, popups = NO_POPUPS }: FrameProps) {
++function Frame({ answer, questions, open, page = false, popups = NO_POPUPS, queued }: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+     Date.now = () => AE_PROGRESS_PLAN_NOW_MS;
+@@ -271,6 +273,7 @@ function Frame({ answer, questions, open, page = false, popups = NO_POPUPS }: Fr
+       counts: {},
+       total: questions.length,
+       degraded: [],
++      queued: queued ?? [],
+     });
+     return made;
+   });
+@@ -423,3 +426,28 @@ export const PausedQuestion: Story = {
+   args: { questions: [BUDGET], popups: [QUESTION_POPUP], open: true, page: true },
+   parameters: { layout: "fullscreen" },
+ };
++/** Two answers wait for the chat; Show opens their list over the chat, on a solid ground. */
++export const QueuedAnswers: Story = {
++  args: {
++    answer: null,
++    questions: [],
++    queued: [
++      {
++        ...BUDGET,
++        state: "queued",
++        queue_id: "q1",
++        queued_act: "answer",
++        queued_line: "What monthly picture budget? $10 a month",
++      },
++      {
++        ...OWNERS,
++        state: "queued",
++        queue_id: "q2",
++        queued_act: "answer",
++        queued_line: "Add two CODEOWNERS lines for the picture pin tests: Done",
++      },
++    ],
++    page: true,
++  },
++  parameters: { layout: "fullscreen" },
++};
+diff --git a/web/src/components/aeProgress/AeQueuedAnswers.test.tsx b/web/src/components/aeProgress/AeQueuedAnswers.test.tsx
+index 6d5dbb813c8f4ed70ddf3965d4b4ae01bdc6f775..749c7080abcd1f1293ab1192c5ba9084afe452ce 100644
+--- a/web/src/components/aeProgress/AeQueuedAnswers.test.tsx
++++ b/web/src/components/aeProgress/AeQueuedAnswers.test.tsx
+@@ -45,7 +45,13 @@ describe("W4: acts go to the server's queue", () => {
+       aeActRoute(step, { kind: "step", stepId: "s4", reason: "already_done", as: "done" }),
+     ).toEqual({
+       path: "/v1/ae/steps/dismiss",
+-      body: { session_id: "s1", step_id: "s4", reason: "already_done", as: "done", deliver: "queue" },
++      body: {
++        session_id: "s1",
++        step_id: "s4",
++        reason: "already_done",
++        as: "done",
++        deliver: "queue",
++      },
+     });
+   });
+ 
+@@ -108,6 +114,23 @@ describe("W4: the dock's queued line (2B) and its Show list (1A)", () => {
+     ]);
+   });
+ 
++  it.each([
++    [404, "Nothing left to undo: it was already sent or taken back."],
++    [409, "Too late to undo: it is being sent now."],
++    [500, "Could not undo it: boom. Try again."],
++  ])("a refused Undo (%s) says why in plain words", async (status, words) => {
++    fetchMock.mockImplementation(async () =>
++      Response.json({ error: { message: "boom" } }, { status }),
++    );
++    const said: unknown[] = [];
++    const hear = (event: Event) => said.push((event as CustomEvent).detail.content);
++    window.addEventListener("omnigent:toast", hear);
++    render(<AeQueuedAnswers queued={queued.slice(0, 1)} />);
++    fireEvent.click(screen.getByTestId("ae-queued-undo-all"));
++    await vi.waitFor(() => expect(said).toEqual([words]));
++    window.removeEventListener("omnigent:toast", hear);
++  });
++
+   it("draws nothing when nothing is queued", () => {
+     const { container } = render(<AeQueuedAnswers queued={[]} />);
+     expect(container).toBeEmptyDOMElement();
+diff --git a/web/src/components/aeProgress/AeQueuedAnswers.tsx b/web/src/components/aeProgress/AeQueuedAnswers.tsx
+index 3e4b89918f276462aefaf9db95a04f0937ad5dde..41564b619ef932f679b7add0bbf0e33a3a8490f1 100644
+--- a/web/src/components/aeProgress/AeQueuedAnswers.tsx
++++ b/web/src/components/aeProgress/AeQueuedAnswers.tsx
+@@ -6,7 +6,7 @@ import { useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+-import { aeUndoQueued } from "@/lib/aeServerQueue";
++import { AeActRefused, aeUndoQueued } from "@/lib/aeServerQueue";
+ import { cn } from "@/lib/utils";
+ 
+ const LINK = "shrink-0 font-semibold text-amber-700 hover:underline dark:text-[#e8a23a]";
+@@ -16,11 +16,17 @@ export function aeQueuedLine(count: number): string {
+   return `${count} answered · sends when the chat is free`;
+ }
+ 
++/** Why an Undo did not take the act back, in the owner's words. */
++function undoRefusal(error: unknown): string {
++  const status = error instanceof AeActRefused ? error.status : null;
++  if (status === 404) return "Nothing left to undo: it was already sent or taken back.";
++  if (status === 409) return "Too late to undo: it is being sent now.";
++  return `Could not undo it: ${error instanceof Error ? error.message : "no answer"}. Try again.`;
++}
++
+ function undo(ids: readonly string[]) {
+   Promise.all(ids.map((id) => aeUndoQueued(id))).catch((error: unknown) =>
+-    showToast(
+-      `Could not take it back: ${error instanceof Error ? error.message : "try again"}. It may be sending now.`,
+-    ),
++    showToast(undoRefusal(error)),
+   );
+ }
+ 
+@@ -85,7 +91,7 @@ export function AeQueuedAnswers({
+         <ul
+           className={
+             inBar
+-              ? "absolute inset-x-0 bottom-full z-20 mb-1 rounded-xl border border-amber-500/40 bg-popover p-2 shadow-lg"
++              ? "absolute inset-x-0 bottom-full z-20 mb-1 rounded-xl border border-amber-500/40 bg-card-solid p-2 shadow-lg"
+               : "mt-1 border-t border-border/60 pt-1"
+           }
+           data-testid="ae-queued-list"
+diff --git a/web/src/components/aeProgress/AeStoppedRow.tsx b/web/src/components/aeProgress/AeStoppedRow.tsx
+index d424d0e53385bb2b3b03a81904cf774af75f2a92..b18c777c9f2490882fb51db26732bef41c2a51a0 100644
+--- a/web/src/components/aeProgress/AeStoppedRow.tsx
++++ b/web/src/components/aeProgress/AeStoppedRow.tsx
+@@ -8,7 +8,7 @@ import { LoaderCircleIcon } from "lucide-react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+ import { aeClock } from "@/lib/aeProgress";
+-import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
++import { aeDismissStopped, aeWithoutStopped } from "@/lib/aeStoppedDismiss";
+ import { aeFixStopped, aeRetryStopped, aeStoppedParts, aeStoppedRetry } from "@/lib/aeStoppedRow";
+ import {
+   AE_STOPPED_HOLD_MS,
+@@ -17,7 +17,7 @@ import {
+   aeStoppedFixedAt,
+   aeStoppedSentAt,
+ } from "@/lib/aeStoppedSent";
+-import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+@@ -63,7 +63,10 @@ export function AeStoppedRow({
+     setBusy(true);
+     try {
+       if ((await aeRetryStopped(sessionId, how)) === "stale") {
+-        showToast("That chat is not stopped any more; the list is read again.");
++        showToast("That chat is not stopped any more, so its row is cleared.");
++        queryClient.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
++          list ? aeWithoutStopped(list, sessionId) : list,
++        );
+         void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+         return;
+       }
+diff --git a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+index 4cc0a4ea6cd1229faf192abbfe52660a3f056517..9084106d78d0b012ca0d3aa9264df77a21b55d8d 100644
+--- a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+@@ -185,6 +185,34 @@ describe("SessionUpdatesProvider and open question cards", () => {
+     }
+   });
+ 
++  it("clears a stopped chat's row as soon as a frame says it runs again", async () => {
++    const stopped = { ...card, id: "stopped:conv_b", kind: "stopped", session_id: "conv_b" };
++    fetchMock.mockReset();
++    fetchMock.mockImplementation(async () => ({
++      ok: true,
++      status: 200,
++      json: async () => listOf([card, stopped]),
++    }));
++    const client = new QueryClient();
++    seed(client);
++    render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <SessionUpdatesProvider>
++            <Mark />
++          </SessionUpdatesProvider>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    const ids = () =>
++      client
++        .getQueryData<{ items: { id: string }[] }>(AE_WAITING_QUERY_KEY)!
++        .items.map((i) => i.id);
++    await waitFor(() => expect(ids()).toEqual(["card_1", "stopped:conv_b"]));
++    act(() => frameHandler()(changed("conv_b")));
++    expect(ids()).toEqual(["card_1"]);
++  });
++
+   it("reads for a running chat's frame too: its cards show while it works", async () => {
+     const client = new QueryClient();
+     seed(client);
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index a199003995fa7a2497093a0959a821bcc0b8069c..bdb93e99055f50914b7463ee5c846f567f5050ed 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -41,6 +41,7 @@ import {
+ import { isModalHostResolved, resolveModalHost } from "@/lib/sessionHost";
+ import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+ import { isTempConvId } from "@/lib/tempConversationId";
++import { aeDropRunning } from "@/lib/aeStoppedDismiss";
+ import { aeWaitingRefresher } from "@/lib/aeWaitingCards";
+ 
+ // Coalesce bursts of structural changes / watch-set recomputes into one
+@@ -398,6 +399,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+         case "snapshot":
+         case "changed": {
+           syncCommentsFingerprints(frame.items);
++          // A chat that runs again leaves the list's stopped rows at once.
++          aeDropRunning(queryClient, frame.items);
+           // A running chat's cards show too, so any changed chat with a card rereads the list.
+           if (frame.type === "changed") aeCards.changed(frame.items.map((i) => i.id));
+           if (frame.type === "snapshot") {
+diff --git a/web/src/hooks/useAeClosedCards.test.tsx b/web/src/hooks/useAeClosedCards.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..215a5b251224ebd3b1cb0dcaad1359667db7956b
+--- /dev/null
++++ b/web/src/hooks/useAeClosedCards.test.tsx
+@@ -0,0 +1,91 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, renderHook, waitFor } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { afterEach, describe, expect, it } from "vitest";
++import { useAeClosedCards } from "@/hooks/useAeClosedCards";
++import { aeMoveToQueued } from "@/lib/aeServerQueue";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { useChatStore } from "@/store/chatStore";
++
++const ctx = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r", itemId: null };
++const close = (cardId: string, output: string | null) => [
++  {
++    type: "tool_group",
++    ctx,
++    executions: [
++      { name: "mcp__ae__close_card", callId: `call_${cardId}`, arguments: { card_id: cardId } },
++    ],
++  },
++  ...(output === null
++    ? []
++    : [{ type: "tool_result", ctx, name: "", callId: `call_${cardId}`, output }]),
++];
++const list = (): AeWaitingList => ({
++  items: ["card_a", "card_b"].map(
++    (id) => ({ id, kind: "decide", session_id: "s1", family_root: "s1" }) as AeWaitingItem,
++  ),
++  queued: [],
++  counts: { decide: 2 },
++  counts_by_session: { s1: 2 },
++  counts_by_family: { s1: 2 },
++  total: 2,
++  degraded: [],
++});
++
++function setup(loaded = true) {
++  const qc = new QueryClient();
++  if (loaded) qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++  useChatStore.setState({ conversationId: "s1", blocks: [] });
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={qc}>{children}</QueryClientProvider>
++  );
++  renderHook(() => useAeClosedCards("s1"), { wrapper });
++  const land = (blocks: unknown[]) => act(() => useChatStore.setState({ blocks: blocks as never }));
++  const held = () => qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++  return { qc, land, held };
++}
++
++describe("a card the agent closes", () => {
++  afterEach(() => useChatStore.setState({ conversationId: null, blocks: [] }));
++
++  it.each([
++    ["plain JSON", '{"closed": true, "card_id": "card_a"}'],
++    ["JSON in a string", '[{"type":"text","text":"{\\"closed\\": true}"}]'],
++  ])("leaves the list when its result lands (%s), and the list is read again", (_, output) => {
++    const { qc, land, held } = setup();
++    land(close("card_a", null));
++    expect(held().items.map((one) => one.id)).toEqual(["card_a", "card_b"]);
++    land(close("card_a", output));
++    expect(held().items.map((one) => one.id)).toEqual(["card_b"]);
++    expect(held().queued).toEqual([]);
++    expect([held().total, held().counts_by_session.s1]).toEqual([1, 1]);
++    expect(qc.getQueryState(AE_WAITING_QUERY_KEY)!.isInvalidated).toBe(true);
++  });
++
++  it("leaves the queued part too, so its Undo cannot open a closed card", () => {
++    const { qc, land, held } = setup();
++    act(() => {
++      qc.setQueryData(AE_WAITING_QUERY_KEY, aeMoveToQueued(list(), "card_a", "A", "answer", "q1"));
++    });
++    land(close("card_a", '{"closed": true}'));
++    expect([held().queued, held().total]).toEqual([[], 1]);
++    expect(qc.getQueryState(AE_WAITING_QUERY_KEY)!.isInvalidated).toBe(true);
++  });
++
++  it("leaves a first list that lands after the close", async () => {
++    const { qc, land, held } = setup(false);
++    land(close("card_a", '{"closed": true}'));
++    act(() => {
++      qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++    });
++    await waitFor(() => expect(held().items.map((one) => one.id)).toEqual(["card_b"]));
++  });
++
++  it("stays when the close was refused", () => {
++    const { qc, land, held } = setup();
++    land(close("card_a", '{"error": "Could not close the card: not yours"}'));
++    expect(held().items).toHaveLength(2);
++    expect(qc.getQueryState(AE_WAITING_QUERY_KEY)!.isInvalidated).toBe(false);
++  });
++});
+diff --git a/web/src/hooks/useAeClosedCards.ts b/web/src/hooks/useAeClosedCards.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..92f857888f361a7ca2a297d00ce3375e5919bfa1
+--- /dev/null
++++ b/web/src/hooks/useAeClosedCards.ts
+@@ -0,0 +1,64 @@
++// A question card the agent closes (`close_card`) leaves the waiting list when the tool's result
++// lands in the open chat (omnigent-ae, 2026-12-16). The list's own read is seconds behind on a busy
++// box, and until it came the closed card stayed answerable and a press on it was refused.
++
++import { useEffect } from "react";
++import { useQueryClient } from "@tanstack/react-query";
++import { aeDropSettled } from "@/lib/aeServerQueue";
++import { type AeWaitingList, useAeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import type { AnyBlock } from "@/lib/blocks";
++import { useChatStore } from "@/store/chatStore";
++
++// How far back from the newest block a just-landed result is looked for.
++const CLOSE_TAIL = 200;
++const CLOSE_TOOL = /(^|__)close_card$/;
++// The result is JSON, or JSON inside a JSON string.
++const CLOSED = /"closed\\*"\s*:\s*true/;
++
++/** The ids of the cards `close_card` closed near the end of the chat, joined with spaces. */
++export function aeClosedCardIds(blocks: readonly AnyBlock[]): string {
++  const from = Math.max(0, blocks.length - CLOSE_TAIL);
++  // The calls first: this runs on every store update, and most chats have none, so no other
++  // tool's output is ever searched.
++  const asked = new Map<string, string>();
++  for (let i = from; i < blocks.length; i += 1) {
++    const block = blocks[i]!;
++    if (block.type !== "tool_group") continue;
++    for (const call of block.executions) {
++      const id = call.arguments?.card_id;
++      if (CLOSE_TOOL.test(call.name) && typeof id === "string") asked.set(call.callId, id);
++    }
++  }
++  if (asked.size === 0) return "";
++  const ids: string[] = [];
++  for (let i = from; i < blocks.length; i += 1) {
++    const block = blocks[i]!;
++    const id = block.type === "tool_result" ? asked.get(block.callId) : undefined;
++    // A refused close answers an error, so only a result that says closed counts.
++    if (id && block.type === "tool_result" && CLOSED.test(block.output)) ids.push(id);
++  }
++  return ids.join(" ");
++}
++
++/**
++ * Drops the open chat's just-closed cards from the list, then reads the list again. A card whose
++ * answer still waits to send leaves too, as the server lists it; that answer goes out all the same.
++ */
++export function useAeClosedCards(sessionId: string | null): void {
++  const queryClient = useQueryClient();
++  const closed = useChatStore((s) =>
++    s.conversationId === sessionId ? aeClosedCardIds(s.blocks) : "",
++  );
++  // A first read already on its way can land after the close and still hold the card.
++  const loaded = useAeWaitingList().data !== undefined;
++  useEffect(() => {
++    if (!closed || !loaded) return;
++    const list = queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY);
++    if (!list) return;
++    const next = closed.split(" ").reduce((held, id) => aeDropSettled(held, id), list);
++    if (next === list) return;
++    queryClient.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, next);
++    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  }, [closed, loaded, queryClient]);
++}
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+index ae8303fc8f2fe52daf2af97522bb7eedc9853a4f..aa106394c3a60917eea7297c5192a479a3dff8dc 100644
+--- a/web/src/lib/aeOneList.test.ts
++++ b/web/src/lib/aeOneList.test.ts
+@@ -248,6 +248,91 @@ describe("G4 and G5: one post per act, and every count moves with it", () => {
+     expect(stale()).toBe(true);
+   });
+ 
++  const acting = (refusal: () => Response) => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++    aeBindWaitingClient(qc);
++    fetched.mockImplementation(() => Promise.resolve(refusal()));
++    return () => qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++  };
++  const conflict = (error: object) => () => Response.json({ error }, { status: 409 });
++
++  it("an answer to a card already closed takes the card off the list", async () => {
++    const held = acting(conflict({ message: "already closed", settled: true }));
++    const sent = aeQueueAct(list().items[0]!, { kind: "answer", answer: "$10" }, "line");
++    await expect(sent).rejects.toMatchObject({ settled: true, message: "already closed" });
++    expect([held().items, held().queued, held().total]).toEqual([[], [], 0]);
++    expect(held().counts_by_session).toEqual({ s1: 0 });
++  });
++
++  it("any other refusal opens the card again, with the server's own words", async () => {
++    const held = acting(conflict({ message: "this chat is archived" }));
++    const sent = aeQueueAct(list().items[0]!, { kind: "answer", answer: "$10" }, "line");
++    await expect(sent).rejects.toThrow("this chat is archived");
++    expect([held().items.map((one) => one.id), held().total]).toEqual([["card_a"], 1]);
++  });
++
++  it("an Undo opens the card at once, and a second press posts nothing", async () => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, aeMoveToQueued(list(), "card_a", "line", "answer", "q9"));
++    aeBindWaitingClient(qc);
++    fetched.mockClear();
++    fetched.mockImplementation(() => Promise.resolve(Response.json({ ok: true })));
++    await Promise.all([aeUndoQueued("q9"), aeUndoQueued("q9")]);
++    expect(fetched.mock.calls.filter(([path]) => String(path).endsWith("/undo"))).toHaveLength(1);
++    const held = qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++    expect([held.queued, held.total, held.counts_by_session]).toEqual([[], 1, { s1: 1 }]);
++    expect(held.items[0]).toMatchObject({ id: "card_a", state: "open" });
++    expect(held.items[0]).not.toHaveProperty("queue_id");
++  });
++
++  it.each([
++    ["succeeds", () => Response.json({ ok: true, queue_id: "q7" })],
++    ["fails", () => new Response("{}", { status: 500 })],
++  ])("an Undo that beats the answer's reply holds when it %s late", async (_how, late) => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, list());
++    aeBindWaitingClient(qc);
++    const held = () => qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++    const replies: ((r: Response) => void)[] = [];
++    fetched.mockClear();
++    fetched.mockImplementation((path) =>
++      String(path).endsWith("/answer")
++        ? new Promise<Response>((done) => {
++            replies.push(done);
++          })
++        : Promise.resolve(Response.json({ ok: true })),
++    );
++    const card = list().items[0]!;
++    const first = aeQueueAct(card, { kind: "answer", answer: "$10" }, "line");
++    // A list read names the act before the post is answered, so Undo shows.
++    qc.setQueryData(AE_WAITING_QUERY_KEY, aeMoveToQueued(held(), "card_a", "line", "answer", "q7"));
++    await aeUndoQueued("q7");
++    const second = aeQueueAct(card, { kind: "answer", answer: "$20" }, "line 2");
++    expect(replies).toHaveLength(2);
++    replies[0]!(late());
++    await first;
++    expect(held().queued.map((one) => [one.queued_line, one.queue_id])).toEqual([
++      ["line 2", undefined],
++    ]);
++    replies[1]!(Response.json({ ok: true, queue_id: "q8" }));
++    await second;
++    expect(held().queued.map((one) => one.queue_id)).toEqual(["q8"]);
++    expect([held().items, held().total, held().counts_by_session]).toEqual([[], 0, { s1: 0 }]);
++  });
++
++  it("an Undo of an act the server no longer holds clears it from the bar", async () => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, aeMoveToQueued(list(), "card_a", "line", "answer", "q8"));
++    aeBindWaitingClient(qc);
++    fetched.mockImplementation(() =>
++      Promise.resolve(Response.json({ error: { message: "no queued act" } }, { status: 404 })),
++    );
++    await expect(aeUndoQueued("q8")).rejects.toMatchObject({ status: 404 });
++    const held = qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!;
++    expect([held.queued, held.items]).toEqual([[], []]);
++  });
++
+   it("G5: an item moved to queued leaves its family's count too", () => {
+     const moved = aeMoveToQueued(list(), "card_a", "line", "answer");
+     expect(moved.counts_by_session).toEqual({ s1: 0 });
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index f7e55d5f1caaa8220b8c2465f520ecde0d165597..84e8f721bde4f99f87227c2ead89cd8ced27beae 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -134,6 +134,31 @@ export function aeHoldLineAnswers(list: AeWaitingList): AeWaitingList {
+   return held;
+ }
+ 
++/** The server refused an act. */
++export class AeActRefused extends Error {
++  readonly status: number;
++  /** The question or step was already answered or closed, so there is nothing to act on. */
++  readonly settled: boolean;
++
++  constructor(message: string, status: number, settled = false) {
++    super(message);
++    this.name = "AeActRefused";
++    this.status = status;
++    this.settled = settled;
++  }
++}
++
++/** Why the server refused, from an error body (`{error: {message, settled?}}`, or `detail`). */
++export function aeRefusal(data: Record<string, unknown>, status: number): AeActRefused {
++  const error = (data.error ?? {}) as { message?: unknown; settled?: unknown };
++  const why = [data.detail, data.error, error.message].find((one) => typeof one === "string");
++  return new AeActRefused(
++    (why as string | undefined) ?? `the server answered ${status}`,
++    status,
++    error.settled === true,
++  );
++}
++
+ async function post(path: string, body: unknown): Promise<Record<string, unknown>> {
+   const res = await authenticatedFetch(path, {
+     method: "POST",
+@@ -146,10 +171,7 @@ async function post(path: string, body: unknown): Promise<Record<string, unknown
+   } catch {
+     // An empty body: the status says enough.
+   }
+-  if (!res.ok) {
+-    const detail = data.detail;
+-    throw new Error(typeof detail === "string" ? detail : `the server answered ${res.status}`);
+-  }
++  if (!res.ok) throw aeRefusal(data, res.status);
+   return data;
+ }
+ 
+@@ -182,7 +204,32 @@ export function aeTakeBackQueued(
+   };
+ }
+ 
++/** The list without an item that is settled on the server, wherever it stood. */
++export function aeDropSettled(list: AeWaitingList, itemId: string): AeWaitingList {
++  const moved = aeMoveToQueued(list, itemId, "", "closed");
++  if (!(moved.queued ?? []).some((one) => one.id === itemId)) return list;
++  return { ...moved, queued: moved.queued.filter((one) => one.id !== itemId) };
++}
++
++/** The list with a queued act taken back: its item is open again. */
++function reopened(list: AeWaitingList, queueId: string): AeWaitingList {
++  const known = (list.queued ?? []).find((one) => one.queue_id === queueId);
++  if (!known) return list;
++  if (list.items.some((one) => one.id === known.id)) {
++    return { ...list, queued: list.queued.filter((one) => one !== known) };
++  }
++  const item: AeWaitingItem = { ...known, state: "open" };
++  delete item.queue_id;
++  delete item.queued_line;
++  delete item.queued_act;
++  delete item.queued_at;
++  const queued = list.queued.map((one) => (one === known ? item : one));
++  return aeTakeBackQueued({ ...list, queued }, item);
++}
++
+ const inFlight = aeActsInFlight;
++/** The press each in-flight item belongs to; an Undo that beats the post's reply ends it. */
++const presses = new Map<string, symbol>();
+ 
+ /** Whether an act on this item is still on its way to the server. */
+ export function aeActInFlight(itemId: string): boolean {
+@@ -197,7 +244,8 @@ function readAgain(qc: QueryClient | null): void {
+ 
+ /**
+  * Record an act on the server. The item shows as queued at once; a refused act puts it back
+- * (the list is read again) and throws with the server's reason.
++ * (the list is read again) and throws with the server's reason. An item the server already
++ * settled (the agent closed its card, another tab answered it) is not put back: it leaves.
+  */
+ export async function aeQueueAct(
+   item: AeWaitingItem,
+@@ -210,6 +258,10 @@ export async function aeQueueAct(
+   if (inFlight.has(item.id) || held.some((one) => one.id === item.id && one.queue_id)) return;
+   const word = act.kind === "step" ? act.as : act.kind;
+   inFlight.add(item.id);
++  const press = Symbol(item.id);
++  presses.set(item.id, press);
++  // Not ours any more: taken back, and a new act on the item may be on its way by now.
++  const takenBack = () => presses.get(item.id) !== press;
+   let listed = true;
+   qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
+     if (!list) return list;
+@@ -220,28 +272,59 @@ export async function aeQueueAct(
+   try {
+     const data = await post(path, body);
+     const queueId = typeof data.queue_id === "string" ? data.queue_id : undefined;
++    // A list read can name the act before this answer comes, and its Undo may already be through.
++    if (takenBack()) return;
+     inFlight.delete(item.id);
+     qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+       list ? aeMoveToQueued(list, item.id, line, word, queueId) : list,
+     );
+   } catch (failure) {
++    if (takenBack()) return;
+     // Refused: the item is open again here at once, not only after the next read.
++    const settled = failure instanceof AeActRefused && failure.settled;
+     inFlight.delete(item.id);
+-    qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+-      list ? aeTakeBackQueued(list, item, listed) : list,
+-    );
++    qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
++      if (!list) return list;
++      return settled ? aeDropSettled(list, item.id) : aeTakeBackQueued(list, item, listed);
++    });
+     throw failure;
+   } finally {
+-    inFlight.delete(item.id);
++    if (!takenBack()) {
++      inFlight.delete(item.id);
++      presses.delete(item.id);
++    }
+     readAgain(qc);
+   }
+ }
+ 
+-/** Take a queued act back before it sends; the item is open again on the next read. */
++const undoing = new Set<string>();
++
++/**
++ * Take a queued act back before it sends. Its item is open again at once: a slow read of the list
++ * kept the Undo on screen, and a second press got a 404 for an act already taken back. An act the
++ * server no longer holds leaves the list too. A second press while the first is out does nothing.
++ */
+ export async function aeUndoQueued(queueId: string): Promise<void> {
++  if (undoing.has(queueId)) return;
++  undoing.add(queueId);
++  const write = (next: (list: AeWaitingList) => AeWaitingList) =>
++    client?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => (list ? next(list) : list));
+   try {
+     await post(`/v1/ae/queue/${encodeURIComponent(queueId)}/undo`, {});
++    const held = client?.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)?.queued ?? [];
++    const itemId = held.find((one) => one.queue_id === queueId)?.id;
++    if (itemId && inFlight.delete(itemId)) presses.delete(itemId);
++    write((list) => reopened(list, queueId));
++  } catch (failure) {
++    if (failure instanceof AeActRefused && failure.status === 404) {
++      write((list) => ({
++        ...list,
++        queued: (list.queued ?? []).filter((one) => one.queue_id !== queueId),
++      }));
++    }
++    throw failure;
+   } finally {
++    undoing.delete(queueId);
+     readAgain(client);
+   }
+ }
+diff --git a/web/src/lib/aeStoppedDismiss.test.ts b/web/src/lib/aeStoppedDismiss.test.ts
+index e5fc6d22c64f3aa7950c7a8103bfb7d0bcc26a98..f7922288589c690e9acf9339f1ebcf6f75ebf064 100644
+--- a/web/src/lib/aeStoppedDismiss.test.ts
++++ b/web/src/lib/aeStoppedDismiss.test.ts
+@@ -5,12 +5,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ const fetchMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ 
+-import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { type AeWaitingItem, type AeWaitingList, fetchAeWaiting } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+-import { aeDismissStopped, aeWithoutStopped } from "@/lib/aeStoppedDismiss";
++import { aeDismissStopped, aeDropRunning, aeWithoutStopped } from "@/lib/aeStoppedDismiss";
+ 
+ const row = (id: string, kind: string, session: string) =>
+-  ({ id, kind, session_id: session, text: id, choices: [], pictures: [], asked_at: 0, url: "" }) as unknown as AeWaitingItem;
++  ({
++    id,
++    kind,
++    session_id: session,
++    text: id,
++    choices: [],
++    pictures: [],
++    asked_at: 0,
++    url: "",
++  }) as unknown as AeWaitingItem;
+ 
+ const LIST = {
+   items: [row("stopped:c1", "stopped", "c1"), row("card_1", "vote", "c2")],
+@@ -21,7 +30,7 @@ const LIST = {
+   degraded: [],
+ } as unknown as AeWaitingList;
+ 
+-beforeEach(() => fetchMock.mockReset());
++beforeEach(() => void fetchMock.mockReset());
+ 
+ describe("W5: Dismiss on a stopped chat", () => {
+   it("drops the stopped row and its count, and leaves the rest", () => {
+@@ -48,3 +57,53 @@ describe("W5: Dismiss on a stopped chat", () => {
+     await expect(aeDismissStopped(qc, "c1")).rejects.toThrow("that chat is not stopped any more");
+   });
+ });
++
++describe("a stopped chat that runs again", () => {
++  const ids = (list: AeWaitingList | undefined) => list?.items.map((i) => i.id);
++  const seeded = () => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, { ...LIST, counts_by_family: { c1: 1, c2: 1 } });
++    return { qc, held: () => qc.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY) };
++  };
++
++  it("leaves the list, with its counts, when its live status says running", () => {
++    const { qc, held } = seeded();
++    aeDropRunning(qc, [{ id: "c1", status: "running", turn_active: true }]);
++    expect(ids(held())).toEqual(["card_1"]);
++    expect(held()).toMatchObject({
++      total: 1,
++      counts_by_session: { c1: 0 },
++      counts_by_family: { c1: 0 },
++    });
++  });
++
++  it.each([
++    ["still failed", { status: "failed" }],
++    ["only its children run", { status: "running", turn_active: false }],
++    ["a frame that names no status", {}],
++  ])("stays: %s", (_why, frame) => {
++    const { qc, held } = seeded();
++    aeDropRunning(qc, [{ id: "c1", ...frame }]);
++    expect(ids(held())).toEqual(["stopped:c1", "card_1"]);
++  });
++
++  it("is not brought back by a slow read that began before it ran, and shows if it stops again", async () => {
++    const { qc } = seeded();
++    const answers: ((r: unknown) => void)[] = [];
++    fetchMock.mockImplementation(
++      () =>
++        new Promise((done) => {
++          answers.push(done);
++        }),
++    );
++    const reply = () => ({ ok: true, status: 200, json: async () => LIST });
++    const slow = fetchAeWaiting();
++    aeDropRunning(qc, [{ id: "c1", status: "running" }]);
++    answers[0]!(reply());
++    expect(ids(await slow)).toEqual(["card_1"]);
++    const again = fetchAeWaiting();
++    aeDropRunning(qc, [{ id: "c1", status: "failed" }]);
++    answers[1]!(reply());
++    expect(ids(await again)).toEqual(["stopped:c1", "card_1"]);
++  });
++});
+diff --git a/web/src/lib/aeStoppedDismiss.ts b/web/src/lib/aeStoppedDismiss.ts
+index 5158ed8ea310ea72c441782ceeecd94b0aa94c51..c33fedb58e265c28e14e544f92124bf3badc4a48 100644
+--- a/web/src/lib/aeStoppedDismiss.ts
++++ b/web/src/lib/aeStoppedDismiss.ts
+@@ -5,6 +5,7 @@
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeSeenRunning } from "@/lib/aeWaitingMemo";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ /** The list without *sessionId*'s stopped row, its count less one. */
+@@ -13,6 +14,11 @@ export function aeWithoutStopped(list: AeWaitingList, sessionId: string): AeWait
+   if (gone.length === 0) return list;
+   const bySession = { ...list.counts_by_session };
+   if (bySession[sessionId]) bySession[sessionId] = Math.max(0, bySession[sessionId] - gone.length);
++  const byFamily = { ...list.counts_by_family };
++  for (const one of gone) {
++    const root = one.family_root ?? sessionId;
++    if (byFamily[root]) byFamily[root] = Math.max(0, byFamily[root] - 1);
++  }
+   const counts: Record<string, number> = { ...list.counts };
+   if (counts.stopped) counts.stopped = Math.max(0, counts.stopped - gone.length);
+   return {
+@@ -20,10 +26,48 @@ export function aeWithoutStopped(list: AeWaitingList, sessionId: string): AeWait
+     items: list.items.filter((one) => !gone.includes(one)),
+     counts,
+     counts_by_session: bySession,
++    counts_by_family: byFamily,
+     total: Math.max(0, list.total - gone.length),
+   };
+ }
+ 
++/** What a live status frame says of a chat, as far as its stopped row goes. */
++interface AeStatusFrame {
++  id: string;
++  status?: string;
++  /** False when only its children run: the chat itself may still be stopped. */
++  turn_active?: boolean | null;
++}
++
++/**
++ * A chat that runs again is not stopped: its row leaves the list when the live status says so, not
++ * at the next list read, which is seconds behind on a busy box (2026-12-16).
++ */
++export function aeDropRunning(
++  queryClient: QueryClient,
++  frames: readonly AeStatusFrame[],
++  nowMs = Date.now(),
++): void {
++  const running: string[] = [];
++  for (const { id, status, turn_active } of frames) {
++    if (status === "failed") aeSeenRunning.delete(id);
++    if (status !== "running" || turn_active === false) continue;
++    aeSeenRunning.set(id, nowMs);
++    running.push(id);
++  }
++  const list = queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY);
++  if (!list) return;
++  const next = running.reduce(aeWithoutStopped, list);
++  if (next !== list) queryClient.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, next);
++}
++
++/** A list whose read began at *startedMs*, without the stopped rows of chats seen running since. */
++export function aeWithoutRunning(list: AeWaitingList, startedMs: number): AeWaitingList {
++  let next = list;
++  for (const [id, at] of aeSeenRunning) if (at >= startedMs) next = aeWithoutStopped(next, id);
++  return next;
++}
++
+ /** Clear a stopped chat from the list; a refused clear puts it back and throws the reason. */
+ export async function aeDismissStopped(queryClient: QueryClient, sessionId: string): Promise<void> {
+   queryClient.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+@@ -37,7 +81,9 @@ export async function aeDismissStopped(queryClient: QueryClient, sessionId: stri
+     });
+     if (!res.ok) {
+       throw new Error(
+-        res.status === 409 ? "that chat is not stopped any more" : `the server answered ${res.status}`,
++        res.status === 409
++          ? "that chat is not stopped any more"
++          : `the server answered ${res.status}`,
+       );
+     }
+   } finally {
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 2eb66cb17483492fb4330328f3d27bbd2aaf7ae4..4fcca81b554fb7bf7680c229b773a53295a10efd 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -19,6 +19,7 @@ import {
+ } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeWithoutRunning } from "@/lib/aeStoppedDismiss";
+ import { aeStoppedPrune } from "@/lib/aeStoppedSent";
+ 
+ export type AeWaitingKind =
+@@ -434,19 +435,22 @@ export function aeReadWaitingList(body: Partial<AeWaitingList> | null): AeWaitin
+ }
+ 
+ export async function fetchAeWaiting(): Promise<AeWaitingList> {
++  const startedMs = Date.now();
+   const headers: Record<string, string> = {};
+   const memo = aeWaitingMemo;
+   if (memo.tag && memo.list) headers["If-None-Match"] = memo.tag;
+   const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
+   // Items a line in this tab's queue answers stay queued until it sends (aeHoldLineAnswers).
+-  if (res.status === 304 && memo.list) return aeHoldLineAnswers(memo.list);
++  if (res.status === 304 && memo.list) {
++    return aeWithoutRunning(aeHoldLineAnswers(memo.list), startedMs);
++  }
+   if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+   memo.tag = res.headers?.get?.("ETag") ?? null;
+   memo.list = list;
+   // A stopped chat that left the list starts clean when it stops again.
+   aeStoppedPrune(list);
+-  return aeHoldLineAnswers(list);
++  return aeWithoutRunning(aeHoldLineAnswers(list), startedMs);
+ }
+ 
+ /** Test seam: forget the last tag. */
+@@ -574,7 +578,13 @@ export function aeWaitingRefresher(queryClient: QueryClient, gapMs = 5_000) {
+   };
+   const invalidate = () => {
+     last = Date.now();
+-    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    // A read already on its way finishes: on a busy box it takes longer than the gap, and a
++    // working chat that restarted it each time kept the list old until a reload (2026-12-16). The
++    // poll reads again after it.
++    void queryClient.invalidateQueries(
++      { queryKey: AE_WAITING_QUERY_KEY },
++      { cancelRefetch: false },
++    );
+   };
+   return {
+     changed(ids: Iterable<string>) {
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 16dd56d732a0c7f6066e7f9321df4a8f11777e54..54f34a68cb96b335c2000f82caf41681276a2727 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -27,7 +27,8 @@ import {
+   aeStepDoneLine,
+   aeStepIdOf,
+ } from "@/lib/aeWaitingActions";
+-import { aeQueueAct } from "@/lib/aeServerQueue";
++import { AeActRefused, aeQueueAct, aeRefusal } from "@/lib/aeServerQueue";
++import { toast } from "sonner";
+ import { showToast } from "@/components/ui/toast";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { useChatStore } from "@/store/chatStore";
+@@ -208,8 +209,23 @@ export function aeDeliver(
+ /** The words an answer carries when its files say it all. */
+ export const AE_FILES_ONLY_ANSWER = "see the attached file(s)";
+ 
+-/** A refused act: the item is open again, and the toast says why. */
+-function refused(error: unknown) {
++/**
++ * A refused act: the item is open again, and the toast says why. One already answered or closed
++ * has left the list instead; `resend` then offers the owner's answer as a plain chat message.
++ */
++function refused(error: unknown, resend?: () => void) {
++  if (error instanceof AeActRefused && error.settled) {
++    if (!resend) {
++      showToast("That was already answered or closed. Nothing was sent.");
++      return;
++    }
++    toast("That question was already answered or closed. Your answer was not sent.", {
++      duration: 15_000,
++      closeButton: true,
++      action: { label: "Send it as a message", onClick: resend },
++    });
++    return;
++  }
+   showToast(
+     `Could not record it: ${error instanceof Error ? error.message : "try again"}. It is open again.`,
+   );
+@@ -240,16 +256,16 @@ export function aeAnswerItem(
+       reason: "already_done",
+       as: "done",
+     } as const;
+-    aeQueueAct(item, act, aeStepDoneLine(item, "")).catch(refused);
++    aeQueueAct(item, act, aeStepDoneLine(item, "")).catch((error) => refused(error));
+     return;
+   }
+   if (!attached && aeWaitingIsCard(item) && words.length <= AE_CARD_ANSWER_MAX) {
+-    aeQueueAct(item, { kind: "answer", answer: words }, aeAnswerLine(item, words)).catch(
+-      (error) => {
+-        refused(error);
+-        onRefused?.();
+-      },
+-    );
++    const said = aeAnswerLine(item, words);
++    aeQueueAct(item, { kind: "answer", answer: words }, said).catch((error) => {
++      // The composer puts its own words back in the box, so it needs no second way to send them.
++      refused(error, onRefused ? undefined : () => aeDeliver(sessionId, said));
++      onRefused?.();
++    });
+     return;
+   }
+   const card = aeWaitingIsCard(item);
+@@ -278,10 +294,14 @@ export function aeClearItem(item: AeWaitingItem, reason: AeDismissReason): void
+   if (aeIsStepId(item.id)) {
+     const stepId = aeStepIdOf(item);
+     const act = { kind: "step", stepId, reason, as: "dropped" } as const;
+-    aeQueueAct(item, act, aeStepClearedLine(item.text, stepId, reason)).catch(refused);
++    aeQueueAct(item, act, aeStepClearedLine(item.text, stepId, reason)).catch((error) =>
++      refused(error),
++    );
+     return;
+   }
+-  aeQueueAct(item, { kind: "dismiss", reason }, aeCardClearedLine(item, reason)).catch(refused);
++  aeQueueAct(item, { kind: "dismiss", reason }, aeCardClearedLine(item, reason)).catch((error) =>
++    refused(error),
++  );
+ }
+ 
+ /**
+@@ -317,16 +337,7 @@ async function postJson(path: string, body: unknown): Promise<Record<string, unk
+   } catch {
+     // An empty or broken body: the status says enough.
+   }
+-  if (!res.ok) {
+-    const detail = typeof data.detail === "string" ? data.detail : data.error;
+-    const why =
+-      typeof detail === "string"
+-        ? detail
+-        : typeof (detail as { message?: unknown } | undefined)?.message === "string"
+-          ? (detail as { message: string }).message
+-          : `the server answered ${res.status}`;
+-    throw new Error(why);
+-  }
++  if (!res.ok) throw aeRefusal(data, res.status);
+   return data;
+ }
+ 
+diff --git a/web/src/lib/aeWaitingMemo.ts b/web/src/lib/aeWaitingMemo.ts
+index 06aed47bb0eff82f08ffa764f6aa0bc4e71f2a8b..12e458b0f67af19597bc327e5bf4100ab1f96383 100644
+--- a/web/src/lib/aeWaitingMemo.ts
++++ b/web/src/lib/aeWaitingMemo.ts
+@@ -11,9 +11,13 @@ export const aeWaitingMemo: { tag: string | null; list: AeWaitingList | null } =
+ /** The acts posted and not yet answered, by item id: the item is queued, but not settled. */
+ export const aeActsInFlight = new Set<string>();
+ 
++/** When each chat was last seen running, by id: a list read begun before that may still call it stopped. */
++export const aeSeenRunning = new Map<string, number>();
++
+ /** Forget the last read and every act on its way, as a fresh page starts. */
+ export function aeResetWaitingMemo(): void {
+   aeWaitingMemo.tag = null;
+   aeWaitingMemo.list = null;
+   aeActsInFlight.clear();
++  aeSeenRunning.clear();
+ }
+diff --git a/web/src/lib/aeWaitingRefresher.test.ts b/web/src/lib/aeWaitingRefresher.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5db6e04839a78869e07c08747c16c870cded84d9
+--- /dev/null
++++ b/web/src/lib/aeWaitingRefresher.test.ts
+@@ -0,0 +1,37 @@
++import { QueryClient, QueryObserver } from "@tanstack/react-query";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import { AE_WAITING_QUERY_KEY, aeReadWaitingList, aeWaitingRefresher } from "./aeWaitingCards";
++
++const card = { id: "card_a", kind: "task", session_id: "s1" };
++
++describe("the waiting list while a chat works and reads are slow", () => {
++  beforeEach(() => void vi.useFakeTimers());
++  afterEach(() => void vi.useRealTimers());
++
++  it("finishes a read that takes longer than the gap between changes", async () => {
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, aeReadWaitingList({ items: [card] as never }));
++    const read = vi.fn(
++      () =>
++        new Promise((done) => {
++          setTimeout(() => done(aeReadWaitingList({ items: [] })), 12_000);
++        }),
++    );
++    const stop = new QueryObserver(qc, {
++      queryKey: AE_WAITING_QUERY_KEY,
++      queryFn: read,
++      staleTime: Infinity,
++    }).subscribe(() => {});
++    const refresher = aeWaitingRefresher(qc);
++    for (let second = 0; second < 14; second += 1) {
++      refresher.changed(["s1"]);
++      // oxlint-disable-next-line no-await-in-loop -- the clock moves one second at a time
++      await vi.advanceTimersByTimeAsync(1_000);
++    }
++    expect(qc.getQueryData(AE_WAITING_QUERY_KEY)).toMatchObject({ items: [] });
++    expect(read).toHaveBeenCalledTimes(1);
++    refresher.dispose();
++    stop();
++  });
++});
+diff --git a/web/src/lib/aeWaitingRefused.test.ts b/web/src/lib/aeWaitingRefused.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8757121cfa0b125124b6b279c5a8954e14942e9b
+--- /dev/null
++++ b/web/src/lib/aeWaitingRefused.test.ts
+@@ -0,0 +1,69 @@
++// What the owner is told when an act on the waiting list comes too late (2026-12-16).
++import { QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetched = vi.hoisted(() => vi.fn());
++const toasted = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetched }));
++vi.mock("sonner", () => ({ toast: toasted }));
++
++import { aeBindWaitingClient } from "@/lib/aeServerQueue";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { aeAnswerItem, aeClearItem } from "@/lib/aeWaitingInbox";
++import { useChatStore } from "@/store/chatStore";
++
++const card = {
++  id: "card_a",
++  kind: "decide",
++  text: "Which budget?",
++  choices: ["$10", "$20"],
++  pictures: [],
++  session_id: "s1",
++  asked_at: 0,
++} as unknown as AeWaitingItem;
++
++const refuse = (error: object) =>
++  fetched.mockImplementation(() => Promise.resolve(Response.json({ error }, { status: 409 })));
++const lastToast = () => toasted.mock.calls.at(-1) as [string, { action?: { onClick: () => void } }];
++
++describe("an act that comes too late", () => {
++  const enqueueFor = vi.fn();
++  beforeEach(() => {
++    toasted.mockClear();
++    enqueueFor.mockClear();
++    aeBindWaitingClient(new QueryClient());
++    useChatStore.setState({ enqueueFor } as never);
++    refuse({ message: "that question was already answered or closed", settled: true });
++  });
++
++  it("says the question was closed and offers the answer as a message, sent only on a press", async () => {
++    aeAnswerItem(card, "$10");
++    await vi.waitFor(() => expect(toasted).toHaveBeenCalledTimes(1));
++    const [words, opts] = lastToast();
++    expect(words).toBe("That question was already answered or closed. Your answer was not sent.");
++    expect(enqueueFor).not.toHaveBeenCalled();
++    opts.action!.onClick();
++    expect(enqueueFor).toHaveBeenCalledTimes(1);
++    expect(enqueueFor.mock.calls[0]!.slice(0, 2)).toEqual(["s1", expect.stringContaining("$10")]);
++  });
++
++  it("gives a typed answer back to the box instead of offering to send it too", async () => {
++    const back = vi.fn();
++    aeAnswerItem(card, "$10", back);
++    await vi.waitFor(() => expect(back).toHaveBeenCalledTimes(1));
++    expect(lastToast()[1].action).toBeUndefined();
++  });
++
++  it("says nothing was sent for a dismissal, and never that it is open again", async () => {
++    aeClearItem(card, "not_needed");
++    await vi.waitFor(() => expect(toasted).toHaveBeenCalledTimes(1));
++    expect(lastToast()[0]).toBe("That was already answered or closed. Nothing was sent.");
++  });
++
++  it("keeps 'It is open again' and the server's reason for any other refusal", async () => {
++    refuse({ message: "this chat is archived" });
++    aeAnswerItem(card, "$10");
++    await vi.waitFor(() => expect(toasted).toHaveBeenCalledTimes(1));
++    expect(lastToast()[0]).toBe("Could not record it: this chat is archived. It is open again.");
++  });
++});

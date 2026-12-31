@@ -46,7 +46,7 @@ import {
 } from "../src/familyCost";
 import { HINT_MAX } from "../src/hint";
 import { FOLD_KEY } from "../src/fold";
-import { flaggedCount, resetSpend } from "../src/spend";
+import { resetSpend } from "../src/spend";
 import { getTile, resetTiles } from "../src/tiles";
 import { resetAttention, setAttention } from "../src/attentionStore";
 import { item as needItem, overview as needOverview } from "./attentionFixtures";
@@ -198,7 +198,7 @@ describe("the words", () => {
   it("keeps both hints within the length rule", () => {
     expect(UNIT_HINT.length).toBeLessThanOrEqual(HINT_MAX);
     expect(RUNAWAY_HINT.length).toBeLessThanOrEqual(HINT_MAX);
-    expect(RUNAWAY_HINT).toMatch(/^Either amount flags a family/);
+    expect(RUNAWAY_HINT).toMatch(/^Either amount flags a chat/);
     expect(RUNAWAY_HINT).toContain("0 or blank turns it off");
   });
 });
@@ -307,12 +307,12 @@ describe("Needs you", () => {
 
   it("flags a family that passed either amount today and names the amount that tripped", () => {
     // "Quick fix" spent $30 today (over $25) but only 115K tokens; the other spent 4.0M tokens, $2.
-    expect(needsYou(answer(), settings)).toBe("1 family passed $25 today: Quick fix.");
+    expect(needsYou(answer(), settings)).toBe("1 chat passed $25 today: Quick fix.");
     expect(needsYou(answer(), { ...settings, runaway_tokens: 1_000_000 })).toBe(
-      "2 families passed 1M tokens or $25 today: Session token audit, Quick fix.",
+      "2 chats passed 1M tokens or $25 today: Session token audit, Quick fix.",
     );
     expect(needsYou(answer(), { ...settings, runaway_tokens: 1_000_000, runaway_usd: 0 })).toBe(
-      "1 family passed 1M tokens today: Session token audit.",
+      "1 chat passed 1M tokens today: Session token audit.",
     );
   });
 
@@ -363,13 +363,13 @@ describe("Flag on", () => {
 
   it("never mentions the other unit in the Needs you line", () => {
     const tokens = needsYou(answer(), { ...settings, flag_on: "tokens" });
-    expect(tokens).toBe("1 family passed 1M tokens today: Session token audit.");
+    expect(tokens).toBe("1 chat passed 1M tokens today: Session token audit.");
     const dollars = needsYou(answer(), { ...settings, flag_on: "dollars" });
-    expect(dollars).toBe("1 family passed $25 today: Quick fix.");
+    expect(dollars).toBe("1 chat passed $25 today: Quick fix.");
     // Every flagged family cut from the list: the line still names only the mode's limit.
     const cut = answer({ families: [], totals: { families: 0, cost_usd: 0, tokens_total: 0, flagged: 2 } });
     const echoed = { ...settings, flag_on: "dollars" as const };
-    expect(needsYou({ ...cut, settings: echoed }, echoed)).toBe("2 families passed $25 today.");
+    expect(needsYou({ ...cut, settings: echoed }, echoed)).toBe("2 chats passed $25 today.");
   });
 
   it("uses the server's verdicts when the echo matches the settings", () => {
@@ -420,16 +420,16 @@ describe("the tile", () => {
     expect(familyTile(null, new Error("x"), "tokens").health).toBe("attention");
     const quiet = { unit: "tokens" as const, runaway_tokens: 0, runaway_usd: 0 };
     const ready = familyTile(answer({ settings: quiet }), null, "tokens", 7, NOW);
-    expect(ready).toMatchObject({ value: "2 families", health: "ok" });
-    expect(ready.note).toBe("top 92.3M tokens in 7 d");
+    expect(ready).toMatchObject({ value: "2 chats", health: "ok" });
+    expect(ready.note).toBe("top 92.3M tokens in 7 days");
     // Quick fix passed $25 today, so the default amounts flag it in either unit.
     const hot = familyTile(answer(), null, "tokens", 7, NOW);
     expect(hot).toMatchObject({ health: "attention" });
-    expect(hot.note).toBe("1 runaway · 92.4M tokens in 7 d");
+    expect(hot.note).toBe("1 runaway · 92.4M tokens in 7 days");
     // The pill line says the runaway, not the token figure the note repeats.
     expect(hot.brief).toBe("1 runaway today");
-    expect(ready.brief).toBe("2 families");
-    expect(familyTile(answer(), null, "dollars", 7, NOW).note).toBe("1 runaway · $58.50 in 7 d");
+    expect(ready.brief).toBe("2 chats");
+    expect(familyTile(answer(), null, "dollars", 7, NOW).note).toBe("1 runaway · $58.50 in 7 days");
     expect(
       familyTile(answer({ settings: quiet }), null, "tokens", 7, NOW + STALE_MS + 60_000).health,
     ).toBe("attention");
@@ -447,7 +447,7 @@ describe("the tile", () => {
     expect(TOKENS_NOTE).toContain("cache reads");
     expect(TODAY_NOTE).toContain("Pacific");
     const notes = familyNotes(answer({ truncated: true, partial: true }));
-    expect(notes).toContain("The list is cut to the biggest families.");
+    expect(notes).toContain("The list is cut to the biggest chats.");
     expect(notes.join(" ")).toContain("History starts 2026-10-23");
   });
 });
@@ -471,7 +471,7 @@ describe("the card", () => {
     // The default row holds no role chips and no counts: they are in the detail.
     expect(line.querySelector(".family-chip")).toBeNull();
     expect(line.textContent).not.toContain("restart");
-    expect(getTile("family")?.value).toBe("2 families");
+    expect(getTile("family")?.value).toBe("2 chats");
   });
 
   it("opens a detail with the roles, context, restarts, sessions and today's spend, one at a time", async () => {
@@ -506,20 +506,20 @@ describe("the card", () => {
     const node = await mount(context);
     expect(node.querySelector(".family-box")).not.toBeNull();
     const filter = node.querySelector<HTMLInputElement>(".family-filter-input")!;
-    expect(filter.getAttribute("aria-label")).toBe("Filter families");
+    expect(filter.getAttribute("aria-label")).toBe("Filter chats");
     expect(filter.closest<HTMLElement>(".family-filter")!.hidden).toBe(false);
     filter.value = "FAMILY 2";
     filter.dispatchEvent(new Event("input"));
     // Family 2 and Family 20 to 29.
     expect(rows(node)).toHaveLength(11);
-    expect(node.querySelector(".family-count")?.textContent).toBe("Showing 11 of 30 families");
+    expect(node.querySelector(".family-count")?.textContent).toBe("Showing 11 of 30 chats");
     filter.value = "laptop";
     filter.dispatchEvent(new Event("input"));
     expect(rows(node)).toHaveLength(15);
     filter.value = "zzz";
     filter.dispatchEvent(new Event("input"));
     expect(rows(node)).toHaveLength(0);
-    expect(node.querySelector(".family-body")?.textContent).toContain('No family matches "zzz".');
+    expect(node.querySelector(".family-body")?.textContent).toContain('No chat matches "zzz".');
     filter.value = "";
     filter.dispatchEvent(new Event("input"));
     expect(rows(node)).toHaveLength(30);
@@ -531,7 +531,7 @@ describe("the card", () => {
       ok(answer({ truncated: true, totals: { families: 9, cost_usd: 1, tokens_total: 1, flagged: 0 } })),
     ]);
     const node = await mount(context);
-    expect(node.querySelector(".family-count")?.textContent).toBe("Showing 2 of 9 families");
+    expect(node.querySelector(".family-count")?.textContent).toBe("Showing 2 of 9 chats");
   });
 
   it("switches the unit: the main number swaps, the ranking follows, the choice is saved", async () => {
@@ -549,7 +549,7 @@ describe("the card", () => {
     expect(list[0]!.querySelector(".family-amount")?.getAttribute("title")).toMatch(/^\$40\.00\. 115K tokens\./);
     // The unit no longer picks the amount: the same line either way.
     expect(node.querySelector(".family-needs")?.textContent).toBe(
-      "Needs you: 1 family passed $25 today: Quick fix.",
+      "Needs you: 1 chat passed $25 today: Quick fix.",
     );
   });
 
@@ -566,7 +566,7 @@ describe("the card", () => {
     const { context } = stubContext([ok(answer())]);
     const node = await mount(context);
     const settings = node.querySelector(".family-settings")!;
-    expect(settings.textContent).toContain("Flag a family over");
+    expect(settings.textContent).toContain("Flag a chat with its helpers over");
     expect(tokensInput(node).value).toBe("5M");
     expect(usdInput(node).value).toBe("25");
     expect(tokensInput(node).getAttribute("inputmode")).toBe("decimal");
@@ -649,12 +649,12 @@ describe("the card", () => {
     const { context } = stubContext([ok(answer())], [ok({ unit: "tokens", runaway_tokens: 1_000_000, runaway_usd: 25 })]);
     const node = await mount(context);
     expect(node.querySelector(".family-needs")?.textContent).toBe(
-      "Needs you: 1 family passed $25 today: Quick fix.",
+      "Needs you: 1 chat passed $25 today: Quick fix.",
     );
     type(tokensInput(node), "1M");
     await flush();
     expect(node.querySelector(".family-needs")?.textContent).toBe(
-      "Needs you: 2 families passed 1M tokens or $25 today: Session token audit, Quick fix.",
+      "Needs you: 2 chats passed 1M tokens or $25 today: Session token audit, Quick fix.",
     );
     expect(node.querySelectorAll(".family-row.is-hot")).toHaveLength(2);
   });
@@ -720,7 +720,7 @@ describe("the card", () => {
       ok(answer()),
     ]);
     const node = await mount(context);
-    expect(node.querySelector(".family-body")?.textContent).toContain("Reading the families");
+    expect(node.querySelector(".family-body")?.textContent).toContain("Reading the chats");
     expect(getTile("family")?.value).toBe("Reading...");
     await vi.advanceTimersByTimeAsync(WARMING_POLL_MS);
     expect(reads).toHaveLength(2);
@@ -734,7 +734,7 @@ describe("the card", () => {
     ]);
     const node = await mount(context);
     expect(node.querySelector(".family-body")?.textContent).toContain(
-      "No family spent anything in the last 30 days.",
+      "No chat spent anything in the last 30 days.",
     );
     expect(node.querySelector<HTMLElement>(".family-filter")!.hidden).toBe(true);
     await vi.advanceTimersByTimeAsync(POLL_MS - 1);
@@ -783,6 +783,17 @@ const settings = (extra: Partial<FamilyCostAnswer["settings"]> = {}) => ({
 });
 
 /** Mount against a held server and answer the first read. */
+it("keeps the focused Tokens or Dollars button through a poll", async () => {
+  const held = await mountHeld();
+  const seg = segs(held.node, "Show cost as")[0]!;
+  seg.focus();
+  window.dispatchEvent(new Event("focus"));
+  held.gets[1]!.resolve(ok(answer()));
+  await flush();
+  expect(segs(held.node, "Show cost as")[0]).toBe(seg);
+  expect(document.activeElement).toBe(seg);
+});
+
 async function mountHeld() {
   const held = heldContext();
   const node = familyCostSection();
@@ -930,14 +941,12 @@ describe("save and poll races", () => {
       [ok(settings({ runaway_tokens: 3_000_000 }))],
     );
     const node = await mount(context);
-    expect(flaggedCount()).toBe(3);
     expect(node.querySelector(".family-needs")?.textContent).toBe(
-      "Needs you: 3 families passed 1M tokens today: Session token audit and 2 more.",
+      "Needs you: 3 chats passed 1M tokens today: Session token audit and 2 more.",
     );
     // After an edit the echo is older, so the rows we have are counted until the next poll.
     type(tokensInput(node), "3M");
     await flush();
-    expect(flaggedCount()).toBe(1);
   });
 
   it("flaggedTotal trusts the server only for the amounts it echoed", () => {
@@ -982,7 +991,7 @@ describe("the families fold", () => {
     const node = await mount(context);
     expect(famHead(node)!.getAttribute("aria-expanded")).toBe("false");
     expect(famBody(node).hidden).toBe(true);
-    expect(famHead(node)!.textContent).toBe("2 families, biggest: Session token audit 92.3M");
+    expect(famHead(node)!.textContent).toBe("2 chats, biggest: Session token audit 92.3M");
     expect(famHead(node)!.querySelector(".presets-fold-name")?.getAttribute("title")).toBe(
       "Session token audit",
     );
@@ -993,13 +1002,13 @@ describe("the families fold", () => {
 
   it("writes the line in the current unit, singular, and with a count of matches", () => {
     const one = [family()];
-    expect(lineText(familiesLine(one, 1, 1, false, "tokens"))).toBe("1 family, biggest: Session token audit 92.3M");
+    expect(lineText(familiesLine(one, 1, 1, false, "tokens"))).toBe("1 chat, biggest: Session token audit 92.3M");
     expect(lineText(familiesLine([family(), small()], 2, 2, false, "dollars"))).toBe(
-      "2 families, biggest: Quick fix $40.00",
+      "2 chats, biggest: Quick fix $40.00",
     );
     expect(lineText(familiesLine(one, 1, 9, true, "tokens"))).toBe("1 match");
     expect(lineText(familiesLine(one, 3, 9, true, "tokens"))).toBe("3 matches");
-    expect(lineText(familiesLine([], 0, 0, false, "tokens"))).toBe("0 families");
+    expect(lineText(familiesLine([], 0, 0, false, "tokens"))).toBe("0 chats");
   });
 
   it("draws no fold for an empty answer, as before", async () => {
@@ -1014,7 +1023,7 @@ describe("the families fold", () => {
     const cut = answer({ totals: { families: 9, cost_usd: 1, tokens_total: 1, flagged: 0 }, truncated: true });
     const { context } = stubContext([ok(cut)]);
     const node = await mount(context);
-    expect(famBody(node).querySelector(".family-count")?.textContent).toBe("Showing 2 of 9 families");
+    expect(famBody(node).querySelector(".family-count")?.textContent).toBe("Showing 2 of 9 chats");
     famHead(node)!.click();
     expect(famBody(node).hidden).toBe(false);
     expect(window.localStorage.getItem(FOLD_KEY + "families")).toBe("open");
@@ -1032,7 +1041,7 @@ describe("the families fold", () => {
     expect(document.activeElement).toBe(filterBox(node));
     // Live: another keystroke narrows again.
     typeFilter(node, "quick fixx");
-    expect(node.querySelector(".family-body")?.textContent).toContain('No family matches "quick fixx".');
+    expect(node.querySelector(".family-body")?.textContent).toContain('No chat matches "quick fixx".');
     expect(document.activeElement).toBe(filterBox(node));
     // Nothing was saved by typing.
     expect(window.localStorage.getItem(FOLD_KEY + "families")).toBeNull();

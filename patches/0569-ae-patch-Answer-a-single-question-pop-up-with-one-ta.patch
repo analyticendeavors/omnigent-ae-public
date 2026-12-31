@@ -1,0 +1,767 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:22:28 -0800
+Subject: [PATCH] [ae-patch] Answer a single question pop-up with one tap, or
+ with a Send button when a choice has details
+
+---
+ web/src/components/blocks/AeActionTile.tsx    |  11 +-
+ .../components/blocks/AeOptionTile.test.tsx   |  36 ++++
+ web/src/components/blocks/AeOptionTile.tsx    |  21 ++-
+ .../components/blocks/ApprovalCard.test.tsx   |  37 +++--
+ .../blocks/AskUserQuestionForm.stories.tsx    |  58 ++++++-
+ .../blocks/AskUserQuestionForm.test.tsx       | 156 +++++++++++++++++-
+ .../components/blocks/AskUserQuestionForm.tsx |  74 +++++++--
+ web/src/hooks/useAeArmed.test.tsx             |  64 +++++++
+ web/src/hooks/useAeArmed.ts                   |  30 ++++
+ 9 files changed, 457 insertions(+), 30 deletions(-)
+ create mode 100644 web/src/hooks/useAeArmed.test.tsx
+ create mode 100644 web/src/hooks/useAeArmed.ts
+
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index 48bb8f603899aff8bf51043811bc20df536ce97f..aa6d7aa46461ab74f29fbbc03fdf2b7b4f3b0212 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -20,6 +20,8 @@ interface AeActionTileProps {
+   testId?: string;
+   /** Draw the label whole: no "(recommended)" pill, for a label built from outside text. */
+   plainLabel?: boolean;
++  /** The tapped tile after its answer went: keeps focus (aria-disabled, not disabled) and a checked look. */
++  pressed?: boolean;
+ }
+ 
+ export function AeActionTile({
+@@ -32,6 +34,7 @@ export function AeActionTile({
+   title,
+   testId,
+   plainLabel,
++  pressed,
+ }: AeActionTileProps) {
+   const { trackClick } = useOmnigentAnalytics();
+   const descId = useId();
+@@ -42,7 +45,9 @@ export function AeActionTile({
+     <button
+       type="button"
+       disabled={disabled}
++      aria-disabled={pressed ? true : undefined}
+       onClick={() => {
++        if (pressed) return;
+         if (componentId) trackClick(componentId, "button");
+         onClick();
+       }}
+@@ -53,7 +58,11 @@ export function AeActionTile({
+       data-recommended={recommended ? "true" : "false"}
+       data-component-id={componentId}
+       data-testid={testId}
+-      className={cn(AE_TILE_BASE, "text-left disabled:cursor-not-allowed disabled:opacity-60")}
++      className={cn(
++        AE_TILE_BASE,
++        "text-left disabled:cursor-not-allowed disabled:opacity-60",
++        pressed && "cursor-not-allowed border-primary bg-primary/5 ring-1 ring-primary",
++      )}
+     >
+       <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
+         <span className="flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
+diff --git a/web/src/components/blocks/AeOptionTile.test.tsx b/web/src/components/blocks/AeOptionTile.test.tsx
+index 0c100d7670c5d9cdc6fc1c647645a088626b621b..d6c3f7d45a6af72ec36f6f38f135dd3bb979769c 100644
+--- a/web/src/components/blocks/AeOptionTile.test.tsx
++++ b/web/src/components/blocks/AeOptionTile.test.tsx
+@@ -134,3 +134,39 @@ describe("aeTileGridClass details", () => {
+     expect(aeTileGridClass(2, { details: false })).not.toContain("items-start");
+   });
+ });
++
++describe("AeOptionTile Send button", () => {
++  it("shows Send only while checked and given onSend, and presses it once", () => {
++    const onSend = vi.fn();
++    const { rerender } = render(
++      <AeOptionTile
++        type="radio"
++        id="a"
++        label="Rename (Recommended)"
++        checked={false}
++        onChange={vi.fn()}
++        onSend={onSend}
++      />,
++    );
++    expect(screen.queryByTestId("ask-user-question-send")).toBeNull();
++    rerender(
++      <AeOptionTile
++        type="radio"
++        id="a"
++        label="Rename (Recommended)"
++        checked
++        onChange={vi.fn()}
++        onSend={onSend}
++      />,
++    );
++    const send = screen.getByTestId("ask-user-question-send");
++    expect(send.getAttribute("aria-label")).toBe("Send this answer: Rename");
++    fireEvent.click(send);
++    expect(onSend).toHaveBeenCalledTimes(1);
++  });
++
++  it("draws no Send button without onSend, checked or not", () => {
++    render(<AeOptionTile type="radio" id="a" label="Rename" checked onChange={vi.fn()} />);
++    expect(screen.queryByTestId("ask-user-question-send")).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AeOptionTile.tsx b/web/src/components/blocks/AeOptionTile.tsx
+index 39fcb16a5fe133a34db641e7c60414eaaddfed2b..1f2292df2732d3b29b8b35827a81b1b71cb2ae10 100644
+--- a/web/src/components/blocks/AeOptionTile.tsx
++++ b/web/src/components/blocks/AeOptionTile.tsx
+@@ -3,8 +3,9 @@
+ // 2026-12-02: a choice with details gets a "Details" button beside that label and a panel below
+ // it. Both sit outside the label (a button inside a label is invalid), so neither selects.
+ 
+-import { ChevronDownIcon } from "lucide-react";
++import { CheckIcon, ChevronDownIcon } from "lucide-react";
+ import { type InputHTMLAttributes, useId, useState } from "react";
++import { Button } from "@/components/ui/button";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+ import { AE_TILE_CHECKED } from "@/lib/aeTile";
+ import { cn } from "@/lib/utils";
+@@ -30,6 +31,8 @@ interface AeOptionTileProps extends InputHTMLAttributes<HTMLInputElement> {
+   details?: string;
+   /** Picking the choice opens its details (a single-select question). */
+   openOnPick?: boolean;
++  /** A "Send this answer" button inside the tile while it is checked (a one-question form). */
++  onSend?: () => void;
+ }
+ 
+ export function AeOptionTile({
+@@ -37,6 +40,7 @@ export function AeOptionTile({
+   description,
+   details,
+   openOnPick = false,
++  onSend,
+   ...input
+ }: AeOptionTileProps) {
+   const { text, recommended } = aeOptionLabel(label);
+@@ -101,6 +105,21 @@ export function AeOptionTile({
+         </button>
+       )}
+       {details && open && <AeOptionDetails id={panelId} details={details} />}
++      {onSend && input.checked && (
++        <div className="px-3 pb-3">
++          <Button
++            type="button"
++            onClick={onSend}
++            aria-label={`Send this answer: ${text}`}
++            data-testid="ask-user-question-send"
++            className="min-h-11 w-full"
++            componentId="question.send"
++          >
++            <CheckIcon className="mr-1 size-4" />
++            Send this answer
++          </Button>
++        </div>
++      )}
+     </div>
+   );
+ }
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index dc74b12bbf713ac4db06c35d0dfb301d0d18fb7e..8fd36728e8ce0a813a791b5a89a9d899fa4362e6 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -792,7 +792,13 @@ describe("ApprovalCard — multi-choice options", () => {
+ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", () => {
+   beforeEach(() => {
+     useChatStore.setState({ conversationId: "conv_abc", blocks: [] });
++    // A one-question pop-up ignores taps for 500 ms after it mounts (the mis-tap guard).
++    vi.useFakeTimers();
+   });
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++  const armed = () => act(() => void vi.advanceTimersByTime(600));
+ 
+   const sampleSinglePreview =
+     'AskUserQuestion({"questions": [{"question": "Which framework?", ' +
+@@ -825,10 +831,11 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+     expect(screen.getByTestId("ask-user-question-form")).toBeDefined();
+     expect(screen.getByText("Which framework?")).toBeDefined();
+     expect(screen.getByText("Framework")).toBeDefined();
+-    // 2 option radios + 1 custom-row radio (free-form).
+-    const radios = screen.getAllByRole("radio");
+-    expect(radios).toHaveLength(3);
+-    expect(radios[0]!.getAttribute("type")).toBe("radio");
++    // One question, one choice each, no details: the options are one-tap buttons, and only the
++    // custom row (free-form) keeps a radio.
++    expect(screen.getAllByRole("radio")).toHaveLength(1);
++    expect(screen.getByRole("button", { name: "React" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Vue" })).toBeDefined();
+   });
+ 
+   it("lets a long unbroken URL in the question wrap instead of overflowing", () => {
+@@ -896,10 +903,14 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+       />,
+     );
+ 
++    // Submit shows only for the typed answer; a choice tap sends at once.
++    expect(screen.queryByRole("button", { name: /submit/i })).toBeNull();
++    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
+     const submit = screen.getByRole("button", { name: /submit/i });
+     expect(submit.hasAttribute("disabled")).toBe(true);
+-
+-    fireEvent.click(screen.getByLabelText("React"));
++    fireEvent.change(screen.getByTestId("ask-user-question-custom-input"), {
++      target: { value: "Solid" },
++    });
+     expect(submit.hasAttribute("disabled")).toBe(false);
+   });
+ 
+@@ -928,8 +939,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+       />,
+     );
+ 
+-    fireEvent.click(screen.getByLabelText("Vue"));
+-    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
++    armed();
++    fireEvent.click(screen.getByRole("button", { name: "Vue" }));
+ 
+     expect(submitSpy).toHaveBeenCalledWith(
+       "elic_submit",
+@@ -975,8 +986,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+       />,
+     );
+ 
+-    fireEvent.click(screen.getByLabelText("React"));
+-    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
++    armed();
++    fireEvent.click(screen.getByRole("button", { name: "React" }));
+ 
+     expect(submitSpy).toHaveBeenCalledWith(
+       "elic_codex_id",
+@@ -1144,8 +1155,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+ 
+     expect(screen.getByTestId("ask-user-question-form")).toBeDefined();
+     expect(screen.getByText("Which database?")).toBeDefined();
+-    expect(screen.getByLabelText("Postgres")).toBeDefined();
+-    expect(screen.getByLabelText("MySQL")).toBeDefined();
++    expect(screen.getByRole("button", { name: "Postgres" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "MySQL" })).toBeDefined();
+   });
+ 
+   it("renders one question at a time and navigates between them via Prev/Next", () => {
+@@ -1259,7 +1270,7 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)",
+       />,
+     );
+ 
+-    fireEvent.click(screen.getByLabelText("React"));
++    // A choice tap would send at once, so the typed answer is the one that goes.
+     fireEvent.change(screen.getByTestId("ask-user-question-custom-input"), {
+       target: { value: "Solid" },
+     });
+diff --git a/web/src/components/blocks/AskUserQuestionForm.stories.tsx b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+index a02e6f7dbb0f0bc1e34f17a76b9ccec917882bfb..d26fa952a8bc6b01e8a41bc7c6cca18d2de20a98 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.stories.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+@@ -1,5 +1,5 @@
+ import type { Meta, StoryObj } from "@storybook/react-vite";
+-import { userEvent } from "storybook/test";
++import { fn, userEvent } from "storybook/test";
+ import { StoryQueryRouter } from "@/storybook/StoryProviders";
+ import { AskUserQuestionForm } from "./AskUserQuestionForm";
+ 
+@@ -295,3 +295,59 @@ export const ShortReadingNotFolded: Story = {
+   ...OneLineReadingTwoOptions,
+   decorators: inChatFrame,
+ };
++
++const ONE_TAP_QUESTION = "How should the failing import be fixed?";
++
++/** One question, no choice has details: a tap on a choice sends at once. */
++export const OneTapNoDetails: Story = {
++  args: {
++    onSubmit: fn(),
++    questions: [
++      {
++        id: "fix",
++        question: ONE_TAP_QUESTION,
++        header: "Fix",
++        multiSelect: false,
++        options: [
++          { label: "Rename the column (Recommended)", description: "Rename region to area." },
++          { label: "Skip the sheet", description: "Drop the second sheet from the load." },
++          { label: "Stop the load", description: "Leave last night's data in place." },
++        ],
++      },
++    ],
++  },
++};
++
++/** One question, a choice has details: the first tap picks, "Send this answer" sends. */
++export const OneTapWithDetails: Story = {
++  args: {
++    onSubmit: fn(),
++    questions: [
++      {
++        id: "fix",
++        question: ONE_TAP_QUESTION,
++        header: "Fix",
++        multiSelect: false,
++        options: [
++          {
++            label: "Rename the column (Recommended)",
++            description:
++              "Rename region to area in the loader and its tests.\n\n- **load_sales.py**: read `area` instead of `region`\n- **test_load_sales.py**: one fixture column renamed\n- Can be undone with one revert",
++          },
++          { label: "Skip the sheet", description: "Drop the second sheet from the load." },
++          { label: "Stop the load", description: "Leave last night's data in place." },
++        ],
++      },
++    ],
++  },
++};
++
++/** The typed answer keeps Submit. */
++export const OneTapOther: Story = {
++  ...OneTapNoDetails,
++  play: async ({ canvasElement }) => {
++    await userEvent.click(
++      requiredElement(canvasElement, '[data-testid="ask-user-question-custom-toggle"]'),
++    );
++  },
++};
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index fb2cf0bae684771c560bf83698b6d36992cec9cb..1506ddb788b32147d481a835024c35d9f676b2c1 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -1,5 +1,5 @@
+ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+ import { AskUserQuestionForm } from "./AskUserQuestionForm";
+ 
+@@ -285,3 +285,157 @@ describe("AskUserQuestionForm details inside choices", () => {
+     expect(screen.queryByRole("button", { name: /^Details/ })).toBeNull();
+   });
+ });
++
++describe("AskUserQuestionForm one tap", () => {
++  const ONE: ClaudeQuestion[] = [
++    {
++      id: "fix",
++      question: "How should it be fixed?",
++      multiSelect: false,
++      options: [
++        { label: "Rename (Recommended)", description: "Rename the column." },
++        { label: "Skip" },
++      ],
++    },
++  ];
++  const DETAILED: ClaudeQuestion[] = [
++    {
++      id: "fix",
++      question: "How should it be fixed?",
++      multiSelect: false,
++      options: [
++        { label: "Rename", description: "Rename the column.\n\n- one\n- two" },
++        { label: "Skip", description: "Skip the sheet." },
++      ],
++    },
++  ];
++  let resize: (height: number) => void = () => undefined;
++  beforeEach(() => {
++    vi.useFakeTimers();
++    vi.stubGlobal(
++      "ResizeObserver",
++      class {
++        constructor(cb: ResizeObserverCallback) {
++          resize = (height) =>
++            cb([{ contentRect: { height } } as ResizeObserverEntry], this as ResizeObserver);
++        }
++        observe() {}
++        disconnect() {}
++        unobserve() {}
++      },
++    );
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++    vi.unstubAllGlobals();
++  });
++  const armed = () => act(() => void vi.advanceTimersByTime(600));
++
++  it("mode A: tiles are buttons, one tap sends once with {key: label}, a second does nothing", () => {
++    const onSubmit = draw(ONE);
++    armed();
++    expect(screen.queryAllByRole("radio")).toHaveLength(1); // only the Other row
++    const tile = screen.getByRole("button", { name: /Rename/ });
++    fireEvent.click(tile);
++    fireEvent.click(tile);
++    fireEvent.click(screen.getByRole("button", { name: /Skip/ }));
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Rename (Recommended)" });
++    expect(tile.getAttribute("aria-disabled")).toBe("true");
++    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Skip/ }).disabled).toBe(true);
++    expect(screen.getByRole<HTMLButtonElement>("button", { name: /cancel/i }).disabled).toBe(true);
++    expect(screen.getByRole("status").textContent).toContain("Answer sent: Rename (Recommended)");
++  });
++
++  it("mode A: arrow keys do not send, and the summary describes the button", () => {
++    const onSubmit = draw(ONE);
++    armed();
++    const tile = screen.getByRole("button", { name: /Rename/ });
++    fireEvent.keyDown(tile, { key: "ArrowDown" });
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(tile.getAttribute("aria-describedby")).not.toBeNull();
++  });
++
++  it("mode A: a tap in the first 500 ms is dropped, one after is sent", () => {
++    const onSubmit = draw(ONE);
++    act(() => void vi.advanceTimersByTime(100));
++    fireEvent.click(screen.getByRole("button", { name: /Rename/ }));
++    expect(onSubmit).not.toHaveBeenCalled();
++    act(() => void vi.advanceTimersByTime(500));
++    fireEvent.click(screen.getByRole("button", { name: /Rename/ }));
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++  });
++
++  it("mode A: a tap within 300 ms of a height change is dropped", () => {
++    const onSubmit = draw(ONE);
++    armed();
++    act(() => resize(100));
++    act(() => resize(160));
++    act(() => void vi.advanceTimersByTime(200));
++    fireEvent.click(screen.getByRole("button", { name: /Skip/ }));
++    expect(onSubmit).not.toHaveBeenCalled();
++    act(() => void vi.advanceTimersByTime(150));
++    fireEvent.click(screen.getByRole("button", { name: /Skip/ }));
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Skip" });
++  });
++
++  it("mode A: Other shows the text box and Submit, and Submit is hidden until then; Prev is hidden", () => {
++    const onSubmit = draw(ONE);
++    armed();
++    expect(screen.queryByTestId("ask-user-question-submit")).toBeNull();
++    expect(screen.queryByTestId("ask-user-question-prev")).toBeNull();
++    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
++    fireEvent.change(screen.getByTestId("ask-user-question-custom-input"), {
++      target: { value: "Something else" },
++    });
++    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Something else" });
++  });
++
++  it("mode B: the first tap picks and opens details without sending; Send is in the picked tile only", () => {
++    const onSubmit = draw(DETAILED);
++    armed();
++    expect(screen.queryByTestId("ask-user-question-send")).toBeNull();
++    fireEvent.click(screen.getByRole("radio", { name: /Rename/ }));
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(screen.getAllByTestId("ask-user-question-option-details")).toHaveLength(1);
++    const sends = screen.getAllByTestId("ask-user-question-send");
++    expect(sends).toHaveLength(1);
++    expect(screen.getByRole("radio", { name: /Rename/ }).closest("[data-recommended]")).toBe(
++      sends[0]!.closest("[data-recommended]"),
++    );
++    fireEvent.click(sends[0]!);
++    fireEvent.click(sends[0]!);
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Rename" });
++  });
++
++  it("mode B: a tap before the guard opens is dropped; pressing Details neither picks nor shows Send", () => {
++    const onSubmit = draw(DETAILED);
++    fireEvent.click(screen.getByRole("button", { name: "Details for Rename" }));
++    expect(screen.queryByTestId("ask-user-question-send")).toBeNull();
++    fireEvent.click(screen.getByRole("radio", { name: /Skip/ }));
++    fireEvent.click(screen.getByTestId("ask-user-question-send"));
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(screen.queryByTestId("ask-user-question-prev")).toBeNull();
++  });
++
++  it("keeps radios, checkboxes, Submit and Prev for several questions and for multi-select", () => {
++    draw();
++    const types = () =>
++      Array.from(
++        screen.getByTestId("ask-user-question-section").querySelectorAll("input"),
++        (el) => el.type,
++      );
++    expect(types()).toEqual(["radio", "radio", "radio"]);
++    expect(screen.getByTestId("ask-user-question-prev")).toBeDefined();
++    fireEvent.click(screen.getByTestId("ask-user-question-next"));
++    expect(types()).toEqual(["checkbox", "checkbox", "checkbox"]);
++    expect(screen.getByTestId("ask-user-question-submit")).toBeDefined();
++    cleanup();
++    draw([{ question: "Which?", multiSelect: true, options: [{ label: "A" }, { label: "B" }] }]);
++    expect(types()).toEqual(["checkbox", "checkbox", "checkbox"]);
++    expect(screen.getByTestId("ask-user-question-submit")).toBeDefined();
++    expect(screen.queryByTestId("ask-user-question-send")).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 786c9a30eba24f40e3ab829e6de9ebc053738148..5faeb9d264ddec2d65714fbd86c7ed3cff25fecc 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -32,10 +32,12 @@
+ // passed to ``onSubmit``.
+ 
+ import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+-import { type ChangeEvent, useState } from "react";
++import { type ChangeEvent, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+ import { aeSplitDescription, aeSplitReading } from "@/lib/aeReadFirst";
++import { useAeArmed } from "@/hooks/useAeArmed";
++import { AeActionTile } from "./AeActionTile";
+ import { AeOptionTile, aeTileGridClass } from "./AeOptionTile";
+ import { AeReadFirst } from "./AeReadFirst";
+ 
+@@ -97,6 +99,12 @@ export function AskUserQuestionForm({
+ }: AskUserQuestionFormProps) {
+   // Currently-visible question (carousel index).
+   const [currentIndex, setCurrentIndex] = useState(0);
++  // One tap (2026-12-02): the form root, the mis-tap guard and the label already sent. The guard
++  // resets when the form remounts, which is what a failed send does (the card goes back to pending).
++  const rootRef = useRef<HTMLDivElement>(null);
++  const isArmed = useAeArmed(rootRef);
++  const sentRef = useRef(false);
++  const [sentLabel, setSentLabel] = useState<string | null>(null);
+ 
+   // Per-question option selection. Single-select stores a string;
+   // multi-select stores a deduped array.
+@@ -188,6 +196,7 @@ export function AskUserQuestionForm({
+   });
+ 
+   const handleSubmit = () => {
++    if (sentRef.current) return;
+     const finalAnswers: AskUserQuestionAnswers = {};
+     for (const q of questions) {
+       const key = questionKey(q);
+@@ -203,6 +212,15 @@ export function AskUserQuestionForm({
+     onSubmit(finalAnswers);
+   };
+ 
++  // A single-select, single-question tap or Send: the same answer map Submit builds, sent once.
++  const sendOne = (label: string) => {
++    if (sentRef.current || !isArmed()) return;
++    const key = questionKey(questions[0]!);
++    sentRef.current = true;
++    setSentLabel(label);
++    onSubmit({ [key]: label });
++  };
++
+   const current = questions[currentIndex];
+   if (!current) return null;
+   const currentKey = questionKey(current);
+@@ -231,6 +249,11 @@ export function AskUserQuestionForm({
+ 
+   const split = current.options.map((opt) => aeSplitDescription(opt.description ?? ""));
+   const hasDetails = split.some((part) => part.details);
++  const oneQuestion = questions.length === 1 && !current.multiSelect;
++  // Mode A: no choice has details, so a tap sends. Mode B: a picked tile carries a Send button.
++  // A choice with a preview needs a pick too: the preview shows under the tiles once it is picked.
++  const tapSends = oneQuestion && !hasDetails && !current.options.some((opt) => opt.preview);
++  const sent = sentLabel !== null;
+ 
+   const customRowId = `${currentKey}__custom`;
+   const customRowChecked = customSelected[currentKey] ?? false;
+@@ -241,6 +264,7 @@ export function AskUserQuestionForm({
+       size="sm"
+       variant="outline"
+       onClick={onReject}
++      disabled={sent}
+       className={onExplainMore ? undefined : "ml-auto"}
+       componentId="question.cancel"
+     >
+@@ -251,6 +275,7 @@ export function AskUserQuestionForm({
+ 
+   return (
+     <div
++      ref={rootRef}
+       className="@container/askq flex min-w-0 flex-col gap-2 text-foreground"
+       data-testid="ask-user-question-form"
+     >
+@@ -294,6 +319,20 @@ export function AskUserQuestionForm({
+                   />
+                 );
+               }
++              if (tapSends) {
++                return (
++                  <AeActionTile
++                    key={opt.label}
++                    label={opt.label}
++                    description={summary}
++                    index={at + 1}
++                    pressed={sentLabel === opt.label}
++                    disabled={sent && sentLabel !== opt.label}
++                    onClick={() => sendOne(opt.label)}
++                    componentId="question.choice"
++                  />
++                );
++              }
+               return (
+                 <AeOptionTile
+                   key={opt.label}
+@@ -306,6 +345,7 @@ export function AskUserQuestionForm({
+                   description={summary}
+                   details={details}
+                   openOnPick
++                  onSend={oneQuestion ? () => sendOne(opt.label) : undefined}
+                 />
+               );
+             })}
+@@ -359,18 +399,25 @@ export function AskUserQuestionForm({
+         )}
+       </fieldset>
+ 
++      {sent && (
++        <p role="status" aria-live="polite" className="sr-only">
++          Answer sent: {sentLabel}
++        </p>
++      )}
+       <div className="flex flex-wrap items-center gap-2">
+-        <Button
+-          size="sm"
+-          variant="outline"
+-          onClick={() => setCurrentIndex((i) => i - 1)}
+-          disabled={isFirst}
+-          data-testid="ask-user-question-prev"
+-          componentId="question.prev"
+-        >
+-          <ChevronLeftIcon className="mr-1 size-3.5" />
+-          Prev
+-        </Button>
++        {!oneQuestion && (
++          <Button
++            size="sm"
++            variant="outline"
++            onClick={() => setCurrentIndex((i) => i - 1)}
++            disabled={isFirst}
++            data-testid="ask-user-question-prev"
++            componentId="question.prev"
++          >
++            <ChevronLeftIcon className="mr-1 size-3.5" />
++            Prev
++          </Button>
++        )}
+         {!isLast && (
+           <Button
+             size="sm"
+@@ -384,7 +431,7 @@ export function AskUserQuestionForm({
+             <ChevronRightIcon className="ml-1 size-3.5" />
+           </Button>
+         )}
+-        {isLast && (
++        {isLast && (!oneQuestion || customRowChecked) && (
+           <Button
+             size="sm"
+             onClick={handleSubmit}
+@@ -404,6 +451,7 @@ export function AskUserQuestionForm({
+               size="sm"
+               variant="ghost"
+               onClick={onExplainMore}
++              disabled={sent}
+               data-testid="ask-user-question-explain-more"
+               componentId="question.explain_more"
+             >
+diff --git a/web/src/hooks/useAeArmed.test.tsx b/web/src/hooks/useAeArmed.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..21908f3e874da54705b64f52f7f2c71341861bce
+--- /dev/null
++++ b/web/src/hooks/useAeArmed.test.tsx
+@@ -0,0 +1,64 @@
++import { act, cleanup, render } from "@testing-library/react";
++import { useRef } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { useAeArmed } from "./useAeArmed";
++
++let report: (height: number) => void;
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.stubGlobal(
++    "ResizeObserver",
++    class {
++      constructor(cb: ResizeObserverCallback) {
++        report = (height) =>
++          cb([{ contentRect: { height } } as ResizeObserverEntry], this as ResizeObserver);
++      }
++      observe() {}
++      disconnect() {}
++      unobserve() {}
++    },
++  );
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++});
++
++function setup() {
++  const out = { armed: () => false };
++  function Probe() {
++    const ref = useRef<HTMLDivElement>(null);
++    out.armed = useAeArmed(ref);
++    return <div ref={ref} />;
++  }
++  render(<Probe />);
++  return out;
++}
++
++describe("useAeArmed", () => {
++  it("is not armed for 500 ms after mount", () => {
++    const probe = setup();
++    expect(probe.armed()).toBe(false);
++    act(() => void vi.advanceTimersByTime(499));
++    expect(probe.armed()).toBe(false);
++    act(() => void vi.advanceTimersByTime(1));
++    expect(probe.armed()).toBe(true);
++  });
++
++  it("is not armed for 300 ms after the root changes height, but not for the first report", () => {
++    const probe = setup();
++    act(() => void vi.advanceTimersByTime(600));
++    act(() => report(100));
++    expect(probe.armed()).toBe(true);
++    act(() => report(100));
++    expect(probe.armed()).toBe(true);
++    act(() => report(180));
++    expect(probe.armed()).toBe(false);
++    act(() => void vi.advanceTimersByTime(299));
++    expect(probe.armed()).toBe(false);
++    act(() => void vi.advanceTimersByTime(1));
++    expect(probe.armed()).toBe(true);
++  });
++});
+diff --git a/web/src/hooks/useAeArmed.ts b/web/src/hooks/useAeArmed.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..04a7eedbefc5e39109330ddd26cd55dc9089622f
+--- /dev/null
++++ b/web/src/hooks/useAeArmed.ts
+@@ -0,0 +1,30 @@
++// A mis-tap guard for the question pop-up (omnigent-ae, 2026-12-02). A tap aimed at something that
++// has just moved must not send an answer, so the card counts as not armed for 500 ms after it
++// mounts and for 300 ms after its root changes height. Returns a function that reads the answer
++// at press time, so a press needs no re-render.
++
++import { type RefObject, useCallback, useEffect, useRef } from "react";
++
++export const ARM_AFTER_MOUNT_MS = 500;
++export const ARM_AFTER_RESIZE_MS = 300;
++
++export function useAeArmed(root: RefObject<HTMLElement | null>): () => boolean {
++  const armedAt = useRef(Date.now() + ARM_AFTER_MOUNT_MS);
++  useEffect(() => {
++    const el = root.current;
++    if (!el || typeof ResizeObserver === "undefined") return;
++    let last: number | null = null;
++    const observer = new ResizeObserver((entries) => {
++      const height = entries[entries.length - 1]?.contentRect.height;
++      if (height === undefined) return;
++      // The first report only sets the baseline; the mount window already covers it.
++      if (last !== null && height !== last) {
++        armedAt.current = Math.max(armedAt.current, Date.now() + ARM_AFTER_RESIZE_MS);
++      }
++      last = height;
++    });
++    observer.observe(el);
++    return () => observer.disconnect();
++  }, [root]);
++  return useCallback(() => Date.now() >= armedAt.current, []);
++}

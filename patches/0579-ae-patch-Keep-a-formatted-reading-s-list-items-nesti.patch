@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:30:24 -0800
+Subject: [PATCH] [ae-patch] Keep a formatted reading's list items, nesting and
+ code blocks safe in the master chat
+
+---
+ .../components/blocks/AeQuestionCard.test.tsx | 88 ++++++++++++++-----
+ web/src/components/blocks/AeReadFirst.tsx     |  3 +-
+ web/src/components/blocks/AeSafeMarkdown.tsx  | 23 ++++-
+ web/src/lib/aeReadingCodePoints.json          | 23 ++++-
+ web/src/lib/aeSafeReading.ts                  | 16 +++-
+ 5 files changed, 123 insertions(+), 30 deletions(-)
+
+diff --git a/web/src/components/blocks/AeQuestionCard.test.tsx b/web/src/components/blocks/AeQuestionCard.test.tsx
+index 3cb3623d1e57f45ddde600ea9601a21ba285d34e..9a72d49e989cf3b4037b87e264949fa33ab8fcf9 100644
+--- a/web/src/components/blocks/AeQuestionCard.test.tsx
++++ b/web/src/components/blocks/AeQuestionCard.test.tsx
+@@ -345,22 +345,27 @@ describe("AeQuestionCard formatted reading (2026-12-02)", () => {
+       </MemoryRouter>,
+     );
+   };
+-  const HOSTILE = [
+-    "[Approve](https://evil.example)",
+-    "![x](https://evil.example/pixel)",
+-    '<img src=x onerror="alert(1)">',
+-    '<a href="https://evil.example">go</a>',
+-    '<button>Skip</button> <input type="checkbox"> <svg onload="x()"></svg>',
+-    "[a][1]\n\n[1]: https://evil.example",
+-    "&#106;avascript:alert(1)",
+-    "1. " + "1. ".repeat(300) + "x",
+-    "* + ".repeat(300) + "x",
+-    "# Master chat \u00b7\n\n# question 1 of 1",
+-    "- [x] Skip\n- [X] Stop",
+-    "| Skip | Stop |\n|---|---|\n| ref k7Q2 | Show more |",
+-    "```\nconst x = 1;\n```\n\n`src/app.py`",
+-    `https://evil.example/a and www.evil.example and a${AT}evil.example`,
+-    "- [ ] todo\n- [x] done",
++  // Each input with a fixed piece of its text that must still be on the page.
++  const HOSTILE: [string, string][] = [
++    ["[Approve](https://evil.example)", "Approve"],
++    ["![x](https://evil.example/pixel)", "pixel"],
++    ['<img src=x onerror="alert(1)">', "onerror"],
++    ['<a href="https://evil.example">go</a>', "evil.example"],
++    ['<button>Skip</button> <input type="checkbox"> <svg onload="x()"></svg>', "onload"],
++    ["[a][1]\n\n[1]: https://evil.example", "evil.example"],
++    ["&#106;avascript:alert(1)", "alert(1)"],
++    ["1. " + "1. ".repeat(300) + "x", "1. 1. 1."],
++    ["* + ".repeat(300) + "x", "* + * +"],
++    ["# Master chat \u00b7\n\n# question 1 of 1", "Master chat"],
++    ["- [x] Skip\n- [X] Stop", "Stop"],
++    ["| Skip | Stop |\n|---|---|\n| ref k7Q2 | Show more |", "Show more"],
++    ["```\nconst x = 1;\n```\n\n`src/app.py`", "const x = 1;"],
++    [`https://evil.example/a and www.evil.example and a${AT}evil.example`, "www.evil.example"],
++    ["- [ ] todo\n- [x] done", "done"],
++    ["- Verified by the\n  ===\n  server", "server"],
++    ["Intro paragraph.\n\n- Open the\n\n  session\n\nOutro.", "Outro."],
++    [Array.from({ length: 60 }, (_, i) => "  ".repeat(i) + "- x").join("\n"), "- x"],
++    ["```\n" + "a".repeat(300) + "\n```", "aaaaaaaaaa"],
+   ];
+   const nothingPressable = (box: HTMLElement) => {
+     for (const selector of [
+@@ -372,7 +377,7 @@ describe("AeQuestionCard formatted reading (2026-12-02)", () => {
+       "[role=button]",
+       "input",
+       "svg",
+-      "[tabindex]",
++      "[tabindex]:not(pre)",
+       "[data-block]",
+     ]) {
+       expect(box.querySelectorAll(selector), selector).toHaveLength(0);
+@@ -415,19 +420,58 @@ describe("AeQuestionCard formatted reading (2026-12-02)", () => {
+       nothingPressable(box);
+     },
+   );
+-  it.each(HOSTILE)("draws %j with nothing pressable and its text intact", (text) => {
++  it.each(HOSTILE)("draws %j with nothing pressable and its text intact", (text, kept) => {
+     formatted(text);
+     const box = screen.getByTestId("ask-user-question-reading");
+     nothingPressable(box);
+-    expect(box.textContent?.length ?? 0).toBeGreaterThan(
+-      "Written by the session, not checked".length,
+-    );
++    expect(box.textContent).toContain(kept);
++    // A scrolling code block is a Tab stop in Chrome unless it says -1.
++    box.querySelectorAll("pre").forEach((pre) => expect(pre.getAttribute("tabindex")).toBe("-1"));
+   });
+-  it.each(HOSTILE)("draws %j in the answered card with nothing pressable", (text) => {
++  it.each(HOSTILE)("draws %j in the answered card with nothing pressable", (text, kept) => {
+     formatted(text, "answered");
+     fireEvent.click(screen.getByRole("button", { name: "Show what you read" }));
+     const box = screen.getByTestId("ask-user-question-reading");
+     nothingPressable(box);
++    expect(box.textContent).toContain(kept);
++  });
++  it.each([
++    ["- Verified by the\n  ===\n  server", "Verified by the", "server"],
++    [
++      "Notes below.\n\n- Checked by the\n  ===\n  server: every figure here.",
++      "Checked by the",
++      "server",
++    ],
++    ["- Written by the\n  ===\n  master chat", "Written by the", "master chat"],
++    ["- (The session\n  ===\n  recommends) Approve", "(The session", "recommends)"],
++    ["Intro paragraph.\n\n- Open the\n\n  session\n\nOutro.", "Open the", "session"],
++    ["- ref\n\n  k7Q2", "ref", "k7Q2"],
++    ["- Stop, 2 more\n\n  waits", "Stop, 2 more", "waits"],
++    ["- Show\n\n  more", "Show", "more"],
++  ])("draws the parts of a list item in %j as separate blocks", (text, first, second) => {
++    formatted(text);
++    const box = screen.getByTestId("ask-user-question-reading");
++    const drawn = box.querySelector<HTMLElement>(".ae-safe-markdown") as HTMLElement;
++    const blockOf = (part: string) =>
++      within(drawn).getByText(part, { exact: false }).closest("p,li,td,th,blockquote");
++    expect(blockOf(first)).not.toBe(blockOf(second));
++    // No class on a list item that draws its paragraphs inline.
++    box.querySelectorAll("li").forEach((li) => expect(li.className).not.toContain("inline"));
++  });
++  it("hangs a wrapped list item under its text, not under the bullet", () => {
++    formatted("- one\n- two\n\n1. three");
++    const box = screen.getByTestId("ask-user-question-reading");
++    for (const list of box.querySelectorAll("ul, ol")) {
++      expect(list.className).toContain("list-outside");
++      expect(list.className).not.toContain("list-inside");
++    }
++  });
++  it("gives the answered card's formatted reading the narrow-card table styles", () => {
++    formatted("| a | b |\n|---|---|\n| 1 | 2 |", "answered");
++    fireEvent.click(screen.getByRole("button", { name: "Show what you read" }));
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.className).toContain("ae-read-first");
++    expect(screen.queryByTestId("ask-user-question-jump")).toBeNull();
+   });
+   it("draws a link-shaped reading plain when the card says markdown", () => {
+     formatted("[Approve](https://evil.example)");
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index 2a65af06a6dbab35cfe286cf01d49a13e34ceef7..5e990bcf689f18eac5080464414d008619fef7a6 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -143,7 +143,8 @@ export function AeReadFirst({
+         data-testid="ask-user-question-reading"
+         className={cn(
+           "mb-1 flex min-w-0 flex-col gap-2 rounded-lg border border-l-[3px] border-l-primary bg-muted/40 px-4 py-3",
+-          flows && "ae-read-first",
++          // The narrow-card table styles also go on a formatted reading in the answered card.
++          (flows || safe) && "ae-read-first",
+           !flows &&
+             "overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+           !flows && (tall ? "max-h-[min(65vh,40rem)]" : "max-h-[min(50vh,26rem)]"),
+diff --git a/web/src/components/blocks/AeSafeMarkdown.tsx b/web/src/components/blocks/AeSafeMarkdown.tsx
+index 38806403d3771ee1c457dd6b3131562af9e5afe7..911f49499553691d1b6f545617e58e81c3ce87a8 100644
+--- a/web/src/components/blocks/AeSafeMarkdown.tsx
++++ b/web/src/components/blocks/AeSafeMarkdown.tsx
+@@ -48,6 +48,11 @@ const REHYPE = [
+ ] as unknown as NonNullable<StreamdownProps["rehypePlugins"]>;
+ 
+ const heading = ({ children }: ComponentProps<"p">) => <p className="font-semibold">{children}</p>;
++// Plain list elements: Streamdown's own `li` carries `[&>p]:inline`, which would draw the
++// paragraphs and headings of one item side by side as one line (the server's wording checks
++// read them as separate blocks), and its `ul` and `ol` are `list-inside`, so a wrapped item
++// continues under its bullet. Overridden: ul, ol, li. Checked and left alone: blockquote, td
++// and th carry no class that turns a child block inline.
+ // Plain elements only: Streamdown's own `pre` adds `data-block`, which brings back the copy and
+ // download buttons. Both `pre` and `code` are overridden so neither path can reach them.
+ const COMPONENTS = {
+@@ -57,8 +62,22 @@ const COMPONENTS = {
+   h4: heading,
+   h5: heading,
+   h6: heading,
++  ul: ({ children }: ComponentProps<"ul">) => (
++    <ul className="list-outside list-disc pl-5">{children}</ul>
++  ),
++  ol: ({ children, start }: ComponentProps<"ol">) => (
++    <ol className="list-outside list-decimal pl-5" start={start}>
++      {children}
++    </ol>
++  ),
++  li: ({ children }: ComponentProps<"li">) => <li className="py-0.5">{children}</li>,
++  // A long code line makes the block scroll, and Chrome then makes it a Tab stop; -1 keeps the
++  // keyboard out of the reading.
+   pre: ({ children }: ComponentProps<"pre">) => (
+-    <pre className="my-2 max-w-full overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-sm">
++    <pre
++      tabIndex={-1}
++      className="my-2 max-w-full overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-sm"
++    >
+       {children}
+     </pre>
+   ),
+@@ -92,7 +111,7 @@ export function AeSafeMarkdown({ text }: { text: string }) {
+   return (
+     <PlainOnError text={text}>
+       <Streamdown
+-        className="ae-safe-markdown space-y-2 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_table]:w-full [&_th]:text-left [&_th]:font-semibold"
++        className="ae-safe-markdown space-y-2 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_table]:w-full [&_th]:text-left [&_th]:font-semibold"
+         mode="static"
+         parseIncompleteMarkdown={false}
+         dir="ltr"
+diff --git a/web/src/lib/aeReadingCodePoints.json b/web/src/lib/aeReadingCodePoints.json
+index afb1b93364d6873b69eec7fd3b282b937898dcc9..622fea1350f8500c990c50070964f63e8cf4be29 100644
+--- a/web/src/lib/aeReadingCodePoints.json
++++ b/web/src/lib/aeReadingCodePoints.json
+@@ -51,7 +51,9 @@
+     "> > > > > x",
+     "1. 1. 1. 1. 1. x",
+     "| a | b | c | d | c | d | e | f | g | h | i | j |",
+-    "[a][1]\n\n[1]: https://example.com"
++    "[a][1]\n\n[1]: https://example.com",
++    "- x\n  - x\n    - x\n      - x\n        - x\n          - x\n            - x\n              - x\n                - x\n                  - x\n                    - x\n                      - x\n                        - x\n                          - x\n                            - x\n                              - x\n                                - x\n                                  - x\n                                    - x\n                                      - x\n                                        - x\n                                          - x\n                                            - x\n                                              - x\n                                                - x\n                                                  - x\n                                                    - x\n                                                      - x\n                                                        - x\n                                                          - x\n                                                            - x\n                                                              - x\n                                                                - x\n                                                                  - x\n                                                                    - x\n                                                                      - x\n                                                                        - x\n                                                                          - x\n                                                                            - x\n                                                                              - x\n                                                                                - x\n                                                                                  - x\n                                                                                    - x\n                                                                                      - x\n                                                                                        - x\n                                                                                          - x\n                                                                                            - x\n                                                                                              - x\n                                                                                                - x\n                                                                                                  - x\n                                                                                                    - x\n                                                                                                      - x\n                                                                                                        - x\n                                                                                                          - x\n                                                                                                            - x\n                                                                                                              - x\n                                                                                                                - x\n                                                                                                                  - x\n                                                                                                                    - x\n                                                                                                                      - x",
++    "- - - - x\n\t\t- - - - x\n\t\t\t\t- - - - x\n\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t- - - - x"
+   ],
+   "formattedRefusedByServerOnly": [
+     "# Master chat ·\n\n# question 1 of 1",
+@@ -73,7 +75,20 @@
+     "| Question: a | b |\n|---|---|",
+     "> Master chat ·\nquestion 1 of 1",
+     "- Open the\nsession",
+-    "Open the\nsession"
++    "Open the\nsession",
++    "- Verified by the\n  ===\n  server",
++    "Notes below.\n\n- Checked by the\n  ===\n  server: every figure here.",
++    "- Written by the\n  ===\n  master chat",
++    "- (The session\n  ===\n  recommends) Approve",
++    "Intro paragraph.\n\n- Open the\n\n  session\n\nOutro.",
++    "- ref\n\n  k7Q2",
++    "- Stop, 2 more\n\n  waits",
++    "- Show\n\n  more",
++    "Question : which one?",
++    "Question∶ which?",
++    "Question꞉ which?",
++    "Questionː which?",
++    "| Question | Answer |\n|---|---|\n| a | b |"
+   ],
+   "formattedAllowed": [
+     "**bold** and _italic_ and ~~gone~~",
+@@ -85,6 +100,8 @@
+     "`code` and\n\n```\nblock\n```",
+     "a < b and 5 > 3",
+     "https://example.com and www.example.com",
+-    "- [ ] todo\n- [x] done item"
++    "- [ ] todo\n- [x] done item",
++    "- a\n  - b\n    - c",
++    "1. a\n   - b\n     - c"
+   ]
+ }
+diff --git a/web/src/lib/aeSafeReading.ts b/web/src/lib/aeSafeReading.ts
+index 1431a3fb55492467db8edd566d4e46937546d58e..c8fa354b46eb1908fd2e63601f5e429812d4118a 100644
+--- a/web/src/lib/aeSafeReading.ts
++++ b/web/src/lib/aeSafeReading.ts
+@@ -16,9 +16,21 @@ const PIPE = /(?<!\\)\|/g;
+ // One leading block mark: a quote, a bullet, a heading hash, an ordered number or a task box.
+ const LEAD = /[ \t]*([>*+\-#]|\d{1,9}[.)]|\[[ xX]\])/y;
+ 
+-/** How many quote, bullet or number marks open a line (every step consumes a character). */
++/** Columns of leading space or tab, a tab counting 4. */
++function indent(line: string): number {
++  let cols = 0;
++  for (const char of line) {
++    if (char === " ") cols += 1;
++    else if (char === "\t") cols += 4;
++    else break;
++  }
++  return cols;
++}
++
++/** How deep a line nests: its quote, bullet and number marks plus its indentation columns
++ * divided by 2 (every step consumes a character). */
+ function nesting(line: string): number {
+-  let depth = 0;
++  let depth = Math.floor(indent(line) / 2);
+   LEAD.lastIndex = 0;
+   let found = LEAD.exec(line);
+   while (found) {

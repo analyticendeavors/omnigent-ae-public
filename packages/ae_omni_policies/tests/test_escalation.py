@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -201,6 +202,64 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _World:
 
 async def _post(client: httpx.AsyncClient, sid: str, **body: Any) -> httpx.Response:
     return await client.post(f"/v1/ae/sessions/{sid}/model", json=body)
+
+
+async def test_another_agents_session_refuses_a_model_change(
+    client: httpx.AsyncClient, world: _World
+) -> None:
+    world.add("conv_o", "m-other", "high")
+    world.convs["conv_o"].labels["omnigent.wrapper"] = "opencode-native-ui"
+    response = await _post(client, "conv_o", effort="max", reason="stuck")
+    assert response.status_code == 422, response.text
+    assert "not supported for this session's agent" in response.text
+    assert not world.lines()
+
+
+def _sdk_agent(monkeypatch: pytest.MonkeyPatch, agent: Any) -> None:
+    """The store answers *agent* for any id; its bundle declares the Claude SDK."""
+    executor = SimpleNamespace(harness_kind="claude-sdk")
+    loaded = SimpleNamespace(spec=SimpleNamespace(executor=executor))
+    store = SimpleNamespace(get=lambda _i: agent)
+    monkeypatch.setattr(spawn_role, "get_agent_store", lambda: store)
+    monkeypatch.setattr(
+        spawn_role, "get_agent_cache", lambda: SimpleNamespace(load=lambda *_a, **_k: loaded)
+    )
+
+
+async def test_a_debby_session_takes_a_model_change(
+    client: httpx.AsyncClient, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sdk_agent(
+        monkeypatch,
+        SimpleNamespace(id="ag_debby", name="debby", bundle_location="b", operator_authored=True),
+    )
+    world.add("conv_d", SONNET, "medium")
+    world.convs["conv_d"].agent_id = "ag_debby"
+    response = await _post(client, "conv_d", model=OPUS, reason="r")
+    assert response.json()["status"] == "changed", response.text
+    assert world.patches
+
+
+@pytest.mark.parametrize("caller", [None, "conv_lead"])
+@pytest.mark.parametrize("change", [{"model": OPUS}, {"effort": "high"}, {"effort": "ultra"}])
+async def test_an_unknown_agent_refuses_every_change(
+    client: httpx.AsyncClient,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str | None,
+    change: dict[str, str],
+) -> None:
+    _sdk_agent(monkeypatch, None)  # a deleted agent
+    world.add("conv_lead", OPUS, "high")
+    world.add("conv_kid", SONNET, "medium", **{labels.ORCH: "conv_lead"})
+    world.convs["conv_kid"].agent_id = "ag_gone"
+    body = change | {"reason": "r"} | ({"caller": caller} if caller else {})
+    response = await _post(client, "conv_kid", **body)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "refused"
+    assert "could not be read" in response.json()["refusal"]
+    assert "Try again" in response.json()["refusal"]
+    assert not world.patches and not world.lines()
 
 
 async def test_the_browser_path_applies_and_is_logged_as_user(
@@ -884,6 +943,263 @@ async def test_review_report_checks_insights_for_the_leads_owner(
     assert answer.json()["status"] == "stored" and asked == ["the-owner"]
 
 
+@pytest.fixture
+def progress_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
+    from ae_omni_policies import progress
+
+    monkeypatch.setenv(progress.STATE_FILE_ENV, str(tmp_path / "progress.json"))
+    progress.reset_shared()
+    router_module._progress_facts.reset()
+    router_module._progress_sizes.reset()
+    gathered: list[Any] = []
+
+    def _gather(store: Any, session_id: str, *, since: float | None = None, **kw: Any) -> Any:
+        gathered.append((session_id, since))
+        return progress.Facts()
+
+    monkeypatch.setattr(progress, "gather_facts", _gather)
+    yield gathered
+    progress.reset_shared()
+    router_module._progress_facts.reset()
+    router_module._progress_sizes.reset()
+
+
+async def test_progress_routes_write_read_and_refuse(
+    client: httpx.AsyncClient,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    progress_rig: list[Any],
+) -> None:
+    world.add("conv_lead", OPUS, "high")
+    body = {
+        "asks": [{"id": "a1", "title": "Add the record"}],
+        "checkpoints": [
+            {
+                "id": "c1",
+                "ask": "a1",
+                "name": "Build",
+                "kind": "build",
+                "owner": "lead",
+                "state": "running",
+            }
+        ],
+    }
+    empty = await client.get("/v1/ae/sessions/conv_lead/progress")
+    assert empty.status_code == 200 and empty.json()["has_record"] is False
+    written = await client.post("/v1/ae/sessions/conv_lead/progress", json=body)
+    assert written.status_code == 200, written.text
+    view = written.json()
+    assert view["has_record"] is True and view["counts"]["running"] == 1
+    assert view["asks"][0]["checkpoints"][0]["started_at"] is not None
+    read = await client.get("/v1/ae/sessions/conv_lead/progress")
+    assert read.json()["asks"] == view["asks"]
+    # The POST dropped the cached facts, so the read after it gathered again.
+    assert [sid for sid, _ in progress_rig] == ["conv_lead"] * 3
+    missing = await client.post("/v1/ae/sessions/nope/progress", json=body)
+    assert missing.status_code == 404
+    assert (await client.get("/v1/ae/sessions/nope/progress")).status_code == 404
+    bad = await client.post("/v1/ae/sessions/conv_lead/progress", json=body | {"x": 1})
+    assert bad.status_code == 422
+    world.owned = set()
+    denied = await client.post("/v1/ae/sessions/conv_lead/progress", json=body)
+    assert denied.status_code == 403, denied.text
+    # Opening the session is not enough to read the view: only the owner may.
+    hidden = await client.get("/v1/ae/sessions/conv_lead/progress")
+    assert hidden.status_code == 404, hidden.text
+
+
+async def test_the_seen_route_stamps_per_user_owner_only_and_makes_no_record(
+    client: httpx.AsyncClient, world: _World, progress_rig: list[Any]
+) -> None:
+    world.add("conv_lead", OPUS, "high")
+    first = await client.post("/v1/ae/sessions/conv_lead/progress/seen")
+    assert first.status_code == 200, first.text
+    assert first.json()["since"] is None and first.json()["seen_at"] > 0
+    # No stub record from a stamp: the view is still the no-record one.
+    assert (await client.get("/v1/ae/sessions/conv_lead/progress")).json()["has_record"] is False
+    again = await client.post("/v1/ae/sessions/conv_lead/progress/seen")
+    assert again.json()["since"] == {
+        "from": first.json()["seen_at"],
+        "done": [],
+        "done_count": 0,
+        "asks_added": [],
+        "moved_min": 0,
+    }
+    assert (await client.post("/v1/ae/sessions/nope/progress/seen")).status_code == 404
+    world.owned = set()
+    hidden = await client.post("/v1/ae/sessions/conv_lead/progress/seen")
+    assert hidden.status_code == 404, hidden.text
+
+
+async def test_the_seen_route_gathers_fresh_facts_and_stamps_before_the_gather(
+    client: httpx.AsyncClient, world: _World, progress_rig: list[Any]
+) -> None:
+    world.add("conv_lead", OPUS, "high")
+    body = {
+        "asks": [{"id": "a1", "title": "T"}],
+        "checkpoints": [
+            {
+                "id": "c1",
+                "ask": "a1",
+                "name": "N",
+                "kind": "build",
+                "owner": "lead",
+                "state": "next",
+            }
+        ],
+    }
+    assert (await client.post("/v1/ae/sessions/conv_lead/progress", json=body)).status_code == 200
+    await client.get("/v1/ae/sessions/conv_lead/progress")
+    await client.get("/v1/ae/sessions/conv_lead/progress")  # held facts
+    before = len(progress_rig)
+    first = await client.post("/v1/ae/sessions/conv_lead/progress/seen")
+    assert len(progress_rig) == before + 1  # gathered again, not read from the hold
+    await client.get("/v1/ae/sessions/conv_lead/progress")
+    assert len(progress_rig) == before + 1  # the fresh facts refreshed the hold
+    second = await client.post("/v1/ae/sessions/conv_lead/progress/seen")
+    assert second.json()["since"]["from"] == first.json()["seen_at"]
+
+
+@pytest.mark.parametrize("first_writer", ["owner", "admin"])
+async def test_a_progress_record_keeps_the_sessions_owner_whoever_writes(
+    client: httpx.AsyncClient,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    progress_rig: list[Any],
+    first_writer: str,
+) -> None:
+    from ae_omni_policies import progress
+
+    world.add("conv_lead", OPUS, "high")
+    helpers = [progress.Helper(f"h{i}", f"Scan {i}", False, 100.0, 220.0) for i in range(5)]
+    monkeypatch.setattr(progress, "gather_facts", lambda *a, **k: progress.Facts(helpers=helpers))
+    monkeypatch.setattr(router_module._owner_identity, "owner", lambda sid: "a@x.test")
+    caller = {"who": "a@x.test" if first_writer == "owner" else "admin@x.test"}
+    monkeypatch.setattr(router_module, "_acl_user", lambda user: caller["who"])
+
+    async def allowed(user: str | None, session_id: str) -> bool:
+        return True  # the owner, or an admin
+
+    monkeypatch.setattr(router_module, "_may_write_session", allowed)
+    steps = [
+        {
+            "id": f"c{i}",
+            "ask": "a1",
+            "name": "Scan",
+            "kind": "check",
+            "owner": f"agent:Scan {i}",
+            "state": "done",
+        }
+        for i in range(5)
+    ]
+    body = {"asks": [{"id": "a1", "title": "T"}], "checkpoints": steps}
+    for who in (caller["who"], "admin@x.test"):
+        caller["who"] = who
+        written = await client.post("/v1/ae/sessions/conv_lead/progress", json=body)
+        assert written.status_code == 200, written.text
+    state = progress.shared_state()
+    assert progress.read_record(state, "conv_lead")["user"] == "a@x.test"
+    assert progress.learned_sizes(state, time.time(), "a@x.test") == {"check": 2, "p90:check": 2}
+    assert progress.learned_sizes(state, time.time(), "admin@x.test") == {}
+
+
+async def test_progress_post_samples_one_clock_and_drops_a_cache_refilled_mid_write(
+    client: httpx.AsyncClient,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    progress_rig: list[Any],
+) -> None:
+    from ae_omni_policies import progress
+
+    world.add("conv_lead", OPUS, "high")
+    stale = progress.Facts(todos=[{"content": "stale", "status": "pending"}])
+    recording = progress.gather_facts
+
+    def _gather(store: Any, session_id: str, *, since: float | None = None, **kw: Any) -> Any:
+        facts = recording(store, session_id, since=since, **kw)
+        if len(progress_rig) == 1:
+            # A GET racing the POST stores facts read against the old record.
+            router_module._progress_facts._entries[session_id] = (time.monotonic(), stale)
+        return facts
+
+    monkeypatch.setattr(progress, "gather_facts", _gather)
+    body = {"asks": [{"id": "a1", "title": "T"}], "checkpoints": []}
+    assert (await client.post("/v1/ae/sessions/conv_lead/progress", json=body)).status_code == 200
+    stored = progress.read_record(progress.shared_state(), "conv_lead")
+    assert stored is not None and progress_rig[0][1] == stored["first_write_at"]
+    assert stored["last_write_at"] == stored["first_write_at"]
+    read = await client.get("/v1/ae/sessions/conv_lead/progress")
+    assert len(progress_rig) == 2  # the GET gathered again instead of serving the stale entry
+    assert read.json()["has_record"] is True
+
+
+def test_progress_family_rows_list_the_owners_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def _list(store: Any = None, **kw: Any) -> list[Any]:
+        calls.append(kw)
+        return []
+
+    monkeypatch.setattr(router_module.sessions, "list_top_level", _list)
+    monkeypatch.setattr(router_module._owner_identity, "owner", lambda sid: "owner@x")
+    router_module._progress_family("conv_lead", None)()
+    router_module._progress_family("conv_lead", "member@x")()
+    assert calls == [
+        {"include_archived": True},
+        {"owned_by": "owner@x", "include_archived": True},
+    ]
+    # A multi-user runtime with no known owner lists nothing.
+    monkeypatch.setattr(router_module._owner_identity, "owner", lambda sid: None)
+    assert router_module._progress_family("conv_lead", "member@x")() == []
+    assert len(calls) == 2
+
+
+async def test_progress_post_refuses_an_oversized_record(
+    client: httpx.AsyncClient, world: _World, progress_rig: list[Any]
+) -> None:
+    world.add("conv_lead", OPUS, "high")
+    body = {
+        "asks": [{"id": "a1", "title": "T"}],
+        "checkpoints": [
+            {
+                "id": f"c{i}",
+                "ask": "a1",
+                "name": "n" * 120,
+                "kind": "build",
+                "owner": "lead",
+                "state": "next",
+            }
+            for i in range(60)
+        ],
+        "replies": [f"{i:03d}" + "m" * 117 for i in range(200)],
+    }
+    answer = await client.post("/v1/ae/sessions/conv_lead/progress", json=body)
+    assert answer.status_code == 422 and "shorten" in answer.text, answer.text
+
+
+async def test_progress_tools_call_as_the_calling_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    seen: list[tuple[str, str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        if request.url.path.endswith("/progress"):
+            seen.append((request.method, request.url.path, body))
+        return httpx.Response(200, json={"has_record": True, "unplaced": []})
+
+    args = {"asks": [], "checkpoints": [], "replies": ["m1"]}
+    async with create_connected_server_and_client_session(create_server(_stub(handler))) as s:
+        wrote = _payload(await s.call_tool("set_progress", args))
+        read = _payload(await s.call_tool("get_progress", {}))
+    assert wrote["has_record"] is True and read["unplaced"] == []
+    assert seen == [
+        ("POST", "/v1/ae/sessions/conv_lead/progress", args),
+        ("GET", "/v1/ae/sessions/conv_lead/progress", None),
+    ]
+
+
 def test_legacy_approver_value_reads_as_owner() -> None:
     legacy = "".join(("re", "id"))  # what records carried before 2026-10-28
     assert model_log.normalize_approved(legacy) == "owner"
@@ -899,3 +1215,51 @@ def test_legacy_approver_value_reads_as_owner() -> None:
         )["approved"]
         == "owner"
     )
+
+
+async def test_mcp_report_review_passes_the_reviewers_list_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    rev = [{"kind": "codex", "session_id": "conv_x", "findings": 3, "findings_fixed": 2}]
+    args = {"reviewers_run": 1, "findings_returned": 3, "findings_fixed": 2, "reviewers": rev}
+    async with create_connected_server_and_client_session(create_server(_stub(handler))) as s:
+        await s.call_tool("report_review", args)
+    assert seen == [args]
+
+
+async def test_review_report_reviewers_are_validated_and_read_only_from_reviewer_children(
+    client: httpx.AsyncClient, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ae_omni_policies import preset_runs
+
+    monkeypatch.setenv(preset_runs.STATE_FILE_ENV, str(tmp_path / "runs-state.json"))
+    monkeypatch.setattr(preset_runs, "insights_enabled", lambda _user: True)
+    world.add("conv_lead", OPUS, "high")
+    world.add("conv_helper", SONNET, "medium", **{labels.ORCH: "conv_lead"})  # not a reviewer
+    kept: list[Any] = []
+    real = preset_runs.record_review
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        kept.append(kwargs.get("reviewers"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(preset_runs, "record_review", spy)
+    url = "/v1/ae/sessions/conv_lead/review-report"
+    body = {"reviewers_run": 1, "findings_returned": 5, "findings_fixed": 4}
+    dup = [{"kind": "claude", "session_id": "conv_helper"}] * 2
+    assert (await client.post(url, json=body | {"reviewers": dup})).status_code == 422
+    native = [{"kind": "native", "session_id": "conv_helper"}]
+    assert (await client.post(url, json=body | {"reviewers": native})).status_code == 422
+    one = [{"kind": "claude", "session_id": "conv_helper", "findings": 2, "findings_fixed": 9}]
+    answer = await client.post(url, json=body | {"reviewers": one})
+    assert answer.status_code == 200, answer.text
+    (entry,) = kept[-1]
+    assert entry["session_id"] is None and entry["tokens_source"] == "unknown"
+    assert entry["findings_fixed"] == 2  # clamped to its own findings

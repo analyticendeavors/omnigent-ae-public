@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:00:08 -0800
+Subject: [PATCH] [ae-patch] Hold a stopped row's Retry sent and Fix it by
+ chat, not by its time
+
+The item's time is the chat's updated_at, and a Retry moves it, so a poll
+that still showed the chat failed before its turn started offered Retry and
+Fix it again, and a second tap posted again. The held state now lives in
+lib/aeStoppedSent.ts by session id: it ends when the chat's stopped item
+leaves a full waiting list (pruned in fetchAeWaiting; a list whose stopped
+part is degraded clears nothing) or 90 seconds after the tap, when the row
+draws again. Entries are deleted as they end.
+---
+ .../components/aeProgress/AeStoppedRow.tsx    | 32 +++++----
+ .../aeProgress/AeWaitingInbox.test.tsx        | 57 +++++++++++++---
+ web/src/lib/aeStoppedRow.ts                   | 25 -------
+ web/src/lib/aeStoppedSent.test.ts             | 41 ++++++++++++
+ web/src/lib/aeStoppedSent.ts                  | 66 +++++++++++++++++++
+ web/src/lib/aeWaitingCards.ts                 |  3 +
+ 6 files changed, 178 insertions(+), 46 deletions(-)
+ create mode 100644 web/src/lib/aeStoppedSent.test.ts
+ create mode 100644 web/src/lib/aeStoppedSent.ts
+
+diff --git a/web/src/components/aeProgress/AeStoppedRow.tsx b/web/src/components/aeProgress/AeStoppedRow.tsx
+index 582f7e4bed76b00b80ed401fa14c2754ae294ac3..37f37f1d8aff41303eb251bb25354bee20b2372d 100644
+--- a/web/src/components/aeProgress/AeStoppedRow.tsx
++++ b/web/src/components/aeProgress/AeStoppedRow.tsx
+@@ -2,23 +2,21 @@
+ // dot, the title on one line, the short cause in red, the time, then Retry (filled), Fix it,
+ // Open and x. Below 560 px (the row's own width) it stacks: title and time, the cause, then the buttons.
+ 
+-import { useState } from "react";
++import { useEffect, useState } from "react";
+ import { useQueryClient } from "@tanstack/react-query";
+ import { LoaderCircleIcon } from "lucide-react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN, AE_BTN_OTHER } from "@/lib/aeButtonLook";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
++import { aeFixStopped, aeRetryStopped, aeStoppedParts, aeStoppedRetry } from "@/lib/aeStoppedRow";
+ import {
+-  aeFixStopped,
++  AE_STOPPED_HOLD_MS,
+   aeMarkStoppedFixed,
+   aeMarkStoppedSent,
+-  aeRetryStopped,
+-  aeStoppedFixed,
+-  aeStoppedParts,
+-  aeStoppedRetry,
++  aeStoppedFixedAt,
+   aeStoppedSentAt,
+-} from "@/lib/aeStoppedRow";
++} from "@/lib/aeStoppedSent";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { useNavigate } from "@/lib/routing";
+@@ -42,12 +40,20 @@ export function AeStoppedRow({
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+   const [busy, setBusy] = useState(false);
+-  // Sent and queued belong to this failure (its id and time), read on every draw: the same chat
+-  // failing again shows Retry and Fix it again. The counter only draws the row once more.
++  // Sent and queued are held by chat (lib/aeStoppedSent), read on every draw; the counter only
++  // draws the row again, after a tap and when a hold ends.
+   const [, redraw] = useState(0);
+-  const sentAt = aeStoppedSentAt(item);
+-  const fixed = aeStoppedFixed(item);
+   const sessionId = item.session_id;
++  const sentAt = sessionId ? aeStoppedSentAt(sessionId) : null;
++  const fixedAt = sessionId ? aeStoppedFixedAt(sessionId) : null;
++  const fixed = fixedAt !== null;
++  const held = [sentAt, fixedAt].filter((at): at is number => at !== null);
++  const holdEnds = held.length > 0 ? Math.min(...held) + AE_STOPPED_HOLD_MS : 0;
++  useEffect(() => {
++    if (!holdEnds) return;
++    const timer = setTimeout(() => redraw((n) => n + 1), Math.max(0, holdEnds - Date.now()) + 50);
++    return () => clearTimeout(timer);
++  }, [holdEnds]);
+   if (!sessionId) return null;
+   const { title, cause } = aeStoppedParts(item);
+   const how = aeStoppedRetry(item);
+@@ -61,7 +67,7 @@ export function AeStoppedRow({
+         void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+         return;
+       }
+-      aeMarkStoppedSent(item, Date.now());
++      aeMarkStoppedSent(sessionId);
+       redraw((n) => n + 1);
+     } catch (error) {
+       showToast(`Retry not sent: ${error instanceof Error ? error.message : "try again"}.`);
+@@ -73,7 +79,7 @@ export function AeStoppedRow({
+     if (!here) return;
+     try {
+       aeFixStopped(here, item);
+-      aeMarkStoppedFixed(item);
++      aeMarkStoppedFixed(sessionId);
+       redraw((n) => n + 1);
+     } catch (error) {
+       showToast(`Fix it not queued: ${error instanceof Error ? error.message : "try again"}.`);
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 4fcdcd345f33e0e51d35f170050c17511613fd4e..908fa8acef114388ca58c0ca5a24bcdc17293751 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -58,8 +58,8 @@ vi.mock("@/store/chatStore", async () => {
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { aeBindWaitingClient } from "@/lib/aeServerQueue";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+-import { aeResetStoppedSent } from "@/lib/aeStoppedRow";
+-import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { aeResetStoppedSent } from "@/lib/aeStoppedSent";
++import { type AeWaitingItem, type AeWaitingList, fetchAeWaiting } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { aeInboxGroups, aeInboxItems } from "@/lib/aeWaitingInbox";
+ import { useChatStore } from "@/store/chatStore";
+@@ -654,21 +654,62 @@ describe("a stopped chat's one row (vote A)", () => {
+     expect(stoppedRow().getByTestId("ae-stopped-retry")).toBeTruthy();
+   });
+ 
+-  it("a newer failure of the same chat shows Retry and Fix it again", async () => {
+-    const view = renderInbox([STOPPED], "lead_1");
+-    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
+-    await stoppedRow().findByTestId("ae-stopped-sent");
+-    const again = { ...STOPPED, asked_at: STOPPED.asked_at + 600 };
++  const redrawWith = (view: ReturnType<typeof renderInbox>, items: AeWaitingItem[]) =>
+     view.rerender(
+       <QueryClientProvider client={clientOf}>
+-        <AeWaitingInbox items={[again]} sessionId="lead_1" nowMs={0} />
++        <AeWaitingInbox items={items} sessionId="lead_1" nowMs={0} />
+       </QueryClientProvider>,
+     );
++  // A Retry moves the chat's updated_at, which is the item's asked_at.
++  const NEWER = { ...STOPPED, asked_at: STOPPED.asked_at + 5 };
++
++  it("keeps Retry sent through a poll that still shows the chat failed, with no second post", async () => {
++    const view = renderInbox([STOPPED], "lead_1");
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
++    await stoppedRow().findByTestId("ae-stopped-sent");
++    redrawWith(view, [NEWER]);
++    expect(stoppedRow().getByTestId("ae-stopped-sent")).toBeTruthy();
++    expect(stoppedRow().queryByTestId("ae-stopped-retry")).toBeNull();
++    expect(stoppedRow().queryByTestId("ae-stopped-fix")).toBeNull();
++    expect(continueMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps Fix it queued through a newer time within the hold", () => {
++    const view = renderInbox([STOPPED], "lead_1");
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-fix"));
++    redrawWith(view, [NEWER]);
++    expect(stoppedRow().getByTestId("ae-stopped-fix")).toBeDisabled();
++    expect(queue()).toHaveLength(1);
++  });
++
++  it("offers Retry again once the chat left the list and stopped again", async () => {
++    const view = renderInbox([STOPPED], "lead_1");
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
++    await stoppedRow().findByTestId("ae-stopped-sent");
++    // The next poll has no stopped item for the chat: it recovered.
++    fetchMock.mockResolvedValueOnce(
++      new Response(JSON.stringify({ items: [], degraded: [] }), { status: 200 }),
++    );
++    await fetchAeWaiting();
++    redrawWith(view, []);
++    redrawWith(view, [{ ...STOPPED, asked_at: STOPPED.asked_at + 900 }]);
+     expect(stoppedRow().queryByTestId("ae-stopped-sent")).toBeNull();
+     expect(stoppedRow().getByTestId("ae-stopped-retry")).toBeTruthy();
+     expect(stoppedRow().getByTestId("ae-stopped-fix")).not.toBeDisabled();
+   });
+ 
++  it("offers Retry and Fix it again 90 seconds after the tap", async () => {
++    vi.useFakeTimers({ shouldAdvanceTime: true });
++    renderInbox([STOPPED], "lead_1");
++    fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
++    await stoppedRow().findByTestId("ae-stopped-sent");
++    act(() => vi.advanceTimersByTime(60_000));
++    expect(stoppedRow().getByTestId("ae-stopped-sent")).toBeTruthy();
++    act(() => vi.advanceTimersByTime(31_000));
++    expect(stoppedRow().queryByTestId("ae-stopped-sent")).toBeNull();
++    expect(stoppedRow().getByTestId("ae-stopped-retry")).toBeTruthy();
++  });
++
+   it("Retry resumes a lost runner", async () => {
+     renderInbox([{ ...STOPPED, code: "runner_unavailable", reason: "lost its runner" }]);
+     fireEvent.click(stoppedRow().getByTestId("ae-stopped-retry"));
+diff --git a/web/src/lib/aeStoppedRow.ts b/web/src/lib/aeStoppedRow.ts
+index 08a8df196ab363f1c72e8dbb152d3769bb19a905..e81d203bde257ef667b07e66033ec5b30f4091ae 100644
+--- a/web/src/lib/aeStoppedRow.ts
++++ b/web/src/lib/aeStoppedRow.ts
+@@ -112,28 +112,3 @@ export function aeStoppedFixLine(item: AeWaitingItem): string {
+ export function aeFixStopped(here: string, item: AeWaitingItem): void {
+   aeDeliver(here, aeStoppedFixLine(item));
+ }
+-
+-// Retry's sent time and Fix it's queueing, per failure: a row drawn again keeps them, and the
+-// same chat failing again (a new time) shows Retry and Fix it again.
+-const sentAt = new Map<string, number>();
+-const fixed = new Set<string>();
+-const failureKey = (item: AeWaitingItem) => `${item.id}@${item.asked_at}`;
+-
+-export const aeStoppedSentAt = (item: AeWaitingItem): number | null =>
+-  sentAt.get(failureKey(item)) ?? null;
+-
+-export function aeMarkStoppedSent(item: AeWaitingItem, atMs: number): void {
+-  sentAt.set(failureKey(item), atMs);
+-}
+-
+-export const aeStoppedFixed = (item: AeWaitingItem): boolean => fixed.has(failureKey(item));
+-
+-export function aeMarkStoppedFixed(item: AeWaitingItem): void {
+-  fixed.add(failureKey(item));
+-}
+-
+-/** Tests only. */
+-export function aeResetStoppedSent(): void {
+-  sentAt.clear();
+-  fixed.clear();
+-}
+diff --git a/web/src/lib/aeStoppedSent.test.ts b/web/src/lib/aeStoppedSent.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..76155076877b6e79147ceb868354f1caa9ac37b4
+--- /dev/null
++++ b/web/src/lib/aeStoppedSent.test.ts
+@@ -0,0 +1,41 @@
++import { beforeEach, describe, expect, it } from "vitest";
++import {
++  AE_STOPPED_HOLD_MS,
++  aeMarkStoppedFixed,
++  aeMarkStoppedSent,
++  aeResetStoppedSent,
++  aeStoppedFixedAt,
++  aeStoppedHeldCount,
++  aeStoppedPrune,
++  aeStoppedSentAt,
++} from "@/lib/aeStoppedSent";
++
++const stopped = (session_id: string) => ({ kind: "stopped", session_id });
++
++describe("a stopped row's held state", () => {
++  beforeEach(() => aeResetStoppedSent());
++
++  it("holds by chat until the hold ends, then drops the entry", () => {
++    aeMarkStoppedSent("s1", 1_000);
++    aeMarkStoppedFixed("s1", 2_000);
++    expect(aeStoppedSentAt("s1", 1_000 + AE_STOPPED_HOLD_MS - 1)).toBe(1_000);
++    expect(aeStoppedSentAt("s1", 1_000 + AE_STOPPED_HOLD_MS)).toBeNull();
++    expect(aeStoppedFixedAt("s1", 2_000 + AE_STOPPED_HOLD_MS)).toBeNull();
++    expect(aeStoppedHeldCount()).toBe(0);
++  });
++
++  it("forgets a chat whose stopped item left a full list, and keeps the rest", () => {
++    aeMarkStoppedSent("s1");
++    aeMarkStoppedFixed("s2");
++    aeStoppedPrune({ items: [stopped("s2"), { kind: "decide", session_id: "s1" }], degraded: [] });
++    expect(aeStoppedSentAt("s1")).toBeNull();
++    expect(aeStoppedFixedAt("s2")).not.toBeNull();
++    expect(aeStoppedHeldCount()).toBe(1);
++  });
++
++  it("clears nothing when the list's stopped part could not be read", () => {
++    aeMarkStoppedSent("s1");
++    aeStoppedPrune({ items: [], degraded: ["stopped"] });
++    expect(aeStoppedSentAt("s1")).not.toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeStoppedSent.ts b/web/src/lib/aeStoppedSent.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b2aba9a01a8c1d5a0b78d2728dea5d8bb6615aa
+--- /dev/null
++++ b/web/src/lib/aeStoppedSent.ts
+@@ -0,0 +1,66 @@
++// What the owner already did to a stopped chat's row (Retry sent, Fix it queued), by the chat's
++// id (omnigent-ae, 2026-12-14). Not by the item's time: that is the chat's updated_at, and a
++// Retry itself moves it, so a poll before the turn starts would offer Retry again. An entry ends
++// when the chat's stopped item leaves the full waiting list, or 90 seconds after the tap, so a
++// chat that fails again later offers both buttons again. No imports, so the list's fetch can
++// prune it without a cycle.
++
++/** How long a tap holds the row's sent or queued state without a list that clears it. */
++export const AE_STOPPED_HOLD_MS = 90_000;
++
++const sent = new Map<string, number>();
++const fixed = new Map<string, number>();
++
++function read(map: Map<string, number>, sessionId: string, nowMs: number): number | null {
++  const at = map.get(sessionId);
++  if (at === undefined) return null;
++  if (nowMs - at >= AE_STOPPED_HOLD_MS) {
++    map.delete(sessionId);
++    return null;
++  }
++  return at;
++}
++
++/** When Retry was sent for the chat, epoch ms; null when not, or no longer held. */
++export const aeStoppedSentAt = (sessionId: string, nowMs = Date.now()) =>
++  read(sent, sessionId, nowMs);
++
++/** When Fix it was queued for the chat, epoch ms; null when not, or no longer held. */
++export const aeStoppedFixedAt = (sessionId: string, nowMs = Date.now()) =>
++  read(fixed, sessionId, nowMs);
++
++export function aeMarkStoppedSent(sessionId: string, atMs = Date.now()): void {
++  sent.set(sessionId, atMs);
++}
++
++export function aeMarkStoppedFixed(sessionId: string, atMs = Date.now()): void {
++  fixed.set(sessionId, atMs);
++}
++
++/**
++ * Forget every chat whose stopped item is not in a full list: it recovered or was dismissed.
++ * A list whose stopped part could not be read clears nothing.
++ */
++export function aeStoppedPrune(list: {
++  items: readonly { kind: string; session_id: string | null }[];
++  degraded: readonly string[];
++}): void {
++  if (list.degraded.includes("stopped")) return;
++  const still = new Set(
++    list.items.flatMap((item) =>
++      item.kind === "stopped" && item.session_id ? [item.session_id] : [],
++    ),
++  );
++  for (const map of [sent, fixed]) {
++    for (const sessionId of [...map.keys()]) if (!still.has(sessionId)) map.delete(sessionId);
++  }
++}
++
++/** Tests only. */
++export function aeResetStoppedSent(): void {
++  sent.clear();
++  fixed.clear();
++}
++
++/** Tests only: how many chats are held. */
++export const aeStoppedHeldCount = () => new Set([...sent.keys(), ...fixed.keys()]).size;
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 370a05d7518b5da4cec5d454b49586d3970a33bb..94a1279c7ba959680039dae50bb8abef5b18a2b8 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -19,6 +19,7 @@ import {
+ } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeStoppedPrune } from "@/lib/aeStoppedSent";
+ 
+ export type AeWaitingKind =
+   | "decide"
+@@ -441,6 +442,8 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+   memo.tag = res.headers?.get?.("ETag") ?? null;
+   memo.list = list;
++  // A stopped chat that left the list starts clean when it stops again.
++  aeStoppedPrune(list);
+   return aeHoldLineAnswers(list);
+ }
+ 

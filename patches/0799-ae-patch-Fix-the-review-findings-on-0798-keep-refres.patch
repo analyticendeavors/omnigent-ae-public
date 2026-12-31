@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:02:55 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0798: keep refreshing a
+ live hook's approval-wait marker
+
+---
+ omnigent/harnesses/claude_native/bridge.py    |  4 --
+ .../test_claude_native_bridge.py              | 16 -----
+ ...pp_sessions_native_terminals_autocreate.py | 61 +++++++++++++++++++
+ 3 files changed, 61 insertions(+), 20 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 08df72b19c720b220908b24a1994175b8e85dcff..23f6031323beb590e9e2d0b43760200b7cb81492 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -1684,11 +1684,7 @@ def hold_approval_wait_marker(marker: Path) -> Iterator[None]:
+     stop = threading.Event()
+ 
+     def _refresh() -> None:
+-        # Refresh only a marker that still exists: one removed on purpose (a
+-        # fresh Claude launch clears the session's markers) must stay gone.
+         while not stop.wait(APPROVAL_WAIT_MARKER_REFRESH_S):
+-            if not marker.exists():
+-                return
+             touch_approval_wait_marker(marker)
+ 
+     touch_approval_wait_marker(marker)
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index e5f3a418d70729ee65dcf81b79bfaff6dc0286df..de7fb99e314692722b00c5e4c5345d656050e483 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -13184,22 +13184,6 @@ def test_hold_approval_wait_marker_refreshes_until_released(
+     assert len(touches) == settled, "the refresher must stop when the block exits"
+ 
+ 
+-def test_hold_approval_wait_marker_refresh_does_not_recreate_a_removed_marker(
+-    tmp_path: Path,
+-    monkeypatch: pytest.MonkeyPatch,
+-) -> None:
+-    """A marker removed while the hook is held stays gone across refresh ticks."""
+-    monkeypatch.setattr(claude_native_bridge, "APPROVAL_WAIT_MARKER_REFRESH_S", 0.02)
+-    marker = tmp_path / "approval-waits" / "digest.1234.wait"
+-    marker.parent.mkdir()
+-
+-    with claude_native_bridge.hold_approval_wait_marker(marker):
+-        assert marker.exists()
+-        marker.unlink()
+-        time.sleep(0.15)
+-        assert not marker.exists()
+-
+-
+ def test_augment_claude_args_registers_the_mcp_elicitation_hook_only_with_a_server(
+     tmp_path: Path,
+ ) -> None:
+diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+index 37fb1d9556a80ba29f6b7cb2e1b4ce8f816ae08a..990ecf57431b60b9f032bd67f61cbf6e7be92011 100644
+--- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
++++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+@@ -1171,6 +1171,67 @@ async def test_auto_create_claude_terminal_passes_session_effort(
+     await fake_client.aclose()
+ 
+ 
++@pytest.mark.asyncio
++async def test_auto_create_claude_terminal_clears_stale_approval_markers_before_launch(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """
++    A fresh Claude launch clears the session's approval-wait markers first.
++
++    A host restart can leave a marker from a hook that died with the old
++    terminal. The launch drops it with the launch's own bridge dir, before the
++    terminal starts, so the resume message is not refused as a pending prompt.
++
++    :param tmp_path: Pytest-provided temporary directory.
++    :param monkeypatch: Pytest monkeypatch fixture.
++    """
++    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
++    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
++    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
++    workspace = tmp_path / "workspace"
++    (workspace / ".omnigent").mkdir(parents=True)
++    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
++    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
++        _no_op_forwarder,
++    )
++
++    captured: dict[str, Any] = {}
++    clears: list[tuple[str, Path | None, bool]] = []
++
++    def _record_clear(session_id: str, *, bridge_dir: Path | None = None) -> int:
++        """
++        Record one clear call and whether the terminal had launched yet.
++
++        :param session_id: Session whose markers are cleared.
++        :param bridge_dir: Bridge dir the clear was given.
++        :returns: Zero markers removed.
++        """
++        clears.append((session_id, bridge_dir, "spec" in captured))
++        return 0
++
++    monkeypatch.setattr(claude_native_bridge, "clear_session_approval_wait_markers", _record_clear)
++
++    fake_client = httpx.AsyncClient(
++        base_url="http://test-server",
++        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"labels": {}})),
++    )
++    session_id = "f89fd41f6eefee45b2117ac0fcbc73fa"
++    await _auto_create_claude_terminal(
++        session_id,
++        _RecordingClaudeRegistry(captured),
++        lambda _sid, _evt: None,
++        server_client=fake_client,
++    )
++
++    assert clears == [(session_id, bridge_dir_for_bridge_id(session_id), False)]
++    assert "spec" in captured
++
++    await fake_client.aclose()
++
++
+ @pytest.mark.asyncio
+ async def test_auto_create_claude_terminal_rejects_missing_recorded_workspace_before_setup(
+     tmp_path: Path,

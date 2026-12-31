@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:30:19 -0800
+Subject: [PATCH] [ae-patch] Say the open question in turn-end and pop-up
+ notifications, and open the asking message on click
+
+---
+ web/src/hooks/useIdleNotifications.test.tsx | 61 +++++++++++++++++++++
+ web/src/hooks/useIdleNotifications.ts       | 23 +++++---
+ web/src/lib/aeActionDock.ts                 |  5 +-
+ web/src/lib/aeApprovalToast.test.ts         | 22 ++++++++
+ web/src/lib/aeApprovalToast.ts              | 16 +++++-
+ 5 files changed, 117 insertions(+), 10 deletions(-)
+
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index d8f3273c367e2ed28625554c652be21ac42a24f2..4b2283067467a7661745e7f5f869f0efb1b73ede 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -45,7 +45,15 @@ vi.mock("@/lib/lastAssistantText", () => ({
+   fetchLastAssistantText: vi.fn().mockResolvedValue(undefined),
+ }));
+ 
++// AE: a chat that stops with an open question card says the question. Resolves
++// "no card" by default so the generic and preview bodies above stay in force.
++vi.mock("@/lib/aeWaitingCards", async (importOriginal) => ({
++  ...(await importOriginal<object>()),
++  aeWaitingCardFor: vi.fn().mockResolvedValue(null),
++}));
++
+ import type { Conversation } from "@/hooks/useConversations";
++import { aeWaitingCardFor } from "@/lib/aeWaitingCards";
+ import {
+   getNotificationPermission,
+   requestNotificationPermission,
+@@ -154,6 +162,8 @@ beforeEach(() => {
+   onNativeActivatedMock.mockReturnValue(() => {});
+   fetchPreviewMock.mockReset();
+   fetchPreviewMock.mockResolvedValue(undefined);
++  vi.mocked(aeWaitingCardFor).mockReset();
++  vi.mocked(aeWaitingCardFor).mockResolvedValue(null);
+   getPermMock.mockReturnValue("granted");
+   isNativeMock.mockReturnValue(false);
+   // Default: window NOT focused, so attention events surface (the common
+@@ -305,6 +315,57 @@ describe("useIdleNotifications turn-end transitions", () => {
+   });
+ });
+ 
++describe("useIdleNotifications question cards (AE)", () => {
++  const card = {
++    id: "card_1",
++    kind: "decide",
++    text: `Ship the same beak fix on Happy, Penny and Riff, or redo some? ${"More words ".repeat(12)}`,
++    choices: ["Ship all"],
++    pictures: [],
++    session_id: "a",
++    session_title: "a",
++    asked_at: 1,
++    url: "/c/a?message=resp_9",
++  };
++
++  it("says the open question when a chat stops, and the click opens the asking message", async () => {
++    vi.mocked(aeWaitingCardFor).mockResolvedValue(card);
++    fetchPreviewMock.mockResolvedValue("Filed a card and stopped.");
++    setConversations([conv("a", "running")]);
++    const { rerender } = renderHook(() => useIdleNotifications());
++    setConversations([conv("a", "idle")]);
++    rerender();
++    await settle();
++    await flushPreview();
++
++    expect(aeWaitingCardFor).toHaveBeenCalledWith(client, "a");
++    expect(showMock).toHaveBeenCalledOnce();
++    const shown = showMock.mock.calls[0][0];
++    expect(shown.body).toMatch(/^Ship the same beak fix on Happy, Penny and Riff, or redo some\?/);
++    expect(shown.body).toHaveLength(120);
++    expect(shown.body?.endsWith("…")).toBe(true);
++    expect(shown.navigatePath).toBe("/c/a?message=resp_9");
++    shown.onClick?.();
++    expect(navigateMock).toHaveBeenCalledWith("/c/a?message=resp_9");
++  });
++
++  it("stays quiet while a chat that filed a card keeps running", async () => {
++    vi.mocked(aeWaitingCardFor).mockResolvedValue(card);
++    setConversations([conv("a", "running")]);
++    const { rerender } = renderHook(() => useIdleNotifications());
++    // A step ends, the card is filed, and the chat goes back to work.
++    setConversations([conv("a", "idle")]);
++    rerender();
++    setConversations([conv("a", "running")]);
++    rerender();
++    await settle();
++    await flushPreview();
++
++    expect(showMock).not.toHaveBeenCalled();
++    expect(aeWaitingCardFor).not.toHaveBeenCalled();
++  });
++});
++
+ describe("useIdleNotifications elicitation transitions", () => {
+   it("notifies when pending_elicitations_count increases (0 -> 1)", () => {
+     setConversations([conv("a", "running", 0)]);
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index 0f329ef3f672fadd1838cf4062111bb2dc984228..8ed98ad31d265acdce63ce02945fea4657438124 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -36,9 +36,10 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
+ // manages permission, so that gate doesn't apply.
+ 
+ import { useEffect, useRef } from "react";
+-import { useQueryClient } from "@tanstack/react-query";
++import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+ import { cachedApprovalSummaryText } from "@/lib/aeApprovalToast";
+ import { useAeBadgeCount } from "@/lib/aeBadgeScope";
++import { aeNotifyText, aeWaitingCardFor } from "@/lib/aeWaitingCards";
+ import { useNavigate } from "@/lib/routing";
+ import type { Conversation } from "@/hooks/useConversations";
+ import {
+@@ -383,8 +384,9 @@ export function useIdleNotifications(activeConversationId?: string): void {
+             // Mark it beeped so a later finish stays silent until the user has
+             // viewed this session.
+             notifiedSessions.current.add(id);
+-            // Agent's final words as the body when fetchable, else IDLE_BODY.
+-            notifyWithPreview(conversation, navigateRef.current);
++            // An open question card's words when the chat has one (AE), else the
++            // agent's final words when fetchable, else IDLE_BODY.
++            notifyWithPreview(conversation, navigateRef.current, queryClient);
+           }, IDLE_SETTLE_MS),
+         );
+       }
+@@ -451,13 +453,13 @@ function badgeActivationFor(
+   };
+ }
+ 
+-/** Show one notification for a session transition; click opens the chat. */
++/** Show one notification for a session transition; click opens the chat (or `path`). */
+ function notify(
+   conversation: Conversation,
+   body: string,
+   navigate: ReturnType<typeof useNavigate>,
++  path = `/c/${conversation.id}`,
+ ): void {
+-  const path = `/c/${conversation.id}`;
+   showNotification({
+     title: conversationDisplayLabel(conversation),
+     body,
+@@ -482,8 +484,15 @@ function notify(
+ function notifyWithPreview(
+   conversation: Conversation,
+   navigate: ReturnType<typeof useNavigate>,
++  queryClient: QueryClient,
+ ): void {
+-  void fetchLastAssistantText(conversation.id).then((preview) => {
+-    notify(conversation, preview ?? IDLE_BODY, navigate);
++  // AE: a chat that stopped with an open question card says the question, and the
++  // click opens the asking message (the card's `?message=` link).
++  void Promise.all([
++    aeWaitingCardFor(queryClient, conversation.id),
++    fetchLastAssistantText(conversation.id),
++  ]).then(([card, preview]) => {
++    if (card) notify(conversation, aeNotifyText(card.text), navigate, card.url);
++    else notify(conversation, preview ?? IDLE_BODY, navigate);
+   });
+ }
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 183e776e47d51e15d046d995953bac7f26c69dc9..be9d43a22f34bce64171ac5eec9000773e50751a 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -160,6 +160,9 @@ export interface AeDockQuestionSource {
+   codexCommand?: { command: string } | null;
+ }
+ 
++/** The line for a pending question that carries no words of its own. */
++export const AE_DOCK_NO_QUESTION_TEXT = "A question is waiting";
++
+ /** One line for a pending question: the first AskUserQuestion, the command, or the prompt. */
+ export function aeDockQuestionText(source: AeDockQuestionSource): string {
+   const questions = source.askUserQuestion?.questions;
+@@ -171,7 +174,7 @@ export function aeDockQuestionText(source: AeDockQuestionSource): string {
+   }
+   if (source.codexCommand?.command) return `Run ${source.codexCommand.command}?`;
+   const message = (source.message ?? "").trim().split("\n")[0];
+-  return message || "A question is waiting";
++  return message || AE_DOCK_NO_QUESTION_TEXT;
+ }
+ 
+ export function aeDockQuestions(sources: readonly AeDockQuestionSource[]): AeDockQuestion[] {
+diff --git a/web/src/lib/aeApprovalToast.test.ts b/web/src/lib/aeApprovalToast.test.ts
+index 4307a61eee7dbf1a69c0f12728d6e4b0a65399fd..a86e9230ef569ab44e5d35aae1321b96ebc91648 100644
+--- a/web/src/lib/aeApprovalToast.test.ts
++++ b/web/src/lib/aeApprovalToast.test.ts
+@@ -43,6 +43,28 @@ describe("cachedApprovalSummaryText", () => {
+     expect(cachedApprovalSummaryText(qc, row)).toBe("Merge pull request via github (id: 7)");
+   });
+ 
++  it("uses a question's own words, not the generic body (2026-12-09)", () => {
++    const qc = new QueryClient();
++    const question = (message: string) => ({
++      elicitation_id: "e4",
++      params: {
++        message,
++        phase: "request",
++        policy_name: "ask_user",
++        content_preview: "",
++        requestedSchema: { properties: { choice: { type: "string" } } },
++        mode: "form",
++      },
++    });
++    qc.setQueryData(["inbox-elicitations", "c1", 1, 5], {
++      pendingElicitations: [question("Ship the beak fix on all three crows?\nDetails follow.")],
++    });
++    expect(cachedApprovalSummaryText(qc, row)).toBe("Ship the beak fix on all three crows?");
++    // A question with no words of its own keeps the generic body.
++    qc.setQueryData(["inbox-elicitations", "c1", 1, 5], { pendingElicitations: [question("")] });
++    expect(cachedApprovalSummaryText(qc, row)).toBeNull();
++  });
++
+   it("returns null when the cached snapshot is for another row state or absent", () => {
+     const qc = new QueryClient();
+     expect(cachedApprovalSummaryText(qc, row)).toBeNull();
+diff --git a/web/src/lib/aeApprovalToast.ts b/web/src/lib/aeApprovalToast.ts
+index 898b86fbe9d6bb3fb091e5ebbfbb841f6d618f9b..8d3259545b9f9f57b7b8dc9e409647f6f6a86fda 100644
+--- a/web/src/lib/aeApprovalToast.ts
++++ b/web/src/lib/aeApprovalToast.ts
+@@ -1,4 +1,5 @@
+-// The plain-English line for a notification toast about a new approval (2026-11-27).
++// The plain-English line for a notification toast about a new approval (2026-11-27), or a
++// question's own words when the prompt asks rather than approves (2026-12-09).
+ // The toast has only the conversation list row, so the line comes from the Inbox's snapshot
+ // of that session's pending prompts when one is already in the query cache for this exact
+ // row state (same pending count and updated_at, the Inbox's own cache key). A stale
+@@ -6,12 +7,22 @@
+ 
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { Conversation } from "@/hooks/useConversations";
++import {
++  AE_DOCK_NO_QUESTION_TEXT,
++  type AeDockQuestionSource,
++  aeDockQuestionText,
++} from "./aeActionDock";
+ import { summarizeApproval } from "./aeApprovalSummary";
+ import { parseEvent } from "./sse";
+ import type { Session } from "./types";
+ 
+ const MAX_TOAST_CHARS = 120;
+ 
++function questionText(evt: Omit<AeDockQuestionSource, "id">): string | null {
++  const text = aeDockQuestionText({ id: "", ...evt });
++  return text === AE_DOCK_NO_QUESTION_TEXT ? null : text;
++}
++
+ export function cachedApprovalSummaryText(
+   queryClient: QueryClient,
+   row: Pick<Conversation, "id" | "pending_elicitations_count" | "updated_at">,
+@@ -26,7 +37,8 @@ export function cachedApprovalSummaryText(
+   for (let i = pending.length - 1; i >= 0; i--) {
+     const evt = parseEvent("response.elicitation_request", pending[i]);
+     if (evt === null || evt.type !== "elicitation_request") continue;
+-    const text = summarizeApproval(evt)?.text ?? null;
++    // A question (not an approval) uses its own words, as the dock's line does.
++    const text = summarizeApproval(evt)?.text ?? questionText(evt);
+     return text !== null && text.length > MAX_TOAST_CHARS
+       ? `${text.slice(0, MAX_TOAST_CHARS - 1)}…`
+       : text;

@@ -24,7 +24,9 @@ trap 'rm -rf "$tmp"' EXIT
 # version trailer, and the abbreviated blob ids on `index` lines, whose length
 # git picks from the object count of the checkout (7 characters here, 8 on the
 # CI runner's deeper fetch; caught by the first non-empty series, 2026-09-23).
-git format-patch --quiet --zero-commit --no-signature --full-index -o "$tmp" "${UPSTREAM_SHA}..HEAD" >/dev/null
+# --no-numbered keeps "[PATCH n/759]" out of every Subject: the total changed with
+# each new patch and rewrote all files in every patch PR (2026-12-15).
+git format-patch --quiet --no-numbered --zero-commit --no-signature --full-index -o "$tmp" "${UPSTREAM_SHA}..HEAD" >/dev/null
 
 shopt -s nullglob
 exported=("$tmp"/*.patch)
@@ -45,10 +47,6 @@ if [ "$CHECK" -eq 1 ]; then
     note "upstream/ HEAD $head differs from upstream.lock AE_BRANCH_SHA $AE_BRANCH_SHA"
     fail=1
   fi
-  if [ "$count" != "$PATCH_COUNT" ]; then
-    note "upstream.lock PATCH_COUNT $PATCH_COUNT differs from the export count $count"
-    fail=1
-  fi
   [ "$fail" -eq 0 ] || die "patches/ or upstream.lock drifted from upstream/; run 'just patches-export' and commit the result"
   note "patches ok: $count patch(es) match upstream/ HEAD $head"
   exit 0
@@ -59,5 +57,4 @@ if [ "$count" -gt 0 ]; then
   cp "${exported[@]}" "$PATCH_DIR"/
 fi
 set_lock AE_BRANCH_SHA "$head"
-set_lock PATCH_COUNT "$count"
-note "exported $count patch(es) to patches/; upstream.lock now says AE_BRANCH_SHA=$head PATCH_COUNT=$count"
+note "exported $count patch(es) to patches/; upstream.lock now says AE_BRANCH_SHA=$head"

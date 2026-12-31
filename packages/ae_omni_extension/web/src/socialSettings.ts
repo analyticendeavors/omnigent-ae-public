@@ -16,6 +16,7 @@ type NumberKey =
   | "expert_per_week"
   | "expert_weekday"
   | "li_weekly_target"
+  | "max_per_day"
   | "gap_days";
 type BoolKey = "video_li" | "video_community" | "short_li" | "live_li";
 
@@ -85,6 +86,13 @@ export const NUMBER_FIELDS: NumberField[] = [
     hint: "How many LinkedIn posts you want to publish each week. A week that hits this counts toward your streak. Extra posts are added until the plan reaches it.",
   },
   {
+    key: "max_per_day",
+    label: "Most posts a day",
+    min: 0,
+    max: 10,
+    hint: "Every post counts, LinkedIn and Community. On a fuller day a Short's LinkedIn post moves to a quieter weekday, then expert and tool posts move within their week. Videos, livestreams, posts you placed and drafted expert or tool posts never move. 0 means no limit.",
+  },
+  {
     key: "gap_days",
     label: "Warn when a channel has no upload for (days)",
     min: 1,
@@ -103,13 +111,22 @@ const ACTIVE_HINT = "Turn off to drop this tool from the rotation of promo posts
 const IMAGE_HINT = "A link to the picture that goes in the phone's share sheet with a post about this tool. It must be https and on a host the server allows (a GitHub social preview, or one named in AE_SOCIAL_IMAGE_HOSTS). Leave it empty to share the text only.";
 const NOTE_HINT = "A line the drafter reads before writing about this tool, such as how to frame it (a preview, not a release). Up to 200 characters.";
 
+const COLLAB_HEADING = "Collaborator reminder";
+const COLLAB_PAGE_LABEL = "Page to add";
+export const COLLAB_PAGE_HINT = "The LinkedIn page to add as a collaborator on matching posts. Leave empty to turn the reminder off.";
+const COLLAB_WORDS_LABEL = "Title words";
+export const COLLAB_WORDS_HINT = "A LinkedIn post gets the reminder when its video title holds one of these words. Comma separated; any letter case.";
+const COLLAB_WORDS_PLACEHOLDER = "word, another word, a phrase";
+
+const splitWords = (text: string): string[] => text.split(",").map((w) => w.trim()).filter(Boolean);
+
 function row(label: string, control: HTMLElement, tip: string, id: string): HTMLElement {
   return el("div", { class: "sv-set-row" }, el("label", { for: id }, label), control, hint(tip, label));
 }
 
 /** The fields that differ from *rules*, ready for POST /social/rules; null when nothing changed. */
 export function rulesPatch(form: HTMLElement, rules: SocialRules): Partial<SocialRules> | null {
-  const patch: Record<string, boolean | number | string> = {};
+  const patch: Record<string, boolean | number | string | string[]> = {};
   const input = (key: string) => form.querySelector<HTMLInputElement>(`[data-rule="${key}"]`);
   for (const field of BOOL_FIELDS) {
     const node = input(field.key);
@@ -136,6 +153,13 @@ export function rulesPatch(form: HTMLElement, rules: SocialRules): Partial<Socia
     if (!tz.value.trim()) throw new Error("Time zone: enter a zone name such as America/Los_Angeles.");
     patch.tz = tz.value.trim();
   }
+  const page = input("collab_page");
+  if (page && page.value.trim() !== (rules.collab_page ?? "")) patch.collab_page = page.value.trim();
+  const words = input("collab_words");
+  if (words) {
+    const next = splitWords(words.value);
+    if (next.join(",") !== (rules.collab_words ?? []).join(",")) patch.collab_words = next;
+  }
   return Object.keys(patch).length ? (patch as Partial<SocialRules>) : null;
 }
 
@@ -156,6 +180,8 @@ export function fillRules(form: HTMLElement, rules: SocialRules): void {
   set("expert_weekday", String(rules.expert_weekday));
   set("alarm_hhmm", rules.alarm_hhmm);
   set("tz", rules.tz);
+  set("collab_page", rules.collab_page ?? "");
+  set("collab_words", (rules.collab_words ?? []).join(", "));
 }
 
 /** The tool list with the form's edits applied. */
@@ -180,23 +206,36 @@ export interface SettingsHooks {
   changed: () => Promise<void>;
 }
 
-/** Draw the fold's body from *view*'s rules and tools. */
-export function drawSettings(host: HTMLElement, view: SocialView, hooks: SettingsHooks): void {
-  const status = el("div", { class: "sv-set-status", "aria-live": "polite" });
-  const say = (text: string, tone: "error" | "info" | "ok") => replaceChildren(status, [notice(text, tone)]);
+/** Every value in *form*, to tell unsaved typing from what was drawn or saved. */
+const valuesOf = (form: HTMLElement): string =>
+  JSON.stringify([...form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")].map((n) => ("checked" in n && n.type === "checkbox" ? n.checked : n.value)));
+
+/** Draw the fold's body from *view*'s rules and tools. Returns whether it holds typing that is not saved, or a
+ *  save that is still running: drawing it again would then lose or undo something. */
+export function drawSettings(host: HTMLElement, view: SocialView, hooks: SettingsHooks): () => boolean {
+  /** Each Save's own answer, right under it: at the page's end it would be out of sight. */
+  const answer = () => {
+    const status = el("div", { class: "sv-set-status", "aria-live": "polite" });
+    return { status, say: (text: string, tone: "error" | "info" | "ok") => replaceChildren(status, [notice(text, tone)]) };
+  };
+  const forRules = answer();
+  const forTools = answer();
+  const unsavedNote = () => el("span", { class: "meta", hidden: true }, "Not saved yet");
   // The last saved values: a save takes the server's answer as the new baseline, so a second save
   // that changes a value back is still seen as a change.
   let rules = view.rules;
   let tools = view.tools;
   let ruleCount = 0;
+  /** Saves under way, each until the read after it has landed. */
+  let saving = 0;
   const fieldId = (key: string) => `sv-rule-${key}-${++ruleCount}`;
 
   /** The save worked; a card refresh that fails after it is reported on its own. */
-  const refreshed = async (lead: string): Promise<void> => {
+  const refreshed = async (say: (text: string, tone: "info") => void): Promise<void> => {
     try {
       await hooks.changed();
     } catch (error) {
-      say(`${lead}; the card could not refresh: ${describeError(error)}. Reload the page to see the newest numbers.`, "info");
+      say(`Saved; the card could not refresh: ${describeError(error)}. Reload the page to see the newest numbers.`, "info");
     }
   };
 
@@ -209,6 +248,7 @@ export function drawSettings(host: HTMLElement, view: SocialView, hooks: Setting
     rulesForm.appendChild(row(field.label, box, field.hint, id));
   }
   for (const field of NUMBER_FIELDS) {
+    if (rules[field.key] === undefined) continue; // an older server does not know this rule
     const id = fieldId(field.key);
     const num = el("input", { type: "number", id, "data-rule": field.key, min: String(field.min), max: String(field.max), step: "1" });
     num.value = String(rules[field.key]);
@@ -227,30 +267,46 @@ export function drawSettings(host: HTMLElement, view: SocialView, hooks: Setting
   const tz = el("input", { type: "text", id: tzId, "data-rule": "tz", maxlength: "64", spellcheck: "false" });
   tz.value = rules.tz;
   rulesForm.appendChild(row("Time zone", tz, TZ_HINT, tzId));
-  rulesForm.appendChild(
-    button("Save rules", {
+  rulesForm.appendChild(el("h4", { class: "social-h cx-set-h" }, COLLAB_HEADING));
+  const pageId = fieldId("collab_page");
+  const page = el("input", { type: "text", id: pageId, "data-rule": "collab_page", maxlength: "100", spellcheck: "false" });
+  page.value = rules.collab_page ?? "";
+  rulesForm.appendChild(row(COLLAB_PAGE_LABEL, page, COLLAB_PAGE_HINT, pageId));
+  const wordsId = fieldId("collab_words");
+  const words = el("input", { type: "text", id: wordsId, "data-rule": "collab_words", placeholder: COLLAB_WORDS_PLACEHOLDER, spellcheck: "false" });
+  words.value = (rules.collab_words ?? []).join(", ");
+  rulesForm.appendChild(row(COLLAB_WORDS_LABEL, words, COLLAB_WORDS_HINT, wordsId));
+  const rulesNote = unsavedNote();
+  const saveRules = button("Save rules", {
       kind: "primary",
       title: "Save the rules above; the plan is redrawn from them",
       onClick: async () => {
-        replaceChildren(status, []);
+        replaceChildren(forRules.status, []);
+        saving += 1;
         try {
           const patch = rulesPatch(rulesForm, rules);
           if (!patch) {
-            say("No rule changed.", "info");
+            fillRules(rulesForm, rules); // a space or a comma more is no change
+            savedRules = valuesOf(rulesForm);
+            forRules.say("No rule changed.", "info");
             return;
           }
-          const answer = await saveSocialRules(hooks.context, patch);
+          const saved = await saveSocialRules(hooks.context, patch);
           // The server answers with the rules it now holds; that is the new baseline.
-          rules = answer.rules ?? { ...rules, ...patch };
+          rules = saved.rules ?? { ...rules, ...patch };
           fillRules(rulesForm, rules);
-          say("Rules saved.", "ok");
-          await refreshed("Saved");
+          savedRules = valuesOf(rulesForm);
+          forRules.say("Rules saved.", "ok");
+          await refreshed(forRules.say);
         } catch (error) {
-          say(error instanceof Error && !("status" in error) ? error.message : `The rules did not save (${describeError(error)}). Nothing changed; check the values and try again.`, "error");
+          forRules.say(error instanceof Error && !("status" in error) ? error.message : `The rules did not save (${describeError(error)}). Nothing changed; check the values and try again.`, "error");
+        } finally {
+          saving -= 1;
+          mark();
         }
       },
-    }),
-  );
+    });
+  rulesForm.append(el("div", { class: "sv-set-foot" }, saveRules, rulesNote), forRules.status);
 
   const toolsForm = el("div", { class: "sv-set-group", "data-group": "tools" });
   toolsForm.appendChild(el("h4", { class: "social-h" }, "Tools to promote"));
@@ -274,23 +330,38 @@ export function drawSettings(host: HTMLElement, view: SocialView, hooks: Setting
       ),
     );
   }
-  toolsForm.appendChild(
-    button("Save tools", {
+  const toolsNote = unsavedNote();
+  const saveTools = button("Save tools", {
       kind: "primary",
       title: "Save the tool switches, framing lines and image links",
       onClick: async () => {
-        replaceChildren(status, []);
+        replaceChildren(forTools.status, []);
+        saving += 1;
         try {
           const next = toolsFrom(toolsForm, tools);
+          const sent = valuesOf(toolsForm);
           await saveSocialTools(hooks.context, next);
           tools = next;
-          say("Tools saved.", "ok");
-          await refreshed("Saved");
+          savedTools = sent;
+          forTools.say("Tools saved.", "ok");
+          await refreshed(forTools.say);
         } catch (error) {
-          say(`The tools did not save (${describeError(error)}). Nothing changed; try again.`, "error");
+          forTools.say(`The tools did not save (${describeError(error)}). Nothing changed; try again.`, "error");
+        } finally {
+          saving -= 1;
+          mark();
         }
       },
-    }),
-  );
-  replaceChildren(host, [rulesForm, toolsForm, status]);
+    });
+  toolsForm.append(el("div", { class: "sv-set-foot" }, saveTools, toolsNote), forTools.status);
+  let savedRules = valuesOf(rulesForm);
+  let savedTools = valuesOf(toolsForm);
+  /** A value that waits for its Save says so there: it stays when the page is left, and would look saved. */
+  const mark = () => {
+    rulesNote.hidden = valuesOf(rulesForm) === savedRules;
+    toolsNote.hidden = valuesOf(toolsForm) === savedTools;
+  };
+  for (const form of [rulesForm, toolsForm]) for (const event of ["input", "change"]) form.addEventListener(event, mark);
+  replaceChildren(host, [rulesForm, toolsForm]);
+  return () => saving > 0 || valuesOf(rulesForm) !== savedRules || valuesOf(toolsForm) !== savedTools;
 }

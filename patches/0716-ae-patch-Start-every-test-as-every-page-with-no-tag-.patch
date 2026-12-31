@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:40:24 -0800
+Subject: [PATCH] [ae-patch] Start every test, as every page, with no tag of
+ the waiting list and no act in flight
+
+---
+ web/src/lib/aeServerQueue.ts       |  4 ++--
+ web/src/lib/aeWaitingCards.ts      | 15 +++++++--------
+ web/src/lib/aeWaitingMemo.ts       | 19 +++++++++++++++++++
+ web/src/lib/aeWaitingPoll.test.tsx | 22 ++++++++++++++++++++++
+ web/src/test-setup.ts              |  3 +++
+ 5 files changed, 53 insertions(+), 10 deletions(-)
+ create mode 100644 web/src/lib/aeWaitingMemo.ts
+
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 35d4da422692599a46c7b9ea0713665e8bb195b9..6f31a8b66edea30028072d74679a5a41aee13596 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -7,6 +7,7 @@
+ import type { QueryClient } from "@tanstack/react-query";
+ import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeActsInFlight } from "@/lib/aeWaitingMemo";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ /** What the owner did: answered a card, cleared it, or marked a step done or dropped. */
+@@ -181,8 +182,7 @@ export function aeTakeBackQueued(
+   };
+ }
+ 
+-// The acts posted and not yet answered, by item id: the item is queued, but not settled.
+-const inFlight = new Set<string>();
++const inFlight = aeActsInFlight;
+ 
+ /** Whether an act on this item is still on its way to the server. */
+ export function aeActInFlight(itemId: string): boolean {
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index d8ec3294875d1e4027e7c15d5abd15217d2c04c8..d0cff8d4ece28af4f147cce44778d9e080bb9dfe 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -8,6 +8,7 @@
+ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { aeBindWaitingClient, aeHoldLineAnswers } from "@/lib/aeServerQueue";
+ import { AeOpenCounts, aePromptsOf } from "@/lib/aeOpenCounts";
++import { aeResetWaitingMemo, aeWaitingMemo } from "@/lib/aeWaitingMemo";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import {
+@@ -401,8 +402,6 @@ async function readJson(res: Response): Promise<unknown> {
+ }
+ 
+ // The last full answer and its tag: a 304 hands back the same object, so nothing re-renders.
+-let lastTag: string | null = null;
+-let lastList: AeWaitingList | null = null;
+ 
+ const record = (raw: unknown): Record<string, number> =>
+   raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, number>) : {};
+@@ -427,21 +426,21 @@ export function aeReadWaitingList(body: Partial<AeWaitingList> | null): AeWaitin
+ 
+ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   const headers: Record<string, string> = {};
+-  if (lastTag && lastList) headers["If-None-Match"] = lastTag;
++  const memo = aeWaitingMemo;
++  if (memo.tag && memo.list) headers["If-None-Match"] = memo.tag;
+   const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
+   // Items a line in this tab's queue answers stay queued until it sends (aeHoldLineAnswers).
+-  if (res.status === 304 && lastList) return aeHoldLineAnswers(lastList);
++  if (res.status === 304 && memo.list) return aeHoldLineAnswers(memo.list);
+   if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+-  lastTag = res.headers?.get?.("ETag") ?? null;
+-  lastList = list;
++  memo.tag = res.headers?.get?.("ETag") ?? null;
++  memo.list = list;
+   return aeHoldLineAnswers(list);
+ }
+ 
+ /** Test seam: forget the last tag. */
+ export function aeResetWaitingTag(): void {
+-  lastTag = null;
+-  lastList = null;
++  aeResetWaitingMemo();
+ }
+ 
+ /**
+diff --git a/web/src/lib/aeWaitingMemo.ts b/web/src/lib/aeWaitingMemo.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..06aed47bb0eff82f08ffa764f6aa0bc4e71f2a8b
+--- /dev/null
++++ b/web/src/lib/aeWaitingMemo.ts
+@@ -0,0 +1,19 @@
++// What this tab holds of the waiting list between reads: the last tag and list, and the acts on
++// their way to the server. Module state, in a file no test mocks, so the test setup clears it
++// before each test; every sign-out reloads the page, which clears it there.
++import type { AeWaitingList } from "@/lib/aeWaitingCards";
++
++export const aeWaitingMemo: { tag: string | null; list: AeWaitingList | null } = {
++  tag: null,
++  list: null,
++};
++
++/** The acts posted and not yet answered, by item id: the item is queued, but not settled. */
++export const aeActsInFlight = new Set<string>();
++
++/** Forget the last read and every act on its way, as a fresh page starts. */
++export function aeResetWaitingMemo(): void {
++  aeWaitingMemo.tag = null;
++  aeWaitingMemo.list = null;
++  aeActsInFlight.clear();
++}
+diff --git a/web/src/lib/aeWaitingPoll.test.tsx b/web/src/lib/aeWaitingPoll.test.tsx
+index a6d212d0b8df0b856659afdcd1ad6d015bff1c77..c7eebe9e42a7b8fab27d5b55229ac8ebeecefe87 100644
+--- a/web/src/lib/aeWaitingPoll.test.tsx
++++ b/web/src/lib/aeWaitingPoll.test.tsx
+@@ -9,6 +9,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ import {
+   AE_WAITING_LIST_POLL_MS,
+   AE_WAITING_POLL_MS,
++  fetchAeWaiting,
+   useAeOpenCardCounts,
+   useAeOpenCards,
+ } from "./aeWaitingCards";
+@@ -116,3 +117,24 @@ describe("the waiting list has one poller", () => {
+     expect(fetchMock).toHaveBeenCalledTimes(1);
+   });
+ });
++
++// Review round 1, G6: the list's last tag is module state; it carried from one test into the next
++// as If-None-Match. Each test now starts with none, as a fresh page does.
++describe("G6: each test starts with no tag of the list", () => {
++  it("a read that brings a tag keeps it for the next read", async () => {
++    fetchMock.mockImplementation(async () => ({
++      ok: true,
++      status: 200,
++      headers: new Headers({ ETag: '"v1"' }),
++      json: async () => list,
++    }));
++    await fetchAeWaiting();
++    await fetchAeWaiting();
++    expect(fetchMock.mock.calls[1]![1].headers).toEqual({ "If-None-Match": '"v1"' });
++  });
++
++  it("the next test's first read sends no tag", async () => {
++    await fetchAeWaiting();
++    expect(fetchMock.mock.calls[0]![1].headers).toEqual({});
++  });
++});
+diff --git a/web/src/test-setup.ts b/web/src/test-setup.ts
+index 44eafeb5d016b3acb962473c7ed0e7a987e07069..1aff7875d68af3fc5a645d3863061ee2e5abed9d 100644
+--- a/web/src/test-setup.ts
++++ b/web/src/test-setup.ts
+@@ -1,6 +1,7 @@
+ import "@testing-library/jest-dom/vitest";
+ import { beforeEach, vi } from "vitest";
+ import { useAeSessionRailStore } from "@/lib/aeSessionRail";
++import { aeResetWaitingMemo } from "@/lib/aeWaitingMemo";
+ 
+ // The @lobehub icon packages have broken nested-module resolution
+ // under vitest; stub presentational glyphs so component modules that
+@@ -151,4 +152,6 @@ beforeEach(() => {
+   // omnigent-ae: cards answered in this tab are a module-level set; each test starts clear.
+   localStorage.setItem("ae.sessionRail.v1", JSON.stringify({ sessionOpenView: "panel" }));
+   useAeSessionRailStore.setState({ sessionOpenView: "panel" });
++  // omnigent-ae: the waiting list's last tag and acts in flight start clear, as on a fresh page.
++  aeResetWaitingMemo();
+ });

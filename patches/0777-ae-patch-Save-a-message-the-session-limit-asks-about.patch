@@ -1,0 +1,824 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:33:09 -0800
+Subject: [PATCH] [ae-patch] Save a message the session limit asks about
+ instead of holding its request
+
+A registry of two hooks (omnigent/server/ae_input_hold.py) lets the AE layer keep a message
+before the request-phase approval gate, answer the sender at once, and release it later. With no
+hook registered the route behaves as before. The web client puts a returned message back in the
+message box and shows a line that may have arrived.
+---
+ omnigent/server/ae_input_hold.py              | 125 ++++++++++++
+ .../server/routes/_sessions/orchestration.py  |  22 +-
+ .../server/routes/sessions/routes_events.py   |  13 +-
+ web/src/components/AeHeldMessages.tsx         | 134 ++++++++++++
+ web/src/lib/aeHeldMessages.test.tsx           | 170 ++++++++++++++++
+ web/src/lib/aeHeldMessages.ts                 | 192 ++++++++++++++++++
+ web/src/lib/aeVoiceLog.ts                     |   8 +-
+ web/src/pages/ChatPage.tsx                    |  14 ++
+ 8 files changed, 673 insertions(+), 5 deletions(-)
+ create mode 100644 omnigent/server/ae_input_hold.py
+ create mode 100644 web/src/components/AeHeldMessages.tsx
+ create mode 100644 web/src/lib/aeHeldMessages.test.tsx
+ create mode 100644 web/src/lib/aeHeldMessages.ts
+
+diff --git a/omnigent/server/ae_input_hold.py b/omnigent/server/ae_input_hold.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2307b1295e60f0af9efbe1b606a092efb5bcc95f
+--- /dev/null
++++ b/omnigent/server/ae_input_hold.py
+@@ -0,0 +1,125 @@
++"""Hooks that save a user message on the server instead of holding its request open.
++
++The input gate (:func:`omnigent.server.routes._sessions.orchestration._evaluate_input_policy`)
++parks the sender's request while a policy asks. A page that closes ends that request, and the
++gate reads the end as a refusal, so the words are gone. An out-of-tree module can register two
++async hooks here to keep the message instead:
++
++* ``before`` runs first, for every user message and slash command. It may answer a repeated
++  send or add the message to one that already waits, so order is kept.
++* ``on_ask`` runs where the gate would open, with the composed ASK result. It may save the
++  message, let it through once (:data:`PASS`), or refuse it.
++
++Each returns ``None`` for "go on as before" or a verdict dict: ``held`` (with ``hold_id`` and
++``line_id``), ``duplicate``, ``hold_refused`` (with ``reason``), ``deny`` (with ``reason``) or
++:data:`PASS`. The registry is process-local and empty until something registers, like
++:mod:`omnigent.server.ae_turn_edges`; empty, nothing changes.
++"""
++
++from __future__ import annotations
++
++import logging
++from collections.abc import Awaitable, Callable
++from typing import TYPE_CHECKING, Any
++
++from omnigent.errors import ErrorCode, OmnigentError
++
++if TYPE_CHECKING:
++    from fastapi import Request
++
++    from omnigent.policies.types import PolicyResult
++    from omnigent.server.schemas import SessionEventInput
++
++_log = logging.getLogger(__name__)
++
++Verdict = dict[str, Any]
++BeforeHook = Callable[["Request", str, "SessionEventInput"], Awaitable[Verdict | None]]
++AskHook = Callable[
++    ["Request", str, "SessionEventInput", "PolicyResult"], Awaitable[Verdict | None]
++]
++
++#: ``on_ask``: apply this ASK's labels and state as an accept would, and forward the message.
++PASS: Verdict = {"verdict": "pass"}
++
++_before: BeforeHook | None = None
++_on_ask: AskHook | None = None
++
++
++def register_input_hold(before: BeforeHook, on_ask: AskHook) -> None:
++    """Install both hooks, replacing any pair already there."""
++    global _before, _on_ask
++    _before, _on_ask = before, on_ask
++
++
++def reset_input_hold() -> None:
++    """Remove the hooks (server shutdown, tests)."""
++    global _before, _on_ask
++    _before = _on_ask = None
++
++
++async def before(request: Request, session_id: str, body: SessionEventInput) -> Verdict | None:
++    """The ``before`` hook's verdict; a hook that fails refuses, so no message overtakes one
++    that waits and the sender gets the words back."""
++    if _before is None:
++        return None
++    try:
++        return await _before(request, session_id, body)
++    except Exception:  # noqa: BLE001 -- the sender must hear about it, not get a policy denial
++        _log.exception("input hold: the before hook failed for session=%s", session_id)
++        return {
++            "verdict": "hold_refused",
++            "reason": "The server could not save this message. Try again.",
++        }
++
++
++async def on_ask(
++    request: Request, session_id: str, body: SessionEventInput, result: PolicyResult
++) -> Verdict | None:
++    """The ``on_ask`` hook's verdict; a hook that fails leaves the ordinary approval gate."""
++    if _on_ask is None:
++        return None
++    try:
++        return await _on_ask(request, session_id, body, result)
++    except Exception:  # noqa: BLE001 -- the ordinary gate still asks
++        _log.exception("input hold: the ask hook failed for session=%s", session_id)
++        return None
++
++
++def route_answer(
++    verdict: Verdict, session_id: str, live_status: str | None
++) -> dict[str, Any] | None:
++    """What ``POST /events`` answers for a hold verdict; ``None`` for a denial.
++
++    ``held`` also ends the sender's optimistic "working" state with an ``idle`` edge, as the
++    denial path does, unless a turn is really running.
++
++    :raises OmnigentError: 409 for ``hold_refused``, which makes the client restore the words.
++    """
++    kind = verdict.get("verdict")
++    if kind == "duplicate":
++        return {"queued": True, "duplicate": True}
++    if kind == "hold_refused":
++        raise OmnigentError(str(verdict["reason"]), code=ErrorCode.CONFLICT)
++    if kind != "held":
++        return None
++    from omnigent.server.routes._sessions.common import _session_status_cache
++    from omnigent.server.routes._sessions.helpers import _publish_status
++
++    if _session_status_cache.get(session_id, live_status) not in ("running", "waiting"):
++        _publish_status(session_id, "idle")
++    return {
++        "queued": False,
++        "held": True,
++        "hold_id": verdict["hold_id"],
++        "line_id": verdict["line_id"],
++    }
++
++
++__all__ = [
++    "PASS",
++    "before",
++    "on_ask",
++    "register_input_hold",
++    "reset_input_hold",
++    "route_answer",
++]
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index efb765845e4c41177d5b7a43077ab2a367a33efa..20447c4dab87676fc3a00e7a52476708f559a1da 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -118,7 +118,7 @@ from omnigent.runtime.policies.builder import (
+ )
+ from omnigent.runtime.policies.engine import PolicyEngine
+ from omnigent.runtime.workflow import _find_spec_by_name
+-from omnigent.server import session_live_state, shutdown_state
++from omnigent.server import ae_input_hold, session_live_state, shutdown_state
+ from omnigent.server._elicitation_registry import (
+     _harness_elicitation_owners,
+     _harness_elicitation_registry,
+@@ -9455,6 +9455,7 @@ async def _evaluate_input_policy(
+     actor: dict[str, str] | None = None,
+     file_store: FileStore | None = None,
+     artifact_store: ArtifactStore | None = None,
++    original_body: SessionEventInput | None = None,
+ ) -> dict[str, Any] | None:
+     """
+     Evaluate a user message against REQUEST (input) phase policy rules.
+@@ -9484,10 +9485,17 @@ async def _evaluate_input_policy(
+     :param actor: Authenticated principal, e.g.
+         ``{"run_as": "alice@example.com"}``. ``None`` when
+         identity is unknown.
++    :param original_body: The event as the client sent it, when *body* is a
++        stand-in built for the policies (a slash command). What
++        :mod:`omnigent.server.ae_input_hold` saves.
+     :returns: ``None`` on ALLOW or an approved ASK (fall through to the
+         forward path). A verdict dict ``{"verdict": "deny", "reason":
+         ...}`` on DENY or a declined / timed-out ASK.
+     """
++    sent_body = original_body or body
++    held = await ae_input_hold.before(request, session_id, sent_body)
++    if held is not None:
++        return held
+ 
+     user_text = _extract_user_text_from_event(body)
+     # A message with a text attachment (e.g. an uploaded CSV) may carry no typed
+@@ -9564,6 +9572,18 @@ async def _evaluate_input_policy(
+             "reason": result.reason or "Denied by policy",
+         }
+ 
++    held = await ae_input_hold.on_ask(request, session_id, sent_body, result)
++    if held is not None:
++        if held is not ae_input_hold.PASS:
++            return held
++        # The owner's accept on the saved message: the writes an approved gate makes.
++        if result.set_labels:
++            await asyncio.to_thread(engine.apply_label_writes, result.set_labels)
++        if result.state_updates:
++            with contextlib.suppress(ConversationNotFoundError):
++                await asyncio.to_thread(engine.apply_state_updates, result.state_updates)
++        return None
++
+     # ASK — park server-side for human approval. The REQUEST phase has no
+     # runner-side approval round-trip (the message has not been forwarded to
+     # a runner yet, so nothing would park on a "pending" verdict — it would
+diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
+index f55d58ebe1a91038b70a49bb2ee40596c0dcf25c..9745f0c19421a342d2ac08797f5595a544159021 100644
+--- a/omnigent/server/routes/sessions/routes_events.py
++++ b/omnigent/server/routes/sessions/routes_events.py
+@@ -68,7 +68,7 @@ from omnigent.runtime import (
+ )
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.runtime.policies.approval import _ELICITATION_MODE
+-from omnigent.server import ae_prompt_running, ae_turn_edges, presence
++from omnigent.server import ae_input_hold, ae_prompt_running, ae_turn_edges, presence
+ from omnigent.server._elicitation_registry import (
+     _harness_elicitation_owners,
+     _harness_elicitation_registry,
+@@ -1220,6 +1220,11 @@ def register_events_routes(
+                     "reason": "Denied by policy (policy evaluation error).",
+                 }
+             if _input_verdict is not None:
++                _hold_answer = ae_input_hold.route_answer(
++                    _input_verdict, session_id, conv.live_status
++                )
++                if _hold_answer is not None:
++                    return _hold_answer
+                 # DENY or ASK — don't forward to runner. Publish a
+                 # deny sentinel on the session stream so the
+                 # client/REPL sees feedback.
+@@ -1267,8 +1272,14 @@ def register_events_routes(
+                 runner_router,
+                 file_store=file_store,
+                 artifact_store=artifact_store,
++                original_body=body,
+             )
+             if _input_verdict is not None:
++                _hold_answer = ae_input_hold.route_answer(
++                    _input_verdict, session_id, conv.live_status
++                )
++                if _hold_answer is not None:
++                    return _hold_answer
+                 reason = _input_verdict.get("reason", "Denied by policy")
+                 _publish_policy_deny(session_id, reason)
+                 await _persist_policy_deny_sentinel(
+diff --git a/web/src/components/AeHeldMessages.tsx b/web/src/components/AeHeldMessages.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2728892700f9f0c4edd15a4e4f6871639bafb928
+--- /dev/null
++++ b/web/src/components/AeHeldMessages.tsx
+@@ -0,0 +1,134 @@
++// Brings messages the session limit held back to the message box, and shows a line that may have
++// arrived (omnigent-ae, 2026-12-17). See lib/aeHeldMessages.ts.
++import { useEffect, useRef, useState } from "react";
++import { Button } from "@/components/ui/button";
++import { showToast } from "@/components/ui/toast";
++import {
++  AE_HOLD_CARD_PREFIX,
++  aeAckTaken,
++  aeDismissUnsure,
++  aeFetchHeld,
++  aeTakeHold,
++  aeUnsureLines,
++} from "@/lib/aeHeldMessages";
++import { copyText } from "@/lib/clipboard";
++import { useChatStore } from "@/store/chatStore";
++
++const POLL_MS = 2_000;
++// One line's release may run 300 s on the server before it comes back.
++const POLL_FOR_MS = 330_000;
++// After a press, a device that is not in use lets the one that pressed take the words.
++const YIELD_MS = 5_000;
++
++const pause = (ms: number) =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, ms);
++  });
++
++export function AeHeldMessages({
++  sessionId,
++  onInsert,
++}: {
++  sessionId: string;
++  onInsert: (text: string, files: File[]) => void;
++}) {
++  // Counts this chat's answered limit cards: each answer starts a look at the server.
++  const answered = useChatStore((s) =>
++    s.blocks.reduce(
++      (n, b) =>
++        b.type === "elicitation" &&
++        b.elicitationId.startsWith(AE_HOLD_CARD_PREFIX) &&
++        b.status !== "pending"
++          ? n + 1
++          : n,
++      0,
++    ),
++  );
++  const [seen, setSeen] = useState(0);
++  const [unsure, setUnsure] = useState(() => aeUnsureLines(sessionId));
++  const insertRef = useRef(onInsert);
++  insertRef.current = onInsert;
++  const answeredBefore = useRef(answered);
++
++  useEffect(() => {
++    const onVisible = () => {
++      if (document.visibilityState === "visible") setSeen((n) => n + 1);
++    };
++    document.addEventListener("visibilitychange", onVisible);
++    return () => document.removeEventListener("visibilitychange", onVisible);
++  }, []);
++
++  useEffect(() => {
++    const gone = new AbortController();
++    const pressed = answered !== answeredBefore.current;
++    answeredBefore.current = answered;
++    const box = {
++      open: () => !gone.signal.aborted,
++      insert: (text: string, files: File[]) => insertRef.current(text, files),
++      say: (text: string) => showToast(text),
++    };
++    const look = async () => {
++      const until = Date.now() + POLL_FOR_MS;
++      if (pressed && !document.hasFocus()) await pause(YIELD_MS);
++      /* oxlint-disable no-await-in-loop -- a poll: each round waits for the one before */
++      while (box.open() && Date.now() < until) {
++        let more = true;
++        try {
++          const holds = await aeFetchHeld(sessionId);
++          for (const hold of holds) {
++            if (box.open() && hold.state === "returned") await aeTakeHold(hold, box);
++          }
++          if (box.open()) setUnsure(aeUnsureLines(sessionId));
++          await aeAckTaken();
++          // Without a press, a message that waits for one is no reason to keep asking.
++          more = holds.some((hold) => pressed || hold.state !== "held");
++        } catch {
++          // offline or a bad answer: ask again
++        }
++        if (!more) return;
++        await pause(POLL_MS);
++      }
++      /* oxlint-enable no-await-in-loop */
++    };
++    void look();
++    return () => {
++      gone.abort();
++    };
++  }, [sessionId, answered, seen]);
++
++  if (unsure.length === 0) return null;
++  const drop = (id: string) => {
++    aeDismissUnsure(id);
++    setUnsure(aeUnsureLines(sessionId));
++  };
++  return (
++    <div role="status" className="mx-3 mb-2 flex flex-col gap-2">
++      {unsure.map((line) => (
++        <div key={line.id} className="rounded-lg border border-border bg-card px-3 py-2 text-ui">
++          <p className="font-medium">May have arrived. Check the chat.</p>
++          <p className="line-clamp-3 whitespace-pre-wrap break-words text-muted-foreground">
++            {line.text}
++          </p>
++          <div className="mt-1 flex gap-2">
++            <Button
++              type="button"
++              size="sm"
++              variant="outline"
++              onClick={() =>
++                void copyText(line.text).then(
++                  () => showToast("Copied."),
++                  () => showToast("Could not copy. Select the text instead."),
++                )
++              }
++            >
++              Copy
++            </Button>
++            <Button type="button" size="sm" variant="ghost" onClick={() => drop(line.id)}>
++              Dismiss
++            </Button>
++          </div>
++        </div>
++      ))}
++    </div>
++  );
++}
+diff --git a/web/src/lib/aeHeldMessages.test.tsx b/web/src/lib/aeHeldMessages.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..bda33455e2d0919c003bf560750faaa492f3a252
+--- /dev/null
++++ b/web/src/lib/aeHeldMessages.test.tsx
+@@ -0,0 +1,170 @@
++// Number 16 of the held message tests (the other fifteen are the server's,
++// packages/ae_omni_policies/tests/test_held_messages.py in omnigent-ae).
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { useState } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++const copyMock = vi.hoisted(() => vi.fn(() => Promise.resolve()));
++vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
++
++import { AeHeldMessages } from "@/components/AeHeldMessages";
++import { aeComposerInsert } from "@/lib/aeComposerInsert";
++import { aeResetHeldMemory, type AeHold } from "@/lib/aeHeldMessages";
++import { useVoiceLogInsert } from "@/lib/aeVoiceLog";
++
++const line = (id: string, text: string, over: { unsure?: boolean; file?: string } = {}) => ({
++  id,
++  unsure: over.unsure ?? false,
++  event: {
++    type: "message",
++    data: {
++      content: [
++        { type: "input_text", text },
++        ...(over.file ? [{ type: "input_image", file_id: over.file }] : []),
++      ],
++    },
++  },
++});
++
++/** A server with these holds; `failAcks` acknowledgements are lost. */
++function serve(holds: AeHold[], failAcks = 0) {
++  const calls: string[] = [];
++  let left = holds;
++  let lost = failAcks;
++  fetchMock.mockImplementation((url: string) => {
++    calls.push(url);
++    const json = (status: number, body: unknown) =>
++      Promise.resolve(new Response(JSON.stringify(body), { status }));
++    if (url.includes("/content")) {
++      return Promise.resolve(
++        new Response("png", { status: 200, headers: { "Content-Type": "image/png" } }),
++      );
++    }
++    if (url.startsWith("/v1/ae/held?")) return json(200, { held: left });
++    const [, id, what] = /held\/([^/]+)\/(take|ack)$/.exec(url) ?? [];
++    const hold = left.find((h) => h.id === id);
++    if (what === "take") return hold ? json(200, { hold }) : json(404, {});
++    if (lost > 0) {
++      lost -= 1;
++      return Promise.reject(new TypeError("offline"));
++    }
++    left = left.filter((h) => h.id !== id);
++    return json(200, { ok: true });
++  });
++  return { calls, left: () => left };
++}
++
++const hold = (id: string, lines: AeHold["lines"], state: AeHold["state"] = "returned"): AeHold => ({
++  id,
++  session_id: "s1",
++  state,
++  note: "Not started. Your words are back.",
++  lines,
++});
++
++function Box({ typed }: { typed: string }) {
++  const [value, setValue] = useState(typed);
++  const [files, setFiles] = useState<File[]>([]);
++  useVoiceLogInsert(value, setValue);
++  return (
++    <>
++      <AeHeldMessages
++        sessionId="s1"
++        onInsert={(text, held) => {
++          aeComposerInsert(text);
++          setFiles((prev) => [...prev, ...held]);
++        }}
++      />
++      <textarea aria-label="box" value={value} onChange={(e) => setValue(e.target.value)} />
++      <output>{files.map((f) => f.type).join(",")}</output>
++    </>
++  );
++}
++
++const box = () => screen.getByLabelText("box") as HTMLTextAreaElement;
++
++beforeEach(() => {
++  vi.useFakeTimers({ shouldAdvanceTime: true });
++  localStorage.clear();
++  aeResetHeldMemory();
++  copyMock.mockClear();
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++});
++
++describe("16: a returned message comes back to the box", () => {
++  it("adds words and pictures to what is typed, then acknowledges", async () => {
++    const server = serve([
++      hold("h1", [line("a", "first", { file: "f1" }), line("b", "second")]),
++      hold("h2", [line("c", "third")]),
++    ]);
++    render(<Box typed="typing" />);
++    await waitFor(() => expect(server.left()).toEqual([]));
++    expect(box().value).toBe("typing\n\nfirst\n\nsecond\n\nthird");
++    expect(screen.getByText("image/png")).toBeTruthy();
++  });
++
++  it("survives a lost acknowledgement, also across a reload", async () => {
++    const server = serve([hold("h1", [line("a", "only once")])], 1);
++    const first = render(<Box typed="" />);
++    await waitFor(() => expect(box().value).toBe("only once"));
++    await waitFor(() => expect(server.calls.filter((c) => c.endsWith("/ack"))).toHaveLength(1));
++    expect(server.left()).toHaveLength(1);
++    first.unmount();
++    aeResetHeldMemory(); // the reload: only localStorage is left
++    render(<Box typed="only once" />);
++    await waitFor(() => expect(server.left()).toEqual([]));
++    expect(box().value).toBe("only once");
++    expect(server.calls.filter((c) => c.endsWith("/take"))).toHaveLength(1);
++  });
++
++  it("shows a line that may have arrived and never puts it in the box", async () => {
++    const server = serve([
++      hold("h1", [line("a", "maybe there", { unsure: true }), line("b", "surely not")]),
++    ]);
++    const first = render(<Box typed="" />);
++    await screen.findByText("May have arrived. Check the chat.");
++    expect(box().value).toBe("surely not");
++    await waitFor(() => expect(server.left()).toEqual([]));
++    // The server's copy is gone now, so a reload still shows it.
++    first.unmount();
++    aeResetHeldMemory();
++    render(<Box typed="" />);
++    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
++    expect(copyMock).toHaveBeenCalledWith("maybe there");
++    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
++    expect(screen.queryByText("May have arrived. Check the chat.")).toBeNull();
++    expect(box().value).toBe("");
++  });
++
++  it("asks once where the server refuses", async () => {
++    fetchMock.mockClear();
++    fetchMock.mockImplementation(() => Promise.resolve(new Response("{}", { status: 404 })));
++    render(<Box typed="" />);
++    await act(() => vi.advanceTimersByTimeAsync(10_000));
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("leaves a message alone that still waits, or that another device took", async () => {
++    const waiting = serve([hold("h1", [line("a", "waits")], "held")]);
++    const first = render(<Box typed="" />);
++    await waitFor(() => expect(waiting.calls).toHaveLength(1));
++    await act(() => vi.advanceTimersByTimeAsync(10_000));
++    expect(waiting.calls).toHaveLength(1); // no press, so no polling
++    first.unmount();
++    fetchMock.mockImplementation((url: string) =>
++      Promise.resolve(
++        url.includes("?")
++          ? new Response(JSON.stringify({ held: [hold("h2", [line("b", "theirs")])] }))
++          : new Response("{}", { status: 409 }),
++      ),
++    );
++    render(<Box typed="" />);
++    await act(() => vi.advanceTimersByTimeAsync(5_000));
++    expect(box().value).toBe("");
++  });
++});
+diff --git a/web/src/lib/aeHeldMessages.ts b/web/src/lib/aeHeldMessages.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8d6afaebaf7a3c01a399e1e87d8a9390afd4d5a
+--- /dev/null
++++ b/web/src/lib/aeHeldMessages.ts
+@@ -0,0 +1,192 @@
++// Messages the server saved while the session limit asked, coming back to the message box
++// (omnigent-ae, 2026-12-17). The server keeps a returned message until a device takes it, puts
++// its words and pictures in the box and acknowledges it; the acknowledgement deletes the record.
++// This browser remembers what it took, so a lost acknowledgement never inserts the words twice.
++import { authenticatedFetch } from "@/lib/identity";
++
++export interface AeHeldLine {
++  id: string;
++  unsure: boolean;
++  event: { type: string; data: Record<string, unknown> };
++}
++
++export interface AeHold {
++  id: string;
++  session_id: string;
++  state: "held" | "releasing" | "returned";
++  note: string | null;
++  lines: AeHeldLine[];
++}
++
++/** A line that may have reached the chat: shown with a Copy button, never put in the box. */
++export interface AeUnsureLine {
++  id: string;
++  text: string;
++}
++
++interface Taken {
++  session: string;
++  at: number;
++  acked: boolean;
++  unsure: AeUnsureLine[];
++}
++
++export const AE_HOLD_CARD_PREFIX = "elicit_hold_";
++const TAKEN_KEY = "ae-held-taken";
++const KEEP_MS = 30 * 24 * 3600_000;
++const JSON_HEADERS = { "Content-Type": "application/json" };
++
++function readTaken(): Record<string, Taken> {
++  try {
++    const raw: unknown = JSON.parse(localStorage.getItem(TAKEN_KEY) ?? "{}");
++    return raw && typeof raw === "object" ? (raw as Record<string, Taken>) : {};
++  } catch {
++    return {};
++  }
++}
++
++// Storage can be full or blocked; this page still remembers for as long as it is open.
++let memory: Record<string, Taken> | null = null;
++
++function taken(): Record<string, Taken> {
++  return { ...readTaken(), ...memory };
++}
++
++function writeTaken(next: Record<string, Taken>): void {
++  const now = Date.now();
++  memory = Object.fromEntries(
++    Object.entries(next).filter(
++      ([, t]) => (!t.acked || t.unsure.length > 0) && now - t.at < KEEP_MS,
++    ),
++  );
++  try {
++    localStorage.setItem(TAKEN_KEY, JSON.stringify(memory));
++  } catch {
++    // kept in `memory`
++  }
++}
++
++/** Test seam: a fresh page (storage survives, memory does not). */
++export function aeResetHeldMemory(): void {
++  memory = null;
++}
++
++export function aeUnsureLines(sessionId: string): AeUnsureLine[] {
++  return Object.values(taken())
++    .filter((t) => t.session === sessionId)
++    .flatMap((t) => t.unsure);
++}
++
++export function aeDismissUnsure(lineId: string): void {
++  writeTaken(
++    Object.fromEntries(
++      Object.entries(taken()).map(([id, t]) => [
++        id,
++        { ...t, unsure: t.unsure.filter((line) => line.id !== lineId) },
++      ]),
++    ),
++  );
++}
++
++const held = (path: string) => `/v1/ae/held${path}`;
++
++export async function aeFetchHeld(sessionId: string): Promise<AeHold[]> {
++  const res = await authenticatedFetch(held(`?session_id=${encodeURIComponent(sessionId)}`));
++  // Not this reader's chat, or a server without the route: asking again would not help.
++  if (res.status >= 400 && res.status < 500) return [];
++  if (!res.ok) throw new Error(`Could not read the saved messages (${res.status})`);
++  return ((await res.json()) as { held?: AeHold[] }).held ?? [];
++}
++
++const post = (holdId: string, what: "take" | "ack") =>
++  authenticatedFetch(held(`/${encodeURIComponent(holdId)}/${what}`), {
++    method: "POST",
++    headers: JSON_HEADERS,
++    body: "{}",
++  });
++
++interface Block {
++  type?: string;
++  text?: string;
++  file_id?: string;
++  filename?: string;
++}
++
++function blocksOf(line: AeHeldLine): Block[] {
++  const { content } = line.event.data;
++  if (typeof content === "string") return [{ text: content }];
++  return Array.isArray(content) ? (content as Block[]) : [];
++}
++
++export function aeHeldText(line: AeHeldLine): string {
++  if (line.event.type === "slash_command") {
++    const { name, arguments: args } = line.event.data;
++    return `/${String(name ?? "")} ${String(args ?? "")}`.trim();
++  }
++  return blocksOf(line)
++    .map((b) => b.text ?? "")
++    .filter(Boolean)
++    .join("\n");
++}
++
++/** A picture or file of a saved line; null when the server no longer has it. */
++async function readFile(sessionId: string, block: Block): Promise<File | null> {
++  const res = await authenticatedFetch(
++    `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(block.file_id ?? "")}/content`,
++  );
++  if (res.status === 404) return null;
++  if (!res.ok) throw new Error(`Could not read a saved picture (${res.status})`);
++  const blob = await res.blob();
++  const type = blob.type.split(";")[0] ?? "";
++  return new File([blob], block.filename ?? `picture.${type.split("/")[1] || "png"}`, { type });
++}
++
++/** Tell the server every taken message landed; a failure stays for the next call. */
++export async function aeAckTaken(): Promise<void> {
++  for (const [id, entry] of Object.entries(taken())) {
++    if (entry.acked) continue;
++    try {
++      // oxlint-disable-next-line no-await-in-loop -- each one edits what the last one wrote
++      const res = await post(id, "ack");
++      const now = taken();
++      if (res.ok && now[id]) writeTaken({ ...now, [id]: { ...now[id], acked: true } });
++    } catch {
++      // offline: the next poll, focus or chat open tries again
++    }
++  }
++}
++
++export interface AeHeldBox {
++  /** Whether this chat's box is still the one on screen. */
++  open: () => boolean;
++  insert: (text: string, files: File[]) => void;
++  /** Says why the words are back, and what could not come back with them. */
++  say: (text: string) => void;
++}
++
++/** Put one returned message in the box. False: another device has it, or the box went away. */
++export async function aeTakeHold(hold: AeHold, box: AeHeldBox): Promise<boolean> {
++  if (taken()[hold.id]) return true; // inserted before; only the acknowledgement is owed
++  const res = await post(hold.id, "take");
++  if (!res.ok) return false;
++  const { hold: mine } = (await res.json()) as { hold: AeHold };
++  const back = mine.lines.filter((line) => !line.unsure);
++  const wanted = back.flatMap(blocksOf).filter((b) => b.file_id);
++  const files = await Promise.all(wanted.map((b) => readFile(mine.session_id, b)));
++  if (!box.open() || taken()[mine.id]) return false;
++  const unsure = mine.lines
++    .filter((line) => line.unsure)
++    .map((line) => ({ id: line.id, text: aeHeldText(line) }));
++  writeTaken({
++    ...taken(),
++    [mine.id]: { session: mine.session_id, at: Date.now(), acked: false, unsure },
++  });
++  const got = files.filter((f): f is File => f !== null);
++  const text = back.map(aeHeldText).filter(Boolean).join("\n\n");
++  if (text || got.length > 0) box.insert(text, got);
++  const missing = files.length - got.length;
++  const why = [mine.note, missing > 0 ? "A picture could not be read back." : null];
++  const said = why.filter(Boolean).join(" ");
++  if (said) box.say(said);
++  return true;
++}
+diff --git a/web/src/lib/aeVoiceLog.ts b/web/src/lib/aeVoiceLog.ts
+index 114b89c6a541106620d4214be54383f5edd0b2ce..f210a2332183d386e8bb96c9682ee3af3655f24f 100644
+--- a/web/src/lib/aeVoiceLog.ts
++++ b/web/src/lib/aeVoiceLog.ts
+@@ -232,9 +232,11 @@ export function useVoiceLogInsert(value: string, setValue: (next: string) => voi
+       if (!text) return;
+       const current = valueRef.current;
+       // A slash command takes what follows as arguments, so the log goes before it.
+-      if (!current) setRef.current(text);
+-      else if (current.trimStart().startsWith("/")) setRef.current(`${text}\n\n${current}`);
+-      else setRef.current(`${current}\n\n${text}`);
++      let next = `${current}\n\n${text}`;
++      if (!current) next = text;
++      else if (current.trimStart().startsWith("/")) next = `${text}\n\n${current}`;
++      valueRef.current = next; // a second insert before the next render adds to this one
++      setRef.current(next);
+     };
+     window.addEventListener(INSERT_EVENT, onInsert);
+     return () => window.removeEventListener(INSERT_EVENT, onInsert);
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 7a2973baaf1a1696fffc7eadd0e8428b7850455b..5b13fde2cd96ce422abf2358b8fb164c14d6a94c 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -1,4 +1,5 @@
+ import { useAeComposerAnswer } from "@/lib/aeComposerAnswer";
++import { aeComposerInsert } from "@/lib/aeComposerInsert";
+ import { aeParksThisTurn } from "@/lib/aeFamilyPrompts";
+ import { SelectionPopup } from "@/components/chat/SelectionPopup";
+ import { useLoadedConversations } from "@/hooks/useSidebarData";
+@@ -75,6 +76,7 @@ import { AE_MENU_NOTE_CLASS, AE_MENU_WIDTH_CLASS } from "@/lib/aeMenuRow";
+ import { aeModelRowForDigit } from "@/lib/aeModelShortcut";
+ import { AePlanLimitsPopover } from "@/components/AePlanLimits";
+ import { AeActionDock } from "@/components/AeActionDock";
++import { AeHeldMessages } from "@/components/AeHeldMessages";
+ import { AeTokenDefrag } from "@/components/AeTokenDefrag";
+ import { SessionTeamControl } from "@/components/AeTeamControl";
+ import { aeNoteStartOn } from "@/hooks/useAeSessionPreset";
+@@ -3691,6 +3693,18 @@ function ComposerImpl(
+           bottom corners when the surface below is at least as wide,
+           otherwise page background shows and the tray floats detached. */}
+       <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
++        {/* [ae] Only once this chat's draft is in the box, or the words land in the last one's. */}
++        {composerSessionId && settledConversationId === composerSessionId && !isReadOnly ? (
++          <AeHeldMessages
++            key={`ae-held:${composerSessionId}`}
++            sessionId={composerSessionId}
++            onInsert={(text, held) => {
++              dirtyRef.current = true;
++              aeComposerInsert(text);
++              if (held.length > 0) addFiles(held);
++            }}
++          />
++        ) : null}
+         {/* Queued messages — peeks above the workspace bar like the
+             sub-agent tray. Lists follow-ups held while the agent is busy;
+             drains FIFO on idle. Scope to this conversation so a queue held

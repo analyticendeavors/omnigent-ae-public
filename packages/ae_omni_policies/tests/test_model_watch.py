@@ -656,3 +656,124 @@ async def test_a_longer_ids_task_never_stands_in_for_a_shorter_id(api: FakeApi) 
     ]
     model_watch.record(_report(_probe("claude-opus-6")), NOW)
     assert await model_watch.notify("claude-opus-6", "text", NOW) == "t1"
+
+
+# Azure OpenAI (2026-12-02)
+
+
+def _azure(model_id: str = "gpt-6.2-sol", supersedes: str = "gpt-6.1-sol", **kw: Any) -> Any:
+    return {"id": model_id, "host": "two.openai.azure.com", "supersedes": supersedes} | kw
+
+
+def _azure_report(*rows: dict[str, Any]) -> model_watch.ReportPost:
+    return model_watch.ReportPost.model_validate(
+        {"host": "box", "scanned_at": "2026-11-10T11:58:00Z", "azure": list(rows)}
+    )
+
+
+async def _no_review() -> preset_review.RunNow:
+    raise AssertionError("an Azure id never starts a preset review")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"host": "two.openai.azure.com.evil.example"},
+        {"host": "example.com"},
+        {"id": "gpt-6.1-sol"},
+        {"id": "gpt-6-sol"},
+        {"id": "gpt-6.2-astra"},
+        {"id": "gpt-6.2-sol-2026-12-01"},
+        {"supersedes": "my-deployment"},
+        {"extra": 1},
+    ],
+)
+def test_the_report_refuses_a_malformed_azure_row(change: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        _azure_report(_azure() | change)
+
+
+def test_the_report_caps_its_azure_rows() -> None:
+    rows = [_azure(f"gpt-6.{n + 2}-sol") for n in range(model_watch.MAX_AZURE + 1)]
+    with pytest.raises(ValidationError):
+        _azure_report(*rows)
+    assert _report().azure == []
+
+
+async def test_a_new_azure_id_files_one_reminder_once(api: FakeApi) -> None:
+    assert model_watch.record(_azure_report(_azure()), NOW) == []
+    await model_watch.sweep(NOW, _no_review, "admin")
+    (task,) = api.created
+    assert task["title"] == "New Azure model: gpt-6.2-sol"
+    assert task["notes"].splitlines()[0] == (
+        "Azure: gpt-6.2-sol is now listed on two.openai.azure.com (you run gpt-6.1-sol). "
+        "Check quota, then redeploy."
+    )
+    assert task["notes"].splitlines()[-1] == "Azure model key: gpt-6.2-sol"
+    assert task["reminder_at"] == "2026-11-10T12:03:00Z"
+    stored = model_watch.store().read()["azure"]["gpt-6.2-sol"]
+    assert stored["task_id"] == "t1" and stored["notify"]["status"] == "sent"
+    # The same id again, from this resource or another: kept once, never reminded again.
+    model_watch.record(_azure_report(_azure(), _azure(host="one.openai.azure.com")), NOW)
+    await model_watch.sweep(NOW + timedelta(hours=6), _no_review, "admin")
+    assert len(api.created) == 1
+    assert model_watch.store().read()["models"] == {}
+
+
+async def test_an_azure_reminder_already_open_is_not_filed_again(api: FakeApi) -> None:
+    api.open_tasks = [
+        {
+            "id": "t9",
+            "origin_surface": taskstore.ORIGIN_SURFACE,
+            "notes": "Azure: earlier\n\nAzure model key: gpt-6.2-sol",
+        }
+    ]
+    model_watch.record(_azure_report(_azure()), NOW)
+    assert await model_watch.remind_azure(NOW) == ["gpt-6.2-sol"]
+    assert api.created == []
+    assert model_watch.store().read()["azure"]["gpt-6.2-sol"]["task_id"] == "t9"
+
+
+async def test_azure_reminder_retries_stop_after_five_attempts(
+    api: FakeApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def down(_fields: dict[str, Any]) -> taskstore.Result:
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(api, "create_task", down)
+    model_watch.record(_azure_report(_azure()), NOW)
+    for _ in range(8):
+        await model_watch.remind_azure(NOW)
+    slot = model_watch.store().read()["azure"]["gpt-6.2-sol"]["notify"]
+    assert slot["attempts"] == model_watch.MAX_NOTIFY_ATTEMPTS
+    assert slot["status"] == "pending" and "ConnectError" in slot["last_error"]
+
+
+async def test_no_task_store_skips_the_azure_reminder(
+    api: FakeApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AE_CF_ACCESS_CLIENT_ID")
+    model_watch.record(_azure_report(_azure()), NOW)
+    assert await model_watch.remind_azure(NOW) == []
+    assert model_watch.store().read()["azure"]["gpt-6.2-sol"]["notify"]["status"] == "skipped"
+    assert api.created == []
+
+
+def test_a_state_file_from_before_azure_reads_with_an_empty_map(tmp_path: Any) -> None:
+    path = tmp_path / "watch.json"
+    path.write_text('{"version": 1, "last_report": null, "models": {}}')
+    model_watch.reset_store(model_watch.WatchStore(path))
+    assert model_watch.store().read()["azure"] == {}
+    model_watch.record(_azure_report(_azure()), NOW)
+    assert list(model_watch.store().read()["azure"]) == ["gpt-6.2-sol"]
+
+
+async def test_remind_azure_never_raises(api: FakeApi, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def explode(*_a: Any, **_k: Any) -> bool:
+        raise RuntimeError("store broke")
+
+    monkeypatch.setattr(model_watch, "_remind_azure_once", explode)
+    model_watch.record(_azure_report(_azure(), _azure("gpt-6.3-sol")), NOW)
+    assert await model_watch.remind_azure(NOW) == []
+    model_watch.store().update(lambda data: data["azure"].update(junk="not a mapping"))
+    assert await model_watch.remind_azure(NOW) == []

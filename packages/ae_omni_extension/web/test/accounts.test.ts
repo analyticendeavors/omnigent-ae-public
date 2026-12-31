@@ -3,18 +3,7 @@
 // GET /v1/ae/limits/accounts.
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  accountRow,
-  accountsSection,
-  accountsTile,
-  activateAccounts,
-  ageText,
-  deactivateAccounts,
-  fullest,
-  liveText,
-  POLL_MS,
-  resetText,
-} from "../src/accounts";
+import { accountsSection, accountsTile, activateAccounts, deactivateAccounts, POLL_MS } from "../src/accounts";
 import type { AccountRow, AccountsAnswer, AccountWindow } from "../src/api";
 import { getTile, resetTiles } from "../src/tiles";
 import { resetAttention, setAttention } from "../src/attentionStore";
@@ -109,7 +98,7 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
 }
 
 const labels = (node: ParentNode) =>
-  [...node.querySelectorAll(".acct-label")].map((item) => item.textContent);
+  [...node.querySelectorAll(".at-name")].map((item) => item.textContent);
 const notices = (node: ParentNode) =>
   [...node.querySelectorAll(".notice")].map((item) => item.textContent);
 
@@ -130,127 +119,25 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("the words", () => {
-  it("says how old a reading is, or that there is none", () => {
-    expect(ageText(null, NOW)).toBe("no reading yet");
-    expect(ageText("not a date", NOW)).toBe("no reading yet");
-    expect(ageText(new Date(NOW - 20_000).toISOString(), NOW)).toBe("as of just now");
-    expect(ageText(new Date(NOW - 12 * 60_000).toISOString(), NOW)).toBe("as of 12m ago");
-    expect(ageText(new Date(NOW - 3 * HOUR).toISOString(), NOW)).toBe("as of 3h ago");
-    expect(ageText(new Date(NOW - 50 * HOUR).toISOString(), NOW)).toBe("as of 2d ago");
-  });
-
-  it("names the reset, or says the window has reset since the reading", () => {
-    expect(resetText(win("five_hour", 1, 300), NOW)).toMatch(/^resets /);
-    expect(resetText(win("five_hour", 1, 300, -60_000), NOW)).toBe("reset since this reading");
-    expect(resetText({ ...win("five_hour", 1, 300), resets_at: null }, NOW)).toBe("");
-  });
-
-  it("counts live sessions only where they are counted", () => {
-    expect(liveText(row())).toBe("2 live sessions");
-    expect(liveText(row({ live_sessions: 1 }))).toBe("1 live session");
-    expect(liveText(row({ live_sessions: 0 }))).toBe("No live session");
-    expect(liveText(codex())).toBe("");
-  });
-
-  it("finds the fullest window, skipping one that has reset since", () => {
-    const top = fullest([row(), codex()], NOW);
-    expect([top?.row.label, top?.name, top?.percent]).toEqual(["Codex", "weekly", 92]);
-    const reset = codex();
-    reset.weekly = win("codex.secondary", 99, 10080, -60_000);
-    expect(fullest([reset], NOW)?.percent).toBe(12);
-    expect(fullest([unread("Mine", "Personal")], NOW)).toBeNull();
-  });
-
-  it("colours the tile by the fullest window: 70 amber, 90 red", () => {
-    expect(accountsTile([row()], NOW).health).toBe("ok");
-    expect(accountsTile([row({ five_hour: win("five_hour", 70, 300) })], NOW).health).toBe(
-      "attention",
-    );
-    const near = accountsTile([row(), codex()], NOW);
-    expect(near).toMatchObject({
-      value: "2",
-      health: "problem",
-      summary: "Codex 92% weekly",
-    });
-    expect(near.note).toMatch(/Manage in Settings$/);
-    expect(near.title).toMatch(/Settings > Claude accounts/);
-    expect(accountsTile([unread("Mine", "Personal")], NOW)).toMatchObject({
-      health: "idle",
-      summary: "1 account, no reading yet",
-    });
-  });
-});
-
-describe("a row", () => {
-  it("draws the label, plan, both bars, live sessions and the age", () => {
-    const node = accountRow(row(), NOW);
-    expect(node.querySelector(".acct-label")?.textContent).toBe("AE Default");
-    expect(node.querySelector(".acct-plan")?.textContent).toBe("Max");
-    const bars = [...node.querySelectorAll<HTMLElement>(".acct-bar")];
-    expect(bars.map((bar) => bar.querySelector(".acct-bar-value")?.textContent)).toEqual([
-      "38%",
-      "61%",
-    ]);
-    expect(bars.map((bar) => bar.getAttribute("aria-valuenow"))).toEqual(["38", "61"]);
-    expect(bars[0]?.getAttribute("aria-label")).toMatch(/^5-hour: 38% used, resets /);
-    expect(node.querySelector<HTMLElement>(".acct-fill")?.style.width).toBe("38%");
-    expect(node.querySelector(".acct-meta")?.textContent).toBe("2 live sessions · as of 3h ago");
-  });
-
-  it("uses the 70 and 90 steps on each bar, and marks a window that has reset", () => {
-    const tones = (r: AccountRow) =>
-      [...accountRow(r, NOW).querySelectorAll(".acct-bar")].map((bar) => bar.className);
-    expect(
-      tones(row({ five_hour: win("five_hour", 69, 300), weekly: win("seven_day", 70, 10080) })),
-    ).toEqual(["acct-bar acct-ok", "acct-bar acct-warn"]);
-    expect(
-      tones(row({ five_hour: win("five_hour", 90, 300), weekly: win("seven_day", 1, 10080, -1) })),
-    ).toEqual(["acct-bar acct-err", "acct-bar acct-reset"]);
-    // Over 100 (a spend limit past its cap) still fills the bar to the end only.
-    const over = accountRow(row({ five_hour: win("five_hour", 140, 300) }), NOW);
-    expect(over.querySelector<HTMLElement>(".acct-fill")?.style.width).toBe("100%");
-  });
-
-  it("draws only the window a plan has, and No reading when a read row has neither", () => {
-    const weeklyOnly = accountRow(row({ five_hour: null }), NOW);
-    expect(
-      [...weeklyOnly.querySelectorAll(".acct-bar-name")].map((name) => name.textContent),
-    ).toEqual(["Weekly"]);
-    expect(weeklyOnly.textContent).not.toContain("No reading");
-    const none = accountRow(row({ five_hour: null, weekly: null }), NOW);
-    expect([...none.querySelectorAll(".acct-bar-none")]).toHaveLength(2);
-    expect(none.textContent).toContain("No reading");
-  });
-
-  it("says no reading yet for a signed-in account the relay has not read", () => {
-    const node = accountRow(unread("Mine", "Personal"), NOW);
-    expect(node.classList.contains("acct-unread")).toBe(true);
-    expect(node.querySelector(".acct-bars")).toBeNull();
-    expect(node.querySelector(".acct-plan")).toBeNull();
-    expect(node.querySelector(".acct-meta")?.textContent).toBe("No live session · no reading yet");
+describe("the tile on the Services tab", () => {
+  it("names the accounts without a fresh reading, unless the band's words already do", () => {
+    const weekly = win("seven_day", 20, 10080, 3 * 24 * HOUR);
+    const fresh = row({ weekly, observed_at: new Date(NOW - 5 * 60_000).toISOString() });
+    const old = row({ weekly, observed_at: new Date(NOW - 30 * HOUR).toISOString() });
+    const full = row({ observed_at: fresh.observed_at, weekly: { ...weekly, used_percent: 100 } });
+    expect(accountsTile([fresh], NOW).also).toBeUndefined();
+    expect(accountsTile([full, old, unread("Mine", "m")], NOW).also).toBe("2 without a fresh reading");
+    expect(accountsTile([fresh, old], NOW)).toMatchObject({ summary: "1 without a fresh reading" });
+    expect(accountsTile([fresh, old], NOW).also).toBeUndefined();
   });
 });
 
 describe("the section", () => {
-  it("groups the rows Claude then Codex and hands the page its tile", async () => {
-    const { context } = stubContext([ok(answer([codex(), row(), unread("Mine", "Personal")]))]);
+  it("draws the tiles in the server's order and hands the page its tile", async () => {
+    const { context } = stubContext([ok(answer([codex(), row(), unread("Mine", "m")]))]);
     const node = await mount(context);
-    const groups = [...node.querySelectorAll<HTMLElement>(".acct-group")];
-    expect(groups.map((group) => group.dataset.group)).toEqual(["claude", "codex"]);
-    expect(groups.map((group) => group.querySelector(".acct-group-h")?.textContent)).toEqual([
-      "Claude",
-      "Codex",
-    ]);
-    expect(labels(node)).toEqual(["AE Default", "Mine", "Codex"]);
-    expect(node.querySelector(".accounts-refreshed")?.textContent).toMatch(/^Updated /);
-    expect(getTile("accounts")).toMatchObject({ value: "3", health: "problem" });
-  });
-
-  it("leaves out a group with no account", async () => {
-    const { context } = stubContext([ok(answer([row()]))]);
-    const node = await mount(context);
-    expect(node.querySelector('[data-group="codex"]')).toBeNull();
+    expect(labels(node)).toEqual(["Codex", "AE Default", "Mine"]);
+    expect(getTile("accounts")).toMatchObject({ value: "3", health: "problem", summary: "Codex almost used up" });
   });
 
   it("reads again every minute and on focus", async () => {
@@ -263,15 +150,17 @@ describe("the section", () => {
     expect(request).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(POLL_MS);
     expect(request).toHaveBeenCalledTimes(2);
-    expect(node.querySelector(".acct-bar-value")?.textContent).toBe("75%");
+    expect(node.querySelector(".at-more")?.textContent).toContain("5 hours: 25% left");
     window.dispatchEvent(new Event("focus"));
     await flush();
     expect(request).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the last good rows and marks the tile when a read fails", async () => {
-    const { context } = stubContext([ok(answer([row()])), failed(502, "upstream down")]);
+    const fresh = row({ observed_at: new Date(Date.now()).toISOString() });
+    const { context } = stubContext([ok(answer([fresh])), failed(502, "upstream down")]);
     const node = await mount(context);
+    vi.setSystemTime(Date.now() + 1000);
     window.dispatchEvent(new Event("focus"));
     await flush();
     expect(labels(node)).toEqual(["AE Default"]);
@@ -280,6 +169,9 @@ describe("the section", () => {
     const tile = getTile("accounts");
     expect(tile?.note).toMatch(/last answer$/);
     expect(tile?.health).toBe("attention");
+    // The tile itself says it at this draw, not two reads later.
+    expect(node.querySelector(".at")?.textContent).toContain("Not refreshed since");
+    expect(node.querySelector<HTMLElement>(".at")?.dataset.tone).not.toBe("ok");
   });
 
   it("does not say the same failure twice", async () => {

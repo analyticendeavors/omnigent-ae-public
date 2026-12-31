@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:30:06 -0800
+Subject: [PATCH] [ae-patch] Keep split panes on the desktop tray, re-measure
+ the phone pane when the bar moves, and take focus out of the hidden message
+ box
+
+---
+ web/src/components/AeActionDock.test.tsx | 102 ++++++++++++++++++++++-
+ web/src/components/AeActionDock.tsx      |  31 +++++--
+ web/src/lib/aeFullPane.test.ts           |  12 ++-
+ web/src/lib/aeFullPane.ts                |  23 +++--
+ 4 files changed, 152 insertions(+), 16 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 2fad62fee3337a73d84e455375d8b8175ef4c8cb..223d9a031d946ea3561028a5fced14572cea760a 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1,5 +1,6 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import type * as PlanModule from "@/lib/aeCompactPlan";
++import type * as SplitModule from "@/lib/aeSplitLayout";
+ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { MemoryRouter, useLocation } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+@@ -18,8 +19,12 @@ vi.mock("@/lib/aeFamilyRead", () => ({
+ }));
+ 
+ // A phone's width opens the timeline as the full pane; the default is a desktop.
+-const viewport = vi.hoisted(() => ({ mobile: false }));
++const viewport = vi.hoisted(() => ({ mobile: false, splitPane: false }));
+ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => viewport.mobile }));
++vi.mock("@/lib/aeSplitLayout", async (importOriginal) => ({
++  ...(await importOriginal<typeof SplitModule>()),
++  isAeSplitPane: () => viewport.splitPane,
++}));
+ 
+ import { useAePublishDockQuestions } from "@/hooks/useAeActionDockItems";
+ import { AE_FULL_PANE_FORM_CLASS } from "@/lib/aeFullPane";
+@@ -212,6 +217,7 @@ beforeEach(() => {
+   vi.mocked(authenticatedFetch).mockReset();
+   window.localStorage.clear();
+   viewport.mobile = false;
++  viewport.splitPane = false;
+ });
+ 
+ afterEach(() => {
+@@ -1591,7 +1597,11 @@ describe("the dock with the chat's progress", () => {
+       box.setSelectionRange(4, 4);
+       const form = screen.getByTestId("form");
+       // The form's class hides its card while anything in it carries the marker.
+-      expect(form).toHaveClass("has-[[data-ae-full]]:[&_[data-composer-card]]:hidden");
++      expect(form).toHaveClass(
++        "has-[[data-ae-full]]:[&_[data-composer-card]]:hidden",
++        // The plan mode line under the card hides with it.
++        "has-[[data-ae-full]]:[&_[data-testid=composer-status-line]]:hidden",
++      );
+       expect(form.matches(":has([data-ae-full])")).toBe(false);
+       fireEvent.click(track);
+       const tray = screen.getByTestId("ae-dock-tray");
+@@ -1616,6 +1626,86 @@ describe("the dock with the chat's progress", () => {
+       expect(document.activeElement).toBe(track);
+     });
+ 
++    it("a split pane keeps the desktop tray, though its frame is phone narrow", async () => {
++      viewport.splitPane = true;
++      const { track } = await renderBoth();
++      fireEvent.click(track);
++      expect(screen.getByTestId("ae-dock-tray")).not.toHaveAttribute("data-ae-full");
++      expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-h-[60dvh]");
++      expect(screen.queryByTestId("ae-full-close")).toBeNull();
++    });
++
++    it("takes focus out of the hidden message box, so typing cannot reach its draft", async () => {
++      const { track } = await renderBoth();
++      const box = screen.getByRole("textbox", { name: "Message" });
++      box.focus();
++      expect(document.activeElement).toBe(box);
++      // A phone tap leaves focus where it was; the click here moves none either.
++      fireEvent.click(track);
++      expect(screen.getByTestId("ae-dock-tray")).toHaveAttribute("data-ae-full");
++      expect(document.activeElement).not.toBe(box);
++    });
++
++    it("Escape on the Close row puts focus on the track, not the page", async () => {
++      const { track } = await renderBoth();
++      fireEvent.click(track);
++      const close = screen.getByTestId("ae-full-close");
++      close.focus();
++      fireEvent.keyDown(document, { key: "Escape" });
++      expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++      expect(document.activeElement).toBe(track);
++    });
++
++    it("re-measures when the bar moves without resizing: keyboard or chat column", async () => {
++      const observers: { fire: () => void; targets: Element[] }[] = [];
++      class StubObserver {
++        targets: Element[] = [];
++        fire: () => void;
++        constructor(fire: () => void) {
++          this.fire = fire;
++          observers.push(this);
++        }
++        observe(target: Element) {
++          this.targets.push(target);
++        }
++        unobserve() {}
++        disconnect() {}
++      }
++      vi.stubGlobal("ResizeObserver", StubObserver);
++      const visual = new EventTarget();
++      vi.stubGlobal("visualViewport", visual);
++      // The bar keeps its size and only its top moves; jsdom lays nothing out.
++      let barTop = 700;
++      const rect = vi
++        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
++        .mockImplementation(() => ({ top: 0, bottom: barTop }) as DOMRect);
++      try {
++        const { track } = await renderBoth();
++        fireEvent.click(track);
++        const scroll = screen.getByTestId("ae-dock-scroll");
++        expect(scroll.style.height).toBe("696px");
++        // A keyboard opens: iOS shrinks the shell, no window resize.
++        barTop = 400;
++        act(() => {
++          visual.dispatchEvent(new Event("resize"));
++        });
++        expect(scroll.style.height).toBe("396px");
++        barTop = 650;
++        act(() => {
++          visual.dispatchEvent(new Event("scroll"));
++        });
++        expect(scroll.style.height).toBe("646px");
++        // The chat column changes height and the bar rides along unresized.
++        const column = observers.find((one) => one.targets.includes(document.documentElement))!;
++        barTop = 500;
++        act(() => column.fire());
++        expect(scroll.style.height).toBe("496px");
++      } finally {
++        rect.mockRestore();
++        vi.unstubAllGlobals();
++      }
++    });
++
+     it("keeps the dock's list tray as it is", async () => {
+       const { listCaret } = await renderBoth();
+       fireEvent.click(listCaret);
+@@ -1860,7 +1950,13 @@ describe("the dock with the chat's progress", () => {
+       const scroll = screen.getByTestId("ae-dock-scroll");
+       expect(scroll.style.maxHeight).toBe("292px");
+       const cap = observers.find((one) => one.targets.includes(bar))!;
+-      expect(cap.targets).toEqual([bar, composer]);
++      // The form and the chat column too: either can move the bar without resizing it.
++      expect(cap.targets).toEqual([
++        bar,
++        composer,
++        screen.getByTestId("form"),
++        document.documentElement,
++      ]);
+       barTop = 200;
+       act(() => cap.fire());
+       expect(scroll.style.maxHeight).toBe("192px");
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 38624c53f29e109f2b43b16f8e4708ab48a42cd8..2b965308f57b2b689b45939be2f18b83e1ab03a3 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -43,7 +43,8 @@ import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeSwitchClaudeAccount } from "@/hooks/useAeSwitchClaudeAccount";
+ import { useAeUpdateBranch } from "@/hooks/useAeUpdateBranch";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+-import { aeChatHeaderBottom, aeFullPaneHeight } from "@/lib/aeFullPane";
++import { aeChatColumn, aeChatHeaderBottom, aeFullPaneHeight } from "@/lib/aeFullPane";
++import { isAeSplitPane } from "@/lib/aeSplitLayout";
+ import {
+   type AeBranchUpdate,
+   type AeDockDraft,
+@@ -747,6 +748,11 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full
+     };
+     measure();
+     window.addEventListener("resize", measure);
++    // A phone keyboard moves the bar with no window resize (iOS sizes the shell from
++    // the visual viewport), so its resize and scroll re-measure too.
++    const visual = window.visualViewport;
++    visual?.addEventListener("resize", measure);
++    visual?.addEventListener("scroll", measure);
+     // The bar moves up when it gains its second row or the message box grows.
+     let observer: ResizeObserver | undefined;
+     if (typeof ResizeObserver !== "undefined") {
+@@ -757,11 +763,15 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full
+       for (let up = bar?.parentElement; up && !composer; up = up.parentElement) {
+         composer = up.querySelector("[data-composer-card]");
+       }
+-      for (const el of [bar, composer]) if (el) observer.observe(el);
++      // The bar also moves, unresized, when its form or the chat column changes height.
++      const column = aeChatColumn(tray) ?? document.documentElement;
++      for (const el of [bar, composer, tray.closest("form"), column]) if (el) observer.observe(el);
+     }
+     return () => {
+       observer?.disconnect();
+       window.removeEventListener("resize", measure);
++      visual?.removeEventListener("resize", measure);
++      visual?.removeEventListener("scroll", measure);
+       scroller.style.height = "";
+       scroller.style.maxHeight = "";
+     };
+@@ -846,6 +856,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+   const [tray, setTray] = useState<HTMLDivElement | null>(null);
++  const closeRef = useRef<HTMLButtonElement>(null);
+   useAeDockLift(tray);
+   const leadRef = useRef<HTMLDivElement>(null);
+   const badgesRef = useRef<HTMLDivElement>(null);
+@@ -861,8 +872,9 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const now = Date.now();
+   const summary = aeDockSummary(items);
+   const timelineOpen = openTray === "timeline" && pane;
+-  // The viewport, not the container: split view on a desktop keeps the desktop pane.
+-  const full = useIsMobileViewport() && timelineOpen;
++  // A phone's viewport, never a split pane: each pane is a frame that can be narrower
++  // than the phone breakpoint on a desktop, and keeps the desktop tray.
++  const full = useIsMobileViewport() && !isAeSplitPane() && timelineOpen;
+   // "confirm": opened by Merge on the strip. With the track the tray holds only
+   // that confirm; without one it is the list, the confirm in its line.
+   const confirmOnly = openTray === "confirm" && pane;
+@@ -876,6 +888,13 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const listOpen = dockOpen && !confirmOnly;
+   // Before paint, so the capped height holds from the first frame.
+   useAeTrayCap(scrollerRef, timelineOpen, full);
++  // The hidden message box must not keep focus: typing and Enter would go to its draft.
++  useEffect(() => {
++    const active = document.activeElement;
++    if (full && active instanceof HTMLElement && active.closest("[data-composer-card]")) {
++      active.blur();
++    }
++  }, [full]);
+   useLayoutEffect(() => {
+     const scroller = listRef.current;
+     if (!dockOpen || !scrollTo || !scroller) return;
+@@ -893,7 +912,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key !== "Escape") return;
+       // Focus inside the tray would be lost with it.
+-      if (tray?.contains(document.activeElement)) {
++      // The Close row sits under the bar, outside the tray, and goes with it too.
++      if (tray?.contains(document.activeElement) || document.activeElement === closeRef.current) {
+         const opener = openerRef.current;
+         // A strip button leaves the page when the list opens.
+         (opener?.isConnected ? opener : (trackRef.current ?? caretRef.current))?.focus();
+@@ -1199,6 +1219,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+       {full && (
+         // Where the message box was, which comes back (draft kept) when this closes.
+         <button
++          ref={closeRef}
+           type="button"
+           className="absolute inset-x-0 bottom-0 flex h-[34px] items-center justify-center border-t border-border/60 text-[13px] text-muted-foreground hover:text-foreground"
+           onClick={() => {
+diff --git a/web/src/lib/aeFullPane.test.ts b/web/src/lib/aeFullPane.test.ts
+index ac5942ae6de7af42d222db0bf88167b30765152a..d61caca6422be4d3a2d60f944175b8e9755b4081 100644
+--- a/web/src/lib/aeFullPane.test.ts
++++ b/web/src/lib/aeFullPane.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeChatHeaderBottom, aeFullPaneHeight } from "./aeFullPane";
++import { aeChatColumn, aeChatHeaderBottom, aeFullPaneHeight } from "./aeFullPane";
+ 
+ describe("aeFullPaneHeight", () => {
+   it("fills from under the header to the bar, less the gap and the tray's chrome", () => {
+@@ -24,3 +24,13 @@ describe("aeChatHeaderBottom", () => {
+     expect(aeChatHeaderBottom(document.getElementById("alone")!)).toBe(0);
+   });
+ });
++
++describe("aeChatColumn", () => {
++  it("is the nearest box holding the chat header, or null", () => {
++    document.body.innerHTML =
++      '<main id="col"><header class="chat-header"></header><form><div id="tray"></div></form></main>';
++    expect(aeChatColumn(document.getElementById("tray")!)).toBe(document.getElementById("col"));
++    document.body.innerHTML = '<div id="alone"></div>';
++    expect(aeChatColumn(document.getElementById("alone")!)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeFullPane.ts b/web/src/lib/aeFullPane.ts
+index 024a42c2f89f4b987ff62c383917976cbe41e0ca..e408c0b29f5dfdd214ed9c4ef06674ed2411b171 100644
+--- a/web/src/lib/aeFullPane.ts
++++ b/web/src/lib/aeFullPane.ts
+@@ -19,17 +19,26 @@ export function aeFullPaneHeight(barTop: number, headerBottom: number, chrome: n
+   return Math.max(AE_FULL_PANE_MIN, Math.floor(barTop - headerBottom - AE_FULL_PANE_GAP - chrome));
+ }
+ 
+-/** The chat header nearest the tray: the full pane stops under it. */
+-export function aeChatHeaderBottom(from: Element): number {
++/** The chat column round the tray: the nearest box that also holds the chat header. */
++export function aeChatColumn(from: Element): Element | null {
+   for (let up = from.parentElement; up; up = up.parentElement) {
+-    const header = up.querySelector(".chat-header");
+-    if (header) return header.getBoundingClientRect().bottom;
++    if (up.querySelector(".chat-header")) return up;
+   }
+-  return 0;
++  return null;
++}
++
++/** The chat header nearest the tray: the full pane stops under it. */
++export function aeChatHeaderBottom(from: Element): number {
++  const header = aeChatColumn(from)?.querySelector(".chat-header");
++  return header ? header.getBoundingClientRect().bottom : 0;
+ }
+ 
+-/** The message box's form: its card hides while the full pane is open. */
+-export const AE_FULL_PANE_FORM_CLASS = "has-[[data-ae-full]]:[&_[data-composer-card]]:hidden";
++/**
++ * The message box's form: its card, and the plan mode line drawn under it, hide while
++ * the full pane is open.
++ */
++export const AE_FULL_PANE_FORM_CLASS =
++  "has-[[data-ae-full]]:[&_[data-composer-card]]:hidden has-[[data-ae-full]]:[&_[data-testid=composer-status-line]]:hidden";
+ 
+ /**
+  * The workspace bar while the full pane is open: one 34 px row more for "Close to

@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:16:11 -0800
+Subject: [PATCH] [ae-patch] Show the paused band for a pop-up without cards,
+ mark folded stand-in leads, and count only hidden family waits
+
+Review round 1 on 0673. The pink band lived inside the question cards' section, so a chat
+paused only on a pop-up had no track or band, and answering the last card took the band and
+its Jump link away while the pop-up still held the chat. The band, the track's paused pill
+and the tray now show for a pending pop-up on its own. A folded family whose lead is
+archived or not loaded draws as a stand-in row that showed no marker, so a paused child
+left no warning once the chevron count went grey; the stand-in now shows the family's
+marker left of its chevron. A folded lead with only its own cards no longer reads as a
+family count. Two tests from patch 0644 that still expected a running chat's card to hide
+behind its spinner now expect the waiting level the vote chose.
+---
+ web/src/canvas/SessionCard.test.tsx           |  9 ++-
+ web/src/components/AeActionDock.test.tsx      | 57 +++++++++++++++++--
+ web/src/components/AeActionDock.tsx           |  3 +-
+ .../components/aeProgress/AeProgressSheet.tsx |  4 +-
+ .../aeProgress/AeQuestionCards.test.tsx       | 28 +++++++++
+ .../components/aeProgress/AeQuestionCards.tsx | 18 +++++-
+ web/src/lib/aeAwaiting.test.ts                | 33 +++++++++++
+ web/src/lib/aeAwaiting.ts                     |  4 +-
+ web/src/lib/aeRailChildChats.test.ts          |  7 ++-
+ web/src/shell/AeFamilyTree.tsx                | 24 +++++++-
+ web/src/shell/Sidebar.aeFamilies.test.tsx     | 33 +++++++++++
+ web/src/shell/Sidebar.aeLeadSlots.test.tsx    |  7 ++-
+ 12 files changed, 207 insertions(+), 20 deletions(-)
+ create mode 100644 web/src/lib/aeAwaiting.test.ts
+
+diff --git a/web/src/canvas/SessionCard.test.tsx b/web/src/canvas/SessionCard.test.tsx
+index 161f6b5270016ab44453ac1ef7558bd825e74869..3c4074a505220bbbadb611ef9e4ce1a482b84bcb 100644
+--- a/web/src/canvas/SessionCard.test.tsx
++++ b/web/src/canvas/SessionCard.test.tsx
+@@ -1,4 +1,4 @@
+-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+ import type { NodeProps } from "@xyflow/react";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+@@ -77,7 +77,9 @@ describe("SessionCard", () => {
+     expect(card).toHaveAccessibleName("Fix authentication. Running. /workspace/project");
+   });
+ 
+-  it("marks a stopped chat with an open question card, never a running one", () => {
++  // Needs-levels vote 1A (2026-12-10): a running chat's open card no longer hides behind its
++  // spinner; it reads as waiting, the chat still working.
++  it("marks a chat with an open question card, stopped or running", () => {
+     const stopped = renderCard(
+       { conversation: conversation({ status: "idle" }) },
+       false,
+@@ -87,7 +89,8 @@ describe("SessionCard", () => {
+     expect(stopped).toHaveAttribute("data-state", "awaiting");
+     cleanup();
+     const running = renderCard({ conversation: conversation() }, false, undefined, 1).card;
+-    expect(running).toHaveAttribute("data-state", "running");
++    expect(running).toHaveAttribute("data-state", "awaiting");
++    expect(within(running).getByTestId("ae-awaiting-marker").dataset.level).toBe("waiting");
+   });
+ 
+   it("outranks everything with a pending approval", () => {
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 5b441a0f36952b56f6c628a837bed81d507ca69e..0c88624cb5d21ae34e39bdc65ee6906e623b5ab8 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -271,7 +271,10 @@ describe("AeActionDock", () => {
+     const dock = screen.getByTestId("ae-action-dock");
+     expect(dock.parentElement).toBe(bar);
+     expect(dock.className).toContain("contents");
+-    expect(screen.getByTestId("ae-dock-caret").parentElement!.className).toContain("order-last");
++    // The pop-up pauses the chat, so it has the track: the bar's caret is the timeline's.
++    expect(screen.getByTestId("ae-timeline-caret").parentElement!.className).toContain(
++      "order-last",
++    );
+     // The chips' icon-only rule keys on this marker (group-has in the bar).
+     expect(bar.querySelector("[data-ae-dock-items]")).toBe(dock);
+   });
+@@ -1951,12 +1954,22 @@ describe("the dock with the chat's progress", () => {
+ 
+   it("heads the timeline tray above the sheet's own heading", async () => {
+     serveWithProgress({});
+-    renderDock([], [question]);
++    renderDock([]);
+     fireEvent.click(await screen.findByTestId("ae-progress-track"));
+     const names = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+     expect(names).toEqual(["Timeline"]);
+   });
+ 
++  it("puts a pop-up's paused band above the timeline, which folds under it", async () => {
++    serveWithProgress({});
++    renderDock([], [question]);
++    fireEvent.click(await screen.findByTestId("ae-progress-track"));
++    const band = screen.getByTestId("ae-paused-band");
++    const fold = screen.getByTestId("ae-timeline-fold");
++    expect(band.compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(fold).toHaveAttribute("aria-expanded", "false");
++  });
++
+   it("Escape without progress hands focus from the tray to the caret", async () => {
+     serve({ 180: card(180) });
+     renderDock([`Opened ${url(180)}`]);
+@@ -2003,7 +2016,11 @@ describe("the dock with this chat's open questions", () => {
+   });
+ 
+   /** The dock's own routes, an optional progress view, and the sidebar's waiting list. */
+-  function renderWithQuestions(progress: object | null, items: AeWaitingItem[]) {
++  function renderWithQuestions(
++    progress: object | null,
++    items: AeWaitingItem[],
++    pending: Question[] = [],
++  ) {
+     serve({});
+     const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
+     vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
+@@ -2013,7 +2030,7 @@ describe("the dock with this chat's open questions", () => {
+           : json({}, 404)
+         : routes(input, init),
+     );
+-    const view = renderDock([]);
++    const view = renderDock([], pending);
+     act(() => {
+       view.qc.setQueryData(AE_WAITING_QUERY_KEY, {
+         items,
+@@ -2036,6 +2053,38 @@ describe("the dock with this chat's open questions", () => {
+     })),
+   };
+ 
++  // Review round 1 on PR 822: the band followed the cards, so a chat paused only on a pop-up
++  // had no track, and answering the last card took the band away while the pop-up still held.
++  it("gives a chat paused only on a pop-up its track and the pink band, with no cards", async () => {
++    renderWithQuestions(null, [], [question]);
++    const track = await screen.findByTestId("ae-progress-track");
++    expect(within(track).getByTestId("ae-progress-paused")).toHaveTextContent("1 paused");
++    expect(within(track).queryByTestId("ae-progress-on-you")).toBeNull();
++    pressQuietly(track);
++    const band = within(screen.getByTestId("ae-dock-tray")).getByTestId("ae-paused-band");
++    expect(within(band).getByText("Run the inotify fix now or park it?")).toBeTruthy();
++    expect(within(band).getByRole("button", { name: /Jump to it/ })).toBeTruthy();
++    expect(screen.queryByTestId("ae-q-card")).toBeNull();
++  });
++
++  it("keeps the band and its Jump link after the last card is answered, while the pop-up holds", async () => {
++    const view = renderWithQuestions(null, [ask()], [question]);
++    pressQuietly(await screen.findByTestId("ae-progress-track"));
++    const tray = within(screen.getByTestId("ae-dock-tray"));
++    expect(tray.getByTestId("ae-q-card")).toBeTruthy();
++    expect(tray.getByTestId("ae-paused-band")).toBeTruthy();
++    // The card is answered: the waiting list drops it.
++    act(() => {
++      view.qc.setQueryData(AE_WAITING_QUERY_KEY, { items: [], counts: {}, total: 0, degraded: [] });
++    });
++    await waitFor(() => expect(screen.queryByTestId("ae-q-card")).toBeNull());
++    const band = within(screen.getByTestId("ae-dock-tray")).getByTestId("ae-paused-band");
++    expect(within(band).getByRole("button", { name: /Jump to it/ })).toBeTruthy();
++    expect(
++      within(screen.getByTestId("ae-progress-track")).getByTestId("ae-progress-paused"),
++    ).toHaveTextContent("1 paused");
++  });
++
+   it("opens the tray on the questions and the chat's steps, the Timeline fold after them", async () => {
+     renderWithQuestions(PLAN_WITH_CARD, [ask(), OWNERS]);
+     await screen.findByTestId("ae-progress-left");
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 7b5d6c7149011233531f24ecd76fffd9bc52cc6a..cfdd69652714edbd36f205fd169c12ffa062e639 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -899,7 +899,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           aeWaitingIsOwn(item, sessionId, family) &&
+           (item.session_id !== sessionId || !progress?.plan),
+       ).length;
+-  const pane = hasCards || rowsOnYou > 0;
++  // A chat paused on a pop-up gets the track and tray with no cards: its band and paused pill.
++  const pane = hasCards || rowsOnYou > 0 || popups.length > 0;
+   const onYou = cardsOnYou + rowsOnYou;
+   // A master chat with nothing of its own shows just a "Your move · N" pill for every chat's
+   // waits, which opens the same tray at the inbox; no strip.
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 5a89a95b0dc6ebc05b9f4458db293bdc468424b4..433d62bc4a626ff694e2ef1f0863104510437e22 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -697,7 +697,9 @@ export function AeProgressSheet({
+   const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
+   const all = aeInboxItems(waiting, view, sessionId, family);
+   const inbox = isMaster ? all : all.filter((item) => aeWaitingIsOwn(item, sessionId, family));
+-  const list = Boolean(sessionId) && (questions.length > 0 || hold !== null);
++  // A pop-up that pauses the chat opens the list too, cards or not, for its band.
++  const list =
++    Boolean(sessionId) && (questions.length > 0 || hold !== null || (popups?.length ?? 0) > 0);
+   // This chat's steps join its questions' list; a stopped chat's line stays in the box.
+   const ownStep = (item: AeWaitingItem) =>
+     list && item.session_id === sessionId && item.kind !== "stopped";
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index fbe325113aa8666a28f45c09a7a51df1a66a9ec2..743769ec32003a13b3b14a45ccbe1ea2029d8434 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -674,6 +674,34 @@ describe("AeQuestionCards paused band", () => {
+     expect(band.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+   });
+ 
++  it("shows the band alone for a pop-up with no cards, and keeps it when the last card goes", () => {
++    const qc = new QueryClient();
++    const view = render(
++      <QueryClientProvider client={qc}>
++        <AeQuestionCards items={[item({})]} sessionId={SID} popups={[POPUP]} />
++      </QueryClientProvider>,
++    );
++    expect(screen.getByTestId("ae-q-card")).toBeTruthy();
++    view.rerender(
++      <QueryClientProvider client={qc}>
++        <AeQuestionCards items={[]} sessionId={SID} popups={[POPUP]} />
++      </QueryClientProvider>,
++    );
++    expect(screen.queryByTestId("ae-q-card")).toBeNull();
++    const band = screen.getByTestId("ae-paused-band");
++    expect(within(band).getByText(POPUP.text)).toBeTruthy();
++    expect(within(band).getByRole("button", { name: /Jump to it/ })).toBeTruthy();
++  });
++
++  it("shows nothing with no pop-up and no cards", () => {
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <AeQuestionCards items={[]} sessionId={SID} popups={[]} />
++      </QueryClientProvider>,
++    );
++    expect(screen.queryByTestId("ae-questions")).toBeNull();
++  });
++
+   it("shows no band and the plain caption while nothing pauses the chat", () => {
+     renderPaused([]);
+     expect(screen.queryByTestId("ae-paused-band")).toBeNull();
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index e8c7640c9f8db1c472b01fbab9a446926b168049..6b9ee28908f478125b822bb5b957f6e92726cc2f 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -196,7 +196,23 @@ function Section({
+   // The hold goes with the section (a closed tray, another chat): a typed reply is lost with it.
+   useEffect(() => () => aeSetCardHold(queryClient, sessionId, null), [queryClient, sessionId]);
+ 
+-  if (!full) return null;
++  // A pop-up pauses the chat with or without cards: the band shows on its own (review round 1).
++  if (!full) {
++    if (popups.length === 0) return null;
++    return (
++      <section aria-label="Waiting on you" className="mt-0.5 mb-2.5" data-testid="ae-questions">
++        <AePausedBand popups={popups} />
++        {steps.length > 0 && (
++          <>
++            <h3 className={cn(CAPTION, "mt-2 mb-0.5", AMBER_TEXT)}>
++              {popups.length > 0 ? AE_AWAITING_TITLE.waiting : "Waiting on you"} · {steps.length}
++            </h3>
++            <AeWaitingInbox items={steps} sessionId={sessionId} nowMs={nowMs} embedded />
++          </>
++        )}
++      </section>
++    );
++  }
+   const count = all.length + steps.length + (gone ? 1 : 0);
+   const setDraft = (id: string, text: string) =>
+     setDrafts((was) => {
+diff --git a/web/src/lib/aeAwaiting.test.ts b/web/src/lib/aeAwaiting.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..989c90bbf0f8d0c28574070f4d23b722eb2fe14b
+--- /dev/null
++++ b/web/src/lib/aeAwaiting.test.ts
+@@ -0,0 +1,33 @@
++import { describe, expect, it } from "vitest";
++import { aeAwaitingState, aeFamilyAwaiting } from "./aeAwaiting";
++
++// Review round 1 on PR 822: a folded lead with only its own cards said "2 questions in this
++// family"; only hidden sessions make the count a family's.
++describe("aeFamilyAwaiting", () => {
++  it("keeps a folded lead's own cards its own when no hidden session waits", () => {
++    const own = aeAwaitingState(0, 2);
++    expect(aeFamilyAwaiting(own, { count: 0, cards: 0 })).toBe(own);
++  });
++
++  it("marks the family when a hidden session waits, adding the lead's own", () => {
++    expect(aeFamilyAwaiting(aeAwaitingState(0, 2), { count: 1, cards: 0 })).toEqual({
++      kind: "awaiting",
++      count: 1,
++      cards: 2,
++      family: true,
++    });
++    expect(aeFamilyAwaiting(null, { count: 0, cards: 1 })).toEqual({
++      kind: "awaiting",
++      count: 0,
++      cards: 1,
++      family: true,
++    });
++  });
++
++  it("leaves an open lead and a quiet family as they are", () => {
++    const running = { kind: "running" };
++    expect(aeFamilyAwaiting(running, null)).toBe(running);
++    expect(aeFamilyAwaiting(running, { count: 0, cards: 0 })).toBe(running);
++    expect(aeFamilyAwaiting(null, { count: 0, cards: 0 })).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeAwaiting.ts b/web/src/lib/aeAwaiting.ts
+index df36893dc11dc3eeb0766f8b43afff7eb658ce3b..9c22d03aee459801ad90fadfdb4140424da78b64 100644
+--- a/web/src/lib/aeAwaiting.ts
++++ b/web/src/lib/aeAwaiting.ts
+@@ -67,11 +67,11 @@ export function aeFamilyAwaiting<S extends { kind: string }>(
+   own: S | AeAwaiting | null,
+   hidden: { count: number; cards: number } | null,
+ ): S | AeAwaiting | null {
+-  if (hidden === null) return own;
++  // Only hidden sessions make it a family's count: a lead's own cards alone stay its own.
++  if (hidden === null || hidden.count + hidden.cards === 0) return own;
+   const mine = own?.kind === "awaiting" ? (own as AeAwaiting) : null;
+   const count = (mine?.count ?? 0) + hidden.count;
+   const cards = (mine?.cards ?? 0) + hidden.cards;
+-  if (count + cards === 0) return own;
+   const running = mine ? mine.running === true : own?.kind === "running";
+   return { ...aeAwaitingState(count, cards, running), family: true };
+ }
+diff --git a/web/src/lib/aeRailChildChats.test.ts b/web/src/lib/aeRailChildChats.test.ts
+index e25c0037c1fcfb88c10e3adce3a18a5e9a57e226..4252280e6f0772eb52d455730f521e6215b6da3a 100644
+--- a/web/src/lib/aeRailChildChats.test.ts
++++ b/web/src/lib/aeRailChildChats.test.ts
+@@ -67,7 +67,8 @@ describe("buildAeChildChats", () => {
+     expect(model.closed.map((r) => r.id)).toEqual(["arch", "ref"]);
+   });
+ 
+-  it("puts a stopped child with an open question card with the needs-you, a running one working", () => {
++  // Needs-levels vote 1A (2026-12-10): a running child's open card waits on you too.
++  it("puts a child with an open question card with the needs-you, stopped or running", () => {
+     const openCards = new Map([
+       ["asks", 1],
+       ["busy", 1],
+@@ -77,7 +78,7 @@ describe("buildAeChildChats", () => {
+       "lead",
+       openCards,
+     );
+-    expect(model.needs.map((c) => c.row.id)).toEqual(["asks"]);
+-    expect(model.working).toBe(1);
++    expect(model.needs.map((c) => c.row.id)).toEqual(["asks", "busy"]);
++    expect(model.working).toBe(0);
+   });
+ });
+diff --git a/web/src/shell/AeFamilyTree.tsx b/web/src/shell/AeFamilyTree.tsx
+index 00bf7eb0895397e31683a9a90efc5d982551c59b..6970733d6630d895ae05335437ab871392f1ac5c 100644
+--- a/web/src/shell/AeFamilyTree.tsx
++++ b/web/src/shell/AeFamilyTree.tsx
+@@ -53,8 +53,10 @@ import {
+   ContextMenuItem,
+   ContextMenuTrigger,
+ } from "@/components/ui/context-menu";
++import { type AeAwaiting, aeFamilyAwaiting } from "@/lib/aeAwaiting";
+ import { AeFamilyContext } from "@/lib/aeFamilyView";
+ import { cn } from "@/lib/utils";
++import { SessionStateBadge } from "@/components/SessionStateBadge";
+ import { AeFamilyDotButton } from "@/shell/AeFamilyDot";
+ import { useAeStandInArchive } from "@/shell/AeFamilyArchive";
+ import { SIDEBAR_ROW } from "@/shell/sidebarStyles";
+@@ -181,7 +183,16 @@ function stop(event: MouseEvent | KeyboardEvent) {
+   event.stopPropagation();
+ }
+ 
+-function FoldChevron({ lead, slotTop }: { lead: AeTreeLead; slotTop?: string }) {
++function FoldChevron({
++  lead,
++  slotTop,
++  afterMarker = false,
++}: {
++  lead: AeTreeLead;
++  slotTop?: string;
++  /** A marker sits just left of it and takes the row's spare room (a stand-in lead). */
++  afterMarker?: boolean;
++}) {
+   if (lead.count === 0) return null;
+   const { root } = lead.family;
+   const toggle = (event: MouseEvent | KeyboardEvent) => {
+@@ -220,6 +231,7 @@ function FoldChevron({ lead, slotTop }: { lead: AeTreeLead; slotTop?: string })
+         lead.folded
+           ? "bg-foreground/10 text-foreground"
+           : "bg-foreground/[0.06] text-muted-foreground",
++        afterMarker && "ml-1",
+       )}
+       onClick={toggle}
+       onDoubleClick={stop}
+@@ -380,6 +392,7 @@ function StandIn({
+   const known = lead.standIn!.lead;
+   const archived = known?.archived === true;
+   const { archiveFamily, dialog } = useAeStandInArchive(family.root, family.members);
++  const marker = lead.folded ? aeFamilyAwaiting<AeAwaiting>(null, lead.waiting) : null;
+   return (
+     <li className="group relative" data-testid="ae-family-stand-in" data-family={family.root}>
+       <ContextMenu>
+@@ -417,7 +430,14 @@ function StandIn({
+                 Archived
+               </span>
+             )}
+-            <FoldChevron lead={lead} />
++            {/* A folded stand-in has no session row, so the family's wait shows here: the
++                strongest level among the hidden sessions, with their count (needs-levels 2A). */}
++            {marker && (
++              <span className="ml-auto flex shrink-0 items-center" data-testid="ae-stand-in-marker">
++                <SessionStateBadge state={marker} />
++              </span>
++            )}
++            <FoldChevron lead={lead} afterMarker={marker !== null} />
+           </Link>
+         </ContextMenuTrigger>
+         <ContextMenuContent className="min-w-40">
+diff --git a/web/src/shell/Sidebar.aeFamilies.test.tsx b/web/src/shell/Sidebar.aeFamilies.test.tsx
+index 1dc6a788b7b248b2fc4f26d6d23371bacb194a60..ea738b92bf84561510860ea90688c68de585b170 100644
+--- a/web/src/shell/Sidebar.aeFamilies.test.tsx
++++ b/web/src/shell/Sidebar.aeFamilies.test.tsx
+@@ -692,6 +692,39 @@ describe("Grouping > Family", () => {
+     expect(rowNames()).toEqual(["Fabric card speed", "PASS deck"]);
+   });
+ 
++  // Review round 1 on PR 822: the chevron's count went grey, so a folded stand-in with a
++  // paused child showed no warning at all; it now carries the family's marker.
++  it("shows the family's paused marker on a folded stand-in lead with a paused child", () => {
++    useConvMock.mockImplementation(() =>
++      conversationPage(
++        ROWS.filter((c) => c.title !== "Role routing build").map((c) =>
++          c.title === "Families PR" ? { ...c, pending_elicitations_count: 1 } : c,
++        ),
++      ),
++    );
++    localStorage.setItem("omnigent:ae-family-folds", JSON.stringify([sid("Role routing build")]));
++    setView({ grouping: "family" });
++    renderSidebar();
++    const standIn = screen.getByTestId("ae-family-stand-in");
++    const marker = within(standIn).getByTestId("ae-awaiting-marker");
++    expect(marker.dataset.level).toBe("paused");
++    expect(within(standIn).getByTestId("ae-stand-in-marker").textContent).toContain("1");
++    // The marker sits just left of the chevron.
++    const chevron = within(standIn).getByTestId("ae-family-fold");
++    expect(marker.compareDocumentPosition(chevron) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(chevron.className).toContain("ml-1");
++  });
++
++  it("shows no marker on a folded stand-in when nothing in the family waits", () => {
++    withoutLead();
++    localStorage.setItem("omnigent:ae-family-folds", JSON.stringify([sid("Role routing build")]));
++    setView({ grouping: "family" });
++    renderSidebar();
++    const standIn = screen.getByTestId("ae-family-stand-in");
++    expect(within(standIn).queryByTestId("ae-stand-in-marker")).toBeNull();
++    expect(within(standIn).getByTestId("ae-family-fold").className).toContain("ml-auto");
++  });
++
+   it("narrows to a stand-in family from its dot", () => {
+     withoutLead();
+     setView({ grouping: "family" });
+diff --git a/web/src/shell/Sidebar.aeLeadSlots.test.tsx b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+index e32e544a6c5cf8ae0b51cd86ad91f0bb0fa913b1..8e831febf24107d54dbf450c2aca265fb45fd786 100644
+--- a/web/src/shell/Sidebar.aeLeadSlots.test.tsx
++++ b/web/src/shell/Sidebar.aeLeadSlots.test.tsx
+@@ -253,9 +253,10 @@ describe("lead row slots", () => {
+     fireEvent.click(chevron());
+     const marker = within(lead()).getByTestId("ae-lead-time");
+     expect(marker.style.right).toBe("28px");
+-    // Folded, the bubble has the family's count left of it (16px more).
+-    expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("68px");
+-    expect(link().style.paddingRight).toBe("92px");
++    // Only the lead's own pop-up waits, so no family count sits beside the bubble (review
++    // round 1 on PR 822): the spinner is right beside it.
++    expect(within(lead()).getByTestId("ae-lead-spinner").style.right).toBe("52px");
++    expect(link().style.paddingRight).toBe("76px");
+   });
+ 
+   // Family roll-up (needs-levels vote 2A, 2026-12-10): a folded lead shows the strongest

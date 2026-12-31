@@ -1,0 +1,1031 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:00:21 -0800
+Subject: [PATCH] [ae-patch] Kill only a terminal's own recorded pane scope,
+ even when tmux is gone, and bound the close
+
+Close kills the scope recorded at launch, never one read from a dead pane's reused pid, and uses no unbounded tmux call. The record moves to a host-only folder with the scope's cgroup inode, so a sandboxed pane cannot forge it and a recreated scope is refused. The kill runs whether or not tmux is alive, teardown runs in a finally, background work keeps a pane busy for at most six hours, and the settle flag clears once a pane moves again.
+---
+ omnigent/inner/_pane_cgroup.py  | 346 +++++++++++++++++++++++++++-----
+ omnigent/inner/terminal.py      |  47 ++---
+ tests/inner/test_pane_cgroup.py | 252 +++++++++++++++++++++--
+ tests/inner/test_terminal.py    | 114 +++++++----
+ 4 files changed, 632 insertions(+), 127 deletions(-)
+
+diff --git a/omnigent/inner/_pane_cgroup.py b/omnigent/inner/_pane_cgroup.py
+index 2c9df1fb00c1fa3f19a4af68bf1f1958eeed791e..2e751525ce1783b4c1680531936ad1044c1e1e33 100644
+--- a/omnigent/inner/_pane_cgroup.py
++++ b/omnigent/inner/_pane_cgroup.py
+@@ -12,21 +12,34 @@ fails closed: only a ``tmux-spawn-*.scope`` under this uid's
+ ``user@<uid>.service``, owned by this uid, that is neither this process's own
+ cgroup nor an ancestor of it. Without a scope (tmux built without systemd, or
+ not Linux) the fallback kills the pane process's descendants by pid plus
+-creation time.
++creation time, and only while the pane process captured at launch is alive.
++
++The scope a terminal resolved at launch is recorded, with the cgroup directory's
++inode, in a host-only folder beside the terminal dirs (a sandboxed pane gets a
++private ``/tmp`` and cannot write there), so the startup sweep can kill it after
++the host restarted. Every kill re-checks that inode and fails closed.
+ """
+ 
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import logging
+ import os
+ import re
++import shutil
+ import signal
++import stat
++import subprocess
+ import time
+-from collections.abc import Callable, Iterable
++from collections.abc import Callable, Iterable, Sequence
++from dataclasses import dataclass
+ from pathlib import Path
+ 
++import psutil  # type: ignore[import-untyped]
++
+ from omnigent._platform import IS_LINUX
++from omnigent.native import owner_claim
+ 
+ from . import _proc
+ 
+@@ -35,15 +48,25 @@ logger = logging.getLogger(__name__)
+ # Module globals so tests can point them at a fake tree.
+ CGROUP_ROOT = Path("/sys/fs/cgroup")
+ PROC_ROOT = Path("/proc")
+-# File in a terminal's private dir that records its pane scope, so the
+-# startup sweep can kill it after the host restarted.
+-SCOPE_RECORD_NAME = "pane.cgroup"
++# Host-only folder under the terminals' temp root holding one record dir per
++# terminal (keyed by its private dir's name): owner claim plus scope.json.
++RECORDS_DIRNAME = "omnigent-pane-scopes"
++_RECORD_FILE = "scope.json"
++_ENTRY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
++# SIGTERM grace inside close(), which the terminal registry bounds at 5 s.
++CLOSE_GRACE_S = 0.5
++# Bound for the one tmux probe close() or the busy check may make.
++TMUX_PROBE_TIMEOUT_S = 1.0
++# Background work in a pane's scope keeps the pane from being idle-reaped for at
++# most this long, so a leaked agent or language server cannot pin it forever.
++BACKGROUND_BUSY_CAP_S = 6 * 60 * 60
+ 
+ _SCOPE_NAME_RE = re.compile(r"tmux-spawn-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.scope")
+ _USER_SERVICE_RE = re.compile(r"user@(\d+)\.service")
+ _POLL_S = 0.05
+ # tmux moves a new pane into its scope just after new-session returns; wait this
+-# long for the move once, and stop waiting for good if a pane never moves.
++# long for the move. After a pane that never moved, launches stop waiting until
++# a later lookup sees a pane in a scope again.
+ _SETTLE_S = 0.5
+ _panes_never_move = False
+ 
+@@ -129,14 +152,42 @@ def pane_scope(pid: int | None, *, settle: bool = False) -> str | None:
+     :param settle: Wait for tmux to move a just-launched pane into its scope.
+     :returns: The cgroup path, e.g. ``"/user.slice/.../tmux-spawn-<uuid>.scope"``.
+     """
++    global _panes_never_move
+     if pid is None or pid <= 1 or not IS_LINUX:
+         return None
+     path = _settled_cgroup_path(pid) if settle else _cgroup_path_of(pid)
+     if validate_scope(path) is None:
+         return None
++    _panes_never_move = False
+     return path
+ 
+ 
++def scope_inode(path: str | None) -> int | None:
++    """Return the inode of a validated scope's directory (its cgroup id), or ``None``."""
++    directory = validate_scope(path)
++    if directory is None:
++        return None
++    try:
++        return directory.stat().st_ino
++    except OSError:
++        return None
++
++
++def _validate_identity(path: str | None, inode: int | None) -> Path | None:
++    """Validate ``path`` and require its directory to still be the one recorded."""
++    if inode is None:
++        return None
++    directory = validate_scope(path)
++    if directory is None:
++        return None
++    try:
++        if directory.stat().st_ino != inode:
++            return None
++    except OSError:
++        return None
++    return directory
++
++
+ def scope_pids(directory: Path) -> list[int]:
+     """Return the pids in a scope directory's ``cgroup.procs`` (empty on error)."""
+     try:
+@@ -157,20 +208,22 @@ def _signal_pids(pids: Iterable[int], sig: int) -> None:
+             continue
+ 
+ 
+-def kill_scope(path: str | None, *, grace_s: float = 2.0) -> int:
++def kill_scope(path: str | None, *, inode: int | None, grace_s: float = CLOSE_GRACE_S) -> int:
+     """
+     SIGTERM every process in a pane scope, then ``cgroup.kill`` what is left.
+ 
+     Blocking (it polls for up to ``grace_s``); call it off the event loop.
+ 
+     :param path: The scope's cgroup path, as :func:`pane_scope` returned it.
++    :param inode: The scope directory's inode when it was recorded; a scope
++        removed and recreated at the same path is refused.
+     :param grace_s: Seconds to wait after SIGTERM before killing outright.
+     :returns: How many processes the scope held when the kill started.
+     """
+-    directory = validate_scope(path)
++    directory = _validate_identity(path, inode)
+     if directory is None:
+         if path:
+-            logger.warning("refusing to kill cgroup %s: not a pane scope of this user", path)
++            logger.warning("refusing to kill cgroup %s: not this terminal's pane scope", path)
+         return 0
+     pids = scope_pids(directory)
+     if not pids:
+@@ -185,9 +238,9 @@ def kill_scope(path: str | None, *, grace_s: float = 2.0) -> int:
+     left = scope_pids(directory)
+     if not left:
+         return len(pids)
+-    # Re-validate right before the kill: the path must still be a pane scope
+-    # and must not have come to hold this process.
+-    directory = validate_scope(path)
++    # Re-validate right before the kill: still the recorded pane scope, and not
++    # one that has come to hold this process.
++    directory = _validate_identity(path, inode)
+     if directory is None or os.getpid() in left:
+         logger.warning("refusing to kill cgroup %s after SIGTERM: validation changed", path)
+         return len(pids)
+@@ -198,21 +251,32 @@ def kill_scope(path: str | None, *, grace_s: float = 2.0) -> int:
+     return len(pids)
+ 
+ 
+-def descendants(pid: int | None) -> dict[int, float]:
++def _create_time(pid: int | None) -> float | None:
++    if pid is None or pid <= 1:
++        return None
++    try:
++        return float(psutil.Process(pid).create_time())
++    except (psutil.Error, OSError):
++        return None
++
++
++def descendants(pid: int | None, create_time: float | None) -> dict[int, float]:
+     """
+     Snapshot ``pid``'s descendants as ``{pid: create_time}``, the no-scope fallback.
+ 
+-    :param pid: The pane process id.
++    :param pid: The pane process id captured at launch.
++    :param create_time: Its creation time captured at launch; a pid that now
++        belongs to another process returns nothing.
+     :returns: Descendant identities, without ``pid`` itself or this process.
+     """
+-    if pid is None or pid <= 1:
++    if pid is None or create_time is None or _create_time(pid) != create_time:
+         return {}
+     found = _proc._snapshot_identities(pid)
+     found.pop(pid, None)
+     return found
+ 
+ 
+-def kill_identities(identities: dict[int, float], *, grace_s: float = 2.0) -> None:
++def kill_identities(identities: dict[int, float], *, grace_s: float = CLOSE_GRACE_S) -> None:
+     """
+     SIGTERM, then SIGKILL, processes whose pid and creation time still match.
+ 
+@@ -229,55 +293,235 @@ def kill_identities(identities: dict[int, float], *, grace_s: float = 2.0) -> No
+     _proc._signal_identities(identities, force=True)
+ 
+ 
+-def scope_has_work_outside(path: str | None, pane_pid: int | None) -> bool:
++def live_pane_pid(
++    tmux_cmd: Sequence[str], target: str, *, timeout_s: float = TMUX_PROBE_TIMEOUT_S
++) -> int | None:
+     """
+-    Return whether a pane scope holds processes outside the pane process's tree.
++    Return the pane's pid while its process is alive, else ``None``.
+ 
+-    Background work (a server or browser a command left running, reparented
+-    away from the pane process) lives in the scope but not in the tree.
++    A remain-on-exit pane keeps reporting its dead process's pid, which the
++    kernel may have reused; ``#{pane_dead}`` tells the two apart.
+ 
+-    :param path: The scope's cgroup path.
+-    :param pane_pid: The pane process id; ``None`` counts the whole scope.
++    :param tmux_cmd: The ``tmux -S <socket>`` prefix for this terminal.
++    :param target: The tmux session, e.g. ``"main"``.
++    :param timeout_s: Bound for the tmux call.
+     """
+-    directory = validate_scope(path)
+-    if directory is None:
+-        return False
+-    tree = set(descendants(pane_pid))
+-    if pane_pid is not None:
+-        tree.add(pane_pid)
+-    return any(pid not in tree for pid in scope_pids(directory))
++    cmd = [*tmux_cmd, "list-panes", "-t", target, "-F", "#{pane_pid} #{pane_dead}"]
++    try:
++        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout_s)
++    except (OSError, subprocess.TimeoutExpired):
++        return None
++    fields = proc.stdout.decode(errors="replace").split()
++    if proc.returncode != 0 or len(fields) < 2 or fields[1] != "0" or not fields[0].isdigit():
++        return None
++    return int(fields[0])
++
++
++def records_root(tmp_root: Path) -> Path | None:
++    """Return the host-only records folder, creating it 0700; ``None`` if it is not ours."""
++    root = tmp_root / RECORDS_DIRNAME
++    try:
++        root.mkdir(mode=0o700)
++    except FileExistsError:
++        pass
++    except OSError:
++        return None
++    try:
++        info = os.lstat(root)
++    except OSError:
++        return None
++    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
++        return None
++    return root
++
++
++def _record_dir(root: Path | None, entry: str) -> Path | None:
++    if root is None or not _ENTRY_RE.fullmatch(entry):
++        return None
++    return root / entry
++
++
++def _read_record(record: Path) -> tuple[str, int] | None:
++    try:
++        data = json.loads((record / _RECORD_FILE).read_text())
++        path, inode = data["scope"], data["inode"]
++    except (OSError, ValueError, KeyError, TypeError):
++        return None
++    if not isinstance(path, str) or not isinstance(inode, int) or isinstance(inode, bool):
++        return None
++    return path, inode
+ 
+ 
+-def record_scope(private_dir: Path, path: str) -> None:
+-    """Write ``path`` to the terminal's scope record (best effort)."""
++def _write_record(root: Path | None, entry: str, path: str, inode: int) -> None:
++    record = _record_dir(root, entry)
++    if record is None:
++        return
+     try:
+-        (private_dir / SCOPE_RECORD_NAME).write_text(path + "\n")
++        record.mkdir(mode=0o700, exist_ok=True)
++        owner_claim.write_owner_claim(record)
++        staged = record / f".{_RECORD_FILE}.tmp"
++        staged.write_text(json.dumps({"scope": path, "inode": inode}))
++        os.replace(staged, record / _RECORD_FILE)
+     except OSError as exc:
+-        logger.debug("could not record pane scope in %s (%s)", private_dir, exc)
++        logger.debug("could not record pane scope for %s (%s)", entry, exc)
+ 
+ 
+-async def find_and_record(pane_pid: Callable[[], int | None], private_dir: Path) -> str | None:
+-    """
+-    Resolve a just-launched pane's scope off the event loop and record it.
++def _remove_record(root: Path | None, entry: str) -> None:
++    record = _record_dir(root, entry)
++    if record is not None:
++        shutil.rmtree(record, ignore_errors=True)
+ 
+-    :param pane_pid: Blocking probe for the pane pid, e.g. ``pane_pid_sync``.
+-    :param private_dir: The terminal's private dir, where the record goes.
+-    :returns: The validated scope path, or ``None``.
+-    """
+ 
+-    def _find() -> str | None:
+-        scope = pane_scope(pane_pid(), settle=True)
+-        if scope is not None:
+-            record_scope(private_dir, scope)
+-        return scope
++def _claimed_by_other(root: Path | None, entry: str, path: str) -> bool:
++    """Whether another terminal's record names ``path``; unreadable roots count as claimed."""
++    if root is None:
++        return True
++    try:
++        others = [d for d in root.iterdir() if d.name != entry]
++    except OSError:
++        return True
++    return any((rec := _read_record(d)) is not None and rec[0] == path for d in others)
+ 
+-    return await asyncio.to_thread(_find)
+ 
++def sweep_records(tmp_root: Path, *, process_alive: Callable[[int], bool]) -> int:
++    """
++    Kill the recorded scopes of terminals whose owner process is gone.
++
++    A record kills only while its scope's directory is still the inode recorded;
++    a missing or unreadable owner claim keeps the record.
+ 
+-def read_scope_record(private_dir: Path) -> str | None:
+-    """Return the scope path a terminal's private dir recorded, or ``None``."""
++    :returns: How many records were settled and removed.
++    """
++    root = tmp_root / RECORDS_DIRNAME
+     try:
+-        text = (private_dir / SCOPE_RECORD_NAME).read_text().strip()
++        info = os.lstat(root)
++        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
++            return 0
++        records = list(root.iterdir())
+     except OSError:
+-        return None
+-    return text or None
++        return 0
++    settled = 0
++    for record in records:
++        claim = owner_claim.read_owner_claim(record)
++        if claim is None or not owner_claim.owner_is_gone(claim, process_alive=process_alive):
++            continue
++        recorded = _read_record(record)
++        if recorded is not None:
++            kill_scope(recorded[0], inode=recorded[1])
++        shutil.rmtree(record, ignore_errors=True)
++        settled += 1
++    return settled
++
++
++async def run_blocking(fn: Callable[[], None]) -> None:
++    """Run ``fn`` off the event loop (callers' modules may stub their own asyncio)."""
++    await asyncio.to_thread(fn)
++
++
++@dataclass(frozen=True)
++class _CloseTargets:
++    scope: str | None
++    inode: int | None
++    identities: dict[int, float]
++
++
++class PaneTracker:
++    """
++    What one terminal's pane started: resolved at launch, killed at close.
++
++    :param tmux_cmd: The ``tmux -S <socket>`` prefix for the terminal.
++    :param target: The tmux session name, e.g. ``"main"``.
++    :param entry: The terminal's private dir name, the record key.
++    :param tmp_root: The temp root that holds the terminal dirs.
++    """
++
++    def __init__(self, tmux_cmd: Sequence[str], target: str, entry: str, tmp_root: Path) -> None:
++        self._tmux_cmd = list(tmux_cmd)
++        self._target = target
++        self._entry = entry
++        self._root = records_root(tmp_root) if IS_LINUX else None
++        self.scope: str | None = None
++        self.inode: int | None = None
++        self.pid: int | None = None
++        self.pid_created: float | None = None
++        self._busy_since: float | None = None
++
++    def _resolve(self, pid: int, *, settle: bool) -> None:
++        scope = pane_scope(pid, settle=settle)
++        if scope is not None and _claimed_by_other(self._root, self._entry, scope):
++            logger.warning("pane scope %s is recorded by another terminal; not adopting it", scope)
++            scope = None
++        inode = scope_inode(scope)
++        if scope is not None and inode is not None:
++            self.scope, self.inode = scope, inode
++            _write_record(self._root, self._entry, scope, inode)
++
++    def launched(self) -> None:
++        """Capture the new pane's pid and scope; blocking, call it off the loop."""
++        pid = live_pane_pid(self._tmux_cmd, self._target)
++        self.pid, self.pid_created = pid, _create_time(pid)
++        if pid is not None:
++            self._resolve(pid, settle=True)
++        if self.scope is None:
++            # A relaunch without a scope must not leave the old scope recorded.
++            _remove_record(self._root, self._entry)
++
++    def _retry(self) -> int | None:
++        """Look the scope up again when launch found none; returns the live pane pid."""
++        pid = live_pane_pid(self._tmux_cmd, self._target)
++        if self.scope is None and pid is not None:
++            self._resolve(pid, settle=False)
++        return pid
++
++    def has_background_work(self, now: float | None = None) -> bool:
++        """
++        Whether the scope holds processes outside the live pane process's tree,
++        for at most :data:`BACKGROUND_BUSY_CAP_S`. Blocking.
++        """
++        pid = self._retry()
++        directory = _validate_identity(self.scope, self.inode)
++        tree = set(descendants(pid, _create_time(pid))) | {pid} if pid is not None else set()
++        work = directory is not None and any(p not in tree for p in scope_pids(directory))
++        now = time.monotonic() if now is None else now
++        if not work:
++            self._busy_since = None
++            return False
++        if self._busy_since is None:
++            self._busy_since = now
++        return now - self._busy_since < BACKGROUND_BUSY_CAP_S
++
++    def _close_targets(self) -> _CloseTargets:
++        if self.scope is not None:
++            return _CloseTargets(self.scope, self.inode, {})
++        # Nothing recorded: one bounded probe, and nothing at all for a dead pane.
++        pid = self._retry()
++        if self.scope is not None:
++            return _CloseTargets(self.scope, self.inode, {})
++        if pid is None or pid != self.pid:
++            return _CloseTargets(None, None, {})
++        return _CloseTargets(None, None, descendants(pid, self.pid_created))
++
++    async def prepare_close(self) -> _CloseTargets | None:
++        """Resolve what close() must kill, before kill-server ends the pane. Never raises."""
++        try:
++            return await asyncio.to_thread(self._close_targets)
++        except Exception:  # noqa: BLE001 - a failed lookup must not block close.
++            logger.warning("could not resolve pane processes for %s", self._entry, exc_info=True)
++            return None
++
++    def _kill(self, targets: _CloseTargets) -> None:
++        if targets.scope is not None:
++            kill_scope(targets.scope, inode=targets.inode)
++        else:
++            kill_identities(targets.identities)
++        # Only after the kill: a record left behind lets the sweep retry.
++        _remove_record(self._root, self._entry)
++
++    async def kill(self, targets: _CloseTargets | None) -> None:
++        """Kill what :meth:`prepare_close` found, within about 0.5 s. Never raises."""
++        if targets is None:
++            return
++        try:
++            await asyncio.to_thread(self._kill, targets)
++        except Exception:  # noqa: BLE001 - teardown must still run.
++            logger.warning("could not kill pane processes for %s", self._entry, exc_info=True)
+diff --git a/omnigent/inner/terminal.py b/omnigent/inner/terminal.py
+index b5753bc395a0998982e242291d472093b0e2db44..6f433365d89cd6b26cb9229fa7c26ef74b2318fa 100644
+--- a/omnigent/inner/terminal.py
++++ b/omnigent/inner/terminal.py
+@@ -918,7 +918,6 @@ def reap_orphaned_terminals() -> int:
+                         entry,
+                     )
+                     continue
+-        _pane_cgroup.kill_scope(_pane_cgroup.read_scope_record(entry))
+         shutil.rmtree(entry, ignore_errors=True)
+         # Record what the sweep destroyed. The socket path is the join key
+         # against the owning session's "no server running on <socket>" exit,
+@@ -934,6 +933,7 @@ def reap_orphaned_terminals() -> int:
+             claim.pid,
+         )
+         reaped += 1
++    _pane_cgroup.sweep_records(_terminals_tmp_root(), process_alive=_process_alive)
+     return reaped
+ 
+ 
+@@ -1112,8 +1112,8 @@ class TerminalInstance:
+     _egress_handle: EgressProxyHandle | None = field(default=None, repr=False)
+     _egress_tmpdir: Path | None = field(default=None, repr=False)
+     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
+-    # Validated tmux-spawn scope of the pane, killed on close (see _pane_cgroup).
+-    _pane_scope: str | None = field(default=None, init=False, repr=False)
++    # What the pane started, killed on close (see _pane_cgroup).
++    _pane_tracker: _pane_cgroup.PaneTracker | None = field(default=None, init=False, repr=False)
+     _idle_task: asyncio.Task[None] | None = field(default=None, repr=False)
+     # Threaded idle-watcher state. Mirrors :attr:`_idle_task` but for
+     # callers that don't have a long-lived event loop (the Omnigent path:
+@@ -1706,7 +1706,10 @@ class TerminalInstance:
+ 
+         self.running = True
+         self.launch_cwd = effective_cwd
+-        self._pane_scope = await _pane_cgroup.find_and_record(self.pane_pid_sync, self.private_dir)
++        self._pane_tracker = _pane_cgroup.PaneTracker(
++            self._tmux_base_cmd(), self.tmux_target, self.private_dir.name, _terminals_tmp_root()
++        )
++        await _pane_cgroup.run_blocking(self._pane_tracker.launched)
+ 
+     async def send(
+         self,
+@@ -1891,18 +1894,22 @@ class TerminalInstance:
+         # observe a failure. A private socket can still belong to a live tmux
+         # server (or a remain-on-exit pane), so cleanup must not trust that
+         # advisory flag before issuing kill-server.
+-        if self.running or self.socket_path.exists():
+-            # Resolve what the pane started before kill-server ends the pane;
+-            # setsid'd descendants survive the hangup and are killed after it.
+-            scope, orphans = await asyncio.to_thread(self._pane_kill_targets)
+-            with contextlib.suppress(RuntimeError):
+-                await self._tmux("kill-server")
+-            if scope is not None:
+-                await asyncio.to_thread(_pane_cgroup.kill_scope, scope)
+-            else:
+-                await asyncio.to_thread(_pane_cgroup.kill_identities, orphans)
+-        self.running = False
++        # What the pane started is resolved before kill-server ends the pane and
++        # killed after it whether or not tmux is still alive; teardown runs anyway.
++        tracker = self._pane_tracker
++        targets = await tracker.prepare_close() if tracker is not None else None
++        try:
++            if self.running or self.socket_path.exists():
++                with contextlib.suppress(RuntimeError):
++                    await self._tmux("kill-server")
++            self.running = False
++            if tracker is not None:
++                await tracker.kill(targets)
++        finally:
++            self.running = False
++            await self._close_teardown()
+ 
++    async def _close_teardown(self) -> None:
+         if self._clipboard_bridge is not None:
+             await asyncio.to_thread(self._clipboard_bridge.close)
+ 
+@@ -1931,16 +1938,10 @@ class TerminalInstance:
+         if self.private_dir.exists():
+             shutil.rmtree(self.private_dir, ignore_errors=True)
+ 
+-    def _pane_kill_targets(self) -> tuple[str | None, dict[int, float]]:
+-        pid = self.pane_pid_sync()
+-        scope = _pane_cgroup.pane_scope(pid) or self._pane_scope
+-        return scope, ({} if scope is not None else _pane_cgroup.descendants(pid))
+-
+     def pane_has_background_work(self) -> bool:
+         """Return whether the pane's scope holds processes outside the pane process's tree."""
+-        if self._pane_scope is None:
+-            return False
+-        return _pane_cgroup.scope_has_work_outside(self._pane_scope, self.pane_pid_sync())
++        tracker = self._pane_tracker
++        return tracker is not None and tracker.has_background_work()
+ 
+     def start_idle_watcher(
+         self,
+diff --git a/tests/inner/test_pane_cgroup.py b/tests/inner/test_pane_cgroup.py
+index 7d2d41089c112615b224b9cce6e7745c0be858b8..d19af00c15629807fecbb7062a79cad674cb7315 100644
+--- a/tests/inner/test_pane_cgroup.py
++++ b/tests/inner/test_pane_cgroup.py
+@@ -9,6 +9,7 @@ import time
+ from collections.abc import Iterable, Iterator
+ from pathlib import Path
+ from types import SimpleNamespace
++from typing import NoReturn
+ 
+ import pytest
+ 
+@@ -136,54 +137,267 @@ def test_pane_scope_returns_only_validated_paths(tree: SimpleNamespace) -> None:
+     assert _pane_cgroup.pane_scope(None) is None
+ 
+ 
++def _inode(directory: Path) -> int:
++    return directory.stat().st_ino
++
++
+ def test_kill_scope_terms_then_writes_cgroup_kill(
+     tree: SimpleNamespace, sleeper: subprocess.Popen[bytes]
+ ) -> None:
+     directory = tree.make_dir(SCOPE, [sleeper.pid])
+-    assert _pane_cgroup.kill_scope(SCOPE, grace_s=0.1) == 1
++    assert _pane_cgroup.kill_scope(SCOPE, inode=_inode(directory), grace_s=0.1) == 1
+     assert _gone(sleeper)
+     # The fake cgroup.procs still lists the pid, so the kill step runs.
+     assert (directory / "cgroup.kill").read_text() == "1"
+ 
+ 
+-def test_kill_scope_refuses_non_scopes_and_own_process(
++def test_kill_scope_refuses_non_scopes_own_process_and_other_inodes(
+     tree: SimpleNamespace, sleeper: subprocess.Popen[bytes]
+ ) -> None:
+     other = tree.make_dir(f"{SERVICE}/run-u1.scope", [sleeper.pid])
+-    assert _pane_cgroup.kill_scope(f"{SERVICE}/run-u1.scope", grace_s=0.1) == 0
++    assert _pane_cgroup.kill_scope(f"{SERVICE}/run-u1.scope", inode=_inode(other)) == 0
+     scope = tree.make_dir(SCOPE, [sleeper.pid, os.getpid()])
+-    assert _pane_cgroup.kill_scope(SCOPE, grace_s=0.1) == 0
++    assert _pane_cgroup.kill_scope(SCOPE, inode=_inode(scope), grace_s=0.1) == 0
++    tree.make_dir(SCOPE, [sleeper.pid])
++    assert _pane_cgroup.kill_scope(SCOPE, inode=None) == 0
++    assert _pane_cgroup.kill_scope(SCOPE, inode=_inode(scope) + 1) == 0
+     assert sleeper.poll() is None
+     assert (other / "cgroup.kill").read_text() == ""
+     assert (scope / "cgroup.kill").read_text() == ""
+ 
+ 
+-def test_scope_has_work_outside_the_pane_tree(
+-    tree: SimpleNamespace, sleeper: subprocess.Popen[bytes]
++def test_descendants_need_the_launch_create_time(sleeper: subprocess.Popen[bytes]) -> None:
++    created = _pane_cgroup._create_time(os.getpid())
++    assert _pane_cgroup.descendants(os.getpid(), None) == {}
++    assert _pane_cgroup.descendants(os.getpid(), (created or 0) + 1) == {}
++    found = _pane_cgroup.descendants(os.getpid(), created)
++    assert sleeper.pid in found
++    _pane_cgroup.kill_identities({sleeper.pid: found[sleeper.pid]}, grace_s=1.0)
++    assert _gone(sleeper)
++
++
++def test_live_pane_pid_is_none_for_a_dead_pane(monkeypatch: pytest.MonkeyPatch) -> None:
++    answers = iter([(0, b"4242 0\n"), (0, b"4242 1\n"), (1, b""), (0, b"")])
++
++    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
++        assert "#{pane_pid} #{pane_dead}" in cmd and kwargs["timeout"] == 1.0
++        rc, out = next(answers)
++        return SimpleNamespace(returncode=rc, stdout=out)
++
++    monkeypatch.setattr(_pane_cgroup.subprocess, "run", _run)
++    assert _pane_cgroup.live_pane_pid(["tmux"], "main") == 4242
++    assert _pane_cgroup.live_pane_pid(["tmux"], "main") is None
++    assert _pane_cgroup.live_pane_pid(["tmux"], "main") is None
++    assert _pane_cgroup.live_pane_pid(["tmux"], "main") is None
++
++    def _hang(cmd: list[str], **kwargs: object) -> NoReturn:
++        raise subprocess.TimeoutExpired(cmd, 1.0)
++
++    monkeypatch.setattr(_pane_cgroup.subprocess, "run", _hang)
++    assert _pane_cgroup.live_pane_pid(["tmux"], "main") is None
++
++
++class _Pane:
++    """Stands in for the tmux probe: the pane's pid, or None for a dead pane."""
++
++    def __init__(self, monkeypatch: pytest.MonkeyPatch, pid: int | None) -> None:
++        self.pid = pid
++        monkeypatch.setattr(_pane_cgroup, "live_pane_pid", lambda *a, **k: self.pid)
++
++
++def _tracker(tmp_path: Path, entry: str = "omnigent-terminal-a") -> _pane_cgroup.PaneTracker:
++    return _pane_cgroup.PaneTracker(["tmux", "-S", "sock"], "main", entry, tmp_path / "tmp")
++
++
++def _record(tmp_path: Path, entry: str = "omnigent-terminal-a") -> Path:
++    return tmp_path / "tmp" / _pane_cgroup.RECORDS_DIRNAME / entry
++
++
++@pytest.fixture
++def tmp_root(tmp_path: Path) -> Path:
++    (tmp_path / "tmp").mkdir()
++    return tmp_path / "tmp"
++
++
++def test_launch_records_scope_and_inode_host_only(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
+ ) -> None:
++    directory = tree.make_dir(SCOPE, [sleeper.pid])
++    tree.set_cgroup(sleeper.pid, SCOPE)
++    pane = _Pane(monkeypatch, sleeper.pid)
++    tracker = _tracker(tmp_path)
++    tracker.launched()
++    assert (tracker.scope, tracker.inode) == (SCOPE, _inode(directory))
++    root = tmp_root / _pane_cgroup.RECORDS_DIRNAME
++    assert root.stat().st_mode & 0o777 == 0o700
++    assert _pane_cgroup._read_record(_record(tmp_path)) == (SCOPE, _inode(directory))
++    # A relaunch that resolves no scope drops the old record.
++    pane.pid = None
++    _tracker(tmp_path).launched()
++    assert not _record(tmp_path).exists()
++
++
++def test_records_root_refuses_a_folder_others_can_write(tmp_root: Path) -> None:
++    root = tmp_root / _pane_cgroup.RECORDS_DIRNAME
++    root.mkdir(mode=0o755)
++    root.chmod(0o755)
++    assert _pane_cgroup.records_root(tmp_root) is None
++    assert _pane_cgroup.sweep_records(tmp_root, process_alive=lambda pid: False) == 0
++
++
++def test_close_kills_only_the_recorded_scope_when_the_dead_pane_pid_moved(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
++) -> None:
++    other_scope = f"{SERVICE}/tmux-spawn-{UUID}.scope"
+     pane = subprocess.Popen(["sleep", "600"])
+     try:
+-        tree.make_dir(SCOPE, [pane.pid])
+-        assert not _pane_cgroup.scope_has_work_outside(SCOPE, pane.pid)
+-        tree.make_dir(SCOPE, [pane.pid, sleeper.pid])
+-        assert _pane_cgroup.scope_has_work_outside(SCOPE, pane.pid)
+-        assert not _pane_cgroup.scope_has_work_outside(HOST, pane.pid)
++        mine = tree.make_dir(SCOPE, [pane.pid])
++        tree.set_cgroup(pane.pid, SCOPE)
++        _Pane(monkeypatch, pane.pid)
++        tracker = _tracker(tmp_path)
++        tracker.launched()
++        # The pane died and its pid now names a process in another chat's scope.
++        theirs = tree.make_dir(other_scope, [sleeper.pid])
++        tree.set_cgroup(pane.pid, other_scope)
++        targets = tracker._close_targets()
++        assert (targets.scope, targets.identities) == (SCOPE, {})
++        tracker._kill(targets)
++        assert (mine / "cgroup.kill").read_text() == "1"
++        assert (theirs / "cgroup.kill").read_text() == ""
++        assert sleeper.poll() is None
++        assert not _record(tmp_path).exists()
+     finally:
+         pane.kill()
+         pane.wait()
+ 
+ 
+-def test_descendants_fallback_kills_by_identity(sleeper: subprocess.Popen[bytes]) -> None:
+-    found = _pane_cgroup.descendants(os.getpid())
+-    assert sleeper.pid in found
+-    _pane_cgroup.kill_identities({sleeper.pid: found[sleeper.pid]}, grace_s=1.0)
++def test_close_without_a_record_skips_a_dead_pane_and_other_terminals_scopes(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
++) -> None:
++    pane = _Pane(monkeypatch, None)
++    tracker = _tracker(tmp_path)
++    tracker.launched()
++    # Dead pane: no live read and no descendants.
++    assert tracker._close_targets() == _pane_cgroup._CloseTargets(None, None, {})
++    # Live pane whose scope another terminal recorded: not adopted.
++    theirs = tree.make_dir(SCOPE, [sleeper.pid])
++    tree.set_cgroup(sleeper.pid, SCOPE)
++    _pane_cgroup._write_record(
++        _pane_cgroup.records_root(tmp_root), "omnigent-terminal-b", SCOPE, _inode(theirs)
++    )
++    pane.pid = sleeper.pid
++    targets = tracker._close_targets()
++    assert targets.scope is None
++    # Live, but not the pid captured at launch: no descendants either.
++    assert targets.identities == {}
++
++
++def test_sweep_kills_a_dead_owners_scope_only_while_its_identity_matches(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
++) -> None:
++    root = _pane_cgroup.records_root(tmp_root)
++    directory = tree.make_dir(SCOPE, [sleeper.pid])
++    inode = _inode(directory)
++    # Tampered: the record names a scope whose inode is not the one recorded.
++    other = f"{SERVICE}/tmux-spawn-{UUID}.scope"
++    other_dir = tree.make_dir(other, [sleeper.pid])
++    _pane_cgroup._write_record(root, "omnigent-terminal-t", other, inode)
++    # Recreated: a new scope at the same path (the old one held aside so the
++    # test filesystem cannot hand its inode straight back; cgroupfs never does).
++    directory.rename(directory.with_name("gone"))
++    recreated = tree.make_dir(SCOPE, [sleeper.pid])
++    assert _inode(recreated) != inode
++    _pane_cgroup._write_record(root, "omnigent-terminal-r", SCOPE, inode)
++    # Live owner: kept and untouched.
++    _pane_cgroup._write_record(root, "omnigent-terminal-l", SCOPE, _inode(recreated))
++
++    # The live record names another owner pid, which the probe calls alive.
++    claim = _record(tmp_path, "omnigent-terminal-l") / _pane_cgroup.owner_claim.OWNER_PID_FILENAME
++    lines = claim.read_text().splitlines()
++    claim.write_text("\n".join(["999999", *lines[1:]]) + "\n")
++    live = {999999}
++
++    def alive(pid: int) -> bool:
++        return pid in live
++
++    assert _pane_cgroup.sweep_records(tmp_root, process_alive=alive) == 2
++    assert sleeper.poll() is None
++    assert (recreated / "cgroup.kill").read_text() == ""
++    assert (other_dir / "cgroup.kill").read_text() == ""
++    assert not _record(tmp_path, "omnigent-terminal-t").exists()
++    assert _record(tmp_path, "omnigent-terminal-l").exists()
++    # Once that owner is gone too, its matching record kills the scope.
++    live.clear()
++    assert _pane_cgroup.sweep_records(tmp_root, process_alive=alive) == 1
+     assert _gone(sleeper)
++    assert (recreated / "cgroup.kill").read_text() == "1"
+ 
+ 
+-def test_scope_record_round_trip(tmp_path: Path) -> None:
+-    assert _pane_cgroup.read_scope_record(tmp_path) is None
+-    _pane_cgroup.record_scope(tmp_path, SCOPE)
+-    assert _pane_cgroup.read_scope_record(tmp_path) == SCOPE
++def test_background_work_keeps_a_pane_busy_up_to_the_cap(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
++) -> None:
++    pane = subprocess.Popen(["sleep", "600"])
++    try:
++        directory = tree.make_dir(SCOPE, [pane.pid])
++        tree.set_cgroup(pane.pid, SCOPE)
++        _Pane(monkeypatch, pane.pid)
++        tracker = _tracker(tmp_path)
++        tracker.launched()
++        assert not tracker.has_background_work(now=0.0)
++        (directory / "cgroup.procs").write_text(f"{pane.pid}\n{sleeper.pid}\n")
++        assert tracker.has_background_work(now=10.0)
++        cap = _pane_cgroup.BACKGROUND_BUSY_CAP_S
++        assert tracker.has_background_work(now=10.0 + cap - 1)
++        assert not tracker.has_background_work(now=10.0 + cap)
++        # The clock restarts once the work is gone.
++        (directory / "cgroup.procs").write_text(f"{pane.pid}\n")
++        assert not tracker.has_background_work(now=20.0 + cap)
++        (directory / "cgroup.procs").write_text(f"{pane.pid}\n{sleeper.pid}\n")
++        assert tracker.has_background_work(now=30.0 + cap)
++    finally:
++        pane.kill()
++        pane.wait()
++
++
++def test_busy_check_retries_a_scope_launch_missed(
++    tree: SimpleNamespace,
++    tmp_root: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    sleeper: subprocess.Popen[bytes],
++) -> None:
++    monkeypatch.setattr(_pane_cgroup, "_SETTLE_S", 0.05)
++    monkeypatch.setattr(_pane_cgroup, "_panes_never_move", False)
++    tree.make_dir(SCOPE, [sleeper.pid])
++    tree.set_cgroup(sleeper.pid, HOST)
++    _Pane(monkeypatch, sleeper.pid)
++    tracker = _tracker(tmp_path)
++    tracker.launched()
++    assert tracker.scope is None and _pane_cgroup._panes_never_move
++    tree.set_cgroup(sleeper.pid, SCOPE)
++    tracker.has_background_work(now=0.0)
++    assert tracker.scope == SCOPE
++    assert not _pane_cgroup._panes_never_move
+ 
+ 
+ def test_settle_waits_for_tmux_to_move_the_pane(
+diff --git a/tests/inner/test_terminal.py b/tests/inner/test_terminal.py
+index 078bc018f204bdee17154faa0da701a5fbdeadc4..1f760c1d4faef47f7f6c013c79f782aec74273b8 100644
+--- a/tests/inner/test_terminal.py
++++ b/tests/inner/test_terminal.py
+@@ -3369,42 +3369,92 @@ def test_reap_orphaned_terminals_logs_reap_when_socket_is_already_gone(
+     assert "already gone" in reap_logs[0]
+ 
+ 
++def _scoped_instance(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane_pid: int | None, procs: list[int]
++) -> tuple[TerminalInstance, Path]:
++    """A terminal whose pane scope (fake cgroupfs) was recorded at launch."""
++    from omnigent.inner import _pane_cgroup
++    from tests.inner.test_pane_cgroup import SCOPE, _fake_tree
++
++    tree = _fake_tree(tmp_path / "fs", monkeypatch)
++    scope_dir = tree.make_dir(SCOPE, procs)
++    if pane_pid is not None:
++        tree.set_cgroup(pane_pid, SCOPE)
++    monkeypatch.setattr(_pane_cgroup, "live_pane_pid", lambda *a, **k: pane_pid)
++    (tmp_path / "tmp").mkdir()
++    private_dir = tmp_path / "tmp" / "omnigent-terminal-x"
++    private_dir.mkdir()
++    instance = TerminalInstance(
++        name="claude",
++        session_key="main",
++        socket_path=private_dir / "tmux.sock",
++        private_dir=private_dir,
++    )
++    tracker = _pane_cgroup.PaneTracker(["tmux"], "main", private_dir.name, tmp_path / "tmp")
++    tracker.launched()
++    instance._pane_tracker = tracker
++    return instance, scope_dir
++
++
+ @pytest.mark.skipif(sys.platform != "linux", reason="pane scopes are cgroup v2, Linux only")
+-async def test_close_kills_the_pane_scope_resolved_before_kill_server(
++async def test_close_kills_the_recorded_scope_after_tmux_died(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+-    """close() resolves the pane scope first, so it is killed even after the pane is gone."""
+-    from tests.inner.test_pane_cgroup import SCOPE, _fake_tree
++    """tmux already gone (not running, no socket): close() still kills the recorded scope."""
++    from omnigent.inner import _pane_cgroup
+ 
+-    tree = _fake_tree(tmp_path, monkeypatch)
+     sleeper = subprocess.Popen(["sleep", "600"])
+     try:
+-        scope_dir = tree.make_dir(SCOPE, [sleeper.pid])
+-        tree.set_cgroup(4242, SCOPE)
+-        instance = TerminalInstance(
+-            name="claude",
+-            session_key="main",
+-            socket_path=tmp_path / "tmux.sock",
+-            private_dir=tmp_path / "private",
+-            running=True,
+-        )
+-        instance.pane_pid_sync = lambda: 4242  # type: ignore[method-assign]
++        instance, scope_dir = _scoped_instance(tmp_path, monkeypatch, sleeper.pid, [sleeper.pid])
++        record = tmp_path / "tmp" / _pane_cgroup.RECORDS_DIRNAME / instance.private_dir.name
++        assert record.exists()
++        instance._tmux = AsyncMock(side_effect=AssertionError("no tmux call without a server"))  # type: ignore[method-assign]
+ 
+-        async def _kill_server(*args: str) -> str:
+-            assert args == ("kill-server",)
+-            (tmp_path / "proc" / "4242" / "cgroup").unlink()
+-            return ""
+-
+-        instance._tmux = _kill_server  # type: ignore[method-assign]
+         await instance.close()
++
+         assert sleeper.wait(timeout=5) is not None
+         assert (scope_dir / "cgroup.kill").read_text() == "1"
++        assert not record.exists()
++        assert not instance.private_dir.exists()
+     finally:
+         if sleeper.poll() is None:
+             sleeper.kill()
+         sleeper.wait()
+ 
+ 
++@pytest.mark.skipif(sys.platform != "linux", reason="pane scopes are cgroup v2, Linux only")
++async def test_close_tears_down_when_the_probe_times_out_or_the_kill_fails(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A hung tmux probe or a failing kill never skips the rest of close()."""
++    from omnigent.inner import _pane_cgroup
++
++    instance, _ = _scoped_instance(tmp_path, monkeypatch, None, [])
++    assert instance._pane_tracker is not None and instance._pane_tracker.scope is None
++    monkeypatch.undo()
++
++    def _hang(cmd: list[str], **kwargs: object) -> NoReturn:
++        assert kwargs["timeout"] == _pane_cgroup.TMUX_PROBE_TIMEOUT_S
++        raise subprocess.TimeoutExpired(cmd, 1.0)
++
++    monkeypatch.setattr(_pane_cgroup.subprocess, "run", _hang)
++    monkeypatch.setattr(
++        instance._pane_tracker, "_kill", lambda targets: (_ for _ in ()).throw(OSError("boom"))
++    )
++    instance.running = True
++    instance._tmux = AsyncMock(return_value=None)  # type: ignore[method-assign]
++    os_env = SimpleNamespace(close=lambda: closed.append("os_env"))
++    closed: list[str] = []
++    instance.os_env = os_env  # type: ignore[assignment]
++
++    await instance.close()
++
++    instance._tmux.assert_awaited_once_with("kill-server")
++    assert closed == ["os_env"]
++    assert not instance.running
++    assert not instance.private_dir.exists()
++
++
+ @pytest.mark.skipif(sys.platform != "linux", reason="pane scopes are cgroup v2, Linux only")
+ def test_reap_orphaned_terminals_kills_the_recorded_pane_scope(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@@ -3416,24 +3466,20 @@ def test_reap_orphaned_terminals_kills_the_recorded_pane_scope(
+     tree = _fake_tree(tmp_path / "fs", monkeypatch)
+     monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
+-    monkeypatch.setattr(
+-        terminal_mod,
+-        "subprocess",
+-        SimpleNamespace(
+-            run=lambda *a, **k: SimpleNamespace(returncode=0), TimeoutExpired=TimeoutError
+-        ),
+-    )
+     sleeper = subprocess.Popen(["sleep", "600"])
+     try:
+         scope_dir = tree.make_dir(SCOPE, [sleeper.pid])
+-        dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-scoped", _dead_pid())
+-        (dead_dir / "tmux.sock").touch()
+-        _pane_cgroup.record_scope(dead_dir, SCOPE)
++        root = _pane_cgroup.records_root(tmp_path)
++        _pane_cgroup._write_record(root, "omnigent-terminal-gone", SCOPE, scope_dir.stat().st_ino)
++        claim = root / "omnigent-terminal-gone" / owner_claim.OWNER_PID_FILENAME
++        lines = claim.read_text().splitlines()
++        claim.write_text("\n".join([str(_dead_pid()), *lines[1:]]) + "\n")
++
++        terminal_mod.reap_orphaned_terminals()
+ 
+-        assert terminal_mod.reap_orphaned_terminals() == 1
+         assert sleeper.wait(timeout=5) is not None
+         assert (scope_dir / "cgroup.kill").read_text() == "1"
+-        assert not dead_dir.exists()
++        assert not (root / "omnigent-terminal-gone").exists()
+     finally:
+         if sleeper.poll() is None:
+             sleeper.kill()
+@@ -3464,8 +3510,8 @@ async def test_close_kills_a_setsid_grandchild_real_tmux(
+     child_pid: int | None = None
+     try:
+         await instance.launch(cwd=tmp_path)
+-        if instance._pane_scope is None:
+-            pytest.skip("this tmux puts panes in no systemd user scope")
++        if instance._pane_tracker is None or instance._pane_tracker.scope is None:
++            pytest.skip("this tmux puts panes in no systemd user scope (no user bus, as on CI)")
+         async with asyncio.timeout(10):
+             while not pid_file.exists() or not pid_file.read_text():
+                 await asyncio.sleep(0.05)

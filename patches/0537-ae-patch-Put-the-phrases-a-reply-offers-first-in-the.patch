@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:41:51 -0800
+Subject: [PATCH] [ae-patch] Put the phrases a reply offers first in the prompt
+ suggestions, cut an echoed offer to its phrase, and always ask for options
+
+A reply that offers a phrase in its own words (Say "ship it" to have the
+bot open the PR) was shown as the whole sentence when the side call echoed
+the line, because the unwrap only fired when the rest of the line spoke as
+"I". The core now reads the offered phrases from the reply's tail, ranks
+them first, cuts a model line that echoes one to the phrase, and posts them
+even when the side call fails or answers NONE. The side call prompt no
+longer invites NONE and asks for at least two lines.
+---
+ omnigent/harnesses/ae_prompt_suggest_core.py  | 106 +++++++++++++++---
+ .../forwarder/test_ae_prompt_suggest.py       |  89 +++++++++++++++
+ 2 files changed, 179 insertions(+), 16 deletions(-)
+
+diff --git a/omnigent/harnesses/ae_prompt_suggest_core.py b/omnigent/harnesses/ae_prompt_suggest_core.py
+index 5de31a99f7eb021e1d7218831e94734a9eff1905..92a5a2c92a01141a1eae8143da88dc97e9f08572 100644
+--- a/omnigent/harnesses/ae_prompt_suggest_core.py
++++ b/omnigent/harnesses/ae_prompt_suggest_core.py
+@@ -74,8 +74,8 @@ SYSTEM_PROMPT: Final = (
+     f"{MAX_SUGGESTION_CHARS} characters, with no numbering, no quotes and no "
+     'explanation. When the reply offers a phrase to say (Say "draft it" to ...), '
+     "the guess is that phrase alone (draft it), never the reply's sentence. "
+-    "Give fewer lines rather than weak ones. If no next message is "
+-    f"clearly likely, answer {NONE_REPLY}."
++    "Always give at least two lines: when nothing specific is likely, a short "
++    "acknowledgement or the natural follow-up question still counts."
+ )
+ # Two guesses this alike (difflib ratio, case-folded) count as one, unless the
+ # words they differ in carry a digit or an identifier ("PR 121" vs "PR 122").
+@@ -94,6 +94,24 @@ _OFFER_RE: Final = re.compile(
+     re.IGNORECASE,
+ )
+ 
++# A phrase the reply offers the user to send: 'Say "ship it" to ...', "reply 'go'".
++# "type" is left out: in a reply it is as often a shell command for the user to run.
++_REPLY_OFFER_RE: Final = re.compile(
++    r"""(?<![\w'’])(?:say|reply|answer)(?:\s+with)?\s+"""
++    r"""(?:"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|'([^'\n]+?)'(?=[\s,.;:!?)]|$))""",
++    re.IGNORECASE,
++)
++# An offer the reply turns down ("don't say 'merge' yet") is no offer.
++_NEGATION_RE: Final = re.compile(r"\b(?:never|not|don't|don’t)\s*$", re.IGNORECASE)
++# A quoted offer longer than this is prose, not a phrase to send.
++MAX_OFFER_CHARS: Final = 60
++# The model echoing an offer with the reply's sentence after it ('Say "ship it" to open ...').
++_ECHO_RE: Final = re.compile(
++    r"""^["'“‘`]?(?:say|type|reply|answer)(?:\s+with)?\s+"""
++    r"""(?:"([^"]+)"|“([^”]+)”|‘([^’]+)’|'(.+?)'(?=[\s,.]|$))""",
++    re.IGNORECASE,
++)
++
+ # Environment the side call must not inherit: OmniGent's runner wiring and
+ # tokens, and Claude Code's own session and suggestion switches.
+ _DROPPED_ENV_PREFIXES: Final = ("OMNIGENT_", "RUNNER_", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+@@ -186,12 +204,49 @@ def _is_none(raw: str) -> bool:
+     return raw.strip().strip("\"'`“”‘’").rstrip(".").upper() == NONE_REPLY
+ 
+ 
+-def _clean_line(raw: str) -> str | None:
+-    """One output line without list marker or wrapping quotes, cut at a word to the bound."""
++def reply_offers(assistant_text: str) -> list[str]:
++    """
++    The phrases the reply offers the user to send, in the reply's order.
++
++    ``Say "ship it" to open the PR ...`` and ``reply 'go'`` give ``ship it`` and ``go``.
++    Only the reply's tail is read, the span the side call sees.
++
++    :param assistant_text: The assistant's last reply.
++    :returns: Each offered phrase once (case-folded), on one line, at most
++        :data:`MAX_OFFER_CHARS` long; a negated offer (``don't say "merge"``)
++        is skipped.
++    """
++    tail = assistant_text[-MAX_CONTEXT_CHARS:]
++    offers: list[str] = []
++    seen: set[str] = set()
++    for match in _REPLY_OFFER_RE.finditer(tail):
++        if _NEGATION_RE.search(tail[max(0, match.start() - 12) : match.start()]):
++            continue
++        phrase = " ".join(next(group for group in match.groups() if group).split())
++        phrase = phrase.strip(" ,;:")
++        if not phrase or len(phrase) > MAX_OFFER_CHARS or phrase.casefold() in seen:
++            continue
++        seen.add(phrase.casefold())
++        offers.append(phrase)
++    return offers
++
++
++def _clean_line(raw: str, offers: frozenset[str] = frozenset()) -> str | None:
++    """
++    One output line without list marker or wrapping quotes, cut at a word to the bound.
++
++    :param raw: One line of the side call's output.
++    :param offers: The reply's offered phrases, case-folded; a line echoing one
++        with the reply's sentence after it is cut to the phrase.
++    """
+     line = _LIST_MARKER_RE.sub("", raw.strip())
+     offer = _OFFER_RE.match(line)
+     if offer:
+         line = next(group for group in offer.groups() if group)
++    elif (echo := _ECHO_RE.match(line)) is not None:
++        phrase = next(group for group in echo.groups() if group)
++        if phrase.strip().casefold() in offers:
++            line = phrase
+     line = line.strip("\"'`“”‘’").strip()
+     # A bracketed aside is the model explaining itself, not a guess.
+     if not line or line.startswith(("(", "[")):
+@@ -216,22 +271,32 @@ def _is_near_duplicate(line: str, kept: list[str]) -> bool:
+     return False
+ 
+ 
+-def clean_suggestions(raw: str) -> list[str]:
++def clean_suggestions(raw: str, offers: list[str] | None = None) -> list[str]:
+     """
+     The ranked suggestions to show, from the side call's raw output.
+ 
+     :param raw: Everything the side call printed, one guess per line.
+-    :returns: Up to :data:`MAX_SUGGESTIONS` lines in the model's order, each
+-        without list marker or wrapping quotes and cut at a word boundary to
+-        :data:`MAX_SUGGESTION_CHARS`; near duplicates of an earlier line and
+-        bracketed asides dropped. Reading stops at a ``NONE`` line, so ``NONE``
+-        first, or empty output, gives none.
++    :param offers: The reply's offered phrases (:func:`reply_offers`), if any.
++        They rank first, and a model line echoing one with the reply's
++        sentence after it (``Say "ship it" to open the PR ...``) is cut to the phrase.
++    :returns: Up to :data:`MAX_SUGGESTIONS` lines, the offers first, then the
++        model's in its order, each without list marker or wrapping quotes and
++        cut at a word boundary to :data:`MAX_SUGGESTION_CHARS`; near
++        duplicates of an earlier line and bracketed asides dropped. Reading
++        stops at a ``NONE`` line, so ``NONE`` first, or empty output, leaves
++        only the offers.
+     """
+     kept: list[str] = []
++    for offer in offers or []:
++        if len(kept) == MAX_SUGGESTIONS:
++            return kept
++        if not _is_near_duplicate(offer, kept):
++            kept.append(offer)
++    folded_offers = frozenset(offer.casefold() for offer in offers or [])
+     for raw_line in raw.splitlines():
+-        if _is_none(raw_line):
++        if len(kept) == MAX_SUGGESTIONS or _is_none(raw_line):
+             break
+-        line = _clean_line(raw_line)
++        line = _clean_line(raw_line, folded_offers)
+         if line is None or _is_near_duplicate(line, kept):
+             continue
+         kept.append(line)
+@@ -404,11 +469,14 @@ async def run_side_call(
+     *,
+     timeout_s: float = SIDE_CALL_TIMEOUT_S,
+     login_env: Mapping[str, str] | None = None,
++    offers: list[str] | None = None,
+ ) -> list[str]:
+     """
+     Run one isolated ``claude -p`` call and return its cleaned answers.
+ 
+     :param prompt: The side call's user message.
++    :param offers: The reply's offered phrases, for :func:`clean_suggestions`;
++        a failed call returns none of them.
+     :param timeout_s: Seconds before the call is killed.
+     :param login_env: The account's login environment from
+         :func:`account_login_env`, layered over this process's; ``None`` or
+@@ -449,7 +517,7 @@ async def run_side_call(
+     if proc.returncode != 0:
+         _logger.debug("prompt suggestion side call exited %s", proc.returncode)
+         return []
+-    return clean_suggestions(stdout.decode("utf-8", errors="replace"))
++    return clean_suggestions(stdout.decode("utf-8", errors="replace"), offers)
+ 
+ 
+ def uses_default_provider(bridge_dir: Path | None, env: Mapping[str, str] | None = None) -> bool:
+@@ -555,10 +623,16 @@ async def suggest_and_post(
+     """
+     Run the side call for one turn and post its answers, if any.
+ 
+-    The caller has applied its own skip rules. Raises only on cancel or a
+-    failed post; each harness's task wrapper logs the latter.
++    The phrases the reply offers (``Say "ship it" to ...``) rank first, and still
++    post when the side call fails or times out. The caller has applied its own
++    skip rules. Raises only on cancel or a failed post; each harness's task
++    wrapper logs the latter.
+     """
+-    suggestions = await run_side_call(build_side_call_prompt(context), login_env=login_env)
++    offers = reply_offers(context.assistant_text)
++    suggestions = await run_side_call(
++        build_side_call_prompt(context), login_env=login_env, offers=offers
++    )
++    suggestions = suggestions or offers[:MAX_SUGGESTIONS]
+     if not suggestions or client.is_closed:
+         return
+     # Marked first, so a cancel while the POST is in flight still gets its clear.
+diff --git a/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py b/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
+index 6f5cb3d4825af847fa6124545e74730b5d19c4b0..06bfc5f4275992897ae7129d21a1f2443ca34a19 100644
+--- a/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
++++ b/tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py
+@@ -217,6 +217,95 @@ def test_clean_suggestions(raw: str, expected: list[str]) -> None:
+     assert suggest.clean_suggestions(raw) == expected
+ 
+ 
++@pytest.mark.parametrize(
++    ("reply", "expected"),
++    [
++        ('Done.\nNext:\n1. Say "ship it" to have the bot open the PR.', ["ship it"]),
++        ("Say 'bridge' to merge the dev bridge, or reply 'hold' to wait.", ["bridge", "hold"]),
++        ("Reply “go” and it starts. Say ‘go’ again later.", ["go"]),
++        ("Answer with 'B' to file it.", ["B"]),
++        ('Don\'t say "merge" yet; say "wait" instead.', ["wait"]),
++        ('Type "npm test" into the terminal.', []),
++        ("He said \"ok\" and the essay's 'tone' was fine.", []),
++        ('Say "' + "x" * (core.MAX_OFFER_CHARS + 1) + '" to keep it.', []),
++        ("No offers here.", []),
++    ],
++)
++def test_reply_offers(reply: str, expected: list[str]) -> None:
++    assert core.reply_offers(reply) == expected
++
++
++def test_reply_offers_reads_only_the_tail() -> None:
++    reply = 'Say "early" to start.\n' + "~" * core.MAX_CONTEXT_CHARS + '\nSay "late" to end.'
++    assert core.reply_offers(reply) == ["late"]
++
++
++@pytest.mark.parametrize(
++    ("raw", "offers", "expected"),
++    [
++        # The model echoes the reply's whole line: only the offered phrase is kept.
++        (
++            'Say "ship it" to have the bot open the PR\nRun the installer\nThanks',
++            ["ship it"],
++            ["ship it", "Run the installer", "Thanks"],
++        ),
++        ("ship it\nRun the installer", ["ship it"], ["ship it", "Run the installer"]),
++        ("Run the installer\nThanks", ["ship it"], ["ship it", "Run the installer", "Thanks"]),
++        ("NONE", ["ship it"], ["ship it"]),
++        ("a\nb", ["x", "y", "z", "w"], ["x", "y", "z"]),
++        # An echo of a phrase the reply never offered stays whole.
++        (
++            'Say "hello" to the new teammate',
++            ["ship it"],
++            ["ship it", 'Say "hello" to the new teammate'],
++        ),
++    ],
++)
++def test_clean_suggestions_puts_the_reply_offers_first(
++    raw: str, offers: list[str], expected: list[str]
++) -> None:
++    assert suggest.clean_suggestions(raw, offers) == expected
++
++
++def test_side_call_prompt_asks_for_options_not_none() -> None:
++    assert "at least two" in core.SYSTEM_PROMPT
++    assert core.NONE_REPLY not in core.SYSTEM_PROMPT
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("body", "expected"),
++    [
++        (
++            "print('Say \"ship it\" to have the bot open the PR'); print('Thanks')",
++            ["ship it", "Thanks"],
++        ),
++        ("print('boom'); sys.exit(3)", ["ship it"]),
++        ("print('NONE')", ["ship it"]),
++    ],
++)
++async def test_suggest_and_post_offers_survive_a_failed_side_call(
++    on_path: Path, body: str, expected: list[str]
++) -> None:
++    _fake_claude(on_path, body)
++    server = _Server()
++    state = suggest.SuggestionState()
++    reply = 'Fixed.\nNext:\n1. Say "ship it" to have the bot open the PR.'
++    async with server.client() as client:
++        await core.suggest_and_post(
++            client,
++            session_id="conv_a",
++            context=suggest.TurnContext("fix it", reply),
++            state=state,
++        )
++    assert server.posts == [
++        {
++            "type": "external_session_suggestion",
++            "data": {"suggestion": expected[0], "suggestions": expected},
++        }
++    ]
++
++
+ def test_clean_suggestions_cuts_long_lines_at_a_word() -> None:
+     (cleaned,) = suggest.clean_suggestions("word " * 60)
+     assert len(cleaned) <= suggest.MAX_SUGGESTION_CHARS

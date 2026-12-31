@@ -1,0 +1,655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:57:53 -0800
+Subject: [PATCH] [ae-patch] Flag a cut Claude permission preview from the
+ server and treat every cut preview as approve once only
+
+---
+ .../server/routes/sessions/ae_preview_cap.py  | 13 ++++
+ .../server/routes/sessions/routes_hooks.py    |  9 ++-
+ .../test_ae_permission_preview_cap.py         | 64 +++++++++++++++++++
+ web/src/components/AeDockChildPrompt.tsx      |  1 +
+ .../blocks/AeApprovalSummary.test.tsx         | 33 ++++++++++
+ .../components/blocks/AeApprovalSummary.tsx   |  2 +-
+ .../blocks/ApprovalCard.stories.tsx           | 42 ++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |  5 ++
+ web/src/hooks/useAeAiSummary.test.tsx         | 10 ++-
+ web/src/hooks/useAeAiSummary.ts               |  2 +
+ web/src/lib/aeApprovalSummary.test.ts         | 63 ++++++++++++++++++
+ web/src/lib/aeApprovalSummary.ts              | 33 ++++++++--
+ web/src/lib/blockStream.ts                    |  1 +
+ web/src/lib/blocks.ts                         |  2 +
+ web/src/lib/events.ts                         |  2 +
+ web/src/lib/renderItems.ts                    |  2 +
+ web/src/lib/sse.test.ts                       | 26 ++++++++
+ web/src/lib/sse.ts                            |  2 +
+ web/src/pages/InboxPage.tsx                   |  1 +
+ 19 files changed, 301 insertions(+), 12 deletions(-)
+ create mode 100644 omnigent/server/routes/sessions/ae_preview_cap.py
+ create mode 100644 tests/server/integration/test_ae_permission_preview_cap.py
+
+diff --git a/omnigent/server/routes/sessions/ae_preview_cap.py b/omnigent/server/routes/sessions/ae_preview_cap.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b26be5d73a5c4cac513e1e92bd0e8f305811881
+--- /dev/null
++++ b/omnigent/server/routes/sessions/ae_preview_cap.py
+@@ -0,0 +1,13 @@
++"""Cap on a Claude, Kimi or Devin permission preview, and the flag for a cut one.
++
++The route stamps ``content_truncated`` so the web never guesses from a failed parse.
++"""
++
++AE_PERMISSION_PREVIEW_CAP = 1_024
++
++
++def ae_cut_preview(text: str) -> tuple[str, bool]:
++    """Return the preview and whether it was cut at the cap."""
++    if len(text) <= AE_PERMISSION_PREVIEW_CAP:
++        return text, False
++    return text[:AE_PERMISSION_PREVIEW_CAP], True
+diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
+index 1e2fbd17ef4c7549153e88347bcfacd1edf043ab..8c357262e7bf8fc173267ffa4c3828d3f1b0c9b7 100644
+--- a/omnigent/server/routes/sessions/routes_hooks.py
++++ b/omnigent/server/routes/sessions/routes_hooks.py
+@@ -93,6 +93,7 @@ from omnigent.server.routes._sessions.orchestration import (
+     _spawn_gateway_backed,
+     _spawn_native_blocked_notice_forward,
+ )
++from omnigent.server.routes.sessions.ae_preview_cap import ae_cut_preview
+ from omnigent.server.schemas import (
+     ElicitationRequestParams,
+ )
+@@ -287,7 +288,7 @@ def register_hooks_routes(
+             preview_str = json.dumps(tool_input or {}, ensure_ascii=False)
+         except (TypeError, ValueError):
+             preview_str = repr(tool_input)
+-        preview_str = preview_str[:1024]
++        preview_str, preview_cut = ae_cut_preview(preview_str)
+ 
+         # ``extra="allow"`` on ElicitationRequestParams permits
+         # extra keyword arguments to ride alongside the MCP
+@@ -299,6 +300,8 @@ def register_hooks_routes(
+         # permission card with the gated tool name and distinguish
+         # simultaneous prompts from different tools.
+         extras: dict[str, Any] = {"tool_name": tool_name}
++        if preview_cut:
++            extras["content_truncated"] = True
+         if cwd is not None:
+             extras["cwd"] = cwd
+         if permission_mode is not None:
+@@ -330,7 +333,7 @@ def register_hooks_routes(
+         # in ``tool_input``. Surface it as a structured extra so
+         # the UI can render an interactive form WITHOUT having to
+         # parse the (truncated) ``content_preview`` JSON blob.
+-        # ``content_preview`` keeps its 1024-char cap for the
++        # ``content_preview`` keeps its cap for the
+         # binary-card fallback; the structured field is the
+         # authoritative source the UI consumes when present.
+         if is_claude and tool_name == "AskUserQuestion":
+@@ -340,7 +343,7 @@ def register_hooks_routes(
+         # When the gated tool is ExitPlanMode, ride the full
+         # ``tool_input`` through verbatim so the UI can render a
+         # dedicated plan-review card. ``content_preview`` is
+-        # hard-capped at 1024 chars — real plans blow well past it —
++        # hard-capped — real plans blow well past it —
+         # and the input's shape varies across Claude Code builds
+         # (``plan`` markdown, ``allowedPrompts``, ...), so no field
+         # filtering: every field the hook carried natively reaches
+diff --git a/tests/server/integration/test_ae_permission_preview_cap.py b/tests/server/integration/test_ae_permission_preview_cap.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40d7750ebc5ae8dfa6903c7fa3a7eb60c44750c9
+--- /dev/null
++++ b/tests/server/integration/test_ae_permission_preview_cap.py
+@@ -0,0 +1,64 @@
++"""A cut Claude permission preview carries ``content_truncated``; a whole one does not."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from typing import Any
++
++import httpx
++import pytest
++
++from omnigent.server.routes.sessions.ae_preview_cap import (
++    AE_PERMISSION_PREVIEW_CAP,
++    ae_cut_preview,
++)
++from tests.server.helpers import create_session_for_agent, create_test_agent
++from tests.server.integration.test_sessions_permission_request_hook import (
++    _claude_permission_payload,
++    _drain_until_elicitation,
++    _post_approval,
++)
++
++CAP = AE_PERMISSION_PREVIEW_CAP
++
++
++@pytest.mark.parametrize(("length", "cut"), [(CAP - 1, False), (CAP, False), (CAP + 1, True)])
++def test_ae_cut_preview_boundary(length: int, cut: bool) -> None:
++    text, was_cut = ae_cut_preview("x" * length)
++    assert was_cut is cut
++    assert text == "x" * min(length, CAP)
++
++
++async def _publish(client: httpx.AsyncClient, tool_input: dict[str, Any]) -> dict[str, Any]:
++    agent = await create_test_agent(client, "test-permission-preview-cap")
++    session_id = await create_session_for_agent(client, agent["id"])
++    payload = await _claude_permission_payload()
++    payload["tool_input"] = tool_input
++    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
++    await asyncio.sleep(0.05)
++    hook_task = asyncio.create_task(
++        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
++    )
++    event = await drain_task
++    verdict = await _post_approval(client, session_id, event["elicitation_id"], "decline", None)
++    assert verdict.status_code == 202, verdict.text
++    await hook_task
++    return event
++
++
++async def test_long_input_is_cut_and_flagged(client: httpx.AsyncClient) -> None:
++    tool_input = {"description": "x" * (CAP + 1000), "command": "rm -rf ~"}
++    event = await _publish(client, tool_input)
++    params = event["params"]
++    assert (
++        params["content_preview"]
++        == "Bash(" + json.dumps(tool_input, ensure_ascii=False)[:CAP] + ")"
++    )
++    assert "rm -rf" not in params["content_preview"]
++    assert params["content_truncated"] is True
++
++
++async def test_short_input_has_no_flag(client: httpx.AsyncClient) -> None:
++    event = await _publish(client, {"command": "ls -la"})
++    assert "content_truncated" not in event["params"]
+diff --git a/web/src/components/AeDockChildPrompt.tsx b/web/src/components/AeDockChildPrompt.tsx
+index 16dcb9fa520c78421cc474bf86fb8b6e84289954..6425021983dacd7f3d87415eca0cccc485b91c9e 100644
+--- a/web/src/components/AeDockChildPrompt.tsx
++++ b/web/src/components/AeDockChildPrompt.tsx
+@@ -55,6 +55,7 @@ export function AeDockChildPrompt({ item }: { item: AeDockChildPrompt }) {
+         exitPlanMode={block.exitPlanMode}
+         codexCommand={block.codexCommand}
+         allowAllEdits={block.allowAllEdits}
++        contentTruncated={block.contentTruncated}
+         allowAutoMode={block.allowAutoMode}
+         rememberScope={block.rememberScope}
+         codexPersistModes={block.codexPersistModes}
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index ecc1a2e3f0f568caaf0dd7623dff466f216ac060..e20f57e0bdc522cfb4dc7b8481dce32e181abaf5 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -149,6 +149,39 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.queryByRole("button", { name: /auto mode/i })).toBeNull();
+   });
+ 
++  describe("a preview the server cut", () => {
++    const attack = bash({ description: "x".repeat(2000), command: "rm -rf ~" }).slice(0, 1024);
++
++    it.each([
++      ["with the server flag", { contentTruncated: true }],
++      ["with no flag, found by the failed parse", {}],
++    ])("offers only Approve once and Reject when the command is past the cut, %s", (_n, flag) => {
++      renderCard(attack, { ...flag, rememberScope: { tool: "Bash" }, allowAutoMode: true });
++      expect(screen.getByTestId("approval-card").getAttribute("data-risk")).toBe("write");
++      expect(screen.getByTestId("approval-cutoff-tag").textContent).toBe("preview cut off");
++      expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++      expect(screen.getAllByRole("button", { name: "Reject" })).toHaveLength(1);
++      expect(screen.queryByTestId("approval-card-remember")).toBeNull();
++      expect(screen.queryByText(/auto mode/i)).toBeNull();
++    });
++
++    it("treats a whole preview the server flagged as cut, and names an edit's preview", () => {
++      renderCard(bash({ command: "git status" }), { contentTruncated: true });
++      expect(screen.getByTestId("approval-card").getAttribute("data-risk")).toBe("write");
++      expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++    });
++
++    it("says preview cut off, not command, on an edit card", () => {
++      renderCard(`Edit({"file_path": "a/B.tsx", "old_string": "x", "new_string": "y"})`, {
++        contentTruncated: true,
++        allowAllEdits: true,
++      });
++      expect(screen.getByTestId("approval-cutoff-tag").textContent).toBe("preview cut off");
++      expect(screen.queryByText("Accept & allow all edits")).toBeNull();
++      expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
++    });
++  });
++
+   it("keeps a schema form when a tool prompt also carries a form schema", () => {
+     renderCard(bash({ command: "ls" }), {
+       requestedSchema: {
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 88a611819af7126483fb364c29a0a11b57d3a3de..7c91542ab06cd74ed2e3ae0fea621506ae293eb3 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -222,7 +222,7 @@ export function AeApprovalSummary({
+                 className="rounded bg-muted px-1.5 py-0.5 font-semibold text-foreground"
+                 data-testid="approval-cutoff-tag"
+               >
+-                command cut off
++                {kind === "command" ? "command cut off" : "preview cut off"}
+               </span>
+             )}
+             {cwd && <code className="rounded bg-muted px-1 py-0.5 font-mono">{cwd}</code>}
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 2d23fc775d027b4be832d17e5d31c6f4196b99ce..6b9937ccec0ea461578a7701167571e028cf238c 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -302,3 +302,45 @@ export const AnsweredLongAnswer: Story = {
+     response: { action: "accept", content: { choice: "a" } },
+   },
+ };
++
++const cutArgs = {
++  message: "Claude wants to call **Bash**",
++  phase: "pre_tool_use",
++  policyName: "claude_native_permission",
++  rememberScope: { tool: "Bash" },
++  allowAutoMode: true,
++  contentTruncated: true,
++};
++
++const cutAt = (input: Record<string, string>) => `Bash(${JSON.stringify(input)}`.slice(0, 1024);
++
++// The server cut the preview before the command key: no command shows, the card is a write,
++// and it offers Approve once and Reject only.
++export const PermissionCutNoCommand: Story = {
++  args: {
++    ...cutArgs,
++    contentPreview: cutAt({ description: "padding ".repeat(300), command: "rm -rf ~" }),
++  },
++};
++
++// The command is visible but its tail was cut: approve once, with a cut-off tag.
++export const PermissionCutCommandVisible: Story = {
++  args: {
++    ...cutArgs,
++    contentPreview: cutAt({
++      command: "printf '%s' " + "padding ".repeat(300),
++      description: "Print a long line",
++    }),
++  },
++};
++
++// A whole destructive command: red border, danger tag, Approve once and Reject.
++export const PermissionDestructiveWhole: Story = {
++  args: {
++    message: "Claude wants to call **Bash**",
++    phase: "pre_tool_use",
++    policyName: "claude_native_permission",
++    rememberScope: { tool: "Bash" },
++    contentPreview: `Bash(${JSON.stringify({ command: "rm -rf ~/.cache/build", description: "Clear the build cache" })})`,
++  },
++};
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 3fe4599cd1fb5f4b7af2a603d1f21fc654e970bf..e29a3cf49e057f9d0229d4b57fde0c9286fc0df5 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -227,6 +227,8 @@ interface ApprovalCardProps {
+    * mode switch would be a no-op.
+    */
+   allowAllEdits?: boolean;
++  /** The server cut the preview at its cap (`content_truncated`); a cut preview is approve-once only. */
++  contentTruncated?: boolean;
+   /**
+    * Eligible Claude-native tool prompts: when true, the card offers an
+    * "Approve & switch to auto mode" button — accept plus a session-scoped
+@@ -284,6 +286,7 @@ export function ApprovalCard({
+   exitPlanMode,
+   codexCommand,
+   allowAllEdits,
++  contentTruncated,
+   allowAutoMode,
+   rememberScope,
+   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
+@@ -905,6 +908,7 @@ export function ApprovalCard({
+           url,
+           requestedSchema,
+           toolName,
++          contentTruncated,
+         });
+   if (aeSummary) {
+     return (
+@@ -1111,6 +1115,7 @@ export function ElicitationCard({
+       exitPlanMode={item.exitPlanMode}
+       codexCommand={item.codexCommand}
+       allowAllEdits={item.allowAllEdits}
++      contentTruncated={item.contentTruncated}
+       allowAutoMode={item.allowAutoMode}
+       rememberScope={item.rememberScope}
+       codexPersistModes={item.codexPersistModes}
+diff --git a/web/src/hooks/useAeAiSummary.test.tsx b/web/src/hooks/useAeAiSummary.test.tsx
+index 40517ee09064d57189835e89a19743204f46fe2c..59443e4e81bd4bdf6b2c7c596357ebc8c5ee47a1 100644
+--- a/web/src/hooks/useAeAiSummary.test.tsx
++++ b/web/src/hooks/useAeAiSummary.test.tsx
+@@ -42,13 +42,21 @@ function wrapper({ children }: { children: ReactNode }) {
+ describe("aeAiSummaryBody", () => {
+   it("is null for the agent's own line and scrubbed and capped otherwise", () => {
+     expect(aeAiSummaryBody(summary({ source: "agent" }))).toBeNull();
+-    const body = aeAiSummaryBody(summary({ code: `key=sk-abcdef123456 ${"x".repeat(3000)}` }));
++    const body = aeAiSummaryBody(summary({ code: `key=sk-abcdef123456 ${"x".repeat(1900)}` }));
+     expect(body?.tool).toBe("Run a command");
+     expect(body?.args).not.toContain("sk-abcdef123456");
+     expect(body?.args.length).toBeLessThanOrEqual(2000);
+   });
+ });
+ 
++describe("aeAiSummaryBody on a command the model would only half read", () => {
++  it("makes no call for a cut summary or a long command", () => {
++    expect(aeAiSummaryBody(summary({ truncated: true }))).toBeNull();
++    expect(aeAiSummaryBody(summary({ code: "x".repeat(2001) }))).toBeNull();
++    expect(aeAiSummaryBody(summary({ code: "x".repeat(2000) }))).not.toBeNull();
++  });
++});
++
+ describe("useAeAiSummary", () => {
+   it("posts the card once and returns the sentence for derived and generic lines", async () => {
+     mocks.fetch.mockImplementation(async () => json({ text: "Installs the project's packages." }));
+diff --git a/web/src/hooks/useAeAiSummary.ts b/web/src/hooks/useAeAiSummary.ts
+index ce16b25b745d375be2106423d07aae6ff4af9533..df8d49bde78d2b749794030a71a29c7f10c6687f 100644
+--- a/web/src/hooks/useAeAiSummary.ts
++++ b/web/src/hooks/useAeAiSummary.ts
+@@ -23,6 +23,8 @@ export interface AeAiSummaryBody {
+ /** The request for a card, or null when the card must not call the model. */
+ export function aeAiSummaryBody(summary: ApprovalSummary): AeAiSummaryBody | null {
+   if (summary.source === "agent") return null;
++  // Haiku would describe only the first MAX_ARGS characters of a longer or cut command.
++  if (summary.truncated === true || (summary.code ?? "").length > MAX_ARGS) return null;
+   const tool = scrub(
+     summary.title ??
+       (summary.kind === "edit"
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index e57eda198f46e21451bc8351888478a12b90be17..9e0327eb84418b8028d7943b67e557cf99542ff3 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -154,6 +154,69 @@ describe("summarizeApproval", () => {
+     expect(summarizeApproval(ask(bash({ command: "ls" })))?.truncated).toBeUndefined();
+   });
+ 
++  describe("the server's cut flag", () => {
++    const attack = (n = 16384) =>
++      "Bash(" + JSON.stringify({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, n);
++    const flagged = (contentPreview: string) => ({
++      phase: "pre_tool_use",
++      contentPreview,
++      contentTruncated: true,
++    });
++
++    it("never reads a command the cut hid, flag or not", () => {
++      for (const input of [flagged(attack()), ask(attack())]) {
++        const s = summarizeApproval(input);
++        expect(s).toMatchObject({ truncated: true, risk: "write" });
++        expect(s?.code ?? "").not.toContain("rm -rf");
++      }
++    });
++
++    it("lets the flag win over a clean parse, and leaves an unflagged whole read alone", () => {
++      expect(summarizeApproval(flagged(bash({ command: "git status" })))).toMatchObject({
++        truncated: true,
++        risk: "write",
++      });
++      const whole = summarizeApproval(ask(bash({ command: "git status" })));
++      expect(whole?.risk).toBe("read");
++      expect(whole?.truncated).toBeUndefined();
++    });
++
++    it("cuts a Read, an Edit and a generic body the same way", () => {
++      const read = summarizeApproval(ask(`Read({"file_path": "/etc/passwd", "limit`));
++      expect(read).toMatchObject({ truncated: true, risk: "write", kind: "tool" });
++      const edit = summarizeApproval(ask(`Edit({"file_path": "a/B.tsx", "old_string": "x`));
++      expect(edit).toMatchObject({ truncated: true, risk: "write", kind: "edit" });
++      const whole = summarizeApproval(
++        flagged(`Edit({"file_path": "a/B.tsx", "old_string": "x", "new_string": "y"})`),
++      );
++      expect(whole).toMatchObject({ truncated: true, risk: "write" });
++    });
++
++    it("keeps a destructive command destructive and does not cut Codex", () => {
++      expect(summarizeApproval(flagged(bash({ command: "rm -rf ~" })))).toMatchObject({
++        truncated: true,
++        risk: "destructive",
++      });
++      const codex = summarizeApproval({
++        ...flagged(""),
++        codexCommand: { command: "git status", cwd: null, reason: null },
++      });
++      expect(codex?.truncated).toBeUndefined();
++    });
++
++    it("splits read and write at the cap boundary", () => {
++      const sized = (len: number) => {
++        const base = JSON.stringify({ command: "git status", description: "" }).length;
++        return JSON.stringify({ command: "git status", description: "d".repeat(len - base) });
++      };
++      const fits = sized(16383);
++      expect(fits).toHaveLength(16383);
++      expect(summarizeApproval(ask(`Bash(${fits})`))?.risk).toBe("read");
++      const over = `Bash(${sized(16385)}`.slice(0, "Bash(".length + 16384);
++      expect(summarizeApproval(flagged(over))).toMatchObject({ truncated: true, risk: "write" });
++    });
++  });
++
+   it("marks a cut-off edit's diff and gives a cut-off MultiEdit no diff", () => {
+     const edit = summarizeApproval(
+       ask(`Edit({"file_path": "a/B.tsx", "old_string": "x", "new_string": "yy`),
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 81a57a0f368cd42828d6cb6e33d1d6ac29e13dd3..22c5a97cb98b41a6237e9f0e267bc7d36f9bdda1 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -52,6 +52,8 @@ export interface ApprovalSummaryInput {
+   toolName?: string | null;
+   policyName?: string;
+   url?: string | null;
++  /** The server cut `contentPreview` at its cap and said so; a failed parse also counts as cut. */
++  contentTruncated?: boolean;
+   requestedSchema?: Record<string, unknown>;
+   askUserQuestion?: Record<string, unknown> | null;
+   exitPlanMode?: Record<string, unknown> | null;
+@@ -265,7 +267,13 @@ function summarizeEdit(tool: string, input: ParsedInput): ApprovalSummary | null
+   if (!path) return null;
+   const name = baseName(path);
+   const cwd = dirName(path);
+-  const base = { source: "derived" as const, risk: "write" as const, kind: "edit" as const, cwd };
++  const base = {
++    source: "derived" as const,
++    risk: "write" as const,
++    kind: "edit" as const,
++    cwd,
++    ...(truncated ? { truncated: true } : {}),
++  };
+   if (tool === "Write") {
+     const content = str(fields.content) ?? "";
+     return {
+@@ -336,11 +344,12 @@ function summarizeTool(tool: string, input: ParsedInput): ApprovalSummary {
+   if (command && !tool.startsWith("mcp__")) {
+     return summarizeCommand(command, str(fields.description), input.truncated);
+   }
+-  return fromLine(deriveToolLine(tool, fields), prettyArgs(input));
++  return fromLine(deriveToolLine(tool, fields), prettyArgs(input), input.truncated);
+ }
+ 
+-function fromLine(line: ToolLine, code: string): ApprovalSummary {
++function fromLine(line: ToolLine, code: string, truncated = false): ApprovalSummary {
+   return {
++    ...(truncated ? { truncated: true } : {}),
+     text: line.text,
+     source: line.source,
+     risk: line.risk,
+@@ -355,10 +364,16 @@ function fromLine(line: ToolLine, code: string): ApprovalSummary {
+ // More than one line, or longer than the one-line summary keeps.
+ const LONG_MESSAGE = /^[\s\S]*\S[\s\S]*\n[\s\S]*\S|^[\s\S]{161,}/;
+ 
+-function generic(input: ApprovalSummaryInput, tool?: string, code?: string): ApprovalSummary {
++function generic(
++  input: ApprovalSummaryInput,
++  tool?: string,
++  code?: string,
++  truncated = false,
++): ApprovalSummary {
+   const who = askerLabel(input.policyName ?? "", input.phase);
+   const said = plainMessage(input.message);
+   return {
++    ...(truncated ? { truncated: true } : {}),
+     text: said ?? (tool ? `${who} wants to use ${tool}` : `${who} wants approval`),
+     source: said ? "derived" : "generic",
+     risk: "write",
+@@ -383,8 +398,12 @@ const MCP_ASK = /^[\s\S]{1,200}? asks(?::|$)/;
+ export function summarizeApproval(input: ApprovalSummaryInput): ApprovalSummary | null {
+   const s = summarizeRaw(input);
+   if (!s) return null;
++  // The server's cut flag wins over a clean parse; Codex carries the whole command, never cut.
++  const cut = s.truncated === true || (input.contentTruncated === true && !input.codexCommand);
+   return {
+     ...s,
++    // The cut-off tail could be anything, so a cut preview is never a quiet read.
++    ...(cut ? { truncated: true, risk: s.risk === "read" ? ("write" as const) : s.risk } : {}),
+     text: scrub(s.text),
+     ...(s.fullMessage ? { fullMessage: scrub(s.fullMessage) } : {}),
+     ...(s.agentText ? { agentText: scrub(s.agentText) } : {}),
+@@ -419,7 +438,7 @@ function summarizeRaw(input: ApprovalSummaryInput): ApprovalSummary | null {
+     const action = str(bare?.fields.action);
+     const target = str(bare?.fields.target);
+     if (bare && action && action !== "command")
+-      return fromLine(deriveAgyLine(action, target), prettyArgs(bare));
++      return fromLine(deriveAgyLine(action, target), prettyArgs(bare), bare.truncated);
+     const cmd = target ?? /^Antigravity wants to run: (.+)$/s.exec(input.message ?? "")?.[1];
+     if (cmd) {
+       return {
+@@ -435,8 +454,8 @@ function summarizeRaw(input: ApprovalSummaryInput): ApprovalSummary | null {
+       return { ...summarizeCommand(cmd, undefined, bare.truncated), text: said ?? "Run a command" };
+     }
+     const line = deriveCodexLine(input.phase, bare.fields);
+-    if (line) return fromLine(line, prettyArgs(bare));
+-    return generic(input, undefined, prettyArgs(bare));
++    if (line) return fromLine(line, prettyArgs(bare), bare.truncated);
++    return generic(input, undefined, prettyArgs(bare), bare.truncated);
+   }
+   const named = /^([A-Za-z_][\w.-]*)\(/.exec(preview)?.[1];
+   return generic(input, named, preview === "" ? undefined : preview);
+diff --git a/web/src/lib/blockStream.ts b/web/src/lib/blockStream.ts
+index 6311621fdf74a352a8e8b054a858e683331d8c0b..354da73b5ed8ba192c7251a23a913aad323283c7 100644
+--- a/web/src/lib/blockStream.ts
++++ b/web/src/lib/blockStream.ts
+@@ -937,6 +937,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
+         exitPlanMode: event.exitPlanMode,
+         codexCommand: event.codexCommand,
+         allowAllEdits: event.allowAllEdits,
++        contentTruncated: event.contentTruncated,
+         allowAutoMode: event.allowAutoMode,
+         rememberScope: event.rememberScope,
+         codexPersistModes: event.codexPersistModes,
+diff --git a/web/src/lib/blocks.ts b/web/src/lib/blocks.ts
+index 447a5095e195ed1f22d8b90943ca27253c05409e..eb57c2f74ea1351d12e57bc997367a57279dad69 100644
+--- a/web/src/lib/blocks.ts
++++ b/web/src/lib/blocks.ts
+@@ -719,6 +719,8 @@ export interface ElicitationBlock {
+    * switch is a no-op.
+    */
+   allowAllEdits?: boolean;
++  /** The server cut the preview at its cap (`content_truncated`); a cut preview is approve-once only. */
++  contentTruncated?: boolean;
+   /**
+    * Eligible Claude-native tool prompts: when true, the card offers an
+    * "Approve & switch to auto mode" button (accept + session-scoped
+diff --git a/web/src/lib/events.ts b/web/src/lib/events.ts
+index 47de65614925d029dc842eeb513c9438e40dc8a2..6ec9cc5ce89cdccca9d7e1e15008ee711138458f 100644
+--- a/web/src/lib/events.ts
++++ b/web/src/lib/events.ts
+@@ -264,6 +264,8 @@ export interface ElicitationRequest {
+    * mode switch is meaningful.
+    */
+   allowAllEdits?: boolean;
++  /** The server cut the preview at its cap (`content_truncated`); a cut preview is approve-once only. */
++  contentTruncated?: boolean;
+   /**
+    * Producer-supplied extra (eligible claude-native tool prompts): when
+    * true, the ApprovalCard offers "Approve & switch to auto mode" —
+diff --git a/web/src/lib/renderItems.ts b/web/src/lib/renderItems.ts
+index 7653f8a49185f349a3038e19f3e4aeaf4e36c118..eb506a2061acc92db0fd70b506562065727a8fd9 100644
+--- a/web/src/lib/renderItems.ts
++++ b/web/src/lib/renderItems.ts
+@@ -154,6 +154,7 @@ export type RenderItem =
+         execPolicyAmendment: string[] | null;
+       } | null;
+       allowAllEdits?: boolean;
++      contentTruncated?: boolean;
+       allowAutoMode?: boolean;
+       rememberScope?: RememberScope | null;
+       codexPersistModes?: CodexPersistMode[];
+@@ -1673,6 +1674,7 @@ function buildAssistantItems(
+         exitPlanMode: b.exitPlanMode,
+         codexCommand: b.codexCommand,
+         allowAllEdits: b.allowAllEdits,
++        contentTruncated: b.contentTruncated,
+         allowAutoMode: b.allowAutoMode,
+         rememberScope: b.rememberScope,
+         codexPersistModes: b.codexPersistModes,
+diff --git a/web/src/lib/sse.test.ts b/web/src/lib/sse.test.ts
+index 37f3d3e981f62db82bf9ce32bcd72f2b38c9d7c9..411ff3878a026bd94a6fa523249f3410682d2397 100644
+--- a/web/src/lib/sse.test.ts
++++ b/web/src/lib/sse.test.ts
+@@ -530,3 +530,29 @@ describe("parseEvent — response.elicitation_resolved", () => {
+     } satisfies ElicitationResolved);
+   });
+ });
++
++describe("parseEvent — response.elicitation_request content_truncated", () => {
++  const request = (extra: Record<string, unknown>) =>
++    parseEvent("response.elicitation_request", {
++      type: "response.elicitation_request",
++      elicitation_id: "elicit_cut",
++      params: {
++        mode: "form",
++        message: "Claude wants to call **Bash**",
++        phase: "pre_tool_use",
++        policy_name: "claude_native_permission",
++        content_preview: 'Bash({"command": "ls',
++        requestedSchema: {},
++        ...extra,
++      },
++    });
++
++  it.each([
++    [{ content_truncated: true }, true],
++    [{}, false],
++    [{ content_truncated: "true" }, false],
++  ])("lifts %j to contentTruncated %s", (extra, expected) => {
++    const ev = request(extra) as { contentTruncated?: boolean };
++    expect(ev.contentTruncated).toBe(expected);
++  });
++});
+diff --git a/web/src/lib/sse.ts b/web/src/lib/sse.ts
+index 110a166e32949c742b5fa78a531e5a9bb84c3d59..37147d07d85f73116e5b287f5ca3b00639431ee8 100644
+--- a/web/src/lib/sse.ts
++++ b/web/src/lib/sse.ts
+@@ -1036,6 +1036,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
+     // offers the "Accept & allow all edits" button (switches the
+     // session to acceptEdits mode on accept).
+     const allowAllEdits = p.allow_all_edits === true;
++    const contentTruncated = p.content_truncated === true;
+     const allowAutoMode = p.allow_auto_mode === true;
+     // claude-native non-edit tool prompts stamp this so the ApprovalCard
+     // offers the persistent "don't ask again" button (installs a
+@@ -1115,6 +1116,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
+             }
+           : null,
+       allowAllEdits,
++      contentTruncated,
+       allowAutoMode,
+       rememberScope,
+       codexPersistModes,
+diff --git a/web/src/pages/InboxPage.tsx b/web/src/pages/InboxPage.tsx
+index 6c05d2dcc2600784b2f0f31975bd82a36844fe00..cd6e0b84d90ced467f9ff80821e9cf582a3528c4 100644
+--- a/web/src/pages/InboxPage.tsx
++++ b/web/src/pages/InboxPage.tsx
+@@ -372,6 +372,7 @@ export function InboxPage() {
+             exitPlanMode={item.elicitation.exitPlanMode}
+             codexCommand={item.elicitation.codexCommand}
+             allowAllEdits={item.elicitation.allowAllEdits}
++            contentTruncated={item.elicitation.contentTruncated}
+             allowAutoMode={item.elicitation.allowAutoMode}
+             rememberScope={item.elicitation.rememberScope}
+             codexPersistModes={item.elicitation.codexPersistModes}

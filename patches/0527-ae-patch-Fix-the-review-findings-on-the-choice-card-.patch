@@ -1,0 +1,735 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:59:59 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the choice card and
+ plan card frame
+
+---
+ .../components/blocks/AeActionTile.test.tsx   |  18 ++
+ web/src/components/blocks/AeAnsweredLine.tsx  |  18 +-
+ .../blocks/ApprovalCard.stories.tsx           |  18 ++
+ .../components/blocks/ApprovalCard.test.tsx   | 188 ++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |  26 ++-
+ web/src/hooks/useAeRevealTop.ts               |  64 ++++--
+ web/src/lib/aeChoiceButtons.test.ts           |  14 --
+ web/src/lib/aeChoiceButtons.ts                |  10 -
+ web/src/lib/aeChoiceCard.test.ts              |  40 +++-
+ web/src/lib/aeChoiceCard.ts                   |  48 +++--
+ web/src/lib/aeRevealTop.test.ts               |  14 +-
+ web/src/lib/aeRevealTop.ts                    |  20 +-
+ 12 files changed, 399 insertions(+), 79 deletions(-)
+
+diff --git a/web/src/components/blocks/AeActionTile.test.tsx b/web/src/components/blocks/AeActionTile.test.tsx
+index 4059298f3af2f3e81a9c6bede343e9657b3da73b..ed2ba324e1a405f939d9a470e9a3cb35d054a497 100644
+--- a/web/src/components/blocks/AeActionTile.test.tsx
++++ b/web/src/components/blocks/AeActionTile.test.tsx
+@@ -27,3 +27,21 @@ describe("AeActionTile", () => {
+     expect(onClick).not.toHaveBeenCalled();
+   });
+ });
++
++describe("AeActionTile accessible name", () => {
++  it("is the full label when one is given, else the visible text", () => {
++    render(
++      <>
++        <AeActionTile
++          index={1}
++          label="Long label (Recommended)"
++          title="Long label"
++          onClick={vi.fn()}
++        />
++        <AeActionTile index={2} label="Plain" onClick={vi.fn()} />
++      </>,
++    );
++    expect(screen.getByRole("button", { name: "Long label" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Plain" })).toBeDefined();
++  });
++});
+diff --git a/web/src/components/blocks/AeAnsweredLine.tsx b/web/src/components/blocks/AeAnsweredLine.tsx
+index 19fb0e467dd039c5e880904220942ebd8180a311..f7b0b00e7b4bfe9dadde6ea41b29354548befd6c 100644
+--- a/web/src/components/blocks/AeAnsweredLine.tsx
++++ b/web/src/components/blocks/AeAnsweredLine.tsx
+@@ -14,6 +14,8 @@ export function AeAnsweredLine({
+   plainReading = false,
+   readingLabel,
+   bare = false,
++  lead,
++  tag,
+   className,
+   children,
+ }: {
+@@ -28,6 +30,10 @@ export function AeAnsweredLine({
+   readingLabel?: string;
+   /** Part of a list of lines inside one card: no border or test id of its own. */
+   bare?: boolean;
++  /** Who asked (a sub-agent's card), drawn above the line. */
++  lead?: ReactNode;
++  /** The policy that asked, muted after the answer. */
++  tag?: string;
+   className?: string;
+   /** More under the line, e.g. quoted feedback. */
+   children?: ReactNode;
+@@ -42,14 +48,22 @@ export function AeAnsweredLine({
+         className,
+       )}
+     >
++      {lead}
+       <div className="flex min-w-0 items-center gap-2 text-ui">
+         <span className="shrink-0">{icon}</span>
+         {question && (
+-          <span className="min-w-0 truncate text-muted-foreground" title={question}>
++          <span className="min-w-[40%] flex-1 truncate text-muted-foreground" title={question}>
+             {question}
+           </span>
+         )}
+-        <span className="shrink-0 font-medium">{answer}</span>
++        {/* A long answer is cut inside the row, never wider than 60% of it. */}
++        <span
++          className={cn("min-w-0 truncate font-medium", question && "max-w-[60%]")}
++          title={typeof answer === "string" ? answer : undefined}
++        >
++          {answer}
++        </span>
++        {tag && <span className="shrink-0 text-sm text-muted-foreground">· {tag}</span>}
+       </div>
+       {children}
+       {reading && (
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 26aede96f2c2d35f4ebc07f20277ef02f137bf8a..2d23fc775d027b4be832d17e5d31c6f4196b99ce 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -284,3 +284,21 @@ export const AnsweredRebuiltNoMessage: Story = {
+     response: { action: "accept", content: { choice: "Send it" } },
+   },
+ };
++
++export const AnsweredLongAnswer: Story = {
++  args: {
++    ...sendArgs,
++    toolName: null,
++    message: "Which plan should the build use?",
++    requestedSchema: choiceSchema(
++      ["a", "b"],
++      [
++        "Rebuild every index from scratch and then run the whole suite twice on both machines",
++        "Keep it",
++      ],
++      "Plan",
++    ),
++    status: "responded",
++    response: { action: "accept", content: { choice: "a" } },
++  },
++};
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 56b21024f74d59bb6fd032a881893413335ebfb9..72b9b447779aa2823142e35698b385b140f86a32 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -2713,3 +2713,191 @@ describe("ApprovalCard: plan card frame (2026-12-01)", () => {
+     expect(screen.getByRole("button", { name: "Show what you read" })).toBeDefined();
+   });
+ });
++
++describe("ApprovalCard: review round 1 (2026-12-01)", () => {
++  const schema = (values: string[], names?: string[], extra: Record<string, unknown> = {}) => ({
++    type: "object",
++    properties: {
++      choice: { type: "string", enum: values, enumNames: names, title: "Pick", ...extra },
++    },
++    required: ["choice"],
++  });
++  const choiceCard = (over: Record<string, unknown> = {}) => (
++    <ApprovalCard
++      elicitationId="elic_r1"
++      message="Continue?"
++      phase="elicitation"
++      policyName="mcp_elicitation"
++      toolName="mcp:ae"
++      contentPreview=""
++      requestedSchema={schema(["Yes", "Later"])}
++      status="pending"
++      response={null}
++      {...over}
++    />
++  );
++
++  it("keeps the tiles reachable under a 6,000 character question line", () => {
++    const message = `note\nQuestion: ${"x".repeat(6000)}`;
++    render(choiceCard({ message }));
++    expect(screen.getByTestId("ask-user-question-reading").textContent).toContain("x".repeat(6000));
++    expect(screen.getByText("Pick", { selector: "p" })).toBeDefined();
++    expect(screen.getByRole("button", { name: "Yes" })).toBeDefined();
++  });
++
++  it("puts a 6,000 character field description in the capped box, not above the tiles", () => {
++    const description = "d".repeat(6000);
++    render(choiceCard({ requestedSchema: schema(["Yes", "Later"], undefined, { description }) }));
++    expect(screen.getByTestId("ask-user-question-reading").textContent).toContain(description);
++    expect(screen.getByTestId("approval-card-choices").textContent).not.toContain(description);
++  });
++
++  it("keeps a Question line from another MCP server inside the reading", () => {
++    render(choiceCard({ toolName: "mcp:other", message: "other asks: arg\nQuestion: X" }));
++    expect(screen.getByTestId("ask-user-question-reading").textContent).toContain("Question: X");
++    expect(screen.getByText("Pick", { selector: "p" })).toBeDefined();
++  });
++
++  it("names the question by its id-keyed answer and keeps the reading toggle", () => {
++    render(
++      <ApprovalCard
++        elicitationId="elic_id"
++        message="Claude has a question"
++        phase="pre_tool_use"
++        policyName="claude_native_permission"
++        contentPreview=""
++        requestedSchema={{}}
++        askUserQuestion={{
++          questions: [
++            {
++              id: "deploy",
++              question: "Reading text.\nQuestion: Deploy now?",
++              multiSelect: false,
++              options: [{ label: "Yes" }],
++            },
++          ],
++        }}
++        status="responded"
++        response={{ action: "accept", content: { deploy: "Yes" } }}
++      />,
++    );
++    expect(screen.getByText("Deploy now?")).toBeDefined();
++    expect(screen.queryByText("deploy")).toBeNull();
++    expect(screen.getByRole("button", { name: "Show what you read" })).toBeDefined();
++  });
++
++  it("cuts a long answer inside its row, with the whole text as its title", () => {
++    const answer = "A very long choice label ".repeat(8).trim();
++    render(
++      choiceCard({
++        requestedSchema: schema(["a", "b"], [answer, "Short"]),
++        status: "responded",
++        response: { action: "accept", content: { choice: "a" } },
++      }),
++    );
++    const cell = screen.getByTitle(answer);
++    expect(cell.className).toContain("truncate");
++    expect(cell.className).toContain("max-w-[60%]");
++  });
++
++  it("still names who asked on an answered choice card from a sub-agent", () => {
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <MemoryRouter>
++          <TooltipProvider>
++            {choiceCard({
++              status: "responded",
++              response: { action: "accept", content: { choice: "Yes" } },
++              requester: { sessionId: "conv_child", ancestorSessionId: "conv_parent" },
++            })}
++          </TooltipProvider>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    expect(screen.getByTestId("approval-card-requester")).toBeDefined();
++  });
++
++  it("does not read a prompt that expired unanswered as Dismissed", () => {
++    render(
++      choiceCard({
++        status: "responded",
++        response: { action: "auto_resolved", reason: "unanswered" },
++      }),
++    );
++    expect(screen.queryByText("Dismissed, no answer given")).toBeNull();
++  });
++
++  it("does not read a decline that carries feedback as Dismissed", () => {
++    render(
++      choiceCard({
++        status: "responded",
++        response: { action: "decline", content: { feedback: "no thanks" } },
++      }),
++    );
++    expect(screen.queryByText("Dismissed, no answer given")).toBeNull();
++  });
++
++  it("says how many more questions a Cancel set aside", () => {
++    render(
++      <ApprovalCard
++        elicitationId="elic_two"
++        message="Claude has questions"
++        phase="pre_tool_use"
++        policyName="claude_native_permission"
++        contentPreview=""
++        requestedSchema={{}}
++        askUserQuestion={{
++          questions: [
++            { question: "First?", multiSelect: false, options: [{ label: "Yes" }] },
++            { question: "Second?", multiSelect: false, options: [{ label: "Yes" }] },
++          ],
++        }}
++        status="responded"
++        response={{ action: "decline" }}
++      />,
++    );
++    expect(screen.getByText("First? and 1 more")).toBeDefined();
++  });
++
++  it("gives a Dismiss to a label that says Do not send over another value", () => {
++    render(
++      choiceCard({
++        message: "Go?",
++        toolName: null,
++        requestedSchema: schema(["go", "keep"], ["Do not send", "Keep"]),
++      }),
++    );
++    // The exact-value rule reads the value, so a label alone does not decline.
++    expect(screen.getByRole("button", { name: "Dismiss" })).toBeDefined();
++  });
++
++  it("treats a bare mcp: tool name as no server", () => {
++    render(choiceCard({ toolName: "mcp:", message: " asks: Go?" }));
++    expect(screen.queryByTestId("approval-card-from")).toBeNull();
++  });
++
++  it("re-enables the plan tiles when a failed submit puts the card back to pending", () => {
++    const plan = { exitPlanMode: { plan: "# Plan" } };
++    const base = {
++      elicitationId: "elic_plan_retry",
++      message: "m",
++      phase: "pre_tool_use",
++      policyName: "claude_native_permission",
++      contentPreview: "",
++      requestedSchema: {},
++      onSubmit: vi.fn(),
++      ...plan,
++    };
++    const { rerender } = render(<ApprovalCard {...base} status="pending" response={null} />);
++    fireEvent.click(screen.getByRole("button", { name: /yes, ask before each edit/i }));
++    expect(
++      screen.getByRole("button", { name: /yes, ask before each edit/i }).hasAttribute("disabled"),
++    ).toBe(true);
++    // The store flips the card to answered at once, and back to pending if the POST fails.
++    rerender(<ApprovalCard {...base} status="responded" response={{ action: "accept" }} />);
++    rerender(<ApprovalCard {...base} status="pending" response={null} />);
++    expect(
++      screen.getByRole("button", { name: /yes, ask before each edit/i }).hasAttribute("disabled"),
++    ).toBe(false);
++  });
++});
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index d648386bf2d8c892b8560fef46d55c2c6392a99f..5bfd2bdc4b0e19d39a42ed0c3d5797b4a537152c 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -632,7 +632,8 @@ export function ApprovalCard({
+     // nothing was rejected, the card was only set aside.
+     const plainDecline =
+       response.action === "decline" &&
+-      !(typeof response.content?.feedback === "string" && response.content.feedback);
++      !(typeof response.content?.feedback === "string" && response.content.feedback) &&
++      !("reason" in response && response.reason);
+     if (aeChoice && aeChoiceParts && aeChoiceParts.question) {
+       const choice = aeChoice.choices.find((c) => c.value === selectedAnswer);
+       if (choice || plainDecline) {
+@@ -649,6 +650,8 @@ export function ApprovalCard({
+             answer={choice ? aeOptionLabel(choice.fullLabel).text : "Dismissed, no answer given"}
+             reading={aeChoiceParts.reading}
+             plainReading
++            lead={requesterLine}
++            tag={policyLabel}
+             className={className}
+           />
+         );
+@@ -674,6 +677,8 @@ export function ApprovalCard({
+           }
+           reading={planMarkdown}
+           readingLabel="Plan"
++          lead={requesterLine}
++          tag={policyLabel}
+           className={className}
+         >
+           {planRejectionFeedback !== null && (
+@@ -694,11 +699,14 @@ export function ApprovalCard({
+             className,
+           )}
+         >
+-          {Object.entries(submittedAnswers).map(([q, ans]) => {
+-            const parts = aeSplitReading(q);
++          {requesterLine}
++          {Object.entries(submittedAnswers).map(([key, ans]) => {
++            // A key is the question's id when it has one, else its text (as the form keys it).
++            const asked = askPayload.questions.find((q) => (q.id ? q.id : q.question) === key);
++            const parts = aeSplitReading(asked?.question ?? key);
+             return (
+               <AeAnsweredLine
+-                key={q}
++                key={key}
+                 bare
+                 icon={<CheckIcon className="size-4 text-success" />}
+                 question={parts.question}
+@@ -714,8 +722,12 @@ export function ApprovalCard({
+       return (
+         <AeAnsweredLine
+           icon={<InfoIcon className="size-4 text-muted-foreground" />}
+-          question={aeSplitReading(askPayload.questions[0]!.question).question}
++          question={`${aeSplitReading(askPayload.questions[0]!.question).question}${
++            askPayload.questions.length > 1 ? ` and ${askPayload.questions.length - 1} more` : ""
++          }`}
+           answer="Dismissed, no answer given"
++          lead={requesterLine}
++          tag={policyLabel}
+           className={className}
+         />
+       );
+@@ -1022,7 +1034,9 @@ export function ApprovalCard({
+               </div>
+             ) : aeChoice ? (
+               <AeChoiceButtons
+-                field={aeChoice}
++                field={
++                  aeChoiceParts?.descriptionInReading ? { ...aeChoice, description: "" } : aeChoice
++                }
+                 message={aeChoiceParts?.question ?? message}
+                 onChoose={submitSchemaAnswers}
+                 onReject={() => submitBinary("decline")}
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 0a692726d1d631af01e54040a1d17498587b69a7..432afba924b7ac4735430ddbe8f4b16ed1193904 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -1,6 +1,7 @@
+ // A pending card taller than the chat view opens at its top, not its bottom (omnigent-ae,
+-// 2026-12-01). Runs once per elicitation id; does nothing outside a conversation (Inbox,
+-// tests, stories) or when the card fits.
++// 2026-12-01). Measured on mount, on the next frame and when the card first resizes, because
++// the chat has not scrolled to a new card when it mounts. Once per elicitation id; stops at
++// the first reveal or the first scroll by hand. Does nothing outside a conversation.
+ 
+ import { useContext, useLayoutEffect, type RefObject } from "react";
+ import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+@@ -25,25 +26,48 @@ export function useAeRevealTop(
+   const lock = useContext(ConversationScrollLockContext);
+   useLayoutEffect(() => {
+     const card = ref.current;
+-    if (!pending || !lock || !card) return;
++    if (!pending || !lock || !card || revealed.has(elicitationId)) return;
+     const scroller = scrollParent(card);
+     if (!scroller) return;
+-    const reveal = aeShouldRevealTop({
+-      atBottom: lock.state.isAtBottom,
+-      cardTop: card.getBoundingClientRect().top,
+-      scrollerTop: scroller.getBoundingClientRect().top,
+-      done: revealed.has(elicitationId),
+-    });
+-    if (!reveal) return;
+-    revealed.add(elicitationId);
+-    // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
+-    lock.stopScroll();
+-    lock.state.isAtBottom = false;
+-    lock.state.escapedFromLock = true;
+-    scroller.style.overflowAnchor = "none";
+-    window.setTimeout(() => {
+-      scroller.style.overflowAnchor = "";
+-    }, HOLD_MS);
+-    card.scrollIntoView?.({ block: "start" });
++    let userScrolled = false;
++    let frame = 0;
++    const stop = () => {
++      cancelAnimationFrame(frame);
++      observer?.disconnect();
++      for (const type of HAND_EVENTS) scroller.removeEventListener(type, onHand);
++    };
++    const attempt = () => {
++      const reveal = aeShouldRevealTop({
++        atBottom: lock.state.isAtBottom,
++        cardHeight: card.getBoundingClientRect().height,
++        viewHeight: scroller.clientHeight,
++        done: revealed.has(elicitationId),
++        userScrolled,
++      });
++      if (!reveal) return;
++      revealed.add(elicitationId);
++      stop();
++      // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
++      lock.stopScroll();
++      lock.state.isAtBottom = false;
++      lock.state.escapedFromLock = true;
++      scroller.style.overflowAnchor = "none";
++      window.setTimeout(() => {
++        scroller.style.overflowAnchor = "";
++      }, HOLD_MS);
++      card.scrollIntoView?.({ block: "start" });
++    };
++    const onHand = () => {
++      userScrolled = true;
++      stop();
++    };
++    const HAND_EVENTS = ["wheel", "touchmove", "keydown"] as const;
++    for (const type of HAND_EVENTS) scroller.addEventListener(type, onHand, { passive: true });
++    const observer =
++      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => attempt());
++    observer?.observe(card);
++    attempt();
++    frame = requestAnimationFrame(attempt);
++    return stop;
+   }, [ref, pending, elicitationId, lock]);
+ }
+diff --git a/web/src/lib/aeChoiceButtons.test.ts b/web/src/lib/aeChoiceButtons.test.ts
+index ac53da5d6ec4f3c9789e06695acc57c9b4d53aa4..e0ec3a32d3c7f724f04f8ca4594b6ec96a5313f5 100644
+--- a/web/src/lib/aeChoiceButtons.test.ts
++++ b/web/src/lib/aeChoiceButtons.test.ts
+@@ -1,8 +1,6 @@
+ import { describe, expect, it } from "vitest";
+ import {
+   aeChoiceField,
+-  aeChoiceIsNo,
+-  aeChoiceIsPrimary,
+   aeChoiceRepeatsMessage,
+   aeShortChoiceLabel,
+   aeShortChoiceLabels,
+@@ -99,18 +97,6 @@ describe("trimSharedSuffix", () => {
+   });
+ });
+ 
+-describe("button styles", () => {
+-  const yes = { value: "yes", label: "Yes", fullLabel: "Yes" };
+-  const no = { value: "No", label: "No", fullLabel: "No" };
+-  it("makes only a first Yes primary and a No outline", () => {
+-    expect(aeChoiceIsPrimary(yes, 0)).toBe(true);
+-    expect(aeChoiceIsPrimary(yes, 1)).toBe(false);
+-    expect(aeChoiceIsPrimary(no, 0)).toBe(false);
+-    expect(aeChoiceIsNo(no)).toBe(true);
+-    expect(aeChoiceIsNo(yes)).toBe(false);
+-  });
+-});
+-
+ describe("aeShortChoiceLabel", () => {
+   it("keeps a short label as it is", () => {
+     expect(aeShortChoiceLabel("Park it")).toBe("Park it");
+diff --git a/web/src/lib/aeChoiceButtons.ts b/web/src/lib/aeChoiceButtons.ts
+index 63c3b7b36d06eafe83b07cafb54560c44e5586e9..f61539537574db6a04242c6740d616ebea86eb06 100644
+--- a/web/src/lib/aeChoiceButtons.ts
++++ b/web/src/lib/aeChoiceButtons.ts
+@@ -148,13 +148,3 @@ export function aeChoiceField(
+     needsReject: !choices.some(aeChoiceDeclines),
+   };
+ }
+-
+-/** The first button is the primary style only when its value is an affirmative "Yes". */
+-export function aeChoiceIsPrimary(choice: AeChoice, index: number): boolean {
+-  return index === 0 && choice.value.trim().toLowerCase() === "yes";
+-}
+-
+-/** A "No" value takes the outline style the card's Reject uses. */
+-export function aeChoiceIsNo(choice: AeChoice): boolean {
+-  return choice.value.trim().toLowerCase() === "no";
+-}
+diff --git a/web/src/lib/aeChoiceCard.test.ts b/web/src/lib/aeChoiceCard.test.ts
+index 7cfa9241dcb0a20a3189aab093decfee976b03ff..13f96fd01e1d67b5442566f69a92e1f0cfdf7402 100644
+--- a/web/src/lib/aeChoiceCard.test.ts
++++ b/web/src/lib/aeChoiceCard.test.ts
+@@ -17,7 +17,7 @@ describe("aeChoiceCardParts", () => {
+ 
+   it("splits a reading from its marker line", () => {
+     const parts = aeChoiceCardParts("note line\n\nQuestion: Send it?", "mcp:ae", field);
+-    expect(parts).toEqual({ server: null, reading: "note line", question: "Send it?" });
++    expect(parts).toMatchObject({ server: null, reading: "note line", question: "Send it?" });
+   });
+ 
+   it("shows a short one-line message whole as the question", () => {
+@@ -26,7 +26,7 @@ describe("aeChoiceCardParts", () => {
+ 
+   it("puts a long message with no marker in the reading, with the field title as question", () => {
+     const long = "x".repeat(300);
+-    expect(aeChoiceCardParts(long, undefined, field)).toEqual({
++    expect(aeChoiceCardParts(long, undefined, field)).toMatchObject({
+       server: null,
+       reading: long,
+       question: "Which one?",
+@@ -42,4 +42,40 @@ describe("aeChoiceCardParts", () => {
+   it("falls back to the field title when there is no message", () => {
+     expect(aeChoiceCardParts("", undefined, field).question).toBe("Which one?");
+   });
++
++  it("ignores a marker whose question is long or has a line break", () => {
++    const long = `note\nQuestion: ${"x".repeat(6000)}`;
++    const parts = aeChoiceCardParts(long, "mcp:ae", field);
++    expect(parts.reading).toBe(long);
++    expect(parts.question).toBe("Which one?");
++    const multi = aeChoiceCardParts("note\nQuestion: a\nb", "mcp:ae", field);
++    expect(multi.reading).toContain("Question: a");
++    expect(multi.question).toBe("Which one?");
++  });
++
++  it("moves a long field description into the reading", () => {
++    const description = "d".repeat(6000);
++    const parts = aeChoiceCardParts("note\n\nQuestion: Go?", "mcp:ae", { ...field, description });
++    expect(parts.descriptionInReading).toBe(true);
++    expect(parts.reading).toBe(`note\n\n${description}`);
++    expect(aeChoiceCardParts("Go?", undefined, { ...field, description: "short" })).toMatchObject({
++      descriptionInReading: false,
++      reading: "",
++    });
++  });
++
++  it("honours the marker only for AE's own server or a non-MCP card", () => {
++    const msg = "other asks: tool arg\nQuestion: X";
++    const other = aeChoiceCardParts(msg, "mcp:other", field);
++    expect(other.reading).toContain("Question: X");
++    expect(other.question).toBe("Which one?");
++    expect(aeChoiceCardParts("a\nQuestion: X", "mcp:ae", field).question).toBe("X");
++    expect(aeChoiceCardParts("a\nQuestion: X", undefined, field).question).toBe("X");
++  });
++
++  it("treats a bare `mcp:` tool name as another server", () => {
++    const parts = aeChoiceCardParts(" asks: a\nQuestion: X", "mcp:", field);
++    expect(parts.server).toBeNull();
++    expect(parts.question).toBe("Which one?");
++  });
+ });
+diff --git a/web/src/lib/aeChoiceCard.ts b/web/src/lib/aeChoiceCard.ts
+index 43625dff76cc40a4667791f93e6546a32f125603..22f7cac4d21fa0365b0d4061befc0c25f052f40a 100644
+--- a/web/src/lib/aeChoiceCard.ts
++++ b/web/src/lib/aeChoiceCard.ts
+@@ -8,6 +8,8 @@ import { aeSplitReading } from "@/lib/aeReadFirst";
+ /** A message this short, on one line, is the question itself. */
+ const SHORT_MESSAGE_MAX = 240;
+ const FALLBACK_QUESTION = "Choose one:";
++/** The tool name of AE's own MCP server: the only one whose `Question:` line is believed. */
++export const AE_MCP_TOOL_NAME = "mcp:ae";
+ 
+ export interface AeChoiceCardParts {
+   /** The MCP server named by `toolName` whose prefix was stripped; null otherwise. */
+@@ -15,17 +17,20 @@ export interface AeChoiceCardParts {
+   /** Plain text to read first; empty when there is none. */
+   reading: string;
+   question: string;
++  /** The field's description was long, so it sits at the end of the reading. */
++  descriptionInReading: boolean;
+ }
+ 
+ export function aeChoiceCardParts(
+   message: string,
+   toolName: string | null | undefined,
+-  field: Pick<AeChoiceField, "title">,
++  field: Pick<AeChoiceField, "title"> & { description?: string },
+ ): AeChoiceCardParts {
+   let rest = message;
+   let server: string | null = null;
+-  if (toolName?.startsWith("mcp:")) {
+-    const name = toolName.slice(4);
++  const isMcp = Boolean(toolName?.startsWith("mcp:"));
++  if (isMcp) {
++    const name = toolName!.slice(4);
+     const prefix = `${name} asks: `;
+     if (name !== "" && message.startsWith(prefix)) {
+       server = name;
+@@ -33,19 +38,30 @@ export function aeChoiceCardParts(
+     }
+   }
+   const title = field.title.trim();
+-  if (rest.trim() === "") return { server, reading: "", question: title };
+-  const split = aeSplitReading(rest);
+-  // A marker line was found: its reading is above, its question below.
+-  if (split.reading !== "" || split.question !== rest) {
+-    return { server, reading: split.reading, question: split.question };
+-  }
+-  if (rest.length <= SHORT_MESSAGE_MAX && !rest.includes("\n")) {
+-    return { server, reading: "", question: rest };
++  const description = (field.description ?? "").trim();
++  const descriptionInReading = description.length > SHORT_MESSAGE_MAX;
++  const withDescription = (reading: string) =>
++    descriptionInReading ? [reading, description].filter(Boolean).join("\n\n") : reading;
++  const done = (reading: string, question: string): AeChoiceCardParts => ({
++    server,
++    reading: withDescription(reading),
++    question,
++    descriptionInReading,
++  });
++  if (rest.trim() === "") return done("", title);
++  // Another MCP server's words are not believed: its message may carry a tool argument with
++  // a line break and a `Question:` line of its own.
++  const believed = !isMcp || toolName === AE_MCP_TOOL_NAME;
++  if (believed) {
++    const split = aeSplitReading(rest);
++    // A marker line was found: its reading is above, its question below. A question that is
++    // long or runs over several lines is outside text, so the marker is ignored.
++    const found = split.reading !== "" || split.question !== rest;
++    if (found && split.question.length <= SHORT_MESSAGE_MAX && !split.question.includes("\n")) {
++      return done(split.reading, split.question);
++    }
+   }
++  if (rest.length <= SHORT_MESSAGE_MAX && !rest.includes("\n")) return done("", rest);
+   const repeats = aeChoiceRepeatsMessage({ title } as AeChoiceField, rest);
+-  return {
+-    server,
+-    reading: rest.replace(/\s+$/, ""),
+-    question: title !== "" && !repeats ? title : FALLBACK_QUESTION,
+-  };
++  return done(rest.replace(/\s+$/, ""), title !== "" && !repeats ? title : FALLBACK_QUESTION);
+ }
+diff --git a/web/src/lib/aeRevealTop.test.ts b/web/src/lib/aeRevealTop.test.ts
+index 8b9370ded24798da2cb5f1bd762bfff464e31b5b..17bf056373fb0c4d6520fcbf8b87d14aeb9832a7 100644
+--- a/web/src/lib/aeRevealTop.test.ts
++++ b/web/src/lib/aeRevealTop.test.ts
+@@ -1,19 +1,25 @@
+ import { describe, expect, it } from "vitest";
+ import { aeShouldRevealTop } from "./aeRevealTop";
+ 
+-const base = { atBottom: true, cardTop: -340, scrollerTop: 0, done: false };
++const base = { atBottom: true, cardHeight: 900, viewHeight: 600, done: false, userScrolled: false };
+ 
+ describe("aeShouldRevealTop", () => {
+-  it("reveals a card whose top is above the view when pinned to the bottom", () => {
++  it("reveals a card taller than the view when the chat follows the bottom", () => {
+     expect(aeShouldRevealTop(base)).toBe(true);
+   });
+   it("leaves a card that fits", () => {
+-    expect(aeShouldRevealTop({ ...base, cardTop: 120 })).toBe(false);
++    expect(aeShouldRevealTop({ ...base, cardHeight: 300 })).toBe(false);
+   });
+-  it("leaves a view the person scrolled up", () => {
++  it("leaves a view the chat is no longer following", () => {
+     expect(aeShouldRevealTop({ ...base, atBottom: false })).toBe(false);
+   });
++  it("leaves a view the person scrolled by hand", () => {
++    expect(aeShouldRevealTop({ ...base, userScrolled: true })).toBe(false);
++  });
+   it("runs once", () => {
+     expect(aeShouldRevealTop({ ...base, done: true })).toBe(false);
+   });
++  it("does nothing before the scroller has a height", () => {
++    expect(aeShouldRevealTop({ ...base, viewHeight: 0 })).toBe(false);
++  });
+ });
+diff --git a/web/src/lib/aeRevealTop.ts b/web/src/lib/aeRevealTop.ts
+index 401ac0e5519650a6c102dacb080760df94da8852..835fbc61b6fe3e9f3bdf79b525ac45dabc1638be 100644
+--- a/web/src/lib/aeRevealTop.ts
++++ b/web/src/lib/aeRevealTop.ts
+@@ -1,13 +1,23 @@
+ // When a pending card should scroll its own top into view (omnigent-ae, 2026-12-01). The chat
+-// pins to the bottom, so a card taller than the view opens with its top off screen.
++// pins to the bottom, so a card taller than the view opens with its top off screen. The
++// decision is on size, not position: at mount the chat has not scrolled to the card yet.
+ 
+ export function aeShouldRevealTop(args: {
+-  /** The view was pinned to the bottom when the card appeared. */
++  /** The chat is following the bottom. */
+   atBottom: boolean;
+-  cardTop: number;
+-  scrollerTop: number;
++  cardHeight: number;
++  /** Visible height of the chat's scroller. */
++  viewHeight: number;
+   /** This card already did it once. */
+   done: boolean;
++  /** The person has scrolled by hand since the card appeared. */
++  userScrolled: boolean;
+ }): boolean {
+-  return !args.done && args.atBottom && args.cardTop < args.scrollerTop;
++  return (
++    !args.done &&
++    !args.userScrolled &&
++    args.atBottom &&
++    args.viewHeight > 0 &&
++    args.cardHeight > args.viewHeight
++  );
+ }

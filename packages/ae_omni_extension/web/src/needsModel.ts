@@ -20,12 +20,18 @@ export const AREA_OF: Record<AttentionSource, DomainId> = {
   host: "box",
   home: "box",
   secrets: "box",
-  cost: "cloud",
-  databricks: "cloud",
+  cost: "money",
+  databricks: "money",
   vault: "cloud",
   accounts: "money",
   family: "money",
-  social: "ship",
+  // 2026-12-11: social posts and the livestream tasks moved to the Social area with their cards.
+  social: "social",
+  streams: "social",
+  studio: "social",
+  shorts: "social",
+  issues: "ship",
+  community: "ship",
 };
 
 /** Rows shown under an open source before "Show N more" (2026-11-15: five, since the page has the room). */
@@ -62,13 +68,16 @@ const counted = (items: AttentionItem[]): AttentionItem[] => items.filter((item)
 /** Area groups in the page's order, each with the source blocks that have items. */
 export function buildAreas(
   items: AttentionItem[],
-  options: { only?: AttentionSource | null; area?: DomainId | null } = {},
+  options: { only?: AttentionSource | null; area?: DomainId | null; keep?: readonly AttentionSource[] } = {},
 ): AreaGroup[] {
-  const blocks = buildBlocks(items, options.only ?? null);
+  const blocks = buildBlocks(items, options.only ?? null, options.keep ?? []);
   const areas: AreaGroup[] = [];
   for (const domain of DOMAINS) {
     if (options.area && options.area !== domain.id) continue;
     const sources = blocks.filter((block) => AREA_OF[block.source] === domain.id).map((block) => ({ source: block.source, block }));
+    // From the community leads its area: outside people waiting come before our own lines (review round 1,
+    // 2026-12-10). The Overview draws it in its own block above Urgent, so only the Ship tab sees this order.
+    sources.sort((a, b) => Number(b.source === "community") - Number(a.source === "community"));
     if (!sources.length) continue;
     const all = sources.flatMap((entry) => entry.block.items);
     const live = counted(all);
@@ -83,7 +92,7 @@ export function buildAreas(
       working: all.filter(held).length,
     });
   }
-  // One fixed order (2026-11-16): the page's areas, and each area's sources in the server's order.
+  // One fixed order (2026-11-16): the page's areas, and each area's sources in the server's order (community first).
   // Urgency shows through the badges, the rail and Expand urgent, never through the position.
   return areas;
 }
@@ -118,13 +127,52 @@ export function kindName(item: Pick<AttentionItem, "source" | "kind">): string {
   return GROUPS[item.source]?.find((spec) => spec.kinds.includes(item.kind))?.name ?? "";
 }
 
+/** One kind heading in a source's list: its drawn rows, and its count over every row of the kind in the source. */
+export interface KindSection {
+  key: string;
+  name: string;
+  count: number;
+  items: AttentionItem[];
+}
+
+/**
+ * The GitHub issues headings (2026-12-12): each kind of the drawn rows once, at its first drawn row, with every
+ * drawn row of that kind under it. The count is over *all* the source's rows, so "Show more" never changes it.
+ */
+export function kindSections(shown: AttentionItem[], all: AttentionItem[]): KindSection[] {
+  const keyOf = (item: AttentionItem): string => GROUPS[item.source]?.find((spec) => spec.kinds.includes(item.kind))?.key ?? item.kind;
+  const sections = new Map<string, KindSection>();
+  for (const item of shown) {
+    const key = keyOf(item);
+    const section = sections.get(key) ?? { key, name: kindName(item), count: 0, items: [] };
+    sections.set(key, section);
+    section.items.push(item);
+  }
+  for (const item of all) {
+    const section = sections.get(keyOf(item));
+    if (section) section.count += 1;
+  }
+  return [...sections.values()];
+}
+
+/**
+ * A community row's kind words (2026-12-10): "No reply for N days" once it is late, "They replied", or "New issue"
+ * or "New pull request". Read from the server's kind, url and `since`; the title never changes them.
+ */
+export function communityKind(item: Pick<AttentionItem, "kind" | "url" | "since">, now = Date.now()): string {
+  if (item.kind === "community-late") {
+    const at = item.since ? Date.parse(item.since) : Number.NaN;
+    const days = Number.isNaN(at) ? 7 : Math.max(7, Math.floor((now - at) / 86_400_000));
+    return `No reply for ${days} days`;
+  }
+  if (item.kind === "community-reply") return "They replied";
+  return /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/.test(item.url ?? "") ? "New pull request" : "New issue";
+}
+
 /** True when a source's items span more than one kind, so each row names its own. */
 export function hasSeveralKinds(items: Pick<AttentionItem, "kind">[]): boolean {
   return new Set(items.map((item) => item.kind)).size > 1;
 }
-
-/** Rough heights, in px, of the table's parts: what the open-or-fold plan spends. */
-export const HEIGHTS = { head: 46, row: 58, more: 34 };
 
 /** Narrowest page (container px) that splits the Overview into columns, and the width each column needs. */
 export const SPLIT_MIN = 1800;
@@ -174,83 +222,17 @@ export function assignColumns(lines: number[], columns: number): number[] {
 }
 
 /**
- * What is open for groups the person has not toggled (2026-11-15): every area and source is open, up to
- * five rows each; the last groups fold only when the list would run past *budget* px (the visible table
- * height). A path holding an urgent item stays open whatever the budget says. *touched* gives a person's
- * own choice for a line, which always wins (null: none). With *columns* above one the budget is each
- * column's height: areas go in the column assignColumns' rule picks as the plan goes (or the one
- * *columnOf* names, when the page keeps its placement), and an area folds only when its own column
- * would run past the budget.
- *
- * *collapsed* (the Overview, 2026-11-17): the owner asked for the top-level items first, so a line the
- * person never toggled opens every area and closes every source, urgent or not; the rows show only when a
- * source is opened. The budget and columns do not enter into it. An area tab (one area) keeps the plan above.
+ * What is open on first sight of the Overview (2026-11-17, the owner asked for the top-level items first): every
+ * area, no source. A viewer's own saved choice wins over it (needsTable.ts). An area tab no longer plans at all
+ * (2026-12-11): every source line starts closed on each page load and only the viewer opens one.
  */
-export function planOpen(
-  areas: AreaGroup[],
-  budget: number,
-  touched: (id: string) => boolean | null = () => null,
-  columns = 1,
-  columnOf?: (areaId: DomainId) => number,
-  collapsed = false,
-): Map<string, boolean> {
+export function defaultOpenIds(areas: AreaGroup[]): Map<string, boolean> {
   const open = new Map<string, boolean>();
-  if (collapsed) {
-    for (const area of areas) {
-      open.set(areaFoldId(area.id), touched(areaFoldId(area.id)) ?? true);
-      for (const entry of area.sources) open.set(entry.block.id, touched(entry.block.id) ?? false);
-    }
-    return open;
-  }
-  const used = Array.from({ length: Math.max(1, columns) }, () => HEIGHTS.head); // each column's heading
-  const lines = used.map(() => 0);
-  const rowsCost = (n: number) => Math.min(n, ROWS_OPEN) * HEIGHTS.row + (n > ROWS_OPEN ? HEIGHTS.more : 0);
   for (const area of areas) {
-    const col = columnOf ? Math.min(columnOf(area.id), used.length - 1) : lines.indexOf(Math.min(...lines));
-    const areaId = areaFoldId(area.id);
-    used[col] = (used[col] ?? 0) + HEIGHTS.head;
-    const allCost = area.sources.reduce((sum, entry) => sum + HEIGHTS.head + rowsCost(entry.block.items.length), 0);
-    const fits = (used[col] ?? 0) + allCost <= budget;
-    const areaOpen = touched(areaId) ?? (fits || area.urgent > 0);
-    open.set(areaId, areaOpen);
-    for (const entry of area.sources) {
-      const id = entry.block.id;
-      const sourceOpen = touched(id) ?? (fits || entry.block.urgent > 0);
-      open.set(id, sourceOpen);
-      if (areaOpen) used[col] = (used[col] ?? 0) + HEIGHTS.head + (sourceOpen ? rowsCost(entry.block.items.length) : 0);
-    }
-    lines[col] = (lines[col] ?? 0) + placeLines(area);
+    open.set(areaFoldId(area.id), true);
+    for (const entry of area.sources) open.set(entry.block.id, false);
   }
   return open;
-}
-
-/**
- * Rough height, in px, of the tallest column of a whole open list: what decides whether a longer list has
- * outgrown the screen. Areas go in the column *columnOf* names, or by planOpen's own rule (fewest lines so far).
- */
-export function listCost(areas: AreaGroup[], columns = 1, columnOf?: (areaId: DomainId) => number): number {
-  const rowsCost = (n: number) => Math.min(n, ROWS_OPEN) * HEIGHTS.row + (n > ROWS_OPEN ? HEIGHTS.more : 0);
-  const used = Array.from({ length: Math.max(1, columns) }, () => HEIGHTS.head);
-  const lines = used.map(() => 0);
-  for (const area of areas) {
-    const col = columnOf ? Math.min(columnOf(area.id), used.length - 1) : lines.indexOf(Math.min(...lines));
-    used[col] =
-      (used[col] ?? 0) +
-      HEIGHTS.head +
-      area.sources.reduce((sum, entry) => sum + HEIGHTS.head + rowsCost(entry.block.items.length), 0);
-    lines[col] = (lines[col] ?? 0) + placeLines(area);
-  }
-  return Math.max(...used);
-}
-
-/** The ids of every area and source: the open plan is made again only when this changes. */
-export function planKey(areas: AreaGroup[]): string {
-  return areas.map((area) => `${areaFoldId(area.id)}:${area.sources.map((entry) => entry.block.id).join(",")}`).join("|");
-}
-
-/** What is open on first sight of the Overview: every area, no source. */
-export function defaultOpenIds(areas: AreaGroup[]): Map<string, boolean> {
-  return planOpen(areas, 0, () => null, 1, undefined, true);
 }
 
 /** The sources the newest answer says it could not read ("Git repos could not be read ..."). */
@@ -451,4 +433,116 @@ export function evidenceText(item: AttentionItem, readClock: string, mergeLine: 
   // The period goes on only when the text does not already end a sentence (2026-11-18: "failed.." came out twice).
   const stop = /[.?!]$/.test(said.trimEnd()) ? "" : ".";
   return `${SOURCE_NAMES[item.source]} reports: ${said}${stop}${readClock ? ` Read at ${readClock}.` : ""}`;
+}
+
+// ── the Overview's grouped Urgent now (2026-12-10) ─────────────────────────
+//
+// Why: a flat urgent list of seven rows made five posts past their slot read as five separate fires, and the
+// one alert and the one failing workflow drowned among them. The block now groups by source, then by kind, oldest
+// first, so each source is one line with its count and the posts fold into one heading. Pure, so
+// test/needsModel.test.ts reads the order, the level 2 rule and the show more counts without a page.
+
+/** Rows an urgent group shows before its "Show N more" line. */
+export const URGENT_ROWS = 3;
+
+/** One kind under a source in the urgent block ("Posts past their slot"), oldest item first. */
+export interface UrgentKind {
+  /** The GROUPS key the kind's items fall under (the item's own kind when no group lists it). */
+  key: string;
+  /** Its words, from GROUPS ("" when no group lists it). */
+  name: string;
+  items: AttentionItem[];
+}
+
+/** One source in the urgent block: its kinds (oldest first) and every item, oldest first. */
+export interface UrgentSource {
+  source: AttentionSource;
+  items: AttentionItem[];
+  kinds: UrgentKind[];
+  /** True when each kind gets its own heading (the level 2 rule, see kindHeadings). */
+  headings: boolean;
+}
+
+/** When an item first needed the owner, in ms: a community item's `since`, else `first_seen`; Infinity when unknown. */
+export function urgentAge(item: Pick<AttentionItem, "since" | "first_seen">): number {
+  const when = item.since ?? item.first_seen;
+  const at = when ? Date.parse(when) : Number.NaN;
+  return Number.isNaN(at) ? Number.POSITIVE_INFINITY : at;
+}
+
+/** Oldest first; an item with no known time goes after the timed ones, and ties keep the server's order. */
+const byAge = <T>(list: T[], at: (entry: T) => number): T[] =>
+  list
+    .map((entry, index) => ({ entry, index, at: at(entry) }))
+    .sort((a, b) => (a.at === b.at ? a.index - b.index : a.at < b.at ? -1 : 1))
+    .map((row) => row.entry);
+
+/** The level 2 rule: kind headings when a source has more than one kind, or its one kind has more than URGENT_ROWS items. */
+export function kindHeadings(kinds: Pick<UrgentKind, "items">[]): boolean {
+  return kinds.length > 1 || (kinds[0]?.items.length ?? 0) > URGENT_ROWS;
+}
+
+/** The urgent items grouped by source, then kind; sources and kinds by their oldest item, items oldest first. */
+export function groupUrgent(items: AttentionItem[]): UrgentSource[] {
+  const sources = new Map<AttentionSource, Map<string, UrgentKind>>();
+  for (const item of items) {
+    const spec = GROUPS[item.source]?.find((group) => group.kinds.includes(item.kind));
+    const key = spec?.key ?? item.kind;
+    const kinds = sources.get(item.source) ?? new Map<string, UrgentKind>();
+    sources.set(item.source, kinds);
+    const kind = kinds.get(key) ?? { key, name: spec?.name ?? "", items: [] };
+    kinds.set(key, kind);
+    kind.items.push(item);
+  }
+  const oldest = (list: AttentionItem[]): number => Math.min(...list.map(urgentAge));
+  const out = [...sources].map(([source, map]): UrgentSource => {
+    const kinds = byAge([...map.values()], (kind) => oldest(kind.items)).map((kind) => ({ ...kind, items: byAge(kind.items, urgentAge) }));
+    return { source, kinds, items: byAge(kinds.flatMap((kind) => kind.items), urgentAge), headings: kindHeadings(kinds) };
+  });
+  return byAge(out, (group) => oldest(group.items));
+}
+
+/** The fold key of a source heading in the urgent block. */
+export const urgentFoldId = (source: AttentionSource, kind?: string): string => (kind ? `urgent:${source}:${kind}` : `urgent:${source}`);
+
+/** A title cut for the "Show N more" line, as the mockup names them: before a colon or dash, then at a word inside *max* characters. */
+export function shortTitle(title: string, max = 30): string {
+  const head = title.split(/:\s| [-–] /)[0]?.trim() || title.trim();
+  if (head.length <= max) return head;
+  const cut = head.slice(0, max + 1);
+  const space = cut.lastIndexOf(" ");
+  return (space > 0 ? cut.slice(0, space) : head.slice(0, max)).trimEnd();
+}
+
+/** The rows an urgent group shows, how many wait behind "Show N more", and the next titles that line names (up to three). */
+export function urgentShown(
+  items: AttentionItem[],
+  expanded: boolean,
+): { shown: AttentionItem[]; rest: number; next: string[] } {
+  const shown = expanded ? items : items.slice(0, URGENT_ROWS);
+  const hidden = items.slice(shown.length);
+  return { shown, rest: hidden.length, next: hidden.slice(0, 3).map((item) => shortTitle(item.title)) };
+}
+
+/** A folded source heading's one line: its oldest item's kind, title and age ("Workflow failing · build.yml · 3 d"). */
+export function urgentSummary(group: Pick<UrgentSource, "items">, now = Date.now()): string {
+  const first = group.items[0];
+  if (!first) return "";
+  const at = urgentAge(first);
+  return [kindName(first), first.title, Number.isFinite(at) ? sinceText(at, now) : ""].filter(Boolean).join(" · ");
+}
+
+/**
+ * True when Copy text is the row's one closed action (needsTable.ts finish): a Social post with a slot whose
+ * Dismiss gives way to Copy text, and no cleanup, Review, Fix or Merge before it, and no chat at work holding it.
+ */
+export function copyIsPrimary(item: AttentionItem, canChat: boolean): boolean {
+  if (item.source !== "social" || !item.slot || !item.dismissible || !item.actions.includes("dismiss")) return false;
+  if (held(item) || item.offer?.can_run) return false;
+  return !canChat || !item.actions.some((action) => action === "review" || action === "fix" || action === "merge");
+}
+
+/** "Copy oldest" on a source heading: only when every one of its rows has Copy text as its action. */
+export function copyOldest(group: Pick<UrgentSource, "items">, canChat: boolean): AttentionItem | null {
+  return group.items.length && group.items.every((item) => copyIsPrimary(item, canChat)) ? (group.items[0] ?? null) : null;
 }

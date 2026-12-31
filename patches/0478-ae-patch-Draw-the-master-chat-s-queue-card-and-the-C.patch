@@ -1,0 +1,918 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:54:14 -0800
+Subject: [PATCH] [ae-patch] Draw the master chat's queue card and the Card by
+ card setting
+
+---
+ .../components/blocks/AeQueueCard.test.tsx    |  84 ++++++++
+ web/src/components/blocks/AeQueueCard.tsx     | 191 ++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |  13 +-
+ web/src/lib/aeMasterCard.ts                   | 183 +++++++++++++++++
+ web/src/lib/aeMasterCardFixture.ts            |  68 +++++++
+ web/src/lib/aeQueueCard.test.ts               | 122 +++++++++++
+ web/src/lib/aeRoles.ts                        |   7 +
+ web/src/lib/aeSettingHints.ts                 |   5 +
+ .../settings/AeMasterChatSettings.test.tsx    |  22 ++
+ .../pages/settings/AeMasterChatSettings.tsx   |  28 ++-
+ 10 files changed, 719 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/blocks/AeQueueCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeQueueCard.tsx
+ create mode 100644 web/src/lib/aeQueueCard.test.ts
+
+diff --git a/web/src/components/blocks/AeQueueCard.test.tsx b/web/src/components/blocks/AeQueueCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad1f4a4c9b934a1fc6b1a4b9d095da21310823d3
+--- /dev/null
++++ b/web/src/components/blocks/AeQueueCard.test.tsx
+@@ -0,0 +1,84 @@
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeQueueCardOf } from "@/lib/aeMasterCard";
++import { queueSchema } from "@/lib/aeMasterCardFixture";
++import { AeAnsweredQueue, AeQueueCard } from "./AeQueueCard";
++
++afterEach(cleanup);
++
++const draw = (schema = queueSchema(), onChoose = vi.fn()) => {
++  const card = aeQueueCardOf(schema)!;
++  render(
++    <MemoryRouter>
++      <AeQueueCard card={card} onChoose={onChoose} />
++    </MemoryRouter>,
++  );
++  return { card, onChoose };
++};
++
++describe("AeQueueCard", () => {
++  it("is one named group with three counted groups, names as links and a fixed notice", () => {
++    draw();
++    expect(screen.getByRole("group", { name: "What waits on you" })).toBeDefined();
++    expect(screen.getByText("7 wait on you")).toBeDefined();
++    expect(screen.getByTestId("ae-queue-notice").textContent).toContain("Nothing is checked here");
++    expect(screen.getByTestId("ae-queue-questions").textContent).toContain("oldest 2d 4h");
++    expect(screen.getByTestId("ae-queue-finished").textContent).toContain("1 merged");
++    expect(screen.getByTestId("ae-queue-there").textContent).toContain("waits on an MCP form");
++    expect(screen.getByRole("link", { name: "Session 1" }).getAttribute("href")).toContain("/c/");
++    expect(screen.getByText("1 more")).toBeDefined();
++  });
++
++  it("wears no ref chip and has no Reject", () => {
++    draw();
++    expect(screen.queryByTestId("ae-card-ref")).toBeNull();
++    expect(screen.queryByRole("button", { name: /reject|stop/i })).toBeNull();
++  });
++
++  it("starts where the owner taps, once", () => {
++    const { onChoose } = draw();
++    const button = screen.getByRole("button", { name: "Start with the finished ones" });
++    fireEvent.click(button);
++    fireEvent.click(button);
++    expect(onChoose).toHaveBeenCalledTimes(1);
++    expect(onChoose).toHaveBeenCalledWith({ choice: "Start with the finished ones" });
++    expect(screen.getByRole("button", { name: "Not now" }).hasAttribute("disabled")).toBe(true);
++  });
++
++  it("offers a start only for a group that has something", () => {
++    draw(queueSchema({ finished: 0 }));
++    expect(screen.queryByRole("button", { name: "Start with the finished ones" })).toBeNull();
++    expect(screen.getByRole("button", { name: "Not now" })).toBeDefined();
++  });
++
++  it("wraps hostile names and every button so nothing can widen the card", () => {
++    const long = "w".repeat(70);
++    draw(queueSchema({ titles: long }));
++    const root = screen.getByTestId("ae-queue-card");
++    expect(root.className).toContain("overflow-hidden");
++    expect(root.className).toContain("min-w-0");
++    for (const link of screen.getAllByRole("link")) {
++      expect(link.className).toContain("overflow-wrap:anywhere");
++    }
++    for (const button of screen.getAllByRole("button")) {
++      expect(button.className).toContain("min-w-0");
++      expect(button.className).toContain("whitespace-normal");
++    }
++  });
++});
++
++describe("AeAnsweredQueue", () => {
++  it("folds to one line that never says anything started or was sent", () => {
++    const card = aeQueueCardOf(queueSchema())!;
++    render(
++      <AeAnsweredQueue
++        card={card}
++        response={{ action: "accept", content: { choice: "Start with the questions" } }}
++      />,
++    );
++    const line = screen.getByTestId("ae-queue-answered");
++    expect(line.textContent).toContain('You picked "Start with the questions"');
++    expect(line.textContent).not.toMatch(/sent|started|delivered/i);
++  });
++});
+diff --git a/web/src/components/blocks/AeQueueCard.tsx b/web/src/components/blocks/AeQueueCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..be3e8d5af53463ea95d2231b63a864ceffbb6834
+--- /dev/null
++++ b/web/src/components/blocks/AeQueueCard.tsx
+@@ -0,0 +1,191 @@
++// The master chat's queue card (omnigent-ae, 2026-11-30, patch 0478): what waits on the owner,
++// in three groups, and where to start. Nothing is checked by the server for this card, so it
++// says so in a fixed line, wears no ref chip and has no Reject; the pick only decides where the
++// run starts. Drawn from the parsed card data (`@/lib/aeMasterCard`); every word from the data is
++// a plain text node that wraps, so no name or reason can widen the card.
++
++import { CheckIcon, ClockIcon, InfoIcon, ListChecksIcon } from "lucide-react";
++import { useState } from "react";
++import { Button } from "@/components/ui/button";
++import {
++  AE_CARD_FIELD,
++  AE_QUEUE_NOTICE,
++  aeQueueAnsweredLine,
++  type AeQueueCardData,
++  type AeQueueGroup,
++} from "@/lib/aeMasterCard";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { cn } from "@/lib/utils";
++
++const WRAP = "[overflow-wrap:anywhere]";
++
++function NameLink({ id, children }: { id: string; children: React.ReactNode }) {
++  const search = sessionNavigationSearch(useLocation().search);
++  return (
++    <Link
++      to={{ pathname: `/c/${id}`, search }}
++      componentId="master_card.open_session"
++      className={cn(
++        WRAP,
++        "min-w-0 font-medium text-foreground underline underline-offset-4 decoration-muted-foreground",
++      )}
++    >
++      {children}
++    </Link>
++  );
++}
++
++function Group({
++  testId,
++  label,
++  group,
++  note,
++}: {
++  testId: string;
++  label: string;
++  group: AeQueueGroup;
++  note?: string | null;
++}) {
++  return (
++    <li
++      data-testid={testId}
++      className="flex min-w-0 flex-col gap-0.5 rounded-md border bg-muted/30 px-2.5 py-2"
++    >
++      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm">
++        <span className="font-semibold">{group.count}</span>
++        <span className={cn(WRAP, "min-w-0")}>{label}</span>
++        {note && <span className="min-w-0 truncate text-xs text-muted-foreground">{note}</span>}
++      </div>
++      {group.names.length > 0 && (
++        <ul className="flex min-w-0 flex-col gap-0.5 text-xs text-muted-foreground">
++          {group.names.map((n) => (
++            <li key={n.id} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
++              <NameLink id={n.id}>{n.title}</NameLink>
++              {n.reason && <span className={cn(WRAP, "min-w-0")}>waits on {n.reason}</span>}
++            </li>
++          ))}
++          {group.more > 0 && <li>{`${group.more} more`}</li>}
++        </ul>
++      )}
++    </li>
++  );
++}
++
++export function AeQueueCard({
++  card,
++  onChoose,
++  className,
++}: {
++  card: AeQueueCardData;
++  onChoose: (content: Record<string, string>) => void;
++  className?: string;
++}) {
++  // One tap only: a double tap must not post the pick twice.
++  const [sent, setSent] = useState(false);
++  const pick = (value: string) => () => {
++    if (sent) return;
++    setSent(true);
++    onChoose({ [AE_CARD_FIELD]: value });
++  };
++  return (
++    <div
++      role="group"
++      aria-label="What waits on you"
++      data-testid="ae-queue-card"
++      className={cn(
++        "@container/mcard flex min-w-0 flex-col gap-2.5 overflow-hidden rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        className,
++      )}
++    >
++      <div className="flex min-w-0 flex-col gap-0.5">
++        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
++          <ListChecksIcon
++            className="size-4 shrink-0 text-yellow-600 dark:text-yellow-400"
++            aria-hidden="true"
++          />
++          <span className="font-semibold whitespace-nowrap">Master chat</span>
++          <span className="whitespace-nowrap text-muted-foreground">{`${card.total} wait on you`}</span>
++        </div>
++        <span className="text-xs text-muted-foreground" data-testid="ae-queue-notice">
++          {AE_QUEUE_NOTICE}
++        </span>
++      </div>
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        <Group
++          testId="ae-queue-questions"
++          label={card.questions.count === 1 ? "question to pass on" : "questions to pass on"}
++          group={card.questions}
++          note={card.questions.oldest ? `oldest ${card.questions.oldest}` : null}
++        />
++        <Group
++          testId="ae-queue-finished"
++          label="finished"
++          group={card.finished}
++          note={card.finished.merged > 0 ? `${card.finished.merged} merged` : null}
++        />
++        <Group testId="ae-queue-there" label="to answer in their own chat" group={card.there} />
++      </ul>
++      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
++        {card.starts.map((s, i) => (
++          <Button
++            key={s.value}
++            size="sm"
++            variant={i === 0 ? "default" : "outline"}
++            className={cn(WRAP, "h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal")}
++            disabled={sent}
++            onClick={pick(s.value)}
++          >
++            {s.label}
++          </Button>
++        ))}
++        <Button
++          size="sm"
++          variant="ghost"
++          className={cn(
++            WRAP,
++            "ml-auto h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal text-muted-foreground",
++          )}
++          disabled={sent}
++          onClick={pick(card.notNow.value)}
++        >
++          {card.notNow.label}
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++/** An answered queue card, folded to one line. It never says anything started or was sent. */
++export function AeAnsweredQueue({
++  card,
++  response,
++  className,
++}: {
++  card: AeQueueCardData;
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null };
++  className?: string;
++}) {
++  const { text, kind } = aeQueueAnsweredLine(card, response);
++  const Icon = kind === "pick" ? CheckIcon : kind === "expired" ? ClockIcon : InfoIcon;
++  return (
++    <div
++      data-testid="ae-queue-answered"
++      data-state="responded"
++      data-kind={kind}
++      className={cn(
++        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        className,
++      )}
++    >
++      <Icon
++        className={cn(
++          "size-4 shrink-0",
++          kind === "pick" ? "text-success" : "text-muted-foreground",
++        )}
++      />
++      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>What waits on you</span>
++      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 24422e751a43c33fffa9fb928930bae712fe0fea..8aadb21c2f667701c9b778ee46316c129f4ba353 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -50,7 +50,12 @@ import { useDescendantSession } from "@/hooks/useChildSessions";
+ import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+-import { useAeAskCard, useAeFinishedCard, useAeMasterCard } from "@/lib/aeMasterCard";
++import {
++  useAeAskCard,
++  useAeFinishedCard,
++  useAeMasterCard,
++  useAeQueueCard,
++} from "@/lib/aeMasterCard";
+ import { parseAeSlotsFull } from "@/lib/aeSlotsFull";
+ import {
+   type AskUserQuestionPayload,
+@@ -76,6 +81,7 @@ import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AeChoiceButtons } from "./AeChoiceButtons";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ import { AeAnsweredFinished, AeFinishedListCard } from "./AeFinishedListCard";
++import { AeAnsweredQueue, AeQueueCard } from "./AeQueueCard";
+ import { AeAnsweredAsk, AeAnsweredQuestion, AeAskCard, AeQuestionCard } from "./AeQuestionCard";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+ import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+@@ -370,6 +376,7 @@ export function ApprovalCard({
+   const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null);
+   const aeFinished = useAeFinishedCard(requestedSchema, conversationId, requester != null);
+   const aeAsk = useAeAskCard(requestedSchema, conversationId, requester != null);
++  const aeQueue = useAeQueueCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // External URL: the elicitation points to a third-party page (OAuth,
+   // external MCP server, etc.) — show a link. Our own /approve/...
+@@ -555,6 +562,8 @@ export function ApprovalCard({
+     if (aeCard)
+       return <AeAnsweredQuestion card={aeCard} response={response} className={className} />;
+     if (aeAsk) return <AeAnsweredAsk card={aeAsk} response={response} className={className} />;
++    if (aeQueue)
++      return <AeAnsweredQueue card={aeQueue} response={response} className={className} />;
+     if (aeFinished)
+       return <AeAnsweredFinished card={aeFinished} response={response} className={className} />;
+     const autoResolved = response.action === "auto_resolved";
+@@ -731,6 +740,8 @@ export function ApprovalCard({
+   if (aeCard)
+     return <AeQuestionCard card={aeCard} onChoose={submitSchemaAnswers} className={className} />;
+   if (aeAsk) return <AeAskCard card={aeAsk} onChoose={submitSchemaAnswers} className={className} />;
++  if (aeQueue)
++    return <AeQueueCard card={aeQueue} onChoose={submitSchemaAnswers} className={className} />;
+   if (aeFinished)
+     return (
+       <AeFinishedListCard card={aeFinished} onChoose={submitSchemaAnswers} className={className} />
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index d672272413df4ef6c2d29dfd538214c302f5edcc..41e2c0961ada71712d0eb84fb08e5fc6c120a4f3 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -538,3 +538,186 @@ export function useAeAskCard(
+   if (mirrored || !conversationId || conversationId !== masterId) return null;
+   return aeAskCardOf(requestedSchema);
+ }
++
++// The master chat's queue card (2026-11-30, patch 0478). The `go_through` tool builds it from the
++// server's read-only queue answer and no ticket stands behind it: the server checks nothing, the
++// pick only decides where the run starts, and Not now sends nothing. So the parser is as strict
++// as the ask card's: no ref, no ticket, no Reject, fixed button words, counts that add up, names
++// capped, and reasons only from the tool's own list of words.
++
++export const AE_QUEUE_START_QUESTIONS = "Start with the questions";
++export const AE_QUEUE_START_FINISHED = "Start with the finished ones";
++export const AE_QUEUE_NOT_NOW = "Not now";
++/** The line under the queue card's header. Fixed here, never from the data. */
++export const AE_QUEUE_NOTICE =
++  "Nothing is checked here. Your pick only chooses where the run starts.";
++export const AE_QUEUE_NAMES_PER_ROW = 3;
++const QUEUE_REASONS = new Set([
++  "a tool permission",
++  "a plan approval",
++  "a command approval",
++  "an MCP form",
++  "a multi-select question",
++  "several questions in one pop-up",
++  "a question with no options",
++  "nothing any more",
++  "an option the pop-up cannot show whole",
++  "marked blocked",
++  "an open gate",
++  "a prompt that cannot be relayed",
++]);
++
++export interface AeQueueName {
++  id: string;
++  title: string;
++  reason: string | null;
++}
++export interface AeQueueGroup {
++  count: number;
++  names: AeQueueName[];
++  more: number;
++}
++export interface AeQueueCardData {
++  total: number;
++  questions: AeQueueGroup & { oldest: string | null };
++  finished: AeQueueGroup & { merged: number };
++  there: AeQueueGroup;
++  starts: { value: string; label: string; first: "questions" | "finished" }[];
++  notNow: { value: string; label: string };
++}
++
++function count(value: unknown): number | null {
++  const n = whole(value);
++  return n !== null && n >= 0 && n <= 100000 ? n : null;
++}
++
++function parseQueueGroup(
++  raw: unknown,
++  extra: string[],
++  withReasons: boolean,
++): { group: AeQueueGroup; body: Obj } | null {
++  const g = exact(raw, ["count", "names", "more"], extra);
++  const n = g && count(g.count);
++  const more = g && count(g.more);
++  if (!g || n === null || more === null || !Array.isArray(g.names)) return null;
++  if (g.names.length > AE_QUEUE_NAMES_PER_ROW || g.names.length > n) return null;
++  if (more !== n - g.names.length) return null;
++  const names: AeQueueName[] = [];
++  for (const item of g.names) {
++    const e = exact(item, ["id", "title"], withReasons ? ["reason"] : []);
++    const id = e && text(e.id, 64);
++    const title = e && text(e.title, CAPS.title);
++    if (!e || !id || !title || !isSessionPath(`/c/${id}`)) return null;
++    let reason: string | null = null;
++    if (withReasons) {
++      if (typeof e.reason !== "string" || !QUEUE_REASONS.has(e.reason)) return null;
++      reason = e.reason;
++    }
++    names.push({ id, title, reason });
++  }
++  return { group: { count: n, names, more }, body: g };
++}
++
++/**
++ * The queue card in a pop-up's `requestedSchema`, or null unless every rule holds: the version
++ * and kind; exactly the allowed keys; each group's count, listed names (at most three) and "more"
++ * agreeing; the total equal to the three counts; reasons only from the fixed words; one fixed
++ * start button per non-empty group (questions first) then the fixed Not now; and the schema's
++ * own enum listing exactly those values.
++ */
++export function aeQueueCardOf(
++  requestedSchema: Record<string, unknown> | null | undefined,
++): AeQueueCardData | null {
++  if (!requestedSchema || !(AE_CARD_KEY in requestedSchema)) return null;
++  const card = exact(requestedSchema[AE_CARD_KEY], [
++    "v",
++    "kind",
++    "total",
++    "questions",
++    "finished",
++    "there",
++    "starts",
++    "notnow",
++  ]);
++  if (!card || card.v !== 1 || card.kind !== "queue") return null;
++  const q = parseQueueGroup(card.questions, ["oldest"], false);
++  const f = parseQueueGroup(card.finished, ["merged"], false);
++  const t = parseQueueGroup(card.there, [], true);
++  const total = count(card.total);
++  if (!q || !f || !t || total === null) return null;
++  if (total !== q.group.count + f.group.count + t.group.count) return null;
++  if (q.group.count + f.group.count === 0) return null;
++  let oldest: string | null = null;
++  if ("oldest" in q.body) {
++    if (q.group.count === 0 || (oldest = text(q.body.oldest, CAPS.waited)) === null) return null;
++  }
++  const merged = count(f.body.merged);
++  if (merged === null || merged > f.group.count) return null;
++  const wanted: AeQueueCardData["starts"] = [];
++  if (q.group.count) {
++    wanted.push({
++      value: AE_QUEUE_START_QUESTIONS,
++      label: AE_QUEUE_START_QUESTIONS,
++      first: "questions",
++    });
++  }
++  if (f.group.count) {
++    wanted.push({
++      value: AE_QUEUE_START_FINISHED,
++      label: AE_QUEUE_START_FINISHED,
++      first: "finished",
++    });
++  }
++  if (!Array.isArray(card.starts) || card.starts.length !== wanted.length) return null;
++  for (const [i, raw] of card.starts.entries()) {
++    const s = exact(raw, ["value", "label", "first"]);
++    const w = wanted[i];
++    if (!s || s.value !== w.value || s.label !== w.label || s.first !== w.first) return null;
++  }
++  const nn = exact(card.notnow, ["value", "label"]);
++  if (!nn || nn.value !== AE_QUEUE_NOT_NOW || nn.label !== AE_QUEUE_NOT_NOW) return null;
++  const props = requestedSchema.properties;
++  const field = isObj(props) ? props[AE_CARD_FIELD] : null;
++  const offered = isObj(field) && field.type === "string" ? field.enum : null;
++  const expected = [...wanted.map((s) => s.value), AE_QUEUE_NOT_NOW];
++  if (!Array.isArray(offered) || offered.length !== expected.length) return null;
++  if (!expected.every((value, i) => offered[i] === value)) return null;
++  return {
++    total,
++    questions: { ...q.group, oldest },
++    finished: { ...f.group, merged },
++    there: t.group,
++    starts: wanted,
++    notNow: { value: AE_QUEUE_NOT_NOW, label: AE_QUEUE_NOT_NOW },
++  };
++}
++
++/** The answered queue card in one line. It never says anything started or was sent. */
++export function aeQueueAnsweredLine(
++  card: AeQueueCardData,
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null },
++): { text: string; kind: AeAnsweredKind } {
++  if (response.action === "decline" || response.action === "cancel")
++    return { text: "Dismissed", kind: "dismissed" };
++  if (response.action === "auto_resolved")
++    return response.reason === "unanswered"
++      ? { text: "Expired, not answered", kind: "expired" }
++      : { text: "Closed elsewhere", kind: "elsewhere" };
++  const picked = response.content?.[AE_CARD_FIELD];
++  if (picked === card.notNow.value) return { text: "Not now", kind: "dismissed" };
++  const start = card.starts.find((s) => s.value === picked);
++  return start
++    ? { text: `You picked "${start.label}"`, kind: "pick" }
++    : { text: "Closed elsewhere", kind: "elsewhere" };
++}
++
++/** The queue card to draw for this pop-up, under the same master chat rules as the other cards. */
++export function useAeQueueCard(
++  requestedSchema: Record<string, unknown> | null | undefined,
++  conversationId: string | null | undefined,
++  mirrored: boolean,
++): AeQueueCardData | null {
++  const masterId = useAeMasterChatIdIfCached();
++  if (mirrored || !conversationId || conversationId !== masterId) return null;
++  return aeQueueCardOf(requestedSchema);
++}
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+index 541022161ccccfbd4c83a243c277c3655f2246f7..acc37e419bf94a29fd5c18055503b72654519cc0 100644
+--- a/web/src/lib/aeMasterCardFixture.ts
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -166,3 +166,71 @@ export function askSchema(
+     },
+   };
+ }
++
++const QUEUE_ID = (n: number) => n.toString(16).padStart(32, "0");
++
++/** A tool-shaped queue pop-up schema (2026-11-30, patch 0478); `extra` is merged into the card. */
++export function queueSchema(
++  opts: {
++    questions?: number;
++    finished?: number;
++    there?: number;
++    titles?: string;
++    extra?: Obj;
++  } = {},
++): Record<string, unknown> {
++  const { questions = 4, finished = 2, there = 1, titles = "Session", extra = {} } = opts;
++  const names = (n: number, base: number, reasons: boolean) =>
++    Array.from({ length: Math.min(n, 3) }, (_, i) => ({
++      id: QUEUE_ID(base + i + 1),
++      title: `${titles} ${base + i + 1}`,
++      ...(reasons ? { reason: "an MCP form" } : {}),
++    }));
++  const starts = [
++    ...(questions
++      ? [
++          {
++            value: "Start with the questions",
++            label: "Start with the questions",
++            first: "questions",
++          },
++        ]
++      : []),
++    ...(finished
++      ? [
++          {
++            value: "Start with the finished ones",
++            label: "Start with the finished ones",
++            first: "finished",
++          },
++        ]
++      : []),
++  ];
++  const values = [...starts.map((s) => s.value), "Not now"];
++  return {
++    type: "object",
++    properties: { choice: { type: "string", title: "message", enum: values } },
++    required: ["choice"],
++    "x-ae-card": {
++      v: 1,
++      kind: "queue",
++      total: questions + finished + there,
++      questions: {
++        count: questions,
++        names: names(questions, 0, false),
++        more: Math.max(questions - 3, 0),
++        ...(questions ? { oldest: "2d 4h" } : {}),
++      },
++      finished: {
++        count: finished,
++        merged: Math.min(1, finished),
++        names: names(finished, 10, false),
++        more: Math.max(finished - 3, 0),
++      },
++      there: { count: there, names: names(there, 20, true), more: Math.max(there - 3, 0) },
++      starts,
++      notnow: { value: "Not now", label: "Not now" },
++      ...extra,
++    },
++  };
++}
+diff --git a/web/src/lib/aeQueueCard.test.ts b/web/src/lib/aeQueueCard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef741d6a755cd0eecf1edaff248cf5ef0a18b58b
+--- /dev/null
++++ b/web/src/lib/aeQueueCard.test.ts
+@@ -0,0 +1,122 @@
++import { describe, expect, it } from "vitest";
++import { aeQueueAnsweredLine, aeQueueCardOf } from "@/lib/aeMasterCard";
++import { queueSchema } from "@/lib/aeMasterCardFixture";
++
++type Card = Record<string, unknown> & {
++  questions: Record<string, unknown>;
++  finished: Record<string, unknown>;
++  there: Record<string, unknown>;
++  starts: Record<string, unknown>[];
++};
++type Schema = Record<string, unknown> & {
++  properties: { choice: { enum: string[] } };
++  "x-ae-card": Card;
++};
++
++describe("aeQueueCardOf", () => {
++  it("reads the full card, a card with one group empty, and counts the rest as more", () => {
++    const full = aeQueueCardOf(queueSchema())!;
++    expect(full.total).toBe(7);
++    expect(full.questions).toMatchObject({ count: 4, more: 1, oldest: "2d 4h" });
++    expect(full.starts.map((s) => s.first)).toEqual(["questions", "finished"]);
++    expect(full.there.names[0].reason).toBe("an MCP form");
++    const noFinished = aeQueueCardOf(queueSchema({ finished: 0 }))!;
++    expect(noFinished.starts.map((s) => s.first)).toEqual(["questions"]);
++    expect(aeQueueCardOf(queueSchema({ questions: 0 }))!.questions.oldest).toBeNull();
++  });
++
++  it("is null for nothing to start, a missing key and another kind", () => {
++    expect(aeQueueCardOf(queueSchema({ questions: 0, finished: 0 }))).toBeNull();
++    expect(aeQueueCardOf({ type: "object" })).toBeNull();
++    expect(aeQueueCardOf(null)).toBeNull();
++    expect(aeQueueCardOf(queueSchema({ extra: { kind: "ask" } }))).toBeNull();
++  });
++
++  const refusals: [string, (schema: Schema) => void][] = [
++    ["a ref chip", (s) => void (s["x-ae-card"].ref = "7Q2K")],
++    ["a ticket", (s) => void (s["x-ae-card"].ticket = "t")],
++    ["a Reject", (s) => void (s["x-ae-card"].reject = { value: "Reject", label: "Reject" })],
++    ["another version", (s) => void (s["x-ae-card"].v = 2)],
++    ["a total that is not the sum", (s) => void (s["x-ae-card"].total = 99)],
++    ["a negative count", (s) => void (s["x-ae-card"].questions.count = -1)],
++    ["more that does not add up", (s) => void (s["x-ae-card"].questions.more = 0)],
++    [
++      "four names in a row",
++      (s) => {
++        const q = s["x-ae-card"].questions;
++        q.names = [...(q.names as unknown[]), (q.names as unknown[])[0]];
++        q.more = 0;
++      },
++    ],
++    [
++      "a name with an unlinkable id",
++      (s) => void ((s["x-ae-card"].questions.names as Record<string, unknown>[])[0].id = "../x"),
++    ],
++    [
++      "a name that is too long",
++      (s) =>
++        void ((s["x-ae-card"].questions.names as Record<string, unknown>[])[0].title = "t".repeat(
++          81,
++        )),
++    ],
++    [
++      "a reason in the questions group",
++      (s) =>
++        void ((s["x-ae-card"].questions.names as Record<string, unknown>[])[0].reason =
++          "an open gate"),
++    ],
++    [
++      "a reason in words of its own",
++      (s) =>
++        void ((s["x-ae-card"].there.names as Record<string, unknown>[])[0].reason = "click here"),
++    ],
++    [
++      "a reason code in place of words",
++      (s) =>
++        void ((s["x-ae-card"].there.names as Record<string, unknown>[])[0].reason = "mcp_form"),
++    ],
++    ["merged above the count", (s) => void (s["x-ae-card"].finished.merged = 9)],
++    ["a long oldest", (s) => void (s["x-ae-card"].questions.oldest = "o".repeat(41))],
++    [
++      "an oldest with no questions",
++      (s) => void ((s["x-ae-card"].questions.count = 0), (s["x-ae-card"].total = 3)),
++    ],
++    ["a start with other words", (s) => void (s["x-ae-card"].starts[0].label = "Do it")],
++    ["a start in the wrong order", (s) => void s["x-ae-card"].starts.reverse()],
++    ["a missing start", (s) => void s["x-ae-card"].starts.pop()],
++    [
++      "a Not now with other words",
++      (s) => void (s["x-ae-card"].notnow = { value: "Not now", label: "Later" }),
++    ],
++    ["an enum that differs", (s) => void (s.properties.choice.enum[0] = "Other")],
++    ["an enum with an extra value", (s) => void s.properties.choice.enum.push("Reject")],
++  ];
++  it.each(refusals)("refuses %s", (_name, mutate) => {
++    const schema = queueSchema() as Schema;
++    mutate(schema);
++    expect(aeQueueCardOf(schema)).toBeNull();
++  });
++});
++
++describe("aeQueueAnsweredLine", () => {
++  const card = aeQueueCardOf(queueSchema())!;
++  it("names the pick and never says anything started or was sent", () => {
++    const pick = aeQueueAnsweredLine(card, {
++      action: "accept",
++      content: { choice: "Start with the questions" },
++    });
++    expect(pick).toEqual({ text: 'You picked "Start with the questions"', kind: "pick" });
++    for (const response of [
++      { action: "accept", content: { choice: "Not now" } },
++      { action: "accept", content: { choice: "nope" } },
++      { action: "decline" },
++      { action: "auto_resolved", reason: "unanswered" },
++      { action: "auto_resolved" },
++    ]) {
++      expect(aeQueueAnsweredLine(card, response).text).not.toMatch(/sent|started|delivered/i);
++    }
++    expect(
++      aeQueueAnsweredLine(card, { action: "accept", content: { choice: "Not now" } }).text,
++    ).toBe("Not now");
++  });
++});
+diff --git a/web/src/lib/aeRoles.ts b/web/src/lib/aeRoles.ts
+index 7e0d72826b3e9fd5d781374906deba3ae693e3af..59f0cf6b5127a2e69bc04b36bcfa84fa3190c5a8 100644
+--- a/web/src/lib/aeRoles.ts
++++ b/web/src/lib/aeRoles.ts
+@@ -212,6 +212,8 @@ export interface AeRolesDoc {
+   master_brief_at?: string;
+   /** Urgent notes in the master chat; absent reads as on. */
+   master_alerts?: boolean;
++  /** Cards one go_through call shows: 1 is one per call; absent reads as all of them. */
++  master_cards_per_call?: 1 | null;
+   /** The user's own reviewer personas (the built-in ones come in `builtin_personas`); absent keeps them. */
+   personas?: AePersona[];
+ }
+@@ -362,6 +364,7 @@ export function aeParseRolesState(value: unknown): AeRolesState | null {
+     lead_handoff_tokens,
+     master_brief_at,
+     master_alerts,
++    master_cards_per_call,
+     personas,
+     builtin_personas,
+   } = value;
+@@ -390,6 +393,7 @@ export function aeParseRolesState(value: unknown): AeRolesState | null {
+       : {}),
+     ...(typeof master_brief_at === "string" ? { master_brief_at } : {}),
+     ...(typeof master_alerts === "boolean" ? { master_alerts } : {}),
++    ...(master_cards_per_call === 1 ? { master_cards_per_call: 1 as const } : {}),
+   };
+ }
+ 
+@@ -409,6 +413,9 @@ export function aeRolesDoc(state: AeRolesDoc): AeRolesDoc {
+       : {}),
+     ...(state.master_brief_at !== undefined ? { master_brief_at: state.master_brief_at } : {}),
+     ...(state.master_alerts !== undefined ? { master_alerts: state.master_alerts } : {}),
++    ...(state.master_cards_per_call !== undefined
++      ? { master_cards_per_call: state.master_cards_per_call }
++      : {}),
+     ...(state.personas ? { personas: state.personas } : {}),
+   };
+ }
+diff --git a/web/src/lib/aeSettingHints.ts b/web/src/lib/aeSettingHints.ts
+index cbfc04bfd2c3b149ac3e5fd8cd0a6a72fdb8d281..7ba874e73a24d9734972a4eaa668a1bdf74bb0bb 100644
+--- a/web/src/lib/aeSettingHints.ts
++++ b/web/src/lib/aeSettingHints.ts
+@@ -240,6 +240,11 @@ export const AE_SETTING_HINTS = {
+     hint: "The master chat writes when a session failed and stayed stopped 10 minutes, or a deploy will restart working sessions. Default: on.",
+     source: "tooltip",
+   },
++  "master.cards_per_call": {
++    label: "Card by card",
++    hint: "On: the master chat's walk shows one card per tool call, so a long walk never times out. Off: all cards in one call. Default: off.",
++    source: "tooltip",
++  },
+   "chat.suggestion_keys": {
+     label: "Suggestion keys",
+     hint: "Next and Previous step through the composer's suggestions when it offers several. Defaults Alt+] and Alt+[. Change records a new combo.",
+diff --git a/web/src/pages/settings/AeMasterChatSettings.test.tsx b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+index 250f161eea5abe69242596f1992426fd01619abe..1bfd188afec4c0eb6e9f559f163195c66cc603bb 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.test.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+@@ -85,6 +85,7 @@ describe("AeMasterChatSettings", () => {
+     for (const [testId, id] of [
+       ["ae-master-brief", "master.brief"],
+       ["ae-master-alerts", "master.alerts"],
++      ["ae-master-cards", "master.cards_per_call"],
+     ] as const) {
+       const { label, hint } = AE_SETTING_HINTS[id];
+       expect(hint.trim()).not.toBe("");
+@@ -196,6 +197,27 @@ describe("AeMasterChatSettings", () => {
+     expect(puts()[1]).toMatchObject({ master_alerts: true });
+   });
+ 
++  it("saves one card at a time as master_cards_per_call 1, and off as null", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    await ready();
++    const toggle = screen.getByTestId("ae-master-cards-toggle");
++    expect(toggle).not.toBeChecked();
++    fireEvent.click(toggle);
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0]).toMatchObject({ master_cards_per_call: 1 });
++    cleanup();
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_cards_per_call: 1 }),
++    );
++    mount();
++    await ready();
++    expect(screen.getByTestId("ae-master-cards-toggle")).toBeChecked();
++    fireEvent.click(screen.getByTestId("ae-master-cards-toggle"));
++    await waitFor(() => expect(puts()).toHaveLength(2));
++    expect(puts()[1]).toMatchObject({ master_cards_per_call: null });
++  });
++
+   it("disables both controls while a save is in flight", async () => {
+     let release: (value: Response) => void = () => {};
+     vi.mocked(authenticatedFetch).mockImplementation((_p, init) =>
+diff --git a/web/src/pages/settings/AeMasterChatSettings.tsx b/web/src/pages/settings/AeMasterChatSettings.tsx
+index 5cb98edf0822e3c15c838b289103bc28d1968d7e..6b0246cf107d7548357e1523544f29acab6a2f9f 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.tsx
+@@ -4,7 +4,7 @@
+ // through the hash `#master-chat`: the card scrolls into view and the time select takes focus.
+ 
+ import { QueryClientContext } from "@tanstack/react-query";
+-import { BellIcon, ClockIcon } from "lucide-react";
++import { BellIcon, ClockIcon, Layers2Icon } from "lucide-react";
+ import { useContext, useEffect, useId, useRef, useState } from "react";
+ import { AeHint } from "@/components/AeHint";
+ import { SettingsGroup } from "@/components/SettingsGroup";
+@@ -37,7 +37,11 @@ function useMasterSave() {
+   const save = useAeRolesSave();
+   const [saving, setSaving] = useState(false);
+   const state = roles.data;
+-  const write = async (patch: { master_brief_at?: string; master_alerts?: boolean }) => {
++  const write = async (patch: {
++    master_brief_at?: string;
++    master_alerts?: boolean;
++    master_cards_per_call?: 1 | null;
++  }) => {
+     if (!state || saving) return;
+     setSaving(true);
+     try {
+@@ -58,6 +62,7 @@ function Card() {
+   const { state, saving, write } = useMasterSave();
+   const briefLabel = useId();
+   const alertsLabel = useId();
++  const cardsLabel = useId();
+   const trigger = useRef<HTMLButtonElement>(null);
+   const card = useRef<HTMLDivElement>(null);
+   const loaded = !!state;
+@@ -76,7 +81,7 @@ function Card() {
+     // Two columns only when the card itself is wide enough for both cells on one line: from a
+     // 768 px window up the settings sit beside the sidebar, so the viewport width says little.
+     <div ref={card} id="master-chat" className="@container" data-testid="ae-master-chat">
+-      <div className="grid grid-cols-1 divide-y divide-border @min-[640px]:grid-cols-2 @min-[640px]:divide-x @min-[640px]:divide-y-0">
++      <div className="grid grid-cols-1 divide-y divide-border @min-[640px]:grid-cols-3 @min-[640px]:divide-x @min-[640px]:divide-y-0">
+         <div className={CELL} data-testid="ae-master-brief">
+           <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+           <span id={briefLabel} className="text-ui font-medium">
+@@ -133,6 +138,23 @@ function Card() {
+             componentId="settings.general.master_alerts"
+           />
+         </div>
++        <div className={CELL} data-testid="ae-master-cards">
++          <Layers2Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++          <span id={cardsLabel} className="text-ui font-medium">
++            {AE_SETTING_HINTS["master.cards_per_call"].label}
++          </span>
++          <AeHint id="master.cards_per_call" />
++          <span className="flex-1" />
++          <Switch
++            aria-labelledby={cardsLabel}
++            checked={state?.master_cards_per_call === 1}
++            disabled={!loaded || saving}
++            onCheckedChange={(next) => void write({ master_cards_per_call: next ? 1 : null })}
++            data-testid="ae-master-cards-toggle"
++            className="shrink-0"
++            componentId="settings.general.master_cards_per_call"
++          />
++        </div>
+       </div>
+     </div>
+   );

@@ -60,10 +60,10 @@ async function mount(list: AttentionOverview) {
 }
 
 const open = async (node: HTMLElement, id: string) => {
-  q(node, `[data-id="${CSS.escape(id)}"] .nt-toggle`)!.click();
+  q(node, `.nt-rows [data-id="${CSS.escape(id)}"] .nt-toggle`)!.click();
   await flush();
   await flush();
-  return q(node, `[data-id="${CSS.escape(id)}"]`)!;
+  return q(node, `.nt-rows [data-id="${CSS.escape(id)}"]`)!;
 };
 
 beforeEach(() => {
@@ -151,7 +151,11 @@ describe("the toolbar", () => {
     expect(menu.hidden).toBe(false);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     const items = all(menu, '[role="menuitem"]');
-    expect(items.map((b) => b.textContent)).toEqual(["Tomorrow", "Monday", "In a week"]);
+    // The snooze list (2026-12-15): which rows show depends on the clock, Tomorrow AM and Pick a date always do.
+    const labels = items.map((b) => b.querySelector(".snz-l")!.textContent);
+    expect(labels).toContain("Tomorrow AM");
+    expect(labels).toContain("Next Monday");
+    expect(labels.at(-1)).toBe("Pick a date...");
     expect(document.activeElement).toBe(items[0]);
     items[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(items[1]);
@@ -220,7 +224,7 @@ describe("the phone's sheet", () => {
   it("keeps its single column: evidence and facts, the pinned actions, Assign and Snooze boxes, then the history", async () => {
     window.matchMedia = vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })) as unknown as typeof window.matchMedia;
     const { node } = await mount(overview([GIT()], ME));
-    q(node, '[data-id="git:pr-ready:contoso/web#8"] .nt-toggle')!.click();
+    q(node, '.nt-rows [data-id="git:pr-ready:contoso/web#8"] .nt-toggle')!.click();
     await flush();
     await flush();
     const sheet = q(document.body, ".nt-sheet")!;

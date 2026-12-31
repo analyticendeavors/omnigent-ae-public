@@ -2,7 +2,9 @@
 
 The Dashboard and the Admin Center, as an OmniGent V1 browser extension
 (`upstream/docs/extending/extensions.md`). Extension id
-`analyticendeavors.parking-lot`; the Dashboard at
+`analyticendeavors.parking-lot`. The id is kept as is because renaming it would break saved
+`/extensions/...` URLs and per-user extension storage in released builds. The id is also
+hardcoded outside `plugin.py` (the web bundle, patches and CI), so a rename is a project-wide change. The Dashboard is at
 `/extensions/analyticendeavors.parking-lot/lot` (the Parking Lot page from Phase 3,
 2026-09-23, the Dashboard since 2026-09-24), also served at
 `/extensions/analyticendeavors.parking-lot/your-move` so bookmarks from the old Your
@@ -39,7 +41,7 @@ Blocked sections list them again.
 |---|---|---|
 | Header | `GET /v1/ae/capacity` for the slots; the pull requests, Your move and the lot as loaded below; `GET /v1/ae/release`; `GET /v1/ae/limits` | Flow or Brief (remembered); a slot block opens its session; a row or a link opens its section |
 | Your move | `GET /v1/ae/your-move`: open gates, approvals outstanding, lot items due today or overdue, pull requests without a card below (blocked and review have their own sections) | a gate: Do it now, Write a note, Save for later, Drop it in place (they post A, B, C, close; labelled A, B, C, Close until 2026-09-27, when the owner asked for labels that say what each does), then Open; an approval: Open; due: Resume; a pull request: Merge, the same button and confirm as Open PRs (2026-09-24, below), and Open on GitHub and a small Copy (Copy link alone until 2026-09-27) |
-| Open PRs | `GET /v1/ae/prs`: every open pull request a session tracks (upstream's per-session tracking), as a card with CI counts, mergeability, review state and the sessions it came from (2026-09-24) | Merge (off with the server's reason; asks once on one row: the method toggle when the repo allows both, Confirm merge, Cancel (2026-09-26); afterwards Mark session done with a "frees a slot" hint, which sets the session to review, only when that merge was the session's last open pull request, else a muted "N more open pull requests in this session." line (2026-09-25, `web/src/reviewOffer.ts`; labelled Set session to review until 2026-09-26)); Open on GitHub and a small Copy (Copy link alone until 2026-09-27) |
+| Open PRs | `GET /v1/ae/prs`: every open pull request a session tracks (upstream's per-session tracking), as a card with CI counts, mergeability, review state and the sessions it came from (2026-09-24) | Merge (off with the server's reason; asks once on one row: the method toggle when the repo allows both, Confirm merge, Cancel (2026-09-26); afterwards Mark session done with a "frees a slot, asks to clean up" hint, which calls `POST /v1/ae/sessions/{id}/done` to set the session to review and ask it whether to clean up (2026-11-30; a plain labels PATCH until then), only when that merge was the session's last open pull request, else a muted "N more open pull requests in this session." line (2026-09-25, `web/src/reviewOffer.ts`; labelled Set session to review until 2026-09-26)); Open on GitHub and a small Copy (Copy link alone until 2026-09-27) |
 | Working n/3 | `ae.status=working` (the slots); chips for "gate open" and "n unfiled" | Open; Park (opens the park form with the session chosen, so a park leaves a note); Review; Blocked |
 | Blocked | working with an approval outstanding, or `ae.status=blocked`; holds no slot | Open, Working |
 | Parking Lot | `GET /v1/ae/lot?status=open`; `GET /v1/ae/lot/tags?icons=true` for tag colours and icons; a parked session with `ae.task` shows on its task's card | Search and Filters (below); a tag chip filters by its tag; Resume: `POST /v1/ae/lot/{id}/session` starts a session with the task's block as its first message and opens it; the Park form posts the worker's fields to `POST /v1/ae/lot/park` |
@@ -54,7 +56,7 @@ note, Unsorted, Reference. Under 720 px it is one list in that order.
 ## Session Dashboard header (2026-10-17)
 
 The page is the Session Dashboard since 2026-10-17 (the Dashboard before; both page
-titles and patch 0070's sidebar row). Its header (`web/src/header.ts`) reads out the
+titles and patch 0073's sidebar row). Its header (`web/src/header.ts`) reads out the
 state in one of two views, picked with the Flow and Brief toggle at its right and
 remembered per user in `storage.user` (key `header.view`):
 
@@ -155,7 +157,7 @@ first pass's buttons were oversized for what they do.
 - **Links.** One icon button opens a small menu (a menu button with arrow keys,
   Escape and Tab): Open in Azure (`https://portal.azure.com/#resource{capacityId}/overview`)
   and Open in Fabric (Fabric's capacity settings page). Hidden without `capacityId`.
-  The host admits exactly these two shapes (patch 0064). When a popup is blocked
+  The host admits exactly these two shapes (patch 0066). When a popup is blocked
   the card shows the URL to copy, with a Copy button.
 - **Keep awake.** A clock button when Active and the server holds the suspend key
   (`can_keep_awake`): 2, 4 or 8 hours, each saying until when that keeps it up and
@@ -196,7 +198,8 @@ card draws one row per row returned, never a fixed count.
   `pointer: coarse`). The subscription's name joins the meta line.
 - **Resize asks once.** Picking a size only opens the confirm step, which names both
   sizes and both prices an hour: "Resize teamlab from F4 ($0.72/h) to F8
-  ($1.44/h)? Billing changes at once." The new price is the current one per capacity
+  ($1.44/h)? Billing changes at once." (a machine that is off says "The new price counts
+  from its next start." instead). The new price is the current one per capacity
   unit times the new size's units. Only its Resize button sends `POST
   /v1/ae/fabric/{name}/scale` with `{"sku": "F8"}`; Cancel puts the picker back.
   The answer is the full row (usually Updating, a busy state, so the picker steps
@@ -223,12 +226,18 @@ PM, set by the owner" and the time left, or "Deploys run automatically. A hold p
 them for up to 3 hours and ends on its own."
 
 Hold 1 h, 2 h and 3 h (`POST /v1/ae/deploy/hold` with `{"hours": N}`) set a hold
-that many hours from now, replacing any current one. Resume
+that many hours from now. A Hold only extends the current hold; a shorter one is
+refused, so its button is off until the time left falls to it, or press Resume first. Resume
 (`POST /v1/ae/deploy/resume`) shows only while a hold is on. Neither asks first:
 a hold is harmless and ends on its own. Resume is a POST because the extension
 SDK sends only GET, POST and PATCH. The section re-reads every 60 s, on focus, and
 1 s after a hold runs out. A read that began before an action is dropped, so an
 old hold never comes back after Resume.
+
+Since 2026-12-22 the card is a line (`web/src/deployLine.ts`, `deployLine.css`): the
+running release, a gate while a hold is on, the next release, and the words above in
+short sentences under it. `lineState` holds every word and is pure; the reads and
+actions did not change.
 
 How the box obeys the hold is in `deploy/README.md`, "The deploy hold".
 
@@ -264,7 +273,7 @@ health (host, then secrets). They sit in fixed column stacks, and the last card 
 column stretches. At 1040 px and wider there are three columns: Deploys over credit,
 then Compute, then Box health. From 520 px there are two: Deploys over Compute, and
 credit over Box health. Below 520 px there is one column (the pills stay, two by two), and each card
-folds to its header line. Deploys starts open; the other cards start folded unless
+folds to its header line. Deploys never folds (since 2026-12-22); the other cards start folded unless
 they need attention, and each card remembers its fold in `sections.open` under an
 `admin-` id.
 
@@ -298,9 +307,8 @@ mid-word.
 
 ### Databricks (2026-10-19)
 
-Why: the Admin Center roadmap's Databricks compute and spend strip, built on the
-Databricks on AWS account "Analytic Endeavors (MVP)", whose prepaid credit is a hard cap
-(no payment method on file). Serverless only, because classic clusters on AWS also
+Why: the Admin Center roadmap's Databricks compute and spend strip, built on a
+Databricks account with a prepaid credit cap. Serverless only, because classic clusters on AWS also
 bill EC2.
 
 A second `section.admin-section` under Fabric capacity, built by `web/src/databricks.ts`

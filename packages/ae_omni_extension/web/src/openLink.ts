@@ -43,7 +43,9 @@ export const COPY_LABEL = "Copy link";
 function showLink(card: HTMLElement, lead: string, url: string, sink?: MessageSink): void {
   if (!sink) card.querySelector(".flash")?.remove();
   const line = notice(`${lead} Tap and hold to copy: `, "info");
-  line.classList.add("flash");
+  // link-shown keeps the line at the window's foot while its card runs on below it (style.css): the pressed link
+  // may sit a screen above the card's end.
+  line.classList.add("flash", "link-shown");
   line.appendChild(el("code", { class: "link-copy" }, url));
   if (sink) sink(line);
   else card.appendChild(line);
@@ -62,20 +64,36 @@ function say(card: HTMLElement, text: string): void {
  */
 export type MessageSink = (line: HTMLElement | null) => void;
 
-/** Ask the host to open *url*; a refusal puts the URL in *card*'s status line (or in *sink*). */
+/** Ask the host to open *url*; a refusal puts the URL in *card*'s status line (or in *sink*), naming *place*. */
 export async function openOrShow(
   context: ExtensionContext,
   url: string,
   card: HTMLElement,
   sink?: MessageSink,
+  place = "GitHub",
 ) {
   if (sink) sink(null);
   else card.querySelector(".flash")?.remove();
   try {
     await context.navigation.openExternal(url);
   } catch (error) {
-    showLink(card, `Could not open GitHub from here (${describeError(error)}).`, url, sink);
+    showLink(card, `Could not open ${place} from here (${describeError(error)}).`, url, sink);
   }
+}
+
+/**
+ * The page's frame has no allow-popups, so a plain `target="_blank"` link does nothing when pressed. This sends
+ * every such press under *root* that no handler of its own took to the host; a refusal shows the address in the
+ * link's card, under the place its `data-place` names.
+ */
+export function openPlainLinks(context: ExtensionContext, root: HTMLElement): void {
+  root.addEventListener("click", (event) => {
+    const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>('a[target="_blank"]');
+    if (!link || event.defaultPrevented) return;
+    event.preventDefault();
+    const card = link.closest<HTMLElement>(".admin-card") ?? link.parentElement ?? root;
+    void openOrShow(context, link.href, card, undefined, link.dataset.place);
+  });
 }
 
 /** Open on GitHub for *url*; a refusal puts the URL in *card*'s status line. */

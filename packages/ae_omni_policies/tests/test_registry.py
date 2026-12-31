@@ -36,6 +36,8 @@ def test_upstream_scan_picks_up_the_module() -> None:
         rabbit = get_entry("ae_omni_policies.rabbit_hole.rabbit_hole")
         assert rabbit is not None and rabbit.kind == "factory"
         assert set(rabbit.params_schema["properties"]) == {"hours", "turns"}
+        popup = get_entry("ae_omni_policies.popup_reading.popup_needs_reading")
+        assert popup is not None and popup.kind == "factory"
         fallback = get_entry("ae_omni_policies.observer.observe")
         assert fallback is not None and fallback.kind == "callable"
     finally:

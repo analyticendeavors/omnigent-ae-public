@@ -81,6 +81,10 @@ OPTIONAL: dict[str, str] = {
     "AE_DECISION_API_KEY": "Decision-1 preset advisor",
     "AE_DECISION_ENDPOINT": "Decision-1 preset advisor",
     "AE_SPEECH_KEY": "Natural voices in Speak replies",
+    "AE_GUEST_GIST_TOKEN": "Livestreams card",
+    "AE_GUEST_GIST_ID": "Livestreams card",
+    "AE_COMMUNITY_POST_TOKEN": "Separate token for Draft reply posts",
+    "AE_ACCESS_BROKER_KEY": "Access requests",
 }
 
 

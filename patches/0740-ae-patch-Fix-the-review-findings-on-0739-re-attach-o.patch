@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:26:45 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0739: re-attach only
+ while this chat still owns the pane
+
+Ownership (relay alive, chat on screen, agent tab selected, attach state, budget left) is re-read before each detach and attach call, so a chat or tab switch during an await never attaches the wrong view. A rejected or ok:false attach is tried once more while ownership holds and reported as reattach=failed. One 20 s budget covers the whole screenshot call and its deadlineAt is passed to the shell. Attach events are tracked from the relay hook's mount.
+---
+ web/src/hooks/useBrowserAgentRelay.test.tsx |  39 +++++-
+ web/src/hooks/useBrowserAgentRelay.ts       |   7 +-
+ web/src/lib/aeBrowserRevealAgentTab.test.ts | 142 ++++++++++++++++++++
+ web/src/lib/aeBrowserRevealAgentTab.ts      | 111 ++++++++++-----
+ 4 files changed, 260 insertions(+), 39 deletions(-)
+
+diff --git a/web/src/hooks/useBrowserAgentRelay.test.tsx b/web/src/hooks/useBrowserAgentRelay.test.tsx
+index 51700de3e5a247d3839e541c598d540743444c4a..189c86014437d52a92c4d6493672c33d4de42bf5 100644
+--- a/web/src/hooks/useBrowserAgentRelay.test.tsx
++++ b/web/src/hooks/useBrowserAgentRelay.test.tsx
+@@ -26,7 +26,7 @@ import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+ import type { BrowserActionRequestEvent } from "@/lib/events";
+ import { SNAPSHOT_JS, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+ import { AE_DESKTOP_WALK_NOTE } from "@/lib/aeBrowserTypedAction";
+-import { AE_AGENT_TAB_HIDDEN_HINT } from "@/lib/aeBrowserRevealAgentTab";
++import { AE_AGENT_TAB_HIDDEN_HINT, aeResetBrowserHostActive } from "@/lib/aeBrowserRevealAgentTab";
+ import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+ const CONV = "conv_relay";
+@@ -119,6 +119,7 @@ function postedResult(): Record<string, unknown> {
+ }
+ 
+ beforeEach(() => {
++  aeResetBrowserHostActive();
+   writeArcaHostId(null);
+   authenticatedFetch.mockReset();
+   getSessionSlim.mockReset().mockImplementation(async (id: string) => ({
+@@ -253,7 +254,9 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
+         data_url: "data:image/png;base64,AAA",
+       }),
+     );
+-    expect(bridge.browserScreenshot).toHaveBeenCalledWith("conv_background_A");
++    expect(bridge.browserScreenshot).toHaveBeenCalledWith("conv_background_A", {
++      deadlineAt: expect.any(Number),
++    });
+     expect(authenticatedFetch.mock.calls[0][0]).toContain(
+       "/v1/sessions/conv_background_A/browser/action_claim/",
+     );
+@@ -801,6 +804,34 @@ describe("useBrowserAgentRelay — action dispatch", () => {
+     expect(result.error).toMatch(/\[diag attempts=3 /);
+   });
+ 
++  it("AE: the relay sees an attach event fired before its first action", async () => {
++    let fire: ((p: { conversationId: string | null }) => void) | undefined;
++    const setActive = vi.fn().mockResolvedValue({ ok: true });
++    installBridge({
++      browserScreenshot: vi.fn().mockResolvedValue({ ok: true, dataUrl: "data:image/png;base64," }),
++      onBrowserHostActiveChanged: vi.fn((cb) => {
++        fire = cb;
++        return () => {};
++      }),
++      browserSetActive: setActive,
++    });
++    renderRelay(CONV, new QueryClient());
++    fire?.({ conversationId: CONV });
++    emitBrowserActionRequest(actionEvent("screenshot"), CONV);
++    await vi.waitFor(
++      () => {
++        expect(
++          authenticatedFetch.mock.calls.some((c) =>
++            String(c[0]).includes("/browser/action_result/"),
++          ),
++        ).toBe(true);
++      },
++      { timeout: 5000 },
++    );
++    expect(setActive.mock.calls).toEqual([[null], [CONV]]);
++    expect((postedResult().result as { error: string }).error).toContain("attached=same");
++  });
++
+   it("AE: screenshot selects the agent tab first when the pane shows another tab", async () => {
+     writeSessionWorkspaceState(CONV, {
+       openBrowsers: ["agent-browser", "t2"],
+@@ -808,7 +839,9 @@ describe("useBrowserAgentRelay — action dispatch", () => {
+     });
+     const bridge = installBridge();
+     await runAction(actionEvent("screenshot"));
+-    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV);
++    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
++      deadlineAt: expect.any(Number),
++    });
+     expect(postedResult().result).toEqual({ ok: true, data_url: "data:image/png;base64,AAA" });
+     writeSessionWorkspaceState(CONV, { openBrowsers: [], selectedBrowserId: null });
+   });
+diff --git a/web/src/hooks/useBrowserAgentRelay.ts b/web/src/hooks/useBrowserAgentRelay.ts
+index 25f8a6d37467460f1ac6d80f80d0ece6da1a35e1..c232e7f9b0faa995e5e7137bbc0b9a3a9471cead 100644
+--- a/web/src/hooks/useBrowserAgentRelay.ts
++++ b/web/src/hooks/useBrowserAgentRelay.ts
+@@ -52,6 +52,7 @@ interface BrowserDesktopBridge extends AeTypedBrowserBridge, AeDiagBridge {
+   ) => Promise<{ ok: boolean; created?: boolean; error?: string }>;
+   browserScreenshot?: (
+     conversationId: string,
++    opts?: { deadlineAt?: number },
+   ) => Promise<{ ok: boolean; dataUrl?: string; error?: string }>;
+   browserExecute?: (
+     conversationId: string,
+@@ -319,7 +320,7 @@ async function dispatch(
+         // AE: show the agent tab first and turn a rejected capture into a clear error.
+         const shoot = desktop.browserScreenshot;
+         const r = await aeCaptureAgentTab(
+-          () => shoot(conversationId),
++          (opts) => shoot(conversationId, opts),
+           conversationId,
+           view,
+           AGENT_BROWSER_TAB_ID,
+@@ -453,6 +454,10 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
+       aliveRef.current = false;
+     };
+   }, []);
++  useEffect(() => {
++    // AE: see attach events from the pane's first mount (the shell does not replay them).
++    if (supportsBrowser()) aeTrackBrowserHostActive(getBrowserDesktop());
++  }, []);
+   useEffect(() => {
+     if (!relayEnabled) return;
+     if (!supportsBrowser()) return;
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+index 4e6bdf7cfa3b777d4cc39e4d2f7703004bee8cee..331b180688a2d1b80a34e7c5770ddae52c1cb9fd 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.test.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -1,6 +1,7 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+   AE_AGENT_TAB_HIDDEN_HINT,
++  AE_CAPTURE_BUDGET_MS,
+   AE_FRAME_WAIT_MS,
+   aeCaptureAgentTab,
+   aeResetBrowserHostActive,
+@@ -264,4 +265,145 @@ describe("aeCaptureAgentTab", () => {
+       expect(r).toEqual({ ok: false, error: "browser relay context changed" });
+     });
+   });
++
++  describe("re-attach ownership and budget", () => {
++    let fire: ((p: { conversationId: string | null }) => void) | undefined;
++    const attachedTo = (id: string | null) => {
++      aeTrackBrowserHostActive({
++        onBrowserHostActiveChanged: (cb) => {
++          fire = cb;
++          return () => {};
++        },
++      });
++      fire?.({ conversationId: id });
++    };
++    const run = (
++      bridge: Parameters<typeof aeCaptureAgentTab>[4],
++      v: ReturnType<typeof viewing> = viewing(),
++      capture = vi.fn().mockResolvedValue(blank),
++    ) => aeCaptureAgentTab(capture, "c1", v, AGENT, bridge);
++
++    it("does not attach when the user switched chats during the detach", async () => {
++      attachedTo("c1");
++      let mounted = "c1";
++      const setActive = vi.fn(async (id: string | null) => {
++        if (id === null) {
++          mounted = "c2";
++          fire?.({ conversationId: null });
++        }
++        return { ok: true };
++      });
++      const r = await run(
++        { browserSetActive: setActive },
++        { mounted: () => mounted, alive: () => true },
++      );
++      expect(setActive.mock.calls).toEqual([[null]]);
++      expect(r.error).toContain("reattach=skipped");
++    });
++
++    it("skips recovery when the pane switched tabs during the hasView await", async () => {
++      attachedTo("c1");
++      const setActive = vi.fn();
++      const r = await run({
++        browserSetActive: setActive,
++        browserHasView: vi.fn(async () => {
++          writeSessionWorkspaceState("c1", {
++            openBrowsers: [AGENT, "t2"],
++            selectedBrowserId: "t2",
++          });
++          return { exists: true };
++        }),
++      });
++      expect(setActive).not.toHaveBeenCalled();
++      expect(r.error).toContain("reattach=skipped");
++    });
++
++    it("does not attach after the relay unmounted mid-recovery", async () => {
++      attachedTo("c1");
++      let alive = true;
++      const setActive = vi.fn(async () => {
++        alive = false;
++        return { ok: true };
++      });
++      await run(
++        { browserSetActive: setActive },
++        viewing("c1", () => alive),
++      );
++      expect(setActive.mock.calls).toEqual([[null]]);
++    });
++
++    it("tries the attach once more after a reject, and succeeds", async () => {
++      attachedTo("c1");
++      const setActive = vi
++        .fn()
++        .mockResolvedValueOnce({ ok: true })
++        .mockRejectedValueOnce(new Error("x"))
++        .mockResolvedValue({ ok: true });
++      const capture = vi.fn().mockResolvedValue(blank);
++      capture
++        .mockResolvedValueOnce(blank)
++        .mockResolvedValueOnce(blank)
++        .mockResolvedValueOnce(blank);
++      capture.mockResolvedValueOnce(ok);
++      const r = await run({ browserSetActive: setActive }, viewing(), capture);
++      expect(setActive.mock.calls).toEqual([[null], ["c1"], ["c1"]]);
++      expect(r).toEqual(ok);
++    });
++
++    it("reports reattach=failed after ok:false twice", async () => {
++      attachedTo("c1");
++      const setActive = vi
++        .fn()
++        .mockResolvedValueOnce({ ok: true })
++        .mockResolvedValue({ ok: false });
++      const r = await run({ browserSetActive: setActive });
++      expect(setActive.mock.calls).toEqual([[null], ["c1"], ["c1"]]);
++      expect(r.error).toContain("reattach=failed]");
++    });
++
++    it("does not continue after a failed detach", async () => {
++      attachedTo("c1");
++      const setActive = vi.fn().mockResolvedValue({ ok: false });
++      const r = await run({ browserSetActive: setActive });
++      expect(setActive.mock.calls).toEqual([[null]]);
++      expect(r.error).toContain("reattach=failed]");
++    });
++
++    it("skips the second attach when ownership is lost after the first fails", async () => {
++      attachedTo("c1");
++      let mounted = "c1";
++      const setActive = vi
++        .fn()
++        .mockResolvedValueOnce({ ok: true })
++        .mockImplementationOnce(async () => {
++          mounted = "c2";
++          return { ok: false };
++        });
++      const r = await run(
++        { browserSetActive: setActive },
++        { mounted: () => mounted, alive: () => true },
++      );
++      expect(setActive.mock.calls).toEqual([[null], ["c1"]]);
++      expect(r.error).toContain("reattach=failed]");
++    });
++
++    it("stops retrying and never re-attaches once the overall budget is spent", async () => {
++      vi.useFakeTimers();
++      try {
++        attachedTo("c1");
++        const setActive = vi.fn();
++        const capture = vi.fn(async () => {
++          vi.setSystemTime(Date.now() + AE_CAPTURE_BUDGET_MS + 1);
++          return blank;
++        });
++        const r = await run({ browserSetActive: setActive }, viewing(), capture);
++        expect(capture).toHaveBeenCalledTimes(1);
++        expect(setActive).not.toHaveBeenCalled();
++        expect(r.error).toContain("[diag attempts=1 ");
++        expect(capture).toHaveBeenCalledWith({ deadlineAt: expect.any(Number) });
++      } finally {
++        vi.useRealTimers();
++      }
++    });
++  });
+ });
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+index 006fba5431894c257b628ee7cbc756f134e99e92..2f2016d0d23ef9a3bed451b4348a9fd378ee82b3 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -19,6 +19,13 @@ import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+ export const AE_REVEAL_RETRY_MS = 300;
+ 
++/** Overall budget for one screenshot call, well under the server's 30 s action timeout. */
++export const AE_CAPTURE_BUDGET_MS = 20_000;
++
++export interface AeCaptureOpts {
++  deadlineAt?: number;
++}
++
+ export const AE_AGENT_TAB_HIDDEN_HINT =
+   "The pane is showing another tab; the agent tab was not visible. Retry, or open the Agent tab.";
+ 
+@@ -112,12 +119,14 @@ const yn = (v: boolean | undefined): string => (v === undefined ? "n/a" : v ? "y
+  *  to 3 attempts in all. A chat that is not on screen is captured directly, as
+  *  before. Never throws. */
+ export async function aeCaptureAgentTab(
+-  capture: () => Promise<AeCaptureResult>,
++  capture: (opts?: AeCaptureOpts) => Promise<AeCaptureResult>,
+   sourceConversationId: string,
+   view: AeCaptureView,
+   agentTabId: string,
+   bridge?: AeDiagBridge,
+ ): Promise<AeCaptureResult> {
++  const deadlineAt = Date.now() + AE_CAPTURE_BUDGET_MS;
++  const spent = () => Date.now() >= deadlineAt;
+   const stopped: AeCaptureResult = { ok: false, error: "browser relay context changed" };
+   const viewed = () => {
+     const mounted = view.mounted();
+@@ -134,7 +143,7 @@ export async function aeCaptureAgentTab(
+   const attempt = async (): Promise<AeCaptureResult> => {
+     attempts += 1;
+     try {
+-      const r = await capture();
++      const r = await capture({ deadlineAt });
+       return r ?? { ok: false, error: "No browser open" };
+     } catch (e) {
+       return { ok: false, error: (e as Error).message };
+@@ -144,7 +153,7 @@ export async function aeCaptureAgentTab(
+   if (!view.alive()) return stopped;
+   let result = await attempt();
+   if (usable(result)) return result;
+-  if (revealed) {
++  if (revealed && !spent()) {
+     await sleep(AE_REVEAL_RETRY_MS);
+     if (!view.alive()) return stopped;
+     await reveal();
+@@ -154,7 +163,7 @@ export async function aeCaptureAgentTab(
+   }
+   // Attempts so far (1 or 2) decide which gaps remain.
+   for (const gap of AE_BLANK_RETRY_GAPS_MS.slice(attempts - 1)) {
+-    if (!isBlankOk(result)) break;
++    if (!isBlankOk(result) || spent()) break;
+     // oxlint-disable-next-line no-await-in-loop -- retries are sequential by design
+     await sleep(gap);
+     if (!view.alive()) return stopped;
+@@ -169,9 +178,11 @@ export async function aeCaptureAgentTab(
+       capture,
+       sourceConversationId,
+       view,
++      agentTabId,
+       bridge,
+       attempts,
+       result,
++      deadlineAt,
+     );
+     if (outcome.good) return outcome.good;
+     diag = ` ${outcome.diag}`;
+@@ -183,22 +194,20 @@ export async function aeCaptureAgentTab(
+ }
+ 
+ /** Gather the diagnostic line for a persistent blank capture; for a chat that is on
+- *  screen with its view attached, detach, re-attach and capture once more. */
++ *  screen with its view attached, detach, re-attach and capture once more. Ownership
++ *  (relay alive, chat on screen, agent tab selected, budget left, attach state) is
++ *  re-read right before each bridge call, so a switch during an await never attaches
++ *  the wrong view. */
+ async function aeDiagnoseBlank(
+-  capture: () => Promise<AeCaptureResult>,
++  capture: (opts?: AeCaptureOpts) => Promise<AeCaptureResult>,
+   id: string,
+   view: AeCaptureView,
++  agentTabId: string,
+   bridge: AeDiagBridge | undefined,
+   attempts: number,
+   last: AeCaptureResult,
++  deadlineAt: number,
+ ): Promise<{ good?: AeCaptureResult; diag: string }> {
+-  const attached = !lastHostActive
+-    ? "n/a"
+-    : lastHostActive.id === null
+-      ? "none"
+-      : lastHostActive.id === id
+-        ? "same"
+-        : "other";
+   let hasView = "n/a";
+   let url = "n/a";
+   if (typeof bridge?.browserHasView === "function") {
+@@ -210,34 +219,66 @@ async function aeDiagnoseBlank(
+       /* stays n/a */
+     }
+   }
++  const attachedNow = () =>
++    !lastHostActive
++      ? "n/a"
++      : lastHostActive.id === null
++        ? "none"
++        : lastHostActive.id === id
++          ? "same"
++          : "other";
++  const attached = attachedNow();
++  const onScreen = () =>
++    view.alive() &&
++    view.mounted() === id &&
++    !aePaneShowsOtherTab(id, agentTabId) &&
++    Date.now() < deadlineAt;
++  // Before the detach the chat's own view must be the attached one; after it, the
++  // pane may only be empty or already ours (another chat's attach means we lost).
++  const canDetach = () => onScreen() && attachedNow() === "same";
++  const canAttach = () =>
++    onScreen() && (!lastHostActive || lastHostActive.id === null || lastHostActive.id === id);
++  const failed = (r: unknown) => (r as { ok?: boolean } | undefined)?.ok === false;
++  const tryAttach = async (): Promise<boolean> => {
++    try {
++      return !failed(await bridge?.browserSetActive?.(id));
++    } catch {
++      return false;
++    }
++  };
+   let len = last.dataUrl?.length ?? 0;
+   let reattach = "skipped";
+   let good: AeCaptureResult | undefined;
+-  if (
+-    attached === "same" &&
+-    view.mounted() === id &&
+-    view.alive() &&
+-    typeof bridge?.browserSetActive === "function"
+-  ) {
++  if (typeof bridge?.browserSetActive === "function" && canDetach()) {
++    let detached = false;
+     try {
+-      await bridge.browserSetActive(null);
+-      await bridge.browserSetActive(id);
+-      await nextFrame();
+-      await nextFrame();
+-      if (view.alive()) {
+-        const r = await capture().catch(
+-          (e: Error) => ({ ok: false, error: e.message }) as AeCaptureResult,
+-        );
+-        if (usable(r)) {
+-          good = r;
+-          reattach = "good";
+-        } else {
+-          reattach = "blank";
+-          len = r?.dataUrl?.length ?? len;
++      detached = !failed(await bridge.browserSetActive(null));
++    } catch {
++      /* treated as not detached */
++    }
++    if (!detached) {
++      reattach = "failed";
++    } else if (canAttach()) {
++      let attachedOk = await tryAttach();
++      if (!attachedOk && canAttach()) attachedOk = await tryAttach();
++      if (!attachedOk) {
++        reattach = "failed";
++      } else {
++        await nextFrame();
++        await nextFrame();
++        if (view.alive()) {
++          const r = await capture({ deadlineAt }).catch(
++            (e: Error) => ({ ok: false, error: e.message }) as AeCaptureResult,
++          );
++          if (usable(r)) {
++            good = r;
++            reattach = "good";
++          } else {
++            reattach = "blank";
++            len = r?.dataUrl?.length ?? len;
++          }
+         }
+       }
+-    } catch {
+-      reattach = "blank";
+     }
+   }
+   const vis =

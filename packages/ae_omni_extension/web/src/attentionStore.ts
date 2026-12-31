@@ -7,7 +7,7 @@
 // writes it.
 
 import { notCounted, type AttentionItem, type AttentionOverview, type AttentionSource } from "./api";
-import { el } from "./dom";
+import { el, focusedControl, restoreFocus } from "./dom";
 
 /** The words for each source, as the panel's parent lines and the filter chip say them. */
 export const SOURCE_NAMES: Record<AttentionSource, string> = {
@@ -23,6 +23,11 @@ export const SOURCE_NAMES: Record<AttentionSource, string> = {
   accounts: "Accounts",
   family: "Spend families",
   social: "Social posts",
+  streams: "Livestreams",
+  studio: "YouTube Studio",
+  shorts: "Shorts review",
+  issues: "GitHub issues",
+  community: "From the community",
 };
 
 interface Store {
@@ -30,9 +35,11 @@ interface Store {
   /** The newest read failed; the last good data (if any) stays. */
   error: unknown;
   filter: AttentionSource | null;
+  /** One repo ("owner/name") the source filter is narrowed to; null for every repo. */
+  repo: string | null;
 }
 
-let store: Store = { data: null, error: null, filter: null };
+let store: Store = { data: null, error: null, filter: null, repo: null };
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -46,6 +53,14 @@ export function getAttention(): Readonly<Store> {
 /** A read finished: *data* replaces the last answer; a failure keeps it and records *error*. */
 export function setAttention(data: AttentionOverview | null, error: unknown = null): void {
   store = { ...store, data: data ?? store.data, error: data ? null : error };
+  emit();
+}
+
+/**
+ * The panel's own record changed with no new read (a chat started, a started chat's mark dropped): tell the
+ * listeners, so the Overview's Home security button reads Open chat at once (review round 1, 2026-12-10).
+ */
+export function attentionChanged(): void {
   emit();
 }
 
@@ -82,9 +97,11 @@ export function getFilter(): AttentionSource | null {
   return store.filter;
 }
 
-export function setFilter(filter: AttentionSource | null): void {
-  if (store.filter === filter) return;
-  store = { ...store, filter };
+export const getFilterRepo = (): string | null => store.repo;
+
+export function setFilter(filter: AttentionSource | null, repo: string | null = null): void {
+  if (store.filter === filter && store.repo === repo) return;
+  store = { ...store, filter, repo };
   emit();
 }
 
@@ -134,9 +151,9 @@ function serverCounts(source: AttentionSource): { urgent: number; review: number
   return bySource[source] ?? { urgent: 0, review: 0 };
 }
 
-/** Filter the panel to *source* and scroll to it. */
-export function showInNeedsYou(source: AttentionSource): void {
-  setFilter(source);
+/** Filter the panel to *source*, and to one *repo* of it when given, and scroll to it. */
+export function showInNeedsYou(source: AttentionSource, repo: string | null = null): void {
+  setFilter(source, repo);
   const panel = document.getElementById("needs-you");
   panel?.scrollIntoView?.({ block: "start", behavior: "smooth" });
 }
@@ -183,6 +200,7 @@ export function needsButton(source: AttentionSource): HTMLElement | null {
       class: "linkish needs-link-btn",
       title: OPEN_HINT(source),
       "aria-label": `See ${SOURCE_NAMES[source]} in Needs you`,
+      "data-focus-key": `needs:${source}`,
     },
     "See in Needs you",
   );
@@ -201,7 +219,9 @@ export function liveNeedsButton(source: AttentionSource): HTMLElement {
       stop();
       return;
     }
+    const focused = focusedControl(slot);
     slot.replaceChildren(...[needsButton(source)].filter((node): node is HTMLElement => node !== null));
+    restoreFocus(slot, focused);
   });
   return slot;
 }
@@ -231,8 +251,33 @@ export function liveNeedsLink(source: AttentionSource): HTMLElement {
   return slot;
 }
 
+/**
+ * The Overview's Home security button (2026-12-10, homeSecurity.ts and wall.ts) asks the Needs you panel what
+ * it can do with the open home alerts: start one Investigate chat on all of them (the panel's source batch,
+ * `{source: "home"}`), open the chat that already holds them, or nothing. The panel (attention.ts) sets the
+ * answerer while it is mounted; the wall cannot import the panel without a cycle, so it reads it here.
+ */
+export type HomeAction = "investigate" | "chat" | "open";
+
+export interface HomeInvestigator {
+  action: () => HomeAction;
+  /** Do the action: *opener* is the button (disabled meanwhile), *host* takes an error note. */
+  run: (opener: HTMLButtonElement, host: HTMLElement) => Promise<void>;
+}
+
+let investigator: HomeInvestigator | null = null;
+
+export function setHomeInvestigator(next: HomeInvestigator | null): void {
+  investigator = next;
+}
+
+export function homeInvestigator(): HomeInvestigator | null {
+  return investigator;
+}
+
 /** Forget everything (deactivate, and the tests). */
 export function resetAttention(): void {
-  store = { data: null, error: null, filter: null };
+  store = { data: null, error: null, filter: null, repo: null };
+  investigator = null;
   listeners.clear();
 }

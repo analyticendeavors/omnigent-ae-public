@@ -17,7 +17,8 @@ feed's merged row say which.
 - ``running``, ``latest`` and ``mid_turn`` are ``release.status()``'s, so the
   dock and the Session Dashboard's release row never disagree.
 - ``hold_until`` and ``hold_by``: the deploy hold in force (``deploy_hold.py``),
-  else ``null``.
+  else ``null``. ``hold_kind`` is ``owner`` or ``chat`` (2026-12-11); for a chat hold
+  ``hold_session_id`` and ``hold_title`` name the chat, else they are ``null``.
 - ``merged_at``: GitHub's ISO time, for "merged 4m ago".
 
 The compare answer is cached for two minutes per (tag, merge commit), behind a
@@ -106,15 +107,22 @@ async def status(repo: str, number: int, transport: Any = None) -> dict[str, Any
         "mid_turn": 0,
         "hold_until": None,
         "hold_by": None,
+        "hold_kind": None,
+        "hold_session_id": None,
+        "hold_title": None,
         "merged_at": None,
         "error": None,
+        # False only when this repo can never get a deploy state (2026-12-13).
+        "release": True,
     }
     settings = github.GitHubSettings.from_env()
     # The cheap refusals first: they skip the session scan release.status() runs.
     if not release_repo():
+        answer["release"] = False
         answer["error"] = f"the server has no release repository ({release.REPO_ENV})"
         return answer
     if repo.lower() != release_repo().lower():
+        answer["release"] = False
         answer["error"] = f"{repo} is not the release repository ({release_repo()})"
         return answer
     if not settings.configured:
@@ -130,6 +138,9 @@ async def status(repo: str, number: int, transport: Any = None) -> dict[str, Any
         mid_turn=rel["mid_turn"],
         hold_until=hold.until if hold.held else None,
         hold_by=hold.set_by if hold.held else None,
+        hold_kind=hold.kind if hold.held else None,
+        hold_session_id=hold.session_id if hold.held else None,
+        hold_title=hold.title if hold.held else None,
     )
     running = rel["running"]
     if not running:

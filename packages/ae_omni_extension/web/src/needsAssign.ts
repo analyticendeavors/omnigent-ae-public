@@ -37,9 +37,13 @@ export function initialsOf(login: string): string {
   return letters.toUpperCase();
 }
 
-/** True when *item* is assigned to *me*. */
-export const assignedToMe = (item: Pick<AttentionItem, "assigned">, me: string | undefined): boolean =>
-  Boolean(item.assigned) && me !== undefined && item.assigned!.to === me;
+/**
+ * True when *item* is assigned to *me*: in the Admin Center, or (a GitHub issue with no Admin Center
+ * assignment, 2026-12-09) when GitHub has it for me (`for_you`). A `hidden` assignment (the assignee
+ * dismissed or snoozed it) counts as none, the same rule as `notForYou`.
+ */
+export const assignedToMe = (item: Pick<AttentionItem, "assigned" | "for_you">, me: string | undefined): boolean =>
+  item.assigned && !item.assigned.hidden ? me !== undefined && item.assigned.to === me : item.for_you === true;
 
 export { assignedElsewhere };
 
@@ -251,7 +255,7 @@ export function assignedSegment(items: AttentionItem[], me: string | undefined, 
       "data-focus": "view:mine",
     },
     on ? squareCheckIcon() : squareIcon(),
-    el("span", { class: "nt-view-label" }, "Assigned to me"),
+    el("span", { class: "nt-view-label" }, "Assigned", el("span", { class: "nt-view-rest" }, " to me")),
     mine > 0 ? el("span", { class: "nt-view-n" }, String(mine)) : null,
   );
   chip.addEventListener("click", () => {

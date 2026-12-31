@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:52:45 -0800
+Subject: [PATCH] [ae-patch] Land the action dock's Jump to it on the question
+ card in one press
+
+The card sits below the windowed transcript. In a long chat the smooth scroll
+toward it mounted rows at their estimated height, the virtualizer's scroll
+corrections cut the smooth scroll short, and each press moved only part of the
+way (about 10,000 px of 650,000 on a real chat). The jump now releases the
+bottom-lock, scrolls at once, and re-pins the card each frame until it has held
+still for 400 ms, the reader scrolls or presses, or 2 s pass.
+---
+ web/src/components/AeActionDock.tsx |  10 ++-
+ web/src/lib/aeJumpToCard.test.ts    | 133 ++++++++++++++++++++++++++++
+ web/src/lib/aeJumpToCard.ts         |  65 ++++++++++++++
+ 3 files changed, 204 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/lib/aeJumpToCard.test.ts
+ create mode 100644 web/src/lib/aeJumpToCard.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 34cd1e1d76cc4f2ca4e4503fa64b2e52a507d7e9..37ee93b9d64a5461674d3a8a1d8b865ebafa0b21 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -88,6 +88,7 @@ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+ import { aeCiText } from "@/lib/aePrs";
+ import { aeSwitchSummary } from "@/lib/aeClaudeAccount";
+ import { aeSwitchOrAsk } from "@/lib/aeSwitchFamily";
++import { aeJumpToCard } from "@/lib/aeJumpToCard";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+ import { Link, useNavigate } from "@/lib/routing";
+@@ -133,12 +134,13 @@ export interface AeLimitActions {
+   switching?: boolean;
+ }
+ 
+-/** Scroll the feed to the pending question's card. */
++/** Scroll the feed to the pending question's card, and hold it there while rows settle. */
+ function jumpTo(anchor: string) {
+-  const card = [...document.querySelectorAll("[data-ae-question]")].find(
+-    (el) => el.getAttribute("data-ae-question") === anchor,
++  aeJumpToCard(() =>
++    [...document.querySelectorAll("[data-ae-question]")].find(
++      (el) => el.getAttribute("data-ae-question") === anchor,
++    ),
+   );
+-  card?.scrollIntoView({ behavior: "smooth", block: "center" });
+ }
+ 
+ function ItemIcon({ item }: { item: AeDockItem }) {
+diff --git a/web/src/lib/aeJumpToCard.test.ts b/web/src/lib/aeJumpToCard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5accf9ae15888bd727ff32bd3920af53edfb4533
+--- /dev/null
++++ b/web/src/lib/aeJumpToCard.test.ts
+@@ -0,0 +1,133 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const release = vi.fn();
++vi.mock("@/components/ai-elements/conversation", () => ({
++  releaseConversationScrollLock: () => release(),
++}));
++
++import { AE_JUMP_BUDGET_MS, AE_JUMP_QUIET_MS, aeJumpToCard } from "./aeJumpToCard";
++
++const READER_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"];
++
++/** A card whose top the test sets; each pin moves it to `pinnedTop`. */
++function fakeCard(start: number, pinnedTop = start) {
++  const card = { top: start, el: document.createElement("div") };
++  card.el.getBoundingClientRect = () => ({ top: card.top }) as DOMRect;
++  card.el.scrollIntoView = vi.fn(() => {
++    card.top = pinnedTop;
++  });
++  return card;
++}
++
++describe("aeJumpToCard", () => {
++  // A working frame queue: ids are unique, and a cancelled frame never runs.
++  let frames: Map<number, FrameRequestCallback>;
++  let nextId: number;
++  let now: number;
++  const runFrame = () => {
++    const [id, cb] = frames.entries().next().value ?? [];
++    if (id === undefined || !cb) return false;
++    frames.delete(id);
++    cb(now);
++    return true;
++  };
++  const removedReaderListeners = () =>
++    vi
++      .mocked(window.removeEventListener)
++      .mock.calls.filter(([type, , capture]) => READER_EVENTS.includes(type) && capture === true)
++      .length;
++  beforeEach(() => {
++    frames = new Map();
++    nextId = 1;
++    now = 0;
++    release.mockClear();
++    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
++      const id = nextId++;
++      frames.set(id, cb);
++      return id;
++    });
++    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
++      frames.delete(id);
++    });
++    vi.spyOn(performance, "now").mockImplementation(() => now);
++    vi.spyOn(window, "removeEventListener");
++  });
++  afterEach(() => {
++    // End any hold a test left running, so its listeners never reach the next test.
++    window.dispatchEvent(new Event("wheel"));
++    vi.restoreAllMocks();
++  });
++
++  it("jumps at once, with instant behaviour, and releases the bottom-lock", () => {
++    const card = fakeCard(0);
++    aeJumpToCard(() => card.el);
++    expect(release).toHaveBeenCalledOnce();
++    expect(card.el.scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "instant" });
++  });
++
++  it("re-pins while rows above the card settle, then stops once it holds still for the quiet window", () => {
++    const card = fakeCard(900, 300);
++    aeJumpToCard(() => card.el);
++    // Rows that mounted push the card down twice.
++    card.top = 700;
++    now = 100;
++    runFrame();
++    card.top = 520;
++    now = 300;
++    runFrame();
++    expect(card.el.scrollIntoView).toHaveBeenCalledTimes(3);
++    now = 300 + AE_JUMP_QUIET_MS - 1;
++    runFrame();
++    expect(frames.size).toBe(1);
++    now = 300 + AE_JUMP_QUIET_MS;
++    runFrame();
++    expect(frames.size).toBe(0);
++    expect(card.el.scrollIntoView).toHaveBeenCalledTimes(3);
++    expect(removedReaderListeners()).toBe(4);
++  });
++
++  it("stops when the reader scrolls: the queued frame never runs and the listeners go", () => {
++    const card = fakeCard(900, 300);
++    aeJumpToCard(() => card.el);
++    expect(frames.size).toBe(1);
++    window.dispatchEvent(new Event("wheel"));
++    expect(frames.size).toBe(0);
++    expect(removedReaderListeners()).toBe(4);
++    card.top = 100;
++    expect(runFrame()).toBe(false);
++    expect(card.el.scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("keeps holding through a held key's auto-repeat, and stops on a fresh key press", () => {
++    const card = fakeCard(300);
++    aeJumpToCard(() => card.el);
++    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true }));
++    expect(frames.size).toBe(1);
++    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
++    expect(frames.size).toBe(0);
++  });
++
++  it("a second press ends the first hold instead of running two", () => {
++    const card = fakeCard(300);
++    aeJumpToCard(() => card.el);
++    aeJumpToCard(() => card.el);
++    expect(frames.size).toBe(1);
++    expect(removedReaderListeners()).toBe(4);
++  });
++
++  it("gives up after its budget even if the card keeps moving", () => {
++    const card = fakeCard(0);
++    card.el.getBoundingClientRect = () => ({ top: (card.top += 50) }) as DOMRect;
++    aeJumpToCard(() => card.el);
++    now = AE_JUMP_BUDGET_MS;
++    runFrame();
++    expect(frames.size).toBe(0);
++    expect(removedReaderListeners()).toBe(4);
++  });
++
++  it("does nothing when the card is gone", () => {
++    aeJumpToCard(() => null);
++    expect(release).not.toHaveBeenCalled();
++    expect(frames.size).toBe(0);
++  });
++});
+diff --git a/web/src/lib/aeJumpToCard.ts b/web/src/lib/aeJumpToCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9857e21d65b1c94a886455df42729ca377fc35fd
+--- /dev/null
++++ b/web/src/lib/aeJumpToCard.ts
+@@ -0,0 +1,65 @@
++// Scroll the chat to a pending question's card (omnigent-ae, 2026-12-06). The card sits below
++// the windowed transcript, so a smooth scroll toward it mounts rows that measure taller than
++// their estimate; the list grows, the card moves down, and the virtualizer's scroll correction
++// ends the smooth scroll early. One press moved only part of the way. Release the bottom-lock,
++// jump at once, then re-pin each frame until the card holds still, the reader takes over, or
++// the budget runs out.
++
++import { releaseConversationScrollLock } from "@/components/ai-elements/conversation";
++
++/** How long the card must hold still before the jump counts as landed, in ms. Rows mounted by
++ * the jump keep measuring for a few hundred ms after it. */
++export const AE_JUMP_QUIET_MS = 400;
++/** The longest the jump keeps re-pinning, in ms. */
++export const AE_JUMP_BUDGET_MS = 2000;
++const READER_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
++/** Instant even if a scroller sets `scroll-behavior: smooth`, which would bring the bug back. */
++const PIN: ScrollIntoViewOptions = { block: "center", behavior: "instant" };
++
++/** Ends the hold in progress, so a second press restarts it instead of running two. */
++let stopActive: (() => void) | null = null;
++
++/**
++ * Bring the element `find` returns into view and hold it there while the rows above it settle.
++ * `find` is called again on every frame, since the card can re-render as a new node.
++ */
++export function aeJumpToCard(find: () => Element | null | undefined): void {
++  stopActive?.();
++  const first = find();
++  if (!first) return;
++  releaseConversationScrollLock();
++  first.scrollIntoView(PIN);
++  const deadline = performance.now() + AE_JUMP_BUDGET_MS;
++  let lastTop = first.getBoundingClientRect().top;
++  let lastMove = performance.now();
++  let frame = 0;
++  // The reader's own scroll or press ends the hold; a held key's auto-repeat does not.
++  const onReader = (event: Event) => {
++    if (event instanceof KeyboardEvent && event.repeat) return;
++    stop();
++  };
++  const stop = () => {
++    cancelAnimationFrame(frame);
++    for (const type of READER_EVENTS) window.removeEventListener(type, onReader, true);
++    if (stopActive === stop) stopActive = null;
++  };
++  stopActive = stop;
++  for (const type of READER_EVENTS) {
++    window.addEventListener(type, onReader, { capture: true, passive: true });
++  }
++  const tick = () => {
++    const el = find();
++    if (!el || performance.now() >= deadline) return stop();
++    const now = performance.now();
++    const top = el.getBoundingClientRect().top;
++    if (Math.abs(top - lastTop) < 1) {
++      if (now - lastMove >= AE_JUMP_QUIET_MS) return stop();
++    } else {
++      lastMove = now;
++      el.scrollIntoView(PIN);
++      lastTop = el.getBoundingClientRect().top;
++    }
++    frame = requestAnimationFrame(tick);
++  };
++  frame = requestAnimationFrame(tick);
++}

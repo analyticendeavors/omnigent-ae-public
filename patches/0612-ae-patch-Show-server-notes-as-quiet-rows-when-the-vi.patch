@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:37:35 -0800
+Subject: [PATCH] [ae-patch] Show server notes as quiet rows when the viewer is
+ their recorded author
+
+In Claude-native sessions every user item, including server-posted notes
+such as child reports, is stored with created_by set to the session owner.
+The row gate required createdBy to be undefined, so no note ever rendered
+as a row there. Now a note also renders as a row when createdBy equals the
+viewer; a message attributed to another participant stays a normal bubble.
+---
+ web/src/components/blocks/AeLeadNote.test.tsx | 62 ++++++++++++++++++-
+ web/src/components/chat/chatBubbleParts.tsx   | 11 +++-
+ 2 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/components/blocks/AeLeadNote.test.tsx b/web/src/components/blocks/AeLeadNote.test.tsx
+index b07b6b09825ef73afe0c5c74aff493cb2513b78e..35a55a0404de56bedc6268d8f5556657c4d6f8d8 100644
+--- a/web/src/components/blocks/AeLeadNote.test.tsx
++++ b/web/src/components/blocks/AeLeadNote.test.tsx
+@@ -1,10 +1,17 @@
+ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { MemoryRouter } from "react-router-dom";
+ import { AeLeadNoteView } from "@/components/blocks/AeLeadNote";
+ import type { AeLeadNoteItem } from "@/lib/aeLeadNote";
+ import type { Bubble } from "@/lib/renderItems";
+ import { BubbleView } from "@/pages/ChatPage";
++import { getCurrentAuthorId } from "@/lib/identity";
++
++const VIEWER = "owner@example.com";
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  getCurrentAuthorId: vi.fn(() => "owner@example.com"),
++}));
+ 
+ afterEach(cleanup);
+ 
+@@ -151,3 +158,56 @@ describe("BubbleView with a server note", () => {
+     expect(screen.queryByTestId("ae-lead-note")).not.toBeInTheDocument();
+   });
+ });
++
++describe("BubbleView server note owner gate", () => {
++  function renderBubble(text: string, createdBy?: string) {
++    const bubble: Bubble = {
++      kind: "user",
++      itemId: "u1",
++      content: [{ type: "input_text", text }],
++      ...(createdBy === undefined ? {} : { createdBy }),
++    };
++    return render(
++      <MemoryRouter initialEntries={["/c/parent"]}>
++        <BubbleView bubble={bubble} />
++      </MemoryRouter>,
++    );
++  }
++
++  it("shows a row when createdBy is undefined", () => {
++    renderBubble(CHILD_REPORT);
++    expect(screen.getByTestId("ae-lead-note-row")).toBeInTheDocument();
++  });
++
++  it("shows a row when createdBy is the viewer (Claude-native sessions)", () => {
++    renderBubble(CHILD_REPORT, VIEWER);
++    expect(screen.getByTestId("ae-lead-note-row")).toBeInTheDocument();
++    expect(screen.queryByTestId("message-bubble")).not.toBeInTheDocument();
++  });
++
++  it("keeps a report attributed to another user as a normal bubble", () => {
++    renderBubble(CHILD_REPORT, "someone-else@example.com");
++    expect(screen.queryByTestId("ae-lead-note-row")).not.toBeInTheDocument();
++    expect(screen.getByTestId("message-bubble")).toHaveTextContent("Child report:");
++  });
++
++  it("keeps a plain message typed by the viewer as a normal bubble", () => {
++    renderBubble("sounds good, merge for me when ready", VIEWER);
++    expect(screen.queryByTestId("ae-lead-note-row")).not.toBeInTheDocument();
++    expect(screen.getByTestId("message-bubble")).toHaveTextContent("sounds good, merge for me");
++  });
++
++  it("with no known viewer, an attributed report is a bubble and an unattributed one is a row", () => {
++    vi.mocked(getCurrentAuthorId).mockReturnValue(null);
++    try {
++      renderBubble(CHILD_REPORT, VIEWER);
++      expect(screen.queryByTestId("ae-lead-note-row")).not.toBeInTheDocument();
++      expect(screen.getByTestId("message-bubble")).toBeInTheDocument();
++      cleanup();
++      renderBubble(CHILD_REPORT);
++      expect(screen.getByTestId("ae-lead-note-row")).toBeInTheDocument();
++    } finally {
++      vi.mocked(getCurrentAuthorId).mockReturnValue(VIEWER);
++    }
++  });
++});
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index 2d436d04b3e50cc1cadd3d87ddae790e50a1fb32..ab2426a9eff6f0d414d361cf1484709fc2736bd1 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -715,6 +715,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+   const sessionId = useScopedConversationId();
+   // Author labels only matter once the session is shared with someone else.
+   const isSessionShared = useContext(SessionSharedContext);
++  const viewerId = getCurrentAuthorId();
+   // - input_image: `imagePreview` picks the variant — an uploaded file, an
+   //   imported inline data URI, an in-flight upload chip, or a placeholder
+   //   for a block carrying neither.
+@@ -746,14 +747,18 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+   if (images.length === 0 && fileChips.length === 0 && mentionedChips.length === 0) {
+     const parsed = parseSystemMessage(text);
+     if (parsed) return <SystemMessageView message={parsed} />;
+-    // Server notes carry no author; the server stamps createdBy on every human-typed message.
++    // Server notes carry no author in most sessions, but Claude-native sessions stamp every user
++    // item with the owner. So a note also shows as a row when its author is the viewer; a message
++    // attributed to another participant stays a normal bubble.
+     const leadNote =
+-      isShellCommand || bubble.createdBy !== undefined ? null : parseAeLeadNote(text);
++      isShellCommand || (bubble.createdBy !== undefined && bubble.createdBy !== viewerId)
++        ? null
++        : parseAeLeadNote(text);
+     if (leadNote) return <AeLeadNoteView items={leadNote} />;
+   }
+   // Badge OTHER contributors' messages only (never your own).
+   const author = bubble.createdBy;
+-  const showAuthorBadge = shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
++  const showAuthorBadge = shouldShowAuthorBadge(author, viewerId, isSessionShared);
+ 
+   return (
+     <Message

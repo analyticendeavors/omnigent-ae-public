@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:03:56 -0800
+Subject: [PATCH] [ae-patch] Add Apply all to preset suggestions and show the
+ server's stale flag
+
+The Preset insights card in Settings > Roles gains an "Apply all N" button
+beside Run now. It posts the latest review's id to
+POST /v1/ae/preset-suggestions/apply-all, which applies every waiting
+suggestion of that review in one call, skipping stale items and both members
+of any pair that changes the same field. The button shows only when two or
+more open, non-stale suggestions from the latest review are waiting, and its
+hint says what it skips.
+
+The result shows as a summary line under the Last review row (applied counts
+grouped by preset, then what was skipped) plus an amber skip line on each
+skipped row. Both stay until the next action on the card. Each applied item
+keeps its own Undo.
+
+Rows also show the server's new stale flag: a stale suggestion shows its
+stale_message as the red line, and the server already hides its Apply button.
+Before this, applying one suggestion marked every sibling on the same preset
+stale; the server now checks only the field each suggestion changes.
+
+The counting and wording live in web/src/lib/aePresetApplyAll.ts so the
+upstream files change in as few lines as possible.
+---
+ web/src/hooks/useAePresetReview.ts            |  28 +++--
+ web/src/lib/aePresetApplyAll.test.ts          | 103 +++++++++++++++++
+ web/src/lib/aePresetApplyAll.ts               | 108 ++++++++++++++++++
+ web/src/lib/aeSettingHints.ts                 |   5 +
+ .../settings/AePresetInsightsBlock.test.tsx   |  99 ++++++++++++++++
+ .../pages/settings/AePresetInsightsBlock.tsx  |  77 ++++++++++++-
+ .../settings/AeRolesSettingsSection.test.tsx  |   4 +-
+ 7 files changed, 412 insertions(+), 12 deletions(-)
+ create mode 100644 web/src/lib/aePresetApplyAll.test.ts
+ create mode 100644 web/src/lib/aePresetApplyAll.ts
+
+diff --git a/web/src/hooks/useAePresetReview.ts b/web/src/hooks/useAePresetReview.ts
+index 9fbe178de9b370a4aca184685071cb5ce5e15d91..4cb032919ce1987915c206584efabe31c379149e 100644
+--- a/web/src/hooks/useAePresetReview.ts
++++ b/web/src/hooks/useAePresetReview.ts
+@@ -3,10 +3,12 @@
+ // signed-in user's own suggestions (`GET /v1/ae/preset-suggestions`) and the
+ // actions on them (`POST .../{id}/apply|undo|dismiss`, `POST
+ // /v1/ae/preset-review/run`). Apply and Undo answer the saved roles, which go
+-// into the roles cache so the list above shows the change at once.
++// into the roles cache so the list above shows the change at once. Apply all
++// (2026-12-21) posts the latest review's id to `.../apply-all`.
+ 
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useCallback, useMemo } from "react";
++import { type AeApplyAllOutcome, aeParseApplyAll } from "@/lib/aePresetApplyAll";
+ import { aeParseRolesState } from "@/lib/aeRoles";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_ROLES_QUERY_KEY } from "./useAeRoles";
+@@ -45,10 +47,16 @@ export interface AePresetSuggestion {
+   can_undo: boolean;
+   /** One line per change, rendered by the server ("Builder: A high to B medium"). */
+   changes_text?: string;
++  created_at?: string;
++  /** The field it changes no longer holds its "from" value; the server sets can_apply false. */
++  stale?: boolean;
++  stale_message?: string | null;
+ }
+ 
+-export type AePresetReviewAction = "run" | "apply" | "undo" | "dismiss";
+-export type AePresetReviewResult = { ok: true } | { ok: false; message: string };
++export type AePresetReviewAction = "run" | "apply" | "undo" | "dismiss" | "apply-all";
++export type AePresetReviewResult = { ok: true; body?: unknown } | { ok: false; message: string };
++export type AePresetApplyAllResult =
++  ({ ok: true } & AeApplyAllOutcome) | { ok: false; message: string };
+ 
+ async function errorMessage(res: Response): Promise<string> {
+   try {
+@@ -100,13 +108,15 @@ export function useAePresetReviewActions() {
+       const path =
+         action === "run"
+           ? "/v1/ae/preset-review/run"
+-          : `/v1/ae/preset-suggestions/${encodeURIComponent(id ?? "")}/${action}`;
++          : action === "apply-all"
++            ? "/v1/ae/preset-suggestions/apply-all"
++            : `/v1/ae/preset-suggestions/${encodeURIComponent(id ?? "")}/${action}`;
+       let res: Response;
+       try {
+         res = await authenticatedFetch(path, {
+           method: "POST",
+           headers: { "Content-Type": "application/json" },
+-          body: "{}",
++          body: action === "apply-all" ? JSON.stringify({ review_id: id }) : "{}",
+         });
+       } catch (error) {
+         // The request may have landed: read the roles again before trusting the list.
+@@ -123,7 +133,7 @@ export function useAePresetReviewActions() {
+       const body = (await res.json().catch(() => null)) as { roles?: unknown } | null;
+       const roles = aeParseRolesState(body?.roles);
+       if (roles) queryClient.setQueryData(AE_ROLES_QUERY_KEY, roles);
+-      else if (action === "apply" || action === "undo") {
++      else if (action === "apply" || action === "undo" || action === "apply-all") {
+         // The preset changed but the answer did not carry the roles: fetch them.
+         void queryClient.invalidateQueries({ queryKey: AE_ROLES_QUERY_KEY });
+       }
+@@ -131,7 +141,7 @@ export function useAePresetReviewActions() {
+         queryClient.invalidateQueries({ queryKey: AE_PRESET_SUGGESTIONS_QUERY_KEY }),
+         queryClient.invalidateQueries({ queryKey: AE_PRESET_REVIEW_QUERY_KEY }),
+       ]);
+-      return { ok: true };
++      return { ok: true, body };
+     },
+     [queryClient],
+   );
+@@ -141,6 +151,10 @@ export function useAePresetReviewActions() {
+       apply: (id: string) => act("apply", id),
+       undo: (id: string) => act("undo", id),
+       dismiss: (id: string) => act("dismiss", id),
++      applyAll: async (reviewId: string): Promise<AePresetApplyAllResult> => {
++        const result = await act("apply-all", reviewId);
++        return result.ok ? { ok: true, ...aeParseApplyAll(result.body) } : result;
++      },
+     }),
+     [act],
+   );
+diff --git a/web/src/lib/aePresetApplyAll.test.ts b/web/src/lib/aePresetApplyAll.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd0a5a7aee1ceb967afb43ea05ac223fd929fbef
+--- /dev/null
++++ b/web/src/lib/aePresetApplyAll.test.ts
+@@ -0,0 +1,103 @@
++import { describe, expect, it } from "vitest";
++import type { AePresetSuggestion } from "@/hooks/useAePresetReview";
++import {
++  aeApplyAllSummary,
++  aeApplyAllTarget,
++  aeApplyAllText,
++  aeParseApplyAll,
++} from "./aePresetApplyAll";
++
++function sg(patch: Partial<AePresetSuggestion> = {}): AePresetSuggestion {
++  return {
++    id: "sg_1",
++    review_id: "rv_new",
++    kind: "own",
++    preset_title: "Quick fix",
++    title: "Move Builder",
++    why: "",
++    status: "open",
++    can_apply: true,
++    can_undo: false,
++    created_at: "2026-12-21T07:00:00Z",
++    ...patch,
++  };
++}
++
++describe("aeApplyAllTarget", () => {
++  it("picks the review of the newest open own suggestion and counts its non-stale open ones", () => {
++    const target = aeApplyAllTarget([
++      sg({ id: "old", review_id: "rv_old", created_at: "2026-12-07T07:00:00Z" }),
++      sg({ id: "a" }),
++      sg({ id: "b" }),
++      sg({ id: "stale", stale: true, can_apply: false }),
++      sg({ id: "done", status: "applied", created_at: "2026-12-22T07:00:00Z" }),
++      sg({ id: "starter", kind: "starter", created_at: "2026-12-23T07:00:00Z" }),
++    ]);
++    expect(target).toEqual({ reviewId: "rv_new", ids: ["a", "b"] });
++  });
++
++  it("falls back to list order when times are missing, and is empty with nothing open", () => {
++    const target = aeApplyAllTarget([
++      sg({ id: "a", review_id: "rv_first", created_at: undefined }),
++      sg({ id: "b", review_id: "rv_second", created_at: undefined }),
++    ]);
++    expect(target).toEqual({ reviewId: "rv_first", ids: ["a"] });
++    expect(aeApplyAllTarget([sg({ status: "applied" })])).toEqual({ reviewId: null, ids: [] });
++  });
++});
++
++describe("aeParseApplyAll", () => {
++  it("keeps well formed items and fills in a missing reason or message", () => {
++    const out = aeParseApplyAll({
++      applied: [sg({ id: "a" }), { nope: 1 }],
++      skipped: [
++        { id: "x", reason: "conflict", message: "Builder is changed by two suggestions." },
++        { id: "y", reason: "odd" },
++        { reason: "stale" },
++      ],
++    });
++    expect(out.applied.map((s) => s.id)).toEqual(["a"]);
++    expect(out.skipped).toEqual([
++      { id: "x", reason: "conflict", message: "Builder is changed by two suggestions." },
++      { id: "y", reason: "failed", message: "The server did not apply it." },
++    ]);
++    expect(aeParseApplyAll(null)).toEqual({ applied: [], skipped: [] });
++  });
++});
++
++describe("aeApplyAllSummary", () => {
++  it("groups applied counts by preset and gives the one skip reason", () => {
++    const parts = aeApplyAllSummary({
++      applied: [sg({ id: "a" }), sg({ id: "b" }), sg({ id: "c", preset_title: "YOLO" })],
++      skipped: [
++        { id: "d", reason: "stale", message: "Planner on Quick fix changed since the review" },
++      ],
++    });
++    expect(aeApplyAllText(parts)).toBe(
++      "Applied 3 (Quick fix 2, YOLO 1). Skipped 1: Planner on Quick fix changed since the review. Each applied item keeps its own Undo.",
++    );
++    expect(parts.find((p) => p.tone === "success")?.text).toBe("Applied 3");
++    expect(parts.find((p) => p.tone === "warning")?.text).toBe("Skipped 1");
++  });
++
++  it("leaves several skip reasons to the rows, and says when there was nothing", () => {
++    const skip = { reason: "conflict" as const, message: "Same field." };
++    expect(
++      aeApplyAllText(
++        aeApplyAllSummary({
++          applied: [],
++          skipped: [
++            { id: "a", ...skip },
++            { id: "b", ...skip },
++          ],
++        }),
++      ),
++    ).toBe("Skipped 2.");
++    expect(aeApplyAllText(aeApplyAllSummary({ applied: [], skipped: [] }))).toBe(
++      "Nothing to apply.",
++    );
++    expect(aeApplyAllText(aeApplyAllSummary({ applied: [sg()], skipped: [] }))).toBe(
++      "Applied 1 (Quick fix 1). Each applied item keeps its own Undo.",
++    );
++  });
++});
+diff --git a/web/src/lib/aePresetApplyAll.ts b/web/src/lib/aePresetApplyAll.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..58dc783bfd3d435daf8514e4417e51553e644d83
+--- /dev/null
++++ b/web/src/lib/aePresetApplyAll.ts
+@@ -0,0 +1,108 @@
++// Apply all for Settings > Roles > Preset insights (omnigent-ae, 2026-12-21). Which
++// review is the latest, which suggestions the button counts, how the server's answer
++// from `POST /v1/ae/preset-suggestions/apply-all` is read, and the summary line it
++// leaves on the card. The server decides what it applies (stale items and any two
++// that change the same field are skipped); this file only counts and words it.
++
++import type { AePresetSuggestion } from "@/hooks/useAePresetReview";
++
++export interface AeApplyAllSkip {
++  id: string;
++  reason: "stale" | "conflict" | "failed";
++  message: string;
++}
++
++export interface AeApplyAllOutcome {
++  applied: AePresetSuggestion[];
++  skipped: AeApplyAllSkip[];
++}
++
++/** One piece of the summary line; `tone` picks the emphasis colour. */
++export interface AeApplyAllSegment {
++  text: string;
++  tone?: "success" | "warning";
++}
++
++/** The button shows only when at least this many suggestions are waiting. */
++export const AE_APPLY_ALL_MIN = 2;
++
++const time = (s: AePresetSuggestion) => {
++  const at = s.created_at ? Date.parse(s.created_at) : Number.NaN;
++  return Number.isNaN(at) ? Number.NEGATIVE_INFINITY : at;
++};
++
++/**
++ * The review Apply all acts on, and the ids it would apply: the newest open own
++ * suggestion names the review (ties and missing times keep list order, which is
++ * newest first), and every open own one of that review that is not stale counts.
++ */
++export function aeApplyAllTarget(own: AePresetSuggestion[]): {
++  reviewId: string | null;
++  ids: string[];
++} {
++  const open = own.filter((s) => s.kind === "own" && s.status === "open");
++  let latest: AePresetSuggestion | null = null;
++  for (const s of open) if (!latest || time(s) > time(latest)) latest = s;
++  if (!latest) return { reviewId: null, ids: [] };
++  const reviewId = latest.review_id;
++  const ids = open.filter((s) => s.review_id === reviewId && s.stale !== true).map((s) => s.id);
++  return { reviewId, ids };
++}
++
++const REASONS = new Set(["stale", "conflict", "failed"]);
++
++/** Reads the success body; anything missing or malformed reads as empty. */
++export function aeParseApplyAll(body: unknown): AeApplyAllOutcome {
++  const raw = (body ?? {}) as { applied?: unknown; skipped?: unknown };
++  const applied = Array.isArray(raw.applied)
++    ? (raw.applied.filter(
++        (s) => s && typeof s === "object" && typeof (s as { id?: unknown }).id === "string",
++      ) as AePresetSuggestion[])
++    : [];
++  const skipped: AeApplyAllSkip[] = [];
++  if (Array.isArray(raw.skipped)) {
++    for (const item of raw.skipped as { id?: unknown; reason?: unknown; message?: unknown }[]) {
++      if (!item || typeof item.id !== "string") continue;
++      const reason =
++        typeof item.reason === "string" && REASONS.has(item.reason) ? item.reason : "failed";
++      const message =
++        typeof item.message === "string" && item.message.trim()
++          ? item.message.trim()
++          : "The server did not apply it.";
++      skipped.push({ id: item.id, reason: reason as AeApplyAllSkip["reason"], message });
++    }
++  }
++  return { applied, skipped };
++}
++
++const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
++
++/**
++ * The summary line: "Applied 3 (Quick fix 2, YOLO 1). Skipped 1: <reason>. Each
++ * applied item keeps its own Undo." With several skipped the reasons stay on the rows.
++ */
++export function aeApplyAllSummary({ applied, skipped }: AeApplyAllOutcome): AeApplyAllSegment[] {
++  if (!applied.length && !skipped.length) return [{ text: "Nothing to apply." }];
++  const parts: AeApplyAllSegment[] = [];
++  if (applied.length) {
++    const groups = new Map<string, number>();
++    for (const s of applied) {
++      const name = s.preset_title || "Other";
++      groups.set(name, (groups.get(name) ?? 0) + 1);
++    }
++    const counts = [...groups].map(([name, n]) => `${name} ${n}`).join(", ");
++    parts.push({ text: `Applied ${applied.length}`, tone: "success" }, { text: ` (${counts}).` });
++  }
++  if (skipped.length) {
++    if (parts.length) parts.push({ text: " " });
++    parts.push({ text: `Skipped ${skipped.length}`, tone: "warning" });
++    parts.push({ text: skipped.length === 1 ? `: ${sentence(skipped[0].message)}` : "." });
++  }
++  if (applied.length) parts.push({ text: " Each applied item keeps its own Undo." });
++  return parts;
++}
++
++/** The summary as plain text, for tests and screen readers that flatten it. */
++export function aeApplyAllText(parts: AeApplyAllSegment[]): string {
++  return parts.map((p) => p.text).join("");
++}
+diff --git a/web/src/lib/aeSettingHints.ts b/web/src/lib/aeSettingHints.ts
+index f3224ede0affcbf29c59b5ac3b9c2556c6bdcaca..d4a28fabae5bfdf198610c2c98b43cdc82050567 100644
+--- a/web/src/lib/aeSettingHints.ts
++++ b/web/src/lib/aeSettingHints.ts
+@@ -200,6 +200,11 @@ export const AE_SETTING_HINTS = {
+     hint: `Starts a review now. It counts as a review (Monthly can slip up to 8 weeks) and is capped at ${AE_INSIGHTS_COST_CAP}.`,
+     source: "tooltip",
+   },
++  "insights.apply_all": {
++    label: "Apply all",
++    hint: "Applies every waiting item from the latest review. Skips any whose field changed and any two that change one field. Each keeps its Undo.",
++    source: "tooltip",
++  },
+   "chat.spend_display": {
+     label: "Spend shows",
+     hint: "Tokens (default): new input plus output, cache reads excluded. Cost: API-rate estimate. Both: each. Off: no spend shown.",
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.test.tsx b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+index 8299dd5024650dd81f6d02cfd72febb217a13ce8..efbe388ad13051daa422ac0b030138d0940c2294 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.test.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+@@ -523,3 +523,102 @@ describe("the roles cache after Apply", () => {
+     expect(rolesRead()).toBe(false);
+   });
+ });
++
++describe("Apply all", () => {
++  const APPLY_ALL = "/v1/ae/preset-suggestions/apply-all";
++  const two = () => [
++    suggestion({ id: "a", review_id: "rv_new", preset_title: "Quick fix" }),
++    suggestion({ id: "b", review_id: "rv_new", preset_title: "Quick fix" }),
++  ];
++
++  it("hides with one eligible suggestion and shows Apply all 2 with two", async () => {
++    serve({ suggestions: [suggestion({ id: "a" })] });
++    const { unmount } = mount(stateOf({ insights: ON }));
++    await screen.findByTestId("ae-preset-suggestion-a");
++    expect(screen.queryByRole("button", { name: /Apply all/ })).toBeNull();
++    unmount();
++    serve({ suggestions: two() });
++    mount(stateOf({ insights: ON }));
++    expect(await screen.findByRole("button", { name: "Apply all 2" })).toBeEnabled();
++    expect(screen.getByTestId("ae-hint-insights.apply_all")).toBeInTheDocument();
++  });
++
++  it("does not count stale items or items from an older review", async () => {
++    serve({
++      suggestions: [
++        ...two(),
++        suggestion({ id: "s", review_id: "rv_new", stale: true, can_apply: false }),
++        suggestion({
++          id: "o",
++          review_id: "rv_old",
++          created_at: "2026-01-01T00:00:00Z",
++        }),
++      ].map((s, i) => (s.created_at ? s : { ...s, created_at: `2026-12-21T07:00:0${i}Z` })),
++    });
++    mount(stateOf({ insights: ON }));
++    expect(await screen.findByRole("button", { name: "Apply all 2" })).toBeInTheDocument();
++  });
++
++  it("a stale row shows the server's message and no Apply button", async () => {
++    const message =
++      "Planner on Quick fix changed since the review. Dismiss it or edit the preset yourself.";
++    serve({
++      suggestions: [suggestion({ stale: true, stale_message: message, can_apply: false })],
++    });
++    mount(stateOf({ insights: ON }));
++    const row = await screen.findByTestId("ae-preset-suggestion-sg_1");
++    expect(screen.getByRole("alert")).toHaveTextContent(message);
++    expect(row.querySelector("button")?.textContent).toBe("Dismiss");
++    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
++  });
++
++  it("posts the latest review, shows grouped counts and the skip lines, and clears on the next action", async () => {
++    const skip = "Planner on Quick fix changed since the review.";
++    const calls = serve({
++      suggestions: [
++        ...two(),
++        suggestion({ id: "c", review_id: "rv_new", preset_title: "Quick fix" }),
++        suggestion({ id: "y", review_id: "rv_new", preset_title: "YOLO" }),
++      ],
++      post: {
++        [APPLY_ALL]: json({
++          ok: true,
++          applied: [
++            suggestion({ id: "a", preset_title: "Quick fix", status: "applied" }),
++            suggestion({ id: "b", preset_title: "Quick fix", status: "applied" }),
++            suggestion({ id: "y", preset_title: "YOLO", status: "applied" }),
++          ],
++          skipped: [{ id: "c", reason: "stale", message: skip }],
++        }),
++      },
++    });
++    mount(stateOf({ insights: ON }));
++    fireEvent.click(await screen.findByRole("button", { name: "Apply all 4" }));
++    const summary = await screen.findByRole("status");
++    expect(summary).toHaveTextContent(
++      `Applied 3 (Quick fix 2, YOLO 1). Skipped 1: ${skip} Each applied item keeps its own Undo.`,
++    );
++    const post = calls.find((c) => c.url === APPLY_ALL);
++    expect(JSON.parse(post?.body ?? "{}")).toEqual({ review_id: "rv_new" });
++    const line = screen.getByText(`Skipped: ${skip}`);
++    expect(line).toHaveClass("text-warning");
++    expect(screen.getByTestId("ae-preset-suggestion-c")).toContainElement(line);
++    fireEvent.click(screen.getAllByRole("button", { name: "Dismiss" })[0]);
++    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
++    expect(screen.queryByText(`Skipped: ${skip}`)).toBeNull();
++  });
++
++  it("shows the server's message when the call fails outright", async () => {
++    serve({
++      suggestions: two(),
++      post: {
++        [APPLY_ALL]: json({ error: { code: "bad", message: "The review is gone." } }, 404),
++      },
++    });
++    mount(stateOf({ insights: ON }));
++    fireEvent.click(await screen.findByRole("button", { name: "Apply all 2" }));
++    const summary = await screen.findByRole("status");
++    expect(summary).toHaveTextContent("The review is gone.");
++    expect(summary).toHaveClass("text-destructive");
++  });
++});
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.tsx b/web/src/pages/settings/AePresetInsightsBlock.tsx
+index 6ef2801a7977ce12a03afbeab554efc4a65fc968..18c4a2621635feae9227c675c72770666fc80849 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.tsx
+@@ -3,12 +3,20 @@
+ // (the server creates the task on save and deletes it when the switch goes off).
+ // Below it: who reviews, how often, which presets, when the last and next review
+ // are, a Run now button, and the user's own suggestions with Apply, Undo and
+-// Dismiss. Starter-preset suggestions show in Admin Center, not here.
++// Dismiss. Starter-preset suggestions show in Admin Center, not here. Apply all
++// (2026-12-21) sits beside Run now; its summary line and the rows' skip lines stay
++// until the next action on the card.
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useState } from "react";
+ import { AeHint } from "@/components/AeHint";
+ import { AE_INSIGHTS_COST_CAP, type AeSettingHintId } from "@/lib/aeSettingHints";
++import {
++  AE_APPLY_ALL_MIN,
++  type AeApplyAllSegment,
++  aeApplyAllSummary,
++  aeApplyAllTarget,
++} from "@/lib/aePresetApplyAll";
+ import { Button } from "@/components/ui/button";
+ import { Switch } from "@/components/ui/switch";
+ import { showToast } from "@/components/ui/toast";
+@@ -90,11 +98,13 @@ function SuggestionRow({
+   suggestion,
+   busy,
+   failure,
++  skipped,
+   onAct,
+ }: {
+   suggestion: AePresetSuggestion;
+   busy: boolean;
+   failure: string | undefined;
++  skipped?: string;
+   onAct: (action: "apply" | "undo" | "dismiss") => void;
+ }) {
+   const applied = suggestion.status === "applied";
+@@ -123,10 +133,12 @@ function SuggestionRow({
+             ))}
+           </div>
+         ) : null}
+-        {failure ? (
++        {failure || (!skipped && suggestion.stale && suggestion.stale_message) ? (
+           <div role="alert" className="mt-1 text-xs text-destructive">
+-            {failure}
++            {failure || suggestion.stale_message}
+           </div>
++        ) : skipped ? (
++          <div className="mt-1 text-xs text-warning">Skipped: {skipped}</div>
+         ) : null}
+       </div>
+       <div className="flex flex-wrap gap-2">
+@@ -171,6 +183,15 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+   const queryClient = useQueryClient();
+   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
+   const [failures, setFailures] = useState<Record<string, string>>({});
++  const [applyingAll, setApplyingAll] = useState(false);
++  const [summary, setSummary] = useState<{ parts: AeApplyAllSegment[]; failed?: boolean } | null>(
++    null,
++  );
++  const [skips, setSkips] = useState<Record<string, string>>({});
++  const clearResult = () => {
++    setSummary(null);
++    setSkips({});
++  };
+ 
+   const change = async (next: AeInsights, message: string) => {
+     if (saving) return;
+@@ -207,6 +228,7 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     : AE_INSIGHTS_FREQUENCY_DEFAULT;
+ 
+   const runNow = async () => {
++    clearResult();
+     setRunning(true);
+     const result = await actions.run();
+     setRunning(false);
+@@ -216,6 +238,7 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     );
+   };
+   const act = async (id: string, action: "apply" | "undo" | "dismiss") => {
++    clearResult();
+     setBusyIds((ids) => new Set(ids).add(id));
+     setFailures((f) => {
+       const { [id]: _gone, ...rest } = f;
+@@ -251,6 +274,17 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     return () => clearInterval(timer);
+   }, [watchFrom, lastReviewAt, queryClient]);
+   const mine = aeOwnSuggestions(suggestionsQuery.data);
++  const target = aeApplyAllTarget(mine);
++  const applyAll = async () => {
++    if (!target.reviewId) return;
++    clearResult();
++    setApplyingAll(true);
++    const result = await actions.applyAll(target.reviewId);
++    setApplyingAll(false);
++    if (!result.ok) return setSummary({ parts: [{ text: result.message }], failed: true });
++    setSummary({ parts: aeApplyAllSummary(result) });
++    setSkips(Object.fromEntries(result.skipped.map((s) => [s.id, s.message])));
++  };
+   const open = mine.filter((s) => s.status === "open").length;
+   const reviewer = info?.reviewer;
+   const reviewerText = reviewer
+@@ -405,16 +439,51 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+                 : undefined
+             }
+           >
++            {target.ids.length >= AE_APPLY_ALL_MIN && (
++              <span className="inline-flex items-center">
++                <Button
++                  size="sm"
++                  disabled={applyingAll || busyIds.size > 0}
++                  onClick={() => void applyAll()}
++                >
++                  Apply all {target.ids.length}
++                </Button>
++                <AeHint id="insights.apply_all" />
++              </span>
++            )}
+             <Button size="sm" variant="outline" disabled={running} onClick={() => void runNow()}>
+               Run now
+             </Button>
+           </Row>
++          {summary && (
++            <div
++              role="status"
++              data-testid="ae-apply-all-summary"
++              className={`border-t border-border px-4 py-2 text-xs break-words ${summary.failed ? "text-destructive" : "bg-success/10"}`}
++            >
++              {summary.parts.map((p) => (
++                <span
++                  key={`${p.tone ?? ""}${p.text}`}
++                  className={
++                    p.tone === "success"
++                      ? "font-medium text-success"
++                      : p.tone === "warning"
++                        ? "font-medium text-warning"
++                        : undefined
++                  }
++                >
++                  {p.text}
++                </span>
++              ))}
++            </div>
++          )}
+           {mine.map((s) => (
+             <SuggestionRow
+               key={s.id}
+               suggestion={s}
+-              busy={busyIds.has(s.id)}
++              busy={busyIds.has(s.id) || applyingAll}
+               failure={failures[s.id]}
++              skipped={skips[s.id]}
+               onAct={(action) => void act(s.id, action)}
+             />
+           ))}
+diff --git a/web/src/pages/settings/AeRolesSettingsSection.test.tsx b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+index dbbd07df100e073de09f7839b61a911cafd4c64b..49294cceda1975f579d894722755307e10c2ebfe 100644
+--- a/web/src/pages/settings/AeRolesSettingsSection.test.tsx
++++ b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+@@ -196,8 +196,10 @@ describe("AeRolesSettingsSection", () => {
+     const page = document.body.textContent ?? "";
+     const prefixes = ["roles.", "rules.", "reviewer.", "preset.", "insights."];
+     // "reviewer.older" sits inside the model picker's list, which exists only while it is open (AeReviewerRows.test.tsx).
++    // "insights.apply_all" shows only while two or more suggestions wait (AePresetInsightsBlock.test.tsx).
++    const hidden = new Set(["reviewer.older", "insights.apply_all"]);
+     const ids = (Object.keys(AE_SETTING_HINTS) as AeSettingHintId[]).filter(
+-      (id) => id !== "reviewer.older" && prefixes.some((prefix) => id.startsWith(prefix)),
++      (id) => !hidden.has(id) && prefixes.some((prefix) => id.startsWith(prefix)),
+     );
+     expect(ids.length).toBeGreaterThan(20);
+     for (const id of ids) {

@@ -4,9 +4,13 @@
 // "Done" means "no longer reported": the list stopped showing the item on two clean reads in a
 // row. It is not proof that someone fixed it, and the page says so beside every Done list. A log
 // the server could not read is said so in words, never drawn as an empty day.
+//
+// 2026-12-23: the tab itself is one line of time (activityLine.ts). The list by day here stays for a
+// server that does not have its reads yet, and the rail and the Overview's Done list are as they were.
 
 import { type ActivityEvent, type DoneItem } from "./api";
-import { activityDays, dayLabel, doneToday, eventText, getActivity, onActivity, unreadable } from "./activityStore";
+import { type LineHooks, mountActivityLine } from "./activityLine";
+import { activityDays, dayLabel, doneToday, eventText, getActivity, getLine, onActivity, onLine, unreadable } from "./activityStore";
 import { SOURCE_NAMES } from "./attentionStore";
 import { el, replaceChildren } from "./dom";
 import { checkIcon } from "./icons";
@@ -41,7 +45,7 @@ function eventRow(event: ActivityEvent): HTMLElement {
   );
 }
 
-/** What the Activity tab holds, from the activity store. */
+/** The Activity tab on a server without the line's reads: the Done answer's days, from the activity store. */
 export function drawActivity(host: HTMLElement, now = Date.now()): void {
   const { data, error } = getActivity();
   if (!data) {
@@ -89,11 +93,24 @@ export function drawActivity(host: HTMLElement, now = Date.now()): void {
   ]);
 }
 
-/** The Activity tab's content, kept current while it is on the page; returns its stop. */
-export function mountActivity(host: HTMLElement): () => void {
-  const draw = (): void => drawActivity(host);
+/**
+ * The Activity tab's content: the line of time (activityLine.ts, 2026-12-23), or today's list
+ * (`drawActivity`) on a server from before the reads it needs. `shown` is called when the tab opens.
+ */
+export function mountActivity(host: HTMLElement, hooks: LineHooks): { shown: () => void; stop: () => void } {
+  const lineHost = el("div", {});
+  const listHost = el("div", { class: "as-activity", hidden: true });
+  host.append(lineHost, listHost);
+  const line = mountActivityLine(lineHost, hooks);
+  const draw = (): void => {
+    const older = getLine().missing;
+    lineHost.hidden = older;
+    listHost.hidden = !older;
+    if (older) drawActivity(listHost);
+  };
   draw();
-  return onActivity(draw);
+  const stops = [line.stop, onActivity(draw), onLine(draw)];
+  return { shown: line.shown, stop: () => stops.forEach((stop) => stop()) };
 }
 
 /**

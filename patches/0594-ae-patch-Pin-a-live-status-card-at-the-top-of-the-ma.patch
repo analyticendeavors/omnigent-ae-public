@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:57:01 -0800
+Subject: [PATCH] [ae-patch] Pin a live status card at the top of the master
+ chat
+
+---
+ web/src/components/AeMasterLiveCard.test.tsx | 116 ++++++++++
+ web/src/components/AeMasterLiveCard.tsx      | 221 +++++++++++++++++++
+ web/src/components/chat/Transcript.tsx       |   2 +
+ web/src/lib/aeMasterLive.ts                  | 181 +++++++++++++++
+ 4 files changed, 520 insertions(+)
+ create mode 100644 web/src/components/AeMasterLiveCard.test.tsx
+ create mode 100644 web/src/components/AeMasterLiveCard.tsx
+ create mode 100644 web/src/lib/aeMasterLive.ts
+
+diff --git a/web/src/components/AeMasterLiveCard.test.tsx b/web/src/components/AeMasterLiveCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3e61bc6037ef76599d45ff35360300840c62278
+--- /dev/null
++++ b/web/src/components/AeMasterLiveCard.test.tsx
+@@ -0,0 +1,116 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn(), retry: vi.fn(), id: "m".repeat(32) }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++vi.mock("@/lib/sessionsApi", () => ({ retrySession: mocks.retry }));
++vi.mock("@/store/chatStore", () => ({
++  useChatStore: (select: (s: { conversationId: string }) => unknown) =>
++    select({ conversationId: mocks.id }),
++}));
++
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
++import { AeMasterLiveCard } from "./AeMasterLiveCard";
++
++const A = "a".repeat(32);
++const B = "b".repeat(32);
++const card = (over: Record<string, unknown> = {}) => ({
++  v: 1,
++  as_of: "2026-12-03T17:52:00Z",
++  working: { n: 6, limit: 4, over: true },
++  stopped: [
++    { id: A, t: "Stopped one" },
++    { id: B, t: "<img src=x onerror=alert(1)> two" },
++  ],
++  stopped_more: 0,
++  deploy: {
++    held: true,
++    until: null,
++    running: "v1",
++    merged: [{ url: "javascript:alert(1)", n: 744 }],
++    merged_more: 0,
++  },
++  prs: [
++    { url: "https://github.com/o/r/pull/748", n: 748, ci: "pass" },
++    { url: "https://evil.test/o/r/pull/9", n: 9, ci: "fail" },
++  ],
++  prs_more: 0,
++  waiting: 0,
++  ...over,
++});
++
++function renderCard(masterId: string | null = mocks.id) {
++  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  qc.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: masterId, waiting: 0, unseen: false });
++  return render(
++    <QueryClientProvider client={qc}>
++      <MemoryRouter>
++        <AeMasterLiveCard />
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++beforeEach(() => {
++  window.localStorage.clear();
++  mocks.fetch.mockReset();
++  mocks.retry.mockReset();
++  mocks.fetch.mockImplementation(() => Promise.resolve(new Response(JSON.stringify(card()))));
++});
++afterEach(cleanup);
++
++describe("AeMasterLiveCard", () => {
++  it("draws titles as text and links only the expected addresses", async () => {
++    const { container } = renderCard();
++    await screen.findByTestId("ae-live-card");
++    expect(container.querySelector("img")).toBeNull();
++    expect(screen.getByText(/<img src=x onerror=alert\(1\)> two/)).toBeTruthy();
++    const hrefs = Array.from(container.querySelectorAll("a")).map((a) => a.getAttribute("href"));
++    expect(hrefs).toContain("https://github.com/o/r/pull/748");
++    expect(hrefs).toContain(`/c/${A}`);
++    expect(hrefs.some((h) => h?.startsWith("javascript:") || h?.includes("evil.test"))).toBe(false);
++    expect(screen.getByText("#744").tagName).toBe("SPAN"); // the javascript: link shows as text
++    expect(fetchedUrls()).toEqual(["/v1/ae/fleet-state?view=card"]);
++  });
++
++  it("reads nothing outside the master chat", async () => {
++    renderCard("z".repeat(32));
++    await new Promise((r) => setTimeout(r, 20));
++    expect(mocks.fetch).not.toHaveBeenCalled();
++    expect(screen.queryByTestId("ae-live-card")).toBeNull();
++  });
++
++  it("resumes every listed stopped session with one button", async () => {
++    mocks.retry.mockResolvedValue({});
++    renderCard();
++    fireEvent.click(await screen.findByRole("button", { name: "Resume both" }));
++    await waitFor(() => expect(mocks.retry).toHaveBeenCalledTimes(2));
++    expect(mocks.retry).toHaveBeenCalledWith(A);
++    expect(mocks.retry).toHaveBeenCalledWith(B);
++  });
++
++  it("collapses to one summary line and remembers it on this device", async () => {
++    const first = renderCard();
++    fireEvent.click(await screen.findByRole("button", { name: /Now/ }));
++    expect(screen.getByTestId("ae-live-summary").textContent).toContain("Working 6 of 4");
++    expect(screen.queryByTestId("ae-live-stopped")).toBeNull();
++    first.unmount();
++    renderCard();
++    await screen.findByTestId("ae-live-summary");
++  });
++
++  it("shows nothing for an unknown version", async () => {
++    mocks.fetch.mockImplementation(() =>
++      Promise.resolve(new Response(JSON.stringify(card({ v: 2 })))),
++    );
++    renderCard();
++    await new Promise((r) => setTimeout(r, 20));
++    expect(screen.queryByTestId("ae-live-card")).toBeNull();
++  });
++});
++
++function fetchedUrls(): string[] {
++  return mocks.fetch.mock.calls.map(([url]) => String(url));
++}
+diff --git a/web/src/components/AeMasterLiveCard.tsx b/web/src/components/AeMasterLiveCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..375d311c16684dbc329439802279ad714f546dea
+--- /dev/null
++++ b/web/src/components/AeMasterLiveCard.tsx
+@@ -0,0 +1,221 @@
++// The master chat's live status card (omnigent-ae, 2026-12-03), pinned above the thread. The
++// server draws the data (`GET /v1/ae/fleet-state?view=card`); this only lays it out. Every string
++// is a plain text node, and a link exists only for a GitHub pull request address or the box's own
++// /c/<id> path (`@/lib/aeMasterLive`). Resume uses the same runner retry the error card uses.
++
++import { ChevronDownIcon, RadioIcon } from "lucide-react";
++import { useState } from "react";
++import { Button } from "@/components/ui/button";
++import {
++  aeLiveClock,
++  aeLivePrLink,
++  aeLiveResumeLabel,
++  aeLiveSessionPath,
++  aeLiveSummary,
++  type AeLiveCardData,
++  type AeLiveCi,
++  type AeLivePull,
++  useAeLiveCard,
++  useAeLiveCollapsed,
++} from "@/lib/aeMasterLive";
++import { Link } from "@/lib/routing";
++import { retrySession } from "@/lib/sessionsApi";
++import { useChatStore } from "@/store/chatStore";
++import { cn } from "@/lib/utils";
++
++const WRAP = "[overflow-wrap:anywhere]";
++const LINK = "underline underline-offset-4 decoration-muted-foreground";
++const DOT: Record<string, string> = {
++  work: "bg-warning",
++  stop: "bg-destructive",
++  deploy: "bg-status-blue",
++  pass: "bg-success",
++  fail: "bg-destructive",
++  pending: "bg-warning",
++  unknown: "bg-muted-foreground",
++};
++
++function Row({
++  dot,
++  testId,
++  children,
++  action,
++}: {
++  dot: string;
++  testId: string;
++  children: React.ReactNode;
++  action?: React.ReactNode;
++}) {
++  return (
++    <li data-testid={testId} className="flex min-w-0 items-start gap-2 text-ui">
++      <span aria-hidden="true" className={cn("mt-1.5 size-2 shrink-0 rounded-full", DOT[dot])} />
++      <span className={cn(WRAP, "min-w-0 flex-1")}>{children}</span>
++      {action}
++    </li>
++  );
++}
++
++function PrRef({ pull }: { pull: AeLivePull }) {
++  const href = aeLivePrLink(pull.url);
++  const label = `#${pull.n}`;
++  return href ? (
++    <a href={href} target="_blank" rel="noopener noreferrer" className={LINK}>
++      {label}
++    </a>
++  ) : (
++    <span>{label}</span>
++  );
++}
++
++const CI_WORD: Record<AeLiveCi, string> = {
++  pass: "green",
++  fail: "failing",
++  pending: "running",
++  unknown: "no checks read",
++};
++
++function PrList({ items, more }: { items: AeLivePull[]; more: number }) {
++  return (
++    <>
++      {items.map((p, i) => (
++        <span key={`${p.n}-${i}`}>
++          {i > 0 && ", "}
++          <PrRef pull={p} />
++        </span>
++      ))}
++      {more > 0 && `, ${more} more`}
++    </>
++  );
++}
++
++function Rows({ card }: { card: AeLiveCardData }) {
++  const [resuming, setResuming] = useState<"idle" | "busy" | "failed">("idle");
++  const resume = async () => {
++    if (resuming === "busy") return;
++    setResuming("busy");
++    const results = await Promise.allSettled(card.stopped.map((s) => retrySession(s.id)));
++    setResuming(results.some((r) => r.status === "rejected") ? "failed" : "idle");
++  };
++  const { working, deploy } = card;
++  return (
++    <ul className="flex min-w-0 flex-col gap-1.5">
++      <Row dot="work" testId="ae-live-working">
++        {`Working ${working.n}`}
++        {working.limit > 0 && (working.over ? ` · over the limit of ${working.limit}` : ` of ${working.limit}`)}
++      </Row>
++      {card.stopped.length > 0 && (
++        <Row
++          dot="stop"
++          testId="ae-live-stopped"
++          action={
++            <Button
++              size="sm"
++              variant="outline"
++              className="h-7 shrink-0"
++              disabled={resuming === "busy"}
++              onClick={() => void resume()}
++            >
++              {aeLiveResumeLabel(card.stopped.length, card.stoppedMore)}
++            </Button>
++          }
++        >
++          {`Stopped ${card.stopped.length + card.stoppedMore}: `}
++          {card.stopped.map((s, i) => {
++            const path = aeLiveSessionPath(s.id);
++            return (
++              <span key={s.id}>
++                {i > 0 && ", "}
++                {path ? (
++                  <Link to={path} componentId="master_live.open_session" className={LINK}>
++                    {s.title}
++                  </Link>
++                ) : (
++                  s.title
++                )}
++              </span>
++            );
++          })}
++          {card.stoppedMore > 0 && `, ${card.stoppedMore} more`}
++          {resuming === "failed" && (
++            <span role="alert" className="block text-xs text-destructive">
++              Could not resume every session.
++            </span>
++          )}
++        </Row>
++      )}
++      <Row dot="deploy" testId="ae-live-deploy">
++        {deploy.held
++          ? `Deploy held${deploy.until ? ` to ${aeLiveClock(deploy.until) ?? deploy.until}` : ""}`
++          : deploy.running
++            ? `Deploy ${deploy.running} running`
++            : "Deploy"}
++        {deploy.held && deploy.merged.length + deploy.mergedMore > 0 && (
++          <>
++            {` · ${deploy.merged.length + deploy.mergedMore} merged waiting: `}
++            <PrList items={deploy.merged} more={deploy.mergedMore} />
++          </>
++        )}
++      </Row>
++      {card.prs.length > 0 && (
++        <Row dot={card.prs.some((p) => p.ci === "fail") ? "fail" : "pass"} testId="ae-live-prs">
++          {"Pull requests: "}
++          {card.prs.map((p, i) => (
++            <span key={`${p.n}-${i}`}>
++              {i > 0 && ", "}
++              <PrRef pull={p} />
++              {` ${CI_WORD[p.ci]}`}
++            </span>
++          ))}
++          {card.prsMore > 0 && `, ${card.prsMore} more`}
++        </Row>
++      )}
++      {card.waiting > 0 && (
++        <Row dot="work" testId="ae-live-waiting">
++          {`${card.waiting} waiting on you`}
++        </Row>
++      )}
++    </ul>
++  );
++}
++
++export function AeMasterLiveCard({ className }: { className?: string }) {
++  const conversationId = useChatStore((s) => s.conversationId);
++  const { data: card } = useAeLiveCard(conversationId);
++  const [collapsed, setCollapsed] = useAeLiveCollapsed();
++  if (!card) return null;
++  const clock = aeLiveClock(card.asOf);
++  return (
++    <div className={cn("shrink-0 px-3 md:px-4", className)}>
++      <section
++        aria-label="Master chat status"
++        data-testid="ae-live-card"
++        data-collapsed={collapsed ? "true" : "false"}
++        className="mx-auto mb-1 flex max-w-3xl min-w-0 flex-col gap-2 overflow-hidden rounded-xl border bg-card px-3 py-2 text-card-foreground shadow-sm"
++      >
++        <button
++          type="button"
++          aria-expanded={!collapsed}
++          onClick={() => setCollapsed(!collapsed)}
++          className="flex min-w-0 items-center gap-2 text-left text-ui"
++        >
++          <RadioIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++          <span className="font-semibold">Now</span>
++          {collapsed ? (
++            <span data-testid="ae-live-summary" className={cn(WRAP, "min-w-0 flex-1 truncate text-muted-foreground")}>
++              {aeLiveSummary(card)}
++            </span>
++          ) : (
++            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
++              {clock ? `as of ${clock}, updates itself` : "updates itself"}
++            </span>
++          )}
++          <ChevronDownIcon
++            className={cn("size-4 shrink-0 transition-transform", !collapsed && "rotate-180")}
++            aria-hidden="true"
++          />
++        </button>
++        {!collapsed && <Rows card={card} />}
++      </section>
++    </div>
++  );
++}
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index e47d952f636dd77c41cccda359540ffb105a2efb..888d371686be43f976468fed938bb9bd3a4609c1 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -37,6 +37,7 @@ import { useSearchParams } from "@/lib/routing";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
+ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
++import { AeMasterLiveCard } from "@/components/AeMasterLiveCard";
+ import { ChatPlanAccordion } from "@/shell/ChatPlanAccordion";
+ import { RunnerStartingIndicator, McpStartupIndicator } from "@/pages/ChatIndicators";
+ import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
+@@ -341,6 +342,7 @@ function TranscriptImpl({
+       {/* Task tracker pinned above the thread. Sibling of the viewport (not an
+       overlay) so it shrinks the scroll area rather than covering messages.
+       Self-hides with no tasks. */}
++      <AeMasterLiveCard className="mt-14 md:mt-12" />
+       <ChatPlanAccordion className="mt-14 md:mt-12" />
+       {showArcaBanner && <ArcaShutdownBanner warning={arcaWarning} hasTasks={display.hasTasks} />}
+       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
+diff --git a/web/src/lib/aeMasterLive.ts b/web/src/lib/aeMasterLive.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dd01524f508081746460ac066709dad8819f11a
+--- /dev/null
++++ b/web/src/lib/aeMasterLive.ts
+@@ -0,0 +1,181 @@
++// The master chat's live status card data (omnigent-ae, 2026-12-03): the JSON of
++// `GET /v1/ae/fleet-state?view=card` (`ae_omni_policies.brief_card.live_view`). The read marks
++// nothing seen and never moves the check-in gate, so polling it cannot hide news from the model.
++// The view is data only: every string is drawn as a plain text node, and a link exists only for
++// a GitHub pull request address or the box's own `/c/<id>` path. Anything else shows as text.
++
++import { useQuery } from "@tanstack/react-query";
++import { useState } from "react";
++import { parseAePrUrl } from "@/lib/aePrs";
++import { authenticatedFetch } from "@/lib/identity";
++import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
++
++export const AE_LIVE_QUERY_KEY = ["ae", "fleet-state", "card"] as const;
++export const AE_LIVE_REFETCH_MS = 60_000;
++const COLLAPSED_KEY = "ae.masterLiveCard.collapsed";
++const SESSION_ID = /^[0-9a-f]{32}$/;
++const TITLE_CAP = 80;
++
++export type AeLiveCi = "pass" | "fail" | "pending" | "unknown";
++
++export interface AeLiveStopped {
++  id: string;
++  title: string;
++}
++export interface AeLivePull {
++  /** Null unless the address is a GitHub pull request address. */
++  url: string | null;
++  n: number;
++  ci: AeLiveCi;
++}
++export interface AeLiveCardData {
++  asOf: string | null;
++  working: { n: number; limit: number; over: boolean };
++  stopped: AeLiveStopped[];
++  stoppedMore: number;
++  deploy: {
++    held: boolean;
++    until: string | null;
++    running: string | null;
++    merged: AeLivePull[];
++    mergedMore: number;
++  };
++  prs: AeLivePull[];
++  prsMore: number;
++  waiting: number;
++}
++
++type Obj = Record<string, unknown>;
++const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
++const count = (v: unknown): number =>
++  typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
++const str = (v: unknown, cap: number): string | null =>
++  typeof v === "string" && v.trim() ? v.trim().slice(0, cap) : null;
++
++/** The address the card may link a pull request to: a github.com pull request, nothing else. */
++export function aeLivePrLink(url: unknown): string | null {
++  return typeof url === "string" && parseAePrUrl(url) ? url.trim() : null;
++}
++
++/** The box's own path for a session, built from a 32 hex id; null for anything else. */
++export function aeLiveSessionPath(id: unknown): string | null {
++  return typeof id === "string" && SESSION_ID.test(id) ? `/c/${id}` : null;
++}
++
++function pulls(raw: unknown): AeLivePull[] {
++  if (!Array.isArray(raw)) return [];
++  const out: AeLivePull[] = [];
++  for (const item of raw) {
++    if (!isObj(item) || !Number.isInteger(item.n) || (item.n as number) < 1) continue;
++    const ci = item.ci === "pass" || item.ci === "fail" || item.ci === "pending" ? item.ci : "unknown";
++    out.push({ url: aeLivePrLink(item.url), n: item.n as number, ci });
++  }
++  return out;
++}
++
++/** The card data from the server's JSON, or null unless the version and the shape are known. */
++export function aeLiveCardOf(raw: unknown): AeLiveCardData | null {
++  if (!isObj(raw) || raw.v !== 1 || !isObj(raw.working) || !isObj(raw.deploy)) return null;
++  const stopped: AeLiveStopped[] = [];
++  for (const s of Array.isArray(raw.stopped) ? raw.stopped : []) {
++    if (!isObj(s) || !aeLiveSessionPath(s.id)) continue;
++    stopped.push({ id: s.id as string, title: str(s.t, TITLE_CAP) ?? "A session" });
++  }
++  const d = raw.deploy;
++  return {
++    asOf: str(raw.as_of, 40),
++    working: {
++      n: count(raw.working.n),
++      limit: count(raw.working.limit),
++      over: raw.working.over === true,
++    },
++    stopped,
++    stoppedMore: count(raw.stopped_more),
++    deploy: {
++      held: d.held === true,
++      until: str(d.until, 40),
++      running: str(d.running, 40),
++      merged: pulls(d.merged),
++      mergedMore: count(d.merged_more),
++    },
++    prs: pulls(raw.prs),
++    prsMore: count(raw.prs_more),
++    waiting: count(raw.waiting),
++  };
++}
++
++/** `HH:MM` in the viewer's zone for the server's ISO time, or null. */
++export function aeLiveClock(asOf: string | null): string | null {
++  const t = asOf ? new Date(asOf) : null;
++  if (!t || Number.isNaN(t.getTime())) return null;
++  return t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
++}
++
++export async function fetchAeLiveCard(): Promise<AeLiveCardData | null> {
++  const res = await authenticatedFetch("/v1/ae/fleet-state?view=card", { method: "GET" });
++  if (res.status === 404 || res.status === 422) return null; // an older server has no card view
++  if (!res.ok) throw new Error(`Reading the live card failed (${res.status}).`);
++  return aeLiveCardOf(await res.json());
++}
++
++/**
++ * The live card's data while `conversationId` is the owner's cached master chat: read every 60
++ * seconds and when the window gains focus. It never polls `/v1/ae/master-chat` itself.
++ */
++export function useAeLiveCard(conversationId: string | null | undefined) {
++  const masterId = useAeMasterChatIdIfCached();
++  const on = Boolean(conversationId) && conversationId === masterId;
++  return useQuery({
++    queryKey: AE_LIVE_QUERY_KEY,
++    queryFn: fetchAeLiveCard,
++    enabled: on,
++    refetchInterval: AE_LIVE_REFETCH_MS,
++    refetchOnWindowFocus: true,
++    staleTime: 5_000,
++  });
++}
++
++function readCollapsed(): boolean {
++  try {
++    return window.localStorage.getItem(COLLAPSED_KEY) === "1";
++  } catch {
++    return false;
++  }
++}
++
++/** Collapsed to one summary line, remembered on this device. */
++export function useAeLiveCollapsed(): [boolean, (next: boolean) => void] {
++  const [collapsed, setCollapsed] = useState(readCollapsed);
++  const set = (next: boolean) => {
++    setCollapsed(next);
++    try {
++      if (next) window.localStorage.setItem(COLLAPSED_KEY, "1");
++      else window.localStorage.removeItem(COLLAPSED_KEY);
++    } catch {
++      // Private mode: the choice lasts until the page closes.
++    }
++  };
++  return [collapsed, set];
++}
++
++/** The label of the one Resume button: it resumes every stopped session the card lists. */
++export function aeLiveResumeLabel(shown: number, more: number): string {
++  if (shown <= 1) return "Resume";
++  if (more > 0) return `Resume ${shown}`;
++  return shown === 2 ? "Resume both" : "Resume all";
++}
++
++/** The one line shown while the card is collapsed. */
++export function aeLiveSummary(card: AeLiveCardData): string {
++  const parts = [
++    card.working.limit > 0
++      ? `Working ${card.working.n} of ${card.working.limit}`
++      : `Working ${card.working.n}`,
++  ];
++  const stopped = card.stopped.length + card.stoppedMore;
++  if (stopped > 0) parts.push(`${stopped} stopped`);
++  parts.push(card.deploy.held ? "deploy held" : "deploy open");
++  const prs = card.prs.length + card.prsMore;
++  if (prs > 0) parts.push(`${prs} PR${prs === 1 ? "" : "s"}`);
++  return parts.join(" · ");
++}

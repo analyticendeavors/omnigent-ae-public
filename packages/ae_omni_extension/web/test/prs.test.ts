@@ -375,7 +375,7 @@ describe("renderPrsSection", () => {
     };
     const { deps, request, refresh } = stubContext([
       { ok: true, status: 200, body: result },
-      { ok: true, status: 200, body: {} },
+      { ok: true, status: 200, body: { status: "review", asked: true } },
     ]);
     const target = host();
     renderPrsSection(target, { data: prs([card(9)]), error: null }, deps);
@@ -384,7 +384,7 @@ describe("renderPrsSection", () => {
     // 2026-10-14: no question line; the confirm button names the method and
     // the branch, and follows the toggle.
     expect(confirm.querySelector(".pr-confirm-q")).toBeNull();
-    expect(buttonNamed(confirm, "Squash into main").title).toBe("Squash into main");
+    expect(buttonNamed(confirm, "Merge as one commit into main").title).toBe("Merge as one commit into main");
     // 2026-09-26: the toggle, Cancel and the confirm button share one row,
     // the buttons at its right end (2026-10-14).
     const row = confirm.querySelector<HTMLElement>(".pr-confirm-row")!;
@@ -429,7 +429,7 @@ describe("renderPrsSection", () => {
     const offer = status.querySelector<HTMLElement>(".pr-done")!;
     expect([...offer.children].map((part) => part.textContent)).toEqual([
       "Mark session done",
-      "frees a slot",
+      "frees a slot, asks to clean up",
     ]);
     const dismiss = buttonNamed(done.querySelector(".card-head")!, "Dismiss");
     expect(dismiss.classList.contains("btn-dismiss")).toBe(true);
@@ -440,21 +440,33 @@ describe("renderPrsSection", () => {
     // Optional, so quiet (outline), not primary; the hint shows on a phone.
     expect(markDone.className).toBe("btn btn-quiet");
     expect(markDone.title).toBe(
-      'Set "Merge button" to Review (done), which frees one of your slots',
+      'Set "Merge button" to Review (done), which frees one of your slots, and ask it whether to clean up its temporary files',
     );
-    expect(done.querySelector(".pr-done-hint")?.textContent).toBe("frees a slot");
+    expect(done.querySelector(".pr-done-hint")?.textContent).toBe("frees a slot, asks to clean up");
     markDone.click();
     await flush();
     expect(request).toHaveBeenLastCalledWith({
-      method: "PATCH",
-      path: "/v1/sessions/s1",
-      body: { labels: { "ae.status": "review" } },
+      method: "POST",
+      path: "/v1/ae/sessions/s1/done",
+      body: undefined,
     });
-    expect(done.textContent).toContain('"Merge button" marked done. Its slot is free.');
+    expect(done.textContent).toContain(
+      '"Merge button" marked done. Its slot is free. It will ask before cleaning up.',
+    );
+    // A sentence, so it carries the class that lets it wrap on a narrow card.
+    expect(done.querySelector(".pr-done .meta")?.className).toBe("meta pr-done-note");
+    // The hint described the button, so it left with it.
+    expect(done.querySelector(".pr-done-hint")).toBeNull();
 
-    // The next refresh no longer lists it as open; the merged card stays.
+    // The next refresh no longer lists it as open; the merged card stays, and
+    // so does what the click answered (2026-11-30: the redraw dropped it).
     renderPrsSection(target, { data: prs([]), error: null }, deps);
-    expect(target.querySelector(".card-pr-merged")).not.toBeNull();
+    const redrawn = target.querySelector<HTMLElement>(".card-pr-merged")!;
+    expect(redrawn).not.toBeNull();
+    expect(redrawn.querySelector(".pr-done")?.textContent).toBe(
+      '"Merge button" marked done. Its slot is free. It will ask before cleaning up.',
+    );
+    expect(redrawn.querySelector(".pr-done button, .pr-done-hint")).toBeNull();
     buttonNamed(target, "Dismiss").click();
     renderPrsSection(target, { data: prs([]), error: null }, deps);
     expect(target.querySelector(".card-pr-merged")).toBeNull();
@@ -477,12 +489,12 @@ describe("renderPrsSection", () => {
     const confirm = target.querySelector<HTMLElement>(".pr-confirm")!;
     const radios = [...confirm.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
     expect(radios.map((radio) => radio.disabled)).toEqual([false, false]);
-    const go = buttonNamed(confirm, "Squash into main");
+    const go = buttonNamed(confirm, "Merge as one commit into main");
     go.click();
     expect(radios.map((radio) => radio.disabled)).toEqual([true, true]);
     radios[1].checked = true;
     radios[1].dispatchEvent(new Event("change"));
-    expect(go.textContent).toBe("Squash into main");
+    expect(go.textContent).toBe("Merge as one commit into main");
     // Cancel is off too, and nothing reopens a second confirm step meanwhile:
     // not a tap on the (hidden) Merge, not a refresh.
     const cancel = buttonNamed(confirm, "Cancel");
@@ -539,7 +551,7 @@ describe("renderPrsSection", () => {
     const row = target.querySelector<HTMLElement>(".pr-confirm-row")!;
     expect([...row.children].map((child) => child.textContent)).toEqual([
       "Cancel",
-      "Squash into main",
+      "Merge as one commit into main",
     ]);
     buttonNamed(target, "Cancel").click();
     expect(target.querySelector(".pr-confirm")).toBeNull();
@@ -574,7 +586,7 @@ describe("renderPrsSection", () => {
     const target = host();
     renderPrsSection(target, { data: prs([card(4)]), error: null }, deps);
     buttonNamed(target, "Merge").click();
-    buttonNamed(target, "Squash into main").click();
+    buttonNamed(target, "Merge as one commit into main").click();
     await flush();
     const node = target.querySelector<HTMLElement>(".card-pr")!;
     expect(buttonNamed(node, "Merge").disabled).toBe(true);
@@ -583,6 +595,29 @@ describe("renderPrsSection", () => {
     );
     // The session links survive the swap.
     expect(node.querySelector(".pr-sessions")?.textContent).toBe("from Merge button");
+  });
+
+  it("a lost merge answer on a card is checked with GitHub before it says anything", async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, request } = stubContext([
+        { ok: false, status: 504, body: null },
+        { ok: true, status: 200, body: card(4, { state: "merged" }) },
+      ]);
+      const target = host();
+      renderPrsSection(target, { data: prs([card(4)]), error: null }, deps);
+      buttonNamed(target, "Merge").click();
+      buttonNamed(target, "Merge as one commit into main").click();
+      await vi.advanceTimersByTimeAsync(0);
+      const node = target.querySelector<HTMLElement>(".card-pr")!;
+      expect(node.textContent).toContain("No answer yet. Checking GitHub.");
+      expect(node.textContent).not.toContain("Not merged");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(target.textContent).toContain("Merged #4");
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists a pull request GitHub would not show, but not a sleeping session", () => {
@@ -607,6 +642,23 @@ describe("renderPrsSection", () => {
 });
 
 describe("the confirm step across a refresh", () => {
+  for (const [name, fields, words] of [
+    ["new commits", { head_sha: "ffff999" }, "New commits arrived. Press Merge again to merge them."],
+    ["a draft", { draft: true }, "It is a draft now"],
+    ["a closed one", { state: "closed" as const }, "It is closed now"],
+  ] as const)
+    it(`closes on ${name} and says why, and does not come back`, () => {
+      const { deps } = stubContext();
+      const target = host();
+      renderPrsSection(target, { data: prs([card(7)]), error: null }, deps);
+      buttonNamed(target, "Merge").click();
+      renderPrsSection(target, { data: prs([card(7, fields)]), error: null }, deps);
+      expect(target.querySelector(".pr-confirm")).toBeNull();
+      expect(target.textContent).toContain(words);
+      renderPrsSection(target, { data: prs([card(7)]), error: null }, deps);
+      expect(target.querySelector(".pr-confirm")).toBeNull();
+    });
+
   it("stays open with the chosen method when the section re-renders", () => {
     const { deps } = stubContext();
     const target = host();
@@ -703,7 +755,7 @@ describe("the recommended method (2026-09-28)", () => {
     expect(confirm.querySelector<HTMLInputElement>('input[value="squash"]')!.checked).toBe(true);
     // The reason stays on the recommendation; the button follows the choice.
     expect(confirm.querySelector(".pr-confirm-why")?.textContent).toBe(`Recommended · ${PROMOTE}`);
-    buttonNamed(confirm, "Squash into main").click();
+    buttonNamed(confirm, "Merge as one commit into main").click();
     await flush();
     expect(request).toHaveBeenCalledWith({
       method: "POST",
@@ -746,16 +798,15 @@ describe("the recommended method (2026-09-28)", () => {
     expect(target.querySelector(".pr-method[title]")).toBeNull();
   });
 
-  // 2026-10-14: the button names the branch the change lands on; without a
-  // base branch it falls back to GitHub's own words.
-  it("names the base branch on the confirm button, or GitHub's words without one", () => {
+  // 2026-10-14: the button names the branch the change lands on. 2026-12-23: it starts with Merge for each method.
+  it("starts the confirm button with Merge for each method, also without a base branch", () => {
     const { deps } = stubContext();
     const target = host();
     renderPrsSection(target, { data: prs([card(16, { base_ref: null })]), error: null }, deps);
     buttonNamed(target, "Merge").click();
-    expect(buttonNamed(target, "Squash and merge")).toBeTruthy();
+    expect(buttonNamed(target, "Merge as one commit")).toBeTruthy();
     target.querySelector<HTMLInputElement>('input[value="merge"]')!.closest("label")!.click();
-    expect(buttonNamed(target, "Create merge commit").title).toBe("Create merge commit");
+    expect(target.querySelector<HTMLButtonElement>(".pr-confirm .btn-primary")!.title).toBe("Merge");
   });
 });
 
@@ -781,7 +832,7 @@ describe("two cards with the same number in different repos", () => {
     expect(second.querySelector<HTMLInputElement>('input[value="merge"]')!.checked).toBe(true);
     expect(buttonNamed(second, "Merge into main")).toBeTruthy();
     expect(first.querySelector<HTMLInputElement>('input[value="squash"]')!.checked).toBe(true);
-    expect(buttonNamed(first, "Squash into main")).toBeTruthy();
+    expect(buttonNamed(first, "Merge as one commit into main")).toBeTruthy();
   });
 });
 

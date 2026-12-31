@@ -617,7 +617,7 @@ def test_the_wake_texts_pass_the_continuation_gates_only_whole(text: str) -> Non
 
 
 # The slot cap and the long-session check are run with these texts in test_slot_cap.py and
-# test_rabbit_hole.py (the compact-note tests), each at its blocking threshold.
+# test_rabbit_hole.py (the server-note test).
 
 
 # ── the read for the master chat ───────────────────────────────────────────

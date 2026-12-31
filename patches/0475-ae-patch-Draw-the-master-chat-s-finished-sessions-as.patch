@@ -1,0 +1,921 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:20:14 -0800
+Subject: [PATCH] [ae-patch] Draw the master chat's finished sessions as one
+ ticked list card with a strict parser and an answered line
+
+---
+ .../blocks/AeFinishedListCard.test.tsx        | 129 +++++++++++
+ .../components/blocks/AeFinishedListCard.tsx  | 215 ++++++++++++++++++
+ .../components/blocks/ApprovalCard.test.tsx   |  60 ++++-
+ web/src/components/blocks/ApprovalCard.tsx    |  10 +-
+ web/src/lib/aeFinishedCard.test.ts            | 205 +++++++++++++++++
+ web/src/lib/aeMasterCard.ts                   | 147 ++++++++++++
+ web/src/lib/aeMasterCardFixture.ts            |  38 ++++
+ 7 files changed, 802 insertions(+), 2 deletions(-)
+ create mode 100644 web/src/components/blocks/AeFinishedListCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeFinishedListCard.tsx
+ create mode 100644 web/src/lib/aeFinishedCard.test.ts
+
+diff --git a/web/src/components/blocks/AeFinishedListCard.test.tsx b/web/src/components/blocks/AeFinishedListCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4656b3e72ceddff66290bd43b8cdb0b109b2285
+--- /dev/null
++++ b/web/src/components/blocks/AeFinishedListCard.test.tsx
+@@ -0,0 +1,129 @@
++import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeFinishedCardOf } from "@/lib/aeMasterCard";
++import { changed, finishedSchema } from "@/lib/aeMasterCardFixture";
++import { AeAnsweredFinished, AeFinishedListCard } from "./AeFinishedListCard";
++
++afterEach(cleanup);
++
++const draw = (schema = finishedSchema(), onChoose = vi.fn()) => {
++  const card = aeFinishedCardOf(schema)!;
++  render(
++    <MemoryRouter>
++      <AeFinishedListCard card={card} onChoose={onChoose} />
++    </MemoryRouter>,
++  );
++  return { card, onChoose };
++};
++
++describe("AeFinishedListCard", () => {
++  it("is one named group with a row, a box and a link per session", () => {
++    draw();
++    expect(screen.getByRole("group", { name: "Finished sessions" })).toBeDefined();
++    expect(screen.getByText("3 finished sessions")).toBeDefined();
++    expect(screen.getByText("Merged ones start ticked")).toBeDefined();
++    expect(screen.getAllByTestId("ae-finished-row")).toHaveLength(3);
++    const box = screen.getByRole("checkbox", { name: "Close Session 1" });
++    expect(box.getAttribute("aria-checked")).toBe("true");
++    expect(
++      screen.getByRole("checkbox", { name: "Close Session 2" }).getAttribute("aria-checked"),
++    ).toBe("false");
++    expect(screen.getByRole("link", { name: "Session 1" }).getAttribute("href")).toContain("/c/");
++    expect(screen.getByTestId("ae-finished-chip").textContent).toBe("418 · merged");
++    expect(screen.getByText("Shipped item 1")).toBeDefined();
++  });
++
++  it("shows a status chip only for a session that is not in review", () => {
++    draw();
++    const chips = screen.getAllByTestId("ae-finished-status");
++    expect(chips).toHaveLength(1);
++    expect(chips[0].textContent).toBe("working");
++  });
++
++  it("counts the ticks on the primary button and disables it at zero", () => {
++    draw();
++    const close = screen.getByRole("button", { name: "Close ticked" });
++    expect(close.textContent).toBe("Close 1 ticked");
++    fireEvent.click(screen.getByRole("checkbox", { name: "Close Session 2" }));
++    expect(close.textContent).toBe("Close 2 ticked");
++    fireEvent.click(screen.getByRole("checkbox", { name: "Close Session 1" }));
++    fireEvent.click(screen.getByRole("checkbox", { name: "Close Session 2" }));
++    expect(close.hasAttribute("disabled")).toBe(true);
++  });
++
++  it("submits the choice with an explicit true or false per row, once", () => {
++    const { onChoose } = draw();
++    fireEvent.click(screen.getByRole("checkbox", { name: "Close Session 3" }));
++    fireEvent.click(screen.getByRole("button", { name: "Close ticked" }));
++    fireEvent.click(screen.getByRole("button", { name: "Close ticked" }));
++    expect(onChoose).toHaveBeenCalledExactlyOnceWith({
++      choice: "Close ticked",
++      s1: true,
++      s2: false,
++      s3: true,
++    });
++    for (const button of screen.getAllByRole("button")) {
++      expect(button.hasAttribute("disabled")).toBe(true);
++    }
++  });
++
++  it("submits Leave and Stop with the unchanged ticks", () => {
++    const { onChoose } = draw();
++    fireEvent.click(screen.getByRole("button", { name: "Leave all open" }));
++    expect(onChoose).toHaveBeenCalledExactlyOnceWith({
++      choice: "Leave all open",
++      s1: true,
++      s2: false,
++      s3: false,
++    });
++    cleanup();
++    const stopped = draw();
++    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
++    expect(stopped.onChoose.mock.calls[0][0].choice).toBe("Stop");
++  });
++
++  it("draws a single row with a singular heading", () => {
++    draw(finishedSchema(1));
++    expect(screen.getByText("1 finished session")).toBeDefined();
++  });
++
++  it("draws text from the data as text, never as HTML", () => {
++    const schema = changed(finishedSchema(), (card) => {
++      (card.rows as Record<string, unknown>[])[1].line = "<b>bold</b> **x**";
++    });
++    draw(schema);
++    expect(screen.getByText("<b>bold</b> **x**")).toBeDefined();
++    expect(document.querySelector("b, strong, em")).toBeNull();
++  });
++
++  it("wraps hostile text inside the card instead of widening it", () => {
++    const long = "x".repeat(80);
++    const schema = changed(finishedSchema(), (card) => {
++      const row = (card.rows as Record<string, unknown>[])[0];
++      (row.session as Record<string, unknown>).title = long;
++      row.line = "y".repeat(100);
++    });
++    draw(schema);
++    const root = screen.getByTestId("ae-finished-card");
++    expect(root.className).toContain("@container/mcard");
++    expect(screen.getByRole("link", { name: long }).className).toContain("overflow-wrap:anywhere");
++    expect(screen.getByText("y".repeat(100)).className).toContain("overflow-wrap:anywhere");
++    expect(within(root).getByRole("button", { name: "Stop" }).className).toContain("min-w-0");
++  });
++});
++
++describe("AeAnsweredFinished", () => {
++  it("folds to one line that never says anything closed", () => {
++    const card = aeFinishedCardOf(finishedSchema())!;
++    render(
++      <AeAnsweredFinished
++        card={card}
++        response={{ action: "accept", content: { choice: "Close ticked", s1: true } }}
++      />,
++    );
++    const line = screen.getByTestId("ae-finished-answered");
++    expect(line.textContent).toContain('You picked "Close 1 ticked"');
++    expect(line.textContent).not.toMatch(/closed|sent|delivered/i);
++  });
++});
+diff --git a/web/src/components/blocks/AeFinishedListCard.tsx b/web/src/components/blocks/AeFinishedListCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5e39c2182bbeacd68f76cc5887fe6dc9a8a6270
+--- /dev/null
++++ b/web/src/components/blocks/AeFinishedListCard.tsx
+@@ -0,0 +1,215 @@
++// The master chat's finished-sessions list (omnigent-ae, 2026-11-29): one row per finished
++// session with a box, its title as a link, the pull request chip and a one-line summary. The
++// server decides what closes; the box is only the owner's answer. Drawn from the parsed card
++// data (`@/lib/aeMasterCard`); every word is a plain text node.
++
++import { CheckIcon, CircleCheckBigIcon, InfoIcon, ClockIcon } from "lucide-react";
++import { useState } from "react";
++import { Button } from "@/components/ui/button";
++import { Checkbox } from "@/components/ui/checkbox";
++import {
++  AE_CARD_FIELD,
++  aeFinishedAnsweredLine,
++  type AeFinishedCardData,
++  type AeFinishedRow,
++} from "@/lib/aeMasterCard";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { cn } from "@/lib/utils";
++
++// Text from a session may have no spaces at all; every such string wraps inside the card.
++const WRAP = "[overflow-wrap:anywhere]";
++
++function RowLink({ id, children }: { id: string; children: React.ReactNode }) {
++  const search = sessionNavigationSearch(useLocation().search);
++  return (
++    <Link
++      to={{ pathname: `/c/${id}`, search }}
++      componentId="master_card.open_session"
++      className={cn(
++        WRAP,
++        "min-w-0 font-medium text-foreground underline underline-offset-4 decoration-muted-foreground",
++      )}
++    >
++      {children}
++    </Link>
++  );
++}
++
++function chipText(pr: NonNullable<AeFinishedRow["pr"]>): string {
++  return `${pr.number}${pr.more > 0 ? ` +${pr.more}` : ""} · ${pr.state}`;
++}
++
++export function AeFinishedListCard({
++  card,
++  onChoose,
++  className,
++}: {
++  card: AeFinishedCardData;
++  onChoose: (content: Record<string, string | boolean>) => void;
++  className?: string;
++}) {
++  const [ticks, setTicks] = useState<Record<string, boolean>>(() =>
++    Object.fromEntries(card.rows.map((r) => [r.key, r.ticked])),
++  );
++  // One tap only: a double tap must not post the verdict twice.
++  const [sent, setSent] = useState(false);
++  const count = card.rows.filter((r) => ticks[r.key]).length;
++  const answer = (value: string) => () => {
++    if (sent) return;
++    setSent(true);
++    onChoose({
++      [AE_CARD_FIELD]: value,
++      ...Object.fromEntries(card.rows.map((r) => [r.key, ticks[r.key] === true])),
++    });
++  };
++  const anyMerged = card.rows.some((r) => r.ticked);
++  return (
++    <div
++      role="group"
++      aria-label="Finished sessions"
++      data-testid="ae-finished-card"
++      className={cn(
++        "@container/mcard flex min-w-0 flex-col gap-2.5 rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        className,
++      )}
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
++        <CircleCheckBigIcon className="size-4 shrink-0 text-success" aria-hidden="true" />
++        <span className="font-semibold whitespace-nowrap">Master chat</span>
++        <span className="whitespace-nowrap text-muted-foreground">
++          {card.total === 1 ? "1 finished session" : `${card.total} finished sessions`}
++          {card.more > 0 ? `, ${card.more} more after` : ""}
++        </span>
++        {anyMerged && (
++          <span className="min-w-0 truncate text-xs text-muted-foreground">
++            Merged ones start ticked
++          </span>
++        )}
++        <span
++          data-testid="ae-card-ref"
++          className="ml-auto max-w-full min-w-0 truncate rounded-md border px-1.5 font-mono text-xs text-muted-foreground"
++        >
++          ref {card.ref}
++        </span>
++      </div>
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        {card.rows.map((row) => (
++          <li
++            key={row.key}
++            data-testid="ae-finished-row"
++            className="flex min-w-0 items-start gap-2.5 rounded-md border bg-muted/30 px-2.5 py-2"
++          >
++            <Checkbox
++              className="mt-0.5 border-foreground/50"
++              aria-label={`Close ${row.session.title}`}
++              checked={ticks[row.key] === true}
++              disabled={sent}
++              onCheckedChange={(checked) =>
++                setTicks((t) => ({ ...t, [row.key]: checked === true }))
++              }
++            />
++            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
++              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
++                <RowLink id={row.session.id}>{row.session.title}</RowLink>
++                {row.pr && (
++                  <span
++                    data-testid="ae-finished-chip"
++                    data-state={row.pr.state}
++                    className="max-w-full min-w-0 truncate rounded-2xl border px-2 text-xs leading-5"
++                  >
++                    {chipText(row.pr)}
++                  </span>
++                )}
++                {row.status !== "review" && (
++                  <span
++                    data-testid="ae-finished-status"
++                    className="max-w-full min-w-0 truncate rounded-2xl border border-yellow-600/60 px-2 text-xs leading-5"
++                  >
++                    {row.status}
++                  </span>
++                )}
++                <span className="max-w-full min-w-0 truncate text-xs text-muted-foreground">
++                  {row.age}
++                </span>
++              </div>
++              {row.line && (
++                <span className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
++                  {row.line}
++                </span>
++              )}
++            </div>
++          </li>
++        ))}
++      </ul>
++      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
++        <Button
++          size="sm"
++          aria-label={card.close.value}
++          className={cn(WRAP, "h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal")}
++          disabled={sent || count === 0}
++          onClick={answer(card.close.value)}
++        >
++          {`Close ${count} ticked`}
++        </Button>
++        <Button
++          size="sm"
++          variant="outline"
++          aria-label={card.leave.value}
++          className={cn(WRAP, "h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal")}
++          disabled={sent}
++          onClick={answer(card.leave.value)}
++        >
++          {card.leave.label}
++        </Button>
++        <Button
++          size="sm"
++          variant="ghost"
++          aria-label={card.stop.value}
++          className={cn(
++            WRAP,
++            "ml-auto h-auto min-h-8 max-w-full min-w-0 py-1 whitespace-normal text-muted-foreground",
++          )}
++          disabled={sent}
++          onClick={answer(card.stop.value)}
++        >
++          {card.stop.label}
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++/** An answered list, folded to one line. It never says anything closed (only the server knows). */
++export function AeAnsweredFinished({
++  card,
++  response,
++  className,
++}: {
++  card: AeFinishedCardData;
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null };
++  className?: string;
++}) {
++  const { text, kind } = aeFinishedAnsweredLine(card, response);
++  const Icon = kind === "pick" ? CheckIcon : kind === "expired" ? ClockIcon : InfoIcon;
++  return (
++    <div
++      data-testid="ae-finished-answered"
++      data-state="responded"
++      data-kind={kind}
++      className={cn(
++        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        className,
++      )}
++    >
++      <Icon
++        className={cn(
++          "size-4 shrink-0",
++          kind === "pick" ? "text-success" : "text-muted-foreground",
++        )}
++      />
++      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>Finished sessions</span>
++      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 9e10fc4b795fc04d6f04810ee9cb6fb8c0317854..cd1af2d8a453a898bc50275b814f6bd7bffcf850 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -9,7 +9,7 @@ import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+ import { parseEventLines } from "@/lib/sse";
+ import { useChatStore } from "@/store/chatStore";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
+-import { cardSchema, changed } from "@/lib/aeMasterCardFixture";
++import { cardSchema, changed, finishedSchema } from "@/lib/aeMasterCardFixture";
+ import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
+ 
+ afterEach(() => {
+@@ -2129,6 +2129,64 @@ describe("ApprovalCard — the master chat's question card, patch B (2026-11-29)
+   });
+ });
+ 
++describe("ApprovalCard — the master chat's finished list (2026-11-29)", () => {
++  const MASTER = "feedfeedfeedfeedfeedfeedfeedfeed";
++  const renderList = (
++    over: {
++      conversationId?: string;
++      schema?: Record<string, unknown>;
++      status?: "pending" | "responded";
++      response?: { action: "accept" | "decline"; content?: Record<string, unknown> } | null;
++    } = {},
++  ) => {
++    const client = new QueryClient();
++    client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: MASTER, waiting: 0, unseen: false });
++    return render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <ApprovalCard
++            elicitationId="elic_list"
++            message="Master chat · 3 sessions finished · ref 7Q2K"
++            phase="pre_tool_use"
++            policyName="claude_native_permission"
++            contentPreview=""
++            requestedSchema={over.schema ?? finishedSchema()}
++            status={over.status ?? "pending"}
++            response={over.response ?? null}
++            conversationId={over.conversationId ?? MASTER}
++            requester={null}
++          />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++  };
++
++  it("draws the list in the registered master chat and the ordinary form elsewhere", () => {
++    renderList();
++    expect(screen.getByTestId("ae-finished-card")).toBeDefined();
++    cleanup();
++    renderList({ conversationId: "0123456789abcdef0123456789abcdef" });
++    expect(screen.queryByTestId("ae-finished-card")).toBeNull();
++    expect(screen.getByTestId("approval-card")).toBeDefined();
++  });
++
++  it("falls back to the ordinary form for malformed list data", () => {
++    renderList({ schema: changed(finishedSchema(), (card) => void (card.v = 2)) });
++    expect(screen.queryByTestId("ae-finished-card")).toBeNull();
++    expect(screen.getByTestId("approval-card")).toBeDefined();
++  });
++
++  it("folds an answered list to one line", () => {
++    renderList({
++      status: "responded",
++      response: { action: "accept", content: { choice: "Close ticked", s1: true, s2: false } },
++    });
++    expect(screen.getByTestId("ae-finished-answered").textContent).toContain(
++      'You picked "Close 1 ticked"',
++    );
++  });
++});
++
+ describe("ApprovalCard — slots full ask", () => {
+   const SLOTS =
+     "Slots full: 1 of 1 taken. Run this as the 2nd? 1. Alpha (elapsed 1h) To park one instead, the longest running: Alpha. Accept to run it as overflow, or decline, then park one in the Parking Lot or flip one to review.";
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index f0515c729432ae5add9d6cfc9bf874aeba26d4d3..6da9bf5fe3c0139083d3ea211b7cfa476f685574 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -50,7 +50,7 @@ import { useDescendantSession } from "@/hooks/useChildSessions";
+ import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+-import { useAeMasterCard } from "@/lib/aeMasterCard";
++import { useAeFinishedCard, useAeMasterCard } from "@/lib/aeMasterCard";
+ import { parseAeSlotsFull } from "@/lib/aeSlotsFull";
+ import {
+   type AskUserQuestionPayload,
+@@ -75,6 +75,7 @@ import { AeApprovalPreview, aeFoldsApprovalPreview } from "./AeApprovalPreview";
+ import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AeChoiceButtons } from "./AeChoiceButtons";
+ import { AeClampedMessage } from "./AeClampedMessage";
++import { AeAnsweredFinished, AeFinishedListCard } from "./AeFinishedListCard";
+ import { AeAnsweredQuestion, AeQuestionCard } from "./AeQuestionCard";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+ import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+@@ -367,6 +368,7 @@ export function ApprovalCard({
+   // AE: a one-field enum of 2 to 4 values is one button per value, not a form.
+   const aeChoice = isSchemaForm ? aeChoiceField(requestedSchema) : null;
+   const aeCard = useAeMasterCard(requestedSchema, conversationId, requester != null);
++  const aeFinished = useAeFinishedCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // External URL: the elicitation points to a third-party page (OAuth,
+   // external MCP server, etc.) — show a link. Our own /approve/...
+@@ -551,6 +553,8 @@ export function ApprovalCard({
+   if (status === "responded" && response) {
+     if (aeCard)
+       return <AeAnsweredQuestion card={aeCard} response={response} className={className} />;
++    if (aeFinished)
++      return <AeAnsweredFinished card={aeFinished} response={response} className={className} />;
+     const autoResolved = response.action === "auto_resolved";
+     const promptExpired = autoResolved && response.reason === "unanswered";
+     const accepted = response.action === "accept";
+@@ -724,6 +728,10 @@ export function ApprovalCard({
+ 
+   if (aeCard)
+     return <AeQuestionCard card={aeCard} onChoose={submitSchemaAnswers} className={className} />;
++  if (aeFinished)
++    return (
++      <AeFinishedListCard card={aeFinished} onChoose={submitSchemaAnswers} className={className} />
++    );
+ 
+   // AE: every approval, from any harness, leads with a plain-English line.
+   const aeSummary =
+diff --git a/web/src/lib/aeFinishedCard.test.ts b/web/src/lib/aeFinishedCard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3fbc6d317f4e7fe404bfdb879fb074101ef56d3
+--- /dev/null
++++ b/web/src/lib/aeFinishedCard.test.ts
+@@ -0,0 +1,205 @@
++import { describe, expect, it } from "vitest";
++import { aeFinishedAnsweredLine, aeFinishedCardOf, aeMasterCardOf } from "@/lib/aeMasterCard";
++import { changed, finishedSchema } from "@/lib/aeMasterCardFixture";
++
++type Obj = Record<string, unknown>;
++const rowsOf = (card: Obj) => card.rows as Obj[];
++
++describe("aeFinishedCardOf", () => {
++  it("reads a server-shaped list", () => {
++    const card = aeFinishedCardOf(finishedSchema())!;
++    expect(card.rows).toHaveLength(3);
++    expect(card.rows[0]).toMatchObject({ key: "s1", ticked: true, pr: { number: 418 } });
++    expect(card.rows[1].pr).toBeNull();
++    expect(card.close.value).toBe("Close ticked");
++  });
++
++  it("is never the question card, and the question parser never reads it", () => {
++    expect(aeMasterCardOf(finishedSchema())).toBeNull();
++  });
++
++  it("accepts one row and twelve rows", () => {
++    expect(aeFinishedCardOf(finishedSchema(1))?.rows).toHaveLength(1);
++    expect(aeFinishedCardOf(finishedSchema(12))?.rows).toHaveLength(12);
++  });
++
++  const refusals: [string, (card: Obj, schema: Obj) => void][] = [
++    [
++      "thirteen rows",
++      (c, s) => {
++        c.rows = [...rowsOf(c), { ...rowsOf(c)[0], key: "s13", n: 13 }];
++        c.total = 13;
++        (s.properties as Obj).s13 = { type: "boolean", title: "x", default: true };
++      },
++    ],
++    [
++      "no rows",
++      (c) => {
++        c.rows = [];
++        c.total = 0;
++      },
++    ],
++    [
++      "a wrong version",
++      (c) => {
++        c.v = 2;
++      },
++    ],
++    [
++      "an unknown card key",
++      (c) => {
++        c.extra = 1;
++      },
++    ],
++    [
++      "a total that is not the row count",
++      (c) => {
++        c.total = 2;
++      },
++    ],
++    [
++      "a negative more",
++      (c) => {
++        c.more = -1;
++      },
++    ],
++    [
++      "a row numbered wrong",
++      (c) => {
++        rowsOf(c)[1].n = 5;
++      },
++    ],
++    [
++      "a row key that is not s<n>",
++      (c) => {
++        rowsOf(c)[1].key = "x2";
++      },
++    ],
++    [
++      "a bad session id",
++      (c) => {
++        (rowsOf(c)[0].session as Obj).id = "../x";
++      },
++    ],
++    [
++      "a duplicate session id",
++      (c) => {
++        (rowsOf(c)[1].session as Obj).id = (rowsOf(c)[0].session as Obj).id;
++      },
++    ],
++    [
++      "an unknown status",
++      (c) => {
++        rowsOf(c)[0].status = "done";
++      },
++    ],
++    [
++      "an age over the cap",
++      (c) => {
++        rowsOf(c)[0].age = "x".repeat(41);
++      },
++    ],
++    [
++      "a line over 100",
++      (c) => {
++        rowsOf(c)[0].line = "x".repeat(101);
++      },
++    ],
++    [
++      "an empty line",
++      (c) => {
++        rowsOf(c)[0].line = "";
++      },
++    ],
++    [
++      "a title over 80",
++      (c) => {
++        (rowsOf(c)[0].session as Obj).title = "x".repeat(81);
++      },
++    ],
++    [
++      "an unknown chip state",
++      (c) => {
++        (rowsOf(c)[0].pr as Obj).state = "draft";
++      },
++    ],
++    [
++      "a negative chip more",
++      (c) => {
++        (rowsOf(c)[0].pr as Obj).more = -1;
++      },
++    ],
++    [
++      "a chip number of zero",
++      (c) => {
++        (rowsOf(c)[0].pr as Obj).number = 0;
++      },
++    ],
++    [
++      "an unknown row key",
++      (c) => {
++        rowsOf(c)[0].extra = 1;
++      },
++    ],
++    [
++      "a tick that differs from the schema default",
++      (c) => {
++        rowsOf(c)[1].ticked = true;
++      },
++    ],
++    [
++      "a missing row property",
++      (_c, s) => {
++        delete (s.properties as Obj).s2;
++      },
++    ],
++    [
++      "an extra schema property",
++      (_c, s) => {
++        (s.properties as Obj).s9 = { type: "boolean", default: false };
++      },
++    ],
++    [
++      "a row property that is not boolean",
++      (_c, s) => {
++        ((s.properties as Obj).s1 as Obj).type = "string";
++      },
++    ],
++    [
++      "a different enum order",
++      (_c, s) => {
++        (((s.properties as Obj).choice as Obj).enum as string[]).reverse();
++      },
++    ],
++    [
++      "a close value outside the enum",
++      (c) => {
++        (c.close as Obj).value = "Close all";
++      },
++    ],
++  ];
++  it.each(refusals)("refuses %s", (_name, edit) => {
++    expect(aeFinishedCardOf(changed(finishedSchema(), edit))).toBeNull();
++  });
++});
++
++describe("aeFinishedAnsweredLine", () => {
++  const card = aeFinishedCardOf(finishedSchema())!;
++  const line = (action: string, content?: Obj, reason?: string) =>
++    aeFinishedAnsweredLine(card, { action, content, reason });
++
++  it("counts the ticks the answer carries", () => {
++    expect(line("accept", { choice: "Close ticked", s1: true, s2: true, s3: false })).toEqual({
++      text: 'You picked "Close 2 ticked"',
++      kind: "pick",
++    });
++  });
++  it("names leave, stop, dismissed and the auto cases", () => {
++    expect(line("accept", { choice: "Leave all open" }).text).toBe("Left all open");
++    expect(line("accept", { choice: "Stop" }).text).toBe("Stopped here");
++    expect(line("decline").text).toBe("Dismissed");
++    expect(line("auto_resolved", undefined, "unanswered").text).toBe("Expired, not answered");
++    expect(line("auto_resolved").text).toBe("Closed elsewhere");
++    expect(line("accept", { choice: "other" }).text).toBe("Closed elsewhere");
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index f58bfe0ab261511e16912b9586951765f6aea54b..32ebb6e7ebb312063f2df664d77c0794abcc2211 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -33,6 +33,7 @@ const CAPS = {
+   waited: 40,
+   ref: 8,
+   value: 200,
++  finishedLine: 100,
+ } as const;
+ 
+ export interface AeCardChoice {
+@@ -236,3 +237,149 @@ export function useAeMasterCard(
+   if (mirrored || !conversationId || conversationId !== masterId) return null;
+   return aeMasterCardOf(requestedSchema);
+ }
++
++// The finished-sessions list card (2026-11-29). Same trust model as the question card: the server
++// builds the pop-up and checks what closes; this parser draws it only when every part agrees.
++
++export const AE_FINISHED_MAX_ROWS = 12;
++export type AeFinishedStatus = "review" | "working" | "blocked" | "parked";
++const FINISHED_STATUSES: readonly string[] = ["review", "working", "blocked", "parked"];
++const PR_STATES: readonly string[] = ["merged", "open", "closed"];
++
++export interface AeFinishedRow {
++  key: string;
++  n: number;
++  session: { id: string; title: string };
++  status: AeFinishedStatus;
++  age: string;
++  ticked: boolean;
++  pr: { number: number; more: number; state: "merged" | "open" | "closed" } | null;
++  line: string | null;
++}
++
++export interface AeFinishedCardData {
++  ref: string;
++  total: number;
++  more: number;
++  rows: AeFinishedRow[];
++  close: { value: string; label: string };
++  leave: { value: string; label: string };
++  stop: { value: string; label: string };
++}
++
++function parseFinishedRow(raw: unknown, index: number): AeFinishedRow | null {
++  const r = exact(raw, ["key", "n", "session", "status", "age", "ticked"], ["pr", "line"]);
++  if (!r) return null;
++  const n = whole(r.n);
++  const age = text(r.age, CAPS.waited);
++  if (n !== index + 1 || r.key !== `s${n}` || !age || typeof r.ticked !== "boolean") return null;
++  if (typeof r.status !== "string" || !FINISHED_STATUSES.includes(r.status)) return null;
++  const session = exact(r.session, ["id", "title"]);
++  const id = session && text(session.id, 64);
++  const title = session && text(session.title, CAPS.title);
++  if (!id || !title || !isSessionPath(`/c/${id}`)) return null;
++  let pr: AeFinishedRow["pr"] = null;
++  if ("pr" in r) {
++    const p = exact(r.pr, ["number", "more", "state"]);
++    const number = p && whole(p.number);
++    const more = p && whole(p.more);
++    if (!p || !number || number < 1 || more === null || more < 0) return null;
++    if (typeof p.state !== "string" || !PR_STATES.includes(p.state)) return null;
++    pr = { number, more, state: p.state as "merged" | "open" | "closed" };
++  }
++  let line: string | null = null;
++  if ("line" in r && (line = text(r.line, CAPS.finishedLine)) === null) return null;
++  return {
++    key: `s${n}`,
++    n,
++    session: { id, title },
++    status: r.status as AeFinishedStatus,
++    age,
++    ticked: r.ticked,
++    pr,
++    line,
++  };
++}
++
++/**
++ * The finished list in a pop-up's `requestedSchema`, or null unless every rule holds: version and
++ * kind; one to twelve rows numbered from 1 whose keys, ids, status, chip and line pass; the
++ * schema's own properties are exactly `choice` plus one boolean per row whose default is the
++ * row's tick; and Close, Leave and Stop are the enum's values in that order.
++ */
++export function aeFinishedCardOf(
++  requestedSchema: Record<string, unknown> | null | undefined,
++): AeFinishedCardData | null {
++  if (!requestedSchema || !(AE_CARD_KEY in requestedSchema)) return null;
++  const card = exact(requestedSchema[AE_CARD_KEY], [
++    "v",
++    "kind",
++    "ref",
++    "total",
++    "more",
++    "rows",
++    "close",
++    "leave",
++    "stop",
++  ]);
++  if (!card || card.v !== 1 || card.kind !== "finished") return null;
++  const ref = text(card.ref, CAPS.ref);
++  const total = whole(card.total);
++  const more = whole(card.more);
++  if (!ref || total === null || more === null || more < 0) return null;
++  if (!Array.isArray(card.rows) || card.rows.length < 1) return null;
++  if (card.rows.length > AE_FINISHED_MAX_ROWS || card.rows.length !== total) return null;
++  const rows: AeFinishedRow[] = [];
++  for (const [i, raw] of card.rows.entries()) {
++    const row = parseFinishedRow(raw, i);
++    if (!row) return null;
++    rows.push(row);
++  }
++  if (new Set(rows.map((r) => r.session.id)).size !== rows.length) return null;
++  const close = parseFooter(card.close);
++  const leave = parseFooter(card.leave);
++  const stop = parseFooter(card.stop);
++  if (!close || !leave || !stop) return null;
++  const props = requestedSchema.properties;
++  if (!isObj(props) || Object.keys(props).length !== rows.length + 1) return null;
++  for (const row of rows) {
++    const field = props[row.key];
++    if (!isObj(field) || field.type !== "boolean" || field.default !== row.ticked) return null;
++  }
++  const choice = props[AE_CARD_FIELD];
++  const offered = isObj(choice) && choice.type === "string" ? choice.enum : null;
++  const expected = [close.value, leave.value, stop.value];
++  if (!Array.isArray(offered) || offered.length !== expected.length) return null;
++  if (!expected.every((value, i) => offered[i] === value)) return null;
++  return { ref, total, more, rows, close, leave, stop };
++}
++
++/** The answered finished list, in one line, from what the pop-up recorded. */
++export function aeFinishedAnsweredLine(
++  card: AeFinishedCardData,
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null },
++): { text: string; kind: AeAnsweredKind } {
++  if (response.action === "decline" || response.action === "cancel")
++    return { text: "Dismissed", kind: "dismissed" };
++  if (response.action === "auto_resolved")
++    return response.reason === "unanswered"
++      ? { text: "Expired, not answered", kind: "expired" }
++      : { text: "Closed elsewhere", kind: "elsewhere" };
++  const picked = response.content?.[AE_CARD_FIELD];
++  if (picked === card.leave.value) return { text: "Left all open", kind: "skip" };
++  if (picked === card.stop.value) return { text: "Stopped here", kind: "stop" };
++  if (picked !== card.close.value) return { text: "Closed elsewhere", kind: "elsewhere" };
++  const ticked = card.rows.filter((r) => response.content?.[r.key] === true).length;
++  return { text: `You picked "Close ${ticked} ticked"`, kind: "pick" };
++}
++
++/** The finished list to draw for this pop-up, under the same master chat rules as the question card. */
++export function useAeFinishedCard(
++  requestedSchema: Record<string, unknown> | null | undefined,
++  conversationId: string | null | undefined,
++  mirrored: boolean,
++): AeFinishedCardData | null {
++  const masterId = useAeMasterChatIdIfCached();
++  if (mirrored || !conversationId || conversationId !== masterId) return null;
++  return aeFinishedCardOf(requestedSchema);
++}
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+index badd02ffecf801d88de84390e7c0dcbc6224a520..7ed92a17d6a7e6d6d7585a1ffe9f16381957aa1d 100644
+--- a/web/src/lib/aeMasterCardFixture.ts
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -81,3 +81,41 @@ export function changed(
+   edit(copy["x-ae-card"] as Obj, copy);
+   return copy;
+ }
++
++const FINISHED_VALUES = ["Close ticked", "Leave all open", "Stop"];
++
++/** A server-shaped finished-list pop-up schema: `count` rows, the first merged and ticked. */
++export function finishedSchema(count = 3, extra: Obj = {}): Record<string, unknown> {
++  const rows = Array.from({ length: count }, (_, i) => ({
++    key: `s${i + 1}`,
++    n: i + 1,
++    session: { id: `${i}`.padStart(32, "a"), title: `Session ${i + 1}` },
++    status: i === 2 ? "working" : "review",
++    age: `${i + 1} h`,
++    ticked: i === 0,
++    ...(i === 0 ? { pr: { number: 418, more: 0, state: "merged" } } : {}),
++    ...(i < 2 ? { line: `Shipped item ${i + 1}` } : {}),
++  }));
++  const properties: Obj = Object.fromEntries(
++    rows.map((r) => [r.key, { type: "boolean", title: r.session.title, default: r.ticked }]),
++  );
++  properties.choice = { type: "string", title: "message", enum: FINISHED_VALUES };
++  const [close, leave, stop] = FINISHED_VALUES.map((value) => ({ value, label: value }));
++  return {
++    type: "object",
++    properties,
++    required: ["choice"],
++    "x-ae-card": {
++      v: 1,
++      kind: "finished",
++      ref: "7Q2K",
++      total: count,
++      more: 0,
++      rows,
++      close,
++      leave,
++      stop,
++      ...extra,
++    },
++  };
++}

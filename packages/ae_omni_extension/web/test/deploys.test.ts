@@ -2,29 +2,21 @@
 // which release runs and which waits, and holds the box's automatic deploys for
 // 1, 2 or 3 hours with no confirm step. Resume ends a hold. Every call is
 // mocked: the routes are /v1/ae/release, GET and POST /v1/ae/deploy/hold and
-// POST /v1/ae/deploy/resume.
+// POST /v1/ae/deploy/resume. Since 2026-12-22 the card is a line with a gate;
+// its words (lineState) and its drawing are in deployLine.test.ts.
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DeployHold } from "../src/api";
+import type { AttentionOverview } from "../src/api";
+import { resetAttention, setAttention } from "../src/attentionStore";
 import { resetMenuState } from "../src/cards";
 import { whenText } from "../src/databricks";
-import {
-  activateDeploys,
-  deactivateDeploys,
-  deploysSection,
-  envText,
-  holdLines,
-  holdTile,
-  idleText,
-  leftText,
-  nextDelay,
-  POLL_MS,
-  releaseLines,
-  waitReason,
-  waitingText,
-} from "../src/deploys";
+import { activateDeploys, deactivateDeploys, deploysSection, holdTile, idleText, nextDelay, nextTick, POLL_MS, tooShort, leaveDeploys } from "../src/deploys";
 import { activateFabric, deactivateFabric } from "../src/fabric";
+import { doingText, timeWords } from "../src/board";
+import { resetTiles } from "../src/tiles";
 import type { Release } from "../src/header";
+import lineCss from "../src/deployLine.css?raw";
 import css from "../src/style.css?raw";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
@@ -145,17 +137,20 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
   return node;
 }
 
-/** The ring's time left ("1 h 12 min left"), or null with no hold on (2026-10-20). */
-const left = (node: ParentNode) => node.querySelector(".deploy-ring .ring")?.getAttribute("aria-label") ?? null;
+/** The gate's time left ("1 h 12 min left"), or null with no hold on (a gate that lifts is hidden from readers). */
+const left = (node: ParentNode) =>
+  node.querySelector(".dl-gate:not([hidden]):not([aria-hidden])")?.getAttribute("aria-label")?.replace("Held, ", "") ?? null;
 
-/** What the card says: its lines, then the ring's time left when a hold is on. */
-const lines = (node: ParentNode) => [
-  ...[...node.querySelectorAll(".deploy-line")].map((line) => line.textContent),
-  ...(left(node) ? [left(node)] : []),
-];
+/** The two ends of the line: "v0.18.0.5 Running", "Next release Goes out by itself". */
+const ends = (node: ParentNode) =>
+  [...node.querySelectorAll(".dl-end")].map(
+    (end) => `${end.querySelector(".dl-name")?.textContent} ${end.querySelector(".dl-word")?.textContent}`,
+  );
 
-const mutedLines = (node: ParentNode) =>
-  [...node.querySelectorAll(".deploy-line-muted")].map((line) => line.textContent);
+/** The sentences under the line. */
+const notes = (node: ParentNode) => [...node.querySelectorAll(".dl-say")].map((say) => say.textContent);
+
+const wrongNotes = (node: ParentNode) => [...node.querySelectorAll(".dl-wrong")].map((say) => say.textContent);
 
 /** The card's buttons, not its header's fold toggle (board.ts). */
 const buttons = (node: ParentNode) => [
@@ -195,71 +190,7 @@ afterEach(() => {
 });
 
 describe("the words", () => {
-  it("says which release waits and for how many busy sessions", () => {
-    expect(waitingText(release())).toBeNull();
-    const waiting = release({ latest: "ae-v0.18.0.6", state: "waiting" });
-    expect(waitingText(waiting)).toBe("ae-v0.18.0.6 is waiting to deploy");
-    expect(waitingText({ ...waiting, mid_turn: 1 })).toBe(
-      "ae-v0.18.0.6 is waiting to deploy for 1 busy session",
-    );
-    expect(waitingText({ ...waiting, mid_turn: 2 })).toBe(
-      "ae-v0.18.0.6 is waiting to deploy for 2 busy sessions",
-    );
-  });
-
-  it("says a hold, not busy sessions, is what a waiting release waits for", () => {
-    const waiting = release({ latest: "ae-v0.18.0.7", state: "waiting", mid_turn: 2 });
-    expect(waitingText(waiting, true)).toBe("ae-v0.18.0.7 is waiting for the hold to end");
-    expect(waitingText({ ...waiting, latest: null }, true)).toBe(
-      "A newer release is waiting for the hold to end",
-    );
-    expect(waitingText(waiting, false)).toBe("ae-v0.18.0.7 is waiting to deploy for 2 busy sessions");
-    expect(releaseLines(waiting, null, true).map((line) => line.text)).toEqual([
-      "ae-v0.18.0.5 \u2192 ae-v0.18.0.7 queued",
-      "Waiting for the hold to end",
-    ]);
-    expect(waitReason(waiting, false)).toBe("Waiting for 2 busy sessions");
-    expect(waitReason({ ...waiting, mid_turn: 0 }, false)).toBeNull();
-  });
-
-  it("says the newest release is unknown, with the reason", () => {
-    expect(releaseLines(release({ state: "unknown", error: "GitHub answered 502" }), null)).toEqual(
-      [
-        {
-          text: "Running ae-v0.18.0.5",
-          muted: false,
-          release: { running: "ae-v0.18.0.5", queued: null },
-        },
-        { text: "The newest release is unknown (GitHub answered 502).", muted: true },
-      ],
-    );
-    expect(releaseLines(null, new Error("server down"))).toEqual([
-      { text: "The newest release is unknown (server down).", muted: true },
-    ]);
-  });
-
-  it("names the settings the server lacks, and stays quiet when none or unknown", () => {
-    expect(envText(["AE_LIMITS_STATE_FILE"])).toBe(
-      "The server lacks 1 setting config/server.env.example sets: AE_LIMITS_STATE_FILE.",
-    );
-    expect(releaseLines(release({ env_missing: ["AE_A", "AE_B"] }), null).at(-1)).toEqual({
-      text: "The server lacks 2 settings config/server.env.example sets: AE_A, AE_B.",
-      muted: false,
-    });
-    expect(envText([])).toBeNull();
-    expect(envText(null)).toBeNull();
-    expect(envText(undefined)).toBeNull();
-  });
-
-  it("counts the time left in hours and minutes, rounded up", () => {
-    expect(leftText(72 * 60)).toBe("1 h 12 min left");
-    expect(leftText(72 * 60 - 1)).toBe("1 h 12 min left");
-    expect(leftText(7200)).toBe("2 h left");
-    expect(leftText(600)).toBe("10 min left");
-    expect(leftText(30)).toBe("1 min left");
-  });
-
-  it("says deploys run on their own when nothing holds them", () => {
+  it("says what a hold does, for the label on the hold buttons", () => {
     expect(idleText([1, 2, 3])).toBe(
       "Deploys run automatically. A hold pauses them for up to 3 hours and ends on its own.",
     );
@@ -270,7 +201,11 @@ describe("the words", () => {
     expect(nextDelay(notHeld(), NOW, NOW)).toBe(POLL_MS);
     expect(nextDelay(held(), NOW, NOW)).toBe(POLL_MS);
     expect(nextDelay(held({ remaining_s: 20 }), NOW, NOW)).toBe(21_000);
-    expect(nextDelay(held({ remaining_s: 20 }), NOW, NOW + 30_000)).toBe(1000);
+    // The check at the end failed: back to the usual pace. No check yet: soon.
+    expect(nextDelay(held({ remaining_s: 20 }), NOW, NOW + 21_000, true)).toBe(POLL_MS);
+    expect(nextDelay(held({ remaining_s: 20 }), NOW, NOW + 21_000)).toBe(1000);
+    // A server that keeps answering a hold with no time left is not asked every second.
+    expect(nextDelay(held({ remaining_s: 0 }), NOW, NOW)).toBe(POLL_MS);
   });
 });
 
@@ -289,36 +224,45 @@ describe("the section on the page", () => {
     const heading = document.getElementById("admin-deploys-h");
     expect(heading?.tagName).toBe("H3");
     expect(heading?.textContent).toBe("Deploys");
-    expect(first?.querySelector<HTMLElement>(".deploy-pill")?.hidden).toBe(true);
-    expect(lines(first as HTMLElement)).toEqual([
-      "Running ae-v0.18.0.5",
-      "Deploys run automatically. A hold pauses them for up to 3 hours and ends on its own.",
-    ]);
+    expect(ends(first as HTMLElement)).toEqual(["v0.18.0.5 Running", "Next release Goes out by itself"]);
+    expect(notes(first as HTMLElement)).toEqual([]);
+    expect(first?.querySelector(".deploy-label")?.getAttribute("title")).toBe(idleText([1, 2, 3]));
+    // The same sentence describes the buttons' group, since the label never takes the focus.
+    const help = first?.querySelector(".deploy-hold")?.getAttribute("aria-describedby");
+    expect(document.getElementById(help ?? "")?.textContent).toBe(idleText([1, 2, 3]));
+    // Its settings stay one press away.
+    expect(first?.querySelector(".admin-gear")?.getAttribute("aria-label")).toBe("Settings for Deploys");
   });
 
-  it("shows the holder's name only, with the full address in the title", () => {
+  it("shows the holder's name only, with the full address in the title", async () => {
     const email = "pat.lee@example.com";
-    const [line] = holdLines(held({ set_by: email }), null, NOW);
-    expect(line?.text).toBe(`Held until ${whenText(Date.parse(UNTIL), NOW)} by pat.lee`);
-    expect(line?.by).toMatchObject({ name: "pat.lee", full: email });
     expect(holdTile(held({ set_by: email }), null, NOW, NOW)).toMatchObject({
       note: "held by pat.lee",
       title: `Held by ${email}`,
     });
     // A value with no "@" shows whole, with no tooltip to add.
-    expect(holdLines(held({ set_by: "Owner" }), null, NOW)[0]?.by?.name).toBe("Owner");
     expect(holdTile(held({ set_by: "Owner" }), null, NOW, NOW).title).toBeUndefined();
+    const { context } = stubContext({
+      [GET_RELEASE]: [ok(release())],
+      [GET_HOLD]: [ok(held({ set_by: email }))],
+    });
+    const node = await mount(context);
+    const span = node.querySelector<HTMLElement>(".dl-holder");
+    expect(span?.textContent).toBe("pat.lee");
+    expect(span?.title).toBe(email);
   });
 
-  it("draws the holder in a span that never breaks and carries the address", async () => {
-    const { context } = stubContext({
+  it("turns the holder into you once Needs you has named the viewer, with no request of its own", async () => {
+    const { context, request } = stubContext({
       [GET_RELEASE]: [ok(release())],
       [GET_HOLD]: [ok(held({ set_by: "pat.lee@example.com" }))],
     });
     const node = await mount(context);
-    const span = node.querySelector<HTMLElement>(".deploy-holder");
-    expect(span?.textContent).toBe("pat.lee");
-    expect(span?.title).toBe("pat.lee@example.com");
+    const before = request.mock.calls.length;
+    setAttention({ items: [], me: "Pat.Lee@example.com" } as unknown as AttentionOverview);
+    expect(notes(node)[0]).toBe(`Held until ${whenText(Date.parse(UNTIL), NOW)} by you.`);
+    expect(request.mock.calls).toHaveLength(before);
+    resetAttention();
   });
 
   it("says what runs, what waits and the time left on a hold, with Resume", async () => {
@@ -327,20 +271,20 @@ describe("the section on the page", () => {
       [GET_HOLD]: [ok(held())],
     });
     const node = await mount(context);
-    expect(lines(node)).toEqual([
-      "ae-v0.18.0.5 \u2192 ae-v0.18.0.6 queued",
-      "Waiting for the hold to end",
-      `Held until ${whenText(Date.parse(UNTIL), NOW)} by Owner`,
-      "1 h 12 min left",
+    expect(ends(node)).toEqual(["v0.18.0.5 Running", "v0.18.0.6 Waiting"]);
+    expect(notes(node)).toEqual([
+      `Held until ${whenText(Date.parse(UNTIL), NOW)} by Owner.`,
+      "After that it waits for 2 busy chats.",
     ]);
-    expect(mutedLines(node)).toEqual(["Waiting for the hold to end"]);
-    expect(node.querySelector(".ring-big")?.textContent).toBe("1:12");
-    expect(node.querySelector<HTMLElement>(".deploy-pill")?.hidden).toBe(false);
+    expect(left(node)).toBe("1 h 12 min left");
+    expect(node.querySelector(".dl-clock")?.textContent).toBe("Held 1:12");
+    expect(node.querySelector(".deploy-label")?.textContent).toBe("Change hold");
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h", "Resume"]);
     // Icons are decorative Tabler svgs beside the words; no emoji anywhere.
-    // The hold control's first segment carries the pause icon for all three (2026-10-20).
-    expect(buttons(node).map((item) => item.querySelectorAll("svg").length)).toEqual([1, 0, 0, 1]);
-    for (const svg of node.querySelectorAll(".deploy-acts svg")) {
+    expect(buttons(node).map((item) => item.querySelectorAll("svg").length)).toEqual([0, 0, 0, 1]);
+    const svgs = [...node.querySelectorAll("svg")];
+    expect(svgs).toHaveLength(3);
+    for (const svg of svgs) {
       expect(svg.getAttribute("aria-hidden")).toBe("true");
     }
     expect(node.textContent).not.toMatch(/\p{Extended_Pictographic}/u);
@@ -358,17 +302,16 @@ describe("the section on the page", () => {
     expect(left(node)).toBe("1 h 11 min left");
   });
 
-  it("offers only the Hold buttons when nothing is held, and says one busy session", async () => {
+  it("offers only the Hold buttons when nothing is held, and says one busy chat", async () => {
     const { context } = stubContext({
       [GET_RELEASE]: [ok(release({ latest: "ae-v0.18.0.6", state: "waiting", mid_turn: 1 }))],
       [GET_HOLD]: [ok(notHeld())],
     });
     const node = await mount(context);
-    expect(lines(node)).toEqual([
-      "ae-v0.18.0.5 \u2192 ae-v0.18.0.6 queued",
-      "Waiting for 1 busy session",
-      "Deploys run automatically. A hold pauses them for up to 3 hours and ends on its own.",
-    ]);
+    expect(ends(node)).toEqual(["v0.18.0.5 Running", "v0.18.0.6 Waiting"]);
+    expect(notes(node)).toEqual(["Waits for 1 busy chat."]);
+    expect(left(node)).toBeNull();
+    expect(node.querySelector(".deploy-label")?.textContent).toBe("Hold deploys");
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
   });
 
@@ -378,9 +321,9 @@ describe("the section on the page", () => {
       [GET_HOLD]: [ok(notHeld({ error: "the hold file is not valid JSON" }))],
     });
     const node = await mount(context);
-    expect(mutedLines(node)).toEqual([
-      "The newest release is unknown (GitHub answered 502).",
+    expect(wrongNotes(node)).toEqual([
       "The hold could not be read (the hold file is not valid JSON), so deploys go ahead.",
+      "The newest release is unknown (GitHub answered 502).",
     ]);
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
   });
@@ -388,9 +331,10 @@ describe("the section on the page", () => {
   it("says why when both reads fail, and still offers a hold", async () => {
     const { context } = stubContext({});
     const node = await mount(context);
-    expect(mutedLines(node)).toEqual([
-      "The newest release is unknown (GET /v1/ae/release answered 500).",
+    expect(ends(node)).toEqual(["Release Unknown", "Next release Unknown"]);
+    expect(wrongNotes(node)).toEqual([
       "The hold could not be read (no reply queued for /v1/ae/deploy/hold).",
+      "The release could not be read (GET /v1/ae/release answered 500).",
     ]);
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
   });
@@ -422,7 +366,8 @@ describe("hold and resume", () => {
     const until = whenText(Date.parse("2026-10-20T04:34:00Z"), NOW);
     expect(statusOf(node)).toBe(`Deploys are on hold until ${until}.`);
     expect(node.querySelector(".deploy-status .notice-ok")).not.toBeNull();
-    expect(lines(node).slice(-2)).toEqual([`Held until ${until} by Owner`, "2 h left"]);
+    expect(notes(node)[0]).toBe(`Held until ${until} by Owner.`);
+    expect(left(node)).toBe("2 h left");
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h", "Resume"]);
     expect(buttons(node).some((item) => item.disabled)).toBe(false);
     // The hold came with the answer; the release is read again.
@@ -430,8 +375,50 @@ describe("hold and resume", () => {
     expect(gate.pending(GET_HOLD)).toBe(0);
     gate.answer(GET_RELEASE, ok(release({ running: "ae-v0.18.0.6", latest: "ae-v0.18.0.6" })));
     await flush();
-    expect(lines(node)[0]).toBe("Running ae-v0.18.0.6");
+    expect(ends(node)[0]).toBe("v0.18.0.6 Running");
     expect(statusOf(node)).toBe(`Deploys are on hold until ${until}.`);
+  });
+
+  it("blocks a choice that ends before the hold in force, and frees it as the time counts down", async () => {
+    const { context, request } = stubContext({
+      [GET_RELEASE]: Array.from({ length: 5 }, () => ok(release())),
+      [GET_HOLD]: [ok(held({ remaining_s: 3600 + 30 }))],
+      [POST_HOLD]: [ok(held({ remaining_s: 3600 }))],
+    });
+    const node = await mount(context);
+    const blocked = () => buttons(node).filter((item) => item.getAttribute("aria-disabled") === "true").map(nameOf);
+    expect(blocked()).toEqual(["Hold 1 h"]);
+    const one = buttonNamed(node, "Hold 1 h");
+    expect(one.title).toBe("The hold already runs longer. Resume first.");
+    one.click();
+    await flush();
+    expect(callsTo(request, POST_HOLD)).toHaveLength(0);
+    // Reachable by keyboard, and the focus stays over the redraw that frees it.
+    one.focus();
+    await vi.advanceTimersByTimeAsync(30_100);
+    expect(blocked()).toEqual([]);
+    expect((document.activeElement as HTMLElement).dataset.focusKey).toBe("deploy:hold:1");
+    expect(buttonNamed(node, "Hold 1 h").title).toBe("Pause deploys for 1 h from now");
+    buttonNamed(node, "Hold 1 h").click();
+    await flush();
+    expect(callsTo(request, POST_HOLD)).toHaveLength(1);
+  });
+
+  it("never blocks a choice that extends the hold, and none with no hold on", () => {
+    const runs = held({ remaining_s: 2 * 3600 });
+    expect([1, 2, 3].map((hours) => tooShort(hours, runs, NOW, NOW))).toEqual([true, false, false]);
+    expect([1, 2, 3].map((hours) => tooShort(hours, runs, NOW, NOW + 3600_000))).toEqual([false, false, false]);
+    for (const none of [null, notHeld()]) expect(tooShort(1, none, NOW, NOW)).toBe(false);
+  });
+
+  it("keeps the same buttons over a redraw that changes nothing about them", async () => {
+    const { context } = stubContext({ [GET_RELEASE]: [ok(release())], [GET_HOLD]: [ok(held())] });
+    const node = await mount(context);
+    const before = buttons(node);
+    await vi.advanceTimersByTimeAsync(59_000);
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+    expect(buttons(node).every((item, i) => item === before[i])).toBe(true);
   });
 
   it("resumes with a POST and drops Resume", async () => {
@@ -446,11 +433,29 @@ describe("hold and resume", () => {
     expect(callsTo(request, POST_RESUME)).toHaveLength(1);
     expect(statusOf(node)).toBe("Deploys resumed. They run automatically again.");
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
-    expect(lines(node)).toContain(
-      "Deploys run automatically. A hold pauses them for up to 3 hours and ends on its own.",
-    );
+    expect(ends(node)[1]).toBe("Next release Goes out by itself");
+    expect(left(node)).toBeNull();
     expect(callsTo(request, GET_RELEASE)).toHaveLength(2);
     expect(callsTo(request, GET_HOLD)).toHaveLength(1);
+  });
+
+  it("drops a failed action's message on the next good status read, 30 seconds on, and on leaving the tab", async () => {
+    const { context } = stubContext({
+      [GET_RELEASE]: Array.from({ length: 8 }, () => ok(release())),
+      [GET_HOLD]: Array.from({ length: 8 }, () => ok(notHeld())),
+      [POST_HOLD]: [failed(500, "No."), failed(500, "No.")],
+    });
+    const node = await mount(context);
+    buttonNamed(node, "Hold 1 h").click();
+    await flush();
+    // The read right after the failure keeps it; the poll a minute later does not.
+    expect(statusOf(node)).toBe("Could not hold deploys: No.");
+    await vi.advanceTimersByTimeAsync(POLL_MS + 1000);
+    expect(statusOf(node)).toBe("");
+    buttonNamed(node, "Hold 1 h").click();
+    await flush();
+    leaveDeploys();
+    expect(statusOf(node)).toBe("");
   });
 
   it("says why an action failed on the status line and frees the buttons", async () => {
@@ -465,7 +470,7 @@ describe("hold and resume", () => {
     expect(statusOf(node)).toBe("Could not hold deploys: The deploy hold could not be saved.");
     expect(node.querySelector(".deploy-status .notice-error")?.getAttribute("role")).toBe("alert");
     // The hold read before still shows, and every button is back.
-    expect(lines(node)).toContain("1 h 12 min left");
+    expect(left(node)).toBe("1 h 12 min left");
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h", "Resume"]);
     expect(buttons(node).some((item) => item.disabled)).toBe(false);
   });
@@ -491,7 +496,7 @@ describe("hold and resume", () => {
     gate.answer(GET_HOLD, ok(notHeld()));
     await flush();
     expect(buttonNames(node)).toContain("Resume");
-    expect(lines(node)).toContain("1 h left");
+    expect(left(node)).toBe("1 h left");
   });
 });
 
@@ -515,8 +520,10 @@ describe("review fixes", () => {
     gate.answer(GET_RELEASE, ok(release()));
     gate.answer(GET_HOLD, failed(500, "boom"));
     await flush();
-    expect(lines(node).some((line) => line?.startsWith("The hold could not be read"))).toBe(true);
-    expect(lines(node).some((line) => line?.startsWith("Held until"))).toBe(true);
+    expect(wrongNotes(node)).toEqual(["The hold could not be read (boom)."]);
+    expect(notes(node)).toContain("Showing the last answer.");
+    expect(notes(node).some((line) => line?.startsWith("Held until"))).toBe(true);
+    expect(left(node)).toBe("1 h 11 min left");
     expect(buttonNames(node)).toContain("Resume");
   });
 
@@ -540,7 +547,7 @@ describe("review fixes", () => {
     gate.answer(GET_RELEASE, ok(release()));
     gate.answer(GET_HOLD, ok(held({ remaining_s: 3600 })));
     await flush();
-    expect(lines(node)).toContain("1 h left");
+    expect(left(node)).toBe("1 h left");
     expect(buttonNames(node)).toContain("Resume");
     // The hold now differs from the state at the failure: the failure notice clears.
     expect(statusOf(node)).toBe("");
@@ -556,7 +563,7 @@ describe("review fixes", () => {
     gate.answer(GET_RELEASE, ok(release()));
     gate.answer(GET_HOLD, ok(held({ until: "2026-10-20T05:34:00Z", remaining_s: 3 * 3600 })));
     await flush();
-    expect(lines(node)).toContain("3 h left");
+    expect(left(node)).toBe("3 h left");
     expect(statusOf(node)).toBe("");
   });
 
@@ -661,18 +668,105 @@ describe("keeping it fresh", () => {
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
   });
 
+  it("counts from the hold's own answer and redraws at each minute, with the release never answering", async () => {
+    const gate = gatedContext();
+    const node = await mount(gate.context);
+    gate.answer(GET_HOLD, ok(held({ remaining_s: 72 * 60 + 10 })));
+    await flush();
+    expect(left(node)).toBe("1 h 13 min left");
+    const calls = gate.request.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(left(node)).toBe("1 h 13 min left");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(left(node)).toBe("1 h 12 min left");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(left(node)).toBe("1 h 11 min left");
+    // A late release answer does not restart the hold's clock.
+    gate.answer(GET_RELEASE, ok(release()));
+    await flush();
+    expect(left(node)).toBe("1 h 11 min left");
+    expect(gate.request.mock.calls).toHaveLength(calls);
+    deactivateDeploys();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ticks just past the minute, and only while a hold counts down", () => {
+    expect(nextTick(held({ remaining_s: 130 }), NOW, NOW)).toBe(10_050);
+    expect(nextTick(held({ remaining_s: 120 }), NOW, NOW)).toBe(60_050);
+    expect(nextTick(held({ remaining_s: 20 }), NOW, NOW + 20_000)).toBeNull();
+    for (const none of [null, notHeld()]) expect(nextTick(none, NOW, NOW)).toBeNull();
+  });
+
+  it("drops the gate when a hold's time is up and the reads fail, and reads at the usual pace again", async () => {
+    const { context, request } = stubContext({
+      [GET_RELEASE]: [ok(release())],
+      [GET_HOLD]: [ok(held({ remaining_s: 20 }))],
+    });
+    const node = await mount(context);
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(callsTo(request, GET_HOLD)).toHaveLength(2);
+    expect(left(node)).toBeNull();
+    expect(wrongNotes(node)[0]).toContain("The hold could not be read");
+    expect(notes(node)).toContain(`The hold should have ended at ${whenText(Date.parse(UNTIL), NOW)}; not confirmed yet.`);
+    expect(holdTile(held({ remaining_s: 20 }), null, NOW, NOW + 21_000)).toMatchObject({ value: "Unknown", note: "should have ended" });
+    // The hold may still be on, so Resume stays.
+    expect(buttonNames(node)).toContain("Resume");
+    await vi.advanceTimersByTimeAsync(POLL_MS - 100);
+    expect(callsTo(request, GET_HOLD)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(callsTo(request, GET_HOLD)).toHaveLength(3);
+  });
+
+  it("checks a hold's end within a second when a slow release read outlasted it", async () => {
+    const gate = gatedContext();
+    const node = await mount(gate.context);
+    gate.answer(GET_HOLD, ok(held({ remaining_s: 5 })));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(notes(node)[0]).toContain("not confirmed yet");
+    gate.answer(GET_RELEASE, ok(release()));
+    await flush();
+    expect(gate.pending(GET_HOLD)).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gate.pending(GET_HOLD)).toBe(1);
+    gate.answer(GET_HOLD, ok(notHeld()));
+    gate.answer(GET_RELEASE, ok(release()));
+    await flush();
+    expect(ends(node)[1]).toBe("Next release Goes out by itself");
+    expect(notes(node)).toEqual([]);
+  });
+
+  it("clears the action's own line once its hold is past its end, and keeps a failed action's", async () => {
+    const { context } = stubContext({
+      [GET_RELEASE]: [ok(release()), ok(release())],
+      [GET_HOLD]: [ok(notHeld())],
+      [POST_HOLD]: [ok(held({ remaining_s: 20 }))],
+      [POST_RESUME]: [failed(500, "server down")],
+    });
+    const node = await mount(context);
+    buttonNamed(node, "Hold 1 h").click();
+    await flush();
+    expect(statusOf(node)).toContain("Deploys are on hold until");
+    await vi.advanceTimersByTimeAsync(20_100);
+    expect(statusOf(node)).toBe("");
+    expect(notes(node)[0]).toContain("not confirmed yet");
+    buttonNamed(node, "Resume").click();
+    await flush();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(statusOf(node)).toBe("Could not resume deploys: server down");
+  });
+
   it("lets nothing that answers after the page closed touch the section", async () => {
     const gate = gatedContext();
     const node = deploysSection();
     document.getElementById("root")?.appendChild(node);
     activateDeploys(gate.context, node);
     await flush();
-    expect(lines(node)).toEqual(["Reading..."]);
+    expect(ends(node)).toEqual(["Release Reading...", "Next release Reading..."]);
     deactivateDeploys();
     gate.answer(GET_RELEASE, ok(release()));
     gate.answer(GET_HOLD, ok(held()));
     await flush();
-    expect(lines(node)).toEqual(["Reading..."]);
+    expect(ends(node)).toEqual(["Release Reading...", "Next release Reading..."]);
     expect(buttonNames(node)).toEqual(["Hold 1 h", "Hold 2 h", "Hold 3 h"]);
   });
 
@@ -696,16 +790,22 @@ describe("keeping it fresh", () => {
 });
 
 describe("phone layout", () => {
-  it("wraps the buttons at 375 px and gives them the 44 px touch targets", () => {
-    const block = (selector: string) => {
-      const start = css.indexOf(`${selector} {`);
-      expect(start, `${selector} rule`).toBeGreaterThanOrEqual(0);
-      return css.slice(start, css.indexOf("}", start));
-    };
-    expect(block(".deploy-acts")).toContain("flex-wrap: wrap");
-    expect(block(".deploy-line")).toContain("overflow-wrap: anywhere");
-    // The card is a Fabric card, so Fabric's 44 px rule covers its buttons.
-    expect(deploysSection().querySelector(".card-fabric")).not.toBeNull();
-    expect(css).toMatch(/\.card-fabric \.btn \{\s*min-height: 44px;\s*min-width: 44px;\s*\}/);
+  it("follows the card's own width and gives the buttons 44 px touch targets", () => {
+    expect(lineCss).toContain("container: deploycard / inline-size");
+    expect(lineCss).toContain("@container deploycard (max-width: 560px)");
+    expect(lineCss).toMatch(/pointer: coarse\) \{\s*\.deploy-seg \.deploy-seg-btn,\s*\.deploy-acts > \.deploy-btn \{\s*min-height: 44px;/);
+    // The card's rules left the shared sheet whole.
+    expect(css).not.toContain(".deploy-");
+  });
+});
+
+describe("the Deploys row on the Services tab (2026-12-23)", () => {
+  it("says since when it is old after a failed read, and a redraw does not move that time", async () => {
+    resetTiles();
+    const { context } = stubContext({ [GET_RELEASE]: [ok(release())], [GET_HOLD]: [ok(notHeld())] });
+    await mount(context);
+    expect(doingText("deploys")).not.toContain("Not refreshed");
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3 + 1000);
+    expect(doingText("deploys")).toMatch(new RegExp(`^No hold, .*Not refreshed since ${timeWords(NOW)}$`));
   });
 });

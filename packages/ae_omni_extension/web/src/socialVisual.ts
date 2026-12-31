@@ -6,7 +6,7 @@
 // after the tap would outlast the tap's permission to open the share sheet.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
-import { fetchSocialVisual, type SocialMadeVisual, type SocialSlot } from "./api";
+import { AeRequestError, fetchSocialVisual, type SocialMadeVisual, type SocialSlot, type SocialThumb } from "./api";
 
 /** Pieces asked for at once; a 3 MB picture is about 175 of them. */
 const PARALLEL = 4;
@@ -14,6 +14,8 @@ const PARALLEL = 4;
 const loaded = new Map<string, Blob>();
 const loading = new Map<string, Promise<Blob | null>>();
 const failed = new Set<string>();
+/** Failed because the server has no such picture (404); known until a load brings one. */
+const missing = new Set<string>();
 
 /**
  * What a cached picture belongs to: the slot and the picture's identity (the video id, or the
@@ -27,7 +29,12 @@ export function resetVisuals(): void {
   loaded.clear();
   loading.clear();
   failed.clear();
+  missing.clear();
   previews.clear();
+  sizing.clear();
+  motions.clear();
+  motionLoading.clear();
+  motionWanted.clear();
 }
 
 /** The picture if it has loaded; never waits. */
@@ -55,19 +62,68 @@ const madeCandidate = (slot: SocialSlot): string | undefined =>
 async function download(
   context: ExtensionContext,
   slotId: string,
-  pick: { c?: string; preview?: boolean } = {},
+  pick: Parameters<typeof fetchSocialVisual>[3] = {},
+  progress?: (done: number, parts: number) => void,
+  begun?: (first: Uint8Array) => void,
+  video?: string,
 ): Promise<Blob> {
-  const first = await fetchSocialVisual(context, slotId, 0, pick);
+  const ask = async (part: number) => {
+    const got = await fetchSocialVisual(context, slotId, part, pick);
+    // The server can move a thumbnail to another video: never mix two, or keep one under the wrong key.
+    if (video && got.video_id !== undefined && got.video_id !== video) throw new Error("the video changed; reload the post");
+    return got;
+  };
+  const first = await ask(0);
+  let done = 1;
+  progress?.(done, first.parts);
   const pieces: Uint8Array[] = new Array<Uint8Array>(first.parts);
   pieces[0] = decode(first.data);
+  begun?.(pieces[0]);
   const rest = Array.from({ length: first.parts - 1 }, (_, i) => i + 1);
   const worker = async (): Promise<void> => {
     for (let part = rest.shift(); part !== undefined; part = rest.shift()) {
-      pieces[part] = decode((await fetchSocialVisual(context, slotId, part, pick)).data);
+      pieces[part] = decode((await ask(part)).data);
+      done += 1;
+      progress?.(done, first.parts);
     }
   };
   await Promise.all(Array.from({ length: Math.min(PARALLEL, rest.length) }, worker));
   return new Blob(pieces as BlobPart[], { type: first.type });
+}
+
+export interface PixelSize {
+  width: number;
+  height: number;
+}
+
+/** The size a JPEG or a PNG gives at its start; null when it is not in *bytes*. */
+export function sizeIn(bytes: Uint8Array): PixelSize | null {
+  const at = (i: number, n: number): number => bytes.subarray(i, i + n).reduce((all, b) => all * 256 + b, 0);
+  let height = 0;
+  let width = 0;
+  if (bytes.length >= 24 && at(0, 4) === 0x89504e47) [width, height] = [at(16, 4), at(20, 4)];
+  else if (at(0, 2) === 0xffd8)
+    for (let i = 2; i + 9 <= bytes.length && bytes[i] === 0xff; i += 2 + at(i + 2, 2)) {
+      const kind = bytes[i + 1];
+      // A frame header (SOF); C4, C8 and CC in the same range are tables.
+      if (kind < 0xc0 || kind > 0xcf || kind === 0xc4 || kind === 0xc8 || kind === 0xcc) continue;
+      [height, width] = [at(i + 5, 2), at(i + 7, 2)];
+      break;
+    }
+  return width && height ? { width, height } : null;
+}
+
+/** The size of each full picture asked for, known from its first piece. */
+const sizing = new Map<string, Promise<PixelSize | null>>();
+/** How large *slot*'s picture will be, before all of it is here; null when that is not known. */
+export const visualSize = (slot: SocialSlot): Promise<PixelSize | null> => sizing.get(keyOf(slot)) ?? Promise.resolve(null);
+
+function downloadFull(context: ExtensionContext, slot: SocialSlot): Promise<Blob> {
+  let tell: (size: PixelSize | null) => void = () => undefined;
+  sizing.set(keyOf(slot), new Promise((resolve) => (tell = resolve)));
+  const task = download(context, slot.id, { c: madeCandidate(slot) }, undefined, (first) => tell(sizeIn(first)));
+  task.catch(() => tell(null));
+  return task;
 }
 
 /**
@@ -75,28 +131,74 @@ async function download(
  * server could not fetch it. A failure is not remembered, so opening the post again retries.
  */
 export function loadVisual(context: ExtensionContext, slot: SocialSlot): Promise<Blob | null> {
-  if (!slot.visual) return Promise.resolve(null);
-  const key = keyOf(slot);
+  return slot.visual ? loadOnce(keyOf(slot), () => downloadFull(context, slot)) : Promise.resolve(null);
+}
+
+function loadOnce(key: string, begin: () => Promise<Blob>): Promise<Blob | null> {
   const have = loaded.get(key);
   if (have) return Promise.resolve(have);
   const pending = loading.get(key);
   if (pending) return pending;
   failed.delete(key);
-  const task = download(context, slot.id, { c: madeCandidate(slot) }).then(
+  const task = begin().then(
     (blob) => {
       loaded.set(key, blob);
+      missing.delete(key);
       loading.delete(key);
       return blob;
     },
-    () => {
+    (error: unknown) => {
       loading.delete(key);
       failed.add(key);
+      if (error instanceof AeRequestError && error.status === 404) missing.add(key);
+      else missing.delete(key);
       return null;
     },
   );
   loading.set(key, task);
   return task;
 }
+
+/** *slot*'s picture for one look: the one kept here, or on its way, else a download that is not kept. */
+export function lookAtVisual(context: ExtensionContext, slot: SocialSlot): Promise<Blob | null> {
+  const key = keyOf(slot);
+  if (loaded.has(key) || loading.has(key)) return loadVisual(context, slot);
+  return downloadFull(context, slot).catch(() => null);
+}
+
+/** *blob* came for *slot*'s picture and cannot be shown: it failed, and the next load asks for it again. */
+export const spoilVisual = (slot: SocialSlot, blob: Blob): void => spoil(keyOf(slot), blob);
+
+function spoil(key: string, blob: Blob): void {
+  if (loaded.get(key) !== blob) return;
+  loaded.delete(key);
+  failed.add(key);
+}
+
+// ── Thumbnails to download (2026-12-29): the Short's and the video's, beside the picture the post shares ──
+
+/** The wide one has the key a post's own thumbnail has, so the two are one download. */
+const thumbKey = (slot: SocialSlot, thumb: SocialThumb): string => `${slot.id}|${thumb.id === "short" ? "short:" : ""}${thumb.key}`;
+
+/** *thumb* and the picture *slot* shares are one file here: they load, fail and retry together. */
+export const isOwnVisual = (slot: SocialSlot, thumb: SocialThumb): boolean => thumbKey(slot, thumb) === keyOf(slot);
+
+/** Load *thumb* (once), as `loadVisual` does. */
+export const loadThumb = (context: ExtensionContext, slot: SocialSlot, thumb: SocialThumb): Promise<Blob | null> =>
+  loadOnce(thumbKey(slot, thumb), () => download(context, slot.id, { thumb: thumb.id }, undefined, undefined, thumb.key));
+
+export const loadedThumb = (slot: SocialSlot, thumb: SocialThumb): Blob | null => loaded.get(thumbKey(slot, thumb)) ?? null;
+
+/** "missing": the video was made private or replaced. It stays missing while it is asked for again, so its row never comes and goes. */
+export function thumbState(slot: SocialSlot, thumb: SocialThumb): "loading" | "ready" | "failed" | "missing" {
+  const key = thumbKey(slot, thumb);
+  if (loaded.has(key)) return "ready";
+  if (missing.has(key)) return "missing";
+  return failed.has(key) ? "failed" : "loading";
+}
+
+/** As `spoilVisual`. */
+export const spoilThumb = (slot: SocialSlot, thumb: SocialThumb, blob: Blob): void => spoil(thumbKey(slot, thumb), blob);
 
 const previews = new Map<string, Promise<Blob | null>>();
 
@@ -116,6 +218,94 @@ export function loadPreview(context: ExtensionContext, slotId: string, made: Soc
   return task;
 }
 
+/** The small tile of *made* cannot be shown: the next `loadPreview` asks for it again. */
+export const forgetPreview = (slotId: string, made: SocialMadeVisual): void => void previews.delete(`${slotId}|${made.key}`);
+
+// ── Motion (2026-12-01): a made picture's animated GIF, loaded only when asked ──
+
+const motions = new Map<string, Blob>();
+/** GIF downloads under way, one per picture, with every caller waiting to hear its progress. */
+const motionLoading = new Map<string, { task: Promise<Blob>; listeners: Set<(done: number, parts: number) => void> }>();
+/** The pictures the picker has switched to Motion, by `keyOf`. */
+const motionWanted = new Set<string>();
+
+/** The made candidate the slot shares, when it has an animated GIF. */
+export function motionCandidate(slot: SocialSlot): SocialMadeVisual | null {
+  const id = madeCandidate(slot);
+  return slot.visuals?.find((m) => m.id === id && m.motion === true) ?? null;
+}
+
+/** Whether the picker's switch is on Motion for the picture the slot shares. */
+export const motionOn = (slot: SocialSlot): boolean => motionCandidate(slot) !== null && motionWanted.has(keyOf(slot));
+
+export function setMotion(slot: SocialSlot, on: boolean): void {
+  if (on) motionWanted.add(keyOf(slot));
+  else motionWanted.delete(keyOf(slot));
+}
+
+/** What leaves the page: the untouched GIF while Motion is on (null until it loads), else the still. */
+export const sharedVisual = (slot: SocialSlot): Blob | null =>
+  motionOn(slot) ? (motions.get(keyOf(slot)) ?? null) : loadedVisual(slot);
+
+/**
+ * The shared candidate's GIF. One download per picture, shared by every caller; rejects when it
+ * cannot load (a later call tries again). It is kept while the picture is on Motion.
+ */
+export function loadMotion(
+  context: ExtensionContext,
+  slot: SocialSlot,
+  progress?: (done: number, parts: number) => void,
+): Promise<Blob> {
+  const made = motionCandidate(slot);
+  if (!made) return Promise.reject(new Error("this picture has no motion"));
+  const key = keyOf(slot);
+  const have = motions.get(key);
+  if (have) return Promise.resolve(have);
+  let pending = motionLoading.get(key);
+  if (!pending) {
+    const listeners = new Set<(done: number, parts: number) => void>();
+    const pick = { c: made.id, sha: made.key, motion: true };
+    const task = download(context, slot.id, pick, (done, parts) => {
+      for (const hear of listeners) hear(done, parts);
+    })
+      .then((blob) => {
+        if (motionWanted.has(key)) motions.set(key, blob);
+        return blob;
+      })
+      .finally(() => motionLoading.delete(key));
+    pending = { task, listeners };
+    motionLoading.set(key, pending);
+  }
+  if (progress) pending.listeners.add(progress);
+  return pending.task;
+}
+
+/** *made*'s GIF for one look at full size: the one already here, else a download that is not kept. */
+export function loadGif(context: ExtensionContext, slotId: string, made: SocialMadeVisual, progress?: (done: number, parts: number) => void): Promise<Blob> {
+  const key = `${slotId}|${made.id}:${made.key}`;
+  const have = motions.get(key);
+  return have ? Promise.resolve(have) : download(context, slotId, { c: made.id, sha: made.key, motion: true }, progress);
+}
+
+/**
+ * Revoke the display URL of the GIF the picker shows for *slotId*, and let go of the post's
+ * GIFs that are no longer on Motion (each can be several MB).
+ */
+export function revokeMotionUrl(slotId: string): void {
+  const url = shown.get(`motion|${slotId}`);
+  if (url) URL.revokeObjectURL(url);
+  shown.delete(`motion|${slotId}`);
+  for (const key of motions.keys()) if (key.startsWith(`${slotId}|`) && !motionWanted.has(key)) motions.delete(key);
+}
+
+/** The picker closed: its post is back on Still and its GIF's display URL is revoked. */
+export function dropMotion(slotId: string): void {
+  for (const key of motionWanted) if (key.startsWith(`${slotId}|`)) motionWanted.delete(key);
+  revokeMotionUrl(slotId);
+}
+
+const EXTENSIONS: Record<string, string> = { "image/png": "png", "image/gif": "gif" };
+
 /** The File the share sheet takes, named for the post ("my-title.jpg"). */
 export function visualFile(blob: Blob, name: string): File {
   const slug =
@@ -124,7 +314,7 @@ export function visualFile(blob: Blob, name: string): File {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 60) || "post";
-  return new File([blob], `${slug}.${blob.type === "image/png" ? "png" : "jpg"}`, { type: blob.type });
+  return new File([blob], `${slug}.${EXTENSIONS[blob.type] ?? "jpg"}`, { type: blob.type });
 }
 
 const urls = new WeakMap<Blob, string>();
@@ -242,4 +432,26 @@ export function showPictureUrl(slotId: string, blob: Blob): string | null {
 export function revokePictureUrls(): void {
   for (const url of shown.values()) URL.revokeObjectURL(url);
   shown.clear();
+  motionWanted.clear();
+  motions.clear();
+}
+
+/** A picture's pixel size, measured once per Blob (null where the page cannot decode it). */
+const sizes = new WeakMap<Blob, Promise<{ width: number; height: number } | null>>();
+export function measure(blob: Blob): Promise<{ width: number; height: number } | null> {
+  const have = sizes.get(blob);
+  if (have) return have;
+  const task = new Promise<{ width: number; height: number } | null>((resolve) => {
+    const url = visualUrl(blob);
+    if (!url || typeof Image === "undefined") {
+      resolve(null);
+      return;
+    }
+    const image = new Image();
+    image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    image.onerror = () => resolve(null);
+    image.src = url;
+  });
+  sizes.set(blob, task);
+  return task;
 }

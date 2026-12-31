@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:13:42 -0800
+Subject: [PATCH] [ae-patch] Show a card answered by a line too long for the
+ server's queue, or a step answered with pasted results, as queued on every
+ surface until that line sends or is removed, so it is not counted or answered
+ twice (review round 1, G1)
+
+---
+ web/src/lib/aeOneList.test.ts | 69 ++++++++++++++++++++++++++++++++++-
+ web/src/lib/aeServerQueue.ts  | 39 +++++++++++++++++++-
+ web/src/lib/aeWaitingCards.ts |  7 ++--
+ web/src/lib/aeWaitingInbox.ts | 33 +++++++++--------
+ web/src/store/chatStore.ts    |  6 +++
+ 5 files changed, 132 insertions(+), 22 deletions(-)
+
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+index 4799d78f2e47b5912439fe01d7c7cbe6bdc73108..11201cab87f28610a46595cf7ed3fb570de82083 100644
+--- a/web/src/lib/aeOneList.test.ts
++++ b/web/src/lib/aeOneList.test.ts
+@@ -1,5 +1,5 @@
+ // Round 4 part W: every counter reads the server's one waiting list.
+-import type { AeWaitingList } from "@/lib/aeWaitingCards";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ 
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+@@ -13,6 +13,8 @@ import {
+   fetchAeWaiting,
+ } from "@/lib/aeWaitingCards";
+ import { aeTrackWaitLine, aeWaitWord, type AeProgressPlan } from "@/lib/aeProgress";
++import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
++import { useChatStore } from "@/store/chatStore";
+ 
+ const fetched = vi.mocked(authenticatedFetch);
+ 
+@@ -89,3 +91,68 @@ describe("W6: the track line names counts and what it waits on (vote 3A)", () =>
+     expect(aeTrackWaitLine(plan({ finishBasis: "measured" }), "vote")).toBeNull();
+   });
+ });
++
++// Review round 1, G1: an answer over the route's limit, or a step's pasted results, goes as the
++// chat's line, which the server's queue cannot hold. Until that line sends, every surface shows
++// the item as answered: not open, not counted, not answerable a second time.
++describe("G1: a line the server cannot hold keeps its item answered", () => {
++  const card = {
++    id: "card_a",
++    kind: "decide",
++    text: "Which picture budget?",
++    choices: ["$10", "$20"],
++    pictures: [],
++    session_id: "s1",
++    session_title: "Drizzle",
++    asked_at: 0,
++    url: "/c/s1",
++  } as AeWaitingItem;
++  const step = { ...card, id: "step:s1:s4", kind: "task", text: "Paste the smoke results" };
++  const serve = (items: AeWaitingItem[]) =>
++    fetched.mockImplementation(async (path) =>
++      String(path).startsWith("/v1/ae/cards/waiting")
++        ? Response.json({
++            items,
++            queued: [],
++            counts: { decide: items.length },
++            counts_by_session: { s1: items.length },
++            counts_by_family: { s1: items.length },
++            total: items.length,
++            degraded: [],
++          })
++        : // The chat is busy: no send gets through.
++          new Promise<Response>(() => {}),
++    );
++  afterEach(() => useChatStore.setState({ queuedMessages: [] }));
++
++  it("a 3000-character answer on a busy chat leaves the card not answerable and not counted", async () => {
++    serve([card]);
++    aeAnswerItem(card, "x".repeat(3000));
++    expect(useChatStore.getState().queuedMessages).toHaveLength(1);
++    const list = await fetchAeWaiting();
++    expect(list.items.map((one) => one.id)).not.toContain("card_a");
++    expect(list.queued.map((one) => one.id)).toContain("card_a");
++    expect(aeOnYouCount(list, "s1")).toBe(0);
++    expect(aeOpenCardCounts(list).get("s1")).toBeUndefined();
++    expect(aeComposerAnswer("$10", list.items, "s1")).toBeNull();
++  });
++
++  it("holds a step whose results go as the line the same way", async () => {
++    serve([step]);
++    aeAnswerItem(step, "All 12 smoke checks passed; log attached.");
++    const list = await fetchAeWaiting();
++    expect(list.items).toHaveLength(0);
++    expect(list.queued.map((one) => one.id)).toEqual(["step:s1:s4"]);
++    expect(aeOnYouCount(list, "s1")).toBe(0);
++  });
++
++  it("opens the card again once the line is removed from the chat's queue", async () => {
++    serve([card]);
++    aeAnswerItem(card, "x".repeat(3000));
++    const [line] = useChatStore.getState().queuedMessages;
++    useChatStore.getState().dequeueMessage(line.queueId);
++    const list = await fetchAeWaiting();
++    expect(list.items.map((one) => one.id)).toEqual(["card_a"]);
++    expect(aeOnYouCount(list, "s1")).toBe(1);
++  });
++});
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index f32ff8aafbb9fc8e29c240d24fcad2a8a606f70d..1c7da1477e0e6172b0d14ab6e49179300f3318a7 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -56,7 +56,9 @@ export function aeMoveToQueued(
+   const known = (list.queued ?? []).find((one) => one.id === itemId);
+   if (!item) {
+     if (!known || !queueId || known.queue_id) return list;
+-    const queued = list.queued.map((one) => (one.id === itemId ? { ...one, queue_id: queueId } : one));
++    const queued = list.queued.map((one) =>
++      one.id === itemId ? { ...one, queue_id: queueId } : one,
++    );
+     return { ...list, queued };
+   }
+   const sid = item.session_id ?? "";
+@@ -84,6 +86,35 @@ export function aeMoveToQueued(
+   };
+ }
+ 
++// An answer over the route's limit, or a step's pasted results, goes as the chat's own line,
++// which the server cannot hold. The item it answers shows as queued until that line sends or
++// is removed, by item id: the line's words.
++let lineHeld: ReadonlyMap<string, string> = new Map();
++
++/** A line in the chat store's queue, as far as holding its item goes. */
++export interface AeHeldLine {
++  text: string;
++  aeAction?: { itemId: string; lineOnly?: boolean };
++}
++
++/** The chat store's queue changed: hold what its waiting lines answer, and read the list again. */
++export function aeQueuedLinesChanged(lines: readonly AeHeldLine[]): void {
++  const next = new Map<string, string>();
++  for (const line of lines) if (line.aeAction?.lineOnly) next.set(line.aeAction.itemId, line.text);
++  const same =
++    next.size === lineHeld.size && [...next].every(([id, text]) => lineHeld.get(id) === text);
++  if (same) return;
++  lineHeld = next;
++  void client?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++}
++
++/** The list with every item a waiting line answers moved to queued, so no surface counts it. */
++export function aeHoldLineAnswers(list: AeWaitingList): AeWaitingList {
++  let held = list;
++  for (const [itemId, line] of lineHeld) held = aeMoveToQueued(held, itemId, line, "answer");
++  return held;
++}
++
+ async function post(path: string, body: unknown): Promise<Record<string, unknown>> {
+   const res = await authenticatedFetch(path, {
+     method: "POST",
+@@ -107,7 +138,11 @@ async function post(path: string, body: unknown): Promise<Record<string, unknown
+  * Record an act on the server. The item shows as queued at once; a refused act puts it back
+  * (the list is read again) and throws with the server's reason.
+  */
+-export async function aeQueueAct(item: AeWaitingItem, act: AeServerAct, line: string): Promise<void> {
++export async function aeQueueAct(
++  item: AeWaitingItem,
++  act: AeServerAct,
++  line: string,
++): Promise<void> {
+   const qc = client;
+   const word = act.kind === "step" ? act.as : act.kind;
+   qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index d9dc4c918dca91dc7baf75a150806aaebe04ae98..c81e71f9fc26e5ce6f169862698b5b33277e490e 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -6,7 +6,7 @@
+ // step, a merge or a stopped chat carries a prefixed id; only the rest are question cards.
+ 
+ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+-import { aeBindWaitingClient } from "@/lib/aeServerQueue";
++import { aeBindWaitingClient, aeHoldLineAnswers } from "@/lib/aeServerQueue";
+ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import {
+@@ -405,12 +405,13 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   const headers: Record<string, string> = {};
+   if (lastTag && lastList) headers["If-None-Match"] = lastTag;
+   const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
+-  if (res.status === 304 && lastList) return lastList;
++  // Items a line in this tab's queue answers stay queued until it sends (aeHoldLineAnswers).
++  if (res.status === 304 && lastList) return aeHoldLineAnswers(lastList);
+   if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+   const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
+   lastTag = res.headers?.get?.("ETag") ?? null;
+   lastList = list;
+-  return list;
++  return aeHoldLineAnswers(list);
+ }
+ 
+ /** Test seam: forget the last tag. */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 0fd2d3f403a8c8062b5c6fecfa4e648c0e919aff..2a4d041bf32cfb39f43af1b73ff1043a53cc77f6 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -184,30 +184,31 @@ function refused(error: unknown) {
+ /**
+  * Answer a card or mark a step done: the server records it at once and sends it with the chat's
+  * other queued acts when the chat is free. A step's pasted results, and an answer too long for
+- * the route, still go as the chat's line.
++ * the route, go as the chat's line; the list shows the item queued until that line sends.
+  */
+ export function aeAnswerItem(item: AeWaitingItem, text: string): void {
+   const sessionId = item.session_id;
+   if (!sessionId) throw new Error("This item names no chat.");
+-  if (!aeWaitingIsCard(item)) {
+-    const done = text === "Done";
+-    if (done && aeIsStepId(item.id)) {
+-      const act = { kind: "step", stepId: aeStepIdOf(item), reason: "already_done", as: "done" } as const;
+-      aeQueueAct(item, act, aeStepDoneLine(item, "")).catch(refused);
+-      return;
+-    }
+-    aeDeliver(sessionId, aeStepDoneLine(item, done ? "" : text));
++  const done = text === "Done";
++  if (!aeWaitingIsCard(item) && done && aeIsStepId(item.id)) {
++    const act = {
++      kind: "step",
++      stepId: aeStepIdOf(item),
++      reason: "already_done",
++      as: "done",
++    } as const;
++    aeQueueAct(item, act, aeStepDoneLine(item, "")).catch(refused);
+     return;
+   }
+-  const line = aeAnswerLine(item, text);
+-  if (text.length <= AE_CARD_ANSWER_MAX) {
+-    aeQueueAct(item, { kind: "answer", answer: text }, line).catch(refused);
++  if (aeWaitingIsCard(item) && text.length <= AE_CARD_ANSWER_MAX) {
++    aeQueueAct(item, { kind: "answer", answer: text }, aeAnswerLine(item, text)).catch(refused);
+     return;
+   }
+-  {
+-    // The line alone carries it; the action only reports a failed send, so the card comes back.
+-    aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, lineOnly: true });
+-  }
++  const line = aeWaitingIsCard(item)
++    ? aeAnswerLine(item, text)
++    : aeStepDoneLine(item, done ? "" : text);
++  // The line alone carries it; the action holds the item and reports a failed send.
++  aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, lineOnly: true });
+ }
+ 
+ /** Ask the chat to explain a card more; the card's explain stamp is posted when the line sends. */
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 0c73d4b8ba720fbec74bee17e51b6bd36fe117cf..8f293faaff75b0e4d2954ee2b0d85484bfbdbb22 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -72,6 +72,7 @@ import {
+   aeActionSending,
+   aeQueuedSent,
+ } from "@/lib/aeQueuedActions";
++import { aeQueuedLinesChanged } from "@/lib/aeServerQueue";
+ import { itemsToBlocks } from "@/lib/itemsToBlocks";
+ import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+ import { buildBubbles } from "@/lib/renderItems";
+@@ -3460,6 +3461,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+   },
+ }));
+ 
++// Every queue change: the waiting list holds the items a queued line answers until it sends.
++useChatStore.subscribe((state, prev) => {
++  if (state.queuedMessages !== prev.queuedMessages) aeQueuedLinesChanged(state.queuedMessages);
++});
++
+ // ── Store-action setter ──────────────────────────────────
+ //
+ // The store's own actions (`send`, `stop`, the picker setters, `loadMoreHistory`)

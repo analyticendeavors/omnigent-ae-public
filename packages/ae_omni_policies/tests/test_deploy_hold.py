@@ -255,6 +255,10 @@ def test_view_shapes_the_answer() -> None:
         "remaining_s": 7140,
         "choices": [1, 2, 3],
         "error": None,
+        "kind": "owner",
+        "session_id": None,
+        "title": None,
+        "released": None,
     }
     broken = deploy_hold.view(deploy_hold.Reading(None, error="bad"), now=NOW)
     assert broken.model_dump() == {
@@ -265,6 +269,10 @@ def test_view_shapes_the_answer() -> None:
         "remaining_s": 0,
         "choices": [1, 2, 3],
         "error": "bad",
+        "kind": None,
+        "session_id": None,
+        "title": None,
+        "released": None,
     }
     assert deploy_hold.clock(NOW + 7200) == "04:40Z"
 
@@ -437,3 +445,148 @@ def test_a_plain_hold_is_written_without_the_new_fields(tmp_path: Path) -> None:
         "set_at",
         "set_by",
     }
+
+
+# ── chat holds (2026-12-11) ─────────────────────────────────────────────────
+
+
+def test_a_chat_hold_is_stored_with_its_chat_and_reads_back(tmp_path: Path) -> None:
+    path = tmp_path / "hold.json"
+    store = DeployHoldStore(path)
+    hold, running = store.set_for_chat("conv_1", "Fix  the\nwall", 2, "owner", now=NOW)
+    assert running is None and hold is not None
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "until": NOW + 7200,
+        "set_at": NOW,
+        "set_by": "owner",
+        "kind": "chat",
+        "session_id": "conv_1",
+        "title": "Fix the wall",
+        "first_set_at": NOW,
+    }
+    assert DeployHoldStore(path).read(now=NOW + 1).hold == hold
+
+
+def test_an_old_file_with_no_kind_reads_as_an_owner_hold(tmp_path: Path) -> None:
+    path = tmp_path / "hold.json"
+    _write(path, {"version": 1, "until": NOW + 3600, "set_at": NOW, "set_by": "owner"})
+    hold = DeployHoldStore(path).read(now=NOW).hold
+    assert hold is not None and hold.kind == "owner" and hold.session_id is None
+    # A chat hold with no chat id is no chat hold.
+    _write(
+        path,
+        {"version": 1, "until": NOW + 3600, "set_at": NOW, "set_by": "o", "kind": "chat"},
+    )
+    assert DeployHoldStore(path).read(now=NOW).hold.kind == "owner"  # type: ignore[union-attr]
+
+
+def test_an_owner_hold_wins_over_a_chat_hold() -> None:
+    store = DeployHoldStore()
+    store.set(1, "owner", now=NOW)
+    hold, running = store.set_for_chat("conv_1", "t", 3, "owner", now=NOW + 10)
+    assert hold is None and running is not None and running.kind == "owner"
+    assert store.read(now=NOW + 10).hold == running
+
+
+def test_a_chat_hold_is_never_shortened_but_the_same_chat_extends_it() -> None:
+    store = DeployHoldStore()
+    store.set_for_chat("conv_1", "t", 2, "owner", now=NOW)
+    hold, running = store.set_for_chat("conv_2", "u", 1, "owner", now=NOW + 10)
+    assert hold is None and running is not None and running.session_id == "conv_1"
+    shorter, _ = store.set_for_chat("conv_1", "t", 1, "owner", now=NOW + 10)
+    assert shorter is None
+    longer, _ = store.set_for_chat("conv_1", "t", 3, "owner", now=NOW + 3600)
+    assert longer is not None and longer.until == NOW + 3 * 3600
+
+
+def test_release_chat_ends_only_that_chats_hold_and_leaves_a_note(tmp_path: Path) -> None:
+    store = DeployHoldStore(tmp_path / "hold.json")
+    store.set_for_chat("conv_1", "Fix the wall", 1, "owner", now=NOW)
+    assert store.release_chat("conv_2", "idle", now=NOW + 5) is None
+    assert store.read(now=NOW + 5).hold is not None
+    ended = store.release_chat("conv_1", "idle", now=NOW + 5)
+    assert ended is not None and store.read(now=NOW + 5).hold is None
+    note = store.released(now=NOW + 60)
+    assert note == {
+        "session_id": "conv_1",
+        "title": "Fix the wall",
+        "reason": "idle",
+        "at": "2026-10-20T02:40:05Z",
+    }
+    assert store.released(now=NOW + 5 + deploy_hold.RELEASED_KEEP_S + 1) is None
+    # An owner hold is never released this way.
+    store.set(1, "owner", now=NOW)
+    assert store.release_chat("conv_1", "closed", now=NOW) is None
+    with pytest.raises(ValueError, match="reason"):
+        store.release_chat("conv_1", "bored", now=NOW)
+
+
+def test_cli_prints_a_chat_line_before_the_last_line(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "hold.json"
+    deploy_hold.reset_store(DeployHoldStore(path))
+    deploy_hold.store().set_for_chat("conv_1", "t", 1, "pat lee", now=NOW)
+    assert deploy_hold.main(now=NOW + 1) == 0
+    assert capsys.readouterr().out.splitlines() == ["chat conv_1", f"held {NOW + 3600} pat_lee"]
+    deploy_hold.store().set(1, "pat lee", now=NOW)
+    assert deploy_hold.main(now=NOW + 1) == 0
+    assert capsys.readouterr().out.splitlines() == [f"held {NOW + 3600} pat_lee"]
+
+
+# ── review round 1 fixes (2026-12-11) ───────────────────────────────────────
+
+
+def test_ending_a_master_hold_restores_a_covered_chat_hold_as_a_chat_hold(tmp_path: Path) -> None:
+    store = DeployHoldStore(tmp_path / "hold.json")
+    store.set_for_chat("conv_1", "Fix the wall", 3, "pat", now=NOW)
+    held, _ = store.set_via_master(1, "owner", now=NOW + 10)
+    assert held is not None and held.covers is not None
+    assert DeployHoldStore(tmp_path / "hold.json").read(now=NOW + 20).hold == held
+    result = store.end_via_master("owner", now=NOW + 30)
+    restored = result.now
+    assert result.kind == "restored" and restored is not None
+    assert restored.kind == "chat" and restored.session_id == "conv_1"
+    assert restored.title == "Fix the wall" and restored.until == NOW + 3 * 3600
+
+
+def test_release_with_a_stale_set_at_leaves_a_renewed_hold() -> None:
+    store = DeployHoldStore()
+    first, _ = store.set_for_chat("conv_1", "t", 1, "pat", now=NOW)
+    renewed, _ = store.set_for_chat("conv_1", "t", 2, "pat", now=NOW + 60)
+    assert first is not None and renewed is not None
+    assert store.release_chat("conv_1", "idle", set_at=first.set_at, now=NOW + 70) is None
+    assert store.read(now=NOW + 70).hold == renewed
+    assert store.release_chat("conv_1", "idle", set_at=renewed.set_at, now=NOW + 80) is not None
+
+
+def test_another_chats_hold_is_never_replaced_or_extended_by_a_different_chat() -> None:
+    store = DeployHoldStore()
+    store.set_for_chat("conv_1", "t", 1, "pat", now=NOW)
+    longer, running = store.set_for_chat("conv_2", "u", 3, "pat", now=NOW + 10)
+    assert longer is None and running is not None and running.session_id == "conv_1"
+    shorter, running = store.set_for_chat("conv_2", "u", 1, "pat", now=NOW + 10)
+    assert shorter is None and running is not None and running.session_id == "conv_1"
+    own, _ = store.set_for_chat("conv_1", "t", 3, "pat", now=NOW + 10)
+    assert own is not None and own.session_id == "conv_1"
+
+
+def test_a_master_hold_replaces_a_longer_chat_hold_and_keeps_its_end() -> None:
+    store = DeployHoldStore()
+    chat, _ = store.set_for_chat("conv_1", "t", 3, "pat", now=NOW)
+    assert chat is not None
+    held, running = store.set_via_master(1, "owner", now=NOW + 10)
+    assert running is None and held is not None
+    assert held.kind == "owner" and held.until == chat.until
+    assert held.covers is not None and held.covers.session_id == "conv_1"
+
+
+def test_a_chat_hold_cannot_be_renewed_past_three_hours_from_its_first_set() -> None:
+    store = DeployHoldStore()
+    first, _ = store.set_for_chat("conv_1", "t", 3, "pat", now=NOW)
+    assert first is not None
+    later, _ = store.set_for_chat("conv_1", "t", 3, "pat", now=NOW + 3600 * 2)
+    assert later is None or later.until <= NOW + 3 * 3600
+    again, running = store.set_for_chat("conv_1", "t", 3, "pat", now=NOW + 3 * 3600 - 60)
+    assert again is None and running is not None and running.until == NOW + 3 * 3600

@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:12:07 -0800
+Subject: [PATCH] [ae-patch] Fix rounds go back to the PR's builder and
+ reviewer 1, two rounds at most
+
+---
+ omnigent/inner/ae_reviewers.py       | 29 +++++++++++++++++++++-------
+ tests/inner/test_ae_notice_golden.py |  2 +-
+ tests/inner/test_ae_roles.py         | 20 ++++++++++++-------
+ 3 files changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/omnigent/inner/ae_reviewers.py b/omnigent/inner/ae_reviewers.py
+index 8fa9cac461aab8ae6da044130a6183e09cc373a9..3fb7b3a1d66284e7e519fd7d379047864bc928f0 100644
+--- a/omnigent/inner/ae_reviewers.py
++++ b/omnigent/inner/ae_reviewers.py
+@@ -11,8 +11,11 @@ review, so no reviewer carries what it saw last round.
+ With two or more reviewers the lead runs them all at the final review without
+ asking, on the same diff, never showing one reviewer's findings to another, and
+ merges them into one verdict. That replaces the separate /dual-review offer in
+-chats on such a preset; the notice says so plainly. Fix checks and verifying a
+-single finding stay with reviewer 1. The preset's rules pick how results are
++chats on such a preset; the notice says so plainly. A first review always starts fresh;
++since 2026-12-16 each fix round goes back to the PR's builder and each fix check to
++reviewer 1 with SendMessage, two fix rounds at most (:data:`REVIEW_ROUTING`, shared by the
++one-reviewer and many-reviewer lines). Fix checks and verifying a single finding stay with
++reviewer 1. The preset's rules pick how results are
+ shown (``review_merge``) and what happens when a reviewer cannot start
+ (``reviewer_unavailable``). A preset whose Helpers rule keeps work with the
+ lead's own subagents (``own``) cannot start child sessions, so its agent slots
+@@ -46,6 +49,19 @@ from typing import Any
+ from omnigent.inner.ae_text import OWN
+ from omnigent.inner.ae_text import text as _text
+ 
++# One rule for every reviewer branch (2026-12-16): a first review is always fresh; fix rounds and
++# fix checks go back to the PR's builder and reviewer 1 with SendMessage, two rounds at most.
++REVIEW_ROUTING = (
++    "A first review always starts fresh: never hand it to an existing session, including one "
++    "added to this chat (this overrides reusing sessions, for reviews only). Name the PR as "
++    '"PR N" in every builder and reviewer description. Send each fix round to the PR\'s '
++    "builder and each fix check to reviewer 1 from that review with SendMessage "
++    "(post_message for a child session), with the diff since the head it saw; start fresh only "
++    "when it cannot be reached, is past 150k context, or the fix diff is over about 200 lines. "
++    "At most 2 fix rounds per PR: after fix check 2, file what is left as a follow-up PR and "
++    "link it in the review record."
++)
++
+ MAX_REVIEWERS = 3
+ MULTI = "multi"
+ AGENT = "agent"
+@@ -362,13 +378,13 @@ def reviewer_lines(
+         if not usable:
+             one = "your pick"
+         elif _is_agent(usable[0]):
+-            one = f"{_agent(usable[0])}; a review never goes to an existing session"
++            one = _agent(usable[0])
+         else:
+             one = model_text(usable[0], current)
+         if usable and _scope(usable[0]):
+             one += f", {_scope(usable[0])}"
+         note = f" ({skip_note})" if skip_note else ""
+-        return [f"- {_LABEL}: {one}{note}.", *_persona_block(usable)]
++        return [f"- {_LABEL}: {one}{note}. {REVIEW_ROUTING}", *_persona_block(usable)]
+     listed = " ".join(
+         f"{index}. {_slot_text(slot, model_text, current)}."
+         for index, slot in enumerate(usable, start=1)
+@@ -398,9 +414,8 @@ def reviewer_lines(
+         f"- {_LABEL_MANY}: {listed}",
+         "  These reviewers replace the /dual-review offer; run them when the work is done, "
+         "without asking. Give every reviewer the same diff and brief, run them at once, never "
+-        "show one reviewer's findings to another. Never hand a review to an existing "
+-        "session, including one added to this chat: this overrides reusing sessions or "
+-        "handing work to the team, for reviews only. Then merge into one verdict: dedupe, "
++        "show one reviewer's findings to another. "
++        f"{REVIEW_ROUTING} Then merge into one verdict: dedupe, "
+         "mark agreements, settle each disagreement with a one-line reason, rank by severity, "
+         f"{lists}.",
+         f"  Fix checks and verifying one finding: reviewer 1 only. {unavailable}{skipped_when}",
+diff --git a/tests/inner/test_ae_notice_golden.py b/tests/inner/test_ae_notice_golden.py
+index ad468f836fa223a773073159e65f296a83bc9be9..be1279675bb6583b752c93f059c8b073e48a2eba 100644
+--- a/tests/inner/test_ae_notice_golden.py
++++ b/tests/inner/test_ae_notice_golden.py
+@@ -124,7 +124,7 @@ REVIEWER_RULES = (
+     "run them when the work is done, without asking",
+     "Give every reviewer the same diff and brief, run them at once",
+     "never show one reviewer's findings to another",
+-    "Never hand a review to an existing session",
++    "A first review always starts fresh: never hand it to an existing session",
+     "Then merge into one verdict",
+     "Fix checks and verifying one finding: reviewer 1 only.",
+     "A reviewer that cannot start: skip it, review with the rest and say so.",
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index bd4c502c47693c0dc4bb4f5e7dee8a0bbfff6752..2144a701a8bd1195fe0a8472d6c4c4236a19a63f 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -476,7 +476,8 @@ def test_balanced_wording_matches_the_contract(prefs: dict[str, Any]) -> None:
+         + ae_roles._PROGRESS_RECORD,
+         "- Lead: you, on the session model.",
+         "- Planner (design, architecture, unknown root cause): opus, high.",
+-        "- Reviewer (reviews, verifying a finding, fix checks): sonnet, medium.",
++        "- Reviewer (reviews, verifying a finding, fix checks): sonnet, medium. "
++        + ae_reviewers.REVIEW_ROUTING,
+         "- Builder (code once the plan is pinned): sonnet, medium.",
+         "- Helper (polling, PR watching, screenshots, mechanical commits): haiku, low.",
+         "Model changes: use set_session_model to raise a stuck helper or step yourself down; "
+@@ -749,12 +750,12 @@ def test_a_single_agent_reviewer_gets_one_line() -> None:
+         "- Reviewer (reviews, verifying a finding, fix checks): Codex agent (a fresh session "
+         'each review: create_session with role "reviewer", harness "codex", effort '
+         "medium, a title naming the review round, and workspace the repo under review; "
+-        "its default model); a review never "
+-        "goes to an existing session." in text
++        "its default model). " + ae_reviewers.REVIEW_ROUTING in text
+     )
+     assert "sys_session_create" not in text
+     # The first line is the standing tools text, whose progress sentence names child sessions.
+-    assert "child session" not in text.split("\n", 1)[1]
++    rest = text.split("\n", 1)[1].replace(ae_reviewers.REVIEW_ROUTING, "")
++    assert "child session" not in rest
+     assert "dual-review" not in text
+ 
+ 
+@@ -1007,7 +1008,7 @@ def test_a_lone_persona_reviewer_gets_one_line_and_its_instructions() -> None:
+     lines = text.split("\n")
+     assert lines[3] == (
+         "- Reviewer (reviews, verifying a finding, fix checks): sonnet, medium, "
+-        '"Tests": "Missing or weak tests".'
++        '"Tests": "Missing or weak tests". ' + ae_reviewers.REVIEW_ROUTING
+     )
+     assert lines[4].startswith("  Tests reviewer instructions")
+ 
+@@ -1093,8 +1094,13 @@ def test_the_notice_never_sends_a_review_to_an_existing_session() -> None:
+     preset = _with_reviewers(SONNET_MEDIUM, CODEX)
+     text = render_roles({"preset": preset, "custom": False, "current": CURRENT}) or ""
+     assert (
+-        "Never hand a review to an existing session, including one added to this chat: "
+-        "this overrides reusing sessions or handing work to the team, for reviews only." in text
++        "A first review always starts fresh: never hand it to an existing session, including "
++        "one added to this chat (this overrides reusing sessions, for reviews only)." in text
++    )
++    assert ae_reviewers.REVIEW_ROUTING in text
++    assert (
++        "Send each fix round to the PR's builder and each fix check to reviewer 1 from that "
++        "review with SendMessage (post_message for a child session)" in text
+     )
+ 
+ 

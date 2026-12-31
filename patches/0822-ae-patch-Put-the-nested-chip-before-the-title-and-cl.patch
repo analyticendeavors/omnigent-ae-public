@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:11:10 -0800
+Subject: [PATCH] [ae-patch] Put the nested chip before the title, and close
+ the tray behind a look card
+
+On hover a row's title shortens for Pin, Archive and the menu, so the "+N" chip
+after a nested handoff chat's title slid left and Pin landed where it had been.
+The chip now sits between the role letter and the title, where nothing moves it.
+The room for the count beside the speech bubble moves from the chip to the
+title's line.
+
+A look card's Approve and merge yes post on their own, so the dock never heard
+that the band's last card was answered there and the tray stayed open. Both now
+report it once the server took them.
+---
+ web/src/components/AeActionDock.test.tsx      | 45 +++++++++++++++++++
+ .../components/aeProgress/AeLookApprove.tsx   |  5 +++
+ .../components/aeProgress/AeQuestionCards.tsx |  1 +
+ web/src/lib/aeFamilyNested.ts                 |  2 +-
+ web/src/lib/aeLeadRowSlots.ts                 |  5 ++-
+ web/src/shell/AeFamilyTree.tsx                | 13 ++++--
+ web/src/shell/AeNestedFoldChip.tsx            | 14 +++---
+ web/src/shell/Sidebar.aeFamilies.test.tsx     | 19 +++++++-
+ web/src/shell/Sidebar.tsx                     |  9 +++-
+ 9 files changed, 95 insertions(+), 18 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 11f383a5509401d6ffb66f99a6eb15cfbbf9c695..6b66cbb8b9abf7632282e42f3976158d8ace62d9 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2421,6 +2421,51 @@ describe("the dock with this chat's open questions", () => {
+       expect(answered).toBe(true);
+     });
+ 
++    it.each([
++      ["Approve", "ae-q-look-approve", "/cards/card_look/approve-look"],
++      ["the merge yes", "ae-q-look-merge", "/v1/ae/prs/acme/widgets/42/yes"],
++    ])(
++      "closes the tray when the band's last card is a look card and %s is pressed",
++      async (_name, button, route) => {
++        const sha = "0123456789abcdef0123456789abcdef01234567";
++        const look = {
++          ...HANDED,
++          id: "card_look",
++          kind: "look",
++          choices: [],
++          pictures: [{ path: "/shots/menu.png", session_id: "h1" }],
++          merge_pr: { repo: "acme/widgets", number: 42, sha, title: "Fix the widget menu" },
++        } as AeWaitingItem;
++        const view = renderHanded(AE_PROGRESS_SAMPLE, [look], { h1: 1 });
++        const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++        let pressed = false;
++        vi.mocked(authenticatedFetch).mockImplementation((input, init) => {
++          const path = String(input);
++          if (path.endsWith(route) && init?.method === "POST") {
++            pressed = true;
++            return json({ sha, at: 1_765_500_000, covers_look: true });
++          }
++          if (path.startsWith("/v1/ae/git-mode?"))
++            return json({ mode: "ask", ask_reason: "mode", owner_yes: false, head: sha });
++          return routes(input, init);
++        });
++        await screen.findByTestId("ae-progress-handed-off");
++        pressQuietly(screen.getByTestId("ae-progress-track"));
++        fireEvent.click(await within(screen.getByTestId("ae-handed-off")).findByTestId(button));
++        await waitFor(() => expect(pressed).toBe(true));
++        await act(async () => {
++          await new Promise<void>((resolve) => {
++            setTimeout(resolve, 0);
++          });
++        });
++        // The sidebar's reread, which finds the card settled.
++        act(() => {
++          view.qc.setQueryData(AE_WAITING_QUERY_KEY, list({}));
++        });
++        await waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
++      },
++    );
++
+     it("keeps the tray open under a typed reply when the card is answered elsewhere", async () => {
+       const view = renderHanded(null, [HANDED], { h1: 1 });
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 336b2a286de64bf7b0de75100092370ba9889680..4118bd4232343e3fcb10ce07fec1fa4a587407f0 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -59,6 +59,7 @@ export function AeLookApprove({
+   stalled = false,
+   filedSha = null,
+   liveHead = null,
++  onAnswered,
+ }: {
+   cardId: string;
+   binding: AeLookBinding;
+@@ -75,6 +76,8 @@ export function AeLookApprove({
+   filedSha?: string | null;
+   /** The head GitHub has now, as the server last read it. */
+   liveHead?: string | null;
++  /** The server took an Approve or a yes given here. */
++  onAnswered?: () => void;
+ }) {
+   // The card follows the live head: a press acts on it, and the card says what moved.
+   const binding = liveHead ? { ...bound, sha: liveHead } : bound;
+@@ -130,6 +133,7 @@ export function AeLookApprove({
+     run(async () => {
+       await approveAeLook(cardId, binding.sha);
+       setDone(true);
++      onAnswered?.();
+     });
+   };
+   const merge = () => {
+@@ -137,6 +141,7 @@ export function AeLookApprove({
+     run(async () => {
+       const yes = await sayAeMergeYes(binding, binding.sha, sessionId, true);
+       setLocalYes({ at: yes.at, look: yes.coversLook });
++      onAnswered?.();
+       try {
+         aeMarkMerging(
+           client,
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 8531b274b5e1f25f71e6775d19740f100b78f8d5..12f4c13cc9c7936be207eed2784ac7cccfbf1076 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -632,6 +632,7 @@ export function QuestionCard({
+           answered={done}
+           ownPress={item.own_press ?? null}
+           stalled={item.merge_stalled === true}
++          onAnswered={onAnswered}
+           {...aeLookHeads(item)}
+         />
+       )}
+diff --git a/web/src/lib/aeFamilyNested.ts b/web/src/lib/aeFamilyNested.ts
+index ce9d95031b5a5bb633831dd4ac825f845c776f17..d9de079a7380e4308f1fadd68e9e7d853978e3ca 100644
+--- a/web/src/lib/aeFamilyNested.ts
++++ b/web/src/lib/aeFamilyNested.ts
+@@ -1,5 +1,5 @@
+ // A handoff chat drawn under the chat that opened it shows on one level (omnigent-ae,
+-// 2026-12-21): its open helpers fold behind a "+N" chip after its title. Folded is the
++// 2026-12-21): its open helpers fold behind a "+N" chip before its title. Folded is the
+ // default, so the stored fold set (`aeFamilyTree.ts`) holds a `nested:` key only for a
+ // handoff chat that is shown. Pure: the tree draws from it (`aeFamilyTree`), the hook that
+ // reads the stored set is in `aeFamilySidebarFolds.ts`, the chip in `shell/AeNestedFoldChip.tsx`.
+diff --git a/web/src/lib/aeLeadRowSlots.ts b/web/src/lib/aeLeadRowSlots.ts
+index 5b78bffd250afbfd4f2cae9c510319d8ba877c5e..71cea324b59b1179dd0aa0f2762e198a1abb9e7b 100644
+--- a/web/src/lib/aeLeadRowSlots.ts
++++ b/web/src/lib/aeLeadRowSlots.ts
+@@ -194,8 +194,9 @@ export const AE_ROW_AWAITING_RUNNING_RESERVE = "pr-[50px]";
+ export const AE_ROW_AWAITING_RUNNING_RESERVE_SHARED = "pr-[78px]";
+ export const AE_ROW_AWAITING_RUNNING_SHARED_RIGHT = "right-[46px]";
+ // A nested handoff chat's bubble carries a count, 16px left of it (AE_AWAITING_COUNT_W): the
+-// spinner and the shared icon move that far left (30 + 16 = 46 for the spinner). The title's
+-// room comes from the row's "+N" chip, which keeps the same 16px (shell/AeNestedFoldChip.tsx).
++// spinner and the shared icon move that far left (30 + 16 = 46 for the spinner), and the title's
++// line keeps 16px more inside every reserve above, at rest and while the actions show.
++export const AE_ROW_AWAITING_COUNTED_RESERVE = "pr-4";
+ export const AE_ROW_AWAITING_COUNTED_SHIFT = "-translate-x-4";
+ 
+ // A row outside a family puts its time right-2, right-aligned in the 34px column; the
+diff --git a/web/src/shell/AeFamilyTree.tsx b/web/src/shell/AeFamilyTree.tsx
+index f89562b873a27106af87cc78b66475f28d61030f..9da5c52ce199aaaaed7b97778094f88b10aed7c2 100644
+--- a/web/src/shell/AeFamilyTree.tsx
++++ b/web/src/shell/AeFamilyTree.tsx
+@@ -270,7 +270,16 @@ function FoldChevron({
+ 
+ const USAGE_MS = 60_000;
+ 
+-/** A listed lead's fold chevron, or a nested handoff chat's "+N" chip; nothing for any other child. */
++/** A nested handoff chat's "+N" chip, before its title; nothing for any other row. */
++export function AeNestedFamilyFold({ conversationId }: { conversationId: string }) {
++  const { tree } = useContext(AeFamilyContext);
++  const inFamilies = useContext(InFamilies);
++  if (!inFamilies || tree?.leads.has(conversationId)) return null;
++  const nested = tree?.nestedFolds.get(conversationId);
++  return nested ? <AeNestedFoldChip id={conversationId} fold={nested} /> : null;
++}
++
++/** A listed lead's fold chevron; nothing for a child. */
+ export function AeFamilyFold({
+   conversationId,
+   slotTop,
+@@ -282,8 +291,6 @@ export function AeFamilyFold({
+   const { tree } = useContext(AeFamilyContext);
+   const inFamilies = useContext(InFamilies);
+   const lead = inFamilies ? tree?.leads.get(conversationId) : undefined;
+-  const nested = inFamilies && !lead ? tree?.nestedFolds.get(conversationId) : undefined;
+-  if (nested) return <AeNestedFoldChip id={conversationId} fold={nested} />;
+   if (!lead || lead.standIn) return null;
+   return <FoldChevron lead={lead} slotTop={slotTop} />;
+ }
+diff --git a/web/src/shell/AeNestedFoldChip.tsx b/web/src/shell/AeNestedFoldChip.tsx
+index e57445cafe77a2bcf7e7bd6777ce4eab07d9ff64..7b95b0c4870d50762f920ce3be7642a537cd57a8 100644
+--- a/web/src/shell/AeNestedFoldChip.tsx
++++ b/web/src/shell/AeNestedFoldChip.tsx
+@@ -1,10 +1,10 @@
+-// The "+N" chip after a nested handoff chat's title (omnigent-ae, 2026-12-21): it shows and
+-// hides the chat's open helpers without opening the chat. The fold: lib/aeFamilyNested.ts.
++// The "+N" chip of a nested handoff chat (omnigent-ae, 2026-12-21): it shows and hides the
++// chat's open helpers without opening the chat. It sits before the title, where the row's hover
++// controls never move it. The fold: lib/aeFamilyNested.ts.
+ 
+ import type { MouseEvent } from "react";
+ import { type AeNestedFold, aeNestedKey } from "@/lib/aeFamilyNested";
+ import { toggleAeFamilyFold } from "@/lib/aeFamilyTree";
+-import { cn } from "@/lib/utils";
+ 
+ export function AeNestedFoldChip({ id, fold }: { id: string; fold: AeNestedFold }) {
+   const { count, folded, running } = fold;
+@@ -27,12 +27,8 @@ export function AeNestedFoldChip({ id, fold }: { id: string; fold: AeNestedFold
+       // Not aria-expanded: an expanded control inside a row reveals the row's hover controls.
+       data-folded={folded}
+       data-testid="ae-nested-fold"
+-      className={cn(
+-        // The tap target runs the row's full height on a phone.
+-        "relative ml-1.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-foreground/30 px-1.5 font-semibold text-[10px] text-foreground/80 leading-[15px] tabular-nums before:absolute before:-inset-x-1 before:-inset-y-3 before:content-[''] hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+-        // Room for the count left of the row's speech bubble (AE_AWAITING_COUNT_W).
+-        waits && "mr-4",
+-      )}
++      // The tap target runs the row's full height on a phone, and 4px of the 6px gap at each side.
++      className="relative mr-1.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-foreground/30 px-1.5 font-semibold text-[10px] text-foreground/80 leading-[15px] tabular-nums before:absolute before:-inset-x-1 before:-inset-y-3 before:content-[''] hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+       onClick={(event) => {
+         stop(event);
+         toggleAeFamilyFold(aeNestedKey(id), folded);
+diff --git a/web/src/shell/Sidebar.aeFamilies.test.tsx b/web/src/shell/Sidebar.aeFamilies.test.tsx
+index bf9a96adc737f7567b6fd5755035efd357bca673..cd5e7d86f869a997b0cfd6c7c9845dc0d3c02548 100644
+--- a/web/src/shell/Sidebar.aeFamilies.test.tsx
++++ b/web/src/shell/Sidebar.aeFamilies.test.tsx
+@@ -63,6 +63,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
+ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+ import { resetAeFamilyClosedCache } from "@/lib/aeFamilyClosed";
+ import { resetAeFamilyFoldsCache } from "@/lib/aeFamilyTree";
++import { AE_ROW_AWAITING_COUNTED_RESERVE } from "@/lib/aeLeadRowSlots";
+ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+ import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
+ import { Sidebar } from "./Sidebar";
+@@ -566,14 +567,28 @@ describe("Grouping > Family", () => {
+       show({ pending_elicitations_count: 1, status: "running" });
+       const item = within(rowItem("Handoff"));
+       expect(item.getByTestId("session-state-badge").textContent).toContain("1");
+-      expect(chip().className).toContain("mr-4");
++      const line = chip().parentElement!;
++      expect(line.className).toContain(AE_ROW_AWAITING_COUNTED_RESERVE);
+       expect(chip().getAttribute("aria-label")).toBe(
+         "Show 1 helper, one waits on you, one is running",
+       );
+       expect(item.getByTestId("ae-nested-fold-running")).toBeTruthy();
+       fireEvent.click(chip());
+       expect(item.queryByTestId("session-state-badge")).toBeNull();
+-      expect(chip().className).not.toContain("mr-4");
++      expect(chip().parentElement!.className).not.toContain(AE_ROW_AWAITING_COUNTED_RESERVE);
++    });
++
++    it("sits between the role letter and the title, and leaves a lead's chevron after its title", () => {
++      show({}, { labels: { "ae.role": "lead" } });
++      const follows = (a: Element, b: Element) =>
++        Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
++      const item = within(rowItem("Handoff"));
++      expect(chip().previousElementSibling).toBe(item.getByTestId("ae-family-role"));
++      expect(chip().nextElementSibling).toBe(item.getByText("Handoff"));
++      const top = within(rowItem("Role routing build"));
++      expect(follows(top.getByText("Role routing build"), top.getByTestId("ae-family-fold"))).toBe(
++        true,
++      );
+     });
+ 
+     it("keeps a waiting helper in view once its handoff chat is closed", () => {
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index c15420dff9ac84e9f037e68d95e433c526d0a4d5..d0ac95653a53378bbda7bf5b4805866939d4c1a6 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -294,6 +294,7 @@ import {
+   AE_ROW_AWAITING_RUNNING_RESERVE,
+   AE_ROW_AWAITING_RUNNING_RESERVE_SHARED,
+   AE_ROW_AWAITING_RUNNING_SHARED_RIGHT,
++  AE_ROW_AWAITING_COUNTED_RESERVE,
+   AE_ROW_AWAITING_COUNTED_SHIFT,
+   AE_ROW_AWAITING_SPINNER_RIGHT,
+   AE_ROW_AWAITING_RESERVE,
+@@ -5488,11 +5489,17 @@ function ConversationRowImpl({
+       {/* Row 1: the session name. Working, needs-approval, unseen, and draft
+           markers render in the shared trailing indicator slot below. A resting
+           chat's moon greys the row (omnigent-ae). */}
+-      <div className="flex w-full items-center has-[[data-ae-resting]]:text-muted-foreground">
++      <div
++        className={cn(
++          "flex w-full items-center has-[[data-ae-resting]]:text-muted-foreground",
++          !selectionMode && counted && !leadSlots.slots && AE_ROW_AWAITING_COUNTED_RESERVE,
++        )}
++      >
+         <AeTree.AeFamilyTreeIndent conversationId={conversation.id} selectionMode={selectionMode} />
+         <AeConversationStatusIcon conversation={conversation} className="mr-1.5" />
+         <AeFamilyDot conversationId={conversation.id} />
+         <AeTree.AeFamilyRoleBadge conversationId={conversation.id} />
++        <AeTree.AeNestedFamilyFold conversationId={conversation.id} />
+         <span
+           className={cn(
+             "relative min-w-0 truncate",

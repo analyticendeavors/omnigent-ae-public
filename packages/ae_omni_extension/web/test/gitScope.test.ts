@@ -113,14 +113,14 @@ describe("personal rows", () => {
   it("carry a Mine tag, and the card offers links to GitHub only: no Merge, Fix or Review", async () => {
     const { context } = stub({ view: { open: true, chip: "all" } });
     const node = await mount(context);
-    const tags = [...node.querySelectorAll<HTMLElement>(".git-tag-mine")];
+    const tags = [...node.querySelectorAll<HTMLElement>(".gr-tag")];
     expect(tags.map((tag) => tag.textContent)).toEqual(["Mine"]);
-    expect(tags[0]!.closest("[data-group]")?.getAttribute("data-group")).toBe("octo-user/notes");
+    expect(tags[0]!.closest("[data-repo]")?.getAttribute("data-repo")).toBe("octo-user/notes");
     const buttons = [...node.querySelectorAll<HTMLButtonElement>("button")].map(
       (b) => `${b.textContent} ${b.getAttribute("aria-label") ?? ""}`,
     );
     expect(buttons.filter((label) => /Merge|Fix|Review/.test(label))).toEqual([]);
-    expect(node.querySelector('[data-group="example-org/web"] .git-tag-mine')).toBeNull();
+    expect(node.querySelector('[data-repo="example-org/web"] .gr-tag')).toBeNull();
   });
 
   it("shows a plain sentence when the Mine list is empty", async () => {
@@ -184,7 +184,7 @@ describe("a read that starts before the remembered scope is known", () => {
     await flush();
     expect(paths).toEqual(["/v1/ae/git", "/v1/ae/git?scope=mine"]);
     expect(scopeBtn(node, "mine").getAttribute("aria-pressed")).toBe("true");
-    expect(node.querySelector('[data-group="example-org/web"]')).toBeNull();
-    expect(node.querySelector('[data-group="octo-user/notes"]')).not.toBeNull();
+    expect(node.querySelector('[data-repo="example-org/web"]')).toBeNull();
+    expect(node.querySelector('[data-repo="octo-user/notes"]')).not.toBeNull();
   });
 });

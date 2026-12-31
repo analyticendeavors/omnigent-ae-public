@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:25:39 -0800
+Subject: [PATCH] [ae-patch] Keep a torn-down session's old ingest ticket from
+ poisoning its recreated twin
+
+The ingest gate now writes its serving counter back, or marks an abandoned
+ticket, only while its condition still owns the key. Otherwise a handler that
+outlived session teardown left the recreated session waiting on ticket 0 forever.
+More tests cover a woken-then-cancelled waiter and several abandoned tickets.
+---
+ omnigent/runner/ingest_gate.py   |  8 +++-
+ tests/runner/test_ingest_gate.py | 65 ++++++++++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/omnigent/runner/ingest_gate.py b/omnigent/runner/ingest_gate.py
+index 20040e7c65b81b83824da330fcaeac8305f34ee1..3c29cbe3b0eb58a2a7b936960af564fdf7201295 100644
+--- a/omnigent/runner/ingest_gate.py
++++ b/omnigent/runner/ingest_gate.py
+@@ -55,10 +55,14 @@ async def ordered_ingest(
+         served = True
+         yield
+     finally:
+-        if not served and now_serving.get(key, 0) != seq:
++        # Teardown pops the per-key state; a generation that no longer owns the
++        # key must not write back into a recreated session's counters.
++        current = conds.get(key) is cond
++        if current and not served and now_serving.get(key, 0) != seq:
+             # Not at the head: leave a marker so the head skips this ticket.
+             cond.abandoned.add(seq)
+         else:
+             async with cond:
+-                _advance(now_serving, key, cond, seq)
++                if current:
++                    _advance(now_serving, key, cond, seq)
+                 cond.notify_all()
+diff --git a/tests/runner/test_ingest_gate.py b/tests/runner/test_ingest_gate.py
+index 38eb42e314cc6a0a2475380b0c6d03544d6adf05..18b4dc3a6b3e8ffb069b926bd2fbb4e18d32524e 100644
+--- a/tests/runner/test_ingest_gate.py
++++ b/tests/runner/test_ingest_gate.py
+@@ -48,6 +48,7 @@ async def test_unfinished_waiter_cancelled_does_not_block_later_ticket() -> None
+     release_a.set()
+     await asyncio.wait_for(asyncio.gather(a, c), timeout=1.0)
+     assert g.order == ["A", "C"]
++    assert not g.conds["c1"].abandoned
+ 
+ 
+ @pytest.mark.asyncio
+@@ -65,6 +66,7 @@ async def test_cancel_served_and_waiting_tickets_then_next_gets_through() -> Non
+     await asyncio.gather(a, b, return_exceptions=True)
+     await asyncio.wait_for(c, timeout=1.0)
+     assert g.order == ["A", "C"]
++    assert not g.conds["c1"].abandoned
+ 
+ 
+ @pytest.mark.asyncio
+@@ -83,6 +85,7 @@ async def test_cancelled_head_waiter_hands_off_to_next_in_line() -> None:
+     await asyncio.wait_for(c, timeout=1.0)
+     assert g.order[0] == "A"
+     assert g.order[-1] == "C"
++    assert not g.conds["c1"].abandoned
+ 
+ 
+ @pytest.mark.asyncio
+@@ -98,6 +101,7 @@ async def test_uncancelled_tickets_run_strictly_in_order() -> None:
+     release_a.set()
+     await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+     assert g.order == ["A", "B", "C"]
++    assert not g.conds["c1"].abandoned
+ 
+ 
+ @pytest.mark.asyncio
+@@ -113,3 +117,64 @@ async def test_body_exception_still_advances() -> None:
+         await boom()
+     await asyncio.wait_for(g.run("B"), timeout=1.0)
+     assert g.order == ["B"]
++
++
++@pytest.mark.asyncio
++async def test_woken_then_cancelled_waiter_is_skipped() -> None:
++    """B is woken by A's release but cancelled before it runs; C still gets through."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    b = asyncio.create_task(g.run("B"))
++    await _settle()
++    c = asyncio.create_task(g.run("C"))
++    await _settle()
++    release_a.set()
++    await asyncio.sleep(0)
++    b.cancel()
++    await asyncio.gather(a, b, return_exceptions=True)
++    await asyncio.wait_for(c, timeout=1.0)
++    assert g.order[0] == "A"
++    assert g.order[-1] == "C"
++    assert not g.conds["c1"].abandoned
++
++
++@pytest.mark.asyncio
++async def test_consecutive_abandoned_tickets_are_all_skipped() -> None:
++    """Cancel B, C, D while A holds; E gets through and the abandoned set drains."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    waiters = []
++    for name in "BCDE":
++        waiters.append(asyncio.create_task(g.run(name)))
++        await _settle()
++    for w in waiters[:3]:
++        w.cancel()
++    await asyncio.gather(*waiters[:3], return_exceptions=True)
++    release_a.set()
++    await asyncio.wait_for(asyncio.gather(a, waiters[3]), timeout=1.0)
++    assert g.order == ["A", "E"]
++    assert not g.conds["c1"].abandoned
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancel_a", [False, True])
++async def test_teardown_does_not_poison_recreated_session(cancel_a: bool) -> None:
++    """State popped at teardown is not written back when the old holder exits."""
++    g = _Gate()
++    release_a = asyncio.Event()
++    a = asyncio.create_task(g.run("A", release_a))
++    await _settle()
++    g.next_seq.pop("c1", None)
++    g.now_serving.pop("c1", None)
++    g.conds.pop("c1", None)
++    if cancel_a:
++        a.cancel()
++    else:
++        release_a.set()
++    await asyncio.gather(a, return_exceptions=True)
++    await asyncio.wait_for(g.run("fresh"), timeout=1.0)
++    assert g.order == ["A", "fresh"]

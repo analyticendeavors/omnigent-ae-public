@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:41:36 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0793: clear a session's
+ remembered-tool markers when Claude starts or resumes, and ignore a relative
+ base directory
+
+---
+ .../claude_native/ae_remembered_tools.py      | 40 ++++++++++++--
+ omnigent/harnesses/claude_native/hook.py      | 12 +++++
+ .../claude_native/test_ae_remembered_tools.py | 36 +++++++++++++
+ .../claude_native/test_claude_native_hook.py  | 53 +++++++++++++++++++
+ 4 files changed, 137 insertions(+), 4 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/ae_remembered_tools.py b/omnigent/harnesses/claude_native/ae_remembered_tools.py
+index d2de9baec6f86ff7c9f5b445887a8ebfda6b5190..7da58b17426de679766619eb47b806d69536ea96 100644
+--- a/omnigent/harnesses/claude_native/ae_remembered_tools.py
++++ b/omnigent/harnesses/claude_native/ae_remembered_tools.py
+@@ -9,7 +9,7 @@ see the click.
+ 
+ Layout (the contract shared with the guard hook):
+ 
+-* Directory: ``$AE_REMEMBERED_TOOLS_DIR`` when set and non-empty, else
++* Directory: ``$AE_REMEMBERED_TOOLS_DIR`` when set and absolute, else
+   ``${XDG_STATE_HOME:-$HOME/.local/state}/ae-remembered-tools``.
+ * Marker: ``<dir>/<claude_session_id>/<tool_name>``, an empty regular file whose mtime is
+   the grant time. The session id is Claude Code's session uuid (hook payload
+@@ -25,6 +25,7 @@ import json
+ import os
+ import re
+ import shutil
++import stat
+ import time
+ from pathlib import Path
+ 
+@@ -37,15 +38,46 @@ def remembered_tools_dir() -> Path:
+     """
+     Return the directory that holds the per-session marker folders.
+ 
+-    :returns: ``$AE_REMEMBERED_TOOLS_DIR`` when set and non-empty, else the XDG state path.
++    A base value that is not an absolute path is ignored and the next rule applies.
++
++    :returns: ``$AE_REMEMBERED_TOOLS_DIR`` when set and absolute, else the XDG state path.
+     """
+     override = os.environ.get("AE_REMEMBERED_TOOLS_DIR", "")
+-    if override:
++    if override and os.path.isabs(override):
+         return Path(override)
+-    state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
++    state_home = os.environ.get("XDG_STATE_HOME", "")
++    if not (state_home and os.path.isabs(state_home)):
++        state_home = str(Path.home() / ".local" / "state")
+     return Path(state_home) / "ae-remembered-tools"
+ 
+ 
++def clear_remembered_tools(claude_session_id: object) -> None:
++    """
++    Delete one Claude session's marker folder.
++
++    Claude's own session allow rule lives only in the process, so a fresh process for the
++    same uuid (``startup`` or a cold ``--resume``) must not inherit the markers. Never follows
++    a symlink: a symlinked session folder is left alone, and only regular files inside go.
++
++    :param claude_session_id: ``session_id`` from the hook payload.
++    :returns: None. A bad id, a missing folder or a symlink is a no-op.
++    :raises OSError: When a file cannot be removed; the caller reports it.
++    """
++    if not isinstance(claude_session_id, str) or not _SESSION_ID_RE.fullmatch(claude_session_id):
++        return
++    session_dir = remembered_tools_dir() / claude_session_id
++    try:
++        info = session_dir.lstat()
++    except FileNotFoundError:
++        return
++    if not stat.S_ISDIR(info.st_mode):
++        return
++    for entry in session_dir.iterdir():
++        if stat.S_ISREG(entry.lstat().st_mode):
++            entry.unlink()
++    session_dir.rmdir()
++
++
+ def prune_remembered_tools(root: Path, *, now: float | None = None) -> None:
+     """
+     Remove session directories under ``root`` whose mtime is older than seven days.
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 6bbf3c5a759e2b4f99e410f35ab5493f460e97ae..48ee77436decfe13f51cb72210b7c3c97c9863b9 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -232,6 +232,18 @@ def main(argv: list[str] | None = None) -> int:
+         print("omnigent claude hook: expected JSON object", file=sys.stderr)
+         return 0
+     bridge_dir = Path(args.bridge_dir)
++    if payload.get("hook_event_name") == "SessionStart" and payload.get("source") in (
++        "startup",
++        "resume",
++    ):
++        try:
++            from omnigent.harnesses.claude_native.ae_remembered_tools import (
++                clear_remembered_tools,
++            )
++
++            clear_remembered_tools(payload.get("session_id"))
++        except Exception as exc:  # noqa: BLE001 (best effort; the hook output must not change)
++            print(f"omnigent claude hook: clear remembered tools failed: {exc}", file=sys.stderr)
+     from omnigent.harnesses.claude_native.lifecycle import record_hook_lifecycle
+ 
+     record_hook_lifecycle(bridge_dir, payload, time.time())
+diff --git a/tests/harnesses/claude_native/test_ae_remembered_tools.py b/tests/harnesses/claude_native/test_ae_remembered_tools.py
+index 362eb93671cd9792f760ed21d3a968010c8ff7f3..45fbe086837698f0666dcc78149a6258a68bee0e 100644
+--- a/tests/harnesses/claude_native/test_ae_remembered_tools.py
++++ b/tests/harnesses/claude_native/test_ae_remembered_tools.py
+@@ -11,6 +11,7 @@ from pathlib import Path
+ import pytest
+ 
+ from omnigent.harnesses.claude_native.ae_remembered_tools import (
++    clear_remembered_tools,
+     prune_remembered_tools,
+     record_remembered_tools,
+     remembered_tools_dir,
+@@ -119,3 +120,38 @@ def test_malformed_json_is_noop(root: Path) -> None:
+     record_remembered_tools(SID, "{not json")
+     record_remembered_tools(SID, "[]")
+     assert not root.exists()
++
++
++def test_clear_removes_session_dir_and_keeps_others(root: Path) -> None:
++    other = "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd"
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    record_remembered_tools(other, _grant({"toolName": TOOL}))
++    clear_remembered_tools(SID)
++    assert not (root / SID).exists()
++    assert (root / other / TOOL).exists()
++
++
++@pytest.mark.parametrize("sid", ["../x", "conv_abc123", "", None])
++def test_clear_bad_id_is_noop(root: Path, sid: object) -> None:
++    record_remembered_tools(SID, _grant({"toolName": TOOL}))
++    clear_remembered_tools(sid)
++    assert (root / SID / TOOL).exists()
++
++
++def test_clear_does_not_follow_symlinked_session_dir(root: Path, tmp_path: Path) -> None:
++    victim = tmp_path / "victim"
++    victim.mkdir()
++    (victim / "keep").touch()
++    root.mkdir()
++    (root / SID).symlink_to(victim, target_is_directory=True)
++    clear_remembered_tools(SID)
++    assert (victim / "keep").exists()
++    assert (root / SID).is_symlink()
++
++
++def test_relative_env_values_are_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    monkeypatch.setenv("AE_REMEMBERED_TOOLS_DIR", "relative/dir")
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    assert remembered_tools_dir() == tmp_path / "state" / "ae-remembered-tools"
++    monkeypatch.setenv("XDG_STATE_HOME", "also/relative")
++    assert remembered_tools_dir() == Path.home() / ".local" / "state" / "ae-remembered-tools"
+diff --git a/tests/harnesses/claude_native/test_claude_native_hook.py b/tests/harnesses/claude_native/test_claude_native_hook.py
+index e9bf09436d57b18b1ca3315a79d4a379ce2b60c7..692982c9df224061be684caf8fba81b635dd110a 100644
+--- a/tests/harnesses/claude_native/test_claude_native_hook.py
++++ b/tests/harnesses/claude_native/test_claude_native_hook.py
+@@ -3188,3 +3188,56 @@ def test_permission_request_hook_output_unchanged_when_marker_write_raises(
+     assert exit_code == 0
+     assert captured.out == body
+     assert "remember grant failed: disk full" in captured.err
++
++
++def _session_start_main(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
++) -> tuple[int, Path]:
++    """Run the default hook on a SessionStart with a remembered marker present."""
++    sid = "abababab-abab-abab-abab-abababababab"
++    marks = tmp_path / "marks"
++    (marks / sid).mkdir(parents=True)
++    (marks / sid / "mcp__m365__m365_email_reply").touch()
++    monkeypatch.setenv("AE_REMEMBERED_TOOLS_DIR", str(marks))
++    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
++    payload = {
++        "hook_event_name": "SessionStart",
++        "source": source,
++        "session_id": sid,
++        "transcript_path": str(tmp_path / "s.jsonl"),
++    }
++    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
++    code = claude_native_hook.main(["--bridge-dir", str(tmp_path / "bridge")])
++    return code, marks / sid
++
++
++@pytest.mark.parametrize(
++    ("source", "cleared"), [("startup", True), ("resume", True), ("compact", False)]
++)
++def test_session_start_clears_remembered_tools_only_for_a_new_process(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, cleared: bool
++) -> None:
++    """startup and resume drop the markers; compact keeps them."""
++    code, session_dir = _session_start_main(tmp_path, monkeypatch, source)
++    assert code == 0
++    assert session_dir.exists() is (not cleared)
++
++
++def test_session_start_output_unchanged_when_clear_raises(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++) -> None:
++    """A failing marker clear never changes the hook's stdout or exit code."""
++
++    def _boom(*_a: object, **_k: object) -> None:
++        raise OSError("read-only")
++
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.ae_remembered_tools.clear_remembered_tools", _boom
++    )
++    code, _ = _session_start_main(tmp_path, monkeypatch, "startup")
++    captured = capsys.readouterr()
++    assert code == 0
++    assert captured.out == ""
++    assert "clear remembered tools failed: read-only" in captured.err

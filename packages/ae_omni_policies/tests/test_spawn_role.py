@@ -151,6 +151,136 @@ async def test_explicit_model_and_effort_beat_the_role(
     assert (create["model_override"], create["reasoning_effort"]) == ("claude-opus-5-5", "max")
 
 
+def _agent_slot(name: str, model: str = "m-other", effort: str = "high") -> dict[str, str]:
+    return {
+        "mode": "agent",
+        "agent": f"id-{name}",
+        "agent_name": name,
+        "name": name,
+        "model": model,
+        "effort": effort,
+    }
+
+
+def _resolve(
+    monkeypatch: pytest.MonkeyPatch, effective: dict[str, Any], **asked: Any
+) -> spawn_role.Spawn:
+    _use(monkeypatch, effective)
+    given: dict[str, Any] = {"model": None, "effort": None, "preset": None} | asked
+    return spawn_role.resolve(parent=None, user=None, **given)
+
+
+def test_a_worker_slot_on_another_agent_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = _resolve(monkeypatch, _preset(builder=_agent_slot("debby")), role="builder")
+    assert (out.agent, out.model, out.effort) == ("debby", "m-other", "high")
+    claude = _resolve(
+        monkeypatch, _preset(builder=_agent_slot("debby")), role="builder", harness="claude"
+    )
+    assert (claude.agent, claude.model, claude.effort) == (None, None, None)
+
+
+def test_an_agent_name_picks_the_reviewer_slot_it_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    slots = [_fixed("claude-sonnet-5-5", "medium"), _agent_slot("debby", "m-d", "low")]
+    effective = _preset(reviewer={"mode": "multi", "reviewers": slots})
+    out = _resolve(monkeypatch, effective, role="reviewer", agent="debby")
+    assert (out.agent, out.model, out.effort) == ("debby", "m-d", "low")
+    first = _resolve(monkeypatch, effective, role="reviewer")
+    assert (first.agent, first.model) == (None, "claude-sonnet-5-5")
+
+
+def test_an_asked_agent_beats_the_roles_and_drops_its_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = _resolve(monkeypatch, _preset(), role="builder", agent="debby")
+    assert (out.agent, out.model, out.effort) == ("debby", None, None)
+    own = _resolve(monkeypatch, _preset(), role="builder", agent="debby", model="m-asked")
+    assert (own.agent, own.model) == ("debby", "m-asked")
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "harness"),
+    [
+        ("codex-native-ui", "codex"),
+        ("claude-code-native-ui", "claude"),
+        ("opencode-native-ui", "other"),
+        ("claude-code-native-ui-subagent", "claude"),
+        (None, "claude"),
+    ],
+)
+def test_the_wrapper_says_which_harness_runs_a_session(wrapper: str | None, harness: str) -> None:
+    held = {"omnigent.wrapper": wrapper} if wrapper else {}
+    assert spawn_role._harness_of(SimpleNamespace(labels=held, agent_id=None)) == harness
+
+
+def _stored_agent(monkeypatch: pytest.MonkeyPatch, name: str, harness: str | None) -> None:
+    """One stored agent whose bundle declares *harness*; ``None`` fails to load."""
+    agent = SimpleNamespace(id="ag_x", name=name, bundle_location="b", operator_authored=True)
+    store = SimpleNamespace(get=lambda _i: agent)
+    monkeypatch.setattr(spawn_role, "get_agent_store", lambda: store)
+
+    def load(*_args: Any, **_kwargs: Any) -> Any:
+        if harness is None:
+            raise OSError("bundle gone")
+        executor = SimpleNamespace(harness_kind=harness)
+        return SimpleNamespace(spec=SimpleNamespace(executor=executor))
+
+    monkeypatch.setattr(spawn_role, "get_agent_cache", lambda: SimpleNamespace(load=load))
+
+
+_SDK = SimpleNamespace(labels={}, agent_id="ag_x")
+
+
+@pytest.mark.parametrize(
+    ("name", "declared", "harness"),
+    [
+        ("debby", "claude-sdk", "claude"),
+        ("my-own", "claude-sdk", "claude"),
+        ("my-own", "claude_sdk", "claude"),
+        ("my-own", "native-codex", "codex"),
+        ("my-own", "codex", "codex"),
+        # The harness decides, not the name.
+        ("orchestrator", "opencode-native", "other"),
+        ("my-own", "grok", "other"),
+        # No harness (the bundle cannot be loaded): only a known name says which.
+        ("orchestrator", None, "claude"),
+        ("reviewer-codex", None, "codex"),
+        ("my-own", None, spawn_role.UNKNOWN_HARNESS),
+    ],
+)
+def test_without_a_wrapper_the_agents_harness_decides(
+    monkeypatch: pytest.MonkeyPatch, name: str, declared: str | None, harness: str
+) -> None:
+    _stored_agent(monkeypatch, name, declared)
+    assert spawn_role._harness_of(_SDK) == harness
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_an_agent_that_cannot_be_read_is_unknown_and_lends_nothing(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    def get(_agent_id: str) -> None:
+        if fails:
+            raise OSError("store down")
+
+    monkeypatch.setattr(spawn_role, "get_agent_store", lambda: SimpleNamespace(get=get))
+    assert spawn_role._harness_of(_SDK) == spawn_role.UNKNOWN_HARNESS
+    parent = SimpleNamespace(
+        labels={}, agent_id="ag_x", model_override="m-parent", reasoning_effort="high"
+    )
+    out = spawn_role._from_role("lead", _preset(), parent)
+    assert (out.model, out.effort, out.harness) == (None, None, "claude")
+
+
+def test_session_mode_takes_nothing_from_another_agents_session() -> None:
+    parent = SimpleNamespace(
+        labels={"omnigent.wrapper": "opencode-native-ui"},
+        model_override="m-other",
+        reasoning_effort="high",
+    )
+    out = spawn_role._from_role("lead", _preset(), parent)
+    assert (out.model, out.effort, out.harness, out.agent) == (None, None, "claude", None)
+
+
 def test_session_role_uses_the_parents_own_model_and_effort() -> None:
     parent = SimpleNamespace(model_override="claude-opus-5-5", reasoning_effort="xhigh")
     out = spawn_role._from_role("lead", _preset(), parent)
@@ -506,7 +636,9 @@ async def test_a_standalone_chat_leads_no_family_and_holds_its_own_slot(
         return opener
 
     monkeypatch.setattr(router_module, "_conversation", _conv)
-    response = await _start(client, orchestrator=lead, standalone=True, preset="balanced")
+    response = await _start(
+        client, orchestrator=lead, standalone=True, preset="balanced", place="child"
+    )
     assert response.status_code == 200, response.text
     create = _create(app)
     assert create["labels"][labels.ORCH] == "1"
@@ -518,12 +650,54 @@ async def test_a_standalone_chat_leads_no_family_and_holds_its_own_slot(
     for title in ("Two", "Three"):
         await _session(client, title, {labels.STATUS: "working"})
     full = await _start(
-        client, orchestrator=lead, standalone=True, preset="balanced", key="handoff-2"
+        client,
+        orchestrator=lead,
+        standalone=True,
+        preset="balanced",
+        key="handoff-2",
+        place="child",
     )
     assert full.status_code == 409, full.text
     assert full.json()["error"]["code"] == "slots_full"
-    unknown = await _start(client, orchestrator=lead, standalone=True, preset="nope-nope")
+    unknown = await _start(
+        client, orchestrator=lead, standalone=True, preset="nope-nope", place="child"
+    )
     assert unknown.status_code == 422, unknown.text
+
+
+async def test_a_standalone_chat_records_its_opener_only_when_picked_as_its_child(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead = await _session(client, "Opener", {labels.STATUS: "working"})
+    _use(monkeypatch, _preset("opener", lead=_fixed("claude-haiku-5-5", "low")))
+
+    async def _conv(session_id: str) -> Any:
+        return SimpleNamespace(model_override="claude-opus-5-5", reasoning_effort="high")
+
+    monkeypatch.setattr(router_module, "_conversation", _conv)
+
+    async def made(key: str, **extra: Any) -> dict[str, str]:
+        app = _App()  # one app per create: _create reads the first create call
+        monkeypatch.setattr(router_module, "_loopback", app)
+        response = await _start(client, standalone=True, key=key, **extra)
+        assert response.status_code == 200, response.text
+        return _create(app)["labels"]
+
+    shown = await made("opened-1", orchestrator=lead, place="child")
+    assert shown[labels.OPENED_BY] == lead
+    assert shown[labels.ORCH] == "1"
+    # The owner picked a standalone chat (or an older tool sent separate): no opener label.
+    assert labels.OPENED_BY not in await made("opened-2", orchestrator=lead, separate=True)
+    assert labels.OPENED_BY not in await made("opened-5", orchestrator=lead, place="standalone")
+    # No orchestrator: nothing to draw it under.
+    assert labels.OPENED_BY not in await made("opened-3")
+
+    async def denied(_user: Any, _session_id: str) -> bool:
+        return False
+
+    # An opener the caller may not write is not recorded.
+    monkeypatch.setattr(router_module, "_may_write_session", denied)
+    assert labels.OPENED_BY not in await made("opened-4", orchestrator=lead, place="child")
 
 
 def test_a_session_lead_takes_the_parents_harness_with_its_model() -> None:
@@ -590,6 +764,37 @@ async def test_ultra_asked_for_by_name_is_for_codex_only(
     accepted = await _start(client, role="reviewer", effort="ultra", key="codex-named")
     assert accepted.status_code == 200, accepted.text
     assert _create(app)["reasoning_effort"] == "ultra"
+
+
+@pytest.mark.parametrize("asked", [{}, {"effort": "ultra"}])
+async def test_another_agent_on_ultra_keeps_ultra(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, asked: dict[str, str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    _use(monkeypatch, _preset(builder=_agent_slot("opencode-native-ui", effort="ultra")))
+    response = await _start(client, role="builder", **asked)
+    assert response.status_code == 200, response.text
+    create = _create(app)
+    assert (create["agent_id"], create["reasoning_effort"]) == ("ag_open", "ultra")
+
+
+@pytest.mark.parametrize("agent", ["my-claude", "debby"])
+async def test_another_agent_that_runs_claude_keeps_claudes_ultra_rule(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, agent: str
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    _use(monkeypatch, _preset(builder=_agent_slot(agent, effort="ultra")))
+    refused = await _start(client, role="builder", effort="ultra")
+    assert refused.status_code == 422, refused.text
+    assert "Codex" in refused.text
+    assert {method for method, _path, _body in app.calls} == {"GET"}, "nothing started"
+    app.calls.clear()
+    carried = await _start(client, role="builder", key="carried")
+    assert carried.status_code == 200, carried.text
+    assert _create(app)["reasoning_effort"] == "max"
+    assert carried.json()["effort"] == "max"
 
 
 def test_the_tool_schemas_offer_ultra_and_the_ladder_ranks_it_last() -> None:

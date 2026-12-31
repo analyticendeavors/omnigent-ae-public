@@ -1,0 +1,2862 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:59:44 -0800
+Subject: [PATCH] [ae-patch] Give a box connector that needs sign-in a Sign in
+ button
+
+A box-local MCP server that needs OAuth sign-in gets a Sign in button in the session rail's Connectors section and the Settings connectors card. The host runs claude mcp login --no-browser in a PTY, returns only the https authorize link, and writes a callback line it rebuilt from the pasted address's code and state; the routes relay start, finish and cancel with the JSON content type and trusted origin guards.
+---
+ omnigent/host/ae_mcp_login.py                 | 371 +++++++++++++++
+ omnigent/host/connect.py                      |  25 +-
+ omnigent/host/frames.py                       |  60 ++-
+ omnigent/server/host_registry.py              |  13 +-
+ .../server/routes/ae_claude_connectors.py     | 161 ++++++-
+ omnigent/server/routes/host_tunnel.py         |   6 +
+ tests/host/test_ae_mcp_login.py               | 443 ++++++++++++++++++
+ .../routes/test_ae_claude_connectors.py       | 186 ++++++++
+ .../aeConnectors/AeBoxSignIn.test.tsx         | 322 +++++++++++++
+ .../components/aeConnectors/AeBoxSignIn.tsx   | 383 +++++++++++++++
+ .../aeRail/AeRailConnectors.test.tsx          |  68 +++
+ .../components/aeRail/AeRailConnectors.tsx    | 108 ++++-
+ web/src/lib/aeBoxSignIn.ts                    |  63 +++
+ .../settings/AeClaudeConnectorsCard.test.tsx  |  66 ++-
+ .../pages/settings/AeClaudeConnectorsCard.tsx | 155 ++++--
+ 15 files changed, 2385 insertions(+), 45 deletions(-)
+ create mode 100644 omnigent/host/ae_mcp_login.py
+ create mode 100644 tests/host/test_ae_mcp_login.py
+ create mode 100644 web/src/components/aeConnectors/AeBoxSignIn.test.tsx
+ create mode 100644 web/src/components/aeConnectors/AeBoxSignIn.tsx
+ create mode 100644 web/src/lib/aeBoxSignIn.ts
+
+diff --git a/omnigent/host/ae_mcp_login.py b/omnigent/host/ae_mcp_login.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c32f23bf96627999617a12817a06dd6efa44119
+--- /dev/null
++++ b/omnigent/host/ae_mcp_login.py
+@@ -0,0 +1,371 @@
++"""Sign a server added on this machine in to its OAuth, from the UI.
++
++``claude mcp login --no-browser -- <name>`` runs in a pseudo-terminal: it prints
++an authorize link, then waits for the address the browser tab ends on. The
++host reads out only the link, checks the pasted address against that link's
++``redirect_uri`` and ``state``, and types back an address it builds itself.
++Nothing the terminal prints leaves this module: callers get fixed statuses.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import importlib
++import os
++import re
++import secrets
++import shutil
++import struct
++import time
++from dataclasses import dataclass, field
++from types import ModuleType
++from typing import Any, TypedDict
++from urllib.parse import parse_qs, quote, unquote, urlsplit
++
++from omnigent.host import ae_claude_connectors as _probe
++from omnigent.inner._proc import remember_process_group, spawn_kwargs
++from omnigent.inner._subprocess_lifecycle import terminate_subprocess
++
++LOGIN_SECONDS = 600.0
++LINK_SECONDS = 20.0
++FINISH_SECONDS = 30.0
++MAX_OUTPUT = 256 * 1024
++MAX_LINK = 4096
++MAX_PASTE = 4096
++MAX_CODE = 2048
++MAX_STATE = 512
++# Wide enough that the link is never wrapped across lines.
++_COLUMNS = 4000
++_ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]")
++_URL = re.compile(r"https://[^\s\"'<>]+")
++# RFC 6749 ``code`` and ``state`` are VSCHAR: printable ASCII and space.
++_VSCHAR = re.compile(r"[\x20-\x7e]+")
++_PROMPT = "paste"
++_LOOPBACK = ("localhost", "127.0.0.1")
++
++
++class LoginResult(TypedDict, total=False):
++    status: str
++    run_id: str
++    link: str
++    expires_in: int
++
++
++def _visible_ascii(text: str) -> bool:
++    """True when every character is printable ASCII with no space or control."""
++    return all("\x21" <= c <= "\x7e" for c in text)
++
++
++def parse_link(url: str) -> tuple[int, str] | None:
++    """Return ``(port, state)`` of an https authorize link, or ``None``.
++
++    The last ``redirect_uri`` and ``state`` count: an endpoint can carry its own.
++    """
++    if not url or len(url) > MAX_LINK or not _visible_ascii(url):
++        return None
++    try:
++        parts = urlsplit(url)
++        if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
++            return None
++        query = parse_qs(parts.query, keep_blank_values=True)
++        redirect = urlsplit(query["redirect_uri"][-1])
++        state = query["state"][-1]
++        port = redirect.port
++    except (KeyError, IndexError, ValueError):
++        return None
++    if (
++        redirect.scheme != "http"
++        or redirect.hostname not in _LOOPBACK
++        or redirect.path != "/callback"
++        or not port
++        or not 0 < len(state) <= MAX_STATE
++        or not _VSCHAR.fullmatch(state)
++    ):
++        return None
++    return port, state
++
++
++def find_link(output: bytes) -> tuple[str, int, str] | None:
++    """The last valid authorize link in terminal output, with its port and state."""
++    text = _ANSI.sub(b"", output).decode("utf-8", "replace")
++    for url in reversed(_URL.findall(text)):
++        if parsed := parse_link(url):
++            return url, *parsed
++    return None
++
++
++def _query(raw: str) -> dict[str, list[str]]:
++    """Split a query by hand: unlike ``parse_qs``, a raw ``+`` stays a ``+``."""
++    fields: dict[str, list[str]] = {}
++    for item in raw.split("&"):
++        key, sep, value = item.partition("=")
++        if not sep or not key:
++            raise ValueError("malformed query")
++        fields.setdefault(unquote(key, errors="strict"), []).append(
++            unquote(value, errors="strict")
++        )
++    return fields
++
++
++def parse_callback(text: str, port: int, state: str) -> tuple[str, str]:
++    """Return ``("ok", code)`` or a status for a pasted callback address.
++
++    Control characters and whitespace are refused before any parsing, so
++    nothing a URL parser would quietly drop reaches the terminal.
++    """
++    if not text or len(text) > MAX_PASTE or not _visible_ascii(text):
++        return "invalid", ""
++    try:
++        parts = urlsplit(text)
++        query = _query(parts.query)
++        pasted_port = parts.port
++    except ValueError:
++        return "invalid", ""
++    if parts.scheme != "http" or parts.hostname not in _LOOPBACK or parts.path != "/callback":
++        return "invalid", ""
++    states = query.get("state", [])
++    if pasted_port != port or len(states) != 1 or not secrets.compare_digest(states[0], state):
++        return "mismatch", ""
++    codes = query.get("code", [])
++    if not codes and "error" in query:
++        return "denied", ""
++    if len(codes) != 1 or len(codes[0]) > MAX_CODE or not _VSCHAR.fullmatch(codes[0]):
++        return "invalid", ""
++    return "ok", codes[0]
++
++
++def resolve_name(name: str, servers: list[Any]) -> str | None:
++    """The one raw server name that shows as ``name``, if it can sign in here.
++
++    Refused when two servers show under the same name, or the one that does is
++    a claude.ai connector or is not waiting for sign-in.
++    """
++    found: list[tuple[str, dict[str, str]]] = []
++    for server in servers:
++        rows, _ = _probe.sanitize([server])
++        if rows and rows[0]["name"] == name:
++            found.append((server["name"], rows[0]))
++    if len(found) != 1:
++        return None
++    raw, row = found[0]
++    if row["source"] != "this_machine" or row["status"] != "needs_sign_in":
++        return None
++    return raw
++
++
++@dataclass
++class _Run:
++    run_id: str
++    process: asyncio.subprocess.Process
++    master: int
++    deadline: float
++    port: int = 0
++    state: str = ""
++    output: bytearray = field(default_factory=bytearray)
++    changed: asyncio.Event = field(default_factory=asyncio.Event)
++    eof: bool = False
++    finishing: bool = False
++    closed: bool = False
++    timer: asyncio.Task[None] | None = None
++
++    def read(self) -> None:
++        try:
++            data = os.read(self.master, 65536)
++        except OSError:
++            data = b""
++        if not data:
++            self.eof = True
++            asyncio.get_running_loop().remove_reader(self.master)
++        elif len(self.output) < MAX_OUTPUT:
++            self.output += data[: MAX_OUTPUT - len(self.output)]
++        self.changed.set()
++
++    async def wait(self, ready: Any, seconds: float) -> bool:  # type: ignore[explicit-any]
++        """Wait until ``ready()`` holds or the child stops printing; False on timeout."""
++        with contextlib.suppress(TimeoutError):
++            async with asyncio.timeout(seconds):
++                while not ready():
++                    if self.eof:
++                        await self.process.wait()
++                        return bool(ready())
++                    self.changed.clear()
++                    # Polled too: a grandchild holding the terminal open hides the exit.
++                    with contextlib.suppress(TimeoutError):
++                        await asyncio.wait_for(self.changed.wait(), 0.5)
++                return True
++        return False
++
++    async def close(self) -> None:
++        if self.closed:
++            return
++        self.closed = True
++        if self.timer is not None and self.timer is not asyncio.current_task():
++            self.timer.cancel()
++        with contextlib.suppress(Exception):
++            asyncio.get_running_loop().remove_reader(self.master)
++        try:
++            remember_process_group(self.process)
++            await terminate_subprocess(
++                self.process, label="MCP sign-in", terminate_timeout=1.0, kill_timeout=1.0
++            )
++        finally:
++            with contextlib.suppress(OSError):
++                os.close(self.master)
++            self.output[:] = bytes(len(self.output))
++            self.output.clear()
++
++
++def _pty_modules() -> tuple[ModuleType, ModuleType, ModuleType] | None:
++    """``fcntl``, ``pty`` and ``termios``, or None where there is no PTY (Windows)."""
++    try:
++        fcntl = importlib.import_module("fcntl")
++        pty = importlib.import_module("pty")
++        termios = importlib.import_module("termios")
++    except ImportError:
++        return None
++    return fcntl, pty, termios
++
++
++class HostMcpLogin:
++    """One sign-in at a time per host; a new start ends the one before."""
++
++    def __init__(self) -> None:
++        self._run: _Run | None = None
++        self._start_lock = asyncio.Lock()
++
++    async def start(self, name: str) -> LoginResult:
++        async with self._start_lock:
++            modules = _pty_modules()
++            if modules is None:
++                return {"status": "unavailable"}
++            snapshot = await asyncio.to_thread(_probe._snapshot)
++            binary = os.environ.get("OMNIGENT_CLAUDE_PATH") or shutil.which("claude")
++            if snapshot.env is None or not binary:
++                return {"status": "unavailable"}
++            env = _probe._child_env(snapshot.env, ambient_token=not snapshot.fallback)
++            signed_in, servers = await _list_servers(binary, env)
++            raw = resolve_name(name, servers) if signed_in else None
++            if raw is None:
++                return {"status": "not_eligible"}
++            await self._end(self._run)
++            run = await _spawn(modules, binary, env, raw)
++            try:
++                await run.wait(lambda: _ready(run.output), LINK_SECONDS)
++                link = find_link(bytes(run.output)) if _ready(run.output) else None
++            except BaseException:
++                # A cancelled start still ends its child and closes the terminal.
++                await asyncio.shield(run.close())
++                raise
++            if link is None:
++                await run.close()
++                return {"status": "failed"}
++            url, run.port, run.state = link
++            run.timer = asyncio.create_task(self._expire(run))
++            self._run = run
++            return {
++                "status": "started",
++                "run_id": run.run_id,
++                "link": url,
++                "expires_in": int(LOGIN_SECONDS),
++            }
++
++    async def paste(self, run_id: str, callback: str) -> LoginResult:
++        run = self._current(run_id)
++        if run is None:
++            return {"status": "expired"}
++        if run.finishing:
++            return {"status": "busy"}
++        verdict, code = parse_callback(callback, run.port, run.state)
++        if verdict != "ok":
++            return {"status": verdict}
++        run.finishing = True
++        address = (
++            f"http://localhost:{run.port}/callback"
++            f"?code={quote(code, safe='')}&state={quote(run.state, safe='')}\r"
++        )
++        try:
++            os.write(run.master, address.encode())
++            await run.wait(lambda: run.process.returncode is not None, FINISH_SECONDS)
++            ok = run.process.returncode == 0
++        except OSError:
++            ok = False
++        finally:
++            await self._end(run)
++        return {"status": "connected" if ok else "failed"}
++
++    async def cancel(self, run_id: str) -> LoginResult:
++        await self._end(self._current(run_id))
++        return {"status": "cancelled"}
++
++    async def close(self) -> None:
++        """Host shutdown: end any sign-in still waiting."""
++        await self._end(self._run)
++
++    def _current(self, run_id: str) -> _Run | None:
++        run = self._run
++        if run is None or not secrets.compare_digest(run.run_id, run_id):
++            return None
++        if run.closed or time.monotonic() >= run.deadline:
++            return None
++        return run
++
++    async def _expire(self, run: _Run) -> None:
++        await asyncio.sleep(max(run.deadline - time.monotonic(), 0))
++        await self._end(run)
++
++    async def _end(self, run: _Run | None) -> None:
++        if run is None:
++            return
++        if self._run is run:
++            self._run = None
++        await run.close()
++
++
++def _ready(output: bytearray) -> bool:
++    """The prompt is up after some link: read it now, safe or not."""
++    text = _ANSI.sub(b"", bytes(output)).decode("utf-8", "replace").lower()
++    return "://" in text and _PROMPT in text[text.index("://") :]
++
++
++async def _list_servers(binary: str, env: dict[str, str]) -> tuple[bool, list[Any]]:
++    """The same read the connectors list makes, so a name means the same server."""
++    return await _probe._ask_claude(binary, env)
++
++
++async def _spawn(
++    modules: tuple[ModuleType, ModuleType, ModuleType], binary: str, env: dict[str, str], raw: str
++) -> _Run:
++    fcntl, pty, termios = modules
++    master, slave = pty.openpty()
++    try:
++        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, _COLUMNS, 0, 0))
++        process = await asyncio.create_subprocess_exec(
++            binary,
++            "mcp",
++            "login",
++            "--no-browser",
++            "--",
++            raw,
++            cwd=await asyncio.to_thread(_probe._cwd),
++            env=env,
++            stdin=slave,
++            stdout=slave,
++            stderr=slave,
++            **spawn_kwargs(),
++        )
++    except BaseException:
++        os.close(master)
++        raise
++    finally:
++        os.close(slave)
++    remember_process_group(process)
++    run = _Run(
++        run_id=secrets.token_urlsafe(18),
++        process=process,
++        master=master,
++        deadline=time.monotonic() + LOGIN_SECONDS,
++    )
++    os.set_blocking(master, False)
++    asyncio.get_running_loop().add_reader(master, run.read)
++    return run
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index 89d7220069870285eb93eb69f8a6276ba603ea25..8a105879973b71d1396b6afac3f38a7008bd95b6 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -64,6 +64,8 @@ from omnigent.host.frames import (
+     WORKSPACE_MISSING_ERROR_CODE,
+     HostAeClaudeConnectorsFrame,
+     HostAeClaudeConnectorsResultFrame,
++    HostAeMcpLoginFrame,
++    HostAeMcpLoginResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirFrame,
+     HostCreateDirResultFrame,
+@@ -1194,6 +1196,9 @@ class HostProcess:
+         from omnigent.host.ae_claude_connectors import HostClaudeConnectors
+ 
+         self._ae_claude_connectors = HostClaudeConnectors()
++        from omnigent.host.ae_mcp_login import HostMcpLogin
++
++        self._ae_mcp_login = HostMcpLogin()
+         # Retain the host's refreshable auth context after the first tunnel
+         # handshake so runner launches can reuse its warm bearer. Failed or
+         # unavailable resolution is not latched, allowing a later reconnect
+@@ -3449,12 +3454,27 @@ class HostProcess:
+     ) -> HostAeClaudeConnectorsResultFrame:
+         try:
+             result = await self._ae_claude_connectors.probe(refresh=frame.refresh)
+-        except Exception:  # noqa: BLE001 — only a fixed status leaves the host
++        except Exception:  # noqa: BLE001 (only a fixed status leaves the host)
+             return HostAeClaudeConnectorsResultFrame(request_id=frame.request_id, status="failed")
+         return HostAeClaudeConnectorsResultFrame(
+             request_id=frame.request_id, status="ok", **result
+         )
+ 
++    async def _handle_ae_mcp_login(self, frame: HostAeMcpLoginFrame) -> HostAeMcpLoginResultFrame:
++        login = self._ae_mcp_login
++        try:
++            if frame.action == "start":
++                result = await login.start(frame.name)
++            elif frame.action == "finish":
++                result = await login.paste(frame.run_id, frame.callback)
++            elif frame.action == "cancel":
++                result = await login.cancel(frame.run_id)
++            else:
++                result = {"status": "failed"}
++        except Exception:  # noqa: BLE001 (only a fixed status leaves the host)
++            result = {"status": "failed"}
++        return HostAeMcpLoginResultFrame(request_id=frame.request_id, **result)
++
+     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
+         """Read the bound session bundle using this host's existing credentials."""
+         from urllib.parse import quote
+@@ -4367,6 +4387,7 @@ class HostProcess:
+                 self._model_options_prewarm_task = None
+                 from omnigent.models.model_catalog_store import shutdown_catalog_probes
+ 
++                await self._ae_mcp_login.close()
+                 await shutdown_catalog_probes()
+             if self._reaper_task is not None:
+                 self._reaper_task.cancel()
+@@ -5035,6 +5056,8 @@ class HostProcess:
+             await ws.send(encode_host_frame(tools_result))
+         elif isinstance(frame, HostAeClaudeConnectorsFrame):
+             await ws.send(encode_host_frame(await self._handle_ae_claude_connectors(frame)))
++        elif isinstance(frame, HostAeMcpLoginFrame):
++            await ws.send(encode_host_frame(await self._handle_ae_mcp_login(frame)))
+         elif isinstance(frame, HostHarnessStartupFrame):
+             startup_result = await asyncio.to_thread(self._handle_harness_startup, frame)
+             await ws.send(encode_host_frame(startup_result))
+diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
+index 0361f14abba853b92f5d0a0c1d9e1d8e1e467d52..9ee33e8221924c43b504030239b9169bc6b755e4 100644
+--- a/omnigent/host/frames.py
++++ b/omnigent/host/frames.py
+@@ -21,7 +21,7 @@ from __future__ import annotations
+ 
+ import json
+ from collections.abc import Iterator
+-from dataclasses import dataclass, field
++from dataclasses import asdict, dataclass, field
+ from enum import Enum
+ from os import PathLike
+ from typing import Any, NoReturn
+@@ -59,6 +59,7 @@ CAP_PLUGINS = "plugins"
+ CAP_SKILL_CONTENT = "skill_content"
+ CAP_MCP_TOOLS = "mcp_tools"
+ CAP_AE_CLAUDE_CONNECTORS = "ae_claude_connectors"
++CAP_AE_MCP_LOGIN = "ae_mcp_login"
+ 
+ # Every capability THIS build supports; reported verbatim in the hello frame.
+ HOST_CAPABILITIES: list[str] = [
+@@ -68,6 +69,7 @@ HOST_CAPABILITIES: list[str] = [
+     CAP_SKILL_CONTENT,
+     CAP_MCP_TOOLS,
+     CAP_AE_CLAUDE_CONNECTORS,
++    CAP_AE_MCP_LOGIN,
+     CAP_MCP_INVENTORY,
+     CAP_HARNESS_STARTUP,
+ ]
+@@ -163,6 +165,8 @@ class HostFrameKind(str, Enum):
+     MCP_TOOLS_RESULT = "host.mcp_tools_result"
+     AE_CLAUDE_CONNECTORS = "host.ae_claude_connectors"
+     AE_CLAUDE_CONNECTORS_RESULT = "host.ae_claude_connectors_result"
++    AE_MCP_LOGIN = "host.ae_mcp_login"
++    AE_MCP_LOGIN_RESULT = "host.ae_mcp_login_result"
+     HARNESS_STARTUP = "host.harness_startup"
+     HARNESS_STARTUP_RESULT = "host.harness_startup_result"
+     MCP_SERVERS = "host.mcp_servers"
+@@ -1162,6 +1166,28 @@ class HostAeClaudeConnectorsResultFrame:
+     truncated: bool = False
+ 
+ 
++@dataclass
++class HostAeMcpLoginFrame:
++    """Server → host: start, finish or cancel signing a server in on this machine."""
++
++    request_id: str
++    action: str
++    name: str = ""
++    run_id: str = ""
++    callback: str = ""
++
++
++@dataclass
++class HostAeMcpLoginResultFrame:
++    """Host → server: a fixed status, and on start the authorize link only."""
++
++    request_id: str
++    status: str
++    run_id: str = ""
++    link: str = ""
++    expires_in: int = 0
++
++
+ @dataclass
+ class HostImportedLocalSession:
+     """One local transcript the host read, normalized for import.
+@@ -1330,6 +1356,8 @@ HostFrame = (
+     | HostMcpToolsResultFrame
+     | HostAeClaudeConnectorsFrame
+     | HostAeClaudeConnectorsResultFrame
++    | HostAeMcpLoginFrame
++    | HostAeMcpLoginResultFrame
+     | HostHarnessStartupFrame
+     | HostHarnessStartupResultFrame
+     | HostMcpServersFrame
+@@ -1829,6 +1857,8 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "truncated": frame.truncated,
+             }
+         )
++    if isinstance(frame, (HostAeMcpLoginFrame, HostAeMcpLoginResultFrame)):
++        return _encode_ae_mcp_login(frame)
+     if isinstance(frame, HostHarnessStartupFrame):
+         return _encode_payload(
+             {
+@@ -2277,6 +2307,8 @@ def _decode_known_host_frame(
+             )
+         case HostFrameKind.AE_CLAUDE_CONNECTORS_RESULT:
+             return _decode_ae_claude_connectors_result(msg)
++        case HostFrameKind.AE_MCP_LOGIN | HostFrameKind.AE_MCP_LOGIN_RESULT:
++            return _decode_ae_mcp_login(kind, msg)
+         case HostFrameKind.IMPORT_LOCAL:
+             return _decode_import_local(msg)
+         case HostFrameKind.IMPORT_LOCAL_BY_ID:
+@@ -3029,6 +3061,32 @@ def _decode_ae_claude_connectors_result(msg: _JsonObject) -> HostAeClaudeConnect
+         return HostAeClaudeConnectorsResultFrame(request_id=request_id, status="failed")
+ 
+ 
++def _encode_ae_mcp_login(frame: HostAeMcpLoginFrame | HostAeMcpLoginResultFrame) -> str:
++    kind = HostFrameKind.AE_MCP_LOGIN
++    if isinstance(frame, HostAeMcpLoginResultFrame):
++        kind = HostFrameKind.AE_MCP_LOGIN_RESULT
++    return _encode_payload({"kind": kind.value, **asdict(frame)})
++
++
++def _decode_ae_mcp_login(
++    kind: HostFrameKind, msg: _JsonObject
++) -> HostAeMcpLoginFrame | HostAeMcpLoginResultFrame:
++    request_id = _required_str(msg, "request_id")
++    if kind == HostFrameKind.AE_MCP_LOGIN:
++        return HostAeMcpLoginFrame(
++            request_id=request_id,
++            **{key: _required_str(msg, key) for key in ("action", "name", "run_id", "callback")},
++        )
++    try:
++        return HostAeMcpLoginResultFrame(
++            request_id=request_id,
++            **{key: _required_str(msg, key) for key in ("status", "run_id", "link")},
++            expires_in=_required_int(msg, "expires_in"),
++        )
++    except ValueError:
++        return HostAeMcpLoginResultFrame(request_id=request_id, status="failed")
++
++
+ def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
+     """Decode a host.import_local frame."""
+     return HostImportLocalFrame(
+diff --git a/omnigent/server/host_registry.py b/omnigent/server/host_registry.py
+index bc323d824838f0c8f875873ab92f7f8aab0b685f..8fc1ea455ed2854d1c8f460db299795f28df459b 100644
+--- a/omnigent/server/host_registry.py
++++ b/omnigent/server/host_registry.py
+@@ -41,6 +41,7 @@ from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_t
+ from omnigent.host.frames import (
+     CAP_CODEX_SIDE_CHAT,
+     HostAeClaudeConnectorsResultFrame,
++    HostAeMcpLoginResultFrame,
+     HostHelloFrame,
+     HostMcpServersResultFrame,
+     HostMcpToolsResultFrame,
+@@ -146,10 +147,11 @@ def _fail_pending_mcp_tools(conn: HostConnection) -> None:
+ 
+ def _fail_pending_ae_claude_connectors(conn: HostConnection) -> None:
+     """Settle connector reads immediately when their host connection disappears."""
+-    while conn.pending_ae_claude_connectors:
+-        _request_id, future = conn.pending_ae_claude_connectors.popitem()
+-        if not future.done():
+-            future.set_exception(ConnectionError("host disconnected"))
++    for pending in (conn.pending_ae_claude_connectors, conn.pending_ae_mcp_login):
++        while pending:
++            _request_id, future = pending.popitem()
++            if not future.done():
++                future.set_exception(ConnectionError("host disconnected"))
+ 
+ 
+ def _fail_pending_inventory(pending: dict[str, asyncio.Future[Any]], host_id: str) -> None:
+@@ -495,6 +497,9 @@ class HostConnection:
+     pending_ae_claude_connectors: dict[str, asyncio.Future[HostAeClaudeConnectorsResultFrame]] = (
+         field(default_factory=dict)
+     )
++    pending_ae_mcp_login: dict[str, asyncio.Future[HostAeMcpLoginResultFrame]] = field(
++        default_factory=dict
++    )
+     pending_mcp_servers: dict[str, asyncio.Future[HostMcpServersResultFrame]] = field(
+         default_factory=dict,
+     )
+diff --git a/omnigent/server/routes/ae_claude_connectors.py b/omnigent/server/routes/ae_claude_connectors.py
+index 718880742951dec701fefc78dff2df0ae8466ab1..6120e20b3780651a440e0e27a0a881cfa3396ce1 100644
+--- a/omnigent/server/routes/ae_claude_connectors.py
++++ b/omnigent/server/routes/ae_claude_connectors.py
+@@ -1,29 +1,56 @@
+-"""Owner-only read of the connectors Claude can reach on a connected host."""
++"""Owner-only read of the connectors Claude can reach on a connected host.
++
++Also the sign-in of a server added on that host, relayed to
++``omnigent/host/ae_mcp_login.py``: start, finish with the pasted address, cancel.
++"""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import secrets
+ from datetime import datetime
+-from typing import Literal
++from typing import Any, Literal
++from urllib.parse import urlsplit
+ 
+-from fastapi import APIRouter, HTTPException, Request
++from fastapi import APIRouter, Depends, HTTPException, Request
+ from pydantic import BaseModel, ConfigDict, Field, ValidationError
+ 
+ from omnigent.host.frames import (
+     CAP_AE_CLAUDE_CONNECTORS,
++    CAP_AE_MCP_LOGIN,
+     HostAeClaudeConnectorsFrame,
+     HostAeClaudeConnectorsResultFrame,
++    HostAeMcpLoginFrame,
++    HostAeMcpLoginResultFrame,
+     encode_host_frame,
+ )
+ from omnigent.server.auth import AuthProvider
+ from omnigent.server.host_registry import HostConnection, HostRegistry
+ from omnigent.server.routes._auth_helpers import require_user
++from omnigent.server.routes._content_type import require_json_content_type
+ from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
++from omnigent.server.routes._origin import require_trusted_origin
+ from omnigent.stores.host_store import HostStore
+ 
+ # Longer than the host's own 25 s probe deadline.
+ _TIMEOUT_S = 35.0
++# Start: the host's probe (25 s) plus waiting for the link (20 s). Finish: 30 s.
++_LOGIN_TIMEOUT_S = {"start": 60.0, "finish": 45.0, "cancel": 15.0}
++_LOGIN_GUARDS = [Depends(require_json_content_type), Depends(require_trusted_origin)]
++_RUN_ID = r"^[A-Za-z0-9_-]{16,64}$"
++_LoginStatus = Literal[
++    "started",
++    "connected",
++    "cancelled",
++    "not_eligible",
++    "unavailable",
++    "failed",
++    "mismatch",
++    "invalid",
++    "denied",
++    "expired",
++    "busy",
++]
+ 
+ 
+ class ClaudeConnectorAccount(BaseModel):
+@@ -49,6 +76,49 @@ class ClaudeConnectorsResponse(BaseModel):
+     truncated: bool
+ 
+ 
++class SignInStart(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    name: str = Field(min_length=1, max_length=120)
++
++
++class SignInFinish(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    run_id: str = Field(pattern=_RUN_ID)
++    address: str = Field(min_length=1, max_length=4096)
++
++
++class SignInCancel(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    run_id: str = Field(pattern=_RUN_ID)
++
++
++class SignInResponse(BaseModel):
++    model_config = ConfigDict(strict=True, extra="forbid")
++    status: _LoginStatus
++    run_id: str | None = Field(default=None, pattern=_RUN_ID)
++    link: str | None = Field(default=None, max_length=4096)
++    expires_in: int | None = Field(default=None, ge=1, le=600)
++
++
++def safe_link(link: str) -> bool:
++    """An https link with no userinfo and no control or space characters."""
++    if not link or not all("\x21" <= c <= "\x7e" for c in link):
++        return False
++    try:
++        parts = urlsplit(link)
++    except ValueError:
++        return False
++    return parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc
++
++
++def _body(model: type[BaseModel], raw: Any) -> Any:  # type: ignore[explicit-any]
++    """Validate without echoing the input: a pasted address never comes back in an error."""
++    try:
++        return model.model_validate(raw)
++    except ValidationError:
++        raise HTTPException(status_code=422, detail="malformed sign-in request") from None
++
++
+ def create_ae_claude_connectors_router(
+     host_registry: HostRegistry,
+     host_store: HostStore,
+@@ -90,9 +160,94 @@ def create_ae_claude_connectors_router(
+                 status_code=502, detail="host sent a malformed connectors reply"
+             ) from None
+ 
++    async def _login_host(request: Request, host_id: str) -> HostConnection:
++        user_id = require_user(request, auth_provider)
++        host = await asyncio.to_thread(
++            resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
++        )
++        conn = host_registry.get(host_id)
++        if conn is None:
++            raise host_absent_error(host)
++        if CAP_AE_MCP_LOGIN not in conn.hello.capabilities:
++            raise HTTPException(status_code=501, detail="update the host to sign in connectors")
++        return conn
++
++    async def _json(request: Request) -> Any:  # type: ignore[explicit-any]
++        try:
++            return await request.json()
++        except ValueError:
++            raise HTTPException(status_code=422, detail="malformed sign-in request") from None
++
++    @router.post("/hosts/{host_id}/claude-connectors/sign-in", dependencies=_LOGIN_GUARDS)
++    async def start_sign_in(request: Request, host_id: str) -> SignInResponse:
++        conn = await _login_host(request, host_id)
++        body = _body(SignInStart, await _json(request))
++        result = await _ask_login(
++            host_registry, conn, HostAeMcpLoginFrame("", action="start", name=body.name)
++        )
++        if result.status == "started" and not safe_link(result.link):
++            raise HTTPException(status_code=502, detail="host sent an unsafe sign-in link")
++        return _login_reply(result)
++
++    @router.post("/hosts/{host_id}/claude-connectors/sign-in/finish", dependencies=_LOGIN_GUARDS)
++    async def finish_sign_in(request: Request, host_id: str) -> SignInResponse:
++        conn = await _login_host(request, host_id)
++        body = _body(SignInFinish, await _json(request))
++        frame = HostAeMcpLoginFrame("", action="finish", run_id=body.run_id, callback=body.address)
++        return _login_reply(await _ask_login(host_registry, conn, frame))
++
++    @router.post("/hosts/{host_id}/claude-connectors/sign-in/cancel", dependencies=_LOGIN_GUARDS)
++    async def cancel_sign_in(request: Request, host_id: str) -> SignInResponse:
++        conn = await _login_host(request, host_id)
++        body = _body(SignInCancel, await _json(request))
++        frame = HostAeMcpLoginFrame("", action="cancel", run_id=body.run_id)
++        return _login_reply(await _ask_login(host_registry, conn, frame))
++
+     return router
+ 
+ 
++def _login_reply(result: HostAeMcpLoginResultFrame) -> SignInResponse:
++    """Only the start answer carries a run id and a link; nothing else crosses."""
++    started = result.status == "started"
++    try:
++        return SignInResponse.model_validate(
++            {
++                "status": result.status,
++                "run_id": result.run_id if started else None,
++                "link": result.link if started else None,
++                "expires_in": result.expires_in if started else None,
++            }
++        )
++    except ValidationError:
++        raise HTTPException(
++            status_code=502, detail="host sent a malformed sign-in reply"
++        ) from None
++
++
++async def _ask_login(
++    host_registry: HostRegistry, conn: HostConnection, frame: HostAeMcpLoginFrame
++) -> HostAeMcpLoginResultFrame:
++    """Relay one sign-in step over the host tunnel, with bounded waiting and cleanup."""
++    frame.request_id = secrets.token_hex(8)
++    timeout = _LOGIN_TIMEOUT_S[frame.action]
++    future: asyncio.Future[HostAeMcpLoginResultFrame] = asyncio.get_running_loop().create_future()
++    conn.pending_ae_mcp_login[frame.request_id] = future
++    try:
++        host_registry.send_text(conn, encode_host_frame(frame))
++        return await asyncio.wait_for(future, timeout=timeout)
++    except ConnectionError as exc:
++        raise HTTPException(
++            status_code=502, detail=f"host '{conn.host_id}' connection lost"
++        ) from exc
++    except TimeoutError as exc:
++        raise HTTPException(
++            status_code=504,
++            detail=f"host '{conn.host_id}' did not answer the sign-in within {timeout:.0f}s",
++        ) from exc
++    finally:
++        conn.pending_ae_mcp_login.pop(frame.request_id, None)
++
++
+ async def _ask_host(
+     host_registry: HostRegistry, conn: HostConnection, refresh: bool
+ ) -> HostAeClaudeConnectorsResultFrame:
+diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
+index 651712b7e5024b8483ef8d3c4ddf2244dd34ed16..f3d90395da9b753cbbe4579f4190b24021b8ccae 100644
+--- a/omnigent/server/routes/host_tunnel.py
++++ b/omnigent/server/routes/host_tunnel.py
+@@ -33,6 +33,7 @@ from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
+ from omnigent.host.frames import (
+     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
+     HostAeClaudeConnectorsResultFrame,
++    HostAeMcpLoginResultFrame,
+     HostConnectionErrorFrame,
+     HostCreateDirResultFrame,
+     HostCreateWorktreeResultFrame,
+@@ -911,6 +912,11 @@ async def _receive_loop(
+             if connectors_future is not None and not connectors_future.done():
+                 connectors_future.set_result(frame)
+             continue
++        if isinstance(frame, HostAeMcpLoginResultFrame):
++            login_future = conn.pending_ae_mcp_login.pop(frame.request_id, None)
++            if login_future is not None and not login_future.done():
++                login_future.set_result(frame)
++            continue
+         if isinstance(frame, HostImportLocalSessionFrame):
+             queue = conn.pending_import_local.get(frame.request_id)
+             if queue is not None:
+diff --git a/tests/host/test_ae_mcp_login.py b/tests/host/test_ae_mcp_login.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2113fe41d757964fe34433feb7d6ec7adb1c26a
+--- /dev/null
++++ b/tests/host/test_ae_mcp_login.py
+@@ -0,0 +1,443 @@
++"""Signing a server in from the UI: a fake ``claude mcp login`` in a real pseudo-terminal."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from omnigent.host import ae_claude_connectors as probe_module
++from omnigent.host import ae_mcp_login as login_module
++from omnigent.host.ae_mcp_login import (
++    HostMcpLogin,
++    find_link,
++    parse_callback,
++    parse_link,
++    resolve_name,
++)
++from omnigent.host.connect import HostProcess
++from omnigent.host.frames import (
++    HostAeMcpLoginFrame,
++    HostAeMcpLoginResultFrame,
++    decode_host_frame,
++    encode_host_frame,
++)
++
++pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX terminal")
++
++_PORT = 54321
++_STATE = "made-up-state_123"
++_LINK = (
++    "https://auth.example.com/authorize?response_type=code&client_id=abc"
++    f"&redirect_uri=http%3A%2F%2Flocalhost%3A{_PORT}%2Fcallback&state={_STATE}"
++)
++_SECRET = "terminal-only-detail"
++_SERVERS = [
++    {"name": "example-docs", "status": "needs-auth", "scope": "user"},
++    {"name": "claude.ai example", "status": "needs-auth", "scope": "claudeai"},
++    {"name": "example-ok", "status": "connected", "scope": "user"},
++]
++# Prints like the CLI: colours, the link, the prompt; then reads one line.
++_FAKE = """#!{python}
++import json, os, sys
++from pathlib import Path
++out = Path({out!r})
++mode = json.loads((out / "mode.json").read_text())
++(out / "argv.json").write_text(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(),
++    "env": sorted(os.environ), "tty": os.isatty(0), "pid": os.getpid()}}))
++if mode.get("slow"):
++    import time
++    time.sleep(30)
++print("\\x1b[1mOpen this link to sign in ({secret}):\\x1b[0m", flush=True)
++if not mode.get("no_link"):
++    print("\\x1b[36m" + mode["link"] + "\\x1b[39m", flush=True)
++if mode.get("exit_early"):
++    sys.exit(3)
++sys.stdout.write("Or paste the redirect URL here: ")
++sys.stdout.flush()
++line = sys.stdin.readline()
++(out / "pasted.txt").write_text(line)
++if mode.get("fail"):
++    print("\\x1b[31mError: token exchange failed {secret}\\x1b[39m", flush=True)
++    sys.exit(1)
++if not mode.get("quiet"):
++    print('Authenticated with "' + sys.argv[-1] + '"', flush=True)
++"""
++
++
++class _Fake:
++    def __init__(self, root: Path) -> None:
++        self.root = root
++        self.servers: list = list(_SERVERS)
++        self.set()
++
++    def set(self, **mode: object) -> None:
++        mode.setdefault("link", _LINK)
++        (self.root / "mode.json").write_text(json.dumps(mode))
++
++    def call(self) -> dict | None:
++        path = self.root / "argv.json"
++        return json.loads(path.read_text()) if path.exists() else None
++
++    def pasted(self) -> str | None:
++        path = self.root / "pasted.txt"
++        return path.read_text() if path.exists() else None
++
++
++@pytest.fixture
++def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Fake:
++    script = tmp_path / "claude"
++    script.write_text(_FAKE.format(python=sys.executable, out=str(tmp_path), secret=_SECRET))
++    script.chmod(0o755)
++    state = _Fake(tmp_path)
++    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(script))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    monkeypatch.setenv("CLAUDECODE", "1")
++    monkeypatch.setattr(
++        probe_module,
++        "_snapshot",
++        lambda: probe_module._Snapshot("", {"label": "x", "kind": "cli_login"}, {}),
++    )
++
++    async def servers(binary: str, env: dict[str, str]) -> tuple[bool, list]:
++        return True, state.servers
++
++    monkeypatch.setattr(login_module, "_list_servers", servers)
++    return state
++
++
++def _callback(code: str = "abc-123", state: str = _STATE, port: int = _PORT) -> str:
++    return f"http://localhost:{port}/callback?code={code}&state={state}"
++
++
++async def _started(login: HostMcpLogin) -> str:
++    result = await login.start("example-docs")
++    assert result["status"] == "started", result
++    return result["run_id"]
++
++
++async def test_sign_in_end_to_end(fake: _Fake) -> None:
++    login = HostMcpLogin()
++    result = await login.start("example-docs")
++    assert result == {
++        "status": "started",
++        "run_id": result["run_id"],
++        "link": _LINK,
++        "expires_in": 600,
++    }
++    call = fake.call()
++    assert call["argv"] == ["mcp", "login", "--no-browser", "--", "example-docs"]
++    assert call["cwd"] == str(fake.root / "cache" / "omnigent" / "ae-claude-connectors")
++    assert call["tty"] is True
++    assert "CLAUDECODE" not in call["env"]
++    # Extra parameters are dropped: the host types an address it builds itself.
++    done = await login.paste(result["run_id"], _callback() + "&extra=x%0D")
++    assert done == {"status": "connected"}
++    assert fake.pasted() == f"http://localhost:{_PORT}/callback?code=abc-123&state={_STATE}\n"
++    assert login._run is None
++    assert _SECRET not in json.dumps([result, done])
++
++
++@pytest.mark.parametrize(
++    "paste",
++    [
++        _callback() + "\r",
++        _callback() + "\rsecond line",
++        "\x1b[2~" + _callback(),
++        _callback().replace("abc", "a\x03bc"),
++        _callback().replace("abc", "a\x1abc"),
++        "\t" + _callback(),
++        _callback() + " ",
++        _callback().replace("abc", "a\x7fbc"),
++        _callback().replace("abc", "a bc"),
++        _callback().replace("abc", "abc\x00"),
++    ],
++)
++async def test_control_characters_and_whitespace_are_refused(fake: _Fake, paste: str) -> None:
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    assert await login.paste(run_id, paste) == {"status": "invalid"}
++    assert fake.pasted() is None
++    assert login._run is not None and login._run.process.returncode is None
++    await login.close()
++
++
++@pytest.mark.parametrize(
++    "paste,status",
++    [
++        (_callback(state="other-state"), "mismatch"),
++        (_callback(port=_PORT + 1), "mismatch"),
++        (_callback() + f"&state={_STATE}", "mismatch"),
++        (f"http://localhost:{_PORT}/callback?code=x", "mismatch"),
++        (f"http://localhost:{_PORT}/callback?error=access_denied&state={_STATE}", "denied"),
++        (_callback(code="x" * 2049), "invalid"),
++        (_callback() + "&code=two", "invalid"),
++        (_callback().replace("http:", "https:"), "invalid"),
++        (_callback().replace("localhost", "evil.example.com"), "invalid"),
++        (_callback().replace("/callback", "/other"), "invalid"),
++        ("not a url", "invalid"),
++        ("", "invalid"),
++    ],
++)
++async def test_a_wrong_paste_keeps_the_run(fake: _Fake, paste: str, status: str) -> None:
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    assert await login.paste(run_id, paste) == {"status": status}
++    assert fake.pasted() is None
++    # The right address still works afterwards.
++    assert await login.paste(run_id, _callback()) == {"status": "connected"}
++
++
++def test_code_is_quoted_when_typed_back() -> None:
++    assert parse_callback(_callback(code="a%20b%26c"), _PORT, _STATE) == ("ok", "a b&c")
++
++
++async def test_a_plus_in_the_code_is_kept(fake: _Fake) -> None:
++    # parse_qs would turn a raw "+" into a space; the provider's code must arrive as sent.
++    assert parse_callback(_callback(code="ab+cd"), _PORT, _STATE) == ("ok", "ab+cd")
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    assert await login.paste(run_id, _callback(code="ab+cd")) == {"status": "connected"}
++    assert "?code=ab%2Bcd&" in fake.pasted()
++
++
++@pytest.mark.parametrize(
++    "query", ["code&state=" + _STATE, "=x&code=a&state=" + _STATE, "code=%ff&state=" + _STATE]
++)
++def test_a_malformed_query_is_invalid(query: str) -> None:
++    text = f"http://localhost:{_PORT}/callback?{query}"
++    assert parse_callback(text, _PORT, _STATE)[0] in ("invalid", "mismatch")
++
++
++@pytest.mark.parametrize(
++    "link",
++    [
++        _LINK.replace("https:", "http:"),
++        "javascript:alert(1)//?redirect_uri=http://localhost:1/callback&state=s",
++        _LINK.replace("https://", "https://user:pw@"),
++        _LINK.replace("authorize", "author ize"),
++        _LINK + "\x1b",
++        _LINK.replace("localhost", "evil.example.com"),
++        _LINK.replace("%2Fcallback", "%2Fother"),
++        _LINK.replace(f"&state={_STATE}", ""),
++        _LINK.replace(f"%3A{_PORT}", ""),
++    ],
++)
++def test_unsafe_links_are_refused(link: str) -> None:
++    assert parse_link(link) is None
++
++
++def test_the_last_redirect_and_state_count() -> None:
++    hostile = (
++        "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1%2Fcallback"
++        "&state=theirs&x=1"
++    )
++    found = find_link(
++        (
++            hostile + f"&redirect_uri=http%3A%2F%2Flocalhost%3A{_PORT}%2Fcallback&state={_STATE}"
++        ).encode()
++    )
++    assert found is not None and found[1:] == (_PORT, _STATE)
++
++
++@pytest.mark.parametrize("mode", [{"link": _LINK.replace("https:", "http:")}, {"no_link": True}])
++async def test_start_fails_without_a_safe_link(
++    fake: _Fake, mode: dict, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(login_module, "LINK_SECONDS", 1.0)
++    fake.set(**mode)
++    login = HostMcpLogin()
++    assert await login.start("example-docs") == {"status": "failed"}
++    assert login._run is None
++
++
++async def test_start_fails_when_the_cli_exits_early(fake: _Fake) -> None:
++    fake.set(exit_early=True)
++    assert await HostMcpLogin().start("example-docs") == {"status": "failed"}
++
++
++@pytest.mark.parametrize(
++    "name,servers",
++    [
++        ("claude.ai example", _SERVERS),
++        ("example-ok", _SERVERS),
++        ("missing", _SERVERS),
++        # Two raw names that show as one: refused, never guessed.
++        (
++            "example-docs",
++            [*_SERVERS, {"name": "example-\x00docs", "status": "needs-auth", "scope": "user"}],
++        ),
++        (
++            "example-docs",
++            [*_SERVERS, {"name": "example-docs", "status": "needs-auth", "scope": "claudeai"}],
++        ),
++    ],
++)
++async def test_only_one_local_server_waiting_for_sign_in_is_eligible(
++    fake: _Fake, name: str, servers: list
++) -> None:
++    fake.servers = servers
++    assert await HostMcpLogin().start(name) == {"status": "not_eligible"}
++    assert fake.call() is None
++
++
++async def test_an_ineligible_start_keeps_the_open_sign_in(fake: _Fake) -> None:
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    assert await login.start("missing") == {"status": "not_eligible"}
++    assert await login.paste(run_id, _callback()) == {"status": "connected"}
++
++
++async def test_a_cancelled_start_ends_the_child(fake: _Fake) -> None:
++    fake.set(slow=True)
++    login = HostMcpLogin()
++    task = asyncio.create_task(login.start("example-docs"))
++    for _ in range(100):
++        if fake.call():
++            break
++        await asyncio.sleep(0.05)
++    pid = fake.call()["pid"]
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    with pytest.raises(ProcessLookupError):
++        os.kill(pid, 0)
++    assert login._run is None
++    await login.close()
++
++
++def test_the_module_loads_where_there_is_no_terminal() -> None:
++    # Windows has no fcntl, pty or termios: every host imports this module.
++    script = (
++        "import asyncio, sys\n"
++        "for name in ('fcntl', 'pty', 'termios'):\n"
++        "    sys.modules[name] = None\n"
++        "from omnigent.host.ae_mcp_login import HostMcpLogin\n"
++        "print(asyncio.run(HostMcpLogin().start('example-docs')))\n"
++    )
++    done = subprocess.run(
++        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
++    )
++    assert done.returncode == 0, done.stderr[-2000:]
++    assert done.stdout.strip() == "{'status': 'unavailable'}"
++
++
++def test_resolve_name_maps_back_to_the_raw_name() -> None:
++    raw = "example\x1b-docs"
++    assert resolve_name("example-docs", [{"name": raw, "status": "needs-auth"}]) == raw
++
++
++async def test_no_claude_or_no_account_starts_nothing(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(probe_module, "_snapshot", lambda: probe_module._Snapshot("", {}, None))
++    assert await HostMcpLogin().start("example-docs") == {"status": "unavailable"}
++    assert fake.call() is None
++
++
++@pytest.mark.parametrize("run_id", ["", "wrong-run-id-value-x"])
++async def test_a_missing_or_wrong_run_id_finds_nothing(fake: _Fake, run_id: str) -> None:
++    login = HostMcpLogin()
++    await _started(login)
++    assert await login.paste(run_id, _callback()) == {"status": "expired"}
++    assert await login.cancel(run_id) == {"status": "cancelled"}
++    assert login._run is not None
++    await login.close()
++
++
++async def test_cancel_ends_the_run(fake: _Fake) -> None:
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    run = login._run
++    assert await login.cancel(run_id) == {"status": "cancelled"}
++    assert login._run is None and run.process.returncode is not None
++    assert not run.output
++    assert await login.paste(run_id, _callback()) == {"status": "expired"}
++
++
++async def test_a_new_start_ends_the_one_before(fake: _Fake) -> None:
++    login = HostMcpLogin()
++    first = await _started(login)
++    old = login._run
++    second = await _started(login)
++    assert first != second and old.process.returncode is not None
++    assert await login.paste(first, _callback()) == {"status": "expired"}
++    await login.close()
++
++
++async def test_the_run_expires(fake: _Fake, monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(login_module, "LOGIN_SECONDS", 0.3)
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    run = login._run
++    await asyncio.sleep(0.6)
++    assert login._run is None and run.process.returncode is not None
++    assert await login.paste(run_id, _callback()) == {"status": "expired"}
++
++
++async def test_exit_zero_is_success_whatever_it_prints(fake: _Fake) -> None:
++    fake.set(quiet=True)
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    assert await login.paste(run_id, _callback()) == {"status": "connected"}
++
++
++async def test_a_failed_exchange_says_only_failed(fake: _Fake) -> None:
++    fake.set(fail=True)
++    login = HostMcpLogin()
++    run_id = await _started(login)
++    result = await login.paste(run_id, _callback())
++    assert result == {"status": "failed"}
++    assert _SECRET not in json.dumps(result) and login._run is None
++
++
++async def test_host_shutdown_ends_the_run(fake: _Fake) -> None:
++    login = HostMcpLogin()
++    await _started(login)
++    run = login._run
++    await login.close()
++    assert run.process.returncode is not None and run.closed
++    with pytest.raises(OSError):
++        os.fstat(run.master)
++
++
++async def test_the_host_handler_sends_fixed_statuses(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    host = SimpleNamespace(_ae_mcp_login=HostMcpLogin())
++    frame = HostAeMcpLoginFrame("r1", action="start", name="example-docs")
++    reply = await HostProcess._handle_ae_mcp_login(host, frame)
++    assert reply.status == "started" and reply.link == _LINK
++    finish = HostAeMcpLoginFrame("r2", action="finish", run_id=reply.run_id, callback=_callback())
++    assert await HostProcess._handle_ae_mcp_login(host, finish) == HostAeMcpLoginResultFrame(
++        "r2", status="connected"
++    )
++    assert await HostProcess._handle_ae_mcp_login(
++        host, HostAeMcpLoginFrame("r3", action="other")
++    ) == HostAeMcpLoginResultFrame("r3", status="failed")
++
++    async def broken(name: str) -> dict:
++        raise RuntimeError(_SECRET)
++
++    monkeypatch.setattr(host._ae_mcp_login, "start", broken)
++    reply = await HostProcess._handle_ae_mcp_login(host, frame)
++    assert reply == HostAeMcpLoginResultFrame("r1", status="failed")
++    assert _SECRET not in encode_host_frame(reply)
++
++
++def test_frames_round_trip() -> None:
++    frame = HostAeMcpLoginFrame("r1", action="finish", run_id="x", callback=_callback())
++    assert decode_host_frame(encode_host_frame(frame)) == frame
++    result = HostAeMcpLoginResultFrame(
++        "r1", status="started", run_id="x", link=_LINK, expires_in=9
++    )
++    assert decode_host_frame(encode_host_frame(result)) == result
++    bad = json.loads(encode_host_frame(result))
++    bad["expires_in"] = "soon"
++    assert decode_host_frame(json.dumps(bad)) == HostAeMcpLoginResultFrame("r1", status="failed")
+diff --git a/tests/server/routes/test_ae_claude_connectors.py b/tests/server/routes/test_ae_claude_connectors.py
+index c6e6ab58abb34d22eb04671c234e7980dc24dd17..f9573d6e798830432619eadef55800baac3c20d0 100644
+--- a/tests/server/routes/test_ae_claude_connectors.py
++++ b/tests/server/routes/test_ae_claude_connectors.py
+@@ -14,14 +14,19 @@ from fastapi.responses import JSONResponse
+ from omnigent.errors import OmnigentError
+ from omnigent.host.frames import (
+     CAP_AE_CLAUDE_CONNECTORS,
++    CAP_AE_MCP_LOGIN,
+     HOST_CAPABILITIES,
+     HostAeClaudeConnectorsFrame,
+     HostAeClaudeConnectorsResultFrame,
++    HostAeMcpLoginFrame,
++    HostAeMcpLoginResultFrame,
+     HostHelloFrame,
+     decode_host_frame,
+ )
+ from omnigent.server.host_registry import HostConnection, HostRegistry
+ from omnigent.server.routes import ae_claude_connectors as route
++from omnigent.server.routes._content_type import require_json_content_type
++from omnigent.server.routes._origin import require_trusted_origin
+ from omnigent.stores.host_store import HostStore
+ 
+ _HOST_ID = "a828988dc0b441fb8d04dad3761773b9"
+@@ -171,3 +176,184 @@ async def test_a_disconnect_settles_the_waiting_request(connectors_app) -> None:
+         response = await asyncio.wait_for(task, 2)
+     assert response.status_code == 502
+     assert not conn.pending_ae_claude_connectors
++
++
++# Signing in a server added on the host.
++
++_SIGN_IN = _URL + "/sign-in"
++_RUN_ID = "r" * 24
++_LINK = (
++    "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A5%2Fcallback&state=s"
++)
++
++
++async def _relay(
++    app: FastAPI, conn: HostConnection, url: str, body: object, result: dict
++) -> tuple[httpx.Response, HostAeMcpLoginFrame]:
++    async with _client(app) as client:
++        task = asyncio.create_task(client.post(url, json=body, headers=_OWNER))
++        frame = decode_host_frame(await asyncio.wait_for(conn.outbound_queue.get(), 2))
++        assert isinstance(frame, HostAeMcpLoginFrame)
++        conn.pending_ae_mcp_login[frame.request_id].set_result(
++            HostAeMcpLoginResultFrame(frame.request_id, **result)
++        )
++        response = await task
++    assert not conn.pending_ae_mcp_login
++    return response, frame
++
++
++def test_this_build_advertises_sign_in() -> None:
++    assert CAP_AE_MCP_LOGIN in HOST_CAPABILITIES
++
++
++async def test_start_relays_the_name_and_returns_the_link(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    started = {"status": "started", "run_id": _RUN_ID, "link": _LINK, "expires_in": 600}
++    response, frame = await _relay(app, conn, _SIGN_IN, {"name": "example-docs"}, started)
++    assert (frame.action, frame.name, frame.callback) == ("start", "example-docs", "")
++    assert response.status_code == 200
++    assert response.json() == started
++
++
++@pytest.mark.parametrize(
++    "link",
++    [
++        _LINK.replace("https:", "http:"),
++        "javascript:alert(1)",
++        _LINK.replace("https://", "https://user@"),
++        _LINK + "\x1b",
++        _LINK + " x",
++        "",
++    ],
++)
++async def test_an_unsafe_link_never_reaches_the_browser(connectors_app, link: str) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    started = {"status": "started", "run_id": _RUN_ID, "link": link, "expires_in": 600}
++    response, _ = await _relay(app, conn, _SIGN_IN, {"name": "example-docs"}, started)
++    assert response.status_code == 502
++    assert "javascript" not in response.text and "auth.example.com" not in response.text
++
++
++@pytest.mark.parametrize("status", ["mismatch", "connected", "failed", "expired"])
++async def test_finish_returns_only_a_status(connectors_app, status: str) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    address = "http://localhost:5/callback?code=private-code&state=s"
++    # Whatever else the host sends is dropped: only the start answer carries a link.
++    host = {"status": status, "run_id": _RUN_ID, "link": _LINK + "private", "expires_in": 5}
++    body = {"run_id": _RUN_ID, "address": address}
++    response, frame = await _relay(app, conn, _SIGN_IN + "/finish", body, host)
++    assert (frame.action, frame.run_id, frame.callback) == ("finish", _RUN_ID, address)
++    assert response.status_code == 200
++    assert response.json() == {"status": status, "run_id": None, "link": None, "expires_in": None}
++    assert "private" not in response.text
++
++
++async def test_a_status_the_host_should_not_send_is_refused(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    body = {"run_id": _RUN_ID}
++    response, frame = await _relay(
++        app, conn, _SIGN_IN + "/cancel", body, {"status": "Error: private terminal text"}
++    )
++    assert frame.action == "cancel"
++    assert response.status_code == 502
++    assert "private" not in response.text
++
++
++@pytest.mark.parametrize(
++    "suffix,body",
++    [
++        ("/finish", {"address": "http://localhost:5/callback?code=private"}),
++        ("/finish", {"run_id": "", "address": "http://localhost:5/callback?code=private"}),
++        ("/finish", {"run_id": "bad id with spaces private", "address": "x"}),
++        ("/finish", {"run_id": _RUN_ID, "address": "x" * 4097}),
++        ("/finish", {"run_id": _RUN_ID, "address": "private", "extra": 1}),
++        ("/cancel", {}),
++        ("", {"name": ""}),
++        ("", {"name": 5}),
++        ("", ["private"]),
++    ],
++)
++async def test_malformed_requests_are_refused_without_an_echo(
++    connectors_app, suffix: str, body: object
++) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    async with _client(app) as client:
++        response = await client.post(_SIGN_IN + suffix, json=body, headers=_OWNER)
++    assert response.status_code == 422
++    assert response.json() == {"detail": "malformed sign-in request"}
++    assert conn.outbound_queue.empty()
++
++
++async def test_the_address_never_travels_in_the_url(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    async with _client(app) as client:
++        response = await client.post(
++            _SIGN_IN + "/finish",
++            params={"run_id": _RUN_ID, "address": "http://localhost:5/callback"},
++            json={},
++            headers=_OWNER,
++        )
++    assert response.status_code == 422
++    assert conn.outbound_queue.empty()
++
++
++@pytest.mark.parametrize("suffix", ["", "/finish", "/cancel"])
++async def test_sign_in_routes_carry_the_csrf_guards(connectors_app, suffix: str) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    path = f"/v1/hosts/{{host_id}}/claude-connectors/sign-in{suffix}"
++    route_ = next(r for r in app.routes if getattr(r, "path", "") == path)
++    guards = {d.call for d in route_.dependant.dependencies}
++    assert {require_json_content_type, require_trusted_origin} <= guards
++    async with _client(app) as client:
++        response = await client.post(
++            _SIGN_IN + suffix,
++            content=b'{"name": "x"}',
++            headers={**_OWNER, "content-type": "text/plain"},
++        )
++    assert response.status_code == 415
++    assert conn.outbound_queue.empty()
++
++
++async def test_sign_in_is_owner_only_and_needs_a_new_host(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_CLAUDE_CONNECTORS)
++    async with _client(app) as client:
++        stranger = await client.post(
++            _SIGN_IN, json={"name": "x"}, headers={"x-test-user": "stranger"}
++        )
++        old = await client.post(_SIGN_IN, json={"name": "x"}, headers=_OWNER)
++    assert (stranger.status_code, old.status_code) == (403, 501)
++    assert conn.outbound_queue.empty()
++
++
++async def test_a_disconnect_settles_a_waiting_sign_in(connectors_app) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    async with _client(app) as client:
++        task = asyncio.create_task(client.post(_SIGN_IN, json={"name": "x"}, headers=_OWNER))
++        await asyncio.wait_for(conn.outbound_queue.get(), 2)
++        registry.deregister(_HOST_ID)
++        response = await asyncio.wait_for(task, 2)
++    assert response.status_code == 502
++    assert not conn.pending_ae_mcp_login
++
++
++async def test_a_silent_host_times_out_a_sign_in(
++    connectors_app, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    app, registry = connectors_app
++    conn = _register(registry, CAP_AE_MCP_LOGIN)
++    monkeypatch.setitem(route._LOGIN_TIMEOUT_S, "cancel", 0.05)
++    async with _client(app) as client:
++        response = await client.post(
++            _SIGN_IN + "/cancel", json={"run_id": _RUN_ID}, headers=_OWNER
++        )
++    assert response.status_code == 504
++    assert not conn.pending_ae_mcp_login
+diff --git a/web/src/components/aeConnectors/AeBoxSignIn.test.tsx b/web/src/components/aeConnectors/AeBoxSignIn.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d67e78aa4d665e8438547745ad1e0f4f70a61d79
+--- /dev/null
++++ b/web/src/components/aeConnectors/AeBoxSignIn.test.tsx
+@@ -0,0 +1,322 @@
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { aeSignInLinkHost } from "@/lib/aeBoxSignIn";
++import { authenticatedFetch } from "@/lib/identity";
++import {
++  AeBoxSignInButton,
++  AeBoxSignInPanel,
++  aeBoxSignInWord,
++  useAeBoxSignIn,
++} from "./AeBoxSignIn";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++const LINK = "https://auth.example.com/authorize?state=s&redirect_uri=x";
++const RUN_ID = "r".repeat(24);
++const STARTED = { status: "started", run_id: RUN_ID, link: LINK, expires_in: 600 };
++
++type Reply = Record<string, unknown> | number;
++/** Answers each POST in turn: an object as JSON, a number as that HTTP status. */
++function replies(...answers: Reply[]) {
++  const queue = [...answers];
++  vi.mocked(authenticatedFetch).mockImplementation(async () => {
++    const next = queue.shift() ?? { status: "cancelled" };
++    return typeof next === "number" ? new Response(null, { status: next }) : Response.json(next);
++  });
++}
++
++const calls = () =>
++  vi.mocked(authenticatedFetch).mock.calls.map(([url, init]) => ({
++    url,
++    body: JSON.parse(String(init?.body)),
++    type: new Headers(init?.headers).get("Content-Type"),
++  }));
++
++const noop = () => {};
++
++function Harness({
++  onConnected = noop,
++  hostId = "h1",
++  needs = false,
++}: {
++  onConnected?: () => void;
++  hostId?: string;
++  needs?: boolean;
++}) {
++  const state = useAeBoxSignIn(hostId, "example-docs", onConnected, needs);
++  return (
++    <div>
++      <span data-testid="word">{aeBoxSignInWord(state) ?? state.phase.kind}</span>
++      {state.phase.kind === "idle" && (
++        <AeBoxSignInButton name="example-docs" onClick={() => void state.start()} />
++      )}
++      <AeBoxSignInPanel name="example-docs" state={state} />
++    </div>
++  );
++}
++
++/** The next POST waits until the returned function is called with its answer. */
++function heldReply() {
++  let answer: (reply: Record<string, unknown>) => void = noop;
++  vi.mocked(authenticatedFetch).mockImplementationOnce(
++    () =>
++      new Promise((resolve) => {
++        answer = (reply) => resolve(Response.json(reply));
++      }),
++  );
++  return (reply: Record<string, unknown>) => act(async () => answer(reply));
++}
++
++const ADDRESS = "http://localhost:5/callback?code=c&state=s";
++
++const signIn = () =>
++  fireEvent.click(screen.getByRole("button", { name: "Sign in to example-docs on this machine" }));
++const input = () => screen.getByRole("textbox", { name: "Address the sign-in tab ends on" });
++const finish = () => screen.getByRole("button", { name: "Finish" });
++
++describe("box connector sign-in", () => {
++  beforeEach(() => {
++    vi.mocked(authenticatedFetch).mockReset();
++  });
++  afterEach(() => {
++    cleanup();
++    vi.useRealTimers();
++  });
++
++  it("opens steps with the link's host, and finishes with the address in the body", async () => {
++    const onConnected = vi.fn();
++    replies(STARTED, { status: "connected" });
++    render(<Harness onConnected={onConnected} />);
++    expect(screen.getByRole("button", { name: /Sign in to/ }).title).toBe(
++      "Signs in on this machine",
++    );
++    signIn();
++    expect(screen.getByTestId("word").textContent).toBe("signing in");
++    const link = await screen.findByRole("link", { name: /Open the sign-in page/ });
++    expect(link.getAttribute("href")).toBe(LINK);
++    expect(link.getAttribute("target")).toBe("_blank");
++    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
++    expect(document.activeElement).toBe(link);
++    expect(screen.getByText("auth.example.com").tagName).toBe("B");
++    expect(screen.getByText("Works for 10 min")).toBeTruthy();
++    expect((finish() as HTMLButtonElement).disabled).toBe(true);
++    const address = "http://localhost:5/callback?code=c&state=s";
++    fireEvent.change(input(), { target: { value: ` ${address} ` } });
++    fireEvent.keyDown(input(), { key: "Enter" });
++    await waitFor(() => expect(onConnected).toHaveBeenCalledTimes(1));
++    expect(screen.queryByRole("group")).toBeNull();
++    expect(calls()).toEqual([
++      {
++        url: "/v1/hosts/h1/claude-connectors/sign-in",
++        body: { name: "example-docs" },
++        type: "application/json",
++      },
++      {
++        url: "/v1/hosts/h1/claude-connectors/sign-in/finish",
++        body: { run_id: RUN_ID, address },
++        type: "application/json",
++      },
++    ]);
++  });
++
++  it("marks a mismatched paste and waits for new text before Finish works again", async () => {
++    replies(STARTED, { status: "mismatch" }, { status: "connected" });
++    render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    fireEvent.change(input(), { target: { value: "http://localhost:5/callback?code=old" } });
++    fireEvent.click(finish());
++    const alert = await screen.findByRole("alert");
++    expect(alert.textContent).toBe(
++      "That address is from a different sign-in. Copy it again from the tab you just approved.",
++    );
++    expect(input().getAttribute("aria-invalid")).toBe("true");
++    expect(input().getAttribute("aria-describedby")).toBe(alert.id);
++    expect(input().className).toContain("border-destructive");
++    expect((finish() as HTMLButtonElement).disabled).toBe(true);
++    fireEvent.change(input(), { target: { value: "http://localhost:5/callback?code=new" } });
++    expect((finish() as HTMLButtonElement).disabled).toBe(false);
++    expect(input().getAttribute("aria-invalid")).toBeNull();
++  });
++
++  it.each([
++    ["javascript:alert(1)"],
++    ["http://auth.example.com/authorize"],
++    ["https://user:pw@auth.example.com/"],
++  ])("never renders an unsafe link: %s", async (link) => {
++    replies({ ...STARTED, link });
++    render(<Harness />);
++    signIn();
++    await screen.findByText("The sign-in could not start.");
++    expect(screen.queryByRole("link")).toBeNull();
++  });
++
++  it.each([
++    [501, "Update OmniGent on this machine to sign in from here."],
++    [409, "Could not reach this machine."],
++    [{ status: "failed" }, "The sign-in could not start."],
++    [504, "This machine did not answer in time."],
++    [{ status: "not_eligible" }, "This server cannot be signed in from here."],
++    [{ status: "unavailable" }, "Claude Code is not ready on this machine."],
++  ] as [Reply, string][])(
++    "says why a start failed (%o) and offers Try again",
++    async (answer, text) => {
++      replies(answer, STARTED);
++      render(<Harness />);
++      signIn();
++      expect((await screen.findByRole("status")).textContent).toBe(text);
++      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
++      await screen.findByRole("link", { name: /Open the sign-in page/ });
++    },
++  );
++
++  it("Cancel closes the steps and ends the run on the host", async () => {
++    replies(STARTED, { status: "cancelled" });
++    render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    fireEvent.click(screen.getByRole("button", { name: "Cancel signing in to example-docs" }));
++    expect(screen.queryByRole("group")).toBeNull();
++    expect(screen.getByRole("button", { name: /Sign in to/ })).toBeTruthy();
++    await waitFor(() => expect(calls()).toHaveLength(2));
++    expect(calls()[1]).toMatchObject({
++      url: "/v1/hosts/h1/claude-connectors/sign-in/cancel",
++      body: { run_id: RUN_ID },
++    });
++  });
++
++  it("says the link expired after 10 minutes and offers Start again", async () => {
++    vi.useFakeTimers({ shouldAdvanceTime: true });
++    replies(STARTED);
++    render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    await act(async () => {
++      vi.advanceTimersByTime(600_000);
++    });
++    expect(screen.getByRole("status").textContent).toBe("The sign-in link expired.");
++    expect(screen.getByRole("button", { name: "Start again" })).toBeTruthy();
++  });
++
++  it("a failed finish ends this sign-in and offers Start again", async () => {
++    replies(STARTED, { status: "failed" });
++    render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    fireEvent.change(input(), { target: { value: "http://localhost:5/callback?code=c" } });
++    fireEvent.click(finish());
++    expect((await screen.findByRole("status")).textContent).toBe("The sign-in did not finish.");
++    expect(screen.getByRole("button", { name: "Start again" })).toBeTruthy();
++  });
++
++  it("a host switch during start drops the reply and cancels the run it began", async () => {
++    replies();
++    const answer = heldReply();
++    const view = render(<Harness />);
++    signIn();
++    view.rerender(<Harness hostId="h2" />);
++    expect(screen.getByRole("button", { name: /Sign in to/ })).toBeTruthy();
++    await answer(STARTED);
++    expect(screen.queryByRole("group")).toBeNull();
++    await waitFor(() => expect(calls()).toHaveLength(2));
++    expect(calls()[1]).toMatchObject({
++      url: "/v1/hosts/h1/claude-connectors/sign-in/cancel",
++      body: { run_id: RUN_ID },
++    });
++  });
++
++  it("a host switch with the steps open cancels the run on the old host", async () => {
++    replies(STARTED);
++    const view = render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    view.rerender(<Harness hostId="h2" />);
++    expect(screen.queryByRole("group")).toBeNull();
++    await waitFor(() => expect(calls()).toHaveLength(2));
++    expect(calls()[1].url).toBe("/v1/hosts/h1/claude-connectors/sign-in/cancel");
++  });
++
++  it("closing the row with the steps open cancels the run", async () => {
++    replies(STARTED);
++    const view = render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    view.unmount();
++    await waitFor(() => expect(calls()).toHaveLength(2));
++    expect(calls()[1]).toMatchObject({
++      url: "/v1/hosts/h1/claude-connectors/sign-in/cancel",
++      body: { run_id: RUN_ID },
++    });
++  });
++
++  it("Cancel waits while Finish runs, and a late connected still counts", async () => {
++    const onConnected = vi.fn();
++    replies(STARTED);
++    const view = render(<Harness onConnected={onConnected} />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    const answer = heldReply();
++    fireEvent.change(input(), { target: { value: ADDRESS } });
++    fireEvent.click(finish());
++    const cancel = screen.getByRole("button", { name: "Cancel signing in to example-docs" });
++    expect((cancel as HTMLButtonElement).disabled).toBe(true);
++    fireEvent.click(cancel);
++    expect(screen.getByRole("group")).toBeTruthy();
++    view.rerender(<Harness onConnected={onConnected} hostId="h2" />);
++    await answer({ status: "connected" });
++    expect(onConnected).toHaveBeenCalledOnce();
++    // Mid-Finish the host ends the run itself: no cancel was sent.
++    expect(calls().map((call) => call.url)).not.toContain(
++      "/v1/hosts/h1/claude-connectors/sign-in/cancel",
++    );
++  });
++
++  it("a refused address (4xx) reads as a paste error, and busy says to wait", async () => {
++    replies(STARTED, 422, { status: "busy" });
++    render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    fireEvent.change(input(), { target: { value: ADDRESS } });
++    fireEvent.click(finish());
++    expect((await screen.findByRole("alert")).textContent).toBe(
++      "That is not the address the tab ends on. It starts with http://localhost.",
++    );
++    expect(input().getAttribute("aria-invalid")).toBe("true");
++    fireEvent.change(input(), { target: { value: ADDRESS + "x" } });
++    fireEvent.click(finish());
++    await waitFor(() =>
++      expect(screen.getByRole("alert").textContent).toBe(
++        "Still finishing the last step. Try again in a moment.",
++      ),
++    );
++    expect(input().getAttribute("aria-invalid")).toBeNull();
++  });
++
++  it("a row that needs sign-in again after success gets its button back", async () => {
++    replies(STARTED, { status: "connected" });
++    const view = render(<Harness />);
++    signIn();
++    await screen.findByRole("link", { name: /Open the sign-in page/ });
++    fireEvent.change(input(), { target: { value: ADDRESS } });
++    fireEvent.click(finish());
++    await waitFor(() => expect(screen.getByTestId("word").textContent).toBe("connected"));
++    view.rerender(<Harness needs />);
++    expect(screen.getByTestId("word").textContent).toBe("idle");
++    expect(screen.getByRole("button", { name: /Sign in to/ })).toBeTruthy();
++  });
++
++  it("checks a link before naming its host", () => {
++    expect(aeSignInLinkHost(LINK)).toBe("auth.example.com");
++    for (const bad of [
++      null,
++      "",
++      "javascript:alert(1)",
++      "http://auth.example.com/",
++      "https://u@auth.example.com/",
++      "https://auth.example.com/a b",
++      "https://auth.example.com/\u0007",
++      "https://auth.exаmple.com/",
++    ])
++      expect(aeSignInLinkHost(bad)).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeConnectors/AeBoxSignIn.tsx b/web/src/components/aeConnectors/AeBoxSignIn.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9acab2336c51661f09b62c96a5934f43c06137d6
+--- /dev/null
++++ b/web/src/components/aeConnectors/AeBoxSignIn.tsx
+@@ -0,0 +1,383 @@
++// Sign-in for a server added on a host, shared by the session rail and the
++// Settings connectors card: a Sign in button, then steps that open under the row.
++
++import { useEffect, useId, useRef, useState } from "react";
++import { ArrowUpRightIcon, LoaderCircleIcon } from "lucide-react";
++import { aeBoxSignIn, aeSignInLinkHost, type AeBoxSignInStatus } from "@/lib/aeBoxSignIn";
++import { ApiError } from "@/lib/sessionsApi";
++import { cn } from "@/lib/utils";
++
++const MISMATCH =
++  "That address is from a different sign-in. Copy it again from the tab you just approved.";
++const EXPIRED = "The sign-in link expired.";
++const BUSY = "Still finishing the last step. Try again in a moment.";
++
++const PASTE_ERRORS: Partial<Record<AeBoxSignInStatus, string>> = {
++  mismatch: MISMATCH,
++  invalid: "That is not the address the tab ends on. It starts with http://localhost.",
++  denied: "The sign-in page did not approve it. Open it again and approve.",
++};
++
++const START_ERRORS: Partial<Record<AeBoxSignInStatus, string>> = {
++  not_eligible: "This server cannot be signed in from here.",
++  unavailable: "Claude Code is not ready on this machine.",
++};
++
++/** The amber chip the claude.ai Sign in link uses, so both read as the same action. */
++const AE_SIGN_IN_CHIP = cn(
++  "inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-semibold whitespace-nowrap pointer-coarse:h-9",
++  "border-amber-600/50 bg-amber-500/10 dark:border-amber-400/50 dark:bg-amber-400/10",
++  "hover:bg-amber-500/20 hover:text-amber-800 dark:hover:bg-amber-400/20 dark:hover:text-amber-300",
++  "outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
++  "text-amber-700 dark:text-amber-400",
++);
++
++type Phase =
++  | { kind: "idle" }
++  | { kind: "starting" }
++  | {
++      kind: "open";
++      runId: string;
++      link: string;
++      host: string;
++      expiresAt: number;
++      finishing: boolean;
++      // `pasted`: the text that was refused; Finish waits for a change.
++      error?: { message: string; pasted: string | null };
++    }
++  | { kind: "problem"; message: string; again: "Try again" | "Start again" }
++  | { kind: "connected" };
++
++export type AeBoxSignInState = ReturnType<typeof useAeBoxSignIn>;
++
++function startError(error: unknown): string {
++  const status = error instanceof ApiError ? error.status : undefined;
++  if (status === 501) return "Update OmniGent on this machine to sign in from here.";
++  if (status === 504) return "This machine did not answer in time.";
++  // 409: the host is offline.
++  if (status === undefined || status === 409 || status >= 500)
++    return "Could not reach this machine.";
++  return "The sign-in could not start.";
++}
++
++/**
++ * One server's sign-in; `onConnected` runs once it succeeds. `needsSignIn` is the
++ * row's status now: a row that needs sign-in again after one succeeded gets its button back.
++ */
++export function useAeBoxSignIn(
++  hostId: string | null,
++  name: string,
++  onConnected: () => void,
++  needsSignIn = false,
++) {
++  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
++  const [address, setAddress] = useState("");
++  // Bumped by every start and cancel, so a late reply to an older step is dropped.
++  const generation = useRef(0);
++  const connected = useRef(onConnected);
++  connected.current = onConnected;
++  const current = useRef(phase);
++  current.current = phase;
++  if (phase.kind === "connected" && needsSignIn) setPhase({ kind: "idle" });
++
++  // A new host or server, or the row going away, ends this sign-in: late replies
++  // are dropped and an open run is cancelled on the host that started it.
++  useEffect(() => {
++    // Read at cleanup on purpose: the latest phase and step count, not this render's.
++    const steps = generation;
++    const latest = current;
++    setPhase({ kind: "idle" });
++    setAddress("");
++    return () => {
++      steps.current++;
++      const open = latest.current;
++      // Mid-Finish the host ends the run itself; a cancel would cut the exchange short.
++      if (open.kind === "open" && !open.finishing && hostId)
++        void aeBoxSignIn(hostId, "cancel", { run_id: open.runId }).catch(() => {});
++    };
++  }, [hostId, name]);
++
++  const expiresAt = phase.kind === "open" ? phase.expiresAt : null;
++  useEffect(() => {
++    if (expiresAt === null) return;
++    const timer = setTimeout(
++      () => setPhase({ kind: "problem", message: EXPIRED, again: "Start again" }),
++      Math.max(expiresAt - Date.now(), 0),
++    );
++    return () => clearTimeout(timer);
++  }, [expiresAt]);
++
++  const start = async () => {
++    if (!hostId) return;
++    const mine = ++generation.current;
++    setAddress("");
++    setPhase({ kind: "starting" });
++    let reply;
++    try {
++      reply = await aeBoxSignIn(hostId, "start", { name });
++    } catch (error) {
++      if (mine === generation.current)
++        setPhase({ kind: "problem", message: startError(error), again: "Try again" });
++      return;
++    }
++    const host = aeSignInLinkHost(reply.link);
++    const ok = reply.status === "started" && !!reply.run_id && !!reply.link && !!host;
++    if (mine !== generation.current) {
++      // Cancelled while it started: end the run the host just began.
++      if (ok) void aeBoxSignIn(hostId, "cancel", { run_id: reply.run_id! }).catch(() => {});
++      return;
++    }
++    if (!ok) {
++      const message = START_ERRORS[reply.status] ?? "The sign-in could not start.";
++      setPhase({ kind: "problem", message, again: "Try again" });
++      return;
++    }
++    setPhase({
++      kind: "open",
++      runId: reply.run_id!,
++      link: reply.link!,
++      host: host!,
++      expiresAt: Date.now() + (reply.expires_in ?? 600) * 1000,
++      finishing: false,
++    });
++  };
++
++  const finish = async () => {
++    const pasted = address.trim();
++    if (!hostId || phase.kind !== "open" || phase.finishing || !pasted) return;
++    if (phase.error?.pasted === address) return;
++    const open = { ...phase, error: undefined };
++    const mine = generation.current;
++    setPhase({ ...open, finishing: true });
++    let reply;
++    try {
++      reply = await aeBoxSignIn(hostId, "finish", { run_id: open.runId, address: pasted });
++    } catch (error) {
++      if (mine !== generation.current) return;
++      const status = error instanceof ApiError ? error.status : undefined;
++      // A 4xx other than 409 (host offline) is the address itself being refused.
++      const refused = status !== undefined && status >= 400 && status < 500 && status !== 409;
++      setPhase({
++        ...open,
++        error: refused
++          ? { message: PASTE_ERRORS.invalid!, pasted: address }
++          : { message: "Could not reach this machine. Try Finish again.", pasted: null },
++      });
++      return;
++    }
++    if (reply.status === "connected") {
++      // The host signed it in, even if this row moved on meanwhile.
++      if (mine === generation.current) setPhase({ kind: "connected" });
++      connected.current();
++      return;
++    }
++    if (mine !== generation.current) return;
++    const pasteError = PASTE_ERRORS[reply.status];
++    if (pasteError) {
++      setPhase({ ...open, error: { message: pasteError, pasted: address } });
++    } else if (reply.status === "busy") {
++      setPhase({ ...open, error: { message: BUSY, pasted: null } });
++    } else {
++      const message = reply.status === "expired" ? EXPIRED : "The sign-in did not finish.";
++      setPhase({ kind: "problem", message, again: "Start again" });
++    }
++  };
++
++  const cancel = () => {
++    // The host is mid-exchange and answers busy; Finish's reply settles it.
++    if (phase.kind === "open" && phase.finishing) return;
++    generation.current++;
++    if (phase.kind === "open" && hostId)
++      void aeBoxSignIn(hostId, "cancel", { run_id: phase.runId }).catch(() => {});
++    setAddress("");
++    setPhase({ kind: "idle" });
++  };
++
++  return { phase, address, setAddress, start, finish, cancel };
++}
++
++/** The row's word while a sign-in is under way, or `null` when none is. */
++export function aeBoxSignInWord(state: AeBoxSignInState): string | null {
++  const { kind } = state.phase;
++  return kind === "starting" || kind === "open" || kind === "problem" ? "signing in" : null;
++}
++
++export function AeBoxSignInButton({ name, onClick }: { name: string; onClick: () => void }) {
++  return (
++    <button
++      type="button"
++      onClick={onClick}
++      aria-label={`Sign in to ${name} on this machine`}
++      title="Signs in on this machine"
++      className={cn(AE_SIGN_IN_CHIP, "cursor-pointer")}
++    >
++      Sign in
++    </button>
++  );
++}
++
++const LINK_BUTTON =
++  "cursor-pointer rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-45 pointer-coarse:h-9";
++
++/** The steps under the row; nothing while idle or once signed in. */
++export function AeBoxSignInPanel({
++  name,
++  state,
++  className,
++}: {
++  name: string;
++  state: AeBoxSignInState;
++  className?: string;
++}) {
++  const { phase, address, setAddress, start, finish, cancel } = state;
++  const first = useRef<HTMLElement | null>(null);
++  const errorId = useId();
++  const kind = phase.kind;
++  // The Sign in button is gone once clicked, so focus moves into the steps.
++  useEffect(() => {
++    first.current?.focus();
++  }, [kind]);
++  if (kind === "idle" || kind === "connected") return null;
++
++  const cancelButton = (
++    <button
++      type="button"
++      onClick={cancel}
++      disabled={phase.kind === "open" && phase.finishing}
++      title="Stops this sign-in"
++      aria-label={`Cancel signing in to ${name}`}
++      className={LINK_BUTTON}
++      ref={kind === "starting" ? (el) => void (first.current = el) : undefined}
++    >
++      Cancel
++    </button>
++  );
++
++  let body;
++  if (phase.kind === "starting") {
++    body = (
++      <div className="flex items-center gap-2">
++        <p role="status" className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground">
++          <LoaderCircleIcon aria-hidden="true" className="size-3 shrink-0 animate-spin" />
++          Starting the sign-in…
++        </p>
++        {cancelButton}
++      </div>
++    );
++  } else if (phase.kind === "problem") {
++    body = (
++      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
++        <p role="status" className="min-w-0 flex-1 text-muted-foreground">
++          {phase.message}
++        </p>
++        <button
++          type="button"
++          onClick={() => void start()}
++          title="Starts a new sign-in with a fresh link"
++          ref={(el) => void (first.current = el)}
++          className={cn(AE_SIGN_IN_CHIP, "cursor-pointer")}
++        >
++          {phase.again}
++        </button>
++        {cancelButton}
++      </div>
++    );
++  } else {
++    const refused = !!phase.error?.pasted && phase.error.pasted === address;
++    const canFinish = !!address.trim() && !phase.finishing && !refused;
++    body = (
++      <>
++        <p className="mb-1.5 break-all text-muted-foreground">
++          Sign-in page at <b className="font-semibold text-foreground">{phase.host}</b>
++        </p>
++        <div className="my-1.5 flex items-start gap-1.5">
++          <StepNumber n={1} />
++          <a
++            href={phase.link}
++            target="_blank"
++            rel="noopener noreferrer"
++            ref={(el) => void (first.current = el)}
++            title={`Opens ${phase.host} in a new tab`}
++            aria-label={`Open the sign-in page for ${name} at ${phase.host}, opens in a new tab`}
++            className={AE_SIGN_IN_CHIP}
++          >
++            Open sign-in page
++            <ArrowUpRightIcon aria-hidden="true" className="size-3" />
++          </a>
++        </div>
++        <div className="my-1.5 flex items-start gap-1.5">
++          <StepNumber n={2} />
++          <label className="min-w-0 flex-1">
++            Approve, then paste the address the tab ends on (it starts with localhost).
++            <input
++              type="text"
++              inputMode="url"
++              autoComplete="off"
++              autoCorrect="off"
++              spellCheck={false}
++              value={address}
++              onChange={(event) => setAddress(event.target.value)}
++              onKeyDown={(event) => {
++                if (event.key === "Enter") void finish();
++              }}
++              placeholder="http://localhost:…/callback?code=…"
++              aria-label="Address the sign-in tab ends on"
++              title="Paste the address from the tab's address bar after you approve"
++              aria-invalid={refused || undefined}
++              aria-describedby={phase.error ? errorId : undefined}
++              className={cn(
++                "mt-1 block w-full rounded-md border bg-background px-1.75 py-1.25 font-mono text-[11px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-9",
++                refused ? "border-destructive" : "border-input",
++              )}
++            />
++            {phase.error && (
++              <span id={errorId} role="alert" className="mt-1 block text-destructive">
++                {phase.error.message}
++              </span>
++            )}
++          </label>
++        </div>
++        <div className="mt-2 flex items-center gap-2.5">
++          <button
++            type="button"
++            onClick={() => void finish()}
++            disabled={!canFinish}
++            title="Sends the address to this machine to finish signing in"
++            className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md bg-amber-400 px-3 font-bold text-neutral-900 outline-none hover:bg-amber-300 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-45 pointer-coarse:h-9"
++          >
++            {phase.finishing && (
++              <LoaderCircleIcon aria-hidden="true" className="size-3 animate-spin" />
++            )}
++            Finish
++          </button>
++          {cancelButton}
++          <span className="ml-auto text-muted-foreground">Works for 10 min</span>
++        </div>
++      </>
++    );
++  }
++
++  return (
++    <div
++      role="group"
++      aria-label={`Sign in to ${name}`}
++      className={cn(
++        "rounded-lg border border-amber-500/35 bg-muted/40 px-2.5 py-2 text-xs dark:border-amber-400/35",
++        className,
++      )}
++    >
++      {body}
++    </div>
++  );
++}
++
++function StepNumber({ n }: { n: number }) {
++  return (
++    <span
++      aria-hidden="true"
++      className="mt-px flex size-4 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-bold text-foreground"
++    >
++      {n}
++    </span>
++  );
++}
+diff --git a/web/src/components/aeRail/AeRailConnectors.test.tsx b/web/src/components/aeRail/AeRailConnectors.test.tsx
+index 9ba7fc7b39c60f5ecbae641093ff74c04b0e2866..bd02af37647a2f68e64fe6e3289f6c29883ace4a 100644
+--- a/web/src/components/aeRail/AeRailConnectors.test.tsx
++++ b/web/src/components/aeRail/AeRailConnectors.test.tsx
+@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
+   codex: {} as Record<string, unknown>,
+   codexEnabled: [] as boolean[],
+   refetch: vi.fn(),
++  signIn: vi.fn(),
+ }));
+ 
+ vi.mock("@/hooks/useSession", () => ({ useSession: () => ({ session: state.session }) }));
+@@ -19,6 +20,10 @@ vi.mock("@/components/aeContextUsage", () => ({
+     return { ...state.snapshot, refresh: state.refresh };
+   },
+ }));
++vi.mock("@/lib/aeBoxSignIn", async (importOriginal) => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  aeBoxSignIn: state.signIn,
++}));
+ vi.mock("./aeRailQueries", () => ({
+   useAeRailCodexMcp: (_id: string, enabled: boolean) => {
+     state.codexEnabled.push(enabled);
+@@ -114,6 +119,69 @@ describe("AeRailConnectors", () => {
+     expect(screen.getByText("1 needs sign-in")).toBeTruthy();
+   });
+ 
++  it("gives a server added on the host a Sign in button whose steps open under the row", async () => {
++    state.signIn.mockReset();
++    state.signIn
++      .mockResolvedValueOnce({
++        status: "started",
++        run_id: "r".repeat(24),
++        link: "https://auth.example.com/authorize?state=s",
++        expires_in: 600,
++      })
++      .mockResolvedValueOnce({ status: "connected" });
++    renderClaude([
++      { name: "claude.ai example", status: "needs-auth" },
++      { name: "example-docs", status: "needs-auth" },
++      { name: "example-ok", status: "connected" },
++    ]);
++    state.session = { ...state.session, hostId: "host_1" };
++    cleanup();
++    const view = render(<AeRailConnectors sessionId="s1" />);
++    // The claude.ai row keeps its link and words.
++    expect(screen.getAllByRole("link").map((a) => a.getAttribute("aria-label"))).toEqual([
++      "Sign in to claude.ai example, opens in your browser",
++    ]);
++    const row = screen.getByTitle("example-docs: needs sign-in");
++    expect(row.nextElementSibling?.textContent).toBe(
++      "Signs in on this machine, for servers added here.",
++    );
++    expect(screen.getByText("2 need sign-in")).toBeTruthy();
++    fireEvent.click(
++      screen.getByRole("button", { name: "Sign in to example-docs on this machine" }),
++    );
++    expect(screen.getByTitle("example-docs: signing in")).toBeTruthy();
++    expect(screen.getByText("signing in").className).toContain("text-amber-700");
++    expect(state.signIn).toHaveBeenCalledWith("host_1", "start", { name: "example-docs" });
++    await screen.findByText("auth.example.com");
++    fireEvent.change(screen.getByRole("textbox"), {
++      target: { value: "http://localhost:5/callback?code=c&state=s" },
++    });
++    fireEvent.click(screen.getByRole("button", { name: "Finish" }));
++    const done = await screen.findByText("Signed in. Start a new chat to use it.");
++    expect(done.previousElementSibling?.getAttribute("title")).toBe("example-docs: connected");
++    expect(screen.getByText("1 needs sign-in")).toBeTruthy();
++    expect(state.refresh).toHaveBeenCalledTimes(1);
++    // The next read's own status shows again: still waiting means the button is back.
++    state.snapshot = {
++      loading: false,
++      data: {
++        available: true,
++        observedAt: new Date(Date.now() + 1000).toISOString(),
++        mcpServers: [
++          { name: "claude.ai example", status: "needs-auth" },
++          { name: "example-docs", status: "needs-auth" },
++          { name: "example-ok", status: "connected" },
++        ],
++      },
++    };
++    view.rerender(<AeRailConnectors sessionId="s1" />);
++    expect(screen.queryByText("Signed in. Start a new chat to use it.")).toBeNull();
++    expect(
++      screen.getByRole("button", { name: "Sign in to example-docs on this machine" }),
++    ).toBeTruthy();
++    expect(screen.getByText("2 need sign-in")).toBeTruthy();
++  });
++
+   it("counts every server that needs sign-in, and lets a failure win", () => {
+     const waiting = [
+       { name: "claude.ai task-store", status: "needs-auth" },
+diff --git a/web/src/components/aeRail/AeRailConnectors.tsx b/web/src/components/aeRail/AeRailConnectors.tsx
+index 00996a7154a7c68882b02d90a8d94f919648c252..5251f53fc7ff94cec28e4702b2318cadae2014f1 100644
+--- a/web/src/components/aeRail/AeRailConnectors.tsx
++++ b/web/src/components/aeRail/AeRailConnectors.tsx
+@@ -1,7 +1,14 @@
+ // MCP servers and their status. Claude Code's come from the shared context
+ // snapshot (the popover's probe), Codex's from its last startup report.
+ 
++import { useState } from "react";
+ import { aeContextIdentity, useAeContextSnapshot } from "@/components/aeContextUsage";
++import {
++  AeBoxSignInButton,
++  AeBoxSignInPanel,
++  aeBoxSignInWord,
++  useAeBoxSignIn,
++} from "@/components/aeConnectors/AeBoxSignIn";
+ import { useSession } from "@/hooks/useSession";
+ import { CLAUDE_AI_CONNECTORS_URL, isClaudeAiConnector } from "@/lib/aeClaudeConnectors";
+ import { relativeTime } from "@/lib/relativeTime";
+@@ -40,6 +47,7 @@ interface Source {
+   loading: boolean;
+   error: string | null;
+   refresh: () => void;
++  hostId?: string | null;
+ }
+ 
+ function useConnectorSource(sessionId: string, active: boolean): Source & { kind: string } {
+@@ -67,6 +75,7 @@ function useConnectorSource(sessionId: string, active: boolean): Source & { kind
+         ? null
+         : (snapshot.error ?? (data && !data.available ? (data.reason ?? null) : null)),
+       refresh: snapshot.refresh,
++      hostId: session?.hostId ?? null,
+     };
+   }
+   if (kind === "codex") {
+@@ -82,8 +91,30 @@ function useConnectorSource(sessionId: string, active: boolean): Source & { kind
+   return { kind, servers: undefined, observedAt: null, loading: false, error: null, refresh() {} };
+ }
+ 
+-function ConnectorRow({ row, claude }: { row: AeRailConnectorRow; claude: boolean }) {
++function ConnectorRow({
++  row,
++  claude,
++  hostId,
++  onSignedIn,
++}: {
++  row: AeRailConnectorRow;
++  claude: boolean;
++  hostId?: string | null;
++  onSignedIn: (name: string) => void;
++}) {
+   const signIn = claude && row.status === "needs-auth" && isClaudeAiConnector(row.name);
++  const box = useAeBoxSignIn(
++    hostId ?? null,
++    row.name,
++    () => onSignedIn(row.name),
++    row.status === "needs-auth",
++  );
++  if (claude && hostId && !isClaudeAiConnector(row.name)) {
++    const busy = aeBoxSignInWord(box);
++    const idle = row.status === "needs-auth" && box.phase.kind === "idle";
++    if (idle || busy || box.phase.kind === "connected")
++      return <BoxConnectorRow row={row} state={box} word={busy} idle={idle} />;
++  }
+   return (
+     <>
+       <AeRailRow
+@@ -117,6 +148,58 @@ function ConnectorRow({ row, claude }: { row: AeRailConnectorRow; claude: boolea
+   );
+ }
+ 
++/** A server added on the host: Sign in opens its steps under the row. */
++function BoxConnectorRow({
++  row,
++  state,
++  word,
++  idle,
++}: {
++  row: AeRailConnectorRow;
++  state: ReturnType<typeof useAeBoxSignIn>;
++  word: string | null;
++  idle: boolean;
++}) {
++  return (
++    <>
++      <AeRailRow
++        title={`${row.name}: ${word ?? row.word}`}
++        icon={
++          <span
++            aria-hidden="true"
++            className={cn("ml-1 mr-0.5 size-2 shrink-0 rounded-full", TONE_DOT[row.tone])}
++          />
++        }
++        trailing={
++          idle ? (
++            <>
++              <span className="sr-only">{row.word}</span>
++              <AeBoxSignInButton name={row.name} onClick={() => void state.start()} />
++            </>
++          ) : (
++            <AeRailMeta className={word ? AE_RAIL_TONE_TEXT.warning : TONE_WORD[row.tone]}>
++              {word ?? row.word}
++            </AeRailMeta>
++          )
++        }
++      >
++        {row.name}
++      </AeRailRow>
++      {idle && (
++        <p className="-mt-1 truncate pb-1 pl-5.5 text-xs text-amber-800 dark:text-amber-400/80">
++          Signs in on this machine, for servers added here.
++        </p>
++      )}
++      {state.phase.kind === "connected" && (
++        <p className="-mt-1 truncate pb-1 pl-5.5 text-xs text-green-700 dark:text-green-400">
++          Signed in. Start a new chat to use it.
++        </p>
++      )}
++      <AeBoxSignInPanel name={row.name} state={state} className="mt-0.5 mb-1.5 ml-5.5" />
++    </>
++  );
++}
++
+ function SignInLink({ name }: { name: string }) {
+   return (
+     <a
+@@ -143,7 +226,20 @@ export function AeRailConnectors({ sessionId }: AeRailSectionProps) {
+   const active = useAeRailSectionActive("connectors");
+   const source = useConnectorSource(sessionId, active);
+   const now = useAeRailNow(active);
+-  const rows = aeRailConnectorRows(source.servers);
++  // Signed in here: shown as connected until the next read lands, keyed by the
++  // read it was signed in on. A newer read's own status for it then shows.
++  const [signedIn, setSignedIn] = useState<ReadonlyMap<string, string | null>>(new Map());
++  const kept = [...signedIn].filter(([, at]) => at === source.observedAt);
++  if (kept.length !== signedIn.size) setSignedIn(new Map(kept));
++  const onSignedIn = (name: string) => {
++    setSignedIn((names) => new Map(names).set(name, source.observedAt));
++    source.refresh();
++  };
++  const rows = aeRailConnectorRows(source.servers).map((row) =>
++    signedIn.has(row.name)
++      ? { ...row, status: "connected", tone: "ok" as const, word: "connected" }
++      : row,
++  );
+   const counts = aeRailConnectorCounts(rows);
+   const summary =
+     counts.total === 0 ? undefined : counts.failed > 0 ? (
+@@ -167,7 +263,13 @@ export function AeRailConnectors({ sessionId }: AeRailSectionProps) {
+     );
+   } else if (rows.length > 0) {
+     body = rows.map((row) => (
+-      <ConnectorRow key={row.name} row={row} claude={source.kind === "claude"} />
++      <ConnectorRow
++        key={`${source.hostId ?? ""}:${row.name}`}
++        row={row}
++        claude={source.kind === "claude"}
++        hostId={source.hostId}
++        onSignedIn={onSignedIn}
++      />
+     ));
+   } else if (source.loading) {
+     body = <AeRailMuted>Checking connectors…</AeRailMuted>;
+diff --git a/web/src/lib/aeBoxSignIn.ts b/web/src/lib/aeBoxSignIn.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..26c1a70770318ee222c08a0780d3b7b490f66bb5
+--- /dev/null
++++ b/web/src/lib/aeBoxSignIn.ts
+@@ -0,0 +1,63 @@
++// Signing in a server added on a host (not a claude.ai connector), from the UI.
++// The host runs `claude mcp login --no-browser`; these calls drive it.
++
++import { authenticatedFetch } from "@/lib/identity";
++import { ApiError } from "@/lib/sessionsApi";
++
++export type AeBoxSignInStatus =
++  | "started"
++  | "connected"
++  | "cancelled"
++  | "not_eligible"
++  | "unavailable"
++  | "failed"
++  | "mismatch"
++  | "invalid"
++  | "denied"
++  | "expired"
++  | "busy";
++
++export interface AeBoxSignInReply {
++  status: AeBoxSignInStatus;
++  run_id?: string | null;
++  link?: string | null;
++  expires_in?: number | null;
++}
++
++interface Step {
++  start: { name: string };
++  finish: { run_id: string; address: string };
++  cancel: { run_id: string };
++}
++
++/** One step of a sign-in. The pasted address goes in the JSON body, never the URL. */
++export async function aeBoxSignIn<K extends keyof Step>(
++  hostId: string,
++  step: K,
++  body: Step[K],
++): Promise<AeBoxSignInReply> {
++  const path = step === "start" ? "" : `/${step}`;
++  const response = await authenticatedFetch(
++    `/v1/hosts/${encodeURIComponent(hostId)}/claude-connectors/sign-in${path}`,
++    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
++  );
++  if (!response.ok)
++    throw new ApiError(`${response.status} ${response.statusText}`, response.status, null);
++  return (await response.json()) as AeBoxSignInReply;
++}
++
++/**
++ * The hostname of a sign-in link that is safe to open, or `null`.
++ * The host checks this too; a server's authorize link is remote data.
++ */
++export function aeSignInLinkHost(link: string | null | undefined): string | null {
++  // Printable ASCII only: no spaces, controls or look-alike characters.
++  if (!link || !/^[\x21-\x7e]+$/.test(link)) return null;
++  try {
++    const url = new URL(link);
++    if (url.protocol !== "https:" || url.username || url.password || !url.hostname) return null;
++    return url.hostname;
++  } catch {
++    return null;
++  }
++}
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+index 16c02075c3741df6109021e957d1931e6072580c..be6d49cc1193930a9dc6323833230a4cb5ba46ef 100644
+--- a/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+@@ -1,4 +1,4 @@
+-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { AeClaudeConnector, AeClaudeConnectors } from "@/hooks/useAeClaudeConnectors";
+@@ -257,6 +257,70 @@ describe("connectors card", () => {
+     expect(showAll.isConnected).toBe(false);
+   });
+ 
++  it("signs a server on this machine in from steps in a full-width row", async () => {
++    const list = answer({
++      connectors: [
++        row("claude.ai example", "needs_sign_in", "claude_account"),
++        row("example-docs", "needs_sign_in"),
++      ],
++    });
++    const posts: unknown[] = [];
++    // The read after the sign-in waits, to show the gap it bridges.
++    let release = () => {};
++    vi.mocked(authenticatedFetch).mockImplementation(async (url, init) => {
++      if (init?.method !== "POST" && posts.length === 2)
++        return new Promise((resolve) => {
++          release = () => resolve(Response.json(list));
++        });
++      if (init?.method !== "POST") return Response.json(list);
++      posts.push([url, JSON.parse(String(init.body))]);
++      return Response.json(
++        posts.length === 1
++          ? {
++              status: "started",
++              run_id: "r".repeat(24),
++              link: "https://auth.example.com/authorize",
++              expires_in: 600,
++            }
++          : { status: "connected" },
++      );
++    });
++    mount();
++    await screen.findByRole("table");
++    expect(screen.getByText("2 need sign-in")).toBeTruthy();
++    const button = screen.getByRole("button", { name: "Sign in to example-docs on this machine" });
++    expect(button.title).toBe("Signs in on this machine");
++    // The claude.ai row keeps its link.
++    expect(screen.getByRole("link", { name: /claude\.ai example/ })).toBeTruthy();
++    fireEvent.click(button);
++    expect(screen.getByText("signing in")).toBeTruthy();
++    const panel = await screen.findByRole("group", { name: "Sign in to example-docs" });
++    expect(panel.closest("td")?.getAttribute("colspan")).toBe("4");
++    fireEvent.change(within(panel).getByRole("textbox"), {
++      target: { value: "http://localhost:5/callback?code=c&state=s" },
++    });
++    fireEvent.click(within(panel).getByRole("button", { name: "Finish" }));
++    await screen.findByText("Signed in. Start a new chat to use it.");
++    expect(screen.getByText("1 needs sign-in")).toBeTruthy();
++    expect(posts).toEqual([
++      ["/v1/hosts/one/claude-connectors/sign-in", { name: "example-docs" }],
++      [
++        "/v1/hosts/one/claude-connectors/sign-in/finish",
++        { run_id: "r".repeat(24), address: "http://localhost:5/callback?code=c&state=s" },
++      ],
++    ]);
++    await waitFor(() =>
++      expect(vi.mocked(authenticatedFetch).mock.calls.map(([url]) => url)).toContain(
++        "/v1/hosts/one/claude-connectors?refresh=true",
++      ),
++    );
++    // That read still says it needs sign-in: its status shows, and so does the button.
++    await act(async () => release());
++    await screen.findByRole("button", { name: "Sign in to example-docs on this machine" });
++    expect(screen.queryByText("Signed in. Start a new chat to use it.")).toBeNull();
++    expect(screen.getByText("2 need sign-in")).toBeTruthy();
++  });
++
+   it("draws two rows that share a source and a name", async () => {
+     const log = vi.spyOn(console, "error");
+     reply({ connectors: [row("twin", "failed"), row("twin", "failed")] });
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+index 281282a6d1c28e23c2fba6b788b342f0fe1bb9da..162b6f432f88d8bd811f325eb62784abf4ce51f1 100644
+--- a/web/src/pages/settings/AeClaudeConnectorsCard.tsx
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+@@ -1,5 +1,11 @@
+ import { useEffect, useState, type ReactNode } from "react";
+ import { ArrowUpRightIcon, RefreshCwIcon } from "lucide-react";
++import {
++  AeBoxSignInButton,
++  AeBoxSignInPanel,
++  aeBoxSignInWord,
++  useAeBoxSignIn,
++} from "@/components/aeConnectors/AeBoxSignIn";
+ import { Button } from "@/components/ui/button";
+ import { useAeClaudeConnectors, type AeClaudeConnector } from "@/hooks/useAeClaudeConnectors";
+ import type { Host } from "@/hooks/useHosts";
+@@ -51,6 +57,11 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+   });
+   const [expanded, setExpanded] = useState(false);
+   const [seenAt, setSeenAt] = useState(dataUpdatedAt);
++  // Signed in here: connected until the next read lands, keyed by the read it was
++  // signed in on. A newer read's own status for it then shows.
++  const [signedIn, setSignedIn] = useState<ReadonlyMap<string, number>>(new Map());
++  const kept = [...signedIn].filter(([, at]) => at === dataUpdatedAt);
++  if (kept.length !== signedIn.size) setSignedIn(new Map(kept));
+   const tick = useNow();
+ 
+   const status = error instanceof ApiError ? error.status : undefined;
+@@ -59,9 +70,14 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+   // An answer from before the host went away says nothing about it now.
+   const answer = ask && status !== 501 ? data : undefined;
+   const listed = answer?.state === "ok" ? answer : undefined;
+-  const rows = [...(listed?.connectors ?? [])].sort(
+-    (a, b) => STATUS[a.status].rank - STATUS[b.status].rank || a.name.localeCompare(b.name),
+-  );
++  // Sorted before the override, so a row just signed in stays where it was clicked.
++  const rows = [...(listed?.connectors ?? [])]
++    .sort((a, b) => STATUS[a.status].rank - STATUS[b.status].rank || a.name.localeCompare(b.name))
++    .map((row) =>
++      row.source === "this_machine" && signedIn.has(row.name)
++        ? { ...row, status: "connected" as const }
++        : row,
++    );
+   const connected = rows.filter((row) => row.status === "connected").length;
+   const needSignIn = rows.filter((row) => row.status === "needs_sign_in").length;
+   const attention = rows.length - connected;
+@@ -147,7 +163,16 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+               {message}
+             </p>
+           )}
+-          {shown.length > 0 && <ConnectorTable rows={shown} />}
++          {shown.length > 0 && (
++            <ConnectorTable
++              rows={shown}
++              hostId={host.host_id}
++              onSignedIn={(name) => {
++                setSignedIn((names) => new Map(names).set(name, dataUpdatedAt));
++                refresh();
++              }}
++            />
++          )}
+           {!foldable && rows.length > firstCount && (
+             <ToggleButton expanded={expanded} onClick={() => setExpanded(!expanded)}>
+               {expanded ? "Show fewer" : `Show ${rows.length - firstCount} more`}
+@@ -188,9 +213,18 @@ function ToggleButton({
+   );
+ }
+ 
+-function ConnectorTable({ rows }: { rows: AeClaudeConnector[] }) {
++function ConnectorTable({
++  rows,
++  hostId,
++  onSignedIn,
++}: {
++  rows: AeClaudeConnector[];
++  hostId: string;
++  onSignedIn: (name: string) => void;
++}) {
+   const head = "py-1 pr-2 text-left text-[11px] font-medium tracking-wide uppercase sm:pr-3";
+-  const cell = "py-1.5 pr-2 align-middle sm:pr-3";
++  // Two servers can share a source and a name.
++  const counts = new Map<string, number>();
+   return (
+     <div className="overflow-x-auto">
+       <table className="w-full border-collapse text-xs">
+@@ -211,38 +245,95 @@ function ConnectorTable({ rows }: { rows: AeClaudeConnector[] }) {
+           </tr>
+         </thead>
+         <tbody>
+-          {rows.map((row, index) => (
+-            // Two servers can share a source and a name; rows hold no state of their own.
+-            // oxlint-disable-next-line react/no-array-index-key
+-            <tr key={`${row.source}:${row.name}:${index}`} className="border-b last:border-b-0">
+-              <th scope="row" className={cn(cell, "text-left font-normal")}>
+-                <span className="flex items-center gap-2">
+-                  <span
+-                    aria-hidden="true"
+-                    className={cn("size-2 shrink-0 rounded-full", STATUS[row.status].dot)}
+-                  />
+-                  <span className="min-w-0 wrap-anywhere">{row.name}</span>
+-                </span>
+-              </th>
+-              <td className={cn(cell, "text-muted-foreground")}>
+-                {row.source === "claude_account" ? "Claude account" : "This machine"}
+-              </td>
+-              <td className={cn(cell, STATUS[row.status].text ?? "text-muted-foreground")}>
+-                {STATUS[row.status].word}
+-              </td>
+-              <td className="py-1 text-right align-middle">
+-                {row.source === "claude_account" && row.status === "needs_sign_in" && (
+-                  <SignInLink name={row.name} />
+-                )}
+-              </td>
+-            </tr>
+-          ))}
++          {rows.map((row) => {
++            // Keyed by host and name, so a sign-in keeps its steps when the row moves.
++            const key = `${hostId}:${row.source}:${row.name}`;
++            const seen = (counts.get(key) ?? 0) + 1;
++            counts.set(key, seen);
++            return (
++              <ConnectorTableRow
++                key={`${key}:${seen}`}
++                row={row}
++                hostId={hostId}
++                onSignedIn={onSignedIn}
++              />
++            );
++          })}
+         </tbody>
+       </table>
+     </div>
+   );
+ }
+ 
++function ConnectorTableRow({
++  row,
++  hostId,
++  onSignedIn,
++}: {
++  row: AeClaudeConnector;
++  hostId: string;
++  onSignedIn: (name: string) => void;
++}) {
++  const cell = "py-1.5 pr-2 align-middle sm:pr-3";
++  const box = useAeBoxSignIn(
++    hostId,
++    row.name,
++    () => onSignedIn(row.name),
++    row.status === "needs_sign_in",
++  );
++  const local = row.source === "this_machine";
++  const word = local ? aeBoxSignInWord(box) : null;
++  const signedIn = local && box.phase.kind === "connected";
++  const open = word !== null || signedIn;
++  return (
++    <>
++      <tr className={cn("border-b last:border-b-0", open && "border-b-0")}>
++        {/* w-full max-w-0: the name takes the room left and truncates, never breaking mid-word. */}
++        <th scope="row" className={cn(cell, "w-full max-w-0 text-left font-normal")}>
++          <span className="flex items-center gap-2">
++            <span
++              aria-hidden="true"
++              className={cn("size-2 shrink-0 rounded-full", STATUS[row.status].dot)}
++            />
++            <span className="min-w-0 truncate" title={row.name}>
++              {row.name}
++            </span>
++          </span>
++        </th>
++        <td className={cn(cell, "text-muted-foreground")}>
++          {row.source === "claude_account" ? "Claude account" : "This machine"}
++        </td>
++        <td
++          className={cn(cell, word ? AMBER : (STATUS[row.status].text ?? "text-muted-foreground"))}
++        >
++          {word ?? STATUS[row.status].word}
++        </td>
++        <td className="py-1 text-right align-middle">
++          {row.source === "claude_account" && row.status === "needs_sign_in" && (
++            <SignInLink name={row.name} />
++          )}
++          {local && row.status === "needs_sign_in" && box.phase.kind === "idle" && (
++            <AeBoxSignInButton name={row.name} onClick={() => void box.start()} />
++          )}
++        </td>
++      </tr>
++      {open && (
++        <tr className="border-b last:border-b-0">
++          <td colSpan={4} className="pb-2">
++            {signedIn ? (
++              <p className="text-xs text-green-700 dark:text-green-400">
++                Signed in. Start a new chat to use it.
++              </p>
++            ) : (
++              <AeBoxSignInPanel name={row.name} state={box} />
++            )}
++          </td>
++        </tr>
++      )}
++    </>
++  );
++}
++
+ // The side panel's link, drawn again here: sharing it would rewrite far more of that file.
+ function SignInLink({ name }: { name: string }) {
+   return (

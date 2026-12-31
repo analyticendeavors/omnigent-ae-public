@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:39:00 -0800
+Subject: [PATCH] [ae-patch] Show only a chat's own waiting items in its pane,
+ and open a vote page in the chat you are on
+
+---
+ web/src/components/AeActionDock.tsx           | 51 +++++++++++------
+ .../components/aeProgress/AeProgressSheet.tsx | 20 +++++--
+ .../aeProgress/AeProgressTrack.test.tsx       | 55 +++++++++++++++++++
+ .../aeProgress/AeQuestionCards.test.tsx       | 41 +++++++++++++-
+ .../components/aeProgress/AeQuestionCards.tsx | 13 ++---
+ .../aeProgress/AeWaitingInbox.test.tsx        | 21 +++++++
+ .../components/aeProgress/AeWaitingInbox.tsx  |  8 +--
+ .../components/aeProgress/AeYourMovePill.tsx  | 13 ++++-
+ .../components/aeProgress/useAeOpenPage.ts    | 16 ++++++
+ 9 files changed, 198 insertions(+), 40 deletions(-)
+ create mode 100644 web/src/components/aeProgress/useAeOpenPage.ts
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 93be5bbdebcca05e4079f5111d0d20d58c7bd5a8..daea4a45ededb61cca547a7e15b4b71e64608be9 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -866,6 +866,9 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const scrollerRef = useRef<HTMLDivElement>(null);
+   const trackRef = useRef<HTMLButtonElement>(null);
+   const caretRef = useRef<HTMLButtonElement>(null);
++  // The Your move pill beside the track, and whether its tray (every other chat) is the one up.
++  const pillRef = useRef<HTMLButtonElement>(null);
++  const [othersPicked, setOthersPicked] = useState(false);
+   const trayId = useId();
+   // What opened the tray: Escape hands focus back to it.
+   const openerRef = useRef<HTMLElement | null>(null);
+@@ -880,9 +883,12 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+   const pane = progress !== null || questions.length > 0 || hold !== null;
+-  // A chat with nothing of its own shows only a "Your move · N" pill for the other chats' waits,
+-  // which opens the same tray at the inbox; no strip.
+-  const othersWaiting = pane ? 0 : aeInboxItems(waiting, null, sessionId).length;
++  // A chat with nothing on the user shows a "Your move · N" pill for the other chats' waits.
++  // With no pane of its own it is the only control and opens the tray at the inbox; no strip.
++  const inbox = aeInboxItems(waiting, null, sessionId);
++  const othersWaiting = pane
++    ? inbox.filter((item) => item.session_id !== sessionId).length
++    : inbox.length;
+   const sheet = pane || othersWaiting > 0;
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+@@ -902,6 +908,11 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const now = Date.now();
+   const summary = aeDockSummary(items);
+   const timelineOpen = openTray === "timeline" && sheet;
++  const othersOpen = timelineOpen && pane && othersPicked && othersWaiting > 0;
++  // The open timeline is this chat's own, not the others'.
++  const ownOpen = timelineOpen && !othersOpen;
++  // An open box stays under its pill when a question lands here; the pill goes once it shuts.
++  const pill = othersWaiting > 0 && (!pane || othersOpen || (onYou === 0 && hold === null));
+   // A phone's viewport, never a split pane: each pane is a frame that can be narrower
+   // than the phone breakpoint on a desktop, and keeps the desktop tray's cap.
+   const phone = useIsMobileViewport() && !isAeSplitPane();
+@@ -995,6 +1006,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   ) => {
+     openerRef.current = opener;
+     setConfirming(null);
++    setOthersPicked(false);
+     setOpenTray(next);
+     setScrollTo(kind);
+   };
+@@ -1061,18 +1073,24 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           view={progress}
+           nowMs={nowMs}
+           onYou={onYou}
+-          open={timelineOpen}
+-          controls={timelineOpen ? trayId : undefined}
+-          onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
++          open={ownOpen}
++          controls={ownOpen ? trayId : undefined}
++          onClick={() => toggle(ownOpen ? null : "timeline", trackRef.current)}
+         />
+       )}
+-      {!pane && othersWaiting > 0 && (
++      {pill && (
+         <AeYourMovePill
+-          ref={trackRef}
++          ref={pane ? pillRef : trackRef}
+           count={othersWaiting}
+-          open={timelineOpen}
+-          controls={timelineOpen ? trayId : undefined}
+-          onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
++          besideTrack={pane}
++          open={pane ? othersOpen : timelineOpen}
++          controls={(pane ? othersOpen : timelineOpen) ? trayId : undefined}
++          onClick={() => {
++            const closing = pane ? othersOpen : timelineOpen;
++            const opener = pane ? pillRef.current : trackRef.current;
++            toggle(closing ? null : "timeline", opener);
++            if (pane && !closing) setOthersPicked(true);
++          }}
+         />
+       )}
+       {summary && lead && (
+@@ -1154,12 +1172,12 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+         <span className="order-last flex shrink-0 items-center">
+           <Caret
+             ref={caretRef}
+-            open={pane ? timelineOpen : dockOpen}
++            open={pane ? ownOpen : dockOpen}
+             total={pane ? 0 : total}
+-            controls={(pane ? timelineOpen : dockOpen) ? trayId : undefined}
++            controls={(pane ? ownOpen : dockOpen) ? trayId : undefined}
+             testId={pane ? "ae-timeline-caret" : undefined}
+             onClick={(event) => {
+-              const closing = open && (!pane || timelineOpen);
++              const closing = open && (!pane || ownOpen);
+               toggle(closing ? null : pane ? "timeline" : "list", event.currentTarget);
+             }}
+           />
+@@ -1240,10 +1258,11 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             {timelineOpen && (
+               <div>
+                 <AeProgressSheet
+-                  view={progress}
++                  view={othersOpen ? null : progress}
++                  othersOnly={othersOpen}
+                   nowMs={nowMs}
+                   sessionId={sessionId}
+-                  questions={questions}
++                  questions={othersOpen ? undefined : questions}
+                   heading={<h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>}
+                 />
+               </div>
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index f436715e866526343c110c4a79c685f7fb72e744..98929d6fda2d66fa54e63836eba12d7d8e0e14e5 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -657,8 +657,10 @@ function FoldedSummary({ view, nowMs }: { view: AeProgressView; nowMs: number })
+ /**
+  * This chat's open questions and its steps on the user in one list (`aeChatQuestions`, then
+  * the steps), then a view that has a record (`aeProgressShows`); with no record, the questions
+- * alone. While the list shows, the timeline folds to one line under it (Show opens it), and the
+- * Your move box keeps only the other chats' waits.
++ * alone. While the list shows, the timeline folds to one line under it (Show opens it).
++ * A chat with a pane of its own (a record or questions) lists only its own waits. Every
++ * chat's show only where it has neither, or as the others the Your move pill opens
++ * (`othersOnly`).
+  */
+ export function AeProgressSheet({
+   view,
+@@ -666,6 +668,7 @@ export function AeProgressSheet({
+   sessionId,
+   heading,
+   questions = NO_QUESTIONS,
++  othersOnly = false,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+@@ -675,16 +678,23 @@ export function AeProgressSheet({
+   heading?: ReactNode;
+   /** This chat's open question cards, newest first. */
+   questions?: readonly AeWaitingItem[];
++  /** Only the other chats' waits: what the Your move pill opens beside the track. */
++  othersOnly?: boolean;
+ }) {
+   const [unfolded, setUnfolded] = useState(false);
+   const foldId = useId();
+   const seen = useAeProgressSeen(view?.plan ? sessionId : null);
+   // A card the list dropped while held (a typed reply) keeps the section open.
+   const hold = useAeCardHold(sessionId);
+-  // Everything else waiting on the user, every chat's, in the Your move box.
+   const waiting = useAeWaitingList().data?.items;
+-  const inbox = aeInboxItems(waiting, view, sessionId);
+-  const list = Boolean(sessionId) && (questions.length > 0 || hold !== null);
++  const list = !othersOnly && Boolean(sessionId) && (questions.length > 0 || hold !== null);
++  const ownPane = view !== null || list;
++  const all = aeInboxItems(waiting, view, sessionId);
++  const inbox = othersOnly
++    ? all.filter((item) => item.session_id !== sessionId)
++    : ownPane
++      ? all.filter((item) => item.session_id === sessionId)
++      : all;
+   // This chat's steps join its questions' list; a stopped chat's line stays in the box.
+   const ownStep = (item: AeWaitingItem) =>
+     list && item.session_id === sessionId && item.kind !== "stopped";
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 2714a4d51d85a2f0060de877ec100fa9bb396025..ab2b8a5a8aa0c505063f598dca76d63417dbfb08 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -759,6 +759,61 @@ describe("questions first in the open pane", () => {
+     expect(fold).toHaveTextContent(/Hide ‹$/);
+   });
+ 
++  const elsewhere = () => [
++    question({
++      id: "stopped:conv_other",
++      kind: "stopped",
++      text: "H1 notes builder, stopped on you",
++      choices: [],
++      session_id: "conv_other",
++      session_title: "Notes builder",
++    }),
++    question({
++      id: "card_widget",
++      kind: "task",
++      text: "Finish the Meet page widget",
++      choices: [],
++      session_id: "conv_third",
++      session_title: "Meet page",
++    }),
++  ];
++
++  it("keeps other chats' waits out of this chat's own pane, folded or unfolded", async () => {
++    setup(plan({}), null, [question(), ...elsewhere()]);
++    const sheet = await openSheet();
++    const absent = () => {
++      expect(within(sheet).queryByTestId("ae-progress-your-move")).toBeNull();
++      expect(within(sheet).queryByText(/H1 notes builder/)).toBeNull();
++      expect(within(sheet).queryByText(/Meet page widget/)).toBeNull();
++    };
++    expect(within(sheet).getByTestId("ae-questions")).toBeTruthy();
++    absent();
++    fireEvent.click(within(sheet).getByTestId("ae-timeline-fold"));
++    absent();
++    // This chat has its own question, so no pill for the others.
++    expect(screen.queryByTestId("ae-your-move-pill")).toBeNull();
++  });
++
++  it("offers other chats' waits as a pill when a chat with a record has nothing on you", async () => {
++    setup(AE_PROGRESS_SAMPLE, null, elsewhere());
++    await screen.findByTestId("ae-progress-left");
++    const pill = screen.getByTestId("ae-your-move-pill");
++    expect(pill).toHaveTextContent(/^Your move · 2$/);
++    const own = await openSheet();
++    expect(within(own).queryByTestId("ae-progress-your-move")).toBeNull();
++    expect(pill).toHaveAttribute("aria-expanded", "false");
++    fireEvent.click(pill);
++    const box = screen.getByTestId("ae-progress-your-move");
++    expect(within(box).getByText(/H1 notes builder/)).toBeTruthy();
++    expect(within(box).getByText(/Meet page widget/)).toBeTruthy();
++    expect(pill).toHaveAttribute("aria-expanded", "true");
++    expect(await track()).toHaveAttribute("aria-expanded", "false");
++    // The track goes back to this chat's own timeline.
++    fireEvent.click(await track());
++    expect(screen.queryByTestId("ae-progress-your-move")).toBeNull();
++    expect(screen.getByRole("region", { name: "Progress timeline" })).toBeTruthy();
++  });
++
+   it("hides Your move when every reachable step has its card above", async () => {
+     setup(plan({ cards: { s11: "card_budget", s17: "card_reply" } }), null, [
+       question(),
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index ee94228649be5dfdbfcc0c048c80423bf32cc90d..777e3039044647130ceb9183402c8af1114eb5b7 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -50,6 +50,7 @@ vi.mock("@/hooks/useFileContent", () => ({
+ }));
+ 
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeQuestionCards } from "./AeQuestionCards";
+@@ -245,9 +246,11 @@ describe("AeQuestionCards", () => {
+     expect(screen.getByText("Also waiting · 1")).toBeTruthy();
+     expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
+     const steps = screen.getByTestId("ae-q-steps");
+-    expect(within(steps).getAllByTestId("ae-progress-move").map((row) => row.dataset.item)).toEqual(
+-      [step.id],
+-    );
++    expect(
++      within(steps)
++        .getAllByTestId("ae-progress-move")
++        .map((row) => row.dataset.item),
++    ).toEqual([step.id]);
+     expect(screen.queryByTestId("ae-progress-your-move")).toBeNull();
+   });
+ 
+@@ -575,6 +578,38 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     });
+   });
+ 
++  const viewerFor = (openFile: unknown, conversationId: string) =>
++    ({ openFile, conversationId }) as never;
++  /** The cards inside a chat's file viewer, focused on `here`. */
++  function renderInViewer(items: AeWaitingItem[], openFile: (path: string) => void, here = SID) {
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        {/* oxlint-disable-next-line react/jsx-no-constructed-context-values -- a test renders it once */}
++        <FileViewerContext.Provider value={viewerFor(openFile, here)}>
++          <AeQuestionCards items={items} sessionId={SID} />
++        </FileViewerContext.Provider>
++      </QueryClientProvider>,
++    );
++  }
++  const PAGE = "/srv/pages/nav.html";
++  const vote = (id: string) => item({ id, kind: "vote", choices: [], page: PAGE, tag: "nav" });
++
++  it("opens a vote card's page in the viewer of the chat you are on", () => {
++    const openFile = vi.fn();
++    renderInViewer([vote("card_vote")], openFile);
++    fireEvent.click(screen.getByTestId("ae-q-open-page"));
++    expect(openFile).toHaveBeenCalledWith(PAGE);
++    expect(navigateMock).not.toHaveBeenCalled();
++  });
++
++  it("opens an Also waiting row's page in the viewer of the chat you are on", () => {
++    const openFile = vi.fn();
++    renderInViewer([item({}), vote("card_vote_old")], openFile);
++    fireEvent.click(within(screen.getByTestId("ae-q-row")).getByTestId("ae-q-open-page"));
++    expect(openFile).toHaveBeenCalledWith(PAGE);
++    expect(navigateMock).not.toHaveBeenCalled();
++  });
++
+   it("shows a desktop run card's prompt above Copy prompt, and copies only those words", async () => {
+     renderCards([
+       item({
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index e997169803c92e82dd2663b69e5d9f06a2a5c04f..393fda0d78c1b0aaab9506cf76054461f6d34592 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -39,6 +39,7 @@ import { aeAnswerItem, aeExplainItem } from "@/lib/aeWaitingInbox";
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+ import { useChatStore } from "@/store/chatStore";
+ import { useNavigate } from "@/lib/routing";
++import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
+ import { cn } from "@/lib/utils";
+ 
+ const AMBER_TEXT = "text-amber-700 dark:text-[#e8a23a]";
+@@ -259,7 +260,7 @@ export function QuestionCard({
+ }) {
+   const queued = useChatStore((st) => st.queuedMessages);
+   useAeActionsInFlight();
+-  const navigate = useNavigate();
++  const openPage = useAeOpenPage();
+   const replyRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+   const answerRow = useRef<HTMLDivElement>(null);
+   const pinFits = useAePinRoom(answerRow);
+@@ -435,11 +436,7 @@ export function QuestionCard({
+           <button
+             type="button"
+             className={cn(BTN, T44)}
+-            onClick={() =>
+-              navigate(
+-                `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
+-              )
+-            }
++            onClick={() => openPage(item.session_id!, item.page!)}
+             data-testid="ae-q-open-page"
+           >
+             Open page
+@@ -648,7 +645,7 @@ export function AlsoWaitingRow({
+   onAnswer: () => void;
+   onJump: () => void;
+ }) {
+-  const navigate = useNavigate();
++  const showPage = useAeOpenPage();
+   const queued = useChatStore((st) => st.queuedMessages);
+   useAeActionsInFlight();
+   const when = aeWaitingWhen(item.asked_at);
+@@ -671,7 +668,7 @@ export function AlsoWaitingRow({
+       return;
+     }
+     if (openPage) {
+-      navigate(`/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`);
++      showPage(item.session_id!, item.page!);
+       return;
+     }
+     onAnswer();
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 4fd1d559fc7960c37cbe5796ca89ff9875d4a384..268f3dd92cdd5ded2c46cdb10106c43c0065fa16 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -42,6 +42,7 @@ vi.mock("@/store/chatStore", async () => {
+   return { useChatStore };
+ });
+ 
++import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { aeInboxGroups, aeInboxItems } from "@/lib/aeWaitingInbox";
+@@ -149,6 +150,26 @@ describe("the inbox", () => {
+     );
+   });
+ 
++  it("opens a row's page in the viewer in its own chat, and navigates for another chat", () => {
++    const openFile = vi.fn();
++    const other = { ...VOTE, id: "card_vote_b", session_id: "conv_b", session_title: "B" };
++    const viewerFor = (conversationId: string) => ({ openFile, conversationId }) as never;
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        {/* oxlint-disable-next-line react/jsx-no-constructed-context-values -- a test renders it once */}
++        <FileViewerContext.Provider value={viewerFor("conv_a")}>
++          <AeWaitingInbox items={[VOTE, other]} sessionId="conv_a" nowMs={0} />
++        </FileViewerContext.Provider>
++      </QueryClientProvider>,
++    );
++    fireEvent.click(within(row("card_vote")).getByText("Open page"));
++    expect(openFile).toHaveBeenCalledWith(VOTE.page);
++    expect(navigateMock).not.toHaveBeenCalled();
++    fireEvent.click(within(row("card_vote_b")).getByText("Open page"));
++    expect(navigateMock).toHaveBeenCalledWith(`/c/conv_b?file=${encodeURIComponent(VOTE.page!)}`);
++    expect(openFile).toHaveBeenCalledTimes(1);
++  });
++
+   it("shows a run's prompt before it is copied, and copies only the words on screen", async () => {
+     renderInbox([RUN]);
+     const run = within(row("card_run"));
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 0ebbdebbb8bc8998bf2fed35bd3826f21d3e8bce..0124d9f678cc291316c806fb8420ca470b58e5d6 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -32,6 +32,7 @@ import {
+ } from "@/lib/aeWaitingInbox";
+ import { copyText } from "@/lib/clipboard";
+ import { Link, useNavigate } from "@/lib/routing";
++import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+ import { aeRecommendedIndex } from "@/lib/aeChoiceLook";
+@@ -85,6 +86,7 @@ function KindButtons({
+   onPrompt: (open: boolean) => void;
+ }) {
+   const navigate = useNavigate();
++  const openPage = useAeOpenPage();
+   const isStep = item.id.startsWith("step:");
+   if (item.kind === "merge" || item.kind === "stopped") return null;
+   if (item.kind === "vote") {
+@@ -94,11 +96,7 @@ function KindButtons({
+           <button
+             type="button"
+             className={ROW_BTN}
+-            onClick={() =>
+-              navigate(
+-                `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
+-              )
+-            }
++            onClick={() => openPage(item.session_id!, item.page!)}
+             data-testid="ae-row-open-page"
+           >
+             Open page
+diff --git a/web/src/components/aeProgress/AeYourMovePill.tsx b/web/src/components/aeProgress/AeYourMovePill.tsx
+index 06b6912e4768335e2665c943649cd070d90afa86..8c7af9ef2321438ac6a1f2f4028e32ff5624eea3 100644
+--- a/web/src/components/aeProgress/AeYourMovePill.tsx
++++ b/web/src/components/aeProgress/AeYourMovePill.tsx
+@@ -10,11 +10,18 @@ import { cn } from "@/lib/utils";
+ 
+ export const AeYourMovePill = forwardRef<
+   HTMLButtonElement,
+-  { count: number; open: boolean; controls?: string; onClick: () => void }
+->(function AeYourMovePill({ count, open, controls, onClick }, ref) {
++  {
++    count: number;
++    open: boolean;
++    controls?: string;
++    onClick: () => void;
++    /** The track holds the row's free width, so the pill takes only its own. */
++    besideTrack?: boolean;
++  }
++>(function AeYourMovePill({ count, open, controls, onClick, besideTrack }, ref) {
+   if (count <= 0) return null;
+   return (
+-    <span className="order-first flex min-w-0 flex-1 items-center">
++    <span className={cn("order-first flex min-w-0 items-center", !besideTrack && "flex-1")}>
+       <button
+         ref={ref}
+         type="button"
+diff --git a/web/src/components/aeProgress/useAeOpenPage.ts b/web/src/components/aeProgress/useAeOpenPage.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e86d51554fd3219f06fd84094cbc187c41c69937
+--- /dev/null
++++ b/web/src/components/aeProgress/useAeOpenPage.ts
+@@ -0,0 +1,16 @@
++// Where "Open page" goes (omnigent-ae, 2026-12-10). On the chat the page belongs to, only the
++// search params would change, which the shell does not read again, so the page opens through
++// the file viewer, as a chat citation does. Another chat is a navigation.
++
++import { useNavigate } from "@/lib/routing";
++import { useFileViewer, useFileViewerConversationId } from "@/shell/FileViewerContext";
++
++export function useAeOpenPage(): (sessionId: string, page: string) => void {
++  const navigate = useNavigate();
++  const openFile = useFileViewer();
++  const here = useFileViewerConversationId();
++  return (sessionId, page) => {
++    if (openFile && here === sessionId) openFile(page);
++    else navigate(`/c/${encodeURIComponent(sessionId)}?file=${encodeURIComponent(page)}`);
++  };
++}

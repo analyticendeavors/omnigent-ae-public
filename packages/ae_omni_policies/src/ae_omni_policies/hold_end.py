@@ -69,7 +69,12 @@ def prepare(
             "ticket": False,
             "message": f"The hold until {deploy_hold.clock(hold.until)} was set by "
             f"{_who(hold.set_by)} and not through your master chat. End it in Admin Center, "
-            "Deploys.",
+            "Deploys."
+            + (
+                " It is a chat hold and ends by itself when that chat goes idle."
+                if hold.kind == deploy_hold.KIND_CHAT
+                else ""
+            ),
         }
 
     def build(nonce: str) -> tuple[str, list[str], list[str]]:
@@ -108,9 +113,13 @@ def confirm(
     ticket = owner_confirm.get(ticket_id, KIND, user_key)
     if ticket is None:
         return _no(404, "No such ticket. Ask to end the hold again.")
+    # Observers run as background tasks: the pick may land a moment after the click.
+    owner_confirm.wait_for_pick(ticket, relay.PICK_WAIT_S)
     state = ticket.state()
     if state != "open":
         return _no(409, f"That pop-up's ticket is {state}. Ask to end the hold again.")
+    if why := owner_confirm.refuse_unclicked(ticket, "Nothing was ended."):
+        return _no(409, why)
     picked = ticket.picked
     if picked is None or picked in ticket.closing or picked not in ticket.options:
         return _no(409, "No end-the-hold pick from the master chat pop-up was recorded.")

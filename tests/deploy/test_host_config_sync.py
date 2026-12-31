@@ -76,7 +76,7 @@ def scrub_text() -> str:
     return "\n".join(lines) + "\n"
 
 
-# The merged ae-claude-skills files (PR 245), copied verbatim into tests/deploy/fixtures/.
+# The merged ae-claude-skills files, copied into tests/deploy/fixtures/ (team-mcp.json with example names).
 MERGED_MCP = json.loads((FIXTURES / "team-mcp.json").read_text())
 MERGED_SETTINGS = json.loads((FIXTURES / "team-settings.json").read_text())
 SERVERS = ["esignatures-oauth", "freshbooks", "powerbi-modeling-sp"]
@@ -715,6 +715,8 @@ def test_a_full_sync_places_everything_as_the_agent_user(tmp_path: Path, box: st
         s for s in MERGED_MCP["servers"] if "FRESHBOOKS_REFRESH_SECRET" in s.get("env", {})
     )
     assert sorted(fb_env) == [
+        f"AE_SHARED_VAULT={fb_secret['env']['AE_SHARED_VAULT']}",
+        f"AE_USER_VAULT={fb_secret['env']['AE_USER_VAULT']}",
         "FRESHBOOKS_ACCOUNTS=AE",
         f"FRESHBOOKS_REFRESH_SECRET={fb_secret['env']['FRESHBOOKS_REFRESH_SECRET']}",
     ]
@@ -1324,6 +1326,8 @@ def test_literal_pathspecs_keep_a_glob_in_the_manifest_from_matching(
 # ── the fixtures are the merged ae-claude-skills files ──
 
 SKILLS_CLONE = Path.home() / "repos" / "ae-claude-skills"
+# Only these differ from their source by example names; the others are compared as they are.
+RENAMED_FIXTURES = {"team-mcp.json"}
 
 
 @pytest.mark.parametrize(
@@ -1344,10 +1348,20 @@ def test_fixtures_equal_ae_claude_skills_origin_main(fixture: str, repo_path: st
     )
     if r.returncode != 0:
         pytest.skip("origin/main of the clone does not have the file")
-    assert (FIXTURES / fixture).read_bytes() == r.stdout, (
-        f"tests/deploy/fixtures/{fixture} drifted from ae-claude-skills origin/main; "
-        "copy the new version over it"
-    )
+    # The fixtures ship in the public tree with example names in place of real ones. The
+    # pairs ("old=new,old=new") stay out of this repository; copy a new version over the
+    # fixture through the same rename.
+    spec = os.environ.get("AE_TEAM_FIXTURE_RENAME", "").strip()
+    if not spec and fixture in RENAMED_FIXTURES:
+        pytest.skip("AE_TEAM_FIXTURE_RENAME is not set")
+    upstream = r.stdout
+    for pair in filter(None, spec.split(",")):
+        old, _, new = pair.partition("=")
+        assert old and new, "AE_TEAM_FIXTURE_RENAME must be old=new pairs, comma-separated"
+        upstream = upstream.replace(old.encode(), new.encode())
+    # A bare boolean: a diff in the output could show a name the rename missed.
+    same = (FIXTURES / fixture).read_bytes() == upstream
+    assert same, f"tests/deploy/fixtures/{fixture} drifted from its source"
 
 
 def test_scan_dir_refuses_a_symlinked_directory(tmp_path: Path) -> None:

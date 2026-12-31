@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 10:50:59 -0800
+Subject: [PATCH] [ae-patch] Ask the server which repo gets deploy state
+ instead of hard-coding it
+
+The web hard-coded analyticendeavors/omnigent-ae as the only repo with a deploy state, so a fork that sets AE_RELEASE_REPO still got none. The server already answers unknown for any other repo, so every merged PR now asks it and the receipt, dock and status line read that answer.
+---
+ web/src/components/AePrCards.test.tsx   | 11 ++++++-----
+ web/src/components/AePrCards.tsx        |  4 ++--
+ web/src/components/AePrDeployStatus.tsx |  4 ++--
+ web/src/hooks/useAeActionDockItems.ts   |  3 +--
+ web/src/lib/aeActionDock.test.ts        |  2 +-
+ web/src/lib/aeActionDock.ts             |  4 ++--
+ web/src/lib/aePrDeploy.ts               |  7 -------
+ web/src/lib/aePrReceipt.test.ts         |  7 ++++---
+ web/src/lib/aePrReceipt.ts              |  6 +++---
+ 9 files changed, 21 insertions(+), 27 deletions(-)
+
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index f8872a81f72f9945d713963c31d3f41a1061258b..554a11c382162b121b1c223b0d58f6d18a9f7a6a 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -1191,9 +1191,13 @@ describe("the inline receipt (2026-10-21)", () => {
+     expect(screen.getByTestId("ae-pr-receipt-word")).toHaveClass("text-muted-foreground");
+   });
+ 
+-  it("ends at merged outside the release repo, without asking for a deploy", async () => {
++  it("ends at merged outside the release repo, where the server answers unknown", async () => {
+     const other = "analyticendeavors/agents-and-automation";
+-    serve(() => json({ ...card(9, { state: "merged", merged_at: MERGED_AT }), repo: other }));
++    serve((path) =>
++      path.endsWith("/deploy")
++        ? json({ state: "unknown", error: "not the release repository" })
++        : json({ ...card(9, { state: "merged", merged_at: MERGED_AT }), repo: other }),
++    );
+     renderReceipt(other, 9);
+     await waitFor(() =>
+       expect(screen.getByTestId("ae-pr-receipt")).toHaveAttribute("data-tone", "done"),
+@@ -1201,9 +1205,6 @@ describe("the inline receipt (2026-10-21)", () => {
+     expect(screen.getByTestId("ae-pr-receipt-word").textContent).toBe(
+       `merged ${aeReceiptClock(MERGED_AT)}`,
+     );
+-    expect(
+-      vi.mocked(authenticatedFetch).mock.calls.some(([path]) => String(path).endsWith("/deploy")),
+-    ).toBe(false);
+   });
+ 
+   it("colors the icon and the word alike, and dims a closed title", async () => {
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index d2f4380d90607cfc4f19cd340f682c8a515c5920..ea508144e672b3b5dfd59c5314f3809396d4a9a6 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -75,7 +75,7 @@ import { Button } from "@/components/ui/button";
+ import { useAeMarkReady } from "@/hooks/useAeMarkReady";
+ import { useAeUpdateBranchMutation } from "@/hooks/useAeUpdateBranch";
+ import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
+-import { aeHasDeployState, aePrDeployQuery } from "@/lib/aePrDeploy";
++import { aePrDeployQuery } from "@/lib/aePrDeploy";
+ import {
+   AE_ICON_ALERT_CIRCLE,
+   AE_ICON_CHECK,
+@@ -804,7 +804,7 @@ export function AePrCardView({
+   // The dock's deploy query: the receipt says "live" once the release runs the merge.
+   const merged = result !== null || query.data?.state === "merged";
+   const deploy = useQuery(
+-    aePrDeployQuery(repo, number, variant === "inline" && merged && aeHasDeployState(repo)),
++    aePrDeployQuery(repo, number, variant === "inline" && merged),
+   );
+   const update = useAeUpdateBranchMutation(repo, number);
+   useEffect(() => {
+diff --git a/web/src/components/AePrDeployStatus.tsx b/web/src/components/AePrDeployStatus.tsx
+index e56d419fcec0559594c21822aeb019f980314f90..d6d57b6f151609238140cbd13417d99c8adb24b2 100644
+--- a/web/src/components/AePrDeployStatus.tsx
++++ b/web/src/components/AePrDeployStatus.tsx
+@@ -7,7 +7,7 @@ import { useQueries } from "@tanstack/react-query";
+ import { MERGED_TEXT } from "@/components/AePrCards";
+ import { AE_ICON_ROCKET } from "@/lib/aeActionDockIcons";
+ import { AE_ICON_CHECK } from "@/lib/aePrIcons";
+-import { aeHasDeployState, aePrDeployQuery } from "@/lib/aePrDeploy";
++import { aePrDeployQuery } from "@/lib/aePrDeploy";
+ import type { AePrCard } from "@/lib/aePrs";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import { cn } from "@/lib/utils";
+@@ -17,7 +17,7 @@ export function AePrDeployStatus({
+ }: {
+   prs: readonly { repo: string; number: number; card: AePrCard }[];
+ }) {
+-  const merged = prs.filter((pr) => pr.card.state === "merged" && aeHasDeployState(pr.repo));
++  const merged = prs.filter((pr) => pr.card.state === "merged");
+   const results = useQueries({
+     queries: merged.map((pr) => aePrDeployQuery(pr.repo, pr.number)),
+   });
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index 1400f12d9f8420d5c1f51553c27e98619dc11515..117716a9f8305c4c33b86c26645666626763b32a 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -30,7 +30,7 @@ import {
+   aeDockQuestions,
+   aeDockTrackedPrs,
+ } from "@/lib/aeActionDock";
+-import { type AePrDeploy, aeHasDeployState, aePrDeployQuery } from "@/lib/aePrDeploy";
++import { type AePrDeploy, aePrDeployQuery } from "@/lib/aePrDeploy";
+ import { type AePrCard, fetchAePrCard } from "@/lib/aePrs";
+ import { aeFamilyPrompts } from "@/lib/aeFamilyPrompts";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+@@ -229,7 +229,6 @@ export function useAeActionDockItems(
+   // A deploy this page saw waiting is asked about through its live line, however old the merge.
+   const mergedRelease = withCards.filter(
+     (pr) =>
+-      aeHasDeployState(pr.repo) &&
+       (aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS) ||
+         (pr.card?.state === "merged" && aeDockPrAnchor(pr.repo, pr.number) in track)),
+   );
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 7b8800e4f9af0d5364204795a3585ee5fd9679b1..2216c7a0f0a9dd7aa9dc19b768ee18c1067e0926 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -291,7 +291,7 @@ describe("deploy lifecycle", () => {
+       [anchor(9), deploy()],
+       [anchor(10), deploy({ state: "live" })],
+       [anchor(11), deploy({ state: "unknown" })],
+-      [aeDockPrAnchor("o/other", 12), deploy()],
++      [aeDockPrAnchor("o/other", 12), deploy({ state: "unknown" })],
+       [anchor(13), deploy()],
+     ]);
+     const track = {
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 0200de2a6b6831d51bb7587a787854d322ad8bfd..0c12a022bcad5362cff38a88fb2e2a82ead9fea8 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -5,7 +5,7 @@
+ import type { AeLimitWindow } from "@/components/AePlanLimits";
+ import { aeCompactTokens } from "@/lib/aeCompactSuggestion";
+ import { type AeAccountChoice, type AeLimitGate, aeLimitGateShort } from "@/lib/aeLimitGate";
+-import { type AePrDeploy, aeHasDeployState } from "@/lib/aePrDeploy";
++import type { AePrDeploy } from "@/lib/aePrDeploy";
+ import { type AePrReceipt, aePrReceipt } from "@/lib/aePrReceipt";
+ import { type AePrCard, aeCiText, aeReadyToMerge, parseAePrUrl } from "@/lib/aePrs";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+@@ -322,7 +322,7 @@ export function aeDockDeploys(
+ ): AeDockDeploy[] {
+   const items: AeDockDeploy[] = [];
+   prs.forEach((pr, order) => {
+-    if (pr.card?.state !== "merged" || !aeHasDeployState(pr.repo)) return;
++    if (pr.card?.state !== "merged") return;
+     const anchor = aeDockPrAnchor(pr.repo, pr.number);
+     const deploy = deploys.get(anchor);
+     const seen = track[anchor];
+diff --git a/web/src/lib/aePrDeploy.ts b/web/src/lib/aePrDeploy.ts
+index 247ef4f67100e65a94df8d3d71af005b1864b8da..71244e0c3ba28a1708d8c16bbc60404ec58faba3 100644
+--- a/web/src/lib/aePrDeploy.ts
++++ b/web/src/lib/aePrDeploy.ts
+@@ -19,19 +19,12 @@ export interface AePrDeploy {
+   error: string | null;
+ }
+ 
+-/** Only pull requests in the release repo get a deploy state. */
+-export const AE_RELEASE_REPO = "analyticendeavors/omnigent-ae";
+-
+ /** The Admin Center, where the deploy hold is set and lifted. */
+ export const AE_ADMIN_CENTER_PATH = "/extensions/analyticendeavors.parking-lot/fabric";
+ 
+ /** How often a waiting pull request asks again. */
+ export const AE_DEPLOY_POLL_MS = 60_000;
+ 
+-export function aeHasDeployState(repo: string): boolean {
+-  return repo.toLowerCase() === AE_RELEASE_REPO;
+-}
+-
+ export async function fetchAePrDeploy(repo: string, number: number): Promise<AePrDeploy> {
+   const res = await authenticatedFetch(`/v1/ae/prs/${repo}/${number}/deploy`, { method: "GET" });
+   if (!res.ok) throw new Error(`Deploy state failed (${res.status})`);
+diff --git a/web/src/lib/aePrReceipt.test.ts b/web/src/lib/aePrReceipt.test.ts
+index 0e59a8b0b859eb0cbfc3d2d5088936c3d27e44e3..6bd027b7c033a2fcb49d97c6a01b0651e3002bd4 100644
+--- a/web/src/lib/aePrReceipt.test.ts
++++ b/web/src/lib/aePrReceipt.test.ts
+@@ -203,9 +203,10 @@ describe("aePrReceipt", () => {
+         icon: "ring",
+         dim: false,
+       });
+-      // Not read yet, or GitHub off: still waiting as far as the receipt knows.
++      // Not read yet: still waiting as far as the receipt knows.
+       expect(aePrReceipt(merged).tone).toBe("purple");
+-      expect(aePrReceipt(merged, { deploy: deploy("unknown") }).tone).toBe("purple");
++      // `unknown` (not the release repo, or GitHub off): the merge is the end of the story.
++      expect(aePrReceipt(merged, { deploy: deploy("unknown") }).tone).toBe("done");
+     });
+ 
+     it("says live, solid and quiet, naming no release", () => {
+@@ -234,7 +235,7 @@ describe("aePrReceipt", () => {
+ 
+   it("ends at merged, solid and quiet, outside the release repo", () => {
+     const other = card({ repo: "analyticendeavors/agents-and-automation", state: "merged" });
+-    expect(aePrReceipt({ ...other, merged_at: MERGED_AT })).toEqual({
++    expect(aePrReceipt({ ...other, merged_at: MERGED_AT }, { deploy: deploy("unknown") })).toEqual({
+       word: `merged ${clock}`,
+       tone: "done",
+       icon: "filled",
+diff --git a/web/src/lib/aePrReceipt.ts b/web/src/lib/aePrReceipt.ts
+index 066ceb45fe99bb2cf71c83433d9e7bbeb7ef88b9..63e5833525adde064dd8fc7868927e50f9f551ba 100644
+--- a/web/src/lib/aePrReceipt.ts
++++ b/web/src/lib/aePrReceipt.ts
+@@ -11,7 +11,7 @@
+ // "live" names no release: the server cannot tell which one first shipped it.
+ // omnigent-ae, 2026-10-21.
+ 
+-import { type AePrDeploy, aeHasDeployState } from "@/lib/aePrDeploy";
++import type { AePrDeploy } from "@/lib/aePrDeploy";
+ import { type AePrCard, aeReadyToMerge } from "@/lib/aePrs";
+ 
+ /**
+@@ -78,8 +78,8 @@ export function aePrReceipt(
+   if (mergedHere || card.state === "merged") {
+     const clock = aeReceiptClock(card.merged_at ?? deploy?.merged_at);
+     const merged = clock ? `merged ${clock}` : "merged";
+-    // Outside the release repo the merge is the end of the story.
+-    if (!aeHasDeployState(card.repo)) return receipt(merged, "done", "filled");
++    // The server answers `unknown` for a repo that is not the release repo: the merge is the end of the story.
++    if (deploy?.state === "unknown") return receipt(merged, "done", "filled");
+     if (deploy?.state === "live") return receipt("live", "done", "filled");
+     return receipt(merged, "purple");
+   }

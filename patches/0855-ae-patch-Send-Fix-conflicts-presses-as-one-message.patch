@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:14:09 -0800
+Subject: [PATCH] [ae-patch] Send Fix conflicts presses as one message
+
+Presses for one chat close together, or while it is busy, join in its queue, and the button names no chat in the chat it wrote to. A receipt takes the bubble whose stable id it names and changed words are always drawn, so two sends that commit in the other order no longer show one message twice.
+---
+ .../aeProgress/AeFixConflicts.test.tsx        |  34 ++++++
+ .../components/aeProgress/AeFixConflicts.tsx  |  14 ++-
+ web/src/components/aeProgress/AeFixingRow.tsx |   7 +-
+ .../aeProgress/AeWaitingInbox.test.tsx        |   4 +-
+ web/src/components/chat/chatBubbleParts.tsx   |   2 +
+ web/src/lib/aeFixJoin.test.ts                 |  96 +++++++++++++++++
+ web/src/lib/aeFixJoin.ts                      |  54 ++++++++++
+ web/src/lib/aeWaitingInbox.ts                 |   2 +-
+ web/src/store/aeHeldBubbles.test.tsx          |   5 +-
+ web/src/store/aeReceiptOrder.test.tsx         | 102 ++++++++++++++++++
+ web/src/store/chatStore.ts                    |  34 +++++-
+ 11 files changed, 340 insertions(+), 14 deletions(-)
+ create mode 100644 web/src/lib/aeFixJoin.test.ts
+ create mode 100644 web/src/lib/aeFixJoin.ts
+ create mode 100644 web/src/store/aeReceiptOrder.test.tsx
+
+diff --git a/web/src/components/aeProgress/AeFixConflicts.test.tsx b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+index 617c68f948ab89435bf2ce7dd0b52ae8642e9894..a778b289b27ad0d784777134ce83288d85560dd8 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.test.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+@@ -25,6 +25,7 @@ import {
+   type AeWaitingList,
+ } from "@/lib/aeWaitingCards";
+ import { aeConflictItemFor } from "@/lib/aeWaitingInbox";
++import { useChatStore } from "@/store/chatStore";
+ 
+ const URL = "https://github.com/o/r/pull/5";
+ const NOW = new Date("2026-12-10T12:00:00Z").getTime();
+@@ -74,6 +75,39 @@ describe("Fix conflicts once sent", () => {
+   });
+ });
+ 
++describe("Fix conflicts in the chat it goes to", () => {
++  const sent = { sessionId: "conv_b", prUrl: URL, nowMs: NOW, sentAt: NOW / 1000, fixing: true };
++  afterEach(() => useChatStore.setState({ conversationId: null, queuedMessages: [] }));
++
++  it("names no chat there, only the time", () => {
++    useChatStore.setState({ conversationId: "conv_b" });
++    const item = { ...CONFLICT, fixing: true, fix_sent_at: NOW / 1000, fix_sent_to: "conv_b" };
++    render(
++      withClient(
++        <>
++          <AeFixConflicts {...sent} sentTo="conv_b" sentToTitle="Builder" />
++          <AeFixingRow item={{ ...item, fix_sent_to_title: "Builder" }} nowMs={NOW} />
++        </>,
++      ),
++    );
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent \d/);
++    expect(screen.getByTestId("ae-fixing-row")).toHaveTextContent(
++      /fix sent [^,]*\d [AP]M, working$/,
++    );
++    expect(screen.queryByText("Builder")).toBeNull();
++  });
++
++  it("reads Sending while its line still waits in the queue", () => {
++    const text = `Fix conflicts: PR #5 (o/r) conflicts with main. ${URL} Merge main into its branch.`;
++    const line = { queueId: "q", text, conversationId: "conv_b" };
++    useChatStore.setState({ queuedMessages: [line] });
++    render(withClient(<AeFixConflicts {...sent} sentTo="conv_b" sentToTitle="Builder" />));
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sending$/);
++    act(() => useChatStore.setState({ queuedMessages: [] }));
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent to Builder/);
++  });
++});
++
+ const CONFLICT: AeWaitingItem = {
+   id: "conflict:o/r#5",
+   kind: "conflict",
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+index b69277ffab494c3bf2a9275ec9f6319f54a2cff7..f78a6b11d5ddc80d2412e4ecaf3ae8e49a27d732 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -1,7 +1,7 @@
+ // Fix conflicts (omnigent-ae, 2026-12-10): one tap asks the pull request's chat to merge its base
+ // in. The server reads the pull request again and hands back the line; it goes through the
+-// chat's queue. While the server lists the fix as the chat's (`fixing`), the chip says where the
+-// line went; a fix that did not clear the conflict in 30 minutes asks again.
++// chat's queue, where presses close together become one message. While the server lists the fix as the chat's (`fixing`), the chip says where the
++// line went, unless that is the chat on screen; a fix that did not clear the conflict in 30 minutes asks again.
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useState } from "react";
+@@ -9,10 +9,12 @@ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+ import { AE_FIX_HOLD_MS, aeMarkFixing } from "@/lib/aeConflictFix";
+ import { aeClock } from "@/lib/aeProgress";
++import { aeFixWaits } from "@/lib/aeFixJoin";
+ import { aeFixConflicts } from "@/lib/aeWaitingInbox";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
+ 
+ interface Sent {
+   at: number;
+@@ -76,6 +78,9 @@ export function AeFixConflicts({
+       setBusy(false);
+     }
+   };
++  // In the chat it went to, its name says nothing.
++  const here = useChatStore((s) => s.conversationId !== null && s.conversationId === sent?.to);
++  const waits = useChatStore((s) => aeFixWaits(s.queuedMessages, prUrl));
+   const chip = cn(
+     AE_BTN,
+     AE_BTN_MAIN,
+@@ -89,9 +94,12 @@ export function AeFixConflicts({
+       <span
+         className={cn(chip, "cursor-default opacity-60")}
+         aria-disabled="true"
++        title={waits ? "Goes once the chat is free; another Fix joins the same message" : undefined}
+         data-testid="ae-fix-conflicts"
+       >
+-        {sent.title ? (
++        {waits ? (
++          "Sending"
++        ) : sent.title && !here ? (
+           <>
+             Sent to&nbsp;
+             <Link to={`/c/${sent.to}`} className="underline" data-testid="ae-fix-conflicts-chat">
+diff --git a/web/src/components/aeProgress/AeFixingRow.tsx b/web/src/components/aeProgress/AeFixingRow.tsx
+index 2194286ed0037c82897396b5f313ad220289677c..47e20727b01dae129d7751cd21245d1e5c6ac9ba 100644
+--- a/web/src/components/aeProgress/AeFixingRow.tsx
++++ b/web/src/components/aeProgress/AeFixingRow.tsx
+@@ -1,9 +1,10 @@
+ // A conflict whose fix is sent (omnigent-ae, 2026-12-17): one quiet Timeline line outside Your
+-// move that names the chat the line went to and whether it is on it.
++// move that names the chat the line went to, when that is another one, and whether it is on it.
+ 
+ import { aeClock } from "@/lib/aeProgress";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { Link } from "@/lib/routing";
++import { useChatStore } from "@/store/chatStore";
+ 
+ /** The pull request number in a GitHub pull request URL, or null. */
+ function prNumber(url: string | null | undefined): string | null {
+@@ -15,6 +16,8 @@ export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: numbe
+   const when = item.fix_sent_at ? ` ${aeClock(item.fix_sent_at, undefined, nowMs)}` : "";
+   const state = item.fix_chat_busy === false ? "idle, waiting for its push" : "working";
+   const to = item.fix_sent_to;
++  // In the chat it went to, its name says nothing.
++  const here = useChatStore((s) => s.conversationId !== null && s.conversationId === to);
+   return (
+     <div
+       className="mt-1.5 flex items-center gap-2 text-[12.5px] text-muted-foreground"
+@@ -23,7 +26,7 @@ export function AeFixingRow({ item, nowMs }: { item: AeWaitingItem; nowMs: numbe
+       <span aria-hidden className="size-2 shrink-0 rounded-full bg-amber-500" />
+       <span className="min-w-0 flex-1">
+         {`${number ? `PR #${number}` : "PR"} conflict: fix sent${when}`}
+-        {to && item.fix_sent_to_title ? (
++        {to && !here && item.fix_sent_to_title ? (
+           <>
+             {" to "}
+             <Link to={`/c/${to}`} className="font-semibold text-link hover:underline">
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 8c6d384a1751e4f7536955413787963e64790cee..3e6bc2b9ab98b1b3ec19938d6d4d92ba20b7c377 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -42,8 +42,10 @@ vi.mock("@/store/chatStore", async () => {
+   const useChatStore = create<{
+     queuedMessages: Queued[];
+     enqueueFor: (conversationId: string, text: string, aeAction?: unknown) => void;
+-  }>()((set) => ({
++    aeEnqueueFix: (conversationId: string, text: string) => void;
++  }>()((set, get) => ({
+     queuedMessages: [],
++    aeEnqueueFix: (conversationId, text) => get().enqueueFor(conversationId, text),
+     enqueueFor: (conversationId, text, aeAction) =>
+       set((s) => ({
+         queuedMessages: [
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index 41b42488d87298c4b24f0b1422fdcbc840382072..2e6f2731ff64b36ff434b92906761a1c5a2959aa 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -896,6 +896,8 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+                     </pre>
+                   ) : (
+                     <FilePathAwareMessageResponse
++                      // The renderer keeps a paragraph whose new words have the same length.
++                      key={text}
+                       breaks
+                       mode="static"
+                       remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
+diff --git a/web/src/lib/aeFixJoin.test.ts b/web/src/lib/aeFixJoin.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a62b8fd5000fac17842c350c5b8a36b3c47624c
+--- /dev/null
++++ b/web/src/lib/aeFixJoin.test.ts
+@@ -0,0 +1,96 @@
++import { QueryClient } from "@tanstack/react-query";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: fetchMock,
++}));
++
++import { initChatStore, useChatStore } from "@/store/chatStore";
++import { AE_FIX_JOIN_MS, aeFixWaits, aeJoinFix, aeNextToSend } from "./aeFixJoin";
++
++const url = (n: number) => `https://github.com/o/r/pull/${n}`;
++const line = (n: number) =>
++  `Fix conflicts: PR #${n} (o/r) conflicts with main. ${url(n)} Merge main into its branch (no force push), run the gate again, push, then report.`;
++const both = `${line(5)}\n${line(6)}\nDo these in one go, then report once.`;
++const queue = () => useChatStore.getState().queuedMessages;
++const fix = (n: number, chat = "far") => useChatStore.getState().aeEnqueueFix(chat, line(n));
++
++let client: QueryClient;
++const setStatus = (status: string) =>
++  client.setQueryData(["conversations", "", false], {
++    pages: [{ data: [{ id: "far", status }], first_id: null, last_id: null, has_more: false }],
++    pageParams: [undefined],
++  });
++const sent = () =>
++  fetchMock.mock.calls
++    .filter(([path, init]) => String(path).endsWith("/far/events") && init?.method === "POST")
++    .map(([, init]) => JSON.parse(String(init.body)).data.content[0].text as string);
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  client = new QueryClient();
++  initChatStore(client);
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(
++    async () => new Response(JSON.stringify({ queued: true }), { status: 202 }),
++  );
++  useChatStore.setState({ conversationId: null, queuedMessages: [] });
++});
++afterEach(() => {
++  useChatStore.setState({ queuedMessages: [] });
++  vi.useRealTimers();
++});
++
++describe("Fix conflicts lines for one chat", () => {
++  it("joins lines, each once", () => {
++    expect(aeJoinFix(line(5), line(5))).toBe(line(5));
++    expect(aeJoinFix(line(5), line(6))).toBe(both);
++    expect(aeJoinFix(both, line(6))).toBe(both);
++  });
++
++  it("sends presses close together as one message", async () => {
++    setStatus("idle");
++    fix(5);
++    await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS - 500);
++    fix(6);
++    await vi.advanceTimersByTimeAsync(AE_FIX_JOIN_MS - 500);
++    expect(sent()).toEqual([]);
++    expect(aeFixWaits(queue(), `${url(6)}/`)).toBe(true);
++    expect(aeFixWaits(queue(), url(66))).toBe(false);
++    await vi.advanceTimersByTimeAsync(1_000);
++    expect(sent()).toEqual([both]);
++    expect(queue()).toEqual([]);
++  });
++
++  it("waits for a busy chat, and joins there however late", async () => {
++    setStatus("running");
++    fix(5);
++    await vi.advanceTimersByTimeAsync(60_000);
++    fix(6);
++    await vi.advanceTimersByTimeAsync(60_000);
++    expect(sent()).toEqual([]);
++    expect(queue().map((m) => m.text)).toEqual([both]);
++    setStatus("idle");
++    useChatStore.getState().flushBackgroundQueues();
++    await vi.advanceTimersByTimeAsync(0);
++    expect(sent()).toEqual([both]);
++  });
++
++  it("keeps chats apart, and leaves the user's own words and failed sends alone", () => {
++    const own = { queueId: "q", text: `${line(5)}\nAlso the docs.`, conversationId: "far" };
++    const failed = { queueId: "r", text: line(5), conversationId: "far", requiresRetry: true };
++    useChatStore.setState({ queuedMessages: [own, failed] });
++    fix(6);
++    fix(7, "other");
++    expect(queue().map((m) => m.text)).toEqual([own.text, line(5), line(6), line(7)]);
++  });
++
++  it("lets a message typed meanwhile go first", () => {
++    fix(5);
++    const typed = { queueId: "q", text: "And the docs?", conversationId: "far" };
++    expect(aeNextToSend([...queue(), typed], "far")).toBe(typed);
++    expect(aeNextToSend(queue(), "far", Date.now() + AE_FIX_JOIN_MS)?.text).toBe(line(5));
++  });
++});
+diff --git a/web/src/lib/aeFixJoin.ts b/web/src/lib/aeFixJoin.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a7097832b4e61d49af07c6e5ae4b6701ae9536b
+--- /dev/null
++++ b/web/src/lib/aeFixJoin.ts
+@@ -0,0 +1,54 @@
++// Fix conflicts pressed on several pull requests go to their chat as one message (omnigent-ae,
++// 2026-12-23), since each message is a turn. The first line waits a moment in the chat's queue, or
++// as long as the chat is busy, and later ones for the same chat join it there.
++
++import { randomUUID } from "@/lib/randomUUID";
++import type { QueuedMessage } from "@/store/chatStore";
++
++/** How long a fix line waits for another press; each press starts the wait again. */
++export const AE_FIX_JOIN_MS = 5_000;
++
++const TOGETHER = "Do these in one go, then report once.";
++const isFix = (line: string) => /^Fix conflicts: PR #\d+ \(/.test(line);
++
++/** Whether a queued message is fix lines only, so another may join it. */
++const takesFix = (m: QueuedMessage) =>
++  isFix(m.text) &&
++  !m.requiresRetry &&
++  !m.files?.length &&
++  m.text.split("\n").every((line) => isFix(line) || line === TOGETHER);
++
++/** `text` with the fix `line` added; the same line once. */
++export function aeJoinFix(text: string, line: string): string {
++  const lines = [...new Set([...text.split("\n").filter(isFix), line])];
++  return lines.length > 1 ? [...lines, TOGETHER].join("\n") : line;
++}
++
++/** The queue with a fix `line` for a chat: in the fix message that waits there, or a new one. */
++export function aeQueueFix(
++  queue: QueuedMessage[],
++  conversationId: string,
++  line: string,
++  queueId: string,
++  now = Date.now(),
++): QueuedMessage[] {
++  // A new id with new words: the server keeps one message per id.
++  const fresh = { stableId: randomUUID().replace(/-/g, ""), aeHoldUntil: now + AE_FIX_JOIN_MS };
++  const waits = queue.findLast((m) => m.conversationId === conversationId && takesFix(m));
++  if (!waits) return [...queue, { queueId, text: line, conversationId, ...fresh }];
++  return queue.map((m) => (m === waits ? { ...m, text: aeJoinFix(m.text, line), ...fresh } : m));
++}
++
++/** The chat's next message to send: one that still waits for company lets the others by. */
++export const aeNextToSend = (
++  queue: readonly QueuedMessage[],
++  conversationId: string,
++  now = Date.now(),
++): QueuedMessage | undefined =>
++  queue.find((m) => m.conversationId === conversationId && !(m.aeHoldUntil && m.aeHoldUntil > now));
++
++/** Whether the fix of `prUrl` still waits in this page's queue. */
++export const aeFixWaits = (queue: readonly QueuedMessage[], prUrl: string): boolean => {
++  const url = prUrl.trim().replace(/\/+$/, "").toLowerCase();
++  return queue.some((m) => isFix(m.text) && m.text.toLowerCase().split(/\s+/).includes(url));
++};
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index fdb6f2b8e5a7b2426a2e747775f5d17d6b5252db..138b38c21033f0c89d5d184ed3c7fc9c22a5733f 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -425,7 +425,7 @@ export async function aeFixConflicts(
+ ): Promise<{ sentAt: number; sessionId: string; title: string | null }> {
+   const data = await postJson("/v1/ae/prs/fix-conflicts", { session_id: sessionId, pr: prUrl });
+   if (typeof data.message !== "string") throw new Error("the server sent no line to send");
+-  aeDeliver(sessionId, data.message);
++  useChatStore.getState().aeEnqueueFix(sessionId, data.message);
+   return {
+     sentAt: typeof data.sent_at === "number" ? data.sent_at : Date.now() / 1000,
+     sessionId: typeof data.session_id === "string" ? data.session_id : sessionId,
+diff --git a/web/src/store/aeHeldBubbles.test.tsx b/web/src/store/aeHeldBubbles.test.tsx
+index 5cd698d3207dfee1cf556a001b63c5f0e6a6e14b..612ea22fa1cdeeda8a3d70da4a0aa14111462c11 100644
+--- a/web/src/store/aeHeldBubbles.test.tsx
++++ b/web/src/store/aeHeldBubbles.test.tsx
+@@ -717,10 +717,11 @@ describe("an item under an id of its own", () => {
+ });
+ 
+ describe("a chat with no saved message", () => {
+-  // The lists are those that upstream's own code gives for this run.
++  // The lists are those that upstream's own code gives for this run, but for a native receipt that
++  // names a later message: it takes that one's bubble, not the oldest.
+   it.each([
+     [false, [["a", "b", "c"], ["b", "c"], ["c"], [], ["d", "e"], ["e"], []]],
+-    [true, [["a", "b", "c"], ["b", "c"], ["c"], ["c"], ["c", "d", "e"], ["d", "e"], ["d", "e"]]],
++    [true, [["a", "b", "c"], ["a", "c"], ["c"], ["c"], ["c", "d", "e"], ["d", "e"], ["d", "e"]]],
+   ])("keeps upstream's list (native chat: %s)", async (native, lists) => {
+     server.full = false;
+     server.write("first", 900);
+diff --git a/web/src/store/aeReceiptOrder.test.tsx b/web/src/store/aeReceiptOrder.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2154d9405cfd5f3d3f8244eda67e00e384d044c
+--- /dev/null
++++ b/web/src/store/aeReceiptOrder.test.tsx
+@@ -0,0 +1,102 @@
++// Two messages sent close together can commit in the other order. Each must still be drawn once,
++// with its own words, whatever the order of the answers and receipts (omnigent-ae, 2026-12-23).
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, render } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, describe, expect, it } from "vitest";
++import {
++  BubbleView,
++  bubbleKey,
++  buildPendingBubbles,
++  mergePendingBubbles,
++} from "@/components/chat/chatBubbleParts";
++import { buildBubbles } from "@/lib/renderItems";
++import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
++import { handleSessionEvent, useChatStore } from "./chatStore";
++
++// The same length, so the markdown renderer sees each word at the same place.
++const content = (n: number) => [{ type: "input_text" as const, text: `Fix PR #${n} now.` }];
++
++function Page() {
++  const blocks = useChatStore((s) => s.blocks);
++  const pending = useChatStore((s) => s.pendingUserMessages);
++  const bubbles = mergePendingBubbles(
++    buildBubbles(blocks, null),
++    buildPendingBubbles(pending, null),
++  );
++  return (
++    <ol>
++      {bubbles.map((bubble) => (
++        <li key={bubbleKey(bubble)}>
++          <BubbleView bubble={bubble} />
++        </li>
++      ))}
++    </ol>
++  );
++}
++
++const answer = (n: number) =>
++  useChatStore.setState((s) => ({
++    pendingUserMessages: s.pendingUserMessages.map((p) =>
++      p.tempId === `t${n}` ? { ...p, posted: true, pendingId: `pending_${n}` } : p,
++    ),
++  }));
++
++const receipt = (n: number, named: boolean) =>
++  handleSessionEvent({
++    type: "session_input_consumed",
++    itemId: `item_${n}`,
++    itemType: "message",
++    ...(named ? { clearedPendingId: `pending_${n}`, clearedStableId: `st${n}` } : {}),
++    data: { role: "user", content: content(n) },
++  });
++
++function orders<T>(steps: T[]): T[][] {
++  if (steps.length === 0) return [[]];
++  return steps.flatMap((step, i) =>
++    orders([...steps.slice(0, i), ...steps.slice(i + 1)]).map((rest) => [step, ...rest]),
++  );
++}
++
++afterEach(cleanup);
++
++describe("two sends whose receipts come in any order", () => {
++  for (const named of [true, false]) {
++    it(`draws each once with its own words, receipts ${named ? "named" : "unnamed"}`, () => {
++      for (const order of orders(["answer 1", "answer 2", "receipt 1", "receipt 2"])) {
++        useChatStore.setState({
++          conversationId: "conv",
++          blocks: [],
++          aeReceipts: [],
++          settledShellInputs: [],
++          isNativeTerminalSession: true,
++          pendingUserMessages: [1, 2].map((n) => ({
++            tempId: `t${n}`,
++            stableId: `st${n}`,
++            content: content(n),
++            createdAtS: 1,
++          })),
++        });
++        const view = render(
++          <QueryClientProvider client={new QueryClient()}>
++            <MemoryRouter>
++              <ForkDialogContextProvider value={{ open: () => {} } as never}>
++                <Page />
++              </ForkDialogContextProvider>
++            </MemoryRouter>
++          </QueryClientProvider>,
++        );
++        for (const step of order) {
++          const n = Number(step.at(-1));
++          act(() => (step.startsWith("answer") ? answer(n) : receipt(n, named)));
++        }
++        const drawn = [...view.container.querySelectorAll("li")].map(
++          (li) => /#(\d)/.exec(li.textContent ?? "")?.[1],
++        );
++        const committed = order.filter((s) => s.startsWith("receipt")).map((s) => s.at(-1));
++        expect(drawn, order.join(", ")).toEqual(committed);
++        view.unmount();
++      }
++    });
++  }
++});
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index b56bb3a35644e872bf34fda440913b774a623aec..a9ef8bd7001a3ebbab49cddb7ec760983ccaae12 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -145,6 +145,7 @@ import {
+   removeIdsFromPages,
+   type ConversationsInfiniteData,
+ } from "@/lib/sessionListCache";
++import { AE_FIX_JOIN_MS, aeNextToSend, aeQueueFix } from "@/lib/aeFixJoin";
+ import { recordOptimisticTitle } from "@/lib/optimisticTitles";
+ import { getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+ import { isSideChatCommand, usesNativeSideChatFork } from "@/lib/sideChat";
+@@ -632,6 +633,8 @@ export interface QueuedMessage {
+   requiresRetry?: boolean;
+   /** The server write an inbox line carries, posted only once the line is sent. */
+   aeAction?: AeQueuedAction;
++  /** [ae] A fix line waits until then (epoch ms) for another to join it (aeFixJoin.ts). */
++  aeHoldUntil?: number;
+ }
+ 
+ /**
+@@ -1217,6 +1220,8 @@ export interface ChatActions {
+     aeAction?: AeQueuedAction,
+     files?: File[],
+   ) => void;
++  /** [ae] Queue a Fix conflicts line; it joins one that still waits for that chat. */
++  aeEnqueueFix: (conversationId: string, line: string) => void;
+   /** Remove a queued message by id (the strip's per-row delete). */
+   dequeueMessage: (queueId: string) => void;
+   /**
+@@ -2048,6 +2053,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     else get().flushBackgroundQueues();
+   },
+ 
++  aeEnqueueFix: (conversationId, line) => {
++    queueSeq += 1;
++    const queueId = `q_${queueSeq}`;
++    setActive((s) => ({
++      queuedMessages: aeQueueFix(s.queuedMessages, conversationId, line, queueId),
++    }));
++    setTimeout(() => {
++      get().maybeFlushQueuedHead();
++      get().flushBackgroundQueues();
++    }, AE_FIX_JOIN_MS + 50);
++  },
++
+   dequeueMessage: (queueId) => {
+     setActive((s) => ({
+       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
+@@ -2162,7 +2179,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     // the global array head. The queue is one flat array across conversations,
+     // so an undrained message from another conversation can sit at index 0; a
+     // head-only guard would let it block this conversation's messages forever.
+-    const head = s.queuedMessages.find((m) => m.conversationId === s.conversationId);
++    const head = aeNextToSend(s.queuedMessages, s.conversationId);
+     if (head === undefined || head.requiresRetry) return;
+     // Remove it BEFORE the POST so a re-entrant flush can't double-send.
+     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== head.queueId) });
+@@ -2233,7 +2250,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       if (backgroundFlushInFlight.has(conversationId)) continue;
+       const cooldownUntil = backgroundFlushCooldownUntil.get(conversationId);
+       if (cooldownUntil !== undefined && cooldownUntil > now) continue;
+-      const head = get().queuedMessages.find((m) => m.conversationId === conversationId);
++      const head = aeNextToSend(get().queuedMessages, conversationId);
+       if (head === undefined || head.requiresRetry) continue;
+       const compactAgentId = head.agentId ?? local?.boundAgentId;
+       if (head.command === "compact" && !compactAgentId) continue;
+@@ -7957,7 +7974,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       //   1. By id — the server tells us which pending-input entry this
+       //      message drained (clearedPendingId = the FIFO-oldest entry's
+       //      id), so we drop that exact bubble. Covers snapshot-hydrated
+-      //      bubbles and optimistic ones whose sender adopted the id.
++      //      bubbles and optimistic ones whose sender adopted the id, or whose
++      //      own stable id it names: two sends can commit in the other order.
+       //   2. FIFO head — for an optimistic bubble whose POST hasn't
+       //      returned the id to adopt yet (consumed raced ahead), or a
+       //      cross-client send. Per-session SSE ordering makes the head
+@@ -8002,7 +8020,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+           const cleared = event.clearedPendingId;
+           const at = cleared
+             ? s.pendingUserMessages.findIndex(
+-                (p) => p.tempId === cleared || p.pendingId === cleared,
++                (p) =>
++                  p.tempId === cleared ||
++                  p.pendingId === cleared ||
++                  (p.stableId !== undefined && p.stableId === event.clearedStableId),
+               )
+             : -1;
+           if (at >= 0) {
+@@ -8031,7 +8052,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+         const cleared = event.clearedPendingId;
+         if (cleared) {
+           const idx = s.pendingUserMessages.findIndex(
+-            (p) => p.tempId === cleared || p.pendingId === cleared,
++            (p) =>
++              p.tempId === cleared ||
++              p.pendingId === cleared ||
++              (p.stableId !== undefined && p.stableId === event.clearedStableId),
+           );
+           if (idx >= 0) {
+             const matched = s.pendingUserMessages[idx]!;

@@ -57,9 +57,12 @@ parent of a listed member, or through the parent of a plain child that is not ru
 ``sub_agent``, at most :data:`MAX_CHILD_ROWS` rows read per sweep, each parent looked up once);
 an archived row is not listed, so a lead with neither is not found. The walk goes down
 through every child whatever its own outcome, so an idle grandchild under a busy or
-already archived child is still archived. Known limit: after a restart the sweep re-walks
-old archived leads once, and a child its user unarchived under an archived lead can be
-archived again.
+already archived child is still archived. A child with no owner of its own (a native
+sub-agent row: upstream gives it no grant and checks its root's) cannot be archived as its
+owner, so it is skipped quietly and remembered for the life of the process (2026-12-18;
+before, each such row logged three warnings after every restart). Known limit: after a
+restart the sweep re-walks old archived leads once, and a child its user unarchived under an
+archived lead can be archived again.
 
 One line per archive is logged (id, title, time in reference).
 ``AE_AUTO_ARCHIVE=0`` turns it off. With several server workers only one sweeps:
@@ -105,6 +108,8 @@ _TITLE_MAX = 80
 
 #: Returns ``True`` when session *id* was archived.
 Archive = Callable[[str], Awaitable[bool]]
+#: Returns ``True`` when the sweep can act as session *id*'s owner.
+CanAct = Callable[[str], Awaitable[bool]]
 
 DONE, SKIPPED, FAILED = "done", "skipped", "failed"
 
@@ -331,6 +336,7 @@ def is_candidate(conv: Any) -> bool:
         and not getattr(conv, "archived", False)
         and labels.status_of(conv.labels) == labels.REFERENCE
         and not master_chat.is_master(getattr(conv, "id", None))
+        and not labels.label(conv.labels, labels.QUIET_SURFACED)
     )
 
 
@@ -370,6 +376,7 @@ class Sweeper:
         live: Callable[[Any, Any], Awaitable[str]] = retention.live_state,
         clock: Callable[[], float] = time.time,
         shared: Callable[[str], bool] | None = None,
+        can_act: CanAct | None = None,
         lock: SweepLock | None = None,
     ) -> None:
         self._store = store
@@ -380,6 +387,7 @@ class Sweeper:
         self._live = live
         self._clock = clock
         self._shared = shared
+        self._can_act = can_act
         self._lock = lock
         self._since = state.load()
         self._archived = state.load_archived()
@@ -388,6 +396,8 @@ class Sweeper:
         # the first sweep, so a restart picks up where it stopped.
         self._watch: set[str] | None = None
         self._child_failures: dict[str, int] = {}
+        # Children with no owner to act as; an owner grant is made at creation, never later.
+        self._ownerless: set[str] = set()
 
     @property
     def since(self) -> dict[str, float]:
@@ -599,10 +609,14 @@ class Sweeper:
 
     async def _archive_child(self, child_id: str, listed: Any, lead: str) -> str:
         """Archive one idle child of an archived lead; ``FAILED`` means look again later."""
-        if self._child_failures.get(child_id, 0) >= MAX_FAILURES:
+        if self._child_failures.get(child_id, 0) >= MAX_FAILURES or child_id in self._ownerless:
             return SKIPPED
         conv = await asyncio.to_thread(self._store.get_conversation, child_id)
         if conv is None or getattr(conv, "archived", False):
+            return SKIPPED
+        if self._can_act is not None and not await self._can_act(child_id):
+            self._ownerless.add(child_id)
+            _logger.debug("auto-archive: child %s has no owner to act as; left", child_id)
             return SKIPPED
         try:
             why = blocker(conv, await self._live(self._store, conv), self._clock())
@@ -701,6 +715,26 @@ async def archive_live(app: FastAPI, identity: merge_watch.OwnerIdentity, sessio
     return False
 
 
+async def can_act_as_owner(identity: merge_watch.OwnerIdentity, session_id: str) -> bool:
+    """Whether :func:`archive_live` could act as *session_id*'s owner, without minting a token.
+
+    ``False`` only when the server needs an identity and the permission store answered that
+    the session has no owner grant (a native sub-agent row). A store that cannot be read
+    answers ``True``, so the archive is tried and counted as before rather than given up on.
+    """
+    from omnigent.server.routes._auth_helpers import get_session_owner_id
+
+    if await identity.headers_for_user(None) is not None:
+        return True  # this server needs no identity, so any session can be acted for
+    try:
+        owner = await asyncio.to_thread(
+            get_session_owner_id, session_id, identity._permission_store()
+        )
+    except Exception:  # noqa: BLE001 (cannot tell; the archive path retries and warns)
+        return True
+    return owner is not None
+
+
 def start(app: FastAPI) -> asyncio.Task[None] | None:
     """Start the sweep on the running loop, or ``None`` when it is off or cannot start."""
     if not enabled():
@@ -717,6 +751,7 @@ def start(app: FastAPI) -> asyncio.Task[None] | None:
             state=StateFile(path),
             wait_s=wait_seconds(),
             shared=partial(has_other_grants, identity),
+            can_act=partial(can_act_as_owner, identity),
             lock=SweepLock.beside(path),
         )
         return asyncio.get_running_loop().create_task(sweeper.run(), name="ae-auto-archive")

@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -29,6 +30,7 @@ from fastapi.testclient import TestClient
 from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.oidc import mint_session_cookie
 from omnigent.server.routes.device_auth import LOGIN_GRANT_CLIENT_ID, mint_delegated_token
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from test_browser_proof import GATED, OWNER, Oidc, _set_cookies
@@ -274,14 +276,34 @@ def test_an_unrecorded_scoped_wrong_client_or_wrong_key_grant_token_is_refused(
     assert other not in {e["g"] for e in _entries()}
 
 
-def test_the_ios_private_use_redirect_is_not_recorded(desk: Oidc) -> None:
+def test_the_ios_redirect_is_recorded_and_its_renewals_pass(desk: Oidc) -> None:
     response = _native_sign_in(desk, IOS)
     assert response.status_code == 200, response.text
-    assert _entries() == []
+    assert len(_entries()) == 1
     for path in GATED:
-        desk.refused(path, desk.cookie(response.json()["token"]))
+        assert desk.passes(path, desk.cookie(response.json()["token"]))
         renewed = _renew(desk, response.json()["refresh_token"])
-        desk.refused(path, desk.cookie(renewed))
+        assert desk.passes(path, desk.cookie(renewed))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        IOS + "/x",
+        IOS + "?a=1",
+        IOS + "#f",
+        IOS.upper(),
+        "ai.omnigent.iosx:/oauth/callback",
+        "ai.omnigent.ios://oauth/callback",
+        " " + IOS,
+    ],
+)
+def test_a_near_miss_of_the_ios_redirect_is_not_recorded(uri: str) -> None:
+    body = "redirect_uri=" + quote(uri, safe="") + "&code=c"
+    headers = Headers({"content-type": "application/x-www-form-urlencoded"})
+    assert not desktop_signin.request_is_loopback_sign_in(headers, body.encode())
+    two = f"redirect_uri={quote(IOS, safe='')}&redirect_uri={quote(uri, safe='')}"
+    assert not desktop_signin.request_is_loopback_sign_in(headers, two.encode())
 
 
 def test_a_revoked_grants_token_is_refused_through_the_apps_own_check(
@@ -529,9 +551,9 @@ def test_the_reauth_switch_adds_reauth_only_to_the_exact_native_login_and_only_w
         assert forced.count("reauth=") == 1 and "reauth=1" in forced
         assert "reauth" not in client.get("/auth/login?return_to=%2F").json()["query"]
         assert "reauth" not in client.get(f"/other/page?{native}").json()["query"]
-        # A suffix route and an iOS private-use redirect are untouched.
+        # A suffix route is untouched; the iPhone's redirect is forced like the desktop's.
         assert "reauth" not in client.get(f"/other/auth/login?{native}").json()["query"]
-        assert "reauth" not in client.get(f"/auth/login?{ios}").json()["query"]
+        assert "reauth=1" in client.get(f"/auth/login?{ios}").json()["query"]
         two = f"{native}&native_redirect_uri=http%3A%2F%2F127.0.0.1%3A6%2Fcb"
         assert "reauth" not in client.get(f"/auth/login?{two}").json()["query"]
     with _echo_app() as client:  # off by default
@@ -830,13 +852,13 @@ def _login_location(desk: Oidc, redirect: str, path: str = "/auth/login") -> htt
     return httpx.URL(response.headers["location"]).params
 
 
-def test_the_reauth_switch_on_the_real_stack_forces_a_fresh_login_for_a_loopback_redirect_only(
+def test_the_reauth_switch_on_the_real_stack_forces_a_fresh_login_for_a_loopback_or_ios_redirect(
     reauth_env: None, desk: Oidc
 ) -> None:
     params = _login_location(desk, LOOPBACK)
     assert params["prompt"] == "login" and params["max_age"] == "0"
     ios = _login_location(desk, IOS)
-    assert "prompt" not in ios and "max_age" not in ios
+    assert ios["prompt"] == "login" and ios["max_age"] == "0"
     # An ordinary browser sign-in is untouched too.
     plain = desk.client.get("/auth/login", follow_redirects=False)
     assert "prompt" not in httpx.URL(plain.headers["location"]).params

@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:49:30 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0804: epoch-second
+ expiry, a hardened address scrub and length caps
+
+The box route sends expires_at as epoch seconds, so the card read no
+expiry and never drew its countdown; a finite number is now read as
+seconds and an ISO string still parses.
+
+The scrub ran on raw text, so a zero-width or bidi character inside a
+host, an ideographic or fullwidth dot, hxxp, a bracketed IPv6 literal,
+a bare host:port or an xn-- label got through, while words ending in
+.sh, .me or .dev wrecked file names. Text is now folded with NFKC,
+ideographic stops and defanged [.] and [:] are restored, format and
+bidi controls are removed and whitespace collapsed before matching; a
+dotted word is an address when it has a port or a path, or a last
+label of two or more letters that is not a known file extension.
+
+Title and reason are capped at 120 and 500 characters with a trailing
+ellipsis, and the countdown clock is read again the moment it starts.
+---
+ .../aeCredential/AeCredentialCard.test.tsx    | 76 +++++++++++++++-
+ .../aeCredential/AeCredentialCard.tsx         |  7 +-
+ web/src/lib/aeCredentialRequest.ts            | 90 +++++++++++++++----
+ 3 files changed, 153 insertions(+), 20 deletions(-)
+
+diff --git a/web/src/components/aeCredential/AeCredentialCard.test.tsx b/web/src/components/aeCredential/AeCredentialCard.test.tsx
+index 70d58d4a94040138719d8a74546dab612dbf8002..f88925eb03584bac39c22be48ab0e341f423a5be 100644
+--- a/web/src/components/aeCredential/AeCredentialCard.test.tsx
++++ b/web/src/components/aeCredential/AeCredentialCard.test.tsx
+@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+   AE_CREDENTIAL_IDLE_POLL_MS,
+   AE_CREDENTIAL_POLL_MS,
++  AE_CREDENTIAL_REASON_MAX,
++  AE_CREDENTIAL_TITLE_MAX,
+   aeCredentialLeft,
+   aeCredentialPlain,
+   aeCredentialRequestOf,
++  aeCredentialText,
+ } from "@/lib/aeCredentialRequest";
+ import { AeCredentialCards } from "./AeCredentialCard";
+ 
+@@ -21,7 +24,7 @@ const START = Date.parse("2026-12-19T12:00:00Z");
+ const LEFT_MS = (9 * 60 + 42) * 1000;
+ /** A host under the cloud suffix the broker runs on, built at run time so no literal host sits
+  *  in the source. */
+-const AZURE_HOST = ["ae-broker", "azure" + "websites", "net"].join(".");
++const AZURE_HOST = ["ae-broker", ["azure", "websites"].join(""), "net"].join(".");
+ 
+ function sample(over: Record<string, unknown> = {}) {
+   return {
+@@ -30,7 +33,8 @@ function sample(over: Record<string, unknown> = {}) {
+     title: TITLE,
+     reason: REASON,
+     state: "waiting",
+-    expires_at: new Date(START + LEFT_MS).toISOString(),
++    // Epoch seconds, as the box route sends it.
++    expires_at: (START + LEFT_MS) / 1000,
+     ...over,
+   };
+ }
+@@ -225,6 +229,17 @@ describe("AeCredentialCard", () => {
+     expect(lists).toBe(2);
+   });
+ 
++  it("counts from the current time when a running request goes back to waiting", async () => {
++    rows = [sample({ state: "running" })];
++    await open();
++    await settle(AE_CREDENTIAL_POLL_MS * 6 + 500);
++    rows = [sample()];
++    await settle(AE_CREDENTIAL_POLL_MS);
++    expect(screen.getByTestId("ae-credential-left").textContent).toBe(
++      aeCredentialLeft(START + LEFT_MS, Date.now()),
++    );
++  });
++
+   it("never draws an address the agent put in the title or the reason", async () => {
+     rows = [
+       sample({
+@@ -261,8 +276,15 @@ describe("aeCredentialRequestOf", () => {
+     expect(aeCredentialRequestOf(sample(over))).toBeNull();
+   });
+ 
++  it("reads an ISO 8601 expiry as well as epoch seconds", () => {
++    const iso = new Date(START + LEFT_MS).toISOString();
++    expect(aeCredentialRequestOf(sample({ expires_at: iso }))?.expiresAt).toBe(START + LEFT_MS);
++  });
++
+   it("keeps a record whose expiry cannot be read, without a countdown", () => {
+     expect(aeCredentialRequestOf(sample({ expires_at: "soon" }))?.expiresAt).toBeNull();
++    expect(aeCredentialRequestOf(sample({ expires_at: Number.NaN }))?.expiresAt).toBeNull();
++    expect(aeCredentialRequestOf(sample({ expires_at: null }))?.expiresAt).toBeNull();
+   });
+ 
+   it("formats the time left", () => {
+@@ -278,4 +300,54 @@ describe("aeCredentialRequestOf", () => {
+     expect(aeCredentialPlain(AZURE_HOST)).toBe("(address removed)");
+     expect(aeCredentialPlain("192.0.2.5:8080/x")).toBe("(address removed)");
+   });
++
++  const GONE = "(address removed)";
++  it.each([
++    ["a zero-width space inside a host", "go to evil\u200b.example\u200c.net now"],
++    ["ideographic full stops", "go to evil\u3002example\uff61net now"],
++    ["fullwidth letters and dots", "go to \uff45\uff56\uff49\uff4c\uff0e\uff4e\uff45\uff54 now"],
++    ["a bidi override", "go to \u202eten.elpmaxe.live\u202c now"],
++    ["bidi isolates and a word joiner", "go to \u2066evil\u2060.example.net\u2069 now"],
++    ["a byte order mark", "go to evil\ufeff.example.net now"],
++    ["hxxp", "go to hxxp://evil.example.net/x now"],
++    ["hxxps with a defanged colon and dot", "go to hxxps[:]//evil[.]example[.]net now"],
++    ["a bracketed IPv6 literal", "go to [2001:db8::1]:8443/x now"],
++    ["a scheme-less host and port", "go to broker:8443 now"],
++    ["a dotted host and port", "go to broker.example:8443 now"],
++    ["a dotted host with a path", "go to box.local/approve now"],
++    ["an xn-- label", "go to xn--e1afmkfd.xn--p1ai now"],
++    ["a documentation IPv4", "go to 192.0.2.5 now"],
++    ["a host after an underscore", "go to my_evil.example.net now"],
++  ])("removes an address hidden with %s", (_name, raw) => {
++    const out = aeCredentialText(raw, AE_CREDENTIAL_REASON_MAX);
++    expect(out).toContain(GONE);
++    expect(out).toMatch(/^go to .*now$/);
++    expect(out).not.toMatch(/example|evil|broker|xn--|2001|192\.0|elpmaxe/i);
++    expect(out).not.toMatch(/\p{Cf}/u);
++  });
++
++  it.each([
++    "deploy.sh",
++    "release.yml",
++    "Node.js",
++    "0.18.0",
++    "e.g.",
++    "src/lib/aeCredentialRequest.ts",
++  ])("keeps %s", (word) => {
++    expect(aeCredentialText(`see ${word} here`, AE_CREDENTIAL_REASON_MAX)).toBe(`see ${word} here`);
++  });
++
++  it("collapses whitespace and caps the title and the reason with an ellipsis", () => {
++    expect(aeCredentialText("  one\n\n two\t three  ", 50)).toBe("one two three");
++    const title = aeCredentialRequestOf(sample({ title: "word ".repeat(60) }))!.title;
++    expect(Array.from(title)).toHaveLength(AE_CREDENTIAL_TITLE_MAX);
++    expect(title).toMatch(/\S\u2026$/u);
++    expect(title).not.toContain("...");
++    const reason = aeCredentialRequestOf(sample({ reason: "x".repeat(900) }))!.reason;
++    expect(Array.from(reason)).toHaveLength(AE_CREDENTIAL_REASON_MAX);
++    expect(reason.endsWith("\u2026")).toBe(true);
++    expect(aeCredentialText("x".repeat(AE_CREDENTIAL_TITLE_MAX), AE_CREDENTIAL_TITLE_MAX)).toBe(
++      "x".repeat(AE_CREDENTIAL_TITLE_MAX),
++    );
++  });
+ });
+diff --git a/web/src/components/aeCredential/AeCredentialCard.tsx b/web/src/components/aeCredential/AeCredentialCard.tsx
+index 53ccfb218c8b38a26bf8482fa215b5346da2ad84..05a54716a35d56a1213f5891b7a547eff6085f58 100644
+--- a/web/src/components/aeCredential/AeCredentialCard.tsx
++++ b/web/src/components/aeCredential/AeCredentialCard.tsx
+@@ -29,12 +29,15 @@ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+ import "../aeSecret/AeSecret.css";
+ import "./AeCredential.css";
+ 
+-/** The clock, read again every second while `active`. */
++/** The clock, read again every second while `active`, and at once when it turns active, so a
++ *  card that starts counting later never shows a stale first second. */
+ function useNow(active: boolean): number {
+   const [now, setNow] = useState(() => Date.now());
+   useEffect(() => {
+     if (!active) return;
+-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
++    const tick = () => setNow(Date.now());
++    tick();
++    const timer = window.setInterval(tick, 1000);
+     return () => window.clearInterval(timer);
+   }, [active]);
+   return now;
+diff --git a/web/src/lib/aeCredentialRequest.ts b/web/src/lib/aeCredentialRequest.ts
+index db9fec6ffc7f16642ce7a748d6df2b5d50301d89..6c7dfac7277f10fea3f9afee0595be1f81c3b940 100644
+--- a/web/src/lib/aeCredentialRequest.ts
++++ b/web/src/lib/aeCredentialRequest.ts
+@@ -52,26 +52,85 @@ export const AE_ICON_PHONE: AeTablerIconNode = [
+ const REQUEST_ID = /^req-[0-9a-f]{16}$/;
+ const REF = /^[0-9a-f]{6}$/;
+ 
+-/** Web addresses in text the card shows: a scheme URL, a `www.` name, a dotted name ending in a
+- *  common top-level domain, or an IPv4 address, with any path after it. The title and the reason
+- *  reach the card from the agent, and the card must never show an address to follow, linked or
+- *  not. File names (`release.yml`) are left alone. */
++/** File extensions a dotted word may end in and still be a file name, not a host (`deploy.sh`,
++ *  `Node.js`). Any other letters-only last label counts as a top-level domain. */
++const FILE_EXTENSIONS = new Set(
++  (
++    "sh py ts tsx js jsx mjs json yml yaml md txt csv toml lock html css ps1 zip png jpg svg mov " +
++    "patch log sql xml pdf"
++  ).split(" "),
++);
++
++/** Web addresses in text the card shows, matched after `aePlainText` has normalised it: a scheme
++ *  URL (`hxxp://` too), a `www.` name, a bracketed IPv6 literal, any word with an `xn--` label,
++ *  an IPv4 address, a dotted name (decided by `isAddress`), and a bare `host:port`. */
++const LABEL = String.raw`[\p{L}\p{N}_-]+`;
++const NOT_AFTER = String.raw`(?<![\p{L}\p{N}_-])`;
+ const ADDRESS = new RegExp(
+   [
+-    String.raw`\b[a-z][a-z0-9+.-]*:\/\/\S*`,
+-    String.raw`\bwww\.\S+`,
+-    String.raw`\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app|ai|co|us|uk|ms|cloud|site|xyz|info|biz|me|sh|link|page|online|azure)\b(?:[/:]\S*)?`,
+-    String.raw`\b\d{1,3}(?:\.\d{1,3}){3}\b(?:[/:]\S*)?`,
++    String.raw`${NOT_AFTER}[a-z][a-z0-9+.-]*:\/\/\S*`,
++    String.raw`${NOT_AFTER}www\.\S+`,
++    String.raw`\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d+)?\S*`,
++    String.raw`\S*${NOT_AFTER}xn--\S*`,
++    String.raw`${NOT_AFTER}\d{1,3}(?:\.\d{1,3}){3}(?![\p{N}])(?:[/:]\S*)?`,
++    String.raw`(${NOT_AFTER}(?:${LABEL}\.)+${LABEL}(?::\d{1,5})?(?:\/\S*)?)`,
++    String.raw`${NOT_AFTER}\p{L}[\p{L}\p{N}-]*:\d{2,5}(?![\p{N}])(?:\/\S*)?`,
+   ].join("|"),
+-  "gi",
++  "giu",
+ );
+ export const AE_CREDENTIAL_ADDRESS_HIDDEN = "(address removed)";
+ 
+-/** Text with every web address replaced, so the card draws none. */
++/** Whether a dotted word is a host: with a port or a path, or a last label of two or more letters
++ *  that is not a file extension. `0.18.0`, `e.g` and `deploy.sh` are not. */
++function isAddress(word: string): boolean {
++  if (/:\d|\//.test(word)) return true;
++  const last = word.split(".").at(-1)!.toLowerCase();
++  return /^\p{L}{2,}$/u.test(last) && !FILE_EXTENSIONS.has(last);
++}
++
++/** Every web address replaced, so the card draws none, linked or not. */
+ export const aeCredentialPlain = (v: string): string =>
+-  v.replace(ADDRESS, AE_CREDENTIAL_ADDRESS_HIDDEN);
++  v.replace(ADDRESS, (match: string, dotted: string | undefined) =>
++    dotted !== undefined && !isAddress(dotted) ? match : AE_CREDENTIAL_ADDRESS_HIDDEN,
++  );
+ 
+-const text = (v: unknown): string => (typeof v === "string" ? aeCredentialPlain(v.trim()) : "");
++/** The same text a reader sees, in the form the address match can trust: compatibility forms
++ *  folded (fullwidth letters and dots), ideographic full stops and defanged `[.]` and `[:]` turned
++ *  back into `.` and `:`, every format and bidi control removed (zero-width spaces, joiners,
++ *  overrides, isolates, the byte-order mark), and every run of whitespace one space. Dots with
++ *  spaces around them ("a . b . net") are not joined; the docs list that as a residual. */
++function aePlainText(v: string): string {
++  return v
++    .normalize("NFKC")
++    .replace(/[\u3002\uff61]/g, ".")
++    .replace(/[[({]\.[\])}]/g, ".")
++    .replace(/\[:\]/g, ":")
++    .replace(/\p{Cf}/gu, "")
++    .replace(/\s+/g, " ")
++    .trim();
++}
++
++/** The longest title and reason drawn, in characters; a longer one ends in "…". */
++export const AE_CREDENTIAL_TITLE_MAX = 120;
++export const AE_CREDENTIAL_REASON_MAX = 500;
++
++/** Text from the box, made safe to draw: plain, every address removed, at most `max` characters. */
++export function aeCredentialText(v: unknown, max: number): string {
++  if (typeof v !== "string") return "";
++  const chars = Array.from(aeCredentialPlain(aePlainText(v)));
++  return chars.length <= max
++    ? chars.join("")
++    : `${chars
++        .slice(0, max - 1)
++        .join("")
++        .trimEnd()}…`;
++}
++
++/** `expires_at` as the box sends it, epoch seconds, or an ISO 8601 string; epoch milliseconds out. */
++function expiresMs(v: unknown): number | null {
++  const ms = typeof v === "number" ? v * 1000 : typeof v === "string" ? Date.parse(v) : Number.NaN;
++  return Number.isFinite(ms) ? ms : null;
++}
+ 
+ /** One wire record, or null when a field has the wrong shape or the state is unknown. */
+ export function aeCredentialRequestOf(raw: unknown): AeCredentialRequest | null {
+@@ -79,17 +138,16 @@ export function aeCredentialRequestOf(raw: unknown): AeCredentialRequest | null
+   const r = raw as Record<string, unknown>;
+   const state =
+     OPEN_STATES.find((s) => s === r.state) ?? ENDED_STATES.find((s) => s === r.state) ?? null;
+-  const title = text(r.title);
++  const title = aeCredentialText(r.title, AE_CREDENTIAL_TITLE_MAX);
+   if (typeof r.request_id !== "string" || !REQUEST_ID.test(r.request_id)) return null;
+   if (typeof r.ref !== "string" || !REF.test(r.ref) || !state || !title) return null;
+-  const expires = typeof r.expires_at === "string" ? Date.parse(r.expires_at) : Number.NaN;
+   return {
+     id: r.request_id,
+     ref: r.ref,
+     title,
+-    reason: text(r.reason),
++    reason: aeCredentialText(r.reason, AE_CREDENTIAL_REASON_MAX),
+     state,
+-    expiresAt: Number.isFinite(expires) ? expires : null,
++    expiresAt: expiresMs(r.expires_at),
+   };
+ }
+ 

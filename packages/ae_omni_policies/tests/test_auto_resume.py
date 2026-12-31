@@ -365,3 +365,25 @@ async def test_a_failing_check_warns_once_and_resumes_both(
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "router broke" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "ask"])
+async def test_a_master_chat_set_to_off_is_not_resumed_and_spends_its_try(
+    world: World, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from ae_omni_policies import master_chat
+
+    master = world.session()
+    mine = master_chat.MasterChatStore(None)
+    mine.set(master_chat.SINGLE_USER_KEY, master)
+    mine.set_mode(master_chat.SINGLE_USER_KEY, mode)
+    monkeypatch.setattr(master_chat, "store", lambda: mine)
+    tried = await world.connect()
+    if mode == "off":
+        assert tried == [] and world.resumed == []
+        assert world.store.get_conversation(master).labels[labels.AUTORESUME] == "runner_old"
+        mine.set_mode(master_chat.SINGLE_USER_KEY, "ask")  # skipped, not deferred
+        assert await world.connect() == [] and world.resumed == []
+    else:
+        assert tried == [master] and world.resumed == [master]

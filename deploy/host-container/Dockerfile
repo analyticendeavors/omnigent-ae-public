@@ -41,6 +41,16 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && jq --version
 
+# chromium and fonts-liberation: the diagram-post and social-drafts skills draw their
+# pictures with a headless browser (they find `chromium` on PATH; no SOCIAL_CHROME
+# needed) and read only local file:// pages, so nothing here needs the network at
+# runtime. Debian's own package, so the build downloads through apt only and the
+# browser's shared libraries come with it (2026-12-02).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium fonts-liberation \
+ && rm -rf /var/lib/apt/lists/* \
+ && chromium --version
+
 RUN npm install -g --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force \
  && claude --version | grep -q "^${CLAUDE_CODE_VERSION} "

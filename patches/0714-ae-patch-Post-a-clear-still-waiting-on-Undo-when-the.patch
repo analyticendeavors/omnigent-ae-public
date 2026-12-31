@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:35:27 -0800
+Subject: [PATCH] [ae-patch] Post a clear still waiting on Undo when the list
+ closes or the page hides, never drop it
+
+---
+ .../aeProgress/AeWaitingInbox.test.tsx        | 29 +++++++++++--------
+ .../components/aeProgress/AeWaitingInbox.tsx  | 15 +++++-----
+ 2 files changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 50f4f16c46d566951f7c641b8f493432fab0eb23..5e1e207fdd27eabac950a54f574eca480160387d 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -435,7 +435,9 @@ describe("clearing a row", () => {
+     expect(queue()).toEqual([]);
+   });
+ 
+-  it("drops a clear waiting on Undo when the page hides, so a restored page shows the row", async () => {
++  // Review round 1, C2: a clear waiting on Undo was cancelled when the page hid or the box
++  // closed, so it never reached the server and every other tab kept the row.
++  it("C2: posts a clear waiting on Undo when the page hides", async () => {
+     vi.useFakeTimers();
+     renderInbox([RUN]);
+     fireEvent.click(within(row("card_run")).getByTestId("ae-row-x"));
+@@ -443,27 +445,30 @@ describe("clearing a row", () => {
+     act(() => {
+       window.dispatchEvent(new Event("pagehide"));
+     });
+-    // A back-forward cache restore wakes the same page: the row is back, with no stale Undo.
+-    act(() => {
+-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+-    });
+-    expect(row("card_run")).toBeTruthy();
++    await act(async () => {});
++    expect(posts()).toEqual([
++      { path: "/v1/ae/cards/card_run/dismiss", body: { reason: "not_needed", deliver: "queue" } },
++    ]);
+     expect(screen.queryByRole("status")).toBeNull();
+     await act(async () => vi.advanceTimersByTimeAsync(10_000));
+-    expect(queue()).toEqual([]);
+-    expect(fetchMock).not.toHaveBeenCalled();
++    expect(posts()).toHaveLength(1);
+   });
+ 
+-  it("drops a clear waiting on Undo when the box closes", async () => {
++  it("C2: posts a clear waiting on Undo when the box closes", async () => {
+     vi.useFakeTimers();
+     const first = renderInbox([VOTE]);
+     fireEvent.click(within(row("card_vote")).getByTestId("ae-row-x"));
+     fireEvent.click(screen.getByText("Ask was wrong"));
+     first.unmount();
++    await act(async () => {});
++    expect(posts()).toEqual([
++      {
++        path: "/v1/ae/cards/card_vote/dismiss",
++        body: { reason: "wrong_ask", deliver: "queue" },
++      },
++    ]);
+     await act(async () => vi.advanceTimersByTimeAsync(10_000));
+-    expect(queue()).toEqual([]);
+-    renderInbox([VOTE]);
+-    expect(row("card_vote")).toBeTruthy();
++    expect(posts()).toHaveLength(1);
+   });
+ });
+ 
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 90ced9b9772e798b3c6666fd52fdc666953ad567..f2260ea3470411ffce43634f1b66330337761d03 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -841,21 +841,20 @@ export function AeWaitingInbox({
+     window.clearTimeout(clear.timer);
+     aeClearItem(clear.item, clear.reason);
+   };
+-  // Leaving the page (a back-forward cache stores it as it is) or closing the box drops a clear
+-  // still waiting on Undo: nothing is queued, and a restored page shows the row with no toast.
++  // Leaving the page or closing the box posts a clear still waiting on Undo: Undo is the only
++  // way to take one back, and every other tab reads it from the server.
+   useEffect(() => {
+-    const drop = () => {
++    const flush = () => {
+       const was = pendingRef.current;
+       if (!was) return;
+-      was.done = true;
+-      window.clearTimeout(was.timer);
++      commit(was);
+       pendingRef.current = null;
+       setPending(null);
+     };
+-    window.addEventListener("pagehide", drop);
++    window.addEventListener("pagehide", flush);
+     return () => {
+-      window.removeEventListener("pagehide", drop);
+-      drop();
++      window.removeEventListener("pagehide", flush);
++      flush();
+     };
+   }, []);
+   // A reason pick moves the focus to the toast's Undo.

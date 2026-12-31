@@ -27,6 +27,9 @@ export interface DialogOptions {
   closeTitle?: string;
   /** Extra class on the card, for a caller's own sizing. */
   className?: string;
+  /** Asked before Close, Escape or a backdrop click closes it; false keeps it open. The
+   *  returned close() always closes. */
+  canClose?: () => boolean;
   /** Called after the dialog closes, whichever way. */
   onClose?: () => void;
 }
@@ -78,7 +81,7 @@ export function openDialog(options: DialogOptions): OpenDialog {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      close();
+      ask();
     } else if (event.key === "Tab") {
       const list = items();
       if (!list.length) return;
@@ -103,11 +106,15 @@ export function openDialog(options: DialogOptions): OpenDialog {
     if (options.opener?.isConnected) options.opener.focus();
     options.onClose?.();
   }
+  function ask(): void {
+    if (options.canClose && !options.canClose()) return;
+    close();
+  }
   document.addEventListener("keydown", onKey, true);
   backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) close();
+    if (event.target === backdrop) ask();
   });
-  closeButton.addEventListener("click", close);
+  closeButton.addEventListener("click", ask);
   document.body.appendChild(backdrop);
   closeButton.focus();
   return { close, node: backdrop, closeButton };

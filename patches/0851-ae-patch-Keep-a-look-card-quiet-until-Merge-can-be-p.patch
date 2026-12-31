@@ -1,0 +1,818 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:29:28 -0800
+Subject: [PATCH] [ae-patch] Keep a look card quiet until Merge can be pressed
+
+A look card the server marks getting_ready is one timeline line with a link that opens it early; the full card opens once its Merge works. A begun reply carries over. A draft leaves the action dock while its chat is at work.
+---
+ web/src/components/AeActionDock.test.tsx      | 13 ++++
+ web/src/components/AeActionDock.tsx           | 21 +++++-
+ .../aeProgress/AeGettingReadyRow.tsx          | 70 ++++++++++++++++--
+ .../aeProgress/AeLookApprove.test.tsx         | 13 ++++
+ .../components/aeProgress/AeLookOwnMerge.tsx  |  2 +
+ .../components/aeProgress/AeProgressSheet.tsx | 26 ++++---
+ .../aeProgress/AeProgressTrack.test.tsx       | 72 +++++++++++++++++++
+ .../components/aeProgress/AeProgressTrack.tsx | 36 +++++++---
+ .../components/aeProgress/AeQuestionCards.tsx | 31 ++++++--
+ web/src/hooks/useAeActionDockItems.ts         | 13 +++-
+ web/src/lib/aeActionDock.test.ts              |  6 ++
+ web/src/lib/aeActionDock.ts                   | 11 ++-
+ web/src/lib/aeMergeForMe.ts                   | 20 +++++-
+ web/src/lib/aeWaitingCards.test.ts            | 10 +++
+ web/src/lib/aeWaitingCards.ts                 | 13 ++--
+ web/src/lib/aeWaitingInbox.ts                 | 10 ++-
+ 16 files changed, 321 insertions(+), 46 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 474b3e35a99eec9a6002ceb82d42710ba0478b8a..b2758a3b0d77096fa495835a0c4865a190b205a2 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -597,6 +597,19 @@ describe("AeActionDock", () => {
+     expect(screen.queryByTestId("ae-dock-ready")).toBeNull();
+   });
+ 
++  it("a draft leaves the strip while its chat works, and comes back when it stops", async () => {
++    serve({ 180: card(180, { draft: true, mergeable: { state: "draft", detail: "" } }) });
++    renderDock([`Opened ${url(180)}`]);
++    await screen.findByTestId("ae-dock-ready");
++    // "waiting" is a turn parked on its helpers.
++    for (const sessionStatus of ["running", "waiting"] as const) {
++      act(() => useChatStore.setState({ sessionStatus }));
++      expect(screen.queryByTestId("ae-dock-ready")).toBeNull();
++      act(() => useChatStore.setState({ sessionStatus: "idle" }));
++      expect(screen.getByTestId("ae-dock-ready")).toBeInTheDocument();
++    }
++  });
++
+   it("an open pull request still running checks shows its state, then turns into Merge", async () => {
+     serve({
+       180: card(180, { ci: { state: "pending", passing: 11, failing: 0, pending: 1, total: 12 } }),
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 63c2df8a5cd3167661f60226e5df7377993f3889..e509a1633c904b15ad7ac0c8de8653660c788919 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -116,7 +116,13 @@ import {
+   useAeOpenedChatIds,
+ } from "@/lib/aeFamilyHandedOff";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+-import { aeConflictItemFor, aeInboxItems, aeOwnRowsOnYou, aeKeptRows } from "@/lib/aeWaitingInbox";
++import {
++  aeConflictItemFor,
++  aeGettingReadyRows,
++  aeInboxItems,
++  aeKeptRows,
++  aeOwnRowsOnYou,
++} from "@/lib/aeWaitingInbox";
+ import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+@@ -939,10 +945,10 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+   const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
+-  const questions = aeChatQuestions(waiting, sessionId, family);
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
++  const questions = aeChatQuestions(waiting, sessionId, family, hold?.item.id);
+   // The questions of the handoff chats it opened: a band and a grey pill of their own, never in
+   // this chat's counts. The master chat already lists every chat's.
+   const opened = useAeOpenedChatIds(isMaster ? null : sessionId, waiting);
+@@ -963,7 +969,15 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // In the master chat the Your move pill opens the same list, while it has other rows.
+   const keptPresses = aeKeptRows(waiting, sessionId, family, isMaster).length;
+   const keptPane = keptPresses > 0 && !(isMaster && inbox.length > 0);
+-  const pane = hasCards || rowsOnYou > 0 || popups.length > 0 || showHanded || keptPane;
++  // A chat with no plan has no timeline to hold a quiet look card's line, so the bar names it.
++  const readyLater = progress ? 0 : aeGettingReadyRows(waiting, sessionId).length;
++  const pane =
++    hasCards ||
++    rowsOnYou > 0 ||
++    popups.length > 0 ||
++    showHanded ||
++    keptPane ||
++    (readyLater > 0 && !(isMaster && inbox.length > 0));
+   // The server's one count for this chat and its family: every surface shows the same number.
+   // Its pop-ups show as paused, the rest as on you: two parts of that one count.
+   const { paused, onYou } = aeOnYouParts(
+@@ -1207,6 +1221,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           wait={firstWait}
+           handed={handed.count}
+           kept={keptPresses}
++          readyLater={readyLater}
+           open={timelineOpen}
+           controls={timelineOpen ? trayId : undefined}
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+diff --git a/web/src/components/aeProgress/AeGettingReadyRow.tsx b/web/src/components/aeProgress/AeGettingReadyRow.tsx
+index d1ec28d2d5db956fec6393393c1195656e4fa0a1..b4142c89611d274a82c0f6df301d092479ca3f72 100644
+--- a/web/src/components/aeProgress/AeGettingReadyRow.tsx
++++ b/web/src/components/aeProgress/AeGettingReadyRow.tsx
+@@ -1,6 +1,8 @@
+ // The timeline's quiet line for a merge that is not ready (omnigent-ae, 2026-12-22): its checks
+-// have not all passed, or it is a draft, so it is on no one. The owner may still press early.
++// have not all passed, or it is a draft, so it is on no one. The owner may still press early. A look
++// card with nothing to press yet is the same line (2026-12-23), its pictures one click away.
+ 
++import { useId, useState } from "react";
+ import {
+   AE_MERGE_FOR_ME_MOVED,
+   AE_MERGE_FOR_ME_TAKE_BACK,
+@@ -8,11 +10,15 @@ import {
+   AE_MERGE_WHEN_GREEN_LABEL,
+   type AeMergePr,
+   aeGettingReadyText,
++  aeLookEarlyLabel,
+   aeMayHaveYes,
+   aeMergeForMeAria,
+   aeMergeForMeBlocked,
+   aeMergeRef,
+ } from "@/lib/aeMergeForMe";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { useNavigate } from "@/lib/routing";
++import { aeEarlyReplies, QuestionCard } from "./AeQuestionCards";
+ import { AeKeptEndedNote, AeMergeYesFailure, useAeMergePress } from "./AeMergeForMe";
+ 
+ const LINK =
+@@ -20,10 +26,22 @@ const LINK =
+ 
+ /**
+  * "site#3325 is getting ready", its checks and review, and Merge when green: the same press as
+- * Merge for me, after which the row reads "merges on its own" with Take it back.
++ * Merge for me, after which the row reads "merges on its own" with Take it back. A look card's
++ * line (`look`) has no such press, which would not count; its link opens the card in place.
+  */
+-export function AeGettingReadyRow({ pr, sessionId }: { pr: AeMergePr; sessionId: string | null }) {
++export function AeGettingReadyRow({
++  pr,
++  sessionId,
++  look = null,
++}: {
++  pr: AeMergePr;
++  sessionId: string | null;
++  /** The look card that is not ready, when this line stands for one. */
++  look?: AeWaitingItem | null;
++}) {
+   const { busy, failure, state, local, cooling, press, takeBack } = useAeMergePress(pr, sessionId);
++  const [shown, setShown] = useState(false);
++  const cardId = useId();
+   const text = aeGettingReadyText(pr);
+   const off =
+     busy || cooling || state === "armed" || !sessionId || aeMergeForMeBlocked(pr) !== null;
+@@ -66,7 +84,7 @@ export function AeGettingReadyRow({ pr, sessionId }: { pr: AeMergePr; sessionId:
+             <span className="shrink-0 whitespace-nowrap text-muted-foreground">
+               {AE_MERGE_STILL_DRAFT}
+             </span>
+-          ) : (
++          ) : look ? null : (
+             <button
+               type="button"
+               className={LINK}
+@@ -78,6 +96,18 @@ export function AeGettingReadyRow({ pr, sessionId }: { pr: AeMergePr; sessionId:
+               {AE_MERGE_WHEN_GREEN_LABEL}
+             </button>
+           )}
++          {look && (
++            <button
++              type="button"
++              className={LINK}
++              aria-expanded={shown}
++              aria-controls={shown ? cardId : undefined}
++              onClick={() => setShown((was) => !was)}
++              data-testid="ae-getting-ready-see"
++            >
++              {aeLookEarlyLabel(shown, look.pictures.length > 0)}
++            </button>
++          )}
+         </div>
+       </div>
+       {state === "moved" && (
+@@ -87,6 +117,38 @@ export function AeGettingReadyRow({ pr, sessionId }: { pr: AeMergePr; sessionId:
+       )}
+       {state === "idle" && <AeKeptEndedNote why={pr.keptEnded} />}
+       <AeMergeYesFailure failure={failure} />
++      {look && shown && (
++        <div id={cardId} className="mt-1.5">
++          <EarlyLook item={look} onDone={() => setShown(false)} />
++        </div>
++      )}
+     </li>
+   );
+ }
++
++/** The look card before it can be pressed: grey, since it is not one of the owner's waits yet. */
++function EarlyLook({ item, onDone }: { item: AeWaitingItem; onDone: () => void }) {
++  const navigate = useNavigate();
++  const [reply, setReply] = useState(() => aeEarlyReplies.get(item.id)?.text ?? "");
++  const keep = (change: Partial<{ text: string; files: File[] }>) => {
++    const next = { ...(aeEarlyReplies.get(item.id) ?? { text: "", files: [] }), ...change };
++    if (next.text || next.files.length > 0) aeEarlyReplies.set(item.id, next);
++    else aeEarlyReplies.delete(item.id);
++  };
++  return (
++    <QuestionCard
++      item={item}
++      neutral
++      reply={reply}
++      onReply={(text) => {
++        setReply(text);
++        keep({ text });
++      }}
++      attached={aeEarlyReplies.get(item.id)?.files}
++      onAttached={(files) => keep({ files })}
++      onDismiss={onDone}
++      onAnswered={onDone}
++      onJump={() => navigate(item.url)}
++    />
++  );
++}
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index 3cb9874f965452071d801d1e52bf12ea6ae79cc5..cee208742d2ea6a6caec170e828d3ce421ddd006 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -673,6 +673,19 @@ describe("AeLookApprove: the owner's own Merge", () => {
+     ).toEqual(["card2"]);
+   });
+ 
++  it("reads the pull request again as it comes up, so Merge is never off from an older read", async () => {
++    ownRoutes(prCard());
++    const client = new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } });
++    const running = { allowed: false, reason: "CI is still running." };
++    client.setQueryData(["ae-pr", BOUND.repo, BOUND.number], prCard({ merge: running }));
++    render(
++      <QueryClientProvider client={client}>
++        <AeLookApprove cardId="card1" binding={aeLookBinding(BOUND)!} ownPress="justfile" />
++      </QueryClientProvider>,
++    );
++    await waitFor(() => expect(screen.getByTestId("ae-q-look-own-merge")).toBeEnabled());
++  });
++
+   it("says why a merge was refused in a toast when the card went first", async () => {
+     const merge = held();
+     ownRoutes(prCard());
+diff --git a/web/src/components/aeProgress/AeLookOwnMerge.tsx b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+index cc7ca13cbb9ee6bcb4e5b1de52c4e0ac7961a22c..18e93759bca80b46b5927edccef52c26071691eb 100644
+--- a/web/src/components/aeProgress/AeLookOwnMerge.tsx
++++ b/web/src/components/aeProgress/AeLookOwnMerge.tsx
+@@ -39,6 +39,8 @@ export function AeLookOwnMerge({
+     queryKey: ["ae-pr", binding.repo, binding.number],
+     queryFn: () => fetchAePrCard(binding.repo, binding.number),
+     refetchInterval: AE_PR_POLL_MS,
++    // The card comes up when the server sees Merge can be pressed; an older read would show it off.
++    refetchOnMount: "always",
+     retry: false,
+   });
+   const card = query.data;
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index ff7cc197cb521da9c299c080c9f6cb78a1781489..98c2553e1cfd304c8ac0ac5986ebee288b7597d1 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -766,7 +766,22 @@ export function AeProgressSheet({
+   const folds = view !== null && (list || Boolean(handedOff));
+   const folded = folds && !unfolded;
+   const fixing = aeFixingRows(waiting, sessionId, family, isMaster);
+-  const gettingReady = aeGettingReadyRows(waiting, sessionId);
++  // A card a reply is being typed for is still drawn in full, so it has no line as well.
++  const gettingReady = aeGettingReadyRows(waiting, sessionId).filter(
++    ({ item }) => !questions.some((q) => q.id === item.id),
++  );
++  const gettingReadyBox = gettingReady.length > 0 && (
++    <ul aria-label="Merges getting ready" className="mt-1">
++      {gettingReady.map(({ item, pr }) => (
++        <AeGettingReadyRow
++          key={item.id}
++          pr={pr}
++          sessionId={sessionId ?? null}
++          look={item.kind === "look" ? item : null}
++        />
++      ))}
++    </ul>
++  );
+   const timeline = view && (
+     <>
+       {view.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+@@ -798,13 +813,7 @@ export function AeProgressSheet({
+       )}
+       {!view.plan && inboxBox}
+       {keptBox}
+-      {gettingReady.length > 0 && (
+-        <ul aria-label="Merges getting ready" className="mt-1">
+-          {gettingReady.map(({ item, pr }) => (
+-            <AeGettingReadyRow key={item.id} pr={pr} sessionId={sessionId ?? null} />
+-          ))}
+-        </ul>
+-      )}
++      {gettingReadyBox}
+       <Asks view={view} nowMs={nowMs} />
+       <Unplaced messages={view.unplaced} />
+     </>
+@@ -848,6 +857,7 @@ export function AeProgressSheet({
+       )}
+       {(folded || !view) && inboxBox}
+       {(folded || !view) && keptBox}
++      {!view && gettingReadyBox}
+       {handedOff}
+       {!folded && (folds ? <div id={foldId}>{timeline}</div> : timeline)}
+     </div>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index f0c3cd1d4d7536f1702b6fc81e3cc848f3d64121..454eee9662375b35142e3ecb4bc7f62147ab408e 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -14,6 +14,7 @@ import { AeActionDock } from "@/components/AeActionDock";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+ import { AeProgressTrack } from "@/components/aeProgress/AeProgressTrack";
++import { aeEarlyReplies } from "@/components/aeProgress/AeQuestionCards";
+ import { parseAeProgress } from "@/lib/aeProgress";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+@@ -1243,6 +1244,77 @@ describe("a merge wait whose checks have not all passed", () => {
+     expect(within(row).queryByRole("button")).toBeNull();
+   });
+ 
++  const look = (over: object = {}, pr: object = {}) =>
++    ({
++      ...quiet(pr),
++      id: "card_look",
++      kind: "look",
++      text: "Look at the new pills",
++      pictures: [],
++      own_press: "justfile",
++      ...over,
++    }) as AeWaitingItem;
++
++  it("is one line for a look card with nothing to press, its card one click away", async () => {
++    setup(AE_PROGRESS_GETTING_READY_SAMPLE, null, [quiet(), look()]);
++    const sheet = await openSheet();
++    expect(sheet).not.toHaveTextContent(/on you|Waiting on you|Look at the new pills/);
++    const row = within(sheet).getByTestId("ae-getting-ready-row");
++    expect(row).toHaveTextContent(
++      /^policies#625 is getting readychecks 6 of 8, review recordedSee the card$/,
++    );
++    const see = within(row).getByRole("button", { name: "See the card" });
++    expect(see).toHaveAttribute("aria-expanded", "false");
++    fireEvent.click(see);
++    expect(row).toHaveTextContent("Look at the new pills");
++    fireEvent.click(within(row).getByRole("button", { name: "Close" }));
++    expect(row).not.toHaveTextContent("Look at the new pills");
++  });
++
++  it("says why a green one still cannot merge, and that a draft is one", async () => {
++    const refused = "Behind the base branch.";
++    setup(AE_PROGRESS_GETTING_READY_SAMPLE, null, [look({}, { checks_passed: 8, refused })]);
++    await openSheet();
++    expect(screen.getByTestId("ae-getting-ready-row")).toHaveTextContent(`ready${refused}See`);
++    cleanup();
++    setup(AE_PROGRESS_GETTING_READY_SAMPLE, null, [look({}, { draft: true })]);
++    await openSheet();
++    expect(screen.getByTestId("ae-getting-ready-row")).toHaveTextContent("still a draftSee");
++  });
++
++  it("carries a reply begun early to the full card once it can be pressed", async () => {
++    const { client } = setup(AE_PROGRESS_GETTING_READY_SAMPLE, null, [look()]);
++    await openSheet();
++    fireEvent.click(screen.getByTestId("ae-getting-ready-see"));
++    const field = () => within(screen.getByTestId("ae-progress-sheet")).getByRole("textbox");
++    fireEvent.change(field(), { target: { value: "Bigger pills" } });
++    const list = (item: AeWaitingItem) =>
++      act(() => {
++        const body = { items: [item], counts: {}, total: 1, degraded: [] };
++        client.setQueryData(AE_WAITING_QUERY_KEY, body);
++      });
++    list(look({ getting_ready: undefined, pr: undefined }));
++    expect(await screen.findByTestId("ae-questions")).toHaveTextContent("Look at the new pills");
++    expect(field()).toHaveValue("Bigger pills");
++    // A push while it is typed keeps the card in place, still answerable.
++    list(look());
++    expect(screen.getByTestId("ae-questions")).toHaveTextContent("Look at the new pills");
++    expect(screen.queryByTestId("ae-getting-ready-row")).toBeNull();
++    expect(screen.queryByTestId("ae-q-dismiss")).toBeNull();
++    fireEvent.change(field(), { target: { value: "" } });
++    await waitFor(() => expect(screen.queryByTestId("ae-questions")).toBeNull());
++    expect(aeEarlyReplies.size).toBe(0);
++  });
++
++  it("keeps its line in reach in a chat with no plan", async () => {
++    setup(null, null, [look()]);
++    const bar = await track();
++    expect(bar).toHaveTextContent(/^1 merge getting ready$/);
++    expect(bar).toHaveAccessibleName("1 merge getting ready. Open");
++    fireEvent.click(bar);
++    expect(await screen.findByTestId("ae-getting-ready-row")).toBeInTheDocument();
++  });
++
+   /** Opens the sheet and presses twice, answered by `answer`; the list then holds `after`. */
+   async function pressed(answer: () => Response, after: AeWaitingItem) {
+     const posts: unknown[] = [];
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 0787d6ebcb1709b746582b4bb75277249d574fd1..2d13e57531b01647391625674cca06790558bb57 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -18,7 +18,7 @@ import {
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+ import { aeHandedOffTrackLabel } from "@/lib/aeFamilyHandedOff";
+-import { aeKeptCountText } from "@/lib/aeMergeForMe";
++import { aeGettingReadyCountText, aeKeptCountText } from "@/lib/aeMergeForMe";
+ import { cn } from "@/lib/utils";
+ import { AeHandedOffPill } from "./AeHandedOffPill";
+ import { AeProgressBar } from "./AeProgressMarks";
+@@ -162,7 +162,7 @@ function TrackRow({
+   paused,
+   wait,
+   handed,
+-  kept,
++  quiet,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+@@ -170,8 +170,8 @@ function TrackRow({
+   paused: number;
+   wait?: string | null;
+   handed: number;
+-  /** Presses held through GitHub's limit, named when nothing else is on the bar. */
+-  kept: number;
++  /** What is on no one (held presses, merges getting ready), named when the bar has nothing else. */
++  quiet: string | null;
+ }) {
+   const beside = paused > 0 && onYou > 0 ? 2 : paused > 0 || onYou > 0 ? 1 : 0;
+   const handedPill = <AeHandedOffPill count={handed} beside={beside} record={view !== null} />;
+@@ -180,8 +180,8 @@ function TrackRow({
+       <span className="flex h-full min-w-0 items-center gap-2 whitespace-nowrap">
+         <Pills paused={paused} onYou={onYou} />
+         {handedPill}
+-        {kept > 0 && beside === 0 && handed === 0 && (
+-          <span className="truncate text-muted-foreground">{aeKeptCountText(kept)}</span>
++        {quiet && beside === 0 && handed === 0 && (
++          <span className="truncate text-muted-foreground">{quiet}</span>
+         )}
+       </span>
+     );
+@@ -264,16 +264,32 @@ export const AeProgressTrack = forwardRef<
+     handed?: number;
+     /** The chat's presses held through GitHub's limit (`aeKeptRows`). */
+     kept?: number;
++    /** Look cards with nothing to press yet, in a chat with no plan to show their line. */
++    readyLater?: number;
+     open: boolean;
+     /** The tray's id, while it is open. */
+     controls?: string;
+     onClick: () => void;
+   }
+ >(function AeProgressTrack(
+-  { view, nowMs, onYou, paused = 0, wait = null, handed = 0, kept = 0, open, controls, onClick },
++  {
++    view,
++    nowMs,
++    onYou,
++    paused = 0,
++    wait = null,
++    handed = 0,
++    kept = 0,
++    readyLater = 0,
++    open,
++    controls,
++    onClick,
++  },
+   ref,
+ ) {
+   const bare = view === null && onYou === 0 && paused === 0;
++  const quiet =
++    kept > 0 ? aeKeptCountText(kept) : readyLater > 0 ? aeGettingReadyCountText(readyLater) : null;
+   return (
+     // type="button": this sits inside the composer's form. The container
+     // queries inside measure this button, so its row is a child.
+@@ -282,8 +298,8 @@ export const AeProgressTrack = forwardRef<
+       type="button"
+       data-testid="ae-progress-track"
+       aria-label={
+-        bare && handed === 0 && kept > 0
+-          ? `${aeKeptCountText(kept)}. ${open ? "Close" : "Open"}`
++        bare && handed === 0 && quiet
++          ? `${quiet}. ${open ? "Close" : "Open"}`
+           : aeHandedOffTrackLabel(
+               aeTrackLabel(view, undefined, nowMs, open, onYou, paused),
+               handed,
+@@ -303,7 +319,7 @@ export const AeProgressTrack = forwardRef<
+         paused={paused}
+         wait={wait}
+         handed={handed}
+-        kept={kept}
++        quiet={quiet}
+       />
+     </button>
+   );
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 127095576e3fd46cebc9bba4d2e012db37b06728..deb79b59eef9bece8891ee53bb62cbe5f617bbe8 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -179,6 +179,21 @@ export function AeQuestionCards({
+   );
+ }
+ 
++/**
++ * Replies begun on a look card opened early from its quiet line (AeGettingReadyRow), by card id:
++ * when it turns ready mid-reply, its full card carries on from these.
++ */
++export const aeEarlyReplies = new Map<string, { text: string; files: File[] }>();
++
++/** Once the full card has its own copy of a begun reply's part, that part is dropped here. */
++function dropEarly(id: string, part: "text" | "files") {
++  const early = aeEarlyReplies.get(id);
++  if (!early) return;
++  const left = part === "text" ? { ...early, text: "" } : { ...early, files: [] };
++  if (left.text || left.files.length > 0) aeEarlyReplies.set(id, left);
++  else aeEarlyReplies.delete(id);
++}
++
+ const NO_STEPS: readonly AeWaitingItem[] = [];
+ const NO_POPUPS: readonly AeDockQuestion[] = [];
+ 
+@@ -220,7 +235,9 @@ function Section({
+   const steps = allSteps.filter((step) => !items.some((item) => item.id === step.id));
+   const live = all.find((c) => c.id === selected) ?? null;
+   const stale = lastShown.current;
+-  const replyHeld = (id: string) => Boolean(drafts[id]?.trim() || attached[id]?.length);
++  const replyOf = (id: string) => drafts[id] ?? aeEarlyReplies.get(id)?.text ?? "";
++  const filesOf = (id: string) => attached[id] ?? aeEarlyReplies.get(id)?.files;
++  const replyHeld = (id: string) => Boolean(replyOf(id).trim() || filesOf(id)?.length);
+   const gone = !live && selected !== null && stale?.id === selected && replyHeld(selected);
+   const full = live ?? (gone ? stale : (all[0] ?? null));
+   const rest = all.filter((item) => item.id !== full?.id);
+@@ -264,19 +281,23 @@ function Section({
+     );
+   }
+   const count = all.length + steps.length + (gone ? 1 : 0);
+-  const setDraft = (id: string, text: string) =>
++  const setDraft = (id: string, text: string) => {
++    dropEarly(id, "text");
+     setDrafts((was) => {
+       if (text) return { ...was, [id]: text };
+       const { [id]: _dropped, ...others } = was;
+       return others;
+     });
+-  const setFiles = (id: string, files: File[]) =>
++  };
++  const setFiles = (id: string, files: File[]) => {
++    dropEarly(id, "files");
+     setAttached((was) => {
+       if (files.length > 0) return was[id] === files ? was : { ...was, [id]: files };
+       if (!(id in was)) return was;
+       const { [id]: _dropped, ...others } = was;
+       return others;
+     });
++  };
+   const dismiss = (id: string) => {
+     setDraft(id, "");
+     setFiles(id, []);
+@@ -307,9 +328,9 @@ function Section({
+         item={full}
+         gone={gone}
+         focus={focusId === full.id}
+-        reply={drafts[full.id] ?? ""}
++        reply={replyOf(full.id)}
+         onReply={(text) => setDraft(full.id, text)}
+-        attached={attached[full.id]}
++        attached={filesOf(full.id)}
+         onAttached={(files) => setFiles(full.id, files)}
+         onDismiss={() => dismiss(full.id)}
+         onJump={() => navigate(full.url)}
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index a3e7cbae8459dbb30e32d96fb46dde0f26845943..bf92662aff9acb9d75b6db4cf70481f66936edff 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -228,8 +228,8 @@ export function useAeActionDockItems(
+   // A deploy this page saw waiting is asked about through its live line, however old the merge.
+   const mergedRelease = withCards.filter(
+     (pr) =>
+-      (aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS) ||
+-        (pr.card?.state === "merged" && aeDockPrAnchor(pr.repo, pr.number) in track)),
++      aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS) ||
++      (pr.card?.state === "merged" && aeDockPrAnchor(pr.repo, pr.number) in track),
+   );
+   const deployResults = useQueries({
+     queries: mergedRelease.map(({ repo, number }) =>
+@@ -268,6 +268,13 @@ export function useAeActionDockItems(
+ 
+   const questions = useDockQuestions(sessionId);
+   const childPrompts = useDockChildPrompts(sessionId);
++  // "waiting" is a turn parked on its helpers or a background command: still the chat's move.
++  const working = useChatStore(
++    (st) =>
++      Boolean(sessionId) &&
++      st.conversationId === sessionId &&
++      (st.sessionStatus === "running" || st.sessionStatus === "waiting"),
++  );
+   const limit = useAeLimitGate(sessionId);
+   const compact = useAeCompactSuggestion(sessionId);
+   const items = aeDockArrange(
+@@ -277,7 +284,7 @@ export function useAeActionDockItems(
+       ...(limit.item ? [limit.item] : []),
+       ...(compact.item ? [compact.item] : []),
+       ...aeDockMerges(withCards),
+-      ...aeDockDrafts(withCards),
++      ...aeDockDrafts(withCards, working),
+       ...aeDockWaiting(withCards),
+       ...aeDockDeploys(withCards, deploys, track, dismissedDeploys, now),
+     ],
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index cfa66c48c942e7fa4d5b21975993aabbf738be76..4f57f9626111b32e2b693e8e54dd50cab43c5e30 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -169,6 +169,12 @@ describe("drafts", () => {
+     expect(aeDraftText(items[0]!)).toBe("draft · 5/5 checks");
+   });
+ 
++  it("leaves the strip while the chat works, but for one with conflicts to fix", () => {
++    const clash = { ...draft, mergeable: { state: "conflicted", detail: "" } } as const;
++    const items = aeDockDrafts([pr(2, draft), pr(3, clash)], true);
++    expect(items.map((item) => item.number)).toEqual([3]);
++  });
++
+   it("ranks after merges and before deploys, with its own badge", () => {
+     const drafts = aeDockDrafts([pr(182, draft), pr(183, draft)]);
+     const arranged = aeDockArrange([...sample(), ...drafts], new Set());
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 27f3f536bde960dba3141164b9f7f53dd2ec5f78..2489167bf7ab4b2d38d927cbd7db71e46c672c2a 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -7,7 +7,7 @@ import { aeCompactTokens } from "@/lib/aeCompactSuggestion";
+ import { type AeAccountChoice, type AeLimitGate, aeLimitGateShort } from "@/lib/aeLimitGate";
+ import type { AePrDeploy } from "@/lib/aePrDeploy";
+ import { type AePrReceipt, aePrReceipt } from "@/lib/aePrReceipt";
+-import { type AePrCard, aeCiText, aeReadyToMerge, parseAePrUrl } from "@/lib/aePrs";
++import { type AePrCard, aeCiText, aePrConflicts, aeReadyToMerge, parseAePrUrl } from "@/lib/aePrs";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+ 
+ export type AeDockKind =
+@@ -255,11 +255,16 @@ export function aeDockMerges(prs: readonly AeDockPr[]): AeDockMerge[] {
+   return items;
+ }
+ 
+-/** The tracked open draft pull requests, lowest number first. */
+-export function aeDockDrafts(prs: readonly AeDockPr[]): AeDockDraft[] {
++/**
++ * The tracked open draft pull requests, lowest number first. While the chat works (`working`),
++ * marking one ready is its own next step, so a draft is not listed; one with conflicts is, for
++ * its Fix conflicts.
++ */
++export function aeDockDrafts(prs: readonly AeDockPr[], working = false): AeDockDraft[] {
+   const items: AeDockDraft[] = [];
+   prs.forEach((pr, order) => {
+     if (pr.card?.state !== "open" || !pr.card.draft) return;
++    if (working && !aePrConflicts(pr.card)) return;
+     const anchor = aeDockPrAnchor(pr.repo, pr.number);
+     items.push({ kind: "draft", key: `draft:${anchor}`, anchor, order, ...pr, card: pr.card });
+   });
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index a57442303dc0813d2c810c8c07e409c9e9e986d0..bde549580a8dfe722281eb8e1606df6656138c6e 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -49,6 +49,8 @@ export interface AeMergePr {
+   /** Why the last held press ended without a yes, else null. */
+   keptEnded: AeKeptEnded | null;
+   lookApproved: boolean | null;
++  /** Why GitHub would refuse a merge now (behind its base, conflicts), on a look card's facts. */
++  refused: string | null;
+ }
+ 
+ export type AeKeptEnded = "changed" | "unconfirmed";
+@@ -79,6 +81,9 @@ const AE_GITHUB_UNAVAILABLE = "github_unavailable";
+ /** The quiet line of a merge that is not ready (2026-12-22): its press, or why there is none. */
+ export const AE_MERGE_WHEN_GREEN_LABEL = "Merge when green";
+ export const AE_MERGE_STILL_DRAFT = "still a draft";
++/** A quiet look card's link, by whether the card draws pictures. */
++export const aeLookEarlyLabel = (open: boolean, pictures: boolean) =>
++  open ? "Close" : pictures ? "See the pictures" : "See the card";
+ /** Why a press held through GitHub's limit came back to the owner without a yes. */
+ export const AE_KEPT_ENDED_TEXT: Record<AeKeptEnded, string> = {
+   changed: "The pull request changed while GitHub was over its limit, so your press was cancelled.",
+@@ -143,6 +148,7 @@ export function aeMergePr(raw: unknown): AeMergePr | null {
+     kept: keptOf(body.kept),
+     keptEnded: aeKeptEnded(body.kept_ended),
+     lookApproved: flag(body.look_approved),
++    refused: typeof body.refused === "string" && body.refused ? body.refused : null,
+   };
+ }
+ 
+@@ -282,12 +288,20 @@ export function aeMergingText(
+   return { title: `#${pr.number} merges on its own`, detail: parts.join(" · ") };
+ }
+ 
+-/** The quiet line's words: "acme/site#3325" cut to "site#3325", and "checks 6 of 8, review recorded". */
++/**
++ * The quiet line's words: "acme/site#3325" cut to "site#3325", and "checks 6 of 8, review
++ * recorded", or once every check passed, why GitHub still would not merge it.
++ */
+ export function aeGettingReadyText(pr: AeMergePr): { name: string; detail: string } {
+-  const { checks, review } = aeMergeFacts(pr);
+-  return { name: `${pr.repo.split("/")[1]}#${pr.number}`, detail: `${checks}, ${review}` };
++  const { checks, checksTone, review } = aeMergeFacts(pr);
++  const why = checksTone === "pass" ? pr.refused : null;
++  return { name: `${pr.repo.split("/")[1]}#${pr.number}`, detail: why ?? `${checks}, ${review}` };
+ }
+ 
++/** The dock's bar in a chat with no plan: "1 merge getting ready". */
++export const aeGettingReadyCountText = (merges: number) =>
++  `${merges} ${merges === 1 ? "merge" : "merges"} getting ready`;
++
+ /** The machine finish's right side while merges wait only on checks: "when 4 checks pass". */
+ export function aeMergingWhen(
+   prs: readonly (Pick<AeMergePr, "checksTotal"> & Partial<Pick<AeMergePr, "kept">>)[],
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 868c3d65224d70fc8107aebfeafa8f9eb9195c41..7585541ba44371832e3d9158cdbebc94012a6160 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -346,6 +346,16 @@ describe("a merge that is not ready yet (2026-12-22)", () => {
+     expect(aeCountsBySession({ items: [quiet, other, plain] })).toEqual({ s1: 1 });
+   });
+ 
++  it("takes a look card with nothing to press off the questions, first on its line", () => {
++    const look = item({ id: "c1", kind: "look", pr, getting_ready: true });
++    expect(aeChatQuestions([look], "s1")).toEqual([]);
++    // A reply being typed for it keeps it.
++    expect(aeChatQuestions([look], "s1", undefined, "c1").map((q) => q.id)).toEqual(["c1"]);
++    expect(aeInboxItems([look], null, "s1")).toEqual([]);
++    expect(aeCountsBySession({ items: [look] })).toEqual({});
++    expect(aeGettingReadyRows([quiet, look], "s1").map((r) => r.item.id)).toEqual(["c1"]);
++  });
++
+   it("is a quiet line in its own chat only, and not once the yes is in", () => {
+     expect(aeGettingReadyRows([quiet, other, plain], "s1").map((r) => r.item.id)).toEqual([
+       "prstep:s1:m",
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 5ff03da044e9003eb8a43f70697aabf9e8b0bf26..1a4ab98decee62d5b22af0f0182cee0f2199c9bf 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -109,8 +109,9 @@ export interface AeWaitingItem {
+    */
+   merging?: boolean;
+   /**
+-   * A merge wait whose checks have not all passed (or a draft), 2026-12-22: listed for the
+-   * timeline's quiet line, never counted or on the owner until it is ready or stalls.
++   * A merge wait whose checks have not all passed (or a draft), 2026-12-22, or a look card with
++   * nothing the owner can press yet, which carries `pr` too: listed for the timeline's quiet
++   * line, never counted or on the owner until it is ready or stalls.
+    */
+   getting_ready?: boolean;
+   /** A look card whose yes is in, but nothing has run for a while: the gate stopped. */
+@@ -305,13 +306,15 @@ export function aeWaitingForStep(
+ 
+ /**
+  * One chat's open question cards and its family chats' (`decide`, `task`, `look`, `vote`,
+- * `run`; never a step, a merge, a stopped chat or a look card whose merge is under way), newest
+- * first: the newest is the card shown in full.
++ * `run`; never a step, a merge, a stopped chat, or a look card whose merge is under way or that
++ * has nothing to press yet), newest first: the newest is the card shown in full. `typingId`, the
++ * card a reply is being typed for, stays when it stops being pressable (a push while typing).
+  */
+ export function aeChatQuestions(
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
+   family?: ReadonlySet<string>,
++  typingId?: string | null,
+ ): AeWaitingItem[] {
+   if (!items || !sessionId) return [];
+   return items
+@@ -319,6 +322,7 @@ export function aeChatQuestions(
+       (item) =>
+         aeWaitingIsOwn(item, sessionId, family) &&
+         !item.merging &&
++        (!item.getting_ready || item.id === typingId) &&
+         CARD_KINDS.has(item.kind) &&
+         aeWaitingIsCard(item),
+     )
+@@ -736,6 +740,7 @@ export async function aeWaitingCardFor(
+       aeWaitingOrder(list.items).find(
+         (item) =>
+           (aeWaitingIsCard(item) || item.kind === "secret") &&
++          aeWaitsOnOwner(item) &&
+           item.session_id === sessionId &&
+           item.asked_at * 1000 >= sinceMs,
+       ) ?? null
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index baa50bf6d5cc9ee445e9190147254d6bec21b0a2..fd7c3b57aff5a738fc90b7ceab2d051336e1e521 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -110,15 +110,19 @@ export function aeMergingRows(
+   return aeMergeRows(items, (item) => item.merging === true && item.session_id === sessionId);
+ }
+ 
+-/** This chat's merges whose checks have not all passed: the timeline's quiet lines. */
++/**
++ * This chat's merges that are not ready: the timeline's quiet lines. A look card goes before a
++ * merge step on the same pull request, since its line can show the pictures.
++ */
+ export function aeGettingReadyRows(
+   items: readonly AeWaitingItem[] | undefined,
+   sessionId: string | null | undefined,
+ ): AeMergingRow[] {
+-  return aeMergeRows(
+-    items,
++  const quiet = (items ?? []).filter(
+     (item) => item.getting_ready === true && !item.merging && item.session_id === sessionId,
+   );
++  const looks = quiet.filter((item) => item.kind === "look");
++  return aeMergeRows([...looks, ...quiet.filter((item) => item.kind !== "look")], () => true);
+ }
+ 
+ /**

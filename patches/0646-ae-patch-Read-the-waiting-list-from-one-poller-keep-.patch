@@ -1,0 +1,1092 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:35:18 -0800
+Subject: [PATCH] [ae-patch] Read the waiting list from one poller, keep a
+ running chat's spinner, and clear a card's mark promptly
+
+Only the sidebar's session list polls the waiting list; every other reader (rows, project
+folders, the hover card, canvas cards, the rail's child chats) follows the cache and never
+reads it itself. A running chat with an open question card keeps its spinner and is marked
+only once it stops; a pending pop-up still outranks running. A change to a chat with an
+open card rereads the list at once, then at most once per 5 s. The hover card, canvas cards
+and the rail's child chats read the same counts, and the Inbox empty state says what it
+lists. The composer test that could not see the strip is removed.
+---
+ web/src/canvas/SessionCard.test.tsx           |  37 +++-
+ web/src/canvas/SessionCard.tsx                |   5 +-
+ .../components/AeSessionHoverStatus.test.tsx  |  49 +++++-
+ web/src/components/AeSessionHoverStatus.tsx   |  21 ++-
+ .../components/aeRail/AeRailChildChats.tsx    |   6 +-
+ .../SessionUpdatesProvider.aeCards.test.tsx   | 163 ++++++++++++++++++
+ web/src/hooks/SessionUpdatesProvider.tsx      |   4 +
+ web/src/hooks/useSessionState.test.ts         |  15 ++
+ web/src/hooks/useSessionState.ts              |   5 +-
+ web/src/lib/aeAwaiting.ts                     |   5 +
+ web/src/lib/aeFamilyTree.test.ts              |   7 +
+ web/src/lib/aeFamilyTree.ts                   |   5 +-
+ web/src/lib/aeRailChildChats.test.ts          |  14 ++
+ web/src/lib/aeRailChildChats.ts               |   7 +-
+ web/src/lib/aeWaitingCards.ts                 |  65 ++++++-
+ web/src/lib/aeWaitingPoll.test.tsx            | 112 ++++++++++++
+ web/src/pages/ChatPage.composer.test.tsx      |  24 ---
+ web/src/pages/InboxPage.test.tsx              |  16 +-
+ web/src/pages/InboxPage.tsx                   |   7 +-
+ web/src/shell/Sidebar.tsx                     |   3 +-
+ web/src/shell/sidebarNav.test.ts              |   3 +
+ web/src/shell/sidebarNav.ts                   |   6 +-
+ 22 files changed, 511 insertions(+), 68 deletions(-)
+ create mode 100644 web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+ create mode 100644 web/src/lib/aeWaitingPoll.test.tsx
+
+diff --git a/web/src/canvas/SessionCard.test.tsx b/web/src/canvas/SessionCard.test.tsx
+index 952146407cb04e3e12f67565d1bdd428b8524f3e..161f6b5270016ab44453ac1ef7558bd825e74869 100644
+--- a/web/src/canvas/SessionCard.test.tsx
++++ b/web/src/canvas/SessionCard.test.tsx
+@@ -1,10 +1,12 @@
+-import { fireEvent, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import type { NodeProps } from "@xyflow/react";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { resetReadStateForTests, seedReadState } from "@/hooks/useUnseenConversations";
+ import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingCards";
+ import { SessionCard, type SessionCardData, type SessionCardNode } from "./SessionCard";
+ 
+ const FORGE_DISPLAY = {
+@@ -33,18 +35,28 @@ function renderCard(
+   data: Partial<SessionCardData> & { conversation: Conversation },
+   selected = false,
+   onParentClick?: () => void,
++  openCards = 0,
+ ) {
++  const client = new QueryClient();
++  const items = Array.from({ length: openCards }, (_, i) => ({
++    id: `card_${i}`,
++    kind: "decide",
++    session_id: data.conversation.id,
++  }));
++  client.setQueryData(AE_WAITING_QUERY_KEY, { items, counts: {}, total: openCards, degraded: [] });
+   const props = {
+     id: data.conversation.id,
+     data: { pullRequest: null, onOpen: vi.fn(), ...data },
+     selected,
+   } as unknown as NodeProps<SessionCardNode>;
+   render(
+-    <TooltipProvider>
+-      <div onClick={onParentClick}>
+-        <SessionCard {...props} />
+-      </div>
+-    </TooltipProvider>,
++    <QueryClientProvider client={client}>
++      <TooltipProvider>
++        <div onClick={onParentClick}>
++          <SessionCard {...props} />
++        </div>
++      </TooltipProvider>
++    </QueryClientProvider>,
+   );
+   return { card: screen.getByTestId("session-card"), onOpen: props.data.onOpen };
+ }
+@@ -65,6 +77,19 @@ describe("SessionCard", () => {
+     expect(card).toHaveAccessibleName("Fix authentication. Running. /workspace/project");
+   });
+ 
++  it("marks a stopped chat with an open question card, never a running one", () => {
++    const stopped = renderCard(
++      { conversation: conversation({ status: "idle" }) },
++      false,
++      undefined,
++      1,
++    ).card;
++    expect(stopped).toHaveAttribute("data-state", "awaiting");
++    cleanup();
++    const running = renderCard({ conversation: conversation() }, false, undefined, 1).card;
++    expect(running).toHaveAttribute("data-state", "running");
++  });
++
+   it("outranks everything with a pending approval", () => {
+     const { card } = renderCard({
+       conversation: conversation({ status: "idle", pending_elicitations_count: 2 }),
+diff --git a/web/src/canvas/SessionCard.tsx b/web/src/canvas/SessionCard.tsx
+index 927c599d7e91a56ccfbb4c2490ed72bbbe6a0597..8cb1f11cd473734f33e477ed1457a2711d230a9d 100644
+--- a/web/src/canvas/SessionCard.tsx
++++ b/web/src/canvas/SessionCard.tsx
+@@ -11,6 +11,7 @@ import { getSessionState, type SessionState } from "@/hooks/useSessionState";
+ import { useConversationReadState } from "@/hooks/useUnseenConversations";
+ import { gitProviderCopy } from "@/lib/gitProviders";
+ import { useOptimisticTitle } from "@/lib/optimisticTitles";
++import { useAeOpenCards } from "@/lib/aeWaitingCards";
+ import { cn } from "@/lib/utils";
+ import { conversationDisplayLabel } from "@/shell/sidebarNav";
+ import type { CanvasPullRequest } from "./pullRequests";
+@@ -45,8 +46,10 @@ function SessionCardComponent({ data, selected }: NodeProps<SessionCardNode>) {
+     conversation.updated_at,
+     conversation.status,
+   );
++  const openCards = useAeOpenCards(conversation.id);
+   const state: SessionState | null =
+-    getSessionState(conversation) ?? (readState.unseen ? { kind: "unseen" } : null);
++    getSessionState(conversation, null, openCards) ??
++    (readState.unseen ? { kind: "unseen" } : null);
+   const title = conversation.title || optimisticTitle || conversationDisplayLabel(conversation);
+   const titleProvisional = !conversation.title && optimisticTitle !== undefined;
+   const label = stateLabel(state, conversation.status);
+diff --git a/web/src/components/AeSessionHoverStatus.test.tsx b/web/src/components/AeSessionHoverStatus.test.tsx
+index 535035d6599abba56db549337dbb59d7485065d3..aaaba4345f0800272440fe698f7709cb6745c4eb 100644
+--- a/web/src/components/AeSessionHoverStatus.test.tsx
++++ b/web/src/components/AeSessionHoverStatus.test.tsx
+@@ -13,12 +13,25 @@ vi.mock("@/hooks/useAeRoles", async (importOriginal) => ({
+ import { authenticatedFetch } from "@/lib/identity";
+ import { aeFamilies } from "@/lib/aeFamily";
+ import { AeFamilyContext } from "@/lib/aeFamilyView";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingCards";
+ import { AeSessionHoverStatus } from "./AeSessionHoverStatus";
+ 
++// Open question cards by chat id, seeded into each render's waiting list.
++let openCardsSeed: Record<string, number> = {};
++
+ function QueryWrapper({ children }: { children: ReactNode }) {
+-  const [client] = useState(
+-    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+-  );
++  const [client] = useState(() => {
++    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    const items = Object.entries(openCardsSeed).flatMap(([sid, n]) =>
++      Array.from({ length: n }, (_, i) => ({
++        id: `card_${sid}_${i}`,
++        kind: "decide",
++        session_id: sid,
++      })),
++    );
++    qc.setQueryData(AE_WAITING_QUERY_KEY, { items, counts: {}, total: items.length, degraded: [] });
++    return qc;
++  });
+   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+ }
+ const render = (ui: ReactElement) => rtlRender(ui, { wrapper: QueryWrapper });
+@@ -45,6 +58,7 @@ function route(items: Record<string, unknown[]>, children: Record<string, unknow
+ const NOW = Date.now();
+ 
+ beforeEach(() => {
++  openCardsSeed = {};
+   vi.mocked(authenticatedFetch).mockReset();
+   // These cases cover cost mode; tokens is the default.
+   window.localStorage.setItem("omnigent:ae-spend-display", "cost");
+@@ -68,6 +82,20 @@ describe("AeSessionHoverStatus", () => {
+     await waitFor(() => expect(status).toHaveTextContent("Asks: Force the deploy now?"));
+   });
+ 
++  it("names a stopped chat's open question card, not a permission request", () => {
++    render(
++      <AeSessionHoverStatus
++        sessionId="conv_a"
++        state={{ kind: "awaiting", count: 0, cards: 2 }}
++        updatedAt={NOW}
++      />,
++    );
++    const status = screen.getByTestId("ae-hover-status");
++    expect(status).toHaveTextContent("Waiting on you");
++    expect(status).toHaveTextContent("Asks: 2 question cards");
++    expect(status).not.toHaveTextContent("permission request");
++  });
++
+   it("names the step a permission request holds when no question is open", async () => {
+     route({ conv_a: [call("Bash", { description: "Deploy" })] });
+     render(
+@@ -439,6 +467,21 @@ describe("AeSessionHoverStatus", () => {
+       expect(screen.getByTestId("ae-hover-family-more").textContent).toBe("+1 more");
+     });
+ 
++    it("says a stopped session with an open question card waits on you, a running one works", () => {
++      answerUsage();
++      openCardsSeed = { a: 1, b: 1 };
++      hover(
++        [row("lead", {}, "PR3 lead"), kid("a"), kid("b", { status: "running" }), kid("d")],
++        "lead",
++      );
++      const items = within(screen.getByTestId("ae-hover-family-open")).getAllByRole("listitem");
++      expect(items.map((li) => li.getAttribute("data-state"))).toEqual([
++        "waiting",
++        "working",
++        "idle",
++      ]);
++    });
++
+     it("shows tokens and cost as two rows when Spend shows Both", async () => {
+       window.localStorage.setItem("omnigent:ae-spend-display", "both");
+       answerUsage();
+diff --git a/web/src/components/AeSessionHoverStatus.tsx b/web/src/components/AeSessionHoverStatus.tsx
+index 24e8b05cea33b8067f4e48b65cef1e7e8a1aa5a1..54a911319066db9a71e731b6058f694579f7b647 100644
+--- a/web/src/components/AeSessionHoverStatus.tsx
++++ b/web/src/components/AeSessionHoverStatus.tsx
+@@ -21,6 +21,8 @@ import { AeFamilyContext } from "@/lib/aeFamilyView";
+ import { fetchAeSessionPeek } from "@/lib/aeSessionPeek";
+ import { aeDuration, aeScheduledTooltip, aeWaitingLabel } from "@/lib/aeSessionActivity";
+ import { cn } from "@/lib/utils";
++import { aeCardsShown } from "@/lib/aeAwaiting";
++import { useAeOpenCardCounts } from "@/lib/aeWaitingCards";
+ import { agentModelLabel, isChildFinished } from "@/shell/aeAgentsPaneModel";
+ import { childPrimaryLabel } from "@/shell/subagentLabel";
+ import { AE_RAIL_TONE_TEXT } from "./aeRail/aeRailUi";
+@@ -200,10 +202,11 @@ const MAX_NAMED = 4;
+ 
+ type MemberState = "waiting" | "working" | "idle";
+ 
+-function memberState(c: Conversation): MemberState {
++function memberState(c: Conversation, cards = 0): MemberState {
+   if ((c.pending_elicitations_count ?? 0) > 0) return "waiting";
+   if (c.turn_active === true || c.status === "running") return "working";
+-  return "idle";
++  // An open question card waits on you once the chat stops, as its sidebar row says.
++  return aeCardsShown(c.status, cards) > 0 ? "waiting" : "idle";
+ }
+ 
+ const STATE_TEXT: Record<MemberState, string> = {
+@@ -237,6 +240,8 @@ function FamilyBlockBody({
+   updatedAt: number;
+ }) {
+   const { tree } = useContext(AeFamilyContext);
++  const openCards = useAeOpenCardCounts();
++  const stateOf = (m: Conversation) => memberState(m, openCards.get(m.id));
+   const roles = useAeRoles();
+   const mode = useAeSpendDisplay();
+   // The total is every covered session's use, each read once.
+@@ -259,8 +264,7 @@ function FamilyBlockBody({
+   const presetId = isLead ? labels?.["ae.preset"] : undefined;
+   const preset = roles.data?.presets.find((p) => p.id === presetId)?.title ?? null;
+   const named = [...openOthers].sort(
+-    (a, b) =>
+-      STATE_RANK[memberState(a)] - STATE_RANK[memberState(b)] || b.updated_at - a.updated_at,
++    (a, b) => STATE_RANK[stateOf(a)] - STATE_RANK[stateOf(b)] || b.updated_at - a.updated_at,
+   );
+   const shown = named.slice(0, MAX_NAMED);
+   return (
+@@ -298,7 +302,7 @@ function FamilyBlockBody({
+       {shown.length > 0 && (
+         <ul className="mt-1 flex flex-col gap-1" data-testid="ae-hover-family-open">
+           {shown.map((m) => {
+-            const state = memberState(m);
++            const state = stateOf(m);
+             const role = aeAgentRole({ labels: m.labels });
+             const badge = role ? AE_FAMILY_BADGES[role] : undefined;
+             const raised = aeRaiseDetail(m.labels, null) !== null;
+@@ -513,7 +517,12 @@ export function AeSessionHoverStatus({
+     body = (
+       <>
+         <Head icon="dot" label="Waiting on you" tone="warning" />
+-        {peek?.question ? (
++        {state.count === 0 && state.cards ? (
++          <Line
++            lead="Asks:"
++            text={state.cards === 1 ? "a question card" : `${state.cards} question cards`}
++          />
++        ) : peek?.question ? (
+           <Line lead="Asks:" text={peek.question} />
+         ) : peek?.step && peek.stepRunning ? (
+           <Line lead="Approve:" text={peek.step} code />
+diff --git a/web/src/components/aeRail/AeRailChildChats.tsx b/web/src/components/aeRail/AeRailChildChats.tsx
+index 68bdc16bcb50cc58a8bf2b6ed480c74995bdc472..980082d2594652720376a4abd44b0cc088f1bbc7 100644
+--- a/web/src/components/aeRail/AeRailChildChats.tsx
++++ b/web/src/components/aeRail/AeRailChildChats.tsx
+@@ -14,6 +14,7 @@ import {
+ import { aeAgentRole } from "@/lib/aeAgentRole";
+ import { AE_CLOSED_CAPPED_NOTE, aeGroupArchived } from "@/lib/aeFamilyClosed";
+ import { aeFamilyPrompts } from "@/lib/aeFamilyPrompts";
++import { useAeOpenCardCounts } from "@/lib/aeWaitingCards";
+ import { AE_FAMILY_BADGES } from "@/lib/aeFamilyBadge";
+ import { aeRevealDock } from "@/lib/aeDockReveal";
+ import {
+@@ -120,6 +121,7 @@ export function useAeRailChildChats(sessionId: string, active: boolean): AeChild
+   const archived = useArchivedRead(active);
+   const archivedData = archived.data;
+   const archivedFailed = archived.isError && !archivedData;
++  const openCards = useAeOpenCardCounts();
+   const model = useMemo(() => {
+     if (!data) return EMPTY_MODEL;
+     const rows = new Map<string, Conversation>();
+@@ -129,14 +131,14 @@ export function useAeRailChildChats(sessionId: string, active: boolean): AeChild
+     for (const row of mine.get(sessionId) ?? []) {
+       if (!rows.has(row.id)) rows.set(row.id, { ...row, archived: true });
+     }
+-    const built = buildAeChildChats([...rows.values()], sessionId);
++    const built = buildAeChildChats([...rows.values()], sessionId, openCards);
+     const archivedNote: AeChildChatsModel["archivedNote"] = archivedFailed
+       ? "failed"
+       : archivedData?.capped
+         ? "capped"
+         : null;
+     return archivedNote ? { ...built, archivedNote } : built;
+-  }, [data, archivedData, archivedFailed, sessionId]);
++  }, [data, archivedData, archivedFailed, sessionId, openCards]);
+   // A child that leaves the open list was archived (or deleted): read the archived list
+   // again so it lands in the fold instead of vanishing.
+   const liveIds = useMemo(
+diff --git a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..024093bff29231ed48c6c4c07c4c4fde00498dd9
+--- /dev/null
++++ b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+@@ -0,0 +1,163 @@
++import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
++import type * as IdentityModule from "@/lib/identity";
++import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
++
++const subscribe = vi.fn((_fn: () => void) => () => {});
++vi.mock("@/lib/sessionUpdatesSocket", () => ({
++  sessionUpdatesSocket: {
++    start: vi.fn(),
++    stop: vi.fn(),
++    setWatched: vi.fn(),
++    subscribe: (fn: () => void) => subscribe(fn),
++  },
++}));
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<typeof IdentityModule>()),
++  authenticatedFetch: fetchMock,
++}));
++
++import { AE_WAITING_QUERY_KEY, useAeOpenCardCounts, useAeOpenCards } from "@/lib/aeWaitingCards";
++import { SessionUpdatesProvider } from "./SessionUpdatesProvider";
++
++const card = {
++  id: "card_1",
++  kind: "decide",
++  text: "Ship it?",
++  choices: [],
++  pictures: [],
++  session_id: "conv_a",
++  session_title: "A",
++  asked_at: 1,
++  url: "/c/conv_a",
++};
++const listOf = (items: unknown[]) => ({ items, counts: {}, total: items.length, degraded: [] });
++
++function conv(id: string): Conversation {
++  return {
++    id,
++    object: "conversation",
++    title: null,
++    created_at: 0,
++    updated_at: 0,
++    labels: {},
++    permission_level: 100,
++  };
++}
++
++function seed(client: QueryClient) {
++  const page: ConversationsPage = {
++    data: [conv("conv_a"), conv("conv_b")],
++    first_id: "conv_a",
++    last_id: "conv_b",
++    has_more: false,
++  };
++  client.setQueryData(["conversations", "", false], {
++    pages: [page],
++    pageParams: [undefined],
++  } satisfies ConversationsInfiniteData);
++  client.setQueryData(AE_WAITING_QUERY_KEY, listOf([card]));
++}
++
++// The sidebar's poller plus one row's mark, as the app mounts them.
++function Mark() {
++  useAeOpenCardCounts({ poll: true });
++  return <span data-testid="mark">{useAeOpenCards("conv_a")}</span>;
++}
++
++function frameHandler(): (frame: unknown) => void {
++  const call = subscribe.mock.calls.at(-1);
++  if (!call) throw new Error("provider never subscribed to the socket");
++  return call[0] as unknown as (frame: unknown) => void;
++}
++
++const changed = (id: string) => ({ type: "changed", items: [{ ...conv(id), status: "running" }] });
++const waitingReads = () =>
++  fetchMock.mock.calls.filter(([url]) => String(url).includes("/v1/ae/cards/waiting")).length;
++
++beforeEach(() => {
++  subscribe.mockClear();
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async () => ({
++    ok: true,
++    status: 200,
++    json: async () => listOf([]),
++  }));
++});
++
++afterEach(() => cleanup());
++
++describe("SessionUpdatesProvider and open question cards", () => {
++  it("rereads the waiting list once when a marked chat changes, and the mark clears", async () => {
++    const client = new QueryClient();
++    seed(client);
++    render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <SessionUpdatesProvider>
++            <Mark />
++          </SessionUpdatesProvider>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    expect(screen.getByTestId("mark").textContent).toBe("1");
++    const handler = frameHandler();
++    // A chat with no card changing reads nothing.
++    act(() => handler(changed("conv_b")));
++    expect(waitingReads()).toBe(0);
++    // A burst of updates for the marked chat reads the list once.
++    act(() => {
++      handler(changed("conv_a"));
++      handler(changed("conv_a"));
++      handler(changed("conv_a"));
++    });
++    await waitFor(() => expect(screen.getByTestId("mark").textContent).toBe("0"));
++    // The burst's held changes are not read again once the first read cleared the chat.
++    await act(async () => {
++      await new Promise((r) => {
++        setTimeout(r, 5_100);
++      });
++    });
++    expect(waitingReads()).toBe(1);
++  }, 10_000);
++
++  it("reads a marked chat's changes at most once per 5 s while its card stays open", async () => {
++    vi.useFakeTimers();
++    try {
++      fetchMock.mockImplementation(async () => ({
++        ok: true,
++        status: 200,
++        json: async () => listOf([card]),
++      }));
++      const client = new QueryClient();
++      seed(client);
++      render(
++        <QueryClientProvider client={client}>
++          <MemoryRouter>
++            <SessionUpdatesProvider>
++              <Mark />
++            </SessionUpdatesProvider>
++          </MemoryRouter>
++        </QueryClientProvider>,
++      );
++      const handler = frameHandler();
++      for (let i = 0; i < 10; i += 1) {
++        act(() => handler(changed("conv_a")));
++        // eslint-disable-next-line no-await-in-loop -- each second of the stream runs in order
++        await act(async () => {
++          await vi.advanceTimersByTimeAsync(1_000);
++        });
++      }
++      // 10 s of streaming: the first change, then one read per 5 s gap.
++      expect(waitingReads()).toBe(3);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++});
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index db60edad3217d499abb62b547e7f1e0ea124ad66..7cc534c1b26ec89ef307b867e768d3cb0917f857 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -41,6 +41,7 @@ import {
+ import { isModalHostResolved, resolveModalHost } from "@/lib/sessionHost";
+ import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+ import { isTempConvId } from "@/lib/tempConversationId";
++import { aeWaitingRefresher } from "@/lib/aeWaitingCards";
+ 
+ // Coalesce bursts of structural changes / watch-set recomputes into one
+ // action. 250 ms is short enough to feel live, long enough to batch the
+@@ -361,6 +362,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+     // Replay changes after all saves, including their settlement refetches, finish.
+     const unsubscribeMutations = queryClient.getMutationCache().subscribe(refreshProjects);
+ 
++    const aeCards = aeWaitingRefresher(queryClient);
+     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame: SessionUpdatesFrame) => {
+       switch (frame.type) {
+         case "heartbeat":
+@@ -396,6 +398,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+         case "snapshot":
+         case "changed": {
+           syncCommentsFingerprints(frame.items);
++          if (frame.type === "changed") aeCards.changed(frame.items.map((item) => item.id));
+           if (frame.type === "snapshot") {
+             // A snapshot restates the full watch-set, so fingerprints for
+             // sessions outside it are de-watched leftovers — prune them to
+@@ -471,6 +474,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+ 
+     return () => {
+       unsubscribeFrames();
++      aeCards.dispose();
+       unsubscribeMutations();
+       unsubscribeCache();
+       if (invalidateTimer !== null) clearTimeout(invalidateTimer);
+diff --git a/web/src/hooks/useSessionState.test.ts b/web/src/hooks/useSessionState.test.ts
+index 1079de200c9b6fd098cd7c0979e0389daa2906c5..0e08cad8e01151ac92e3908f64f8465dbf106206 100644
+--- a/web/src/hooks/useSessionState.test.ts
++++ b/web/src/hooks/useSessionState.test.ts
+@@ -89,4 +89,19 @@ describe("getSessionState — priority composition", () => {
+     // Older sessions whose server payload predates the `status` field.
+     expect(getSessionState(conv({}))).toBeNull();
+   });
++
++  it("keeps a running chat's spinner with an open question card, and asks once it stops", () => {
++    expect(getSessionState(conv({ status: "running" }), null, 1)).toEqual({ kind: "running" });
++    expect(getSessionState(conv({ status: "idle" }), null, 2)).toEqual({
++      kind: "awaiting",
++      count: 0,
++      cards: 2,
++    });
++  });
++
++  it("lets a pending pop-up outrank running, naming the cards too", () => {
++    expect(
++      getSessionState(conv({ status: "running", pending_elicitations_count: 1 }), null, 1),
++    ).toEqual({ kind: "awaiting", count: 1, cards: 1 });
++  });
+ });
+diff --git a/web/src/hooks/useSessionState.ts b/web/src/hooks/useSessionState.ts
+index 36a53561f2030c5ea15f23160aa0fe111b4e29f6..bc94307e8089f34f4d2068987c3f826cf1d339f3 100644
+--- a/web/src/hooks/useSessionState.ts
++++ b/web/src/hooks/useSessionState.ts
+@@ -12,7 +12,7 @@
+ import type { Conversation } from "@/hooks/useConversations";
+ import type { LatestSessionError } from "@/lib/sessionError";
+ import type { AeSessionState } from "@/lib/aeSessionActivity";
+-import { aeAwaitingState } from "@/lib/aeAwaiting";
++import { aeAwaitingState, aeCardsShown } from "@/lib/aeAwaiting";
+ 
+ export type SessionState =
+   // `count` pop-ups; `cards` open question cards (omnigent-ae), one marker for both.
+@@ -34,7 +34,8 @@ export function getSessionState(
+   openCards = 0,
+ ): SessionState | null {
+   const pending = conversation?.pending_elicitations_count ?? 0;
+-  if (pending > 0 || openCards > 0) return aeAwaitingState(pending, openCards);
++  if (pending > 0) return aeAwaitingState(pending, openCards);
++  if (aeCardsShown(conversation?.status, openCards) > 0) return aeAwaitingState(0, openCards);
+   if (conversation?.status === "running") return { kind: "running" };
+   if (latestError === "disconnected") return { kind: "disconnected" };
+   if (latestError === "recovered_disconnect") return null;
+diff --git a/web/src/lib/aeAwaiting.ts b/web/src/lib/aeAwaiting.ts
+index 6380546dca911c73fd14779f7df1c43a209c9925..f25338506e69e87e970cb3a67f650f504385981f 100644
+--- a/web/src/lib/aeAwaiting.ts
++++ b/web/src/lib/aeAwaiting.ts
+@@ -9,6 +9,11 @@ export function aeAwaitingState(
+   return cards > 0 ? { kind: "awaiting", count, cards } : { kind: "awaiting", count };
+ }
+ 
++/** A running chat keeps its spinner: its open cards mark it only once it stops. */
++export function aeCardsShown(status: string | null | undefined, cards = 0): number {
++  return status === "running" ? 0 : cards;
++}
++
+ const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+ 
+ /** The marker's tooltip: "1 approval prompt waiting", "2 questions waiting", or both. */
+diff --git a/web/src/lib/aeFamilyTree.test.ts b/web/src/lib/aeFamilyTree.test.ts
+index 7572c1458c6c68bbd3461348b4bb8c6bf8985b31..fe15836c0e73abf50627e645bb24501552b7f4bd 100644
+--- a/web/src/lib/aeFamilyTree.test.ts
++++ b/web/src/lib/aeFamilyTree.test.ts
+@@ -128,6 +128,13 @@ describe("aeFamilyTree", () => {
+     );
+   });
+ 
++  it("does not raise a folded lead's dot for a card in a session that is still running", () => {
++    const ordered = [row("lead"), row("asks", orch("lead"), { status: "running" })];
++    const openCards = new Map([["asks", 1]]);
++    const lead = build(ordered, { folded: ["lead"], openCards }).tree.leads.get("lead")!;
++    expect(lead.needsResponse).toBe(false);
++  });
++
+   it("stands in for a lead that is not listed, as its own entry before its sessions", () => {
+     const archived = row("gone", {}, { archived: true, title: "Old lead" });
+     const ordered = [row("only", orch("gone")), row("rest")];
+diff --git a/web/src/lib/aeFamilyTree.ts b/web/src/lib/aeFamilyTree.ts
+index f95195e18088314402f6d15bc671c5441ca9ed37..bf6ac64b05c38a26166dd250d8d39a6d2174fb5d 100644
+--- a/web/src/lib/aeFamilyTree.ts
++++ b/web/src/lib/aeFamilyTree.ts
+@@ -16,6 +16,7 @@ import {
+   aeIsClosedMember,
+   aeNewestFirst,
+ } from "@/lib/aeFamilyClosed";
++import { aeCardsShown } from "@/lib/aeAwaiting";
+ import { aeStatusOf } from "@/lib/aeLabels";
+ 
+ export const AE_FAMILIES_SECTION = "Families";
+@@ -102,7 +103,9 @@ export interface AeFamilyTreeOptions {
+ }
+ 
+ function needsResponse(c: Conversation, openCards?: ReadonlyMap<string, number>): boolean {
+-  return (c.pending_elicitations_count ?? 0) > 0 || (openCards?.get(c.id) ?? 0) > 0;
++  return (
++    (c.pending_elicitations_count ?? 0) > 0 || aeCardsShown(c.status, openCards?.get(c.id)) > 0
++  );
+ }
+ 
+ /** Lines for a family's flattened rows, from their depths alone. */
+diff --git a/web/src/lib/aeRailChildChats.test.ts b/web/src/lib/aeRailChildChats.test.ts
+index d72ec9745a19c462f364f32a0a31e5cdfa31acae..e25c0037c1fcfb88c10e3adce3a18a5e9a57e226 100644
+--- a/web/src/lib/aeRailChildChats.test.ts
++++ b/web/src/lib/aeRailChildChats.test.ts
+@@ -66,4 +66,18 @@ describe("buildAeChildChats", () => {
+     expect(model.open.map((c) => c.row.id)).toEqual(["live"]);
+     expect(model.closed.map((r) => r.id)).toEqual(["arch", "ref"]);
+   });
++
++  it("puts a stopped child with an open question card with the needs-you, a running one working", () => {
++    const openCards = new Map([
++      ["asks", 1],
++      ["busy", 1],
++    ]);
++    const model = buildAeChildChats(
++      [row("asks"), row("busy", { status: "running" }), row("quiet")],
++      "lead",
++      openCards,
++    );
++    expect(model.needs.map((c) => c.row.id)).toEqual(["asks"]);
++    expect(model.working).toBe(1);
++  });
+ });
+diff --git a/web/src/lib/aeRailChildChats.ts b/web/src/lib/aeRailChildChats.ts
+index 17265b8646c471f36f0236eb34514586e28bfe70..246440d6065d9c5632e3a3fd7738b3ea71cb4652 100644
+--- a/web/src/lib/aeRailChildChats.ts
++++ b/web/src/lib/aeRailChildChats.ts
+@@ -29,8 +29,8 @@ export interface AeChildChatsModel {
+ 
+ const ORDER: Record<AeChildChatStatus, number> = { needs: 0, working: 1, error: 2, done: 2 };
+ 
+-export function aeChildChatStatus(row: Conversation): AeChildChatStatus {
+-  const state = getSessionState(row);
++export function aeChildChatStatus(row: Conversation, openCards = 0): AeChildChatStatus {
++  const state = getSessionState(row, null, openCards);
+   if (state?.kind === "awaiting") return "needs";
+   if (state?.kind === "running" || state?.kind === "starting") return "working";
+   if (state?.kind === "error" || state?.kind === "disconnected") return "error";
+@@ -50,12 +50,13 @@ export function aeChildChatsOf(rows: readonly Conversation[], sessionId: string)
+ export function buildAeChildChats(
+   rows: readonly Conversation[],
+   sessionId: string,
++  openCards?: ReadonlyMap<string, number>,
+ ): AeChildChatsModel {
+   const children = aeChildChatsOf(rows, sessionId);
+   const newestFirst = (a: Conversation, b: Conversation) => b.updated_at - a.updated_at;
+   const open = children
+     .filter((row) => !aeIsClosedMember(row))
+-    .map((row) => ({ row, status: aeChildChatStatus(row) }))
++    .map((row) => ({ row, status: aeChildChatStatus(row, openCards?.get(row.id)) }))
+     .sort((a, b) => ORDER[a.status] - ORDER[b.status] || newestFirst(a.row, b.row));
+   const closed = children.filter(aeIsClosedMember).sort(newestFirst);
+   return {
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 30bd9b1800158bb26b4d92b0129ced1632952043..b0656f2b6507ee174d3c4c79ef2ccbed5f8e80d0 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -112,8 +112,8 @@ function countsOf(list: AeWaitingList | undefined): ReadonlyMap<string, number>
+   return counts;
+ }
+ 
+-// The one shared read: the dock's cadence, paused while the tab is hidden.
+-const WAITING_QUERY = {
++// The one poller (the sidebar's session list): the dock's cadence, paused while the tab is hidden.
++const WAITING_POLL = {
+   queryKey: AE_WAITING_QUERY_KEY,
+   queryFn: fetchAeWaiting,
+   refetchInterval: AE_WAITING_POLL_MS,
+@@ -123,18 +123,71 @@ const WAITING_QUERY = {
+   retry: false,
+ } as const;
+ 
+-/** Open question cards by chat id; empty until the list is read or when it cannot be. */
+-export function useAeOpenCardCounts(): ReadonlyMap<string, number> {
+-  return countsOf(useQuery(WAITING_QUERY).data);
++// Every other reader only follows the cache: it never reads the list itself (no timer, no read
++// on mount, focus or reconnect), so a folded rail or a canvas card costs no request.
++const WAITING_CACHE = {
++  queryKey: AE_WAITING_QUERY_KEY,
++  queryFn: fetchAeWaiting,
++  enabled: false,
++  staleTime: 10_000,
++  retry: false,
++} as const;
++
++/**
++ * Open question cards by chat id; empty until the list is read or when it cannot be.
++ * Exactly one caller passes `poll` (the sidebar's session list); the rest follow its reads.
++ */
++export function useAeOpenCardCounts({ poll = false } = {}): ReadonlyMap<string, number> {
++  return countsOf(useQuery(poll ? WAITING_POLL : WAITING_CACHE).data);
+ }
+ 
+ /** One chat's open question cards, from the same shared list. */
+ export function useAeOpenCards(sessionId: string): number {
+   return (
+-    useQuery({ ...WAITING_QUERY, select: (list) => countsOf(list).get(sessionId) ?? 0 }).data ?? 0
++    useQuery({ ...WAITING_CACHE, select: (list) => countsOf(list).get(sessionId) ?? 0 }).data ?? 0
+   );
+ }
+ 
++/**
++ * Rereads the waiting list when a chat that has an open card changes, so an answered or closed
++ * card's mark clears without waiting for the poll: at once, then at most once per `gapMs`. A
++ * change inside the gap is read at its end, unless the read before it already cleared that chat.
++ */
++export function aeWaitingRefresher(queryClient: QueryClient, gapMs = 5_000) {
++  let last = -Infinity;
++  let timer: ReturnType<typeof setTimeout> | null = null;
++  const held = new Set<string>();
++  const marked = (ids: Iterable<string>) => {
++    const counts = countsOf(queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY));
++    for (const id of ids) if (counts.has(id)) return true;
++    return false;
++  };
++  const invalidate = () => {
++    last = Date.now();
++    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  };
++  return {
++    changed(ids: Iterable<string>) {
++      const hit = [...ids].filter((id) => marked([id]));
++      if (hit.length === 0) return;
++      const wait = last + gapMs - Date.now();
++      if (wait <= 0 && timer === null) return invalidate();
++      for (const id of hit) held.add(id);
++      timer ??= setTimeout(() => {
++        timer = null;
++        const still = marked(held);
++        held.clear();
++        if (still) invalidate();
++      }, wait);
++    },
++    dispose() {
++      if (timer !== null) clearTimeout(timer);
++      timer = null;
++      held.clear();
++    },
++  };
++}
++
+ /**
+  * The open question card of a chat whose turn just ended, for its notification: the first in
+  * card order, asked at or after `sinceMs` (when the chat last started running), so an
+diff --git a/web/src/lib/aeWaitingPoll.test.tsx b/web/src/lib/aeWaitingPoll.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..266a1e081b11bd13f953ce440e7bd1571a1089d8
+--- /dev/null
++++ b/web/src/lib/aeWaitingPoll.test.tsx
+@@ -0,0 +1,112 @@
++import { act, cleanup, render } from "@testing-library/react";
++import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
++import { useState, type ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++import { AE_WAITING_POLL_MS, useAeOpenCardCounts, useAeOpenCards } from "./aeWaitingCards";
++
++const list = {
++  items: [
++    {
++      id: "card_1",
++      kind: "decide",
++      text: "Ship it?",
++      choices: [],
++      pictures: [],
++      session_id: "s1",
++      session_title: "One",
++      asked_at: 1,
++      url: "/c/s1",
++    },
++  ],
++  counts: {},
++  total: 1,
++  degraded: [],
++};
++
++function Poller() {
++  const counts = useAeOpenCardCounts({ poll: true });
++  return <span data-testid="poller">{counts.get("s1") ?? 0}</span>;
++}
++
++function Row({ id }: { id: string }) {
++  return <span data-testid={`row-${id}`}>{useAeOpenCards(id)}</span>;
++}
++
++function Folder() {
++  return <span>{useAeOpenCardCounts().size}</span>;
++}
++
++let addRow: (() => void) | null = null;
++
++function Harness() {
++  const [rows, setRows] = useState<string[]>([]);
++  addRow = () => setRows((r) => [...r, `s${r.length + 1}`]);
++  return (
++    <>
++      <Poller />
++      <Folder />
++      {rows.map((id) => (
++        <Row key={id} id={id} />
++      ))}
++    </>
++  );
++}
++
++function wrap(client: QueryClient, children: ReactNode) {
++  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
++}
++
++const tick = (ms: number) =>
++  act(async () => {
++    await vi.advanceTimersByTimeAsync(ms);
++  });
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async () => ({ ok: true, status: 200, json: async () => list }));
++  focusManager.setFocused(true);
++});
++
++afterEach(() => {
++  cleanup();
++  focusManager.setFocused(undefined);
++  vi.useRealTimers();
++});
++
++describe("the waiting list has one poller", () => {
++  it("reads the list once per cadence, however many rows mount and whenever they mount", async () => {
++    const client = new QueryClient();
++    render(wrap(client, <Harness />));
++    await tick(0);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    // Rows mount one by one after the list has gone stale: none reads it again.
++    for (let i = 0; i < 4; i += 1) {
++      // eslint-disable-next-line no-await-in-loop -- rows mount one after another
++      await tick(12_000);
++      act(() => addRow?.());
++      // eslint-disable-next-line no-await-in-loop -- rows mount one after another
++      await tick(0);
++    }
++    // 48 s in: the one poller's timer fired once at 30 s.
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    await tick(AE_WAITING_POLL_MS);
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("reads nothing while the tab is hidden, rows mounting included", async () => {
++    const client = new QueryClient();
++    render(wrap(client, <Harness />));
++    await tick(0);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    focusManager.setFocused(false);
++    await tick(AE_WAITING_POLL_MS * 3);
++    act(() => addRow?.());
++    await tick(AE_WAITING_POLL_MS);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
+index 8631a9b4e00db6ef9c966848edbbb8ffc2f47464..0e0d59fc49ad7dfc225233d7eb408574fae3844e 100644
+--- a/web/src/pages/ChatPage.composer.test.tsx
++++ b/web/src/pages/ChatPage.composer.test.tsx
+@@ -36,7 +36,6 @@ import {
+   readSessionModelLabelCache,
+ } from "@/lib/sessionModelLabelCache";
+ import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+-import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingCards";
+ import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+ import { composerContextToLabels } from "@/lib/composerContextAdapters";
+ import { aeWithClaudeVersions } from "@/lib/aeClaudeModels";
+@@ -729,29 +728,6 @@ describe("Composer growth layout", () => {
+     vi.restoreAllMocks();
+   });
+ 
+-  it("shows no wait-on-you strip above the composer, even with cards waiting", () => {
+-    const queryClient = new QueryClient();
+-    const card = { id: "card_1", kind: "decide", text: "Ship it?", session_id: "conv_other" };
+-    queryClient.setQueryData(AE_WAITING_QUERY_KEY, {
+-      items: [card],
+-      counts: { decide: 1 },
+-      total: 1,
+-      degraded: [],
+-    });
+-    render(
+-      <QueryClientProvider client={queryClient}>
+-        <MemoryRouter>
+-          <TooltipProvider>
+-            <Composer {...composerProps()} />
+-          </TooltipProvider>
+-        </MemoryRouter>
+-      </QueryClientProvider>,
+-    );
+-    expect(textarea()).toBeInTheDocument();
+-    expect(screen.queryByTestId("ae-wait-strip")).toBeNull();
+-    expect(screen.queryByText(/wait on you/)).toBeNull();
+-  });
+-
+   it("shares the responsive chat width with its workspace controls", () => {
+     render(<Composer {...composerProps()} />);
+ 
+diff --git a/web/src/pages/InboxPage.test.tsx b/web/src/pages/InboxPage.test.tsx
+index d2a6cc76e6337154e5ceb0ce3c5c4d57dfca6aea..d8f51c0ca1176709f84fd83617be194e21b81f87 100644
+--- a/web/src/pages/InboxPage.test.tsx
++++ b/web/src/pages/InboxPage.test.tsx
+@@ -213,9 +213,9 @@ describe("InboxPage states", () => {
+ 
+   it("shows the empty state once settled with nothing waiting", async () => {
+     // WHY: a settled list with no approvals and no comments shows the
+-    // "Nothing waiting on you" empty state.
++    // "No replies, approvals or comments" empty state.
+     renderPage();
+-    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
++    expect(await screen.findByText("No replies, approvals or comments")).toBeInTheDocument();
+   });
+ 
+   it("offers manual loading when older sessions remain", () => {
+@@ -290,7 +290,7 @@ describe("InboxPage approval items", () => {
+     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub(rows));
+     renderPage();
+ 
+-    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
++    expect(await screen.findByText("No replies, approvals or comments")).toBeInTheDocument();
+     expect(sessionsApi.getSession).not.toHaveBeenCalled();
+   });
+ 
+@@ -618,7 +618,7 @@ describe("InboxPage comments and errors", () => {
+     fireEvent.click(within(banner).getByRole("button", { name: /Retry/ }));
+     expect(retryFailed).toHaveBeenCalled();
+     // The error path also suppresses the empty state.
+-    expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
++    expect(screen.queryByText("No replies, approvals or comments")).not.toBeInTheDocument();
+   });
+ });
+ 
+@@ -642,7 +642,7 @@ describe("InboxPage unread sessions", () => {
+     ).toBeInTheDocument();
+     expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledWith("sess_unread", { limit: 12 });
+     expect(screen.getByText("1 unread")).toBeInTheDocument();
+-    expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
++    expect(screen.queryByText("No replies, approvals or comments")).not.toBeInTheDocument();
+   });
+ 
+   it("labels a failed unseen turn as an error", async () => {
+@@ -661,7 +661,7 @@ describe("InboxPage unread sessions", () => {
+     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+     renderPage();
+ 
+-    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
++    expect(await screen.findByText("No replies, approvals or comments")).toBeInTheDocument();
+     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+   });
+ 
+@@ -683,7 +683,7 @@ describe("InboxPage unread sessions", () => {
+ 
+     fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
+     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+-    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
++    expect(screen.getByText("No replies, approvals or comments")).toBeInTheDocument();
+   });
+ 
+   it("clears an explicitly marked-unread session when opened from the inbox", async () => {
+@@ -834,7 +834,7 @@ describe("InboxPage filter tabs", () => {
+ 
+   it("shows a tab-specific empty state", async () => {
+     renderPage();
+-    await screen.findByText("Nothing waiting on you");
++    await screen.findByText("No replies, approvals or comments");
+     selectTab("Unread");
+     expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
+     selectTab("Awaiting response");
+diff --git a/web/src/pages/InboxPage.tsx b/web/src/pages/InboxPage.tsx
+index cd6e0b84d90ced467f9ff80821e9cf582a3528c4..d58a99a9c19e770b7544f311789542d8992a49ee 100644
+--- a/web/src/pages/InboxPage.tsx
++++ b/web/src/pages/InboxPage.tsx
+@@ -110,9 +110,10 @@ const INBOX_TABS: { value: InboxFilter; label: string }[] = [
+ ];
+ 
+ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
++  // Question cards are not listed here; their chats are marked in the sidebar.
+   all: {
+-    title: "Nothing waiting on you",
+-    body: "When an agent replies or needs your input, or someone comments on a file, it will show up here.",
++    title: "No replies, approvals or comments",
++    body: "Agent replies, approval prompts and comments on files show up here. A question a chat saves for later marks that chat in the sidebar instead.",
+   },
+   unread: {
+     title: "You’re all caught up",
+@@ -120,7 +121,7 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
+   },
+   awaiting: {
+     title: "No approvals waiting",
+-    body: "When an agent needs your input, it will show up here.",
++    body: "Approval prompts show up here. A question a chat saves for later marks that chat in the sidebar instead.",
+   },
+ };
+ 
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 7549671cb88c582536ba8386e080c28034c7207d..92591cc5c39d3d3fd9adeea96abbf9ceafe5e596 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -1943,7 +1943,8 @@ function ConversationList({
+     activeId ? (families.byRow.get(activeId)?.family.root ?? null) : null,
+   );
+   const familyClosed = useAeFamilyClosed(families, view.grouping === "family", searchQuery);
+-  const openCards = useAeOpenCardCounts();
++  // The one poller of the waiting list; every other reader follows it.
++  const openCards = useAeOpenCardCounts({ poll: true });
+   // Resolve the active conversation's top-level root once here (rows get a plain
+   // `isActive` prop, not their own query). Falls back to the raw id while the
+   // parent walk loads — a top-level session resolves to itself.
+diff --git a/web/src/shell/sidebarNav.test.ts b/web/src/shell/sidebarNav.test.ts
+index b3ab56feeaf7070f341ae92aa5e7ea04e92ef6d8..4b3b36cbbe3a5c33df1cc6c5005daf33cc1e0aa9 100644
+--- a/web/src/shell/sidebarNav.test.ts
++++ b/web/src/shell/sidebarNav.test.ts
+@@ -691,6 +691,9 @@ describe("statusBucket", () => {
+     expect(statusBucket({ ...base, status: "idle" }, false, false, 1)).toBe("Needs attention");
+     expect(statusBucket({ ...base, status: "idle" }, false, false, 0)).toBe("Done");
+   });
++  it("keeps a running chat with an open question card under Working", () => {
++    expect(statusBucket({ ...base, status: "running" }, false, false, 1)).toBe("Working");
++  });
+   it("ranks working, then unread, then draft, then done", () => {
+     expect(statusBucket({ ...base, status: "running" }, false, true)).toBe("Working");
+     expect(statusBucket({ ...base, status: "idle" }, true, true)).toBe("Unread");
+diff --git a/web/src/shell/sidebarNav.ts b/web/src/shell/sidebarNav.ts
+index 95629462af495eee49b8d0c64abc95e9d752a832..f313f99f3ac4e2b2af927cfffdb7bd00358034b3 100644
+--- a/web/src/shell/sidebarNav.ts
++++ b/web/src/shell/sidebarNav.ts
+@@ -1,4 +1,5 @@
+ import type { Conversation } from "@/hooks/useConversations";
++import { aeCardsShown } from "@/lib/aeAwaiting";
+ import { stripLeadingGlyph } from "@/lib/aeLabels";
+ import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
+ import { getOptimisticTitle } from "@/lib/optimisticTitles";
+@@ -252,7 +253,7 @@ export type StatusBucket = (typeof STATUS_BUCKETS)[number];
+ 
+ /**
+  * What a session needs from the viewer. `unseen` / `hasDraft` come from client stores;
+- * `openCards` counts its open question cards (omnigent-ae), which need attention like a pop-up.
++ * `openCards` counts its open question cards (omnigent-ae), which need attention like a pop-up once it stops running.
+  */
+ export function statusBucket(
+   c: Conversation,
+@@ -260,7 +261,8 @@ export function statusBucket(
+   hasDraft: boolean,
+   openCards = 0,
+ ): StatusBucket {
+-  if ((c.pending_elicitations_count ?? 0) > 0 || openCards > 0 || c.status === "failed") {
++  const cards = aeCardsShown(c.status, openCards);
++  if ((c.pending_elicitations_count ?? 0) > 0 || cards > 0 || c.status === "failed") {
+     return "Needs attention";
+   }
+   if (c.status === "running") return "Working";

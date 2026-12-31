@@ -20,6 +20,7 @@ import {
   resetVaultView,
   vaultSection,
   vaultTile,
+  vaultWords,
   VIEW_KEY,
 } from "../src/vault";
 import { resetAttention, setAttention } from "../src/attentionStore";
@@ -246,7 +247,12 @@ describe("the words", () => {
     none.vaults = none.vaults.map((v) => ({ ...v, needs_you: [] }));
     expect(vaultTile(none, null).note).toBe("1 expiring, 1 untouched 180d+");
     const calm = inventory();
-    calm.vaults = calm.vaults.map((v) => ({ ...v, counts: { ...v.counts, soon: 0 }, needs_you: [] }));
+    calm.vaults = calm.vaults.map((v) => ({
+      ...v,
+      counts: { ...v.counts, soon: 0 },
+      needs_you: [],
+      secrets: v.secrets.map((row) => ({ ...row, expiry_state: "ok" as const })),
+    }));
     expect(vaultTile(calm, null).health).toBe("ok");
     expect(vaultTile({ ...calm, vaults: [] }, null).value).toBe("Not read");
     const unset = { ...calm, vaults: [], configured: false };
@@ -274,6 +280,7 @@ describe("the words", () => {
       ...v,
       counts: { ...v.counts, soon: 0, expired: 0 },
       needs_you: v.needs_you.filter((need) => need.kind !== "soon"),
+      secrets: v.secrets.map((row) => ({ ...row, expiry_state: "ok" as const })),
     }));
     const tile = vaultTile(crossed, null);
     expect(tile.health).toBe("attention");
@@ -286,18 +293,15 @@ describe("the card", () => {
     const { context } = stubContext([ok(inventory())]);
     const node = await mount(context);
     expect(all(node, ".vault-tab").map((tab) => tab.textContent)).toEqual([
-      "kv-example-box4",
-      "kv-example-web1",
+      "kv-example-box",
+      "kv-example-web",
     ]);
     expect(q(node, '.vault-tab[aria-pressed="true"]')?.dataset.vault).toBe("kv-example-box");
-    expect(all(node, ".vault-stat-n").map((n) => n.textContent)).toEqual(["0", "1", "2", "1"]);
-    expect(all(node, ".vault-need").map((row) => [row.dataset.name, row.dataset.kind])).toEqual([
-      ["azure-cost-client-secret", "soon"],
-      ["hubspot-access-token", "both"],
-    ]);
-    const edit = q<HTMLAnchorElement>(node, ".vault-need .vault-edit");
-    expect(edit?.getAttribute("href")).toBe(`${EDIT}azure-cost-client-secret`);
-    expect(edit?.getAttribute("target")).toBe("_blank");
+    // The bars add up to every secret with a date, and a bar with none is no button.
+    expect(all(node, ".va-row")).toHaveLength(4);
+    expect(q(node, '.va-row[data-age="old"] b')?.textContent).toBe("1");
+    expect(q(node, ".va-due")?.textContent).toMatch(/^azure-cost-client-secret r(uns|an) out .*\.$/);
+    expect(q(node, ".vault-need")).toBeNull();
     expect(q(node, ".vault-list")?.hidden).toBe(true);
     expect(q(node, ".vault-toggle")?.textContent).toBe("Show all 4");
     expect(q(node, ".vault-refreshed")?.textContent).toMatch(/^Read /);
@@ -309,7 +313,7 @@ describe("the card", () => {
     const node = await mount(context);
     q<HTMLButtonElement>(node, '.vault-tab[data-vault="kv-example-web"]')?.click();
     expect(q(node, '.vault-tab[aria-pressed="true"]')?.dataset.vault).toBe("kv-example-web");
-    expect(all(node, ".vault-stat-n")[2]?.textContent).toBe("1");
+    expect(q(node, ".va-intro")?.textContent).toContain("each of the 1 secrets");
     expect(set).toHaveBeenLastCalledWith(VIEW_KEY, { vault: "kv-example-web", open: false });
   });
 
@@ -504,6 +508,147 @@ describe("owner words", () => {
   });
 });
 
+describe("the bars (2026-12-23)", () => {
+  it("never says nothing expires from an old, partial or missing reading", () => {
+    const calm = inventory();
+    calm.vaults = calm.vaults.map((v) => ({
+      ...v,
+      needs_you: [],
+      secrets: v.secrets.map((row) => ({ ...row, expiry_state: "ok" as const })),
+    }));
+    calm.stale = false;
+    expect(vaultWords(calm, null)).toMatchObject({ text: "Nothing expires soon", tone: "ok" });
+    expect(vaultWords({ ...calm, stale: true }, null).tone).toBe("warn");
+    const partly = { ...calm, vaults: calm.vaults.map((v) => ({ ...v, read_from: "2026-12-20T10:00:00Z" })) };
+    expect(vaultWords(partly, null)).toMatchObject({ text: "Partly read", tone: "warn" });
+    expect(vaultWords(null, new Error("down")).tone).toBe("warn");
+    expect(vaultWords(inventory(), null).tone).not.toBe("ok");
+  });
+
+  it("says a disabled secret in use, copies apart and a failed alert pass, worst first", () => {
+    const data = inventory();
+    data.vaults[0]!.needs_you.push({ name: "example-off", kind: "disabled", text: "Disabled in Key Vault, and the box uses it" });
+    data.alerts = { on: true, off_reason: null, list: null, time: "09:00", tz: "UTC", next: null, open: 0, last_error: "down" };
+    expect(vaultWords(data, null)).toMatchObject({
+      text: "1 expires soon, 1 disabled and in use, 1 to rotate in both vaults, expiry alerts failed",
+      tone: "warn",
+    });
+    data.vaults[0]!.secrets[0]!.expiry_state = "expired";
+    expect(vaultWords(data, null)).toMatchObject({ tone: "err" });
+    expect(vaultWords(data, null).text).toMatch(/^1 expired, 1 expires soon/);
+  });
+
+  it("counts a name held in both vaults once", () => {
+    const data = inventory();
+    data.vaults[1]!.secrets = [secret("azure-cost-client-secret", { expiry_state: "soon", expires: "2026-11-20T00:00:00Z" })];
+    data.vaults[0]!.needs_you = [];
+    expect(vaultWords(data, null).text).toBe("1 expires soon");
+  });
+
+  it("hands the focus of a bar that fell to 0 to the next bar, else to the list's button", async () => {
+    const both = inventory();
+    const moved = inventory();
+    moved.vaults[0]!.secrets = moved.vaults[0]!.secrets.map((row) => ({ ...row, untouched: false, updated_days: 3 }));
+    const younger = inventory();
+    younger.vaults[0]!.secrets = younger.vaults[0]!.secrets.map((row) =>
+      row.untouched ? row : { ...row, updated_days: 60 },
+    );
+    const { context } = stubContext([ok(younger), ok(both), ok(moved)]);
+    const node = await mount(context);
+    const again = async () => {
+      window.dispatchEvent(new Event("focus"));
+      await flush();
+    };
+    q<HTMLButtonElement>(node, 'button.va-row[data-age="age-91"]')!.focus();
+    await again();
+    expect((document.activeElement as HTMLElement).dataset.age).toBe("old");
+    await again();
+    expect(document.activeElement?.classList.contains("vault-toggle")).toBe(true);
+  });
+
+  it("open the list with just their secrets, say so, and clear again", async () => {
+    const { context } = stubContext([ok(inventory())]);
+    const node = await mount(context);
+    q<HTMLButtonElement>(node, 'button.va-row[data-age="old"]')?.click();
+    expect(q(node, ".vault-list")?.hidden).toBe(false);
+    expect(names(node)).toHaveLength(1);
+    expect(q(node, 'button.va-row[data-age="old"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(q(node, '.vault-chip[data-filter="old"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(q(node, ".va-range")?.textContent).toContain("180 days ago or more");
+    q<HTMLButtonElement>(node, ".va-clear")?.click();
+    expect(q(node, ".va-range")?.hidden).toBe(true);
+    expect(all(node, '.va-row[aria-pressed="true"]')).toHaveLength(0);
+  });
+});
+
+describe("the bars and the line of what runs out", () => {
+  const pair = (box: VaultSecret[], web: VaultSecret[]): VaultInventory => ({
+    ...inventory(),
+    vaults: [view("kv-example-box", box), view("kv-example-web", web)],
+  });
+  const ends = (name: string, expires: string) => secret(name, { expiry_state: "soon", expires, days_left: 10 });
+
+  it("goes back to all when the vault changes under an age", async () => {
+    const { context } = stubContext([ok(inventory())]);
+    const node = await mount(context);
+    q<HTMLButtonElement>(node, 'button.va-row[data-age="old"]')!.click();
+    q<HTMLButtonElement>(node, '.vault-tab[data-vault="kv-example-web"]')!.click();
+    expect(q(node, '.vault-chip[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(q(node, ".va-range")?.hidden).toBe(true);
+    expect(q(node, ".vault-empty")).toBeNull();
+  });
+
+  it("opens from the line with just those, soonest first, in the vault that has them", async () => {
+    const answer = pair(
+      [secret("alpha-one"), ends("alpha-late", "2026-12-01T00:00:00Z"), ends("beta-soon", "2026-11-01T00:00:00Z")],
+      [secret("web-one")],
+    );
+    const { context } = stubContext([ok(answer)], { vault: "kv-example-web", open: false });
+    const node = await mount(context);
+    const line = q<HTMLButtonElement>(node, "button.va-due")!;
+    expect(line.dataset.focusKey).toBe("due");
+    expect(line.querySelector(".icon")).not.toBeNull();
+    line.click();
+    expect(q(node, '.vault-tab[data-vault="kv-example-box"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(q(node, ".va-range")?.textContent).toContain("Only secrets that ran out or end within 60 days");
+    expect(names(node)).toEqual(["beta-soon", "alpha-late"]);
+    q<HTMLButtonElement>(node, '.vault-tab[data-vault="kv-example-web"]')!.click();
+    expect(q(node, ".va-range")?.hidden).toBe(true);
+  });
+
+  it("hands the focus of the line to the list's button once nothing runs out", async () => {
+    const { context } = stubContext([ok(pair([ends("beta-soon", "2026-11-01T00:00:00Z")], [])), ok(pair([secret("beta-soon")], []))]);
+    const node = await mount(context);
+    q<HTMLButtonElement>(node, "button.va-due")!.focus();
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+    expect(q(node, "button.va-due")).toBeNull();
+    expect(document.activeElement?.classList.contains("vault-toggle")).toBe(true);
+  });
+
+  it("sorts an age's groups and rows oldest first, and leaves the other filters alone", async () => {
+    const aged = (name: string, updated_days: number) => secret(name, { updated_days });
+    const { context } = stubContext([ok(pair([aged("alpha-one", 100), aged("beta-one", 95), aged("beta-two", 170)], []))]);
+    const node = await mount(context);
+    q<HTMLButtonElement>(node, 'button.va-row[data-age="age-179"]')!.click();
+    expect(names(node)).toEqual(["beta-two", "beta-one", "alpha-one"]);
+    q<HTMLButtonElement>(node, ".va-clear")!.click();
+    expect(all(node, ".vault-row").map((row) => row.dataset.name)).toEqual(["alpha-one", "beta-one", "beta-two"]);
+  });
+
+  it("says how many of a group Set owner also takes while they are not shown", async () => {
+    const answer = owned();
+    answer.vaults[0]!.secrets.push(secret("azure-other-secret", { owner: null }));
+    const { context } = stubContext([ok(answer)]);
+    const node = await mount(context);
+    q<HTMLButtonElement>(node, ".vault-toggle")!.click();
+    const search = q<HTMLInputElement>(node, ".vault-search-input")!;
+    search.value = "cost";
+    search.dispatchEvent(new Event("input"));
+    expect(q(node, '.vault-set-all[data-group="azure"]')?.textContent).toBe("Set owner for all 2, 1 not shown");
+  });
+});
+
 describe("owners on the card", () => {
   async function openGroup(node: HTMLElement, group: string): Promise<void> {
     if (q(node, ".vault-list")?.hidden) q<HTMLButtonElement>(node, ".vault-toggle")?.click();
@@ -511,16 +656,10 @@ describe("owners on the card", () => {
     await flush();
   }
 
-  it("shows avatars on Needs you with the alarm, and filters by owner", async () => {
+  it("says the alarm on the line of what runs out, and filters by owner", async () => {
     const { context } = stubContext([ok(owned())]);
     const node = await mount(context);
-    const needs = all(node, ".vault-need");
-    expect(needs[0]?.querySelector(".vault-why")?.textContent).toMatch(
-      /^Expires in 28 days, from Entra · alarm Nov 2[01], \d{1,2}:00 [AP]M$/,
-    );
-    expect(needs[0]?.querySelector(".vault-owner")?.textContent).toBe("B");
-    expect(needs[1]?.querySelector(".vault-why")?.textContent).toBe("Rotate in both vaults");
-    expect(needs[1]?.querySelector(".vault-owner.is-none")?.getAttribute("title")).toBe(NO_OWNER);
+    expect(q(node, ".va-due")?.title).toMatch(/^alarm Nov 2[01], \d{1,2}:00 [AP]M$/);
     q<HTMLButtonElement>(node, ".vault-toggle")?.click();
     expect(all(node, ".vault-chip").map((chip) => chip.dataset.filter)).toEqual([
       "all", "box", "both", "none", "old", `owner:${ANN}`, `owner:${BO}`, "nobody",
@@ -685,5 +824,28 @@ describe("the Needs you link (2026-11-06)", () => {
     expect(link()?.textContent).toBe("1 in Needs you");
     setAttention(needOverview([]));
     expect(link()?.textContent).toBe("Nothing needs you.");
+  });
+});
+
+describe("counts by name, both vaults (2026-12-23)", () => {
+  const need = (kind: "disabled" | "both", name: string) => ({ name, kind, text: "x" });
+
+  it("adds a + only to the kind whose cut list may hide one", () => {
+    const data = inventory();
+    data.vaults[0]!.needs_you = [need("disabled", "d1"), ...[1, 2, 3, 4, 5].map((n) => need("both", `b${n}`))];
+    data.vaults[0]!.needs_you_total = 9;
+    expect(vaultWords(data, null).text).toContain("1 disabled and in use, 5+ to rotate in both vaults");
+  });
+
+  it("counts an expiring name and a pair apart once on the Overview tile", () => {
+    const data = inventory();
+    const soon = secret("azure-cost-client-secret", { expiry_state: "soon", expires: "2026-11-20T00:00:00Z" });
+    data.vaults[1]!.secrets = [soon];
+    data.vaults[1]!.counts.soon = 1;
+    data.vaults[1]!.needs_you = [need("both", "hubspot-access-token")];
+    data.vaults[1]!.needs_you_total = 1;
+    const tile = vaultTile(data, null);
+    expect(tile.brief).toBe("1 expiring");
+    expect(tile.note).toMatch(/^1 to check · 1 expiring/);
   });
 });

@@ -274,7 +274,7 @@ transcript's working indicator is where it conflicts.
 | File | Holds |
 |---|---|
 | `upstream/` | submodule, checked out at `AE_BRANCH_SHA` |
-| `upstream.lock` | `UPSTREAM_REPO`, `UPSTREAM_TAG`, `UPSTREAM_SHA`, `AE_FORK`, `AE_BRANCH`, `AE_BRANCH_SHA`, `PATCH_COUNT` |
+| `upstream.lock` | `UPSTREAM_REPO`, `UPSTREAM_TAG`, `UPSTREAM_SHA`, `AE_FORK`, `AE_BRANCH`, `AE_BRANCH_SHA` (the patch count is derived from `patches/*.patch`, not stored) |
 | `.gitmodules` | the fork URL and `ae/vX.Y.Z` branch (must match the lock) |
 | `patches/NNNN-*.patch` | `git format-patch` output for `UPSTREAM_SHA..AE_BRANCH_SHA` |
 | `scripts/*.sh` | the four operations below; `just` recipes call them |
@@ -293,8 +293,9 @@ transcript's working indicator is where it conflicts.
   this branch's fork commits onto the base's (default `origin/main`)
   `AE_BRANCH_SHA` with `git rebase --onto`, re-export, and rewrite each stale
   patch number (`0NNN` and `P<n>`) to its new one in the lines this branch
-  added to `README.md`, `patches/README.md`, this file, `docs/CHANGELOG.md`
-  and the `justfile`.
+  added or changed in `README.md`, `patches/README.md`, this file, `docs/CHANGELOG.md`,
+  `docs/features/uncited-patches.txt`, the `justfile` and its own changelog
+  fragment (`docs/changelog.d/`). A number inside a patch file name's slug stays.
   Lines the base owns are never touched, so it is safe after merging main
   into the branch. A rebase conflict stops it; resolve in `upstream/`,
   `git -C upstream rebase --continue`, and rerun. Then rerun the suites,
@@ -302,18 +303,25 @@ transcript's working indicator is where it conflicts.
   2026-10-20 after PR 129 was renumbered by hand four times
   (https://github.com/analyticendeavors/omnigent-ae/issues/135).
   `--ci` is the same run without a person: the patch rebase bot below.
+- `just fork-push <branch>`: leak-scans, then pushes a fork topic branch. It refuses when
+  `origin/main` of this repo moved `AE_BRANCH_SHA` in `upstream.lock` since
+  the branch was cut (the PR would open CONFLICTING and get no CI) and prints the rebuild
+  steps; `--allow-stale-main` warns and pushes anyway
+  (https://github.com/analyticendeavors/omnigent-ae/issues/527, 2026-12-14).
 - `just sync vX.Y.Z`: the procedure below.
 
 ## Patch rebase bot
 
 Added 2026-10-20. Every PR that adds an `[ae-patch]` claims the next patch number
 when it is written, so once one merges, every other open patch PR conflicts on
-`patches/*.patch` (each file's `[PATCH n/N]` line names the new total), on
+`patches/*.patch` (before 2026-12-15 each file's `[PATCH n/N]` line named the new total, so
+every file changed; Subjects are now unnumbered and the count is derived), on
 `upstream.lock`, on the `upstream` pointer and on the doc entries that both sides
 appended in the same places. That day PR 164 and PR 171 were each rebased by hand
 three times in 90 minutes. `.github/workflows/patch-rebase.yml` now does it.
 
-When it runs: on every push to `main`, for each open PR into `main` that touches
+When it runs: on every push to `main` that changes `patches/`, `upstream.lock` or the
+`upstream` pointer (since 2026-12-23; before that, on every push), for each open PR into `main` that touches
 `patches/` and that GitHub reads as `CONFLICTING` (it polls `mergeable` up to eight
 times, ten seconds apart, while GitHub computes it). By hand: Actions, Patch
 rebase, Run workflow, with a PR number to rebase that one PR whatever GitHub reads.
@@ -326,8 +334,9 @@ since a PR cut before the bot existed carries a script without `--ci`):
 
 1. Merges `origin/main` into the branch. `patches/*.patch`, `upstream.lock` and the
    `upstream` pointer keep the branch's side; step 3 rewrites all three. In
-   `README.md`, `patches/README.md`, this file, `docs/CHANGELOG.md` and the
-   `justfile` (the files the renumber already covers), a conflict where both sides
+   `README.md`, `patches/README.md`, this file, `docs/CHANGELOG.md`,
+   `docs/features/uncited-patches.txt` and the `justfile` (files the renumber
+   already covers), a conflict where both sides
    only added lines at the same spot keeps main's lines and puts the branch's
    after them. Any other conflict, including a doc line both sides edited, aborts
    the merge, names the files and exits non-zero.
@@ -337,7 +346,8 @@ since a PR cut before the bot existed carries a script without `--ci`):
    ancestor of the branch, so the lines the branch added are the PR's own lines and
    main's entries are never renumbered. The branch's "after `0NNN`" note in
    `patches/README.md`, which names the patch before its first one, moves to
-   main's last patch.
+   main's last patch. The branch's own changelog fragment is renumbered too
+   (2026-12-15): a stale number there would merge without any conflict.
 4. Commits the merge and then the renumbered result. It never pushes.
 
 Then the workflow runs `just patches-check` and `just lint`, and only if both pass
@@ -349,8 +359,25 @@ PR branch (a plain push of a merge, so a head that moved during the run is refus
 and the fork branch is put back). It comments the new patch number on the PR. When
 anything fails it pushes nothing and comments what needs a person, once per PR head.
 
+The second job does not take the bundles on trust, because the first one ran PR code
+and its dependencies (2026-12-16). From the PR's old head, main and the fork it works
+out what the rebase must look like, and refuses anything else:
+
+- Outside `patches/*.patch`, `upstream.lock`, the pointer, the `justfile` and the docs
+  the renumber covers, the files are exactly those of merging main into the PR.
+- `upstream.lock` (the scripts source it) changes only its `AE_BRANCH_SHA`, and the
+  `justfile` only patch numbers. A `justfile` both sides edited on the same lines goes to
+  a person, even where the script merged it.
+- The fork commit the PR pins has exactly the files of main's series plus the PR's own
+  fork change. A patch whose rebase gives other files than a plain three-way merge (rare,
+  for example one later reverted in the same PR) goes to a person.
+
+Not checked: the text of the allowed docs, `patches/*.patch` (CI compares them with the
+fork), the commits between the old head and the new one, and a PR that pins the head of
+another PR's topic branch.
+
 The fork topic branch is the one branch on the fork whose head is the PR's pinned
-`AE_BRANCH_SHA`, never `ae/vX.Y.Z`. It moves only when the PR has fork commits of
+`AE_BRANCH_SHA`, never the fork's `main` or a series branch (`ae/vX.Y.Z`, `ae/vX.Y.Z-public`). It moves only when the PR has fork commits of
 its own and the rebase moved them; then no such branch, or two, and the bot stops
 and says so. It leaves the PR title and body alone, and an "after `NNNN`" line in the
 PR's own docs still names the old predecessor; both are edited by hand.
@@ -421,7 +448,7 @@ change, how it was settled. That log is what keeps the patches tiny over time.
 
 | Job | Proves |
 |---|---|
-| `patches` | `just lock-check`; `just patches-check` on the checked-out pointer; then reset `upstream/` to the tag, `just patches-apply`, and the applied tree must equal `AE_BRANCH_SHA` (compared by tree, since a re-applied commit gets the runner's committer identity) |
+| `patches` | `just lock-check`; `just patches-check` on the checked-out pointer; then reset `upstream/` to the tag, `just patches-apply`, and the applied tree must equal `AE_BRANCH_SHA` (compared by tree, since a re-applied commit gets the runner's committer identity); on a pull request, `scripts/changelog.py check` over the merge commit (`docs/changelog.d/README.md`) |
 | `upstream-smoke` | `just setup` and `just upstream-smoke` (`tests/policies`, `tests/extensions`, `tests/server/test_item_observers.py` from patch P3 and `tests/server/scheduled/test_retention.py` from patch P29,
 `tests/server/scheduled/test_task_project.py` from patch P33,
 `tests/server/test_host_connect_observers.py` from patch P34,
@@ -432,9 +459,9 @@ upstream's `tests/server/test_openapi_drift.py` (since 2026-10-14),
 | `python` | `just setup`, `just lint`, `just test`, `just ext-doctor`: both AE packages' ruff pass and suites on upstream's venv and server fixtures; the extension's manifest is accepted and its bundle resolves |
 | `web` | `just web-lint`: `pnpm install --frozen-lockfile --filter web` in the patched tree, then upstream's `lint` and `type-check` over the whole SPA; then `just web-test`: vitest over the suites the patches add or touch (the AE helpers and components, every `Sidebar` suite, the extension navigation map, the extension host services, the SDK page drain, and since 2026-10-14 the ChatPage composer, mention and statusLine suites, which had failed unseen since patch 0030); then `just ext-build`, which rebuilds the Parking Lot bundle and fails if the committed `dist/` differs. The vitest half ran as four parallel `web-test` shards from 2026-10-20 to 2026-11-01; each shard repeated the install and cost more billed minutes than it saved, so it is one job again |
 | `image` | stage 1 from `upstream/deploy/docker/Dockerfile`, stage 2 from `deploy/Dockerfile`; `omni --version` must print the pinned version; `omni extensions list` must name `analyticendeavors.parking-lot` and `doctor` must resolve its bundle; both AE packages must import |
-| `rules` | on the private repository only (the public export drops the block): the managed block in `CLAUDE.md` matches `claude-config/BRANCH-DISCIPLINE-CLAUDE-RULES.md` in ae-claude-skills (needs the `RULES_SOURCE_TOKEN` secret; without it the job checks only the markers, warns, and passes) |
+| `patches`, its rules step | (a job of its own, `rules`, until 2026-12-23) on the private repository only (the public export drops the block): the managed block in `CLAUDE.md` matches `claude-config/BRANCH-DISCIPLINE-CLAUDE-RULES.md` in ae-claude-skills (needs the `RULES_SOURCE_TOKEN` secret; without it the job checks only the markers, warns, and passes) |
 
-The `patches`, `upstream-smoke`, `python`, `web` and `rules` jobs can run on self-hosted runners
+The `upstream-smoke`, `python` and `web` jobs can run on self-hosted runners
 on the owner's box (since 2026-11-01), switched by the repository variable `CI_BOX_RUNNER`
 (off while unset), with `ci-box-fallback.yml` rerunning a lost run on GitHub-hosted runners.
 Tests marked `docker` run as extra steps of the `image` job instead. See
@@ -751,3 +778,146 @@ Patch 0132 (2026-10-20), suggestion alternatives, keeps its own list of the app'
 When a sync adds or moves a hotkey in `web/src/hooks/use*Hotkey.ts`, add it there too;
 `aeSuggestionKeys.test.ts` pins the current ones. `ReplyDraftBlocks.tsx` types its props from
 `ComposerTextInput`, whose `aeSuggestion` prop is now a plain string with `onAeCycle` beside it.
+
+Patch 0497 (2026-11-30), the chat's progress track, edits one upstream file: `web/src/pages/ChatPage.tsx` gains one import,
+one comment and one line, `<AeProgressTrack>` as the first child of the composer column wrapper, above `QueuedMessagesStrip`.
+A sync conflicts there only if upstream reshapes that stack; keep the track above the strip so the trays still dock onto the
+workspace bar. Everything else is new files (`lib/aeProgress.ts`, `hooks/useAeProgress.ts`, `components/aeProgress/`). It leans
+on `composerSessionId`, the chat store's `sessionStatus` and `todos`, `components/ui/popover.tsx` and the `success`, `warning`
+and `brand-accent` tokens. With no `QueryClient` in context it draws nothing, so upstream's composer tests need no change.
+
+Patch 0498 (2026-11-30), the progress track's review fixes, changes only files patch 0497 added, so it brings no sync surface
+of its own. Replay it right after 0497.
+
+Patch 0499 (2026-11-30), the progress track's second round of fixes, changes only files patch 0497 added, so it brings no sync
+surface of its own. Replay it after 0498.
+
+Patch 0500 (2026-11-30), the progress track's smoke-test fixes, changes only files patch 0497 added, so it brings no
+sync surface of its own. Replay it after 0499.
+
+Patch 0503 (2026-11-30), the progress record reminder, touches `omnigent/inner/ae_roles.py`
+(our own file) and, in `omnigent/harnesses/claude_native/hook.py`, `_notice_hash` and
+`_notice_marker` beside the `_LEAD_LINE` they already use, plus tests. A sync conflicts only if
+the notice gate moves. `_PROGRESS_LINE` matches the opening of the line `_progress_line` prints;
+change both together. The hash is only stable while that line is never the notice's last one.
+Patch 0504 adds one more spot in `hook.py`: the `CLAUDE_FRAMEWORK_LAST_FILE` write in
+`_gate_notice` strips `_PROGRESS_LINE`.
+
+Patch 0507 (2026-11-30) folds the progress row into the action bar. Upstream-owned files:
+`web/src/components/composer/ComposerControls.tsx` (one line, the `ComposerWorkspaceBar` class list:
+the bar grows and pads its bottom while it holds a `[data-ae-dock-row]`) and `web/src/pages/ChatPage.tsx`
+(the track's mount and import are removed). Everything else is in files of our own (`AeActionDock.tsx`,
+`components/aeProgress/`, `lib/aeProgress.ts`). A sync conflicts if the bar's class list changes. The
+grown heights are the bar's own heights plus the row (28 px, 30 px from `md`), and the bottom padding is
+the bar's vertical padding plus the row: if upstream changes `h-7`, `md:h-[37px]`, `py-0.5` or
+`md:py-1.5`, change the four `has-[[data-ae-dock-row]]` values with them.
+
+Patch 0508 (2026-11-30), the review fixes on 0507, changes only files of our own (`AeActionDock.tsx`,
+`components/aeProgress/`, `lib/aeActionDock.ts` and their tests), so it brings no sync surface of its
+own. Replay it after 0507.
+
+Patch 0509 (2026-11-30), the cleanup question on Mark session done, edits no upstream file: it changes only files earlier
+AE patches added (`AePrCards.tsx`, `lib/aeReviewOffer.ts`, `shell/AeStatusMenu.tsx`) and adds `lib/aeSessionDone.ts`, so it
+brings no sync surface of its own. It leans on `authenticatedFetch`.
+Patch 0510 moves that card's hint under its button on a narrow card, in the same file, and adds no sync surface.
+Patch 0511 makes `lib/aeSessionDone.ts` read the route's own error body and returns `shell/AeStatusMenu.tsx` to what it
+was before 0509; it adds no sync surface.
+
+Patch 0512 (2026-11-30), four tray and approval card fixes plus the neutral plan wait. Upstream-owned
+files: `web/src/components/blocks/ApprovalCard.tsx` (the `WRAPPING_BUTTON` constant beside
+`EMPTY_CODEX_PERSIST_MODES` and one `className` line on each of the four long-label buttons),
+`ApprovalCard.stories.tsx` (one story) and `ApprovalCard.test.tsx` (one test). The shared
+`components/ui/button.tsx` is unchanged: the constant overrides its `h-7`, `whitespace-nowrap` and
+`shrink-0`, and `min-h-7` and `py-[3px]` repeat the `sm` size's height, so a sync that changes that size
+or the icon's size must change the constant too. A sync conflicts if upstream edits those buttons.
+Everything else is in files of our own (`AeActionDock.tsx`, `components/aeProgress/`,
+`lib/aeActionDock.ts`, `lib/aeProgress.ts` and their tests). The tray's observer finds the message box
+by upstream's `data-composer-card` attribute (`composer/ChatComposer.tsx`).
+
+Patch 0513 (2026-11-30), the question pop-up's reading block and choice tiles, touches upstream's `AskUserQuestionForm.tsx`
+(the option list is now `AeOptionTile` in a grid, the footer wraps, and the legend shows the question part) and its stories,
+plus one-line calls to `aeSplitReading` in `ApprovalCard.tsx`, `aeCodexQuestions.ts`, `useAeActionDockItems.ts`,
+`aeActionDock.ts`, `aeSessionPeek.ts` and `aeVoiceMode.ts`. A sync that restyles the option rows or the footer of that form
+will conflict there. New files: `lib/aeReadFirst.ts`, `components/blocks/AeReadFirst.tsx`,
+`components/blocks/AeOptionTile.tsx` and two suites. Answer keys and values are unchanged. The same rule lives in Python as
+`split_reading` in `ae_omni_policies/question_shape.py`; keep the two test tables equal.
+
+Patch 0514 (2026-11-30), the review fixes on 0513, touches upstream's `AskUserQuestionForm.stories.tsx` (a `StoryQueryRouter`
+decorator) and `aeVoiceMode.ts` (`questionSpeech`). The rest is in files of our own (`aeReadFirst.ts`, `AeOptionTile.tsx`,
+`aeMasterCard.ts`, `AeQuestionCard.tsx` and their tests). Replay it after 0513. The relay's `has_reading` card field and the
+sentence it draws come from `ae_omni_policies/relay.py`; the web parser rejects keys it does not know, so ship the two together.
+
+Patch 0515 (2026-11-30), one tray per row of the workspace bar and an aligned time column on the
+timeline. No upstream-owned file changes: it edits only files of our own (`components/AeActionDock.tsx`,
+`components/aeProgress/AeProgressSheet.tsx`, `lib/aeProgress.ts` and their tests), so a sync has
+nothing new to conflict with. `0516` changes only our own `AeProgressTrack.stories.tsx`, so the open
+stories click the opener of their own tray. `0517` is visual fixes in our own `AeActionDock.tsx`,
+`AeProgressSheet.tsx` and the stories. `0518` is review fixes in our own `AeActionDock.tsx`,
+`AeProgressSheet.tsx`, `lib/aeProgress.ts` and their tests. `0519` keeps the dock's buttons from
+submitting the message box, in our own `AeActionDock.tsx`, `AePrCards.tsx` and the dock's tests;
+the shared `components/ui/button.tsx` and the shared cards are unchanged. If a sync gives a shared
+card its own `<form>`, check it against the dock's click guard, which cancels submits in the dock.
+
+Patch 0520 (2026-12-01), the "Explain more" button on Claude's question pop-up, touches upstream's `AskUserQuestionForm.tsx` (an optional `onExplainMore` prop and the footer button; Cancel keeps `ml-auto` only without it) and `ApprovalCard.tsx` (the handler, gated on `policyName`, one branch in the answered pill and an import), plus their tests and stories. The rest is in files of our own (`aeExplainMore.ts`, its test and `tests/server/integration/test_sessions_ae_explain_more.py`, which imports helpers from upstream's `test_sessions_permission_request_hook.py`). Replay it after 0514. It relies on `routes_hooks.py` copying a decline's `content.feedback` into the PermissionRequest decision's `message`.
+
+Patch 0521 (2026-12-01), the review fixes on 0520, touches upstream's `ApprovalCard.tsx` (one `aeCanExplainMore` condition for the button and the pill; answers count as submitted only on an accept), `AskUserQuestionForm.tsx` (Explain more and Cancel in one right-aligned group, Cancel declared once) and `ApprovalCard.test.tsx`; replay it after 0520.
+
+Patch 0523 (2026-12-01), merged receipts that open only with Mark session done, touches only files of our own: `AePrCards.tsx` (the inline receipt's open state is derived from the offer and a tap), `aeReviewOffer.ts` (`useAeReviewOffer` accepts a null merge), the new `aeLastOpenReceipt.ts` and `AeInlinePrCards.test.tsx`. Replay it after 0522.
+
+Patch 0526 (2026-12-01), one frame for choice cards and the plan card, touches upstream's `ApprovalCard.tsx` (the choice branch and the answered branch now use `AeAnsweredLine`, `aeChoiceCardParts` and `AeReadFirst`; the plan line "Claude finished planning" is gone; a `useAeRevealTop` call and a ref on the pending card), `ExitPlanModeReview.tsx` (rewritten body: plan in `AeReadFirst`, three `AeActionTile`s), `AeChoiceButtons.tsx` (tiles and Dismiss in place of buttons and Reject), `AeReadFirst.tsx` (four optional props), `AeOptionTile.tsx` (its class string now comes from `lib/aeTile.ts`), `lib/aeChoiceButtons.ts` (one exact-value rule for "Do not send") and the tests and stories of those. New files of our own: `AeActionTile.tsx`, `AeAnsweredLine.tsx`, `lib/aeChoiceCard.ts`, `lib/aeRevealTop.ts`, `lib/aeTile.ts`, `hooks/useAeRevealTop.ts`. A sync may conflict in the choice and answered branches of `ApprovalCard.tsx`; replay after 0521.
+
+Patch 0527 (2026-12-01), the review fixes on 0526, touches upstream's `ApprovalCard.tsx` (answered branches pass the requester line and policy label; question keys map back through the card's questions; the choice card caps its description), `AeChoiceButtons`-adjacent `lib/aeChoiceButtons.ts` (two unused helpers removed) and our own `AeAnsweredLine.tsx`, `lib/aeChoiceCard.ts`, `lib/aeRevealTop.ts`, `hooks/useAeRevealTop.ts` and their tests; replay it after 0526.
+
+Patch 0528 (2026-12-01), round 2 on 0526, touches upstream's `ApprovalCard.tsx` (a hidden marker inside the pending card replaces a ref that React 18 dropped from `Alert`), our own `hooks/useAeRevealTop.ts`, `lib/aeChoiceCard.ts` and `AeAnsweredLine.tsx`. No upstream logic is copied.
+
+Patch 0529 (2026-12-01) changes only our own `AeAnsweredLine.tsx` classes and two tests that pin them.
+
+Patch 0533 (2026-12-01), the question reading at full height, touches upstream's `AskUserQuestionForm.tsx` (passes `question` to `AeReadFirst`), its test and stories, and our own `AeReadFirst.tsx`, `AeReadFirst.css`, `AeReadFirst.test.tsx`, `lib/aeReadingLayout.ts` and its test. The table rules target Streamdown's `data-streamdown` attributes (`table-wrapper`, `table`, `table-cell`, `table-header-cell`); if a sync renames them, the reading's tables go back to one line per cell. Replay it after 0532.
+
+Patch 0534 (2026-12-01) touches `omnigent/server/routes/sessions/routes_hooks.py` (the preview cut and the `content_truncated` extra, two comments reworded; a sync could conflict around `preview_str` and `extras`), adds `omnigent/server/routes/sessions/ae_preview_cap.py` and `tests/server/integration/test_ae_permission_preview_cap.py`, and threads a `contentTruncated` field beside `allowAllEdits` through `web/src/lib/sse.ts`, `events.ts`, `blockStream.ts`, `blocks.ts`, `renderItems.ts`, `pages/InboxPage.tsx`, `components/AeDockChildPrompt.tsx` and `components/blocks/ApprovalCard.tsx` (a sync could conflict wherever `allowAllEdits` is passed). Logic is in `lib/aeApprovalSummary.ts` and `hooks/useAeAiSummary.ts`; `AeApprovalSummary.tsx` changes one tag string. Tests: `AeApprovalSummary.test.tsx`, `aeApprovalSummary.test.ts`, `useAeAiSummary.test.tsx`, `sse.test.ts`; three stories in `ApprovalCard.stories.tsx`.
+
+Patch 0535 (2026-12-01) changes `web/src/lib/aeApprovalSummary.ts` (the failed-parse key scan reads top-level keys only) and a comment in `web/src/hooks/useAeAiSummary.ts`; the rest is tests (`AeDockChildPrompt.test.tsx` is new; `ApprovalCard.test.tsx`, `InboxPage.test.tsx`, `blockStream.test.ts`, `aeApprovalSummary.test.ts`, `useAeAiSummary.test.tsx` gain cases).
+
+Patch 0536 (2026-12-01) changes one condition in `web/src/lib/aeApprovalSummary.ts` (the failed-parse key scan skips a match that follows a backslash) and tests (`AeDockChildPrompt.test.tsx`, `ApprovalCard.test.tsx`, `aeApprovalSummary.test.ts`).
+
+Patch 0540 (2026-12-01) touches `omnigent/server/routes/sessions/ae_preview_cap.py` (new in 0534: the cap is 16,384 and `ae_cut_preview` takes a `cap`), `omnigent/server/routes/_antigravity_elicitation.py` (the preview is cut with `ae_cut_preview` at 1,024 and stamps `content_truncated`; a sync could conflict around `_agy_permission_params`), `web/src/components/blocks/AeApprovalSummary.tsx` (the write and destructive branch is rebuilt), `AeActionTile.tsx` (a `testId`), `ApprovalCard.tsx` (the tile handlers; the summary branch passes `actions`, `revealRef` and `requestPhase`), `web/src/lib/aeRevealTop.ts` and `web/src/hooks/useAeRevealTop.ts` (the space under a card counts), and new files `web/src/lib/aePermissionActions.ts` and its test, `AePermissionClicks.test.tsx`. Tests and stories changed: `AeApprovalSummary`, `AeApprovalPreview`, `AeClampedMessage` and `ApprovalCard` tests, `aeApprovalSummary.test.ts`, `aeRevealTop.test.ts`, `ApprovalCard.stories.tsx`, and the server tests `test_ae_permission_preview_cap.py` and `test_antigravity_elicitation.py`.
+
+Patch 0541 (2026-12-01) adds two lines and a comment to each of the Cursor and generic native permission hooks in `omnigent/server/routes/sessions/routes_hooks.py` (stamp `content_truncated` for a preview of 1,024 characters or more when no `ask_user_question` rides along; a sync could conflict around `extras["ask_user_question"]`), and small edits to `web/src/components/blocks/AeApprovalSummary.tsx` (code start state, policy label wrap, `plainLabel` on tiles) and `AeActionTile.tsx` (`plainLabel`, `aria-describedby`). The rest is tests, a story and the `justfile` smoke list.
+
+Patch 0542 (2026-12-01) changes `web/src/hooks/useAeRevealTop.ts` (finds the scroller on each frame, keeps the reveal held for the 1.5 second watch) and adds `aeShouldHoldTop` to `web/src/lib/aeRevealTop.ts`; the rest is tests in `aeRevealTop.test.ts`.
+
+Patch 0543 (2026-12-01) changes `web/src/hooks/useAeRevealTop.ts` again (timer handling, an early return, a settled flag, the header comment); the rest is tests (`aeRevealTop.test.ts`, new `useAeRevealTop.test.tsx`).
+
+Patch 0544 (2026-12-01) touches only `web/src/hooks/useAeRevealTop.test.tsx` (a harness component and a typed helper).
+
+Patch 0545 (2026-12-01) changes `web/src/hooks/useAeRevealTop.ts` (three lines: the settle condition and the resize callback); the rest is `useAeRevealTop.test.tsx`.
+
+Patch 0546 (2026-12-02) rewrites `JumpToQuestion` in `web/src/components/blocks/AeReadFirst.tsx` (geometry instead of the first observer entry; a sync could conflict there) and adds the word `export` to `scrollParent` in `web/src/hooks/useAeRevealTop.ts`. The rest is the new `lib/aeJumpPill.ts`, tests and the `justfile` test list.
+
+Patch 0547 (2026-12-02) edits only `JumpToQuestion` in `web/src/components/blocks/AeReadFirst.tsx` again (scroller lookup inside the measure, edge minus the chat fade) and `lib/aeJumpPill.ts`; the rest is tests.
+
+Patch 0548 (2026-12-02) renames `target` to a local `el` inside `JumpToQuestion`'s effect in `AeReadFirst.tsx`; no behavior change.
+
+Patch 0549 (2026-12-02) adds one early return to `bind()` in `JumpToQuestion` (`AeReadFirst.tsx`); the rest is tests.
+
+Patch 0550 (2026-12-02) touches `web/src/components/blocks/AeApprovalSummary.tsx` (the `startOpen` condition and the removed `requestPhase` prop), one line in `ApprovalCard.tsx` (the prop it passed) and two test files. A sync could conflict around the `AeApprovalPreview` call in `AeApprovalSummary`; keep `startOpen={risk === "destructive" || truncated === true}`.
+
+Patch 0551 (2026-12-02) adds one line (`{peekLine}`) to the write card in `AeApprovalSummary.tsx`, next to `{codeBlock}`; a sync could conflict there.
+
+Patch 0552 (2026-12-02) adds `AeOptionDetails.tsx` and `aeSplitDescription`, and reshapes `AeOptionTile.tsx` (the tile becomes a `div` holding the label, a Details button and the panel) and two lines of `AskUserQuestionForm.tsx`; the rest is stories and tests.
+
+Patch 0553 (2026-12-02) changes `AeOptionTile.tsx` (a generated panel id, the button placement, `aria-describedby`) and the trimming in `aeReadFirst.ts`; the rest is stories and tests.
+
+Patch 0554 (2026-12-02) rewrites the read branch of `AeApprovalSummary` and gives `AeApprovalPreview` one optional `controlled` prop so the caller can draw the Details toggle; every other caller is unchanged, and the write and destructive cards are untouched.
+
+Patch 0555 (2026-12-02) only adds the stories file `AeApprovalSummaryRow.stories.tsx`; no existing upstream file changes.
+
+Patch 0556 (2026-12-02) edits only the read branch of `AeApprovalSummary` (details start open when the code is cut off, a container query replaces the viewport query, long values wrap) plus the stories and tests from 0554 and 0555.
+
+Patch 0557 (2026-12-01) touches `web/src/components/blocks/AeQuestionCard.tsx` (the reading box, the answered toggle, `revealRef`, `overflow-clip` on the ask card), `web/src/lib/aeMasterCard.ts` (`reading`, the tool-name gate), `web/src/components/blocks/ApprovalCard.tsx` (two lines: `revealRef={cardRef}`; two hook calls gain `toolName`), their tests, a new `AeQuestionCard.stories.tsx` and `web/src/lib/aeReadingCodePoints.json` (the list the Python and web tests share). A sync could conflict at the early returns for the master cards in `ApprovalCard.tsx`.
+
+Patches 0558 to 0560 (2026-12-01; 0559 renames one shadowed variable, 0560 stops stripping tabs and line breaks before two of the patterns) touch `web/src/lib/aeMasterCard.ts` (two more patterns in `aeReadingShowable`), its test and `aeReadingCodePoints.json` (whole-string cases both suites run). No other file; a conflict can only come from a sync that changes `INVISIBLE` there.
+
+Patches 0563 to 0565 (2026-12-02; 0564 and 0565 keep a deploy seen waiting past the four-hour window, through its live line) touch `web/src/hooks/useAeActionDockItems.ts` (the transcript link scan is gone; the tracked list is the source), `web/src/lib/aeActionDock.ts` (`aeDockTrackedPrs`, `aeDockDeployRecent`) and their tests. All four are the fork's own files, so a sync cannot conflict here.
+
+Patch 0568 (2026-12-02) adds `omnigent/runner/ae_child_connectors.py` and its test, and edits `omnigent/runner/native/orchestration.py` in four places: a `skip_connectors` field on `_ClaudeSessionLaunchMetadata`, one line in each of the two builders that fill it, and a call beside `apply_child_auto_compact_window` in the Claude terminal launch. A sync could conflict only where those lines sit.

@@ -3,6 +3,7 @@
 // its vault expiry and Edit and Rotate links. Every call is mocked: the route
 // is GET /v1/ae/secrets.
 import type { ExtensionContext } from "@omnigent/extension-sdk";
+import { OPEN_KEY_EVENT } from "../src/cardNav";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SecretKey, SecretsStatus } from "../src/api";
 import {
@@ -16,10 +17,10 @@ import {
   metaItems,
   noticeTexts,
   okLine,
-  pillText,
   problems,
   secretsSection,
   secretsTile,
+  stateWords,
   toneOf,
 } from "../src/secrets";
 import { isOpen, resetSectionState } from "../src/sections";
@@ -96,7 +97,7 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
   return node;
 }
 
-const pill = (node: ParentNode) => node.querySelector(".fabric-state")?.textContent;
+const pill = (node: ParentNode) => node.querySelector(".band-st")?.textContent;
 const notices = (node: ParentNode) =>
   [...node.querySelectorAll(".notice")].map((item) => item.textContent);
 const rowOf = (node: ParentNode, key: string) =>
@@ -122,11 +123,14 @@ describe("the words", () => {
   it("turns red only for a missing required key", () => {
     expect(toneOf(status())).toBe("on");
     expect(toneOf(status(["AE_GITHUB_TOKEN"]))).toBe("on");
+    expect(stateWords(status())).toMatchObject({ text: "All 4 stored", tone: "ok" });
+    // An optional key that is not set is not a problem, and not "all" either.
+    expect(stateWords(status(["AE_GITHUB_TOKEN"]))).toMatchObject({ text: "3 of 4 stored", tone: "ok" });
     expect(toneOf(status(["POSTGRES_PASSWORD"]))).toBe("failed");
-    expect(pillText(status())).toBe("All present");
-    expect(pillText(status(["POSTGRES_PASSWORD", "OMNIGENT_OIDC_COOKIE_SECRET"]))).toBe(
-      "2 required missing",
-    );
+    expect(stateWords(status(["POSTGRES_PASSWORD", "OMNIGENT_OIDC_COOKIE_SECRET"]))).toMatchObject({
+      text: "2 need you",
+      tone: "err",
+    });
   });
 
   it("counts the keys and says when the vault was read", () => {
@@ -142,10 +146,11 @@ describe("the words", () => {
     const expired = { expiry_state: "expired" as const, expires: "2026-10-01T00:00:00Z" };
     const required = status([], { POSTGRES_PASSWORD: expired });
     expect(toneOf(required)).toBe("failed");
-    expect(pillText(required)).toBe("1 required expired");
+    expect(stateWords(required)).toMatchObject({ text: "1 needs you", tone: "err" });
     expect(secretsTile(required, null).health).toBe("problem");
     const optional = status([], { AE_GITHUB_TOKEN: expired });
-    expect(toneOf(optional)).toBe("on");
+    // The state says what its tiles say: one amber tile is one that needs the owner.
+    expect(stateWords(optional)).toMatchObject({ text: "1 needs you", tone: "warn" });
     expect(secretsTile(optional, null)).toMatchObject({ health: "attention", note: "1 expired" });
     const soon = status([], { AE_GITHUB_TOKEN: { expiry_state: "soon" } });
     expect(secretsTile(soon, null)).toMatchObject({ health: "attention", note: "1 expiring soon" });
@@ -210,8 +215,8 @@ describe("the section", () => {
   it("lists every key, required first, with its state, use and vault name", async () => {
     const { context } = stubContext([ok(status())]);
     const node = await mount(context);
-    expect(pill(node)).toBe("All present");
-    expect(node.querySelector(".card-fabric")?.classList.contains("fabric-on")).toBe(true);
+    expect(pill(node)).toBe("All 4 stored");
+    expect(node.dataset.tone).toBe("ok");
     const keys = [...node.querySelectorAll(".secret-name")].map((item) => item.textContent);
     expect(keys).toEqual([...REQUIRED, ...OPTIONAL].map(([key]) => key));
     const github = rowOf(node, "AE_GITHUB_TOKEN");
@@ -316,8 +321,8 @@ describe("the section", () => {
       ok(status(["OMNIGENT_OIDC_COOKIE_SECRET", "AE_DATABRICKS_CLIENT_ID"])),
     ]);
     const node = await mount(context);
-    expect(pill(node)).toBe("1 required missing");
-    expect(node.querySelector(".card-fabric")?.classList.contains("fabric-failed")).toBe(true);
+    expect(pill(node)).toBe("1 needs you");
+    expect(node.dataset.tone).toBe("err");
     const missing = rowOf(node, "OMNIGENT_OIDC_COOKIE_SECRET");
     expect(missing?.classList.contains("secret-missing")).toBe(true);
     expect(missing?.querySelector(".secret-state")?.textContent).toBe("Missing");
@@ -351,7 +356,7 @@ describe("the section", () => {
     window.dispatchEvent(new Event("focus"));
     await flush();
     expect(request).toHaveBeenCalledTimes(2);
-    expect(pill(node)).toBe("1 required missing");
+    expect(pill(node)).toBe("1 needs you");
   });
 
   it("leaves the card alone when a focus read brings the same answer", async () => {
@@ -372,15 +377,27 @@ describe("the section", () => {
     const node = await mount(context);
     window.dispatchEvent(new Event("focus"));
     await flush();
-    expect(pill(node)).toBe("All present");
+    expect(pill(node)).toBe("All 4 stored");
     expect(notices(node).at(-1)).toMatch(/^The secrets could not be read/);
   });
 
   it("shows only the failure when the first read fails", async () => {
     const { context } = stubContext([failed(500, "boom")]);
     const node = await mount(context);
-    expect(node.querySelector(".card-fabric")).toBeNull();
+    expect(node.querySelector(".secrets-card")).toBeNull();
+    expect(pill(node)).toBe("Could not be readNot read");
     expect(notices(node)[0]).toMatch(/^The secrets could not be read/);
+  });
+
+  it("says the answer is old once a failed read leaves it standing, with no other read", async () => {
+    const { context } = stubContext([ok(status()), failed(500, "down")]);
+    const node = await mount(context);
+    await vi.advanceTimersByTimeAsync(60_000);
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+    expect(pill(node)).toMatch(/^All 4 stored/);
+    await vi.advanceTimersByTimeAsync(62_000);
+    expect(pill(node)).toMatch(/^Not refreshed since /);
   });
 
   it("stops reading once deactivated", async () => {
@@ -397,20 +414,33 @@ describe("the section", () => {
 
 const groupsOf = (node: ParentNode) => node.querySelector<HTMLElement>(".secret-groups");
 const toggleOf = (node: ParentNode) => node.querySelector<HTMLButtonElement>(".secret-toggle");
-const chipsOf = (node: ParentNode) =>
-  [...node.querySelectorAll<HTMLElement>(".secret-chip")].map((chip) => chip.dataset.key);
+const tilesOf = (node: ParentNode) =>
+  [...node.querySelectorAll<HTMLElement>(".svc")].map((tile) => [
+    tile.querySelector("b")?.textContent,
+    tile.querySelector(".svc-words")?.textContent,
+    tile.dataset.tone,
+  ]);
+
+const tileOf = (node: ParentNode, name: string) =>
+  [...node.querySelectorAll<HTMLButtonElement>(".svc-link")].find((tile) => tile.querySelector("b")!.textContent === name)!;
+const pressTile = (node: ParentNode, name: string) => tileOf(node, name).click();
 
 describe("collapsed and open", () => {
-  it("starts collapsed with one green line when nothing needs the owner", () => {
+  it("starts collapsed, a tile a service, when nothing needs the owner", () => {
     const node = card(status());
     expect(groupsOf(node)?.hidden).toBe(true);
     expect(toggleOf(node)?.getAttribute("aria-expanded")).toBe("false");
     expect(toggleOf(node)?.textContent).toBe("Show 4 keys");
-    expect(node.querySelector(".secret-okline")?.textContent).toBe(
-      "Nothing needs you. Next expiry: none set.",
-    );
-    expect(chipsOf(node)).toEqual([]);
-    expect(node.querySelector(".fabric-name")?.textContent).toBe("Secrets on this box");
+    expect(stateWords(status()).title).toMatch(/^Nothing needs you\. Next expiry: none set\. 4 keys, 2 required, 0 expiring, vault read /);
+    expect(tilesOf(node)).toEqual([
+      ["Database", "Stored, not tested", "none"],
+      ["Microsoft sign-in", "Stored, not tested", "none"],
+      ["GitHub", "Stored, not tested", "none"],
+      ["Databricks", "Stored, not tested", "none"],
+    ]);
+    // Every tile is a button, closed, and none is a link away.
+    expect([...node.querySelectorAll(".svc button")].map((tile) => tile.getAttribute("aria-expanded"))).toEqual(["false", "false", "false", "false"]);
+    expect(node.querySelectorAll(".svc a")).toHaveLength(0);
   });
 
   it("opens and closes the rows and remembers it", () => {
@@ -425,21 +455,112 @@ describe("collapsed and open", () => {
     expect(isOpen("secrets-keys", true)).toBe(false);
   });
 
-  it("chips only the keys that need the owner, worst first, and links each to Rotate", () => {
+  it("puts the services that need the owner first, worst first, and keeps Rotate in the panel", () => {
     const answer = status(["POSTGRES_PASSWORD", "AE_DATABRICKS_CLIENT_ID"], {
       AE_GITHUB_TOKEN: { expiry_state: "soon", days_left: 21 },
     });
     const node = card(answer);
-    // An unset optional key is not a problem; a missing required one is.
-    expect(chipsOf(node)).toEqual(["POSTGRES_PASSWORD", "AE_GITHUB_TOKEN"]);
-    const soon = node.querySelector<HTMLAnchorElement>('.secret-chip[data-key="AE_GITHUB_TOKEN"]');
-    expect(soon?.tagName).toBe("A");
-    expect(soon?.textContent).toBe("PR cards and Mergeexpires in 21d");
-    expect(soon?.getAttribute("rel")).toBe("noopener noreferrer");
-    const missing = node.querySelector('.secret-chip[data-key="POSTGRES_PASSWORD"]');
-    expect(missing?.tagName).toBe("SPAN");
-    expect(missing?.classList.contains("chip-err")).toBe(true);
-    expect(node.querySelector(".secret-okline")).toBeNull();
+    // An unset optional key makes no tile; a missing required one does.
+    expect(tilesOf(node)).toEqual([
+      ["Database", "Missing", "err"],
+      ["GitHub", "Expires in 21 days", "warn"],
+      ["Microsoft sign-in", "Stored, not tested", "none"],
+    ]);
+    pressTile(node, "GitHub");
+    const rotate = [...node.querySelectorAll<HTMLAnchorElement>(".svc-panel a")].find((link) => link.textContent!.includes("Rotate"))!;
+    expect(rotate.target).toBe("_blank");
+    expect(rotate.rel).toBe("noopener noreferrer");
+  });
+
+  it("closes the open service on Escape from its tile, unless something else took that Escape", () => {
+    const node = card(status());
+    document.body.append(node);
+    pressTile(node, "GitHub");
+    const tile = tileOf(node, "GitHub");
+    tile.focus();
+    const esc = () => new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    const taken = esc();
+    taken.preventDefault();
+    tile.dispatchEvent(taken);
+    expect(node.querySelector(".svc-panel")).not.toBeNull();
+    tile.dispatchEvent(esc());
+    expect(node.querySelector(".svc-panel")).toBeNull();
+    expect(document.activeElement).toBe(tile);
+  });
+
+  it("opens one service's keys right after its tile, as the full list draws them", () => {
+    const node = card(status());
+    document.body.append(node);
+    pressTile(node, "GitHub");
+    const panel = node.querySelector<HTMLElement>(".svc-panel")!;
+    const tile = tileOf(node, "GitHub");
+    expect(tile.getAttribute("aria-expanded")).toBe("true");
+    expect(tile.getAttribute("aria-controls")).toBe(panel.id);
+    expect(tile.closest(".svc")!.nextElementSibling).toBe(panel);
+    expect(panel.querySelector(".svc-panel-top")!.textContent).toContain("GitHubStored, not tested, 1 key");
+    expect(panel.querySelector(".secret-row")!.textContent).toBe(groupsOf(node)!.querySelector('[data-key="AE_GITHUB_TOKEN"]')!.textContent);
+    // Another service takes its place; the same one closes it.
+    pressTile(node, "Databricks");
+    expect(node.querySelectorAll(".svc-panel")).toHaveLength(1);
+    expect(tile.getAttribute("aria-expanded")).toBe("false");
+    pressTile(node, "Databricks");
+    expect(node.querySelector(".svc-panel")).toBeNull();
+    // The cross and Escape give the focus back to the tile.
+    pressTile(node, "GitHub");
+    const cross = node.querySelector<HTMLButtonElement>(".svc-close")!;
+    expect(cross.getAttribute("aria-label")).toBe("Close GitHub");
+    cross.focus();
+    cross.click();
+    expect(document.activeElement).toBe(tile);
+    pressTile(node, "GitHub");
+    const inner = node.querySelector<HTMLButtonElement>(".svc-close")!;
+    inner.focus();
+    inner.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(node.querySelector(".svc-panel")).toBeNull();
+    expect(document.activeElement).toBe(tile);
+  });
+
+  it("shows a missing key in the panel of its service", () => {
+    const node = card(status(["POSTGRES_PASSWORD"]));
+    pressTile(node, "Database");
+    expect(node.querySelector(".svc-panel")!.textContent).toContain("Missing, 1 key");
+    expect(node.querySelector(".svc-panel .secret-missing")).not.toBeNull();
+  });
+
+  it("keeps the panel and the focus over a new read, and lets a service that left take its panel along", async () => {
+    const { context } = stubContext([ok(status()), ok(status()), ok(status(["AE_GITHUB_TOKEN"]))]);
+    const node = await mount(context);
+    pressTile(node, "GitHub");
+    node.querySelector<HTMLElement>(".svc-close")!.focus();
+    const again = async () => {
+      vi.setSystemTime(Date.now() + 3_600_000);
+      window.dispatchEvent(new Event("focus"));
+      await flush();
+    };
+    await again();
+    expect(node.querySelector(".svc-panel b")?.textContent).toBe("GitHub");
+    expect(document.activeElement).toBe(node.querySelector(".svc-close"));
+    await again();
+    expect(node.querySelector(".svc-panel")).toBeNull();
+    expect(document.activeElement).toBe(toggleOf(node));
+  });
+
+  it("opens the service of a key when Needs you asks for it, also before the first read", async () => {
+    const { context } = stubContext([ok(status())]);
+    const node = secretsSection();
+    document.getElementById("root")!.appendChild(node);
+    activateSecrets(context, node);
+    node.tabIndex = -1;
+    node.focus();
+    const jump = (key: string) => !node.dispatchEvent(new CustomEvent(OPEN_KEY_EVENT, { cancelable: true, detail: key }));
+    expect(jump("AE_GITHUB_TOKEN")).toBe(false);
+    await flush();
+    expect(node.querySelector(".svc-panel b")?.textContent).toBe("GitHub");
+    expect(document.activeElement).toBe(tileOf(node, "GitHub"));
+    expect(jump("AE_DATABRICKS_CLIENT_ID")).toBe(true);
+    expect(node.querySelector(".svc-panel b")?.textContent).toBe("Databricks");
+    expect(jump("NOT_A_KEY")).toBe(false);
+    expect(node.querySelector(".svc-panel b")?.textContent).toBe("Databricks");
   });
 
   it("names the nearest expiry when nothing needs the owner", () => {
@@ -465,7 +586,7 @@ describe("the host key and last worked", () => {
     answer.required.push(host(false));
     answer.host_missing = ["CLAUDE_CODE_OAUTH_TOKEN"];
     expect(toneOf(answer)).toBe("failed");
-    expect(pillText(answer)).toBe("1 required missing");
+    expect(stateWords(answer)).toMatchObject({ text: "1 needs you", tone: "err" });
     expect(secretsTile(answer, null).health).toBe("problem");
     const node = card(answer);
     expect(rowOf(node, "CLAUDE_CODE_OAUTH_TOKEN")?.querySelector(".secret-tag")?.textContent).toBe(
@@ -486,7 +607,7 @@ describe("the host key and last worked", () => {
     });
     answer.failing = ["POSTGRES_PASSWORD"];
     expect(toneOf(answer)).toBe("failed");
-    expect(pillText(answer)).toBe("1 required refused");
+    expect(stateWords(answer)).toMatchObject({ text: "1 needs you", tone: "err" });
     expect(problems(answer).map((p) => p.text)).toEqual(["refused (401)"]);
     const node = card(answer);
     expect(rowOf(node, "POSTGRES_PASSWORD")?.querySelector(".check-failed")?.textContent).toMatch(
@@ -502,7 +623,7 @@ describe("the host key and last worked", () => {
       AE_GITHUB_TOKEN: { check: "failed", checked_at: "2026-10-20T14:07:00Z", check_detail: "401" },
     });
     expect(toneOf(answer)).toBe("warn");
-    expect(card(answer).classList.contains("secrets-warn")).toBe(true);
+    expect(card(answer).querySelector<HTMLElement>(".svc")?.dataset.tone).toBe("warn");
     expect(secretsTile(answer, null).health).toBe("attention");
   });
 
@@ -530,7 +651,7 @@ describe("the host key and last worked", () => {
     expect(node.querySelector(".secret-check")).toBeNull();
     expect(node.querySelector(".secret-tag")).toBeNull();
     expect(toneOf(old)).toBe("on");
-    expect(pill(node)).toBe("All present");
+    expect(stateWords(old).text).toBe("All 4 stored");
   });
 });
 
@@ -601,7 +722,7 @@ describe("the Needs you link (2026-11-06)", () => {
     resetAttention();
 
     const node = card(status());
-    const link = () => node.querySelector(".fabric-acts .needs-link-btn");
+    const link = () => node.querySelector(".band-foot .needs-link-btn");
     expect(link()).toBeNull();
     setAttention(needOverview([needItem("secrets-1", { source: "secrets", kind: "secret-missing" })]));
     expect(link()?.textContent).toBe("See in Needs you");

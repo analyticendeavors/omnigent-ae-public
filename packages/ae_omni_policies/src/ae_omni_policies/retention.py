@@ -23,7 +23,8 @@ deleted only when :func:`keep_reason` finds no reason to keep it:
 - it has an approval outstanding, or an open gate (``ae.gate=open``);
 - its ``ae.status`` is ``working``, ``blocked``, ``review`` or ``parked``, or
   it is neither ``reference`` nor archived;
-- its title is no longer the task's name: the owner renamed it, so they kept it.
+- its title is no longer the task's name: the owner renamed it, so they kept it;
+- it is a quiet run (:mod:`ae_omni_policies.scheduled_quiet`) the sweep has not judged yet.
 
 No migration: the first firing after deploy walks every run row the task has,
 so the existing backlog goes under the same rules. A task with
@@ -63,16 +64,26 @@ RUNS_PAGE = 200
 MAX_RUN_PAGES = 50
 
 
-def keep_reason(conv: Conversation, *, task_name: str, just_fired: str, live: str) -> str | None:
+def keep_reason(
+    conv: Conversation,
+    *,
+    task_name: str,
+    just_fired: str,
+    live: str,
+    quiet_pending: frozenset[str] = frozenset(),
+) -> str | None:
     """Why *conv*, a run session older than the kept window, must stay; ``None`` to delete.
 
     :param conv: The run session, fresh from the store.
     :param task_name: The task's name, the title every run session starts with.
     :param just_fired: The session the current firing created.
     :param live: :func:`live_state` of *conv*: ``idle``, ``running`` or ``failed``.
+    :param quiet_pending: Quiet runs not yet judged (:mod:`ae_omni_policies.quiet_runs`).
     """
     if conv.id == just_fired:
         return "the run that just fired"
+    if conv.id in quiet_pending:
+        return "quiet run not yet judged"
     if conv.parent_conversation_id is not None or conv.kind != "default":
         return "not a top-level session"
     if live == RUNNING:
@@ -132,6 +143,10 @@ async def prune_after_fire(event: FireEvent) -> list[str]:
 
     :returns: The ids deleted, oldest last.
     """
+    from ae_omni_policies import (
+        scheduled_quiet,
+    )  # late: keeps this module free of the package import cycle
+
     task = event.task
     keep = task.keep_runs
     if keep is None or delete_session_server_side is None:
@@ -139,6 +154,13 @@ async def prune_after_fire(event: FireEvent) -> list[str]:
     deps = event.deps
     store = deps.conversation_store
     ids = await asyncio.to_thread(run_conversation_ids, deps.scheduled_task_store, task.id)
+    try:
+        quiet_pending = frozenset(
+            await asyncio.to_thread(scheduled_quiet.pending_run_ids, deps.scheduled_task_store)
+        )
+    except scheduled_quiet.StoreError:
+        _logger.warning("retention: the quiet-run table is unreadable; nothing pruned this time")
+        return []
     existing = 0
     deleted: list[str] = []
     kept: dict[str, str] = {}
@@ -154,6 +176,7 @@ async def prune_after_fire(event: FireEvent) -> list[str]:
             task_name=task.name,
             just_fired=event.conversation_id,
             live=await live_state(store, conv),
+            quiet_pending=quiet_pending,
         )
         if reason is not None:
             kept[session_id] = reason

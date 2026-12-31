@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:30:45 -0800
+Subject: [PATCH] [ae-patch] Take no digit on permission and plan cards, and
+ send focus to the message box only after an answer
+
+---
+ .../components/KeyboardShortcutsDialog.tsx    |   5 +-
+ .../components/blocks/AeApprovalSummary.tsx   |   4 +-
+ .../blocks/AeCardKeys.cards.test.tsx          | 155 +++++++++++++++++-
+ .../components/blocks/AeCardKeys.stories.tsx  |   4 +-
+ .../components/blocks/AskUserQuestionForm.tsx |   1 +
+ .../components/blocks/ExitPlanModeReview.tsx  |   2 +-
+ web/src/components/chat/Transcript.tsx        |   1 +
+ web/src/hooks/useAeCardKeys.test.tsx          |   6 +-
+ web/src/hooks/useAeCardKeys.ts                |  36 ++--
+ web/src/lib/aeCardKeys.test.ts                |  31 +++-
+ web/src/lib/aeCardKeys.ts                     |  29 +---
+ 11 files changed, 215 insertions(+), 59 deletions(-)
+
+diff --git a/web/src/components/KeyboardShortcutsDialog.tsx b/web/src/components/KeyboardShortcutsDialog.tsx
+index 6e140429fc32f7ce9e7e57853f294a5174e50ea3..898e6aa6ce89e1333e4bc326d105349482819c4a 100644
+--- a/web/src/components/KeyboardShortcutsDialog.tsx
++++ b/web/src/components/KeyboardShortcutsDialog.tsx
+@@ -97,10 +97,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
+       },
+       { label: "Send the answer on a question card", keys: [ENTER_KEY] },
+       { label: "Cancel a question card (closes Details or Other first)", keys: ["Esc"] },
+-      {
+-        label: "Approval or plan card: 1 to 4 focus a button (focus inside the card); Esc rejects",
+-        keys: ["1…4"],
+-      },
++      { label: "Reject an approval card (focus inside it; no number keys there)", keys: ["Esc"] },
+       { label: "Open model picker", keys: [CTRL_KEY, SHIFT_KEY, "M"] },
+       { label: "Switch roles preset (1–9)", keys: [ALT_KEY, "1…9"] },
+       { label: "Focus chat input", keys: [CTRL_KEY, SHIFT_KEY, "L"] },
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 33ff6f16c4d9011be1355938afaa8a4d2586b484..8362ec65d957c9afb13a0d8afb0be322431fcf60 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -74,7 +74,7 @@ export function AeApprovalSummary({
+ }: AeApprovalSummaryProps) {
+   const { risk, kind, text, cwd, code, danger, truncated } = summary;
+   const [moreOpen, setMoreOpen] = useState(false);
+-  // Alert drops a ref, so a hidden marker finds the card. A digit only focuses tile n.
++  // Alert drops a ref, so a hidden marker finds the card. A permission card takes no digit.
+   const keysMarker = useRef<HTMLSpanElement>(null);
+   useAeCardKeyRegistration({
+     kind: "permission",
+@@ -224,7 +224,6 @@ export function AeApprovalSummary({
+             <Button
+               size="sm"
+               onClick={onApprove}
+-              data-ae-choice-index={1}
+               aria-label={`Approve: ${text}`}
+               componentId="approval.approve"
+             >
+@@ -235,7 +234,6 @@ export function AeApprovalSummary({
+               size="sm"
+               variant="outline"
+               onClick={onReject}
+-              data-ae-choice-index={2}
+               aria-label={`Reject: ${text}`}
+               componentId="approval.reject"
+             >
+diff --git a/web/src/components/blocks/AeCardKeys.cards.test.tsx b/web/src/components/blocks/AeCardKeys.cards.test.tsx
+index 42ea67d8c09a9377933e9eb983fa96f03666dd5c..937f0aab02728abcc68fdb060cc08ccfaf1bdb5c 100644
+--- a/web/src/components/blocks/AeCardKeys.cards.test.tsx
++++ b/web/src/components/blocks/AeCardKeys.cards.test.tsx
+@@ -23,7 +23,9 @@ function Keys({ children }: { children: ReactNode }) {
+   useAeCardKeys();
+   return (
+     <QueryClientProvider client={client}>
+-      <MemoryRouter>{children}</MemoryRouter>
++      <MemoryRouter>
++        <div data-ae-main-chat="">{children}</div>
++      </MemoryRouter>
+     </QueryClientProvider>
+   );
+ }
+@@ -125,14 +127,36 @@ const DETAILED = [
+ ];
+ 
+ describe("a digit never approves a permission card (real AeApprovalSummary)", () => {
+-  it("with focus inside, a digit only focuses tile n; Enter on it is the native press", () => {
++  it("with focus inside the card, a digit does nothing: no focus move, no approval", () => {
+     const p = permission();
+     render(<Keys>{main("p", p.node)}</Keys>);
+-    const tile = screen.getByRole("button", { name: /Approve once/ });
+     const inside = screen.getByRole("button", { name: /Not now/ });
+     inside.focus();
+-    press("1", inside);
+-    expect(document.activeElement).toBe(tile);
++    for (const n of ["1", "2", "3", "4"]) press(n, inside);
++    expect(document.activeElement).toBe(inside);
++    expect(p.approve).not.toHaveBeenCalled();
++  });
++  it("focus on the details toggle of a destructive card: a digit moves nothing and a question card gets nothing", () => {
++    const p = permission();
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main("p", p.node)}
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    const toggle = screen.getByTestId("ae-approval-details-toggle");
++    toggle.focus();
++    const ev = press("1", toggle);
++    expect(document.activeElement).toBe(toggle);
++    expect(p.approve).not.toHaveBeenCalled();
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(ev.defaultPrevented).toBe(false);
++    press("Enter", toggle);
+     expect(p.approve).not.toHaveBeenCalled();
+   });
+   it("from the page body no key reaches a permission card, Esc included", () => {
+@@ -281,6 +305,92 @@ describe("focus after an answer", () => {
+   });
+ });
+ 
++describe("focus after an answer goes to the message box only", () => {
++  const composer = (
++    <div data-composer-card>
++      <textarea aria-label="composer" />
++    </div>
++  );
++  it("a second question card that scrolls into view gets no focus, and Enter answers nothing", async () => {
++    const second = vi.fn();
++    function Pair() {
++      const [first, setFirst] = useState(true);
++      return (
++        <>
++          {first &&
++            main(
++              "a",
++              <AskUserQuestionForm
++                questions={QUESTION}
++                onSubmit={() => setFirst(false)}
++                onReject={vi.fn()}
++              />,
++            )}
++          {main(
++            "b",
++            <AskUserQuestionForm questions={QUESTION} onSubmit={second} onReject={vi.fn()} />,
++          )}
++        </>
++      );
++    }
++    render(
++      <Keys>
++        <Pair />
++        {composer}
++      </Keys>,
++    );
++    armUp();
++    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
++      top: 10,
++      bottom: 50,
++      left: 0,
++      right: 100,
++      width: 100,
++      height: 40,
++      x: 0,
++      y: 10,
++      toJSON: () => ({}),
++    });
++    // Two cards in view: a page digit does nothing; focus inside the first card answers it.
++    const inside = screen.getAllByRole("button", { name: "Rename it" })[0]!;
++    inside.focus();
++    press("1", inside);
++    await waitFor(() => expect(document.activeElement).toBe(document.body));
++    press("Enter");
++    expect(second).not.toHaveBeenCalled();
++  });
++  it("a digit that only opens Details, then a mouse answer, moves no focus", async () => {
++    function Host() {
++      const [open, setOpen] = useState(true);
++      return open
++        ? main(
++            "q",
++            <AskUserQuestionForm
++              questions={DETAILED}
++              onSubmit={() => setOpen(false)}
++              onReject={vi.fn()}
++            />,
++          )
++        : null;
++    }
++    render(
++      <Keys>
++        <Host />
++        {composer}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    fireEvent.click(screen.getByTestId("ask-user-question-send"));
++    await act(async () => {
++      await new Promise<void>((r) => {
++        setTimeout(r, 30);
++      });
++    });
++    expect(document.activeElement).toBe(document.body);
++  });
++});
++
+ describe("relay, ask and choice cards wait for the mis-tap guard", () => {
+   const relay = () => {
+     const onChoose = vi.fn();
+@@ -476,7 +586,7 @@ describe("AskUserQuestionForm keys", () => {
+ });
+ 
+ describe("ExitPlanModeReview keys", () => {
+-  it("a digit focuses tile n and never accepts; Esc closes the feedback box", () => {
++  it("takes no digit; Esc closes the feedback box", () => {
+     const onAccept = vi.fn();
+     const onAcceptAuto = vi.fn();
+     render(
+@@ -496,7 +606,7 @@ describe("ExitPlanModeReview keys", () => {
+     const tile1 = screen.getByRole("button", { name: /Yes, auto mode/ });
+     tile1.focus();
+     press("3", tile1);
+-    expect(document.activeElement).toBe(tile3);
++    expect(document.activeElement).toBe(tile1);
+     expect(onAccept).not.toHaveBeenCalled();
+     expect(onAcceptAuto).not.toHaveBeenCalled();
+     fireEvent.click(tile3);
+@@ -507,3 +617,34 @@ describe("ExitPlanModeReview keys", () => {
+     expect(screen.queryByTestId("exit-plan-mode-feedback")).toBeNull();
+   });
+ });
++
++describe("a link in the plan text", () => {
++  it("with focus on it, a digit moves nothing and a question card gets nothing", () => {
++    const onAcceptAuto = vi.fn();
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "p",
++          <ExitPlanModeReview
++            plan="See [the notes](https://example.com/notes)."
++            onAccept={vi.fn()}
++            onAcceptAuto={onAcceptAuto}
++            onReject={vi.fn()}
++          />,
++        )}
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    const link = screen.getByRole("link", { name: "the notes" });
++    link.focus();
++    press("1", link);
++    expect(document.activeElement).toBe(link);
++    expect(onAcceptAuto).not.toHaveBeenCalled();
++    expect(onSubmit).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/components/blocks/AeCardKeys.stories.tsx b/web/src/components/blocks/AeCardKeys.stories.tsx
+index 4553ae4882cca40c056965010c9721790a0cba5f..d14839484278e9fdfa7f5a580969068e365967b2 100644
+--- a/web/src/components/blocks/AeCardKeys.stories.tsx
++++ b/web/src/components/blocks/AeCardKeys.stories.tsx
+@@ -16,7 +16,7 @@ declare global {
+ function KeysFrame({ children }: { children: React.ReactNode }) {
+   useAeCardKeys();
+   return (
+-    <div data-ae-question="story" className="w-[min(100vw,48rem)] p-4">
++    <div data-ae-main-chat="" data-ae-question="story" className="w-[min(100vw,48rem)] p-4">
+       {children}
+     </div>
+   );
+@@ -77,7 +77,7 @@ export const KeysWithDetails: Story = { args: ask(true) };
+ 
+ const noop = () => undefined;
+ 
+-/** A question card and a destructive permission card: a digit answers the question, never approves. */
++/** A question card and a destructive permission card: a digit answers the question; the permission card takes no digit. */
+ export const KeysQuestionAndDestructive: Story = {
+   args: ask(false),
+   render: (args) => {
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 73313c5c459fee515091e343e3aa6606e42ca30f..3a4ac7502d4e2d8b7d12489b510b76f9588b91b2 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -246,6 +246,7 @@ export function AskUserQuestionForm({
+     kind: "question",
+     root: () => rootRef.current,
+     armed: isArmed,
++    sent: () => sentRef.current,
+     pick: (n) => !sentRef.current && clickAeTile(rootRef.current, n),
+     enter: () => {
+       if (!keyState || sentRef.current) return false;
+diff --git a/web/src/components/blocks/ExitPlanModeReview.tsx b/web/src/components/blocks/ExitPlanModeReview.tsx
+index 1cf0e56e343046b3767affa49d305c523d454dcb..8aff24376190af3e1689ac2f4767f9d010930827 100644
+--- a/web/src/components/blocks/ExitPlanModeReview.tsx
++++ b/web/src/components/blocks/ExitPlanModeReview.tsx
+@@ -60,7 +60,7 @@ export function ExitPlanModeReview({
+   };
+ 
+   const rootRef = useRef<HTMLDivElement>(null);
+-  // A digit only focuses tile n; Esc closes the feedback box (there is no other dismiss).
++  // A plan card takes no digit; Esc closes the feedback box (there is no other dismiss).
+   useAeCardKeyRegistration({
+     kind: "plan",
+     root: () => rootRef.current,
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 1508166c40f2dee3aea664d85cba6950d8baee89..e47d952f636dd77c41cccda359540ffb105a2efb 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -347,6 +347,7 @@ function TranscriptImpl({
+       conversation area without requiring Conversation to forward refs. */}
+       <div
+         ref={setConversationEl}
++        data-ae-main-chat=""
+         className="@container/chat relative flex min-h-0 flex-1 overflow-hidden"
+       >
+         <Conversation
+diff --git a/web/src/hooks/useAeCardKeys.test.tsx b/web/src/hooks/useAeCardKeys.test.tsx
+index 08d283575ca221ccc58eaa65871a6856e4e800e1..81aa16cdb2ecd1edb78835fa8b5c7396632174d3 100644
+--- a/web/src/hooks/useAeCardKeys.test.tsx
++++ b/web/src/hooks/useAeCardKeys.test.tsx
+@@ -22,7 +22,7 @@ function Permission() {
+     },
+   });
+   return (
+-    <div data-ae-question="q" ref={ref}>
++    <div data-ae-main-chat="" data-ae-question="q" ref={ref}>
+       <button type="button" data-ae-choice-index="1" onClick={approve}>
+         Approve
+       </button>
+@@ -75,12 +75,12 @@ describe("useAeCardKeys on a permission card", () => {
+     expect(reject).not.toHaveBeenCalled();
+     expect(document.activeElement).toBe(document.body);
+   });
+-  it("with focus inside, a digit only focuses tile n and never approves; Esc rejects", () => {
++  it("with focus inside, a digit does nothing and never approves; Esc rejects", () => {
+     const { getAllByRole } = render(<App />);
+     const [first, second] = getAllByRole("button") as [HTMLElement, HTMLElement];
+     first.focus();
+     pressOn(first, "2");
+-    expect(document.activeElement).toBe(second);
++    expect(document.activeElement).toBe(first);
+     expect(approve).not.toHaveBeenCalled();
+     pressOn(second, "Escape");
+     expect(reject).toHaveBeenCalledTimes(1);
+diff --git a/web/src/hooks/useAeCardKeys.ts b/web/src/hooks/useAeCardKeys.ts
+index fa139c933a35a541adcf412e2080cc50836711ea..44894ff54ed549cc3f53199df7e3e10a5c827e8e 100644
+--- a/web/src/hooks/useAeCardKeys.ts
++++ b/web/src/hooks/useAeCardKeys.ts
+@@ -8,7 +8,6 @@ import {
+   aeFocusAfterAnswer,
+   type AeRegisteredCard,
+   clickAeTile,
+-  focusAeTile,
+   registerAeCard,
+   registeredAeCards,
+   resolveAeCardKey,
+@@ -36,12 +35,14 @@ function keyEnv(): AeKeyEnv {
+ }
+ 
+ /**
+- * After a key sent an answer, once the answered card has left the page: focus the first tile of
+- * the one pending question or choice card in view, else the composer (nothing is typed). Does
+- * nothing if the person moved focus meanwhile, and gives up after a few seconds.
++ * After a key sent an answer, once the answered card has left the page: focus the message box
++ * (never a card tile). Does nothing if the person moved focus meanwhile, and gives up after a
++ * few seconds or when the hook unmounts.
+  */
+ export const FOCUS_HANDOFF_MAX_MS = 5000;
+ 
++const watchers = new Set<() => void>();
++
+ function moveFocusOn(root: HTMLElement | null): void {
+   if (!root) return;
+   const finish = (): void => {
+@@ -51,13 +52,18 @@ function moveFocusOn(root: HTMLElement | null): void {
+     finish();
+     return;
+   }
+-  const watcher = new MutationObserver(() => {
+-    if (root.isConnected) return;
++  const stop = (): void => {
+     watcher.disconnect();
+     window.clearTimeout(giveUp);
++    watchers.delete(stop);
++  };
++  const watcher = new MutationObserver(() => {
++    if (root.isConnected) return;
++    stop();
+     finish();
+   });
+-  const giveUp = window.setTimeout(() => watcher.disconnect(), FOCUS_HANDOFF_MAX_MS);
++  const giveUp = window.setTimeout(stop, FOCUS_HANDOFF_MAX_MS);
++  watchers.add(stop);
+   watcher.observe(document.body, { childList: true, subtree: true });
+ }
+ 
+@@ -77,10 +83,13 @@ export function useAeCardKeys(): void {
+       if (!acted) return;
+       e.preventDefault();
+       e.stopPropagation();
+-      if (card.kind !== "permission" && card.kind !== "plan") moveFocusOn(root);
++      if (intent.type !== "escape" && card.sent()) moveFocusOn(root);
+     };
+     window.addEventListener("keydown", handler);
+-    return () => window.removeEventListener("keydown", handler);
++    return () => {
++      window.removeEventListener("keydown", handler);
++      for (const stop of [...watchers]) stop();
++    };
+   }, []);
+ }
+ 
+@@ -92,6 +101,8 @@ interface CardKeyOptions {
+   enter?: () => boolean;
+   escape?: () => boolean;
+   armed?: () => boolean;
++  /** True once the key just sent an answer; omitted means a pick or Enter always sends. */
++  sent?: () => boolean;
+ }
+ 
+ /** Register a card for the keys. Handlers are read at press time, so no re-registration. */
+@@ -104,14 +115,13 @@ export function useAeCardKeyRegistration(options: CardKeyOptions): void {
+       root: () => latest.current.root(),
+       pick: (n) => {
+         const o = latest.current;
+-        if (o.pick) return o.pick(n);
+-        return o.kind === "choice" || o.kind === "question"
+-          ? clickAeTile(o.root(), n)
+-          : focusAeTile(o.root(), n);
++        if (o.kind === "permission" || o.kind === "plan") return false;
++        return o.pick ? o.pick(n) : clickAeTile(o.root(), n);
+       },
+       enter: () => latest.current.enter?.() ?? false,
+       escape: () => latest.current.escape?.() ?? false,
+       armed: () => latest.current.armed?.() ?? true,
++      sent: () => latest.current.sent?.() ?? true,
+     };
+     return registerAeCard(card);
+   }, []);
+diff --git a/web/src/lib/aeCardKeys.test.ts b/web/src/lib/aeCardKeys.test.ts
+index ae456557096c4c0d32742e6070e10e579063fcf2..48512dfc4f4e8137414806ae59eae1d4fa3c5aa8 100644
+--- a/web/src/lib/aeCardKeys.test.ts
++++ b/web/src/lib/aeCardKeys.test.ts
+@@ -20,13 +20,23 @@ function key(k: string, extra: Partial<KeyboardEvent> = {}) {
+   };
+ }
+ 
+-function card(kind: AeRegisteredCard["kind"], opts: { main?: boolean; armed?: boolean } = {}) {
++function card(
++  kind: AeRegisteredCard["kind"],
++  opts: { main?: boolean; side?: boolean; armed?: boolean } = {},
++) {
+   const root = document.createElement("div");
+   if (opts.main !== false) {
+     const wrap = document.createElement("div");
+     wrap.setAttribute("data-ae-question", "q");
+     wrap.appendChild(root);
+-    document.body.appendChild(wrap);
++    if (opts.side) {
++      document.body.appendChild(wrap);
++    } else {
++      const pane = document.createElement("div");
++      pane.setAttribute("data-ae-main-chat", "");
++      pane.appendChild(wrap);
++      document.body.appendChild(pane);
++    }
+   } else {
+     document.body.appendChild(root);
+   }
+@@ -40,6 +50,7 @@ function card(kind: AeRegisteredCard["kind"], opts: { main?: boolean; armed?: bo
+     enter: vi.fn(() => true),
+     escape: vi.fn(() => true),
+     armed: () => opts.armed ?? true,
++    sent: () => true,
+   };
+   return { reg, root, tile };
+ }
+@@ -161,13 +172,21 @@ describe("resolveAeCardKey: the ignore matrix", () => {
+     expect(resolveAeCardKey(key("1"), env([q.reg, p.reg]))?.card).toBe(q.reg);
+     expect(resolveAeCardKey(key("1"), env([q.reg, p.reg], { active: p.tile }))?.card).toBe(p.reg);
+   });
+-  it("focus after an answer: the one armed card in view, else the composer, never a permission tile", () => {
++  it("focus after an answer: the message box only, never a card tile, and only from the page body", () => {
+     const q = card("question");
+-    const p = card("permission");
+-    expect(aeFocusAfterAnswer(env([p.reg]))).toBeNull();
+-    expect(aeFocusAfterAnswer(env([q.reg, p.reg]))).toBe(q.tile);
++    const composer = document.createElement("div");
++    composer.setAttribute("data-composer-card", "");
++    const ta = document.createElement("textarea");
++    composer.appendChild(ta);
++    document.body.appendChild(composer);
++    expect(aeFocusAfterAnswer(env([q.reg]))).toBe(ta);
+     expect(aeFocusAfterAnswer(env([q.reg], { active: q.tile }))).toBeNull();
+   });
++  it("a card in a side pane (outside the main chat) takes no page key", () => {
++    const side = card("question", { side: true });
++    expect(resolveAeCardKey(key("1"), env([side.reg]))).toBeNull();
++    expect(resolveAeCardKey(key("1"), env([side.reg], { active: side.tile }))?.card).toBe(side.reg);
++  });
+   it("focus inside the older card makes that card the owner", () => {
+     const a = card("question");
+     const b = card("question");
+diff --git a/web/src/lib/aeCardKeys.ts b/web/src/lib/aeCardKeys.ts
+index f13aeec25fbf7395143b272732440bfda1ebe597..a6143021e4df2db298f13181f5e6b27aa1728b34 100644
+--- a/web/src/lib/aeCardKeys.ts
++++ b/web/src/lib/aeCardKeys.ts
+@@ -1,19 +1,21 @@
+ // Number keys, Enter and Esc for the pop-up cards (omnigent-ae, 2026-12-02). Pure: which key
+ // means what, which registered card owns it, and when it is ignored. `useAeCardKeys` binds it.
+-// A key never does more than a tap on the same control; on a permission or plan card a digit only
+-// moves focus to tile n, so Enter (the tile's own native press) is what approves.
++// A key never does more than a tap on the same control; a permission or plan card takes no digit at
++// all, so only Tab and the control's own Enter or click can approve.
+ 
+ export type AeCardKind = "question" | "choice" | "permission" | "plan";
+ 
+ export interface AeRegisteredCard {
+   kind: AeCardKind;
+   root: () => HTMLElement | null;
+-  /** Digit n (1 to 4). True when it acted. */
++  /** Digit n (1 to 4). True when it acted; a permission or plan card never does. */
+   pick: (n: number) => boolean;
+   /** Enter from the page or from inside the card (not from a button). True when it acted. */
+   enter: () => boolean;
+   /** Esc. True when it acted. */
+   escape: () => boolean;
++  /** True once the action just taken sent an answer (a pick that only opens Details has not). */
++  sent: () => boolean;
+   /** False inside the one-tap mis-tap guard window: every key does nothing, like a tap. */
+   armed: () => boolean;
+ }
+@@ -83,7 +85,9 @@ export interface AeKeyEnv {
+ 
+ /** A card of the main chat (not the dock tray, the Inbox or a side pane). */
+ function isMainChatCard(root: HTMLElement): boolean {
+-  return root.closest("[data-ae-question]") !== null;
++  return (
++    root.closest("[data-ae-question]") !== null && root.closest("[data-ae-main-chat]") !== null
++  );
+ }
+ 
+ interface LiveCard {
+@@ -124,16 +128,9 @@ export function aeKeyOwner(env: AeKeyEnv): AeRegisteredCard | null {
+   return page.length === 1 ? page[0]!.card : null;
+ }
+ 
+-/** Where focus goes once the answered card has left: a first tile of the one card in view, else the composer. */
++/** Where focus goes once the answered card has left: the message box, never a card tile. */
+ export function aeFocusAfterAnswer(env: AeKeyEnv): HTMLElement | null {
+   if (!onPage(env.active, env.doc)) return null;
+-  for (const { card, root } of pageCards(env)) {
+-    if (!card.armed()) continue;
+-    const tile = [...root.querySelectorAll<HTMLElement>("[data-ae-choice-index]")].find(
+-      (t) => !(t as HTMLButtonElement).disabled && t.getAttribute("aria-disabled") !== "true",
+-    );
+-    if (tile) return tile;
+-  }
+   return env.doc.querySelector<HTMLElement>("[data-composer-card] textarea");
+ }
+ 
+@@ -159,14 +156,6 @@ export function aeTileOf(root: HTMLElement | null, n: number): HTMLElement | nul
+   return root?.querySelector<HTMLElement>(`[data-ae-choice-index="${n}"]`) ?? null;
+ }
+ 
+-/** Digit on a permission or plan card: move focus to tile n; never press it. */
+-export function focusAeTile(root: HTMLElement | null, n: number): boolean {
+-  const tile = aeTileOf(root, n);
+-  if (!tile) return false;
+-  tile.focus();
+-  return true;
+-}
+-
+ /** Digit on a one-tap choice card: the same as a tap on tile n. */
+ export function clickAeTile(root: HTMLElement | null, n: number): boolean {
+   const tile = aeTileOf(root, n);

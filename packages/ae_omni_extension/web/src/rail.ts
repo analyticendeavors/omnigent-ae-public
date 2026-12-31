@@ -58,7 +58,7 @@ export function heatMeter(): HTMLElement | null {
 }
 
 /** The mark an area holding an unread source shows where a check would be: a question mark. */
-function unreadMark(area: Domain["id"]): HTMLElement | null {
+export function unreadMark(area: Domain["id"]): HTMLElement | null {
   const unread = unreadIn(area);
   if (!unread.length) return null;
   const words = `${sourceList(unread)} could not be read`;
@@ -146,6 +146,47 @@ export function mountRail(host: HTMLElement, options: RailOptions): () => void {
   };
 }
 
+/** An area's one-line health: its worst member's short value, else its first member's (the chips and the Overview board). */
+export function healthLine(members: Tile[]): string {
+  const worst = members.find((tile) => tile.health === "problem") ?? members.find((tile) => tile.health === "attention");
+  const tile = worst ?? members[0];
+  return tile ? memberText(tile) : "";
+}
+
+/**
+ * One area chip: the area's icon, name, Needs you total (or a check, or the unread mark) and its health line. A button
+ * that opens the area's tab when it has one. Null for an area with no connected card or no member that reported.
+ */
+export function areaChip(domain: Domain, options: RailOptions): HTMLElement | null {
+  const members = railMembers(domain);
+  if (!connectedCards(domain.id).length || !members.length) return null;
+  const counts = areaCounts(domain.id);
+  const total = counts ? counts.urgent + counts.review : 0;
+  const unread = unreadMark(domain.id);
+  const tone = counts?.urgent ? "urgent" : total ? "review" : unread ? "unread" : "ok";
+  const linked = options.tabs(domain.id);
+  const chip = el(
+    linked ? "button" : "div",
+    {
+      ...(linked ? { type: "button", title: `Open the ${areaLabel(domain.id)} tab` } : {}),
+      class: `as-chip as-chip-${tone}`,
+      "data-area": domain.id,
+    },
+    el(
+      "span",
+      { class: "as-chip-h" },
+      el("span", { class: "rail-icon", "aria-hidden": "true" }, domain.icon()),
+      el("span", { class: "rail-name" }, domain.label),
+      total ? el("span", { class: `nt-pill nt-pill-${tone === "urgent" ? "urgent" : "review"}` }, String(total)) : null,
+      unread,
+      total || unread ? null : el("span", { class: "rail-ok", role: "img", "aria-label": "Nothing needs you here" }, checkIcon()),
+    ),
+    el("span", { class: "as-chip-line" }, healthLine(members)),
+  );
+  if (linked) chip.addEventListener("click", () => options.openTab(domain.id));
+  return chip;
+}
+
 /**
  * Four small area chips (2026-11-14): what the rail says in one line each, for a page too narrow
  * for the rail (under 1,700 px one row, a phone two by two). A chip opens its area's tab.
@@ -154,37 +195,7 @@ export function mountChips(host: HTMLElement, options: RailOptions): () => void 
   const draw = (): void => {
     replaceChildren(
       host,
-      DOMAINS.map((domain) => {
-        const members = railMembers(domain);
-        if (!connectedCards(domain.id).length || !members.length) return null;
-        const counts = areaCounts(domain.id);
-        const total = counts ? counts.urgent + counts.review : 0;
-        const unread = unreadMark(domain.id);
-        const tone = counts?.urgent ? "urgent" : total ? "review" : unread ? "unread" : "ok";
-        const worstTile = members.find((tile) => tile.health === "problem") ?? members.find((tile) => tile.health === "attention");
-        const line = worstTile ? memberText(worstTile) : memberText(members[0]!);
-        const linked = options.tabs(domain.id);
-        const chip = el(
-          linked ? "button" : "div",
-          {
-            ...(linked ? { type: "button", title: `Open the ${areaLabel(domain.id)} tab` } : {}),
-            class: `as-chip as-chip-${tone}`,
-            "data-area": domain.id,
-          },
-          el(
-            "span",
-            { class: "as-chip-h" },
-            el("span", { class: "rail-icon", "aria-hidden": "true" }, domain.icon()),
-            el("span", { class: "rail-name" }, domain.label),
-            total ? el("span", { class: `nt-pill nt-pill-${tone === "urgent" ? "urgent" : "review"}` }, String(total)) : null,
-            unread,
-            total || unread ? null : el("span", { class: "rail-ok", role: "img", "aria-label": "Nothing needs you here" }, checkIcon()),
-          ),
-          el("span", { class: "as-chip-line" }, line),
-        );
-        if (linked) chip.addEventListener("click", () => options.openTab(domain.id));
-        return chip;
-      }),
+      DOMAINS.map((domain) => areaChip(domain, options)),
     );
   };
   draw();

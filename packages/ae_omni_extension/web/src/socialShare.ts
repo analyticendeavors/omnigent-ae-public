@@ -20,8 +20,8 @@ import type { ExtensionContext } from "@omnigent/extension-sdk";
 import type { SocialSlot } from "./api";
 import { copyText } from "./lot";
 import { forgetPost, rememberPost, showNow } from "./socialPosted";
-import { loadedVisual, visualFile } from "./socialVisual";
-import { isTouch } from "./socialWords";
+import { sharedVisual, visualFile } from "./socialVisual";
+import { draftHtml, isTouch } from "./socialWords";
 
 let available: boolean | null = null;
 let probing: Promise<boolean> | null = null;
@@ -80,12 +80,14 @@ export interface ShareOptions {
 export async function shareToLinkedin(options: ShareOptions): Promise<ShareOutcome> {
   const { context, slot, text } = options;
   // 1. Copy, synchronously inside the tap (lot.ts copyText runs its selection copy first).
-  const copying = copyText(text);
+  const copying = copyText(text, draftHtml(text));
   // 2. Armed before the host call: the app switch can happen while it is still pending.
   const armed = Date.now();
   rememberPost(slot.id, slot.platform, armed);
   // 3. The share sheet, with the picture if it has loaded (never waited for).
-  const blob = loadedVisual(slot);
+  // A matching Short carries the video file instead: the sheet gets the text only (2026-11-29).
+  // With Motion on this is the GIF, untouched.
+  const blob = slot.visual_label === "video_file" ? null : sharedVisual(slot);
   const name = slot.title ?? slot.tool ?? slot.id;
   try {
     const result = await context.navigation.share({

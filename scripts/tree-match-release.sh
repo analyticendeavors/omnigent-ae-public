@@ -12,7 +12,12 @@
 #
 # Usage: scripts/tree-match-release.sh SHA
 #   GH_REPO (owner/name) and GH_TOKEN must be set; gh and git on PATH; run
-#   inside a clone of GH_REPO that has SHA.
+#   inside a clone of GH_REPO that has SHA. TREE_MATCH_FIRST_ATTEMPT=1 also answers false
+#   when the pull request's CI passed only on a rerun. ci.yml sets it, because a run keeps the
+#   workflow file it started with, an older one skips the docker tests on a rerun of the image
+#   job, and that push's own CI is then the only full pass (2026-12-23). TREE_MATCH_RULES_COMPARED=1 also answers
+#   false when that run has no "rules-compared" annotation: it could not compare CLAUDE.md's
+#   managed block with its source, so CI on main has to. The release sets neither.
 #
 # Prints two lines, ready to append to $GITHUB_OUTPUT:
 #   fast=true|false
@@ -88,12 +93,15 @@ fi
 
 # 3. CI passed on the head commit, on exactly this tree.
 if ! run="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&per_page=100" \
-    --jq '.workflow_runs | if length == 0 then "missing" else (max_by(.id) | "\(.status) \(.conclusion) \(.check_suite_id)") end')"; then
+    --jq '.workflow_runs | if length == 0 then "missing" else (max_by(.id) | "\(.status) \(.conclusion) \(.check_suite_id) \(.run_attempt)") end')"; then
   answer false "could not read CI runs for PR ${pr} head ${head:0:12}; waiting for CI on main"
 fi
-read -r ci_status ci_conclusion suite <<<"$run"
+read -r ci_status ci_conclusion suite ci_attempt <<<"$run"
 if [ "${ci_status} ${ci_conclusion:-}" != "completed success" ]; then
-  answer false "newest CI run on PR ${pr} head ${head:0:12} is '${run% *}', not completed success; waiting for CI on main"
+  answer false "newest CI run on PR ${pr} head ${head:0:12} is '${ci_status} ${ci_conclusion:-}', not completed success; waiting for CI on main"
+fi
+if [ "${TREE_MATCH_FIRST_ATTEMPT:-}" = 1 ] && [ "${ci_attempt:-}" != 1 ]; then
+  answer false "CI on PR ${pr} head ${head:0:12} passed on attempt ${ci_attempt:-unknown}, not the first; running CI on main in full"
 fi
 [[ "$suite" =~ ^[0-9]+$ ]] || answer false "CI run on PR ${pr} head ${head:0:12} has no check suite id; waiting for CI on main"
 if ! jobs="$(gh api "repos/${GH_REPO}/check-suites/${suite}/check-runs?per_page=100" \
@@ -101,6 +109,7 @@ if ! jobs="$(gh api "repos/${GH_REPO}/check-suites/${suite}/check-runs?per_page=
   answer false "could not read the CI jobs for PR ${pr} head ${head:0:12}; waiting for CI on main"
 fi
 tested=""
+compared=""
 for job in $jobs; do
   [[ "$job" =~ ^[0-9]+$ ]] || continue
   if ! found="$(gh api "repos/${GH_REPO}/check-runs/${job}/annotations?per_page=100" \
@@ -108,7 +117,17 @@ for job in $jobs; do
     answer false "could not read the tested tree for PR ${pr} head ${head:0:12}; waiting for CI on main"
   fi
   tested="${tested}${found:+${found}$'\n'}"
+  if [ "${TREE_MATCH_RULES_COMPARED:-}" = 1 ]; then
+    if ! found="$(gh api "repos/${GH_REPO}/check-runs/${job}/annotations?per_page=100" \
+        --jq '.[] | select(.title == "rules-compared") | .title')"; then
+      answer false "could not read the rules comparison for PR ${pr} head ${head:0:12}; waiting for CI on main"
+    fi
+    compared="${compared}${found}"
+  fi
 done
+if [ "${TREE_MATCH_RULES_COMPARED:-}" = 1 ] && [ -z "$compared" ]; then
+  answer false "CI on PR ${pr} head ${head:0:12} did not compare the rules block with its source; running CI on main in full"
+fi
 tested_trees="$(printf '%s' "$tested" | sort -u)"
 if [ -z "$tested_trees" ]; then
   answer false "CI on PR ${pr} head ${head:0:12} recorded no tested tree (a run from before 2026-11-10); waiting for CI on main"

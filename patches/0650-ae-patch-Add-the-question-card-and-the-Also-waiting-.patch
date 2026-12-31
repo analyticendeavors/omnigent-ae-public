@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:21:38 -0800
+Subject: [PATCH] [ae-patch] Add the question card and the Also waiting row for
+ answering a chat's questions in place
+
+QuestionCard shows the kind, the asked time, the question and its detail, pictures, the choices (the first in pink, Done for a task with none), a reply box and Jump. AlsoWaitingRow shows the kind, two lines of text, the time, Answer and Jump, and stacks its buttons under the text on a narrow pane. Answer on a row opens it as the full card and pins it across polls; a choice posts once, and a refusal stays readable on the card.
+---
+ .../aeProgress/AeQuestionCards.test.tsx       | 179 ++++++++
+ .../components/aeProgress/AeQuestionCards.tsx | 386 ++++++++++++++++++
+ 2 files changed, 565 insertions(+)
+ create mode 100644 web/src/components/aeProgress/AeQuestionCards.test.tsx
+ create mode 100644 web/src/components/aeProgress/AeQuestionCards.tsx
+
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..86475c35993972b7cbd3799ece789e6ef679a360
+--- /dev/null
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -0,0 +1,179 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++const navigateMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/routing", () => ({ useNavigate: () => navigateMock }));
++// A picture read that never settles: the card shows its caption while it loads.
++const fileReads = vi.hoisted(() => vi.fn());
++vi.mock("@/hooks/useFileContent", () => ({
++  fetchFileContent: fileReads,
++  fileContentToBlob: vi.fn(),
++}));
++
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { AeQuestionCards } from "./AeQuestionCards";
++
++const SID = "conv_q";
++const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
++  id: "card_budget",
++  kind: "decide",
++  text: "What monthly picture budget? 247 calendar events wait for a picture.",
++  choices: ["$10 a month", "$20 a month", "Keep $5"],
++  pictures: [],
++  session_id: SID,
++  session_title: "Drizzle List",
++  asked_at: 1_796_842_843,
++  url: `/c/${SID}?message=resp_1`,
++  ...over,
++});
++const TASK = item({
++  id: "card_owners",
++  kind: "task",
++  text: "Add two CODEOWNERS lines for the picture pin tests",
++  choices: [],
++  asked_at: 1_796_840_000,
++  url: `/c/${SID}?message=resp_2`,
++});
++
++let answerStatus = 200;
++let answerMessage = "that question was already answered or closed";
++const answers: { url: string; body: string }[] = [];
++
++function respond(body: unknown, status = 200) {
++  return { ok: status < 300, status, json: async () => body } as Response;
++}
++
++beforeEach(() => {
++  answerStatus = 200;
++  answerMessage = "that question was already answered or closed";
++  answers.length = 0;
++  navigateMock.mockReset();
++  fileReads.mockReset();
++  fileReads.mockReturnValue(new Promise(() => {}));
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
++    if (url.endsWith("/answer")) {
++      answers.push({ url, body: String(init?.body) });
++      return respond(
++        answerStatus === 200 ? { ok: true } : { error: { message: answerMessage } },
++        answerStatus,
++      );
++    }
++    return respond({ items: [], counts: {}, total: 0, degraded: [] });
++  });
++});
++afterEach(cleanup);
++
++function renderCards(items: AeWaitingItem[]) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const view = render(
++    <QueryClientProvider client={client}>
++      <AeQuestionCards items={items} />
++    </QueryClientProvider>,
++  );
++  return {
++    ...view,
++    rerender: (next: AeWaitingItem[]) =>
++      view.rerender(
++        <QueryClientProvider client={client}>
++          <AeQuestionCards items={next} />
++        </QueryClientProvider>,
++      ),
++  };
++}
++
++describe("AeQuestionCards", () => {
++  it("shows the newest question in full and the rest as rows", () => {
++    renderCards([item({}), TASK]);
++    expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
++    const card = screen.getByTestId("ae-q-card");
++    expect(card.dataset.item).toBe("card_budget");
++    expect(within(card).getByTestId("ae-q-text").textContent).toBe("What monthly picture budget?");
++    expect(within(card).getByText("247 calendar events wait for a picture.")).toBeTruthy();
++    const rows = screen.getAllByTestId("ae-q-row");
++    expect(rows.map((row) => row.dataset.item)).toEqual(["card_owners"]);
++    expect(within(rows[0]).getByTestId("ae-q-kind").textContent).toBe("TASK");
++  });
++
++  it("posts a choice once and disables the card", async () => {
++    renderCards([item({})]);
++    const [first] = screen.getAllByTestId("ae-q-choice");
++    fireEvent.click(first);
++    fireEvent.click(first);
++    await waitFor(() => expect(screen.getByTestId("ae-q-note").textContent).toBe("Sent"));
++    expect(answers).toEqual([
++      { url: "/v1/ae/cards/card_budget/answer", body: JSON.stringify({ answer: "$10 a month" }) },
++    ]);
++    for (const choice of screen.getAllByTestId("ae-q-choice")) {
++      expect((choice as HTMLButtonElement).disabled).toBe(true);
++    }
++  });
++
++  it("posts the reply box's text on Enter", async () => {
++    renderCards([item({})]);
++    const reply = screen.getByTestId("ae-q-reply");
++    fireEvent.change(reply, { target: { value: "  Keep $5 until January  " } });
++    fireEvent.keyDown(reply, { key: "Enter" });
++    await waitFor(() => expect(answers).toHaveLength(1));
++    expect(answers[0].body).toBe(JSON.stringify({ answer: "Keep $5 until January" }));
++    await waitFor(() => expect((reply as HTMLInputElement).value).toBe(""));
++  });
++
++  it("shows the refusal on a 409 and keeps the card", async () => {
++    answerStatus = 409;
++    answerMessage =
++      "Wall deploy is archived, so it takes no new messages from you; nothing was posted. Tell the user, who can reopen it.";
++    const view = renderCards([item({})]);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-note").textContent).toBe(
++        "Wall deploy is archived, so it takes no new messages from you; nothing was posted.",
++      ),
++    );
++    // The refetch drops the card; the refusal stays readable on it.
++    view.rerender([]);
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    expect(screen.getByTestId("ae-q-note").textContent).toContain("archived");
++  });
++
++  it("says Already answered on a settled card's 409", async () => {
++    answerStatus = 409;
++    renderCards([item({})]);
++    fireEvent.click(screen.getAllByTestId("ae-q-choice")[0]);
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-note").textContent).toBe("Already answered"),
++    );
++  });
++
++  it("jumps to the card's message, and a row's Jump to its own", () => {
++    renderCards([item({}), TASK]);
++    fireEvent.click(screen.getByTestId("ae-q-jump"));
++    expect(navigateMock).toHaveBeenLastCalledWith(`/c/${SID}?message=resp_1`);
++    fireEvent.click(screen.getByTestId("ae-q-row-jump"));
++    expect(navigateMock).toHaveBeenLastCalledWith(`/c/${SID}?message=resp_2`);
++  });
++
++  it("turns a row into the full card on Answer, and keeps it across a poll", () => {
++    const view = renderCards([item({}), TASK]);
++    fireEvent.click(screen.getByTestId("ae-q-answer"));
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++    expect(screen.getAllByTestId("ae-q-row").map((row) => row.dataset.item)).toEqual([
++      "card_budget",
++    ]);
++    // A task with no choices offers Done.
++    expect(screen.getAllByTestId("ae-q-choice").map((b) => b.textContent)).toEqual(["Done"]);
++    view.rerender([item({}), { ...TASK }]);
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
++  });
++
++  it("captions a picture with its file name while it loads", () => {
++    renderCards([item({ pictures: [{ path: "/home/u/out/happy.png", session_id: SID }] })]);
++    const figure = screen.getByTitle("/home/u/out/happy.png");
++    expect(within(figure).getByText("Happy")).toBeTruthy();
++    expect(within(figure).getByText("…")).toBeTruthy();
++    expect(fileReads).toHaveBeenCalledWith(SID, "/home/u/out/happy.png");
++  });
++});
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..96ad05cda4d5b83ce9fc968dfb70134c2e92f758
+--- /dev/null
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -0,0 +1,386 @@
++// This chat's open questions, answered in place: the newest as a full card (kind, time, words,
++// pictures, choices, a reply box, Jump), every other one as an "Also waiting" row whose Answer
++// opens it as the full card. An answer posts into the chat; the waiting list then refetches.
++
++import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useRef, useState } from "react";
++import type { ChatImageResult } from "@/lib/aeChatImageCache";
++import {
++  AE_CARD_ANSWER_MAX,
++  AE_WAITING_QUERY_KEY,
++  type AeWaitingItem,
++  type AeWaitingPicture,
++  AeCardAnswerError,
++  aeAcquireWaitingPicture,
++  aeCardAnswerPending,
++  aeQuestionParts,
++  aeWaitingKindLabel,
++  aeWaitingPictureName,
++  aeWaitingWhen,
++  answerAeCardOnce,
++} from "@/lib/aeWaitingCards";
++import { useNavigate } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++
++const AMBER_TEXT = "text-amber-700 dark:text-[#e8a23a]";
++const CAPTION = "text-[11px] font-normal tracking-[0.08em] text-muted-foreground uppercase";
++const JUMP =
++  "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none";
++// A choice wraps inside the card rather than running past a phone's edge.
++const BTN =
++  "inline-flex max-w-full cursor-pointer items-center rounded-lg border border-border bg-foreground/5 px-[11px] py-1 text-left text-[13px] font-semibold wrap-anywhere text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++const PRIMARY =
++  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
++/** The choice a `task` card offers when its asker gave none. */
++const TASK_DONE = "Done";
++
++const KIND_TONE: Record<string, string> = {
++  decide: "border-amber-600 text-amber-700 dark:border-[#e8a23a] dark:text-[#e8a23a]",
++  task: "border-amber-600 text-amber-700 dark:border-[#e8a23a] dark:text-[#e8a23a]",
++  look: "border-blue-500 text-blue-600 dark:text-blue-400",
++};
++
++function KindTag({ kind }: { kind: string }) {
++  return (
++    <span
++      className={cn(
++        "inline-block shrink-0 rounded-[4px] border px-[5px] text-[10.5px] leading-4 font-bold tracking-[0.06em]",
++        KIND_TONE[kind] ?? "border-border text-muted-foreground",
++      )}
++      data-testid="ae-q-kind"
++    >
++      {aeWaitingKindLabel(kind)}
++    </span>
++  );
++}
++
++/** A card's choices: its own, or Done for a task that offers none. */
++function choicesOf(item: AeWaitingItem): string[] {
++  return item.choices.length === 0 && item.kind === "task" ? [TASK_DONE] : item.choices;
++}
++
++/**
++ * The "Waiting on you" section: `items` are this chat's open questions, newest first
++ * (`aeChatQuestions`). The card opened in full is pinned, so a poll never swaps it under the
++ * reader; a card answered elsewhere stays, read-only, while a reply is typed for it.
++ */
++export function AeQuestionCards({ items }: { items: readonly AeWaitingItem[] }) {
++  const navigate = useNavigate();
++  const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
++  // Typed replies by card id, kept while the section is mounted, across polls.
++  const [drafts, setDrafts] = useState<Record<string, string>>({});
++  // The last full card shown live: kept read-only when answered elsewhere under a typed reply.
++  const lastShown = useRef<AeWaitingItem | null>(null);
++  // A card kept on screen after the server refused its answer (a parked or archived chat), so
++  // the refusal stays readable once the refetch drops the card.
++  const [kept, setKept] = useState<string | null>(null);
++  const sectionRef = useRef<HTMLElement>(null);
++
++  const live = items.find((c) => c.id === selected) ?? null;
++  const stale = lastShown.current;
++  const gone =
++    !live &&
++    selected !== null &&
++    stale?.id === selected &&
++    (Boolean(drafts[selected]?.trim()) || kept === selected);
++  const full = live ?? (gone ? stale : (items[0] ?? null));
++  const rest = items.filter((item) => item.id !== full?.id);
++  useEffect(() => {
++    if (live) lastShown.current = live;
++    // Pin the card the section moved to, so the next poll keeps it.
++    if (full && !gone && full.id !== selected) setSelected(full.id);
++  }, [live, full, gone, selected]);
++
++  if (!full) return null;
++  const count = items.length + (gone ? 1 : 0);
++  const setDraft = (id: string, text: string) =>
++    setDrafts((was) => {
++      if (text) return { ...was, [id]: text };
++      const { [id]: _dropped, ...others } = was;
++      return others;
++    });
++
++  return (
++    <section
++      ref={sectionRef}
++      aria-label="Waiting on you"
++      className="mt-0.5 mb-2.5"
++      data-testid="ae-questions"
++    >
++      <h3 className={cn(CAPTION, "mt-1.5 mb-0.5", AMBER_TEXT)}>Waiting on you · {count}</h3>
++      <QuestionCard
++        key={full.id}
++        item={full}
++        gone={gone}
++        reply={drafts[full.id] ?? ""}
++        onReply={(text) => setDraft(full.id, text)}
++        onKeep={() => setKept(full.id)}
++        onJump={() => navigate(full.url)}
++      />
++      {rest.length > 0 && (
++        <>
++          <h3 className={cn(CAPTION, "mt-2.5")}>Also waiting</h3>
++          <ul>
++            {rest.map((item) => (
++              <AlsoWaitingRow
++                key={item.id}
++                item={item}
++                onAnswer={() => {
++                  setSelected(item.id);
++                  setKept(null);
++                  sectionRef.current?.scrollIntoView?.({ block: "nearest" });
++                }}
++                onJump={() => navigate(item.url)}
++              />
++            ))}
++          </ul>
++        </>
++      )}
++    </section>
++  );
++}
++
++/** The question in full: kind, time, words, pictures, choices, reply box and Jump. */
++export function QuestionCard({
++  item,
++  gone = false,
++  reply,
++  onReply,
++  onKeep,
++  onJump,
++}: {
++  item: AeWaitingItem;
++  /** Answered elsewhere: shown read-only under the reply typed for it. */
++  gone?: boolean;
++  reply: string;
++  onReply: (text: string) => void;
++  /** Keep this card on screen with its refusal after the list drops it. */
++  onKeep: () => void;
++  onJump: () => void;
++}) {
++  const queryClient = useQueryClient();
++  const [note, setNote] = useState<string | null>(null);
++  // Set on the tap itself: a second tap before the next render must not start a second post.
++  const sending = useRef(false);
++  // Skipped posts resolve as "skipped" so they neither clear the reply nor show an error.
++  const answer = useMutation({
++    mutationKey: ["ae-card-answer", item.id],
++    mutationFn: async (text: string) => {
++      const post = answerAeCardOnce(item.id, text);
++      if (!post) return "skipped" as const;
++      await post;
++      return "posted" as const;
++    },
++    onSuccess: (result) => {
++      if (result !== "posted") return;
++      onReply("");
++      void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    },
++    onError: (error) => {
++      const refused =
++        error instanceof AeCardAnswerError && (error.status === 409 || error.status === 404);
++      setNote(
++        error instanceof AeCardAnswerError
++          ? error.message
++          : "Could not post the answer; try again.",
++      );
++      // Keep the card only for a refusal that stands (a parked or archived chat, a removed
++      // card); a server or network error may be retried and must not pin it.
++      if (refused && !error.answered) onKeep();
++      if (refused) void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    },
++    onSettled: () => {
++      sending.current = false;
++    },
++  });
++  // An answer to this card still out from an earlier mount keeps this one busy too.
++  const elsewhere = useIsMutating({ mutationKey: ["ae-card-answer", item.id] }) > 0;
++  const send = (text: string) => {
++    const clean = text.trim();
++    if (!clean || gone || sending.current || aeCardAnswerPending(item.id)) return;
++    if (answer.data === "posted") return;
++    sending.current = true;
++    setNote(null);
++    answer.mutate(clean);
++  };
++  const busy = gone || elsewhere || answer.isPending || answer.data === "posted";
++  const when = aeWaitingWhen(item.asked_at);
++  const words = aeQuestionParts(item.text);
++  const choices = choicesOf(item);
++  return (
++    <article
++      className="mt-1.5 rounded-xl border border-amber-500/60 bg-amber-500/[0.07] px-3 py-2.5 dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]"
++      aria-label={`Question: ${item.text}`}
++      data-testid="ae-q-card"
++      data-item={item.id}
++    >
++      <div className="flex items-center gap-2">
++        <KindTag kind={item.kind} />
++        {when && (
++          <span className="ml-auto shrink-0 text-xs whitespace-nowrap text-muted-foreground">
++            asked {when}
++          </span>
++        )}
++      </div>
++      <p
++        className="mt-1.5 mb-0.5 text-sm leading-[1.35] font-semibold wrap-anywhere text-foreground dark:text-[#f1f1f3]"
++        data-testid="ae-q-text"
++      >
++        {words.question}
++      </p>
++      {words.detail && (
++        <p className="mb-2 text-[13px] wrap-anywhere text-muted-foreground dark:text-[#b3b8c1]">
++          {words.detail}
++        </p>
++      )}
++      {item.pictures.length > 0 && (
++        <div className="mt-1 mb-2 flex flex-wrap gap-1.5">
++          {pictureKeys(item.pictures).map(([key, picture]) => (
++            <Picture key={key} picture={picture} />
++          ))}
++        </div>
++      )}
++      {choices.length > 0 && (
++        <div className="mt-1.5 mb-2 flex flex-wrap gap-1.5">
++          {choices.map((choice, index) => (
++            <button
++              key={choice}
++              type="button"
++              disabled={busy}
++              className={cn(BTN, index === 0 && PRIMARY)}
++              onClick={() => send(choice)}
++              data-testid="ae-q-choice"
++            >
++              {choice}
++            </button>
++          ))}
++        </div>
++      )}
++      <div className="mt-1.5 flex items-center gap-2">
++        <input
++          type="text"
++          value={reply}
++          disabled={busy && !gone}
++          readOnly={gone}
++          maxLength={AE_CARD_ANSWER_MAX}
++          enterKeyHint="send"
++          aria-label={`Answer: ${item.text}`}
++          placeholder={choices.length > 0 ? "Or say something else…" : "Type your answer…"}
++          className="h-[30px] min-w-0 flex-1 rounded-lg border border-input bg-black/[0.04] px-2.5 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]"
++          onChange={(event) => onReply(event.target.value)}
++          onKeyDown={(event) => {
++            // Enter would submit the composer's form around the dock.
++            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
++            event.preventDefault();
++            send(reply);
++          }}
++          data-testid="ae-q-reply"
++        />
++        <button type="button" className={JUMP} onClick={onJump} data-testid="ae-q-jump">
++          Jump ›
++        </button>
++      </div>
++      {(gone || note || busy) && (
++        <p
++          role="status"
++          className={cn("mt-1.5 text-xs", gone || note ? AMBER_TEXT : "text-muted-foreground")}
++          data-testid="ae-q-note"
++        >
++          {note ?? (gone ? "Answered elsewhere" : answer.data === "posted" ? "Sent" : "Sending…")}
++        </p>
++      )}
++    </article>
++  );
++}
++
++/** One other open question: kind, words (two lines at most), time, Answer and Jump. */
++export function AlsoWaitingRow({
++  item,
++  onAnswer,
++  onJump,
++}: {
++  item: AeWaitingItem;
++  /** Open this question as the full card in place. */
++  onAnswer: () => void;
++  onJump: () => void;
++}) {
++  const when = aeWaitingWhen(item.asked_at);
++  return (
++    // Stacks on a narrow pane: the buttons go under the words, at the right.
++    <li
++      className="@container/q border-t border-border/60 py-[7px] first:border-t-0"
++      data-testid="ae-q-row"
++      data-item={item.id}
++    >
++      <div className="flex flex-col items-stretch gap-[5px] @min-[420px]/q:flex-row @min-[420px]/q:items-center @min-[420px]/q:gap-2.5">
++        <div className="flex min-w-0 flex-1 items-start gap-2 text-[13.5px] text-foreground dark:text-[#f1f1f3]">
++          <KindTag kind={item.kind} />
++          <span className="line-clamp-2 wrap-anywhere" title={item.text}>
++            {item.text}
++          </span>
++        </div>
++        <div className="flex shrink-0 items-center justify-end gap-2">
++          {when && (
++            <span className="text-xs whitespace-nowrap text-muted-foreground">since {when}</span>
++          )}
++          <button
++            type="button"
++            className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
++            onClick={onAnswer}
++            data-testid="ae-q-answer"
++          >
++            {item.kind === "look" ? "Open" : "Answer"}
++          </button>
++          <button type="button" className={JUMP} onClick={onJump} data-testid="ae-q-row-jump">
++            Jump ›
++          </button>
++        </div>
++      </div>
++    </li>
++  );
++}
++
++/** A key per picture that stays unique when a card names the same file twice. */
++function pictureKeys(pictures: readonly AeWaitingPicture[]): [string, AeWaitingPicture][] {
++  const seen = new Map<string, number>();
++  return pictures.map((picture) => {
++    const n = seen.get(picture.path) ?? 0;
++    seen.set(picture.path, n + 1);
++    return [`${n}:${picture.path}`, picture];
++  });
++}
++
++/** A picture read through the chat's image cache; its entry is released on unmount. */
++function Picture({ picture }: { picture: AeWaitingPicture }) {
++  const [state, setState] = useState<ChatImageResult | null>(null);
++  const { session_id: sessionId, path } = picture;
++  // Keyed by chat and path, so a poll's fresh copy of the same picture reads nothing again.
++  useEffect(() => {
++    let cancelled = false;
++    const use = aeAcquireWaitingPicture({ session_id: sessionId, path });
++    void use.promise.then((result) => {
++      if (!cancelled) setState(result);
++    });
++    return () => {
++      cancelled = true;
++      use.release();
++    };
++  }, [sessionId, path]);
++  const name = aeWaitingPictureName(picture.path);
++  return (
++    <figure className="m-0 text-center text-[11px] text-muted-foreground" title={picture.path}>
++      {state?.kind === "ready" ? (
++        <img
++          src={state.src}
++          alt={name}
++          className="block h-16 rounded-md border border-border md:h-[84px]"
++        />
++      ) : (
++        <span className="flex h-16 min-w-12 items-center justify-center rounded-md border border-border bg-muted/40 px-1.5 md:h-[84px]">
++          {state === null ? "…" : "No preview"}
++        </span>
++      )}
++      <figcaption>{name}</figcaption>
++    </figure>
++  );
++}

@@ -6,10 +6,12 @@ import type { DecisionStatus } from "../src/api";
 import {
   activateDecision,
   deactivateDecision,
-  decisionPill,
+  decisionHint,
   decisionSection,
   decisionTile,
+  hintText,
   modelText,
+  pathOf,
   pointLabel,
   reasonText,
   renderDecision,
@@ -17,11 +19,11 @@ import {
   stateLine,
   stateLines,
   stateOf,
-  SWITCH_HINT,
+  stateWords,
   SWITCH_LINE,
 } from "../src/decision";
 import { HINT_MAX } from "../src/hint";
-import { cardNotSetUp } from "../src/board";
+import { bandState, cardNotSetUp } from "../src/board";
 import { getTile, resetTiles } from "../src/tiles";
 
 const sdk = vi.hoisted(() => ({ defineExtension: vi.fn() }));
@@ -49,10 +51,9 @@ const status = (extra: Partial<DecisionStatus> = {}): DecisionStatus => ({
 
 function draw(data: DecisionStatus | null, error: unknown = null) {
   const card = document.createElement("div");
-  const pill = decisionPill();
-  const section = decisionSection();
-  card.append(pill, section);
-  renderDecision(section.querySelector<HTMLElement>(".decision-body")!, pill, data, error);
+  const pill = bandState();
+  card.append(pill, decisionHint(), decisionSection());
+  renderDecision(card, data, error);
   return { card, pill, text: card.textContent ?? "" };
 }
 
@@ -63,8 +64,8 @@ describe("labels and words", () => {
   it("names the four points and shows any other raw", () => {
     expect(pointLabel("step_down")).toBe("Lead step-down");
     expect(pointLabel("review_stop")).toBe("Review loop stop");
-    expect(pointLabel("agent_ask")).toBe("Agent questions (ask_judge)");
-    expect(pointLabel("advisor")).toBe("Preset advisor (Lead picks)");
+    expect(pointLabel("agent_ask")).toBe("Agent questions");
+    expect(pointLabel("advisor")).toBe("Preset advisor");
     expect(pointLabel("future_point")).toBe("future_point");
   });
   it("says the model and its retirement date", () => {
@@ -84,7 +85,7 @@ describe("labels and words", () => {
     expect(reasonText("not_allowed")).toContain("allowed list");
   });
   it("keeps the hint within the hint limit", () => {
-    expect(SWITCH_HINT.length).toBeLessThanOrEqual(HINT_MAX);
+    expect(hintText(status({ shadow: { would_act_7d: 99_999, lines_7d: 0 } })).length).toBeLessThanOrEqual(HINT_MAX);
   });
 });
 
@@ -92,16 +93,17 @@ describe("states", () => {
   it("On: green pill, calls, chips, shadow results, tooltip, no switch line", () => {
     const { pill, text, card } = draw(status());
     expect(pill.textContent).toBe("On");
-    expect(pill.classList.contains("admin-pill-ok")).toBe(true);
+    expect(card.querySelectorAll('.hs-line[data-tone="ok"]')).toHaveLength(2);
+    expect(text).toContain("Answered");
     expect(text).toContain("Decision-1");
-    expect(text).toContain("retires Feb 4, 2027");
+    expect(card.querySelector<HTMLElement>(".hs-node")?.title).toContain("retires Feb 4, 2027");
     expect(text).toContain("37 of 400");
-    expect(text).toContain("142 would-act calls in 7 days");
-    expect(card.querySelector('[data-point="step_down"] .decision-chip')?.textContent).toBe("shadow");
-    expect(card.querySelector('[data-point="advisor"] .decision-chip-live')).not.toBeNull();
+    expect(card.querySelector('[data-point="step_down"] .decision-pt-mode')?.textContent).toBe("shadow");
+    expect(card.querySelector('[data-point="review_stop"] .decision-pt-mode')?.textContent).toBe("off");
+    expect(card.querySelector('[data-point="advisor"] .decision-pt-mode')).toBeNull();
     expect(text).not.toContain(SWITCH_LINE);
-    expect(card.querySelector(".ae-hint-btn")?.getAttribute("data-hint")).toBe(SWITCH_HINT);
-    expect(card.querySelector(".is-muted")).toBeNull();
+    expect(card.querySelector(".ae-hint-btn")?.getAttribute("data-hint")).toBe(hintText(status()));
+    expect(hintText(status())).toMatch(/^Answers routine questions so you see fewer\. Watch only: would act 142 times in 7 days\./);
     expect(stateOf(status())).toBe("on");
     expect(decisionTile(status(), null)).toMatchObject({ id: "decision", value: "On", health: "ok" });
   });
@@ -110,7 +112,8 @@ describe("states", () => {
     const data = status({ enabled: false, available: false, reason: "not_enabled" });
     const { pill, text, card } = draw(data);
     expect(pill.textContent).toBe("Off");
-    expect(card.querySelector(".decision-rows.is-muted")).not.toBeNull();
+    expect(card.querySelectorAll('.hs-line[data-tone="idle"]')).toHaveLength(2);
+    expect(text).toContain("Normal ruleswhile it is off");
     expect(text).toContain(SWITCH_LINE);
     expect(card.querySelector(".ae-hint-btn")).not.toBeNull();
     expect(decisionTile(data, null)).toMatchObject({ value: "Off", health: "idle" });
@@ -120,9 +123,9 @@ describe("states", () => {
   it("amber: enabled but not available says why", () => {
     const data = status({ available: false, reason: "no_users" });
     const { pill, text } = draw(data);
-    expect(pill.classList.contains("admin-pill-warn")).toBe(true);
+    expect(pill.textContent).toBe("Check setup");
     expect(text).toContain("On, but no users are allowed: set AE_DECISION_USERS");
-    expect(text).not.toContain(SWITCH_LINE);
+    expect(text).toContain(SWITCH_LINE);
     expect(stateLine(data)).toContain("set AE_DECISION_USERS");
     expect(decisionTile(data, null)).toMatchObject({ health: "attention", value: "Needs setup" });
     // Enabled with nothing configured is amber too, not a card that vanishes.
@@ -134,10 +137,10 @@ describe("states", () => {
   it("Error: amber while the breaker is open, with the time", () => {
     const until = new Date(Date.UTC(2026, 10, 7, 18, 30)).toISOString();
     const data = status({ paused_until: until });
-    const { pill, text } = draw(data);
-    expect(pill.textContent).toBe("Error");
-    expect(pill.classList.contains("admin-pill-warn")).toBe(true);
-    expect(text).toMatch(/Paused until .*:\d\d.* after errors in a row; points use their normal rules\./);
+    const { pill, text, card } = draw(data);
+    expect(pill.textContent).toContain("Paused after errors");
+    expect(card.querySelectorAll('.hs-line[data-tone="warn"]')).toHaveLength(2);
+    expect(text).toMatch(/Normal rulesafter errors, until .*:\d\d/);
     expect(decisionTile(data, null)).toMatchObject({ value: "Paused", health: "attention" });
   });
 
@@ -165,6 +168,37 @@ describe("states", () => {
     expect(stateOf(data)).toBe("off");
     expect(decisionTile(data, null).notSetUp).toBeUndefined();
     expect(draw(data).pill.textContent).toBe("Off");
+  });
+
+  it("claims nothing from the counts, and is not green with no live point or old reads", () => {
+    // The saved counter is not the one the server enforces (2026-12-23): the two numbers stand as they are.
+    for (const counts of [{ calls_today: 400 }, { calls_today: 0, daily_cap: 0 }]) {
+      expect(pathOf(status(counts))).toMatchObject({ tone: "ok", out: { name: "Answered" } });
+      expect(stateWords(status(counts), null)).toMatchObject({ text: "On", tone: "ok" });
+    }
+    expect(pathOf(status({ calls_today: 400 })).calls).toBe("400 of 400 today");
+    expect(pathOf(status({ points: [{ name: "advisor", mode: "off" }] })).tone).toBe("idle");
+    const card = document.createElement("div");
+    card.append(bandState(), decisionHint(), decisionSection());
+    renderDecision(card, status(), new Error("down"), Date.now(), Date.now() - 10 * 60_000);
+    expect(card.querySelector(".band-st")?.textContent).toMatch(/^Not refreshed since /);
+    expect(card.querySelector('[data-tone="ok"]')).toBeNull();
+  });
+
+  it("writes a changed shadow count into the open hint, which stays open and focused", () => {
+    const card = document.createElement("div");
+    card.append(bandState(), decisionHint(), decisionSection());
+    document.body.append(card);
+    renderDecision(card, status(), null);
+    const button = card.querySelector<HTMLButtonElement>(".ae-hint-btn")!;
+    button.focus();
+    renderDecision(card, status({ shadow: { would_act_7d: 143, lines_7d: 300 } }), null);
+    expect(card.querySelector(".ae-hint-btn")).toBe(button);
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(card.querySelector(".ae-hint-tip")?.textContent).toContain("would act 143 times");
+    button.blur();
+    card.remove();
   });
 
   it("not_allowed says the caller is not on the list", () => {
@@ -211,7 +245,7 @@ describe("states", () => {
 
   it("a failed first read: amber Unknown and the error, not a not-set-up card", () => {
     const { pill, text } = draw(null, new Error("Request failed"));
-    expect(pill.textContent).toBe("Unknown");
+    expect(pill.textContent).toContain("Could not be read");
     expect(text).toContain("Could not read the Decision model: Request failed");
     expect(decisionTile(null, new Error("x"))).toMatchObject({ value: "Unknown", health: "attention" });
     expect(decisionTile(null, new Error("x")).notSetUp).toBeUndefined();
@@ -228,18 +262,18 @@ describe("the live card", () => {
   it("reads GET /v1/ae/decision, draws the card and reports the tile", async () => {
     const request = vi.fn(async () => ({ ok: true, status: 200, body: status() }));
     const card = document.createElement("div");
-    card.append(decisionPill(), decisionSection());
+    card.append(bandState(), decisionSection());
     activateDecision({ server: { request } } as unknown as ExtensionContext, card);
     await flush();
     expect(request).toHaveBeenCalledWith({ method: "GET", path: "/v1/ae/decision", body: undefined });
-    expect(card.querySelector(".decision-pill")?.textContent).toBe("On");
+    expect(card.querySelector(".band-st")?.textContent).toBe("On");
     expect(getTile("decision")?.value).toBe("On");
   });
 
   it("a not-configured answer marks the tile not set up so the board drops the card", async () => {
     const body = status({ configured: false, enabled: false, available: false, reason: "not_enabled" });
     const card = document.createElement("div");
-    card.append(decisionPill(), decisionSection());
+    card.append(bandState(), decisionSection());
     activateDecision(context(async () => ({ ok: true, status: 200, body })), card);
     await flush();
     expect(getTile("decision")?.notSetUp).toBe(true);
@@ -248,7 +282,7 @@ describe("the live card", () => {
 
   it("a failed read shows the error and keeps the card on the board", async () => {
     const card = document.createElement("div");
-    card.append(decisionPill(), decisionSection());
+    card.append(bandState(), decisionSection());
     activateDecision(context(async () => ({ ok: false, status: 500, body: null })), card);
     await flush();
     expect(card.textContent).toContain("Could not read the Decision model");

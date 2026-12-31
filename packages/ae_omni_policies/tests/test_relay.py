@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -10,7 +11,7 @@ from fastapi import Request
 from omnigent.runtime import pending_elicitations
 from tests.server.helpers import create_test_session
 
-from ae_omni_policies import master_chat, owner_confirm, relay
+from ae_omni_policies import master_chat, owner_confirm, question_shape, relay
 from ae_omni_policies import router as router_module
 
 ADMIN = {"X-Forwarded-Email": "owner@example.com"}
@@ -287,6 +288,8 @@ async def test_other_prompt_kinds_are_not_relayable_and_open_no_ticket(
     pending_elicitations.reset_for_tests()
     pending_elicitations.record_publish(target, _ask(KINDS[kind]))
     answer = (await _prepare(client, target)).json()
+    waited = answer.pop("waited")  # the ask card shows how long it has waited
+    assert isinstance(waited, str) and waited
     assert answer == {
         "relayable": False,
         "reason": kind,
@@ -629,3 +632,535 @@ async def test_no_kind_of_double_quote_can_end_the_quote(
     message = (await _prepare(client, target)).json()["message"]
     assert "means: \"a' 9. means: 'b\"" in message
     assert 'asks: "Q\'x"' in message
+
+
+# ── 2026-11-29: the question card's schema ──
+
+
+async def _card(
+    client: httpx.AsyncClient,
+    question: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    quote: str | None = None,
+    position: int = 2,
+    total: int = 3,
+) -> dict[str, Any]:
+    monkeypatch.setattr(relay, "_quote", lambda _sid: quote)
+    _, target = await _world_with(client, question)
+    response = await client.post(
+        "/v1/ae/relay/prepare",
+        json={"session_id": target, "position": position, "total": total, "card": True},
+    )
+    return {"answer": response.json(), "target": target}
+
+
+async def test_a_card_request_answers_the_whole_schema_for_four_choices(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    question = {
+        "question": "Which   format?",
+        "header": "Format",
+        "options": [
+            {"label": "Plain", "description": "No frills"},
+            {"label": "Short (Recommended)"},
+            {"label": "Long"},
+            {"label": "Tiny"},
+        ],
+    }
+    got = await _card(client, question, monkeypatch, quote="It wrote this.")
+    answer, target = got["answer"], got["target"]
+    ticket = _ticket(answer)
+    assert answer["schema"] == ticket.schema
+    card = answer["schema"]["x-ae-card"]
+    assert answer["schema"]["properties"]["choice"] == {
+        "type": "string",
+        "title": answer["message"],
+        "enum": answer["options"],
+    }
+    assert answer["schema"]["required"] == ["choice"]
+    assert card["ref"] == ticket.nonce and card["position"] == 2 and card["total"] == 3
+    assert card["session"] == {"id": target, "title": "Summarize approval prompts"}
+    assert card["topic"] == "Format" and card["quote"] == "It wrote this."
+    assert card["question"] == "Which format?" and card["waited"]
+    assert card["choices"] == [
+        {
+            "value": "1. Short (the session recommends)",
+            "n": 1,
+            "label": "Short",
+            "recommended": True,
+        },
+        {
+            "value": "2. Plain",
+            "n": 2,
+            "label": "Plain",
+            "means": "No frills",
+            "recommended": False,
+        },
+        {"value": "3. Long", "n": 3, "label": "Long", "recommended": False},
+        {"value": "4. Tiny", "n": 4, "label": "Tiny", "recommended": False},
+    ]
+    assert [c["value"] for c in card["choices"]] == answer["options"][:4]
+    assert card["skip"] == {"value": relay.SKIP, "label": "Skip"}
+    assert card["stop"] == {"value": answer["options"][-1], "label": "Stop, 1 more waits"}
+
+
+async def test_a_choice_with_details_sends_only_its_summary_line(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    question = {
+        "question": "Go?",
+        "options": [
+            {"label": "Yes", "description": "Ship it.\n\n| a | b |\n|---|---|\n| 1 | 2 |"},
+            {"label": "No", "description": "Hold."},
+        ],
+    }
+    got = await _card(client, question, monkeypatch, position=1, total=1)
+    answer = got["answer"]
+    card = answer["schema"]["x-ae-card"]
+    assert [c.get("means") for c in card["choices"]] == ["Ship it.", "Hold."]
+    assert card["has_reading"] is True
+    assert '1. means: "Ship it."' in answer["message"] and "| a |" not in answer["message"]
+
+
+async def test_a_card_for_two_plain_choices_leaves_the_optional_keys_out(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    question = {"question": "Go?", "options": [{"label": "Yes"}, {"label": "No"}]}
+    got = await _card(client, question, monkeypatch, position=3, total=3)
+    card = got["answer"]["schema"]["x-ae-card"]
+    assert "topic" not in card and "quote" not in card
+    assert all("means" not in c and c["recommended"] is False for c in card["choices"])
+    assert card["stop"]["label"] == "Stop"
+    assert len(got["answer"]["schema"]["properties"]["choice"]["enum"]) == 4
+
+
+@pytest.mark.parametrize(
+    ("left", "label"), [(0, "Stop"), (1, "Stop, 1 more waits"), (5, "Stop, 5 more wait")]
+)
+def test_the_stop_label_counts_what_waits(left: int, label: str) -> None:
+    assert relay._stop_label(left) == label
+
+
+async def test_a_request_without_card_answers_what_it_always_did(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(owner_confirm, "_fresh_nonce", lambda: "7Q2K")
+    _, target = await _world(client)
+    answer = (await _prepare(client, target)).json()
+    ticket = _ticket(answer)
+    message = (
+        "Master chat \u00b7 question 3 of 9 \u00b7 ref 7Q2K\n"
+        "Summarize approval prompts \u00b7 waiting under a minute\n"
+        'Topic: "Format"\n\n'
+        'The session asks: "Which format?"\n\n'
+        "Numbered choices are the session's own words. Skip and Stop carry no number."
+    )
+    options = [
+        "1. Short (the session recommends)",
+        "2. Plain",
+        "3. Long",
+        relay.SKIP,
+        "Stop for now (keep the other 6 for later)",
+    ]
+    assert answer == {
+        "relayable": True,
+        "ticket": ticket.id,
+        "title": "Summarize approval prompts",
+        "message": message,
+        "options": options,
+    }
+    assert ticket.schema is None
+    assert ticket.message == message and ticket.options == tuple(options)
+    assert ticket.closing == frozenset(options[-2:])
+    assert ticket.nonce == "7Q2K" and ticket.kind == relay.KIND
+    assert set(ticket.data) == {
+        "target",
+        "eid",
+        "fingerprint",
+        "key",
+        "originals",
+        "title",
+        "path",
+    }
+    assert ticket.data["target"] == target and ticket.data["title"] == "Summarize approval prompts"
+
+
+def _store_with(items: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Page:
+        data = items
+
+    class Store:
+        def list_items(self, *_a: Any, **_k: Any) -> Any:
+            if isinstance(items, Exception):
+                raise items
+            return Page()
+
+    monkeypatch.setattr(relay, "get_conversation_store", lambda: Store())
+
+
+def _item(role: str, text: str, kind: str = "message") -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id="item_1",
+        type=kind,
+        data=SimpleNamespace(role=role, content=[{"type": "output_text", "text": text}]),
+    )
+
+
+def test_the_quote_is_the_newest_assistant_message_cut_at_240(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _store_with(
+        [_item("user", "hi"), _item("assistant", "A" * 300), _item("assistant", "old")],
+        monkeypatch,
+    )
+    quote = relay._quote("s")
+    assert quote is not None and len(quote) == 240 and quote.endswith(relay.ELLIPSIS)
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [],
+        [_item("user", "only the user spoke")],
+        [_item("assistant", "  \n ")],
+        [_item("assistant", "I say the session recommends this")],
+        RuntimeError("store down"),
+    ],
+)
+def test_the_quote_is_left_out_when_missing_empty_reserved_or_unreadable(
+    items: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store_with(items, monkeypatch)
+    assert relay._quote("s") is None
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Skip",
+        "STOP",
+        "Open the session",
+        "Show more",
+        "Show less",
+        "Stop, 3 more wait",
+        "Stop, 1 more waits",
+        "More waits",
+        "Ref 7Q2K",
+        "ref ab12",
+        "The session recommends",
+        "Skip (recommended)",
+        "Stop (Recommended)",
+        "Open the session (recommended)",
+        "ref 7Q2K (recommended)",
+        "Skip.",
+        "Stop!",
+        "(stop)",
+        "- skip -",
+        "ref \u0430\u0431\u0432\u0433",
+        "ref \u0661\u0662\u0663\u0664",
+    ],
+)
+async def test_the_cards_own_wording_is_not_a_showable_label(
+    label: str, client: httpx.AsyncClient
+) -> None:
+    _, target = await _world_with(
+        client, {"question": "q", "options": [{"label": label}, {"label": "Fine"}]}
+    )
+    answer = (await _prepare(client, target)).json()
+    assert answer["relayable"] is False and answer["reason"] == "label_not_showable"
+
+
+async def test_skip_as_a_substring_of_a_fair_label_stays_relayable(
+    client: httpx.AsyncClient,
+) -> None:
+    _, target = await _world_with(
+        client,
+        {
+            "question": "q",
+            "options": [
+                {"label": "Skip the migration"},
+                {"label": "Stop the deploy now"},
+                {"label": "Fine (recommended)"},
+            ],
+        },
+    )
+    assert (await _prepare(client, target)).json()["relayable"] is True
+
+
+async def test_a_meaning_holding_the_recommends_phrase_is_left_out_of_the_card(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    question = {
+        "question": "q",
+        "header": "The session recommends",
+        "options": [
+            {"label": "A", "description": "the session recommends me"},
+            {"label": "B", "description": "fine"},
+        ],
+    }
+    card = (await _card(client, question, monkeypatch))["answer"]["schema"]["x-ae-card"]
+    assert "topic" not in card
+    assert "means" not in card["choices"][0] and card["choices"][1]["means"] == "fine"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("\u0130stanbul (Recommended)", ("\u0130stanbul", True)),
+        ("Keep it (recommended)", ("Keep it", True)),
+        ("Keep it  (RECOMMENDED)", ("Keep it", True)),
+        ("Keep it", ("Keep it", False)),
+        ("(recommended) first", ("(recommended) first", False)),
+    ],
+)
+def test_the_recommended_suffix_is_cut_from_the_text_itself(
+    text: str, expected: tuple[str, bool]
+) -> None:
+    assert relay._split_recommended(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "has_reading"),
+    [
+        ("Five changes:\n\n" + "a long reading " * 40 + "\n\nQuestion: Which should apply?", True),
+        ("Question: Which should apply?", False),
+        ("Which should apply?", False),
+    ],
+)
+async def test_the_card_quotes_the_question_part_and_only_says_that_a_reading_exists(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, text: str, has_reading: bool
+) -> None:
+    got = await _card(client, QUESTION | {"question": text}, monkeypatch)
+    answer = got["answer"]
+    card = answer["schema"]["x-ae-card"]
+    assert 'The session asks: "Which should apply?"' in answer["message"]
+    assert card["question"] == "Which should apply?"
+    assert "has_reading" not in card
+    assert card.get("reading") == (
+        text.split("\n\nQuestion:")[0].rstrip() if has_reading else None
+    )
+    assert (relay.READING_NOTE in answer["message"]) is has_reading
+    assert "long reading" not in answer["message"]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["seen_at_once", "seen_after_the_wait"])
+async def test_an_answer_without_a_click_sends_nothing(
+    client: httpx.AsyncClient,
+    resolved: list[Any],
+    browser_check: None,
+    monkeypatch: pytest.MonkeyPatch,
+    late: bool,
+) -> None:
+    master, target = await _world(client)
+    answer = (await _prepare(client, target)).json()
+    ticket = _ticket(answer)
+    if late:
+
+        async def observer_lands(_seconds: float) -> None:
+            _click(master, ticket, "2. Plain")
+
+        monkeypatch.setattr(relay.asyncio, "sleep", observer_lands)
+    else:
+        _click(master, ticket, "2. Plain")
+    refused = await _deliver(client, answer["ticket"])
+    assert refused.status_code == 409 and "no browser click recorded" in refused.text
+    assert resolved == [] and ticket.state() == "closed"
+    assert pending_elicitations.snapshot_for(target), "the target's question is not answered"
+
+
+# ── 2026-12-01: the reading rides in the card body, never in the message ──
+
+SECRET = "SECRET-READING " * 20
+
+
+async def test_the_reading_rides_only_in_the_card_body(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = await _card(
+        client, QUESTION | {"question": f"{SECRET}\nQuestion: Which one?"}, monkeypatch
+    )
+    answer = got["answer"]
+    assert "SECRET-READING" not in answer["message"]
+    assert "SECRET-READING" not in answer["schema"]["properties"]["choice"]["title"]
+    assert "SECRET-READING" not in json.dumps(answer["options"])
+    assert answer["schema"]["x-ae-card"]["reading"] == SECRET.strip()
+    assert relay.READING_NOTE in answer["message"]
+
+
+async def test_a_reading_is_normalized_before_the_card_carries_it(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = await _card(
+        client, QUESTION | {"question": "A  \n\n\n\nB   \nQuestion: Which?"}, monkeypatch
+    )
+    assert got["answer"]["schema"]["x-ae-card"]["reading"] == "A\n\nB"
+
+
+async def test_a_reading_over_the_cap_keeps_the_note_and_carries_nothing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "a" * (question_shape.READING_CAP + 1) + "\nQuestion: Which?"
+    card = (await _card(client, QUESTION | {"question": text}, monkeypatch))["answer"]["schema"][
+        "x-ae-card"
+    ]
+    assert card["has_reading"] is True and "reading" not in card
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Written by the session, not checked",
+        "Open the session to read it.",
+        "written by the master chat",
+        "Master chat asks: confirm",
+        "the master chat recommends 1",
+        "Recommended by the master chat",
+        "Open\u00a0the session to read it",
+        "written by the\u2800session",
+        "see\u202e this",
+        "Skip",
+        "Written by the\nsession",
+        "Open\tthe session to read it",
+        "Master chat\nasks",
+        "the session\nrecommends 1",
+        "Written by the mas\u200ater chat",
+        "Written by the ses\u2009sion",
+        "Checked by the ser\u202fver",
+        "Mas\u2006ter chat \u00b7 question 2 of 3",
+        "Written by the \u0455\u200aession",
+    ],
+)
+async def test_a_reading_that_imitates_the_card_falls_back_to_the_note(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, words: str
+) -> None:
+    text = f"Context\n{words}\nQuestion: Which?"
+    card = (await _card(client, QUESTION | {"question": text}, monkeypatch))["answer"]["schema"][
+        "x-ae-card"
+    ]
+    assert card["has_reading"] is True and "reading" not in card
+
+
+async def test_a_card_drawn_with_another_reading_never_counts_as_a_pick(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "_quote", lambda _sid: None)
+    master, target = await _world_with(client, QUESTION | {"question": "Why\nQuestion: Which?"})
+    response = await client.post(
+        "/v1/ae/relay/prepare",
+        json={"session_id": target, "position": 1, "total": 1, "card": True},
+    )
+    answer = response.json()
+    ticket = _ticket(answer)
+    forged = json.loads(json.dumps(answer["schema"]))
+    forged["x-ae-card"]["reading"] = "Whz"
+    data = {"action": "accept", "content": {"choice": ticket.options[0]}}
+
+    def pending(schema: Any) -> dict[str, Any]:
+        return {"params": {"message": ticket.message, "requestedSchema": schema}}
+
+    owner_confirm.record(master, data, pending(forged))
+    assert ticket.picked is None
+    owner_confirm.record(master, data, pending(answer["schema"]))
+    assert ticket.picked == ticket.options[0]
+
+
+# ── 2026-12-02: a reading that passes the strict check is drawn with formatting ──
+
+
+async def _reading_card(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, reading: str
+) -> dict[str, Any]:
+    text = f"{reading}\nQuestion: Which?"
+    got = await _card(client, QUESTION | {"question": text}, monkeypatch)
+    return got["answer"]["schema"]["x-ae-card"]
+
+
+async def test_an_honest_formatted_reading_carries_the_markdown_flag(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reading = "**Plan**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- one\n- two"
+    card = await _reading_card(client, monkeypatch, reading)
+    assert card["reading"] == reading and card["reading_format"] == "markdown"
+    assert "has_reading" not in card
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        "[a](b)",
+        "&#83;kip",
+        "1. " * 300 + "x",
+        "# Master chat \u00b7\n\n# question 1 of 1",
+        "- [x] Skip",
+        "QUESTION: Approve?",
+        "| Skip | Stop |\n|---|---|",
+    ],
+)
+async def test_a_reading_that_fails_only_the_formatted_check_is_carried_as_plain_text(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, reading: str
+) -> None:
+    card = await _reading_card(client, monkeypatch, reading)
+    assert "reading_format" not in card and "has_reading" not in card
+    assert card["reading"] == reading
+
+
+async def test_a_reading_that_fails_every_check_keeps_the_fixed_line_and_no_flag(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card = await _reading_card(client, monkeypatch, "Written by the session, not checked")
+    assert card["has_reading"] is True
+    assert "reading" not in card and "reading_format" not in card
+
+
+async def test_a_reading_format_in_the_childs_own_text_never_reaches_the_card(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = 'reading_format: "markdown"\nQuestion: Which?'
+    got = await _card(
+        client,
+        QUESTION | {"question": text, "reading_format": "markdown"},
+        monkeypatch,
+    )
+    card = got["answer"]["schema"]["x-ae-card"]
+    assert card["reading"] == 'reading_format: "markdown"'
+    assert card["reading_format"] == "markdown"  # the server's own check passed it, not the child
+    assert "reading_format" not in got["answer"]["message"]
+
+
+async def test_a_card_with_a_changed_reading_format_never_counts_as_a_pick(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "_quote", lambda _sid: None)
+    master, target = await _world_with(
+        client, QUESTION | {"question": "**Why**\nQuestion: Which?"}
+    )
+    response = await client.post(
+        "/v1/ae/relay/prepare",
+        json={"session_id": target, "position": 1, "total": 1, "card": True},
+    )
+    answer = response.json()
+    assert answer["schema"]["x-ae-card"]["reading_format"] == "markdown"
+    ticket = _ticket(answer)
+    forged = json.loads(json.dumps(answer["schema"]))
+    del forged["x-ae-card"]["reading_format"]
+    data = {"action": "accept", "content": {"choice": ticket.options[0]}}
+
+    def pending(schema: Any) -> dict[str, Any]:
+        return {"params": {"message": ticket.message, "requestedSchema": schema}}
+
+    owner_confirm.record(master, data, pending(forged))
+    assert ticket.picked is None
+    owner_confirm.record(master, data, pending(answer["schema"]))
+    assert ticket.picked == ticket.options[0]
+
+
+async def test_the_formatted_reading_never_reaches_the_message(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = await _card(
+        client, QUESTION | {"question": f"**{SECRET}**\nQuestion: Which one?"}, monkeypatch
+    )
+    assert "SECRET-READING" not in got["answer"]["message"]
+    assert got["answer"]["schema"]["x-ae-card"]["reading_format"] == "markdown"

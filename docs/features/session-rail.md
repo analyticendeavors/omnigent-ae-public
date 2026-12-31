@@ -64,8 +64,12 @@ Context reads Claude Code's own breakdown of the window: how much each category 
 
 Connectors lists every MCP server the session loaded with its status (connected, needs sign-in, failed), and its folded summary counts the failures, so a broken server shows before a tool call trips on it. It says Checking connectors while Claude starts.
 
+A claude.ai account connector that needs sign-in (a name that starts `claude.ai `, which is how Claude Code names them; the rail holds only each server's name and status) shows a **Sign in** link in place of the words, with the line "Opens claude.ai. Start a new chat after." under it, so there is something to click and the next step is said. The link always opens `https://claude.ai/customize/connectors`; the address is never built from server data. Any other server that needs sign-in keeps the words alone in a Codex session; a Claude Code session gives it the button below. When nothing has failed, the summary reads "1 needs sign-in" (or "2 need sign-in") in amber in place of the connected count, so a folded section still shows the problem. The link, the help line and this summary apply to Claude Code sessions only; Codex sessions read as before.
+
+Any other server in the list that needs sign-in shows its own **Sign in** button, with "Signs in on this machine, for servers added here." under it. The host signs in only a server that is installed on this machine and listed once there (any scope except a claude.ai account connector); for a server the host cannot find, or finds under two names, it says "This server cannot be signed in from here." A click opens the steps under the row: the sign-in page's host name, an Open sign-in page button that opens it in a new tab, and a box for the address the tab ends on after you approve (it starts with `localhost`). Finish hands that address to the machine, which ends the sign-in; the row turns green with "Signed in. Start a new chat to use it." and the header count drops. The chat's Claude loaded its connectors when it started and keeps saying needs sign-in until a new chat, so the note stays while it does; as soon as a read says anything else (connected or failed), the row shows that. An address from another sign-in is marked in red and Finish waits for new text; a sign-in that could not start says why with Try again, and after 10 minutes the link expires with Start again. Cancel closes the steps and stops the sign-in on the machine. Behind the button the host runs `claude mcp login --no-browser` for that server: the browser only ever sees the https sign-in link and a status word, and the host writes a callback line it builds itself from the pasted address's code and state, never the paste.
+
 **Where:** The Connectors section of the session rail (folded by default).<br>
-**Built from:** core patches [`0071`](../../patches/0071-ae-patch-Add-a-session-rail-beside-the-chat-and-slim.patch), [`0091`](../../patches/0091-ae-patch-Show-the-rail-s-context-and-connectors-as-l.patch)
+**Built from:** core patches [`0071`](../../patches/0071-ae-patch-Add-a-session-rail-beside-the-chat-and-slim.patch), [`0091`](../../patches/0091-ae-patch-Show-the-rail-s-context-and-connectors-as-l.patch), [`0489`](../../patches/0489-ae-patch-Give-a-claude.ai-connector-that-needs-sign-.patch), [`0490`](../../patches/0490-ae-patch-Fix-the-review-findings-on-the-connector-Si.patch), [`0681`](../../patches/0681-ae-patch-Give-a-box-connector-that-needs-sign-in-a-S.patch), [`0682`](../../patches/0682-ae-patch-Keep-the-rail-s-signed-in-note-until-the-ch.patch)
 
 ## Agents
 
@@ -84,6 +88,15 @@ A chat that started other chats lists them first on the Agents card, under Child
 
 **Where:** The Agents card in the session rail, in a chat that started other chats.<br>
 **Built from:** core patch [`0256`](../../patches/0256-ae-patch-Show-the-chat-s-child-chats-in-the-rail-Age.patch)
+
+## Schedules and wake-ups
+
+The Scheduled card lists what will wake this chat: its check-in, other scheduled tasks, and the one-time wake-ups an agent sets for itself with `schedule_wakeup`, such as "Once, today 6:05 PM" with the note it left. **Cancel** stops a wake-up for good. A cancelled one reads "Cancelled. It will not fire.", and one that failed says why. Pause and Resume work on the repeating tasks.
+
+Two scheduled tasks of yours cannot share a name, so the card never mixes them up. What the server does when a wake-up is due is in [Check-ins and child reports](stalled-chats.md#one-time-wake-ups).
+
+**Where:** The Scheduled card in the session rail.<br>
+**Built from:** core patches [`0695`](../../patches/0695-ae-patch-Name-scheduled-tasks-apart-one-name-per-own.patch), [`0761`](../../patches/0761-ae-patch-Scheduled-panel-list-one-time-wake-ups-with.patch), [`0762`](../../patches/0762-ae-patch-Scheduled-panel-wake-ups-review-fixes-late-.patch) and [`0763`](../../patches/0763-ae-patch-Scheduled-panel-wake-ups-always-poll-keep-a.patch); `packages/ae_omni_policies/src/ae_omni_policies/wakeups.py`
 
 ## Usage for this session's account
 

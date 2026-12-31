@@ -1,0 +1,485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:11:45 -0800
+Subject: [PATCH] [ae-patch] Keep the composer's prompt suggestion across a
+ server restart
+
+The grey suggested next prompt vanished after every server restart and after
+six hours, because the latest guess per session lived only in process memory.
+
+Each held guess is now also written as one small file under the data
+directory (ae-session-suggestions/<session id>.json) when the data directory
+is anchored, loaded lazily on first use, and kept for seven days. Entries use
+wall-clock time so the age survives a restart. Disk errors never fail the
+route or the stream replay; with no anchored data directory the store stays
+memory-only as before.
+---
+ .../routes/_sessions/ae_session_suggestion.py | 187 ++++++++++++++++--
+ .../integration/test_ae_session_suggestion.py | 160 ++++++++++++++-
+ 2 files changed, 333 insertions(+), 14 deletions(-)
+
+diff --git a/omnigent/server/routes/_sessions/ae_session_suggestion.py b/omnigent/server/routes/_sessions/ae_session_suggestion.py
+index 6eca9011da69a3f8ddea855df0f062eb18f74fd9..d6b227a7f99923bf7fcebc9e65bfd538e1c054f2 100644
+--- a/omnigent/server/routes/_sessions/ae_session_suggestion.py
++++ b/omnigent/server/routes/_sessions/ae_session_suggestion.py
+@@ -6,20 +6,32 @@ After each finished turn a native forwarder may post
+ user's next message (see ``harnesses/ae_prompt_suggest_core.py``). This
+ validates the payload and broadcasts it as a transient ``session.suggestion``
+ event for the composer's ghost text. Nothing reaches the database: the latest
+-list is held in memory until a clear, the next ``running`` edge, or six
+-hours, and a new stream subscriber gets it replayed. The type string and
++list is held in memory until a clear, the next ``running`` edge, or seven
++days, and a new stream subscriber gets it replayed. When the data directory
++is anchored (``OMNIGENT_ADMIN_CREDENTIALS_PATH`` is set) each held entry is
++also kept as one small file under ``ae-session-suggestions/``, so it
++survives a server restart; unset, the store is memory-only. The type string and
+ bounds come from :mod:`omnigent.util.ae_session_suggestion`, which the
+ forwarder shares.
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import json
++import logging
++import math
++import os
++import re
++import tempfile
+ import threading
+ import time
+ from collections import OrderedDict
++from pathlib import Path
+ from typing import Any
+ 
+ from omnigent.errors import ErrorCode, OmnigentError
++from omnigent.server.admin_list import resolve_data_dir
+ from omnigent.server.routes._sessions.common import _session_status_cache, session_stream
+ from omnigent.server.schemas import SessionEventInput, SessionSuggestionEvent
+ from omnigent.util.ae_session_suggestion import (
+@@ -37,23 +49,168 @@ __all__ = [
+     "snapshot_for",
+ ]
+ 
+-_MAX_AGE_S = 6 * 3600
++_MAX_AGE_S = 7 * 24 * 3600
+ _MAX_SESSIONS = 1000
+ 
+-# Session id to (stored at, ``session.suggestion`` event). A lock guards it
+-# because ``_publish_status`` can run off the event loop.
++_logger = logging.getLogger(__name__)
++_DIR_NAME = "ae-session-suggestions"
++_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
++_TMP_PREFIX = ".ae-suggestion-"
++_TMP_SUFFIX = ".tmp"
++_MAX_FILE_BYTES = 8192
++
++# Session id to (stored at in wall-clock epoch seconds, ``session.suggestion``
++# event). Wall-clock because it is also written to disk and must mean the same
++# thing after a restart. A lock guards it because ``_publish_status`` can run off the event loop.
+ _latest: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+ # Session id to the monotonic time ``forget`` last ran. A guess whose status
+ # read began before that stamp may be for a turn that has already started, so
+ # ``_remember`` refuses it. Same cap and eviction as ``_latest``.
+ _forgotten_at: OrderedDict[str, float] = OrderedDict()
+ _lock = threading.Lock()
++# True once this process has read the durable files (or tried to).
++_loaded = False
++# Operation kinds already warned about, so a bad disk logs once per kind.
++_warned: set[str] = set()
++
++
++def _warn_once(kind: str, exc: BaseException) -> None:
++    if kind in _warned:
++        return
++    _warned.add(kind)
++    _logger.warning(
++        "Prompt suggestion store: %s failed (%s); holding suggestions in memory only.", kind, exc
++    )
++
++
++def _store_dir() -> Path | None:
++    """The durable directory, or ``None`` (memory-only) when the data dir is not anchored."""
++    if not os.environ.get("OMNIGENT_ADMIN_CREDENTIALS_PATH", "").strip():
++        return None
++    return resolve_data_dir() / _DIR_NAME
++
++
++def _file_for(session_id: str) -> Path | None:
++    directory = _store_dir()
++    if directory is None or not _SESSION_ID_RE.fullmatch(session_id):
++        return None
++    return directory / f"{session_id}.json"
++
++
++def _write_file(session_id: str, stored_at: float, event: dict[str, Any]) -> None:
++    """Atomically write one entry. Caller holds ``_lock``. Never raises on disk trouble."""
++    path = _file_for(session_id)
++    if path is None:
++        return
++    tmp: str | None = None
++    try:
++        path.parent.mkdir(parents=True, exist_ok=True)
++        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=_TMP_PREFIX, suffix=_TMP_SUFFIX)
++        with os.fdopen(fd, "w", encoding="utf-8") as handle:
++            json.dump({"stored_at": stored_at, "event": event}, handle)
++        os.replace(tmp, path)
++    except (OSError, ValueError, TypeError) as exc:
++        _warn_once("write", exc)
++        if tmp is not None:
++            with contextlib.suppress(OSError):
++                os.unlink(tmp)
++
++
++def _delete_file(session_id: str) -> None:
++    """Remove one entry's file. Caller holds ``_lock``. Never raises on disk trouble."""
++    path = _file_for(session_id)
++    if path is None:
++        return
++    try:
++        path.unlink(missing_ok=True)
++    except OSError as exc:
++        _warn_once("delete", exc)
++
++
++def _valid_event(session_id: str, raw: object) -> dict[str, Any] | None:
++    """The rebuilt event when ``raw`` is a well-formed suggestion for ``session_id``."""
++    if not isinstance(raw, dict):
++        return None
++    try:
++        event = SessionSuggestionEvent(**raw).model_dump()
++    except (TypeError, ValueError):
++        return None
++    suggestions = event.get("suggestions")
++    if (
++        event.get("type") != SESSION_SUGGESTION_SSE_TYPE
++        or event.get("conversation_id") != session_id
++        or not isinstance(suggestions, list)
++        or not 1 <= len(suggestions) <= MAX_SUGGESTIONS
++        or not all(_is_one_line(v) for v in suggestions)
++        or event.get("suggestion") != suggestions[0]
++    ):
++        return None
++    return event
++
++
++def _load_locked() -> None:
++    """Read the durable files once per process. Caller holds ``_lock``."""
++    global _loaded
++    if _loaded:
++        return
++    directory = _store_dir()
++    if directory is None:
++        return
++    _loaded = True
++    now = time.time()
++    found: list[tuple[float, str, dict[str, Any]]] = []
++    try:
++        names = list(directory.iterdir())
++    except OSError as exc:
++        if not isinstance(exc, FileNotFoundError):
++            _warn_once("load", exc)
++        return
++    for path in names:
++        try:
++            name = path.name
++            if name.startswith(_TMP_PREFIX) and name.endswith(_TMP_SUFFIX):
++                path.unlink(missing_ok=True)
++                continue
++            if not name.endswith(".json") or not _SESSION_ID_RE.fullmatch(path.stem):
++                continue
++            session_id = path.stem
++            entry: tuple[float, dict[str, Any]] | None = None
++            try:
++                with path.open("rb") as handle:
++                    doc = json.loads(handle.read(_MAX_FILE_BYTES))
++                stored_at = doc["stored_at"] if isinstance(doc, dict) else None
++                event = _valid_event(session_id, doc["event"]) if isinstance(doc, dict) else None
++                if (
++                    isinstance(stored_at, (int, float))
++                    and not isinstance(stored_at, bool)
++                    and math.isfinite(stored_at)
++                    and event is not None
++                ):
++                    stored_at = min(float(stored_at), now)
++                    if now - stored_at <= _MAX_AGE_S:
++                        entry = (stored_at, event)
++            except (OSError, ValueError, KeyError):
++                entry = None
++            if entry is None:
++                path.unlink(missing_ok=True)
++            else:
++                found.append((entry[0], session_id, entry[1]))
++        except Exception as exc:  # noqa: BLE001 (one bad file must not stop the load)
++            _warn_once("load", exc)
++    found.sort(key=lambda item: item[0])
++    for _, session_id, _ in found[: max(0, len(found) - _MAX_SESSIONS)]:
++        _delete_file(session_id)
++    for stored_at, session_id, event in found[-_MAX_SESSIONS:]:
++        _latest[session_id] = (stored_at, event)
+ 
+ 
+ def forget(session_id: str) -> None:
+     """Drop the held suggestion for ``session_id`` (a clear, or a turn starting)."""
+     with _lock:
+-        _latest.pop(session_id, None)
++        # Load first, or a later load would bring back the entry dropped here.
++        _load_locked()
++        if _latest.pop(session_id, None) is not None:
++            _delete_file(session_id)
+         _forgotten_at[session_id] = time.monotonic()
+         _forgotten_at.move_to_end(session_id)
+         while len(_forgotten_at) > _MAX_SESSIONS:
+@@ -64,35 +221,43 @@ def snapshot_for(session_id: str) -> list[dict[str, Any]]:
+     """
+     The held ``session.suggestion`` event for a new subscriber, as a list of 0 or 1.
+ 
+-    An entry older than six hours is dropped rather than replayed.
++    An entry older than seven days is dropped rather than replayed.
+     """
+     with _lock:
++        _load_locked()
+         entry = _latest.get(session_id)
+         if entry is None:
+             return []
+         stored_at, event = entry
+-        if time.monotonic() - stored_at > _MAX_AGE_S:
++        if time.time() - stored_at > _MAX_AGE_S:
+             del _latest[session_id]
++            _delete_file(session_id)
+             return []
+         return [dict(event)]
+ 
+ 
+ def reset_for_tests() -> None:
+-    """Clear every held suggestion."""
++    """Clear every held suggestion in memory (durable files stay, as in a restart)."""
++    global _loaded
+     with _lock:
+         _latest.clear()
+         _forgotten_at.clear()
++        _loaded = False
+ 
+ 
+ def _remember(session_id: str, event: dict[str, Any], observed_at: float) -> None:
+     """Hold ``event`` unless ``forget`` ran at or after ``observed_at``."""
+     with _lock:
++        _load_locked()
+         if _forgotten_at.get(session_id, float("-inf")) >= observed_at:
+             return
+-        _latest[session_id] = (time.monotonic(), dict(event))
++        stored_at = time.time()
++        _latest[session_id] = (stored_at, dict(event))
+         _latest.move_to_end(session_id)
++        _write_file(session_id, stored_at, dict(event))
+         while len(_latest) > _MAX_SESSIONS:
+-            _latest.popitem(last=False)
++            evicted, _ = _latest.popitem(last=False)
++            _delete_file(evicted)
+ 
+ 
+ def _is_one_line(value: object) -> bool:
+diff --git a/tests/server/integration/test_ae_session_suggestion.py b/tests/server/integration/test_ae_session_suggestion.py
+index 6e83a36a53863b2fbc71e21ca6285cdd25189ff9..7ed2c95e828ea08925856b8a28f40ceb2b840af5 100644
+--- a/tests/server/integration/test_ae_session_suggestion.py
++++ b/tests/server/integration/test_ae_session_suggestion.py
+@@ -2,7 +2,10 @@
+ 
+ from __future__ import annotations
+ 
++import json
++import os
+ import time
++from pathlib import Path
+ from typing import Any
+ 
+ import httpx
+@@ -17,12 +20,38 @@ pytestmark = pytest.mark.asyncio
+ 
+ 
+ @pytest.fixture(autouse=True)
+-def _reset_held_suggestions() -> Any:
++def _reset_held_suggestions(monkeypatch: pytest.MonkeyPatch) -> Any:
++    # Unset means memory-only, so no test here writes outside tmp_path.
++    monkeypatch.delenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", raising=False)
+     ae_session_suggestion.reset_for_tests()
+     yield
+     ae_session_suggestion.reset_for_tests()
+ 
+ 
++@pytest.fixture
++def store_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    """Anchor the data directory in ``tmp_path`` and return the suggestion directory."""
++    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
++    return tmp_path / "ae-session-suggestions"
++
++
++def _event(session_id: str, *lines: str) -> dict[str, Any]:
++    return {
++        "type": "session.suggestion",
++        "sequence_number": None,
++        "conversation_id": session_id,
++        "suggestion": lines[0],
++        "suggestions": list(lines),
++    }
++
++
++def _write_entry(store_dir: Path, session_id: str, stored_at: float, event: Any) -> Path:
++    store_dir.mkdir(parents=True, exist_ok=True)
++    path = store_dir / f"{session_id}.json"
++    path.write_text(json.dumps({"stored_at": stored_at, "event": event}))
++    return path
++
++
+ def _post(client: httpx.AsyncClient, session_id: str, data: dict[str, Any]) -> Any:
+     return client.post(
+         f"/v1/sessions/{session_id}/events",
+@@ -159,7 +188,7 @@ async def test_guess_read_before_a_running_edge_is_not_stored() -> None:
+     assert ae_session_suggestion.snapshot_for("conv_race") == []
+ 
+ 
+-async def test_held_suggestion_expires_after_six_hours(
++async def test_held_suggestion_expires_after_seven_days(
+     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+     session_id, _ = await _session_with_capture(client, monkeypatch)
+@@ -167,9 +196,10 @@ async def test_held_suggestion_expires_after_six_hours(
+     assert ae_session_suggestion.snapshot_for(session_id) != []
+ 
+     stored_at = ae_session_suggestion._latest[session_id][0]
++    assert ae_session_suggestion._MAX_AGE_S == 7 * 24 * 3600
+     monkeypatch.setattr(
+         ae_session_suggestion.time,
+-        "monotonic",
++        "time",
+         lambda: stored_at + ae_session_suggestion._MAX_AGE_S + 1,
+     )
+ 
+@@ -226,3 +256,127 @@ async def test_suggestion_for_an_unknown_session_is_not_found(client: httpx.Asyn
+         json={"type": "external_session_suggestion", "data": {"suggestion": None}},
+     )
+     assert resp.status_code == 404, resp.text
++
++
++async def test_held_suggestion_survives_a_restart(store_dir: Path) -> None:
++    ae_session_suggestion._remember("conv_a", _event("conv_a", "One", "Two"), time.monotonic())
++    assert (store_dir / "conv_a.json").exists()
++
++    ae_session_suggestion.reset_for_tests()  # a restart: memory gone, files stay
++
++    assert ae_session_suggestion.snapshot_for("conv_a") == [_event("conv_a", "One", "Two")]
++
++
++async def test_forget_and_running_remove_the_file(
++    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, store_dir: Path
++) -> None:
++    session_id, _ = await _session_with_capture(client, monkeypatch)
++    assert (await _post(client, session_id, {"suggestion": "Keep"})).status_code == 202
++    assert (store_dir / f"{session_id}.json").exists()
++    ae_session_suggestion.forget(session_id)
++    assert not (store_dir / f"{session_id}.json").exists()
++
++    assert (await _post(client, session_id, {"suggestion": "Again"})).status_code == 202
++    session_helpers._publish_status(session_id, "running")
++    assert not (store_dir / f"{session_id}.json").exists()
++
++    ae_session_suggestion.reset_for_tests()
++    assert ae_session_suggestion.snapshot_for(session_id) == []
++
++
++async def test_expired_file_is_not_replayed_and_is_deleted(store_dir: Path) -> None:
++    old = time.time() - ae_session_suggestion._MAX_AGE_S - 60
++    path = _write_entry(store_dir, "conv_old", old, _event("conv_old", "Old"))
++
++    assert ae_session_suggestion.snapshot_for("conv_old") == []
++    assert not path.exists()
++
++
++async def test_future_stored_at_is_clamped(store_dir: Path) -> None:
++    _write_entry(store_dir, "conv_f", time.time() + 10**9, _event("conv_f", "Future"))
++
++    assert ae_session_suggestion.snapshot_for("conv_f") != []
++    assert ae_session_suggestion._latest["conv_f"][0] <= time.time()
++
++
++async def test_bad_files_are_ignored_and_deleted(store_dir: Path) -> None:
++    now = time.time()
++    store_dir.mkdir(parents=True)
++    corrupt = store_dir / "conv_corrupt.json"
++    corrupt.write_text("{not json")
++    other = _write_entry(store_dir, "conv_other", now, _event("conv_someone_else", "Hi"))
++    shape = _write_entry(
++        store_dir, "conv_shape", now, {**_event("conv_shape", "Hi"), "suggestion": "Mismatch"}
++    )
++    two_lines = _write_entry(store_dir, "conv_lines", now, _event("conv_lines", "a\nb"))
++    bool_time = _write_entry(store_dir, "conv_bool", True, _event("conv_bool", "Hi"))
++    stray_tmp = (
++        store_dir / f"{ae_session_suggestion._TMP_PREFIX}x{ae_session_suggestion._TMP_SUFFIX}"
++    )
++    stray_tmp.write_text("half")
++    unrelated = store_dir / "notes.txt"
++    unrelated.write_text("keep me")
++    _write_entry(store_dir, "conv_good", now, _event("conv_good", "Fine"))
++
++    assert ae_session_suggestion.snapshot_for("conv_good") == [_event("conv_good", "Fine")]
++    for path in (corrupt, other, shape, two_lines, bool_time, stray_tmp):
++        assert not path.exists(), path
++    assert unrelated.exists()
++    for sid in ("conv_corrupt", "conv_other", "conv_shape", "conv_lines", "conv_bool"):
++        assert ae_session_suggestion.snapshot_for(sid) == []
++
++
++async def test_nothing_is_written_when_the_data_dir_is_not_anchored(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("HOME", str(tmp_path))
++    ae_session_suggestion._remember("conv_a", _event("conv_a", "One"), time.monotonic())
++
++    assert ae_session_suggestion.snapshot_for("conv_a") != []
++    assert list(tmp_path.iterdir()) == []
++
++
++async def test_unsafe_session_id_stays_memory_only(store_dir: Path) -> None:
++    ae_session_suggestion._remember("../evil", _event("../evil", "One"), time.monotonic())
++
++    assert ae_session_suggestion.snapshot_for("../evil") != []
++    assert not store_dir.exists() or list(store_dir.iterdir()) == []
++
++
++async def test_cap_eviction_removes_the_evicted_file(
++    monkeypatch: pytest.MonkeyPatch, store_dir: Path
++) -> None:
++    monkeypatch.setattr(ae_session_suggestion, "_MAX_SESSIONS", 2)
++    for sid in ("conv_a", "conv_b", "conv_c"):
++        ae_session_suggestion._remember(sid, _event(sid, "x"), time.monotonic())
++
++    assert sorted(p.name for p in store_dir.iterdir()) == ["conv_b.json", "conv_c.json"]
++
++
++async def test_load_keeps_only_the_newest_within_the_cap(
++    monkeypatch: pytest.MonkeyPatch, store_dir: Path
++) -> None:
++    monkeypatch.setattr(ae_session_suggestion, "_MAX_SESSIONS", 2)
++    now = time.time()
++    for i, sid in enumerate(("conv_a", "conv_b", "conv_c")):
++        _write_entry(store_dir, sid, now - 100 + i, _event(sid, "x"))
++
++    assert ae_session_suggestion.snapshot_for("conv_b") != []
++    assert not (store_dir / "conv_a.json").exists()
++    assert (store_dir / "conv_c.json").exists()
++
++
++async def test_disk_error_on_write_keeps_the_route_and_memory_working(
++    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, store_dir: Path
++) -> None:
++    session_id, _ = await _session_with_capture(client, monkeypatch)
++
++    def _boom(*_args: Any, **_kwargs: Any) -> None:
++        raise OSError("disk full")
++
++    monkeypatch.setattr(os, "replace", _boom)
++
++    assert (await _post(client, session_id, {"suggestion": "Still here"})).status_code == 202
++    assert ae_session_suggestion.snapshot_for(session_id)[0]["suggestion"] == "Still here"
++    # The failed write left no temp file behind.
++    assert not store_dir.exists() or list(store_dir.iterdir()) == []

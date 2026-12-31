@@ -4,8 +4,8 @@ How to run omnigent-ae as a service on one Linux host with Docker Compose and
 systemd: from a machine that has never run it to a green `/v1/ae/health`, then
 the upgrade, the automatic update and the rollback. It is written for any
 operator. Analytic Endeavors' own runbook for its host (its addresses, its
-secrets source, its TLS fronts, its identity provider and its second user) lives
-in a private repository and is not needed to follow this page.
+secrets source, its TLS fronts, its identity provider and its second user) is kept
+separately and is not needed to follow this page.
 
 To try it on one machine first, with no TLS, no identity provider, no systemd
 and no `/secure` volume, follow the Quick start in the top-level `README.md`
@@ -20,9 +20,10 @@ What is in this directory:
 | File | What it is |
 |---|---|
 | `Dockerfile` | stage 2 of the image: the AE layer on upstream's server image |
-| `docker-compose.override.yml` | the overlay on upstream's compose file: the published image, loopback `:8010`, the two env files, bind mounts under `AE_DATA_DIR` (default `/secure/omnigent`), plus `/data/ae-voice-logs` from `AE_VOICE_LOG_HOST_DIR` |
+| `docker-compose.override.yml` | the overlay on upstream's compose file: the published image, loopback `:8010`, the two env files, bind mounts under `AE_DATA_DIR` (default `/secure/omnigent`), plus `/data/ae-voice-logs` from `AE_VOICE_LOG_HOST_DIR`, a CPU share about three times that of the other containers (`cpu_shares`, 2026-12-29), and the host's auto-update state read only at `/host-auto-update` (see "Auto-update state in the server") |
 | `compose.sh` | `docker compose` with the compose files and both env files filled in, plus `config/compose.local.yml` when it exists (this machine's own additions); everything else here calls it |
 | `auto-update.sh` | one pass of the automatic deploy: the newest `ae-v*` tag on `main`, pulled, started, health-checked, rolled back on failure |
+| `host-code-moved.py` | called by `auto-update.sh` (`host_moved`): whether a release changes code the host or its runners load; exit 10 with a first line starting `host not moved:` only when sure it does not, so the host stays up (2026-12-02) |
 | `pull-secrets.sh` | one way to fill the two secrets files: Azure Key Vault to `/secure/env/omnigent-ae.env` and `/secure/env/omnigent-host.env`, atomically |
 | `backup-omnigent.sh` | nightly `pg_dump` into `/secure/omnigent/backups`, newest seven kept |
 | `install-host.sh` | the host's Python environment: `~/.omnigent-host/venv` with omnigent from the pinned submodule plus `packages/ae_omni_policies` |
@@ -106,7 +107,7 @@ default `/secure/env/omnigent-ae.env`; the host unit reads
 
 | File | Keys |
 |---|---|
-| server (`AE_SERVER_SECRETS`) | required: `POSTGRES_PASSWORD`; with OIDC sign-in, `OMNIGENT_OIDC_CLIENT_SECRET` and `OMNIGENT_OIDC_COOKIE_SECRET`; with task-store, `AE_CF_ACCESS_CLIENT_ID` and `AE_CF_ACCESS_CLIENT_SECRET`. Optional: `AE_GITHUB_TOKEN`, `AE_GIT_TOKEN_<OWNER>` (one per GitHub account the Git repos card reads), `AE_FABRIC_WAKE_URL_<NAME>`, `AE_FABRIC_SUSPEND_KEY_<NAME>`, `AE_FABRIC_CAPACITIES_URL`, `AE_FABRIC_CAPACITIES_KEY`, `AE_DATABRICKS_CLIENT_ID`, `AE_DATABRICKS_CLIENT_SECRET`, `AE_AZURE_COST_TENANT_ID`, `AE_AZURE_COST_CLIENT_ID`, `AE_AZURE_COST_CLIENT_SECRET`, `AE_SHARED_ACCOUNTS_KEY`, `AE_CARD_SECRETS_KEY` (GitHub tokens saved in the Cards panel), `AE_DECISION_API_KEY`, `AE_DECISION_ENDPOINT`, `AE_SPEECH_KEY` (the natural voices in Speak replies; with `AE_SPEECH_REGION` in the server config) |
+| server (`AE_SERVER_SECRETS`) | required: `POSTGRES_PASSWORD`; with OIDC sign-in, `OMNIGENT_OIDC_CLIENT_SECRET` and `OMNIGENT_OIDC_COOKIE_SECRET`; with task-store, `AE_CF_ACCESS_CLIENT_ID` and `AE_CF_ACCESS_CLIENT_SECRET`. Optional: `AE_GUEST_GIST_TOKEN` and `AE_GUEST_GIST_ID` (the Livestreams card, which also needs `livestreams` in `AE_PRIVATE_CARDS`; vault names `guest-pipeline-gist-token` and `guest-pipeline-gist-id`), `AE_COMMUNITY_POST_TOKEN` (a separate, narrower token for the Admin Center's Draft reply posts; vault name `omnigent-ae-community-post-token`; without it an approved reply is posted with `AE_GITHUB_TOKEN`), `AE_GITHUB_TOKEN`, `AE_GIT_TOKEN_<OWNER>` (one per GitHub account the Git repos card reads), `AE_FABRIC_WAKE_URL_<NAME>`, `AE_FABRIC_SUSPEND_KEY_<NAME>`, `AE_FABRIC_CAPACITIES_URL`, `AE_FABRIC_CAPACITIES_KEY`, `AE_DATABRICKS_CLIENT_ID`, `AE_DATABRICKS_CLIENT_SECRET`, `AE_AZURE_COST_TENANT_ID`, `AE_AZURE_COST_CLIENT_ID`, `AE_AZURE_COST_CLIENT_SECRET`, `AE_SHARED_ACCOUNTS_KEY`, `AE_CARD_SECRETS_KEY` (GitHub tokens saved in the Cards panel), `AE_DECISION_API_KEY`, `AE_DECISION_ENDPOINT`, `AE_SPEECH_KEY` (the natural voices in Speak replies; with `AE_SPEECH_REGION` in the server config) |
 | host (`/secure/env/omnigent-host.env`) | `CLAUDE_CODE_OAUTH_TOKEN` |
 
 Compose reads the env file with `$` interpolation, so no value may contain a
@@ -169,7 +170,9 @@ Permissions, fine-grained, and nothing else:
 
 Repositories: every repo whose pull requests the sessions open, at least the
 ones in `AE_GITHUB_REPOS`. A tracked pull request in a repo the token cannot
-see shows as one error line on the Dashboard, naming the repo.
+see shows as one error line on the Dashboard, naming the repo. Your move and the
+master chat's brief also list every open pull request a session tracks, so a
+repo outside `AE_GITHUB_REPOS` is not left out (2026-12-02).
 
 Once: create the token on GitHub (Settings, Developer settings, Fine-grained
 tokens; an expiry and a reminder before it; if the organization requires
@@ -217,7 +220,11 @@ is missing or past its 300 s TTL it starts a background load, at most every 15 m
 load costs, per repo, one GraphQL call (pull requests, alerts, branches), one lockfile read per
 alert manifest that changed, and one compare call per branch with no pull request (at most 100
 compare calls per load, oldest branches first; a repo with a branch left uncompared counts as
-not fully read, so its dismissals are kept), plus two calls for the Dependency Sweep. The
+not fully read, so its dismissals are kept), plus two calls for the Dependency Sweep. Since
+2026-12-09 the repo call also asks for the open issue count, and a repo with open issues costs
+one more GraphQL call (its 50 most recently updated open issues with their bodies, about 1
+point and up to about 250 KB per load; the bodies are read for markers and dropped, never
+held or sent to the page). The
 sidebar badge and the Needs you list never start a load. The list reads the full Git answer;
 only the Git card's page is cut to fit the bridge's size limit, and the list itself drops its
 least urgent rows (shown as "N more not shown") if it ever outgrows that limit. Because a normal
@@ -359,8 +366,42 @@ not called. Use fine-grained, read-only tokens:
 | Pull requests | Read-only | open pull requests |
 | Dependabot alerts | Read-only | the alert lists (a 403 on alerts names this) |
 | Actions | Read-only | the sweep repo's last runs |
+| Issues | Read-only | open issues in Needs you (a token without it leaves only the issues unknown) |
 
 Restart the server after adding a key; a 401 on the card means the token expired.
+
+`AE_GIT_ISSUE_PEOPLE` (2026-12-09, optional; also typed in the Git card's Setup fold) says who
+the open issues of the company repos are for: comma separated
+`github-login=Name=omnigent-login` entries, for example
+`octo-a=Ana=ana@example.com,octo-b=Ben=ben@example.com`. An issue assigned to a listed login
+is that person's; an unassigned issue a bot opened is the first person's; an issue assigned
+only to someone not on the list is left out. Each viewer counts only their own issues; the
+others show dimmed with a name chip. Unset, every issue counts for every admin.
+
+The issue row buttons (2026-12-09, phase 2: Mark reviewed, Approve, Run prune) write with
+`AE_GITHUB_TOKEN`, never a per-owner read token, so that token needs, on every repo whose
+issues get these buttons (today the owner's automation repository, which files the review checklists,
+the Shorts issues and the pruning reports):
+
+| Permission | Level | For |
+|---|---|---|
+| Issues | Read and write | Mark reviewed edits the issue body; Approve posts the `/publish` comment |
+| Actions | Read and write | Run prune lists the pruning workflow's runs and dispatches it |
+
+Mark reviewed and Approve act in the token's name, so they are offered only to the viewer
+named by `AE_GITHUB_TOKEN_OWNER` (an OmniGent login, set in `config/server.env` only; it is not a
+card field, so no admin can claim the token from the page), and only while the token's own
+login (from `GET /user`; `AE_GITHUB_LOGIN` is not used for it) is that viewer's
+`AE_GIT_ISSUE_PEOPLE` GitHub login. Unset, nobody gets those two buttons. The people list
+refuses a GitHub login given twice. The Shorts publish watcher acts only on a `/publish` from a login on its
+allowlist, so the token's login must be on it for Approve to publish. Approve is offered
+only for at most `AE_SHORTS_MAX_APPROVED` approved clips (default 6, the watcher's daily cap)
+and, when `AE_SHORTS_HOSTS` and `AE_SHORTS_CHANNELS` are set (comma lists of the host keys and
+channel codes the watcher knows, as Git card fields or here), only for a ticked host and a
+channel on those lists; unset, any key of the review issue's shape passes. A token without these
+permissions leaves the buttons failing with GitHub's 403 named in the row; nothing is written.
+Run prune's dispatch log is `/data/ae-issue-actions.json` (`AE_ISSUE_ACTIONS_FILE` moves it).
+Without a log on disk Run prune is refused, since a log lost on restart could start a second run.
 
 #### The Admin Center's Fabric secrets (optional)
 
@@ -382,7 +423,7 @@ the secret's name if one does.
 
 Since 2026-10-21 two more optional secrets list every Fabric capacity (three
 subscriptions today) through one shared Logic App, `la-fabric-capacities`, built by
-agents-and-automation's setup script, which also creates both secrets:
+a setup script kept outside this repository, which also creates both secrets:
 
 | Key Vault secret | Variable | What it gives |
 |---|---|---|
@@ -588,6 +629,54 @@ Add this volume under `services.omnigent.volumes` in this machine's gitignored `
 ```
 
 Set `AE_APPROVAL_SUMMARY_SOCKET=/run/ae-approval-summary/summary.sock` in `config/server.env`, then recreate the OmniGent container with `deploy/compose.sh up -d --force-recreate omnigent`. `GET /v1/ae/approval-summary/health` answers `{"available": true}` once both ends are up. With the socket unset or the service down, `POST /v1/ae/approval-summary` answers 503 and cards keep the derived line.
+
+### Plan limits refresh button (optional)
+
+The "Refresh usage" icon beside a Claude plan reading's "Updated ..." age (docs/PLAN-LIMITS.md, "Manual refresh") asks the host to run the limits relay now. The server image has no `claude` binary or logins, so a host service does the run and the server reaches it over a Unix socket, the way it reaches the approval summary. The service runs `python -m ae_omni_policies.limits_relay --force` once per request, never twice at once, and a request within 30 seconds of the last finished run gets that run's result. A usage login read under 60 seconds ago is skipped; the default login and Codex are read on every run.
+
+It needs the host venv from `install-host.sh`: run `deploy/install-host.sh` first, then check it with `~/.omnigent-host/venv/bin/python -c "import ae_omni_policies.limits_refresh_bridge"` (no output means it imports). Then copy `deploy/systemd/user/ae-limits-refresh.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, then `systemctl --user enable --now ae-limits-refresh.service`. The unit loads `config/host.env` like `ae-omnigent-limits.service` (the relay needs `OMNIGENT_SERVER_URL`) and creates a private socket (mode 0600, in a 0700 directory) at `~/.local/state/ae-limits-refresh/refresh.sock`. The container's user must share the host account's uid, or it cannot reach that socket.
+
+Add this volume under `services.omnigent.volumes` in this machine's gitignored `config/compose.local.yml`, replacing `<user>` with the account running the service:
+
+```yaml
+      - /home/<user>/.local/state/ae-limits-refresh:/run/ae-limits-refresh:ro
+```
+
+Then recreate the OmniGent container with `deploy/compose.sh up -d --force-recreate omnigent`. `AE_LIMITS_REFRESH_SOCKET` defaults to `/run/ae-limits-refresh/refresh.sock`, so `config/server.env` needs no line. Until the service and the mount exist, a click shows "The refresh service is not set up on this server." under the reading and nothing else changes.
+
+If the container was recreated with the mount before the service first ran, Docker creates `~/.local/state/ae-limits-refresh` itself, root-owned with mode 755, and the unit crash-loops on "must be private". Fix it on the host, then restart the unit: `sudo rmdir ~/.local/state/ae-limits-refresh && systemctl --user restart ae-limits-refresh.service` (the service recreates the directory as 0700; then run `deploy/compose.sh up -d --force-recreate omnigent` again so the mount picks up the new directory).
+
+### Secret requests (optional, 2026-12-16)
+
+For admins only: a chat owned by anyone else cannot ask or save. An agent asks for a key by name (`request_secret`), the chat's owner types it into a masked field, and a host service writes it to the box's Key Vault. The server container has no `az` login, so the service runs on the host and the server reaches it over a Unix socket, like the plan limits refresh button. The value goes from the browser through the server to that service in one request; it is kept in no file, log or state, and `az` reads it from a memfd, not an argument. The service turns off `az`'s log file and telemetry for its own calls, whatever `~/.azure/config` says, because that log would hold the value.
+
+It needs the host venv from `install-host.sh` (run `deploy/install-host.sh` first, then check it with `~/.omnigent-host/venv/bin/python -c "import ae_omni_policies.secret_store_bridge"`; no output means it imports), `az` signed in for the host user with rights to list secret versions and set secrets on that vault, and `AE_VAULT_NAME` in `config/host.env`. Then copy `deploy/systemd/user/ae-secret-store.service` to `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, then `systemctl --user enable --now ae-secret-store.service`. It creates a private socket (mode 0600, in a 0700 directory) at `~/.local/state/ae-secret-store/store.sock`. The container's user must share the host account's uid.
+
+Add this volume under `services.omnigent.volumes` in this machine's gitignored `config/compose.local.yml`, replacing `<user>` with the account running the service:
+
+```yaml
+      - /home/<user>/.local/state/ae-secret-store:/run/ae-secret-store:ro
+```
+
+Then recreate the OmniGent container with `deploy/compose.sh up -d --force-recreate omnigent`. `AE_SECRET_STORE_SOCKET` defaults to `/run/ae-secret-store/store.sock`, so `config/server.env` needs no line. Without the mount the feature is off: the tool answers "Secret requests are not set up". If the container was recreated before the service first ran, fix the root-owned folder as for the plan limits service above (`sudo rmdir ~/.local/state/ae-secret-store`, restart the unit, recreate the container).
+
+Agents on the same host can read stored values; use a vault dedicated to this, and never store owner or admin keys there.
+
+### Access requests (optional, 2026-12-24)
+
+Some jobs need a right in Azure the box does not have and should not get. An off-box broker holds it for a short list of jobs, a chat asks for one with `request_access`, and the owner answers on a card. To turn it on: deploy the broker, store its box key in the vault as `ae-access-broker-box-key` (the broker holds only the key's SHA-256), set `AE_ACCESS_BROKER_URL` (an https origin, nothing after the host) in `config/server.env`, run `deploy/pull-secrets.sh` and recreate the OmniGent container. Without both the URL and the key the feature is off: the tools answer "Access requests are not set up".
+
+Requests are kept in `/data/ae-access-requests.json` (`AE_ACCESS_REQUESTS_STATE_FILE` overrides it). Every 15 minutes the server reads the broker's log; a job it has no record of files one task in the task store, due at once so the phone rings.
+
+### Shorts: Related video (optional, 2026-12-10)
+
+The Social tab's Shorts tracker reads `shorts-related.json`, which the daily `shorts-related.timer` (ae-claude-skills, `youtube-video-publish`) writes on the host. It needs a private skills repository that is not published, so without it this card stays off. The server container cannot see the host's home, so mount the job's folder read only: add this volume under `services.omnigent.volumes` in this machine's gitignored `config/compose.local.yml`, replacing `<user>` with the account running the job:
+
+```yaml
+      - /home/<user>/.local/state/ae-crosspost:/run/ae-crosspost:ro
+```
+
+Check that the folder exists first (`ls ~/.local/state/ae-crosspost/shorts-related.json`): Docker creates a missing one as root, and the job then cannot write there. The folder is mounted, not the file, because the job replaces the file on each run. Then run `deploy/compose.sh up -d --force-recreate omnigent`. The card is private: also list `shorts_related` in `AE_PRIVATE_CARDS` in `config/server.env` (for example `AE_PRIVATE_CARDS=social,livestreams,shorts_related`). Until the card is listed and the mount exists, it is off.
 
 ### 4. The server's config and agents
 
@@ -851,7 +940,7 @@ it. The `agents/steward/` directory stays and stays registered; only its schedul
 
 The master chat's morning brief (2026-11-28) keeps one row per user in `/data/ae-master-notes.json` (`AE_MASTER_NOTES_FILE` moves it): the date, the result (`posted`, `skipped: ...`, `refused: ...`) and the tries. Deleting it can send one more brief that day; a broken file reads as empty.
 
-The same row now also keeps the urgent-note marks (`notified`, `named`, `sent`, `deploy`, `note_at`, `retry`). When the chat was last opened is kept apart in `/data/ae-master-seen.json` (`AE_MASTER_SEEN_FILE` moves it); deleting it shows the red dot once more, and a broken file reads as never opened.
+The same row now also keeps the urgent-note marks (`notified`, `named`, `sent`, `deploy`, `note_at`, `retry`). When the chat was last opened is kept apart in `/data/ae-master-seen.json` (`AE_MASTER_SEEN_FILE` moves it); deleting it shows the red dot once more, and a broken file reads as never opened. Urgent notes (stopped sessions and the deploy note) follow each named session with an "Open it" link when `AE_PUBLIC_URL` in `config/server.env` holds a plain address (http or https, an ASCII host or IPv4, optional port 1 to 65535, no path); unset or not valid, the tool side's address is the fallback, which the server container normally lacks, so no link. Recreate the server container for it to take effect.
 
 ### 12. Verify
 
@@ -869,6 +958,12 @@ end to end: an `omnigent-<stamp>.sql.gz` in the backups directory.
 
 Done means: `/health` 200, `ae-health` ok, the host online, the two tasks
 listed, one dump on disk.
+
+### Watcher rules file and host relay (optional)
+
+The master chat's watcher (2026-11-30, `docs/features/master-chat.md`, "The watcher") checks your sessions with no setup. For box, git and host faults, copy `config/watch-rules.json.example` to `/data/ae-watch-rules.json` in the server container (`AE_WATCH_RULES_FILE` moves it), list your user key in `users` (`_single_user` without accounts) and replace the placeholder kinds. The file is read, never written, by the server; a fault in it ignores the whole file, and the brief says so.
+
+A host relay is optional and not shipped here. It posts what it found on a host to `POST /v1/ae/watch/host` with the OmniGent admin's stored login; the feature page gives the exact body. The server keeps the newest post per user in `/data/ae-watch-host.json` (`AE_WATCH_HOST_FILE` moves it). Deleting it drops those rows until the next post. The watcher's own marks are the `watch` key of each row in `ae-master-notes.json`. The fix card keeps host orders and mutes in `/data/ae-watch-orders.json` (`AE_WATCH_ORDERS_FILE`; deleting it drops unsent orders and ends every mute) and its audit lines in `/data/ae-watch-audit.jsonl` (`AE_WATCH_AUDIT_FILE`). A relay that handles orders must check each one against its own scan before it acts, and report the result in a later post.
 
 ## Upgrade
 
@@ -971,6 +1066,15 @@ admin, including the box's own GitHub login, can still do this: the box's root
 wrapper runs every image without host privileges, so a stolen key yields a bad
 Omnigent deploy, not root on the box.
 
+## Auto-update state in the server
+
+Since 2026-12-03 the compose overlay mounts `~/.omnigent-ae-auto-update` read only at `/host-auto-update` in the server container, and sets `AE_AUTO_UPDATE_STATE` to it. Why: `GET /v1/ae/fleet-state` (the master chat's one snapshot) has to say where a deploy stands, and under a hold the server fetches no releases, so without the pass lines it could only say "nothing pending" when the truth is "unknown". With the files it says "pending unknown" and lists the merged pull requests no release has picked up.
+
+- The directory is mounted, not single files, because the script replaces `last` and `last-pass` with `mv`, which a file bind mount would stop seeing.
+- Only these files are read: `last`, `last-pass`, `last-ok`, `previous`, `failed`, `pin`, `deferred`, `host-pending`, `hold-upstream`. `last-ok` holds the newest pass line that ended `ok` (written by `status` in `auto-update.sh`): its time is when the last deploy really finished, so a merged pull request after it is in no release. `previous` is written before a deploy runs, so a refused or rolled-back deploy would move it; `log` is not mounted. `dumps/` (full database dumps) is masked by an empty tmpfs and `log` by `/dev/null`, so neither is readable inside the container.
+- Both masks need their target to exist on the host. `auto-update.sh` creates `dumps/` and `log` on its first pass; on a fresh install, run one pass before starting the server with this overlay.
+- `AE_AUTO_UPDATE_HOST_DIR` moves the host side (default `${HOME}/.omnigent-ae-auto-update`). When HOME is unset too, as for the boot-time system unit, `deploy/compose.sh` uses the checkout owner's home (`<owner home>/.omnigent-ae-auto-update`, where `auto-update.sh` writes), unless either env file names the folder (2026-12-11: before this, a reboot left the server down). The root gate's `stack-up` runs its own snapshot and is not covered. Without the mount the deploy line says "pending unknown: no pass lines on the server" and nothing else breaks.
+
 ## Automatic updates
 
 So a release needs nobody at the host. `deploy/auto-update.sh` runs every
@@ -987,6 +1091,23 @@ One pass:
 
 Before step 0: while a deploy hold is on (The deploy hold, below), the pass
 records `on-hold` and stops. Nothing is fetched, deployed or rebuilt.
+
+Then, since 2026-12-11 (a reboot left the server down for hours behind `noop`
+lines): a dead server is started again on the running tag. When `/health` does
+not answer, `ae-omnigent.service` is `active` or `failed`, `docker ps` lists no
+omnigent container that is running, restarting or paused, and the checkout's
+compose files (`deploy/compose.sh`, the overlay, `scripts/_lib.sh`, the
+`upstream/` pointer) match the running tag's, the pass runs
+`deploy/compose.sh up -d`, records `restarted` and ends; a newer tag deploys on
+the next pass. A failed start records `restart-failed` and fails the unit, and
+the next try waits ten minutes (`~/.omnigent-ae-auto-update/restart-failed`);
+meanwhile passes go on and a newer tag still deploys. Under the root gate the
+deploy user has no docker access, so this never acts there. A start from a
+failed unit leaves the unit failed: `sudo systemctl restart ae-omnigent` hands
+the stack back to it. To keep the server down on purpose, stop the unit
+(`sudo systemctl stop ae-omnigent`; if it shows failed, `sudo systemctl
+reset-failed ae-omnigent` and `deploy/compose.sh down`). The deploy hold cannot
+keep a dead server down, because it is read from the server.
 
 0. A host rebuild that failed on an earlier pass
    (`~/.omnigent-ae-auto-update/host-pending`, step 10) is retried first, on
@@ -1022,7 +1143,7 @@ records `on-hold` and stops. Nothing is fetched, deployed or rebuilt.
    `live_status` is running or waiting (a turn held on an approval prompt) and
    its runner checked in within five minutes, from one `psql` count through
    `compose.sh exec` given 30 seconds (`AE_AUTO_UPDATE_BUSY_TIMEOUT`). When the
-   pass would restart the host (the upstream code moved, or a host rebuild is
+   pass would restart the host (host code moved, as step 10 judges it, or a host rebuild is
    pending), the count also takes each Claude Code chat whose turn ended with a
    background shell still running: a status file under `~/.claude/sessions/`
    that reads `shell`, from a Claude process a runner launched (the file's
@@ -1030,7 +1151,23 @@ records `on-hold` and stops. Nothing is fetched, deployed or rebuilt.
    reused pid does not count). The host
    restart kills those shells; a server-only deploy does not, so it ignores
    them (2026-11-23: a forced deploy killed a planner's 20-minute render this
-   way, and the planner read idle). Nothing
+   way, and the planner read idle). Since 2026-12-04 the host-restart count
+   also takes a runner-launched Claude whose status file reads `busy` after
+   its session reads idle (a turn that ended with a background subagent still
+   running keeps the file at `busy` until the subagent finishes), unless that
+   session (the process's `OMNIGENT_TERMINAL_LAUNCH_SESSION_ID`) is already
+   one of the mid-turn rows, so no session counts twice. A pass that does not
+   restart the host waits only for sessions held on an approval prompt
+   (`live_status` 3): running turns keep going across a server-only restart
+   (2026-12-04: ae-v0.18.0.454 deployed over a running turn that went on, and
+   the host stayed up). For that the `psql` query prints one `STATUS|\xID` row
+   per session. Whether an approval card survives a server restart is not
+   known yet, so it still holds the deploy. The root gate's `omnigent busy`
+   verb prints a bare count, which names no statuses and so still holds a
+   server-only pass; the verb needs the per-row answer before the cutover.
+   Each pass writes `host-verdict` in the state directory
+   (`FROM TO restart|stays`), which the master chat's deploy-now pop-up reads.
+   Nothing
    moves, `last` records `deferred` with the count and when it goes ahead
    anyway, and the next pass asks again. The pass asks a second time just
    before step 8 writes the new tag, because the pull and the dump can take
@@ -1066,9 +1203,27 @@ records `on-hold` and stops. Nothing is fetched, deployed or rebuilt.
    step 6 of the first install.
 9. Unhealthy: the old tag goes back, `up -d` again, the new tag is written to
    `~/.omnigent-ae-auto-update/failed` so it is not retried, and the unit fails.
-10. Healthy and the host's code moved between the running tag and the new one
-    (`upstream.lock`, the `upstream/` pointer or `packages/ae_omni_policies`):
-    `deploy/install-host.sh` and a restart of `ae-omnigent-host`. Compared tag
+10. Healthy and the host's code moved between the running tag and the new one:
+    `deploy/install-host.sh` and a restart of `ae-omnigent-host`. Moved means
+    code the host or its runners load, judged by `deploy/host-code-moved.py`
+    (2026-12-02) over `upstream.lock`, the `upstream/` pointer and
+    `packages/ae_omni_policies`: a policies change counts unless it is only
+    tests or docs, or Markdown at the package root; an `upstream.lock` change counts unless it is only
+    the pin lines; an upstream bump counts for any changed file except `web/`,
+    docs and tests (Markdown counts as docs only under `docs/`, `tests/` or
+    `web/` or at the repo root, never a `SKILL.md` or `AGENTS.md`), and for an
+    `omnigent/server/` file when host-side code can import it, directly or
+    through other server modules (host-side code includes the
+    `packages/ae_omni_policies` sources since 2026-12-03, because the host venv
+    installs them). On the current pin that is nearly every
+    server module (149 of 152), so the saving comes from web, docs and
+    tests-only bumps (19 of 41 deploys from ae-v0.18.0.400 to .441). Any
+    doubt, a missing submodule commit or an error counts as moved, and the script
+    trusts only the helper's exit 10 with a first line "host not moved:"
+    (`AE_AUTO_UPDATE_HOST_CODE_MOVED` swaps the helper for tests). A release
+    the host does not load restarts only the server, and the log line "the host
+    stays up" says why, so no session, subagent or background shell is cut by
+    it. Compared tag
     to tag, because a pass that waits for the image has already fast-forwarded
     the checkout. A failed rebuild or restart records `host-failed` and leaves
     the tag in `~/.omnigent-ae-auto-update/host-pending`, which step 0 retries
@@ -1085,7 +1240,8 @@ server's data folder, `/data/ae-deploy-hold.json` (`AE_DEPLOY_HOLD_FILE`
 overrides). It is written through `POST /v1/ae/deploy/hold` with `{"hours": N}`
 and `POST /v1/ae/deploy/resume`, and read through `GET /v1/ae/deploy/hold`
 (`ae_omni_policies/deploy_hold.py`). A new hold replaces the old one, counted
-from the time it is set.
+from the time it is set, but only extends it (2026-11-30): one that would end
+sooner is a 409. Resume takes only a browser caller.
 
 The pass reads the hold with
 `deploy/compose.sh exec -T omnigent python -m ae_omni_policies.deploy_hold`,
@@ -1097,6 +1253,29 @@ hold never blocks a release. The server being down, a corrupt file, or an image
 from before this change all count as unreadable. Every held pass clears
 `deferred` and `deferred-host`, so sessions still mid-turn when the hold ends
 get the full two hours of step 5, counted from then.
+
+Chat holds (2026-12-11). A hold is an owner hold or a chat hold. Before this, every
+hold blocked every deploy and nothing ended it when the chat that wanted it went
+idle (12 holds and 1056 on-hold passes between 2026-12-06 and 12-11). A chat may
+hold deploys for itself with the `deploy_hold` tool, and the master chat may hold
+for one chat with `for_session`; the hold file then carries `kind` `chat`,
+`session_id` and `title`. The server ends it when that chat goes idle, closes or
+fails (`ae_omni_policies/deploy_hold_release.py`; an idle chat loses it once it has
+ended a turn since the hold was set, or after 2 minutes idle). A chat idle on
+purpose, waiting on the owner, loses its hold: that is intended. Admin Center
+holds, calls to the route with no chat and master chat holds with no
+`for_session` are owner holds and run to their time limit as before. A chat never
+replaces or shortens an owner hold, or another chat's hold (it is told it is not
+protected and to retry once that hold ends), and a chat hold can be renewed only up
+to 3 hours from when it first held. For a chat hold the CLI prints
+`chat <session_id>` on the line before the last line; the last line stays
+`held <until> <who>`, so a script that reads only the last line treats every hold
+as an owner hold. With a chat hold the pass still fetches, skips the host retry
+(it restarts the host), and: when the verdict (`host-verdict`, computed once, the
+2026-12-04 rule) says the release stays on the host, it goes ahead and notes
+`chat hold <id> skipped: <tag> is a server-only release`; when it restarts the
+host, the pass ends `on-hold`, naming the chat. The root gate's
+`omnigent deploy-hold` must pass the extra line through.
 
 ### The wrap-up call
 
@@ -1209,9 +1388,9 @@ click; the script reads it and nothing else.
   pass, a pass with no new tag and a held pass outside the backoff window make no call. `deploy_held` is checked where it
   was, so a hold wins over a request.
 - **Gate verb.** With the gate installed the script calls
-  `sudo -n "$AE_GATE" omnigent deploy-request peek <epoch>` and `... deploy-request take <tag>`
+  `sudo -n "$AE_GATE" omnigent deploy-request peek <epoch>` and `... deploy-request take <tag> <restart|stays>`
   (arguments passed to the CLI above, same output). The gate lives outside this repository and
-  has to learn `deploy-request` (and pass the epoch on to `peek`) before the root cutover;
+  has to learn `deploy-request` (and pass the epoch on to `peek` and the rule word on to `take`) before the root cutover;
   until then the call fails and a pass behaves as it did before.
 - **A `take` that times out.** The timeout kills the call, but the CLI inside the container may
   still have recorded the request as taken. The pass then defers as before and the request is
@@ -1375,6 +1554,17 @@ keeps `~/.omnigent/ae/model-watch.json` (binary size and mtime, ids still waitin
 Center's Spend card shows a "New models" fold, and warns when the last report is older than 13
 hours.
 
+Azure OpenAI (2026-12-02): after the Claude part, the same pass reads the host's OmniGent
+config, lists the models on each Azure OpenAI resource its gateway providers use
+(`GET <base_url>models`, with the provider's key from the environment or from its one line
+in the host environment file), and reports ids of the same family with a higher version than a
+deployed one (`gpt-6.2-sol` over `gpt-6.1-sol`; `gpt-6-astra-mini` is not `astra`; dated
+variants are ignored). The server files one phone reminder per new id ("Azure: gpt-6.2-sol is
+now listed on <resource> (you run gpt-6.1-sol). Check quota, then redeploy."), and nothing
+more: no preset review, no release notes, no config or deployment change. A resource without
+a key or one that fails is noted in the journal and skipped. The relay keeps the ids it sent
+in its state file and the server keeps one entry per id, so an id is reminded once.
+
 ## Box health relay
 
 The Admin Center's Box health card shows heat, CPU, memory, storage and bloat for the box
@@ -1409,7 +1599,8 @@ container user (`agent`), never root, carries `timeout`, and is cut at a line ca
 `find -printf` metadata is read, never file contents, and the names it prints stay in the
 relay's memory. Mounts are posted by name only from a short safe list and any other as "other mount N"; failed units by name only when they are `ae-*`, systemd's or Docker's (the rest are counted); `AE_BOX_HEALTH_DIRS` is `label=path` and only the label is posted. The owner's docker group membership is already root-equivalent on the box;
 this adds no new power, but it does mean the relay can see the metadata of the second box user's
-container files. Nothing posted names a folder, project, session, branch, worktree or file.
+container files. Nothing posted names a folder, project, session, branch, worktree or file, except a spinning
+runner's session id and dump file name (2026-12-30, below).
 
 The fast reading is posted first, every five minutes. The slow scans run about hourly under one 150 second deadline, and a second post carries them; whatever the deadline skips is named as a failed part. `docker system df -v`, which is heavy, runs at most once a day and its answer is cached.
 
@@ -1417,6 +1608,19 @@ The `/tmp` leftovers are counted from one `lstat` per top-level entry and no fol
 opened: Ubuntu's stock rule (`q /tmp 1777 root root 10d`) counts a folder's access time, so
 listing litter would keep it alive. Claude's temp roots are walked, because the box's
 two-day rule for them ignores folder access times.
+
+### Spinning runners (2026-12-30)
+
+Each pass compares every runner process's CPU time with earlier passes. A runner over
+`AE_BOX_HEALTH_RUNNER_SPIN_PCT` (default 80) percent of one core for
+`AE_BOX_HEALTH_RUNNER_SPIN_MINUTES` (default 30), with its children under 5 percent, gets a
+dump in `~/.omnigent/spin-dumps/` and a Needs you line. Nothing is killed, and `py-spy` runs with
+`--nonblocking` so the runner is never paused (a stack can be slightly inconsistent). `py-spy` needs
+`cap_sys_ptrace` on its binary (the real file, not the `~/.local/bin` link) while
+`kernel.yama.ptrace_scope` is 1.
+Giving it that capability is only safe while the home folder and `~/.local` stay closed to other
+users, since anyone who can run the file can then read any process; a `py-spy` upgrade removes
+the capability.
 
 ### /tmp leftover sweep (2026-11-05)
 
@@ -1430,18 +1634,17 @@ It removes only top-level `/tmp` names on the fixed allowlist, owned by that use
 two days or more (a day count below two is raised to two). The six-character groups must hold a digit
 or a capital letter after the first character, and `tmp*` must hold a digit, so a name a person
 would choose (`media-backup`, `media-Photos`, `tmp_scripts`) never matches.
-Since 2026-11-25 the allowlist also holds `doodle-kit-bad-*`, `doodle-kit-*`,
-`omnigent-navigation-test-*`, `stage-render-*`, `desk-reviewed-*`, `omnigent-update-test-*`,
-`chrome-glob-*`, `lightsync-*` and `rotation-test-*`, whose six-character suffix is held to a
-tighter rule (the suffix must switch character class, lowercase, capital or digit, at least
-three times, so a typed name in any case such as `take01`, `Take01`, `HTTPS1` or `2026Q4`
-never matches; about 28 percent of real suffixes fail it and are left to the Fix chat and the
-10-day rule), and `wall-helper-tests-*` and `omnigent-pytest-*` (eight characters of `a-z`,
-`0-9` and `_` with a digit that switch between letter and non-letter at least three times, so
-`backup01` and `release1` never match; about 41 percent of real ones wait). The scan's groups
-count these prefixes by prefix alone, so entries the rule refuses still count toward the warn
-line until the 10-day rule takes them. `org.chromium.Chromium.*` is deliberately not listed: a
-live browser's folder looks idle but still owns its socket. These shapes were about 11,000 of
+Since 2026-11-25 the allowlist also holds `omnigent-navigation-test-*`, `desk-reviewed-*`,
+`omnigent-update-test-*`, `chrome-glob-*`, `lightsync-*` and `rotation-test-*`, whose
+six-character suffix is held to a tighter rule (the suffix must switch character class,
+lowercase, capital or digit, at least three times, so a typed name in any case such as
+`take01`, `Take01`, `HTTPS1` or `2026Q4` never matches; about 28 percent of real suffixes fail
+it and are left to the Fix chat and the 10-day rule), and `omnigent-pytest-*` (eight
+characters of `a-z`, `0-9` and `_` with a digit that switch between letter and non-letter at
+least three times, so `backup01` and `release1` never match; about 41 percent of real ones
+wait). The scan's groups count these prefixes by prefix alone, so entries the rule refuses
+still count toward the warn line until the 10-day rule takes them.
+`org.chromium.Chromium.*` is deliberately not listed: a live browser's folder looks idle but still owns its socket. These shapes were about 11,000 of
 the old entries the card counted as "other". The first sweep after the deploy removes that
 backlog (up to 5,000 per run, the next sweep takes the rest); the hourly auto-clean and the
 Clean up button use the same list. It never removes Claude temp folders,
@@ -1453,6 +1656,34 @@ login session. Names are only a heuristic, so the backstop matters: `/tmp` on th
 tmpfs wiped at every boot, and systemd's `tmp.conf` (`q /tmp 1777 root root 10d`) already
 removes any entry unread for 10 days regardless of name; the sweep only shortens that to two
 days for these shapes. The journal line also carries removed counts per group.
+
+**A box's own prefixes (2026-12-29).** Scratch folders made by one box's own tools are not
+listed in the source. Name them in `AE_TMP_LITTER_EXTRA`, a comma-separated list of
+`PREFIX:SHAPE`:
+
+| SHAPE | Matches |
+| --- | --- |
+| `suffix6` | PREFIX, then the six-character suffix under the tighter rule above |
+| `tempfile8` | PREFIX, then the eight-character `tempfile` shape above |
+| `dbtest` | PREFIX, 1 to 3 digits, then `-db-test-<hex>-<hex>-<digits>` |
+
+PREFIX is lowercase letters, digits and dashes, starting with a letter. It ends with a dash
+for `suffix6` and `tempfile8` and not for `dbtest`. The group label must fit 40 characters.
+Put a longer prefix before a shorter one that it starts with, since the first match wins:
+
+```
+AE_TMP_LITTER_EXTRA=acme-kit-bad-:suffix6,acme-kit-:suffix6,acme-test-:tempfile8,acme:dbtest
+```
+
+Set the same value in **both** `config/host.env` (the relay and the sweep) and
+`config/server.env` (the server refuses counts for a group it does not know). Then recreate the
+server with `deploy/compose.sh up -d --force-recreate omnigent` (a plain restart does not
+reload `server.env`, as under "Dictation"); the host relay and sweep read `host.env` on their
+next run. A `box_cleanup` run typed by hand reads this one key from
+`~/deploy/omnigent-ae/config/host.env` when the variable is unset, so its dry run lists what
+the timer sweep removes. A bad or repeated entry, one that repeats a built-in group, or one
+whose names a built-in group already counts (`media-kit-` under `media-*`) is skipped; the log
+gives only the number skipped.
 
 ```
 cp deploy/systemd/user/ae-tmp-litter-sweep.{service,timer} ~/.config/systemd/user/
@@ -1522,6 +1753,11 @@ this on its own every hour for each mapped container (the same two-day rule) and
 `AE_BOX_HEALTH_CLEANUP=off` in `config/host.env` stops both and hides the buttons. A container that
 hit a walk cap or an unreadable folder removes nothing. Another user's host-side `/tmp` folders are
 never offered: only the box's root tmpfiles rule can age them.
+
+Every pass also stops orphaned headless test browsers (2026-12-10): a `chrome-headless-shell`
+browser process of the relay's own user, over 1 hour old, adopted by that user's `systemd` or OmniGent host service, with
+its profile under `AE_BOX_HEALTH_BROWSER_ROOT` (default `/var/tmp/ae-omnigent-<uid>/`). The journal
+line carries the pid and age only (a dry run logs a count and signals nothing). `AE_BOX_HEALTH_CLEANUP=off` stops this too.
 
 Let the second box user see the monitor only after they have signed in once, so the exact
 login is known: add it to `AE_BOX_ADMINS` in `config/server.env` and recreate the server
@@ -1621,6 +1857,34 @@ with more than one client secret shows "latest of N": the relay uses the newest 
 date. A run that cannot read the Entra apps, the website's vault or the host's file
 says so, posts the rest, and the server keeps its previous reading of the missing
 part, marked "from <date>" on the card.
+## Git card GitHub App
+
+Why: `AE_GITHUB_TOKEN` is one user's OAuth token. Every token of that user (the box's `gh` CLI in
+each chat, CI's PAT) shares one 5,000-point hourly GraphQL budget, and when it empties the Git
+card cannot read. A GitHub App installation token has its own budget, so the Git card's company
+reads (repos, GitHub issues, From the community) use it. Merges, issue actions, replies and
+My GitHub accounts keep their own tokens. Since 2026-12-23 the server's own pull request reads
+(cards, Your move, the merge watcher, the Git mode sweep) use it too, wherever it is installed;
+`AE_GITHUB_APP_READS=0` in the server's environment puts them back on `AE_GITHUB_TOKEN`
+(docs/features/pull-requests.md, "Which account reads").
+
+Create the App under the account that owns the watched repos, with these repository permissions
+(all read only): Contents, Metadata, Pull requests, Issues, Actions, Checks, Commit statuses,
+Dependabot alerts. Checks was missing from this list until 2026-12-18: without it a repo with an
+open pull request that has check runs fails with "Resource not accessible by integration" on its
+checks, and the row says "GitHub reported an error reading" it. Adding a permission later makes
+each installation accept it before it applies. No webhook. Install it on every watched account with **All repositories**: an installation token
+only sees the repos the App is installed on, and the community search is limited to them.
+
+Save the App ID and the private key (the downloaded `.pem`) as an admin through
+`POST /v1/ae/git/company/app`; both are encrypted with `AE_CARD_SECRETS_KEY` and the pair is
+checked with GitHub first. `AE_GITHUB_APP_ID` and `AE_GITHUB_APP_PRIVATE_KEY` in the server's
+environment override the saved pair. `POST /v1/ae/git/company/app/clear` removes it.
+
+Per account the order is: `AE_GIT_TOKEN_<OWNER>`, a token saved in the Cards panel, the App's
+installation token, then `AE_GITHUB_TOKEN`. An account without the install falls back to the
+shared budget; the answer's `token_source` (`app` or `server`) shows which, and the setup answer's `app.used` per account records what the last Git load really read it with (the setup tag turns green only on that proof). The saved key is encrypted with `AE_CARD_SECRETS_KEY` and never returned by any route, but it is not hidden from the box's operators: anyone who can read the server's environment file or run a shell in the server container can decrypt it. Every cache of the App is keyed by a fingerprint of the ID and key, so Replace never serves the old App's token.
+
 ## Social card
 
 The Admin Center's Social card (2026-11-06) plans what Reid posts on LinkedIn and YouTube
@@ -1630,8 +1894,10 @@ uploads: `python -m ae_omni_policies.social_relay` runs the ae-claude-skills lis
 (`skills/youtube-video-publish/scripts/list-uploads.js`; `AE_SOCIAL_LISTER` points elsewhere)
 with node, keeps only the contract's fields and posts them to `POST /v1/ae/social/uploads` with
 the admin's stored login. The server keeps the state in `/data/ae-social.json`
-(`AE_SOCIAL_FILE` moves it; set it empty to keep it in memory). A channel whose read failed
-keeps its previous uploads and shows "read failed" on the card. The editor's starter text names
+(`AE_SOCIAL_FILE` moves it; set it empty to keep it in memory). The lister is in a private skills repository that is not published, so without it the card reads no uploads. A channel whose read failed
+keeps its previous uploads and shows "read failed" on the card. The lister also names each
+channel's private, unscheduled uploads (`hidden`): a drafted or moved post whose video is on that
+list skips itself and comes back with the video. The editor's starter text names
 the channel ("New video on the <name> channel"); the names come from `AE_SOCIAL_CHANNEL_NAMES`,
 a JSON object such as `{"ae": "Analytic Endeavors", "hc": "<the second channel's name>"}`, set in
 the server's private env file (a company name does not belong in this public repository). A
@@ -1657,6 +1923,71 @@ For the weekly drafting run, `social_relay week` prints the open posts that stil
 draft and `social_relay put-drafts FILE` posts the drafts back; a draft Reid edited or wrote is
 never overwritten. `social_relay week --redraft` also lists the open posts whose draft is the
 weekly run's own and unedited (`redraft: true`), for a rewrite after the starter rules change.
+`social_relay recent-posts` prints the LinkedIn posts already out or planned, which the drafter
+checks a new draft against. A planned video, Short or livestream post with no text yet is listed
+by its title.
+
+Draft it for me (2026-12-04): the editor's topic requests are drafted by a second timer from the
+private skills repo, every 5 minutes. It runs `social_relay capabilities` (it stops quietly unless
+`draft_requests` is listed), then `social_relay take-request`, which prints the oldest queued
+request as one JSON line (`{}` when none) with its `run` token. The drafts and visuals files it
+posts carry that token as `request`, and it ends with `social_relay finish-request ID RUN --ok`
+or `--error TEXT` (300 characters kept). A request nobody takes in a day expires; one taken
+with no finish in 30 minutes is lost: it reads as failed in the editor, with Try again, and its
+late drafts, pictures and finish are refused.
+
+Round 2 (2026-12-22): a drafter that is always on runs `social_relay wait-request`, which holds one
+request for up to 25 s and prints `{"ready": true}` once `take-request` has something to give. With
+`--checks` both commands also count checks of a post's text (`"kind": "check"`); without it a check
+is never handed out, so an older drafter is not disturbed. `social_relay ref-picture --id ID --run
+RUN --ref REF --out FILE` writes a picture pasted into the idea, and `social_relay put-check FILE`
+sends what a check found. `social_relay capabilities` lists `wait_request`, `request_refs`,
+`draft_sources` and `post_checks` when the relay has them, and `fact_against` when a fact may carry
+`against`, the sentence of its source that says the opposite.
+
+DBX Tracker (2026-12-05): the Social card queues aired Databricks videos for the Databricks MVP
+Content Tracker; a box worker submits them. It runs `social_relay dbx-take`, which prints the oldest
+queued video as one JSON line (`{"id", "run", "link", "title"}`, `{}` when none), submits it, and
+ends with `social_relay dbx-finish ID RUN --ok [--confirm TEXT]` or `--error TEXT` (300
+characters kept). A claim with no finish in 15 minutes is handed out again. `social_relay
+dbx-known ID [ID ...]` (at most 200) marks videos the tracker already has, so they never ask.
+`dbx-finish` exits 1 when the server refuses it: a run that no longer holds the claim (the
+video was handed out again, or `dbx-known` settled it) prints `social: POST /v1/ae/social/dbx/done
+answered 409: ...`. A `dbx-known` for a claimed video settles it as done, so the worker's later
+finish gets that 409; treat it as already settled, not as a failed submit.
+
+YouTube comments (2026-12-09): a box worker in the private skills repo reads both channels'
+comments every 15 minutes and posts the replies Reid sends from the Social card's Comments tab.
+`social_relay capabilities` lists `yt_comments` on a server that has the inbox. `social_relay
+yt-sync` posts one chunk of one channel's read as JSON on stdin (`{"channel", "checked_at",
+"items", "answered", "posted", "seen_ok", "final"}`; at most 100 items, 1,000 answered ids and
+100 posted replies `{"id", "reply_id", "close", "text"}`, under 200 KB as the worker serializes it). `answered`,
+`posted` and `seen_ok` ride the channel's last chunk, marked `final: true`; only a final chunk
+with `seen_ok: true` stores the check time. Each item, id and posted reply is checked on its own:
+a bad one is counted in `rejected` and the rest are stored. The answer is `{"ok", "added",
+"updated", "ignored", "rejected", "ignored_ids"}`, where `ignored_ids` names every id of the chunk
+already done, skipped, in a closed thread or no longer in the inbox, so the worker drops it. A
+posted reply marks its comment replied and, for a generic comment or a send that asked to close,
+closes the thread; when the item has no send job left, the entry's optional `close` and
+`text` (from the worker's ledger) stand in for it. Closing a thread retires its other open comments (reason `thread closed`)
+except one whose send the worker has already taken. An item already open keeps Reid's state, and
+a comment in a closed thread is ignored. The route takes large bodies: measured on 2026-12-09
+through `tailscale serve` and uvicorn, bodies up to 16 MB reach the app, so no layer caps the
+200 KB chunks. `social_relay yt-take` prints the oldest job as one JSON line (`{}` when none):
+`{"job": "send", "id", "run", "channel", "parent", "text", "close"}` or `{"job": "redraft", "id",
+"run", "channel", "item", "avoid"}`. It ends with `social_relay yt-finish ID RUN --ok` (a JSON
+object on stdin carries `reply_id` for a send, or `kind`, `draft`, `options` and `needs` for a
+redraft) or `--error TEXT` (300 characters kept). A job's lease is 10 minutes: a redraft past it
+is handed out again, a send never is. `yt-finish` exits 3 when the run no longer holds the job
+(409), 1 on any other refusal. `social_relay yt-sent` prints the last 30 generic lines sent, so a
+new set of options avoids them.
+
+Round 2 (2026-12-15): `social_relay yt-wait` holds one request (client timeout 40 s) up to 25 s and prints
+`{"ready": true}` as soon as a job can be taken, else `{"ready": false}`; it takes nothing, so the always-on
+worker runs `yt-take` after a `ready`. A send is held 5 s (`not_before`) before `yt-take` hands it out, so Cancel
+send works meanwhile, and sends are handed out before redrafts. The wake-up is in-process (the server is one
+uvicorn process), with a 5 s re-read as a safety net. Over the 32,768 character cap `GET /v1/ae/social/comments`
+returns whole rows and `next`; `?after=<next>` gives the next page.
 
 ## Fast mode, per session
 
@@ -1834,7 +2165,7 @@ machine's network; a container gets all three boundaries from Docker, and
 
 | Container | Image | Networks |
 |---|---|---|
-| `omnigent-host-<name>` | `omnigent-ae-host:<server tag>`: upstream's own `--target host` image built from the patched submodule (python 3.12, omnigent, node 22, the claude, codex and pi CLIs, git, tmux, gh), plus a pinned Claude Code, the Azure CLI and the non-root user `agent` (uid 61000); `host-container/Dockerfile` | `omnigent-host-<name>`, `omnigent-host-<name>-egress` |
+| `omnigent-host-<name>` | `omnigent-ae-host:<server tag>`: upstream's own `--target host` image built from the patched submodule (python 3.12, omnigent, node 22, the claude, codex and pi CLIs, git, tmux, gh), plus a pinned Claude Code, the Azure CLI, `jq`, Debian's `chromium` (headless, for the diagram skills) and the non-root user `agent` (uid 61000); `host-container/Dockerfile` | `omnigent-host-<name>`, `omnigent-host-<name>-egress` |
 | `omnigent-host-<name>-egress` | `omnigent-ae-host-egress:<server tag>`: Squid (`ubuntu/squid` pinned by digest) with `host-container/squid.conf` baked in | `omnigent-host-<name>-egress`, `omnigent-host-<name>-outbound` |
 
 - **The server** is `http://omnigent:8000` on the network `omnigent-host-<name>`,
@@ -1963,6 +2294,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now ae-host-config-sync@<name>.timer
 journalctl --user -u ae-host-config-sync@<name> -n 20
 ```
+
+The sync needs a private skills repository that is not published, so without it there is nothing to sync.
 
 **Source.** `refs/remotes/origin/main` of the box's ae-claude-skills clone
 (`AE_SKILLS_CLONE`, default `~/repos/ae-claude-skills`), read with `git archive`,
@@ -2166,3 +2499,102 @@ exists. Restore: the header of `deploy/backup-omnigent.sh`.
   tool call with text naming both files and the fix. After step 9, one scheduled
   run of the shutdown agent whose first tool call returns the capacity rather than that
   text proves it.
+
+## Optional Azure OpenAI backup
+
+The Azure backup is an explicitly selected OpenAI Responses provider. It does not
+switch Claude sessions automatically or change existing defaults.
+Use a compatible Codex session and select `azure-backup`; a Claude subscription
+session cannot use an OpenAI model through the Anthropic protocol. Session history
+transfer between harnesses is outside this configuration change.
+
+`deploy/pull-secrets.sh` optionally retrieves `azure-openai-backup-key` from the
+configured vault into `AE_AZURE_OPENAI_BACKUP_KEY` in the protected host environment
+file only. Override the secret name with `KV_AZURE_OPENAI_BACKUP_KEY` if needed.
+It is never added to the server environment or committed config. A missing key is
+reported by the pull script and its check mode but does not fail an otherwise
+complete deployment. The host already forwards environment references declared by
+provider configuration to its runners; no global passthrough expansion is needed.
+
+The installer requires explicit non-backup defaults for both OpenAI and Pi
+(the gateway also serves Pi). It refuses installation when either is missing,
+because upstream can otherwise choose a non-default gateway as a launch fallback.
+Keep those defaults in place: removing them later can make Azure an implicit
+fallback. If you do not want to configure these defaults, leave the provider
+uninstalled. This is a configuration guard, not a spending cap.
+
+After the change is merged, activate on the intended owner's host only:
+
+1. Refresh secrets with `deploy/pull-secrets.sh`, then check them with
+   `deploy/pull-secrets.sh --check`. This refreshes both existing environment files.
+2. Preview the provider using the host's installed OmniGent Python environment:
+
+   ```bash
+   ~/.omnigent-host/venv/bin/python deploy/configure-azure-backup.py \
+     --config "$HOME/.omnigent/config.yaml" \
+     --endpoint 'https://<resource>.openai.azure.com/' \
+     --deployment gpt-5.4-mini
+   ```
+
+   First use OmniGent model setup to confirm explicit non-backup defaults for
+   OpenAI and Pi. Substitute the resource URL supplied by the Azure administrator. The helper
+   accepts the resource root or its `/openai/v1/` URL. It references the environment
+   key, specifies `wire_api: responses`, and pins the Azure deployment name.
+   It prints only the new provider, not existing credentials. Add `--apply` to
+   install it. Other providers and defaults are preserved; a different existing
+   `azure-backup` entry is refused rather than overwritten. Repeating an identical
+   setup is safe. Do not edit configuration concurrently with this command.
+3. Restart `ae-omnigent-host` at an idle boundary to load the refreshed secret.
+   Start a Codex session explicitly bound to `azure-backup` and verify one short
+   response. Do not select it as the default if it should remain manual-only.
+
+The helper makes no network or inference calls. Availability and billing must be
+verified separately against Azure. Deployment quota does not reserve capacity; check billing separately. Existing Claude auto-reload settings are independent.
+
+Rollback: remove only `providers.azure-backup` from the host configuration. No
+existing default was changed. Remove the key from the host environment if access
+must also be withdrawn, accounting for the next secrets refresh restoring it.
+
+### Several Azure providers (2026-12-02)
+
+Each provider pins one deployment, and the providers on one Azure resource share that
+resource's key: one key per resource, never one per model. A second Azure OpenAI resource hosts `gpt-6.1-sol`, `gpt-6-astra` and `gpt-5.3-codex` behind one key, which
+`deploy/pull-secrets.sh` optionally retrieves into `AE_AZURE_OPENAI_BACKUP_SC_KEY` in the
+host environment file only (override the vault name with `KV_AZURE_OPENAI_BACKUP_SC_KEY`;
+a missing key leaves those providers without a key and fails nothing). `azure-backup`
+(`gpt-5.4-mini` on the first resource) is unchanged.
+
+The installer takes two more flags. `--name` names the provider (lowercase letters,
+digits and dashes; default `azure-backup`) and `--key-env` names the variable that holds
+the resource's key (`AE_AZURE_` then capitals, digits and underscores, the only names the
+new-model watch will read; default
+`AE_AZURE_OPENAI_BACKUP_KEY`). Without them it behaves exactly as above. Every guard holds
+per name: explicit non-backup OpenAI and Pi defaults are required, the new provider is
+never one of them, a different entry already under the name is refused, and an identical
+rerun is safe. Preview all three, then repeat with `--apply`:
+
+```bash
+for pair in sol:gpt-6.1-sol astra:gpt-6-astra codex:gpt-5.3-codex; do
+  ~/.omnigent-host/venv/bin/python deploy/configure-azure-backup.py \
+    --config "$HOME/.omnigent/config.yaml" \
+    --endpoint 'https://<second-resource>.openai.azure.com/' \
+    --name "azure-${pair%%:*}" --deployment "${pair#*:}" \
+    --key-env AE_AZURE_OPENAI_BACKUP_SC_KEY
+done
+```
+
+To pick the model per session, add one agent per provider with `omnigent agent add`. The
+spec binds the provider and runs Codex without the sandbox:
+
+```yaml
+executor:
+  harness: codex
+  auth: {type: provider, name: azure-sol}
+os_env:
+  # The Codex app server exits at startup inside the bwrap sandbox
+  # ("Codex app-server closed stdout", found 2026-12-02).
+  sandbox: {type: none}
+```
+
+Size each deployment's capacity for Codex turns, not for a chat reply: a deployment at
+1K tokens per minute failed on 2026-12-02. Use at least 100K tokens per minute.

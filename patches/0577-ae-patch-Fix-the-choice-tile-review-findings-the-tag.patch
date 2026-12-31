@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:43:34 -0800
+Subject: [PATCH] [ae-patch] Fix the choice tile review findings: the tag and
+ empty row pick, Details clears the summary, the bottom row wraps
+
+---
+ .../components/blocks/AeActionTile.test.tsx   | 16 ++++++
+ .../components/blocks/AeOptionTile.test.tsx   | 50 ++++++++++++++++---
+ web/src/components/blocks/AeOptionTile.tsx    | 39 ++++++++++-----
+ 3 files changed, 86 insertions(+), 19 deletions(-)
+
+diff --git a/web/src/components/blocks/AeActionTile.test.tsx b/web/src/components/blocks/AeActionTile.test.tsx
+index e5d6e6ecaac34dc9a47de514a3651997e491e95d..8a8db1f90fab7b71da3138760023b211f4d429f5 100644
+--- a/web/src/components/blocks/AeActionTile.test.tsx
++++ b/web/src/components/blocks/AeActionTile.test.tsx
+@@ -20,6 +20,22 @@ describe("AeActionTile", () => {
+     expect(onClick).toHaveBeenCalledOnce();
+   });
+ 
++  it("with tagBelow puts the tag under the summary and keeps the name", () => {
++    render(
++      <AeActionTile
++        index={1}
++        label="Ship it (Recommended)"
++        description="Now."
++        tagBelow
++        onClick={vi.fn()}
++      />,
++    );
++    const summary = screen.getByText("Now.");
++    const tag = screen.getByText("Recommended");
++    expect(summary.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(screen.getByText("Ship it").textContent).toBe("Ship it");
++  });
++
+   it("draws a plain label whole, with its description announced", () => {
+     render(
+       <AeActionTile
+diff --git a/web/src/components/blocks/AeOptionTile.test.tsx b/web/src/components/blocks/AeOptionTile.test.tsx
+index 601024e8c2d5247c675aa273ebe67cef79b68f1d..207f709bf8d2a25fd9795b8b5ee6160aadd70298 100644
+--- a/web/src/components/blocks/AeOptionTile.test.tsx
++++ b/web/src/components/blocks/AeOptionTile.test.tsx
+@@ -123,6 +123,7 @@ describe("aeTileGridClass", () => {
+     [4, [TWO]],
+     [5, [TWO]],
+     [6, [TWO, THREE]],
++    [7, [TWO]],
+   ])("lays out %i choices", (count, columns) => {
+     expect(aeTileGridClass(count)).toBe(["grid grid-cols-1 gap-2", ...columns].join(" "));
+   });
+@@ -154,12 +155,49 @@ describe("AeOptionTile bottom row", () => {
+     expect(button.className).not.toContain("absolute");
+     const summary = screen.getByText("Do it.");
+     expect(summary.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+-    // The tag stays part of what a screen reader reads for the choice.
+-    const described = screen.getByRole("radio").getAttribute("aria-describedby")!.split(" ");
+-    expect(described.map((id) => document.getElementById(id)?.textContent)).toEqual([
+-      "Do it.",
+-      "Recommended",
+-    ]);
++    // The tag is read once, in the name, not again in the description.
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended Do it.");
++    expect(screen.getByRole("radio")).toHaveAccessibleDescription("Do it.");
++  });
++
++  it("keeps the exact accessible name of a choice with and without a tag or summary", () => {
++    const { rerender } = render(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Recommended");
++    rerender(<AeOptionTile type="radio" id="a" label="Rename" description="Do it." />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename Do it.");
++    rerender(<AeOptionTile type="radio" id="a" label="Rename" />);
++    expect(screen.getByRole("radio")).toHaveAccessibleName("Rename");
++  });
++
++  it("picks the choice on a click on the tag or the empty part of the row, never on Details", () => {
++    const onChange = vi.fn();
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <AeOptionTile
++          type="radio"
++          id="a"
++          label="Rename (Recommended)"
++          details="More."
++          onChange={onChange}
++        />
++      </QueryClientProvider>,
++    );
++    const button = screen.getByTestId("ask-user-question-option-details-toggle");
++    fireEvent.click(button);
++    expect(onChange).not.toHaveBeenCalled();
++    fireEvent.click(screen.getByText("Recommended"));
++    expect(onChange).toHaveBeenCalledTimes(1);
++    expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(true);
++    cleanup();
++    onChange.mockClear();
++    render(<AeOptionTile type="radio" id="b" label="Hold" details="More." onChange={onChange} />);
++    fireEvent.click(screen.getByTestId("ask-user-question-option-details-toggle").parentElement!);
++    expect(onChange).toHaveBeenCalledTimes(1);
++  });
++
++  it("draws a bottom row with the tag only for a tag and no details", () => {
++    render(<AeOptionTile type="radio" id="a" label="Rename (Recommended)" />);
++    expect(screen.getByText("Recommended").parentElement!.querySelector("button")).toBeNull();
+   });
+ 
+   it("draws no bottom row for a tile with neither a tag nor details", () => {
+diff --git a/web/src/components/blocks/AeOptionTile.tsx b/web/src/components/blocks/AeOptionTile.tsx
+index cf67245dce4436a93f6283851ae25b62dfb638dd..6280019b2593d8c095e9ddc6d7bb6856a2f0a419 100644
+--- a/web/src/components/blocks/AeOptionTile.tsx
++++ b/web/src/components/blocks/AeOptionTile.tsx
+@@ -6,7 +6,7 @@
+ // name gets the whole text width; tiles in a grid row stretch to one height.
+ 
+ import { CheckIcon, ChevronDownIcon } from "lucide-react";
+-import { type InputHTMLAttributes, useId, useState } from "react";
++import { type InputHTMLAttributes, useId, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+ import { AE_TILE_CHECKED } from "@/lib/aeTile";
+@@ -53,7 +53,12 @@ export function AeOptionTile({
+   const panelId = useId();
+   const summaryId = useId();
+   const tagId = useId();
+-  const describedBy = [description && summaryId, recommended && tagId].filter(Boolean).join(" ");
++  const nameId = useId();
++  const inputRef = useRef<HTMLInputElement>(null);
++  // The name a screen reader read before the tag left the label: name, tag, summary.
++  const labelledBy = [nameId, recommended && tagId, description && summaryId]
++    .filter(Boolean)
++    .join(" ");
+   return (
+     <div
+       data-recommended={recommended ? "true" : "false"}
+@@ -66,8 +71,10 @@ export function AeOptionTile({
+       >
+         <input
+           {...input}
+-          // The Recommended tag sits outside the label, so it is read as part of the description.
+-          aria-describedby={describedBy || undefined}
++          ref={inputRef}
++          // The Recommended tag sits outside the label, so the name is built from its parts.
++          aria-labelledby={labelledBy}
++          aria-describedby={description ? summaryId : undefined}
+           onChange={(event) => {
+             input.onChange?.(event);
+             if (openOnPick && details && event.target.checked) setOpen(true);
+@@ -75,7 +82,9 @@ export function AeOptionTile({
+           className="mt-1 size-[13px] shrink-0"
+         />
+         <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
+-          <span className="min-w-0 font-medium">{text}</span>
++          <span id={nameId} className="min-w-0 font-medium">
++            {text}
++          </span>
+           {description && (
+             <span id={summaryId} className="text-sm text-muted-foreground">
+               {description}
+@@ -84,18 +93,22 @@ export function AeOptionTile({
+         </span>
+       </label>
+       {(recommended || details) && (
+-        // Level with the text (radio 13px + gap-2 + px-3), not the radio. The button's 44px hit
+-        // area overlaps the row's padding, so the row stays compact.
+-        <div className="-mt-1.5 flex min-h-8 items-center justify-between gap-2 pr-2 pb-1.5 pl-[calc(0.75rem+13px+0.5rem)]">
+-          {recommended ? (
++        // Level with the text (radio 13px + gap-2 + px-3), not the radio. It starts where the
++        // summary ends; the Details button's 44px hit area reaches down into the bottom padding,
++        // never up over the text. A click on the tag or the empty part picks, like the label.
++        <div
++          onClick={(event) => {
++            if (!(event.target as HTMLElement).closest("button")) inputRef.current?.click();
++          }}
++          className="-mt-2.5 flex cursor-pointer flex-wrap items-start justify-between gap-x-2 pr-2 pb-3 pl-[calc(0.75rem+13px+0.5rem)]"
++        >
++          {recommended && (
+             <span
+               id={tagId}
+-              className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary"
++              className="mt-[13px] rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary"
+             >
+               Recommended
+             </span>
+-          ) : (
+-            <span />
+           )}
+           {details && (
+             <button
+@@ -105,7 +118,7 @@ export function AeOptionTile({
+               aria-label={`Details for ${text}`}
+               data-testid="ask-user-question-option-details-toggle"
+               onClick={() => setOpen((was) => !was)}
+-              className="-my-1.5 flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
++              className="-mb-3 ml-auto flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+             >
+               Details
+               <ChevronDownIcon

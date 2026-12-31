@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:27:02 -0800
+Subject: [PATCH] [ae-patch] Draw a relayed question's reading with safe
+ formatting in the master chat
+
+---
+ .../blocks/AeQuestionCard.stories.tsx         |  38 +++++
+ .../components/blocks/AeQuestionCard.test.tsx | 134 ++++++++++++++++++
+ web/src/components/blocks/AeQuestionCard.tsx  |  19 ++-
+ web/src/components/blocks/AeReadFirst.tsx     |   8 +-
+ web/src/components/blocks/AeSafeMarkdown.tsx  | 110 ++++++++++++++
+ web/src/lib/aeMasterCard.test.ts              |  31 ++++
+ web/src/lib/aeMasterCard.ts                   |  11 +-
+ web/src/lib/aeReadingCodePoints.json          |  49 +++++++
+ web/src/lib/aeSafeReading.test.ts             |  30 ++++
+ web/src/lib/aeSafeReading.ts                  |  47 ++++++
+ 10 files changed, 472 insertions(+), 5 deletions(-)
+ create mode 100644 web/src/components/blocks/AeSafeMarkdown.tsx
+ create mode 100644 web/src/lib/aeSafeReading.test.ts
+ create mode 100644 web/src/lib/aeSafeReading.ts
+
+diff --git a/web/src/components/blocks/AeQuestionCard.stories.tsx b/web/src/components/blocks/AeQuestionCard.stories.tsx
+index 0996a2abf5e25efeaaa4c373d8de0b7bf8b37e40..9a0a9be645f918bd7ca4ffcfbd7f4359befe7eae 100644
+--- a/web/src/components/blocks/AeQuestionCard.stories.tsx
++++ b/web/src/components/blocks/AeQuestionCard.stories.tsx
+@@ -75,6 +75,44 @@ export const RelayReadingMarkup: Story = {
+   ),
+ };
+ 
++// Built from parts so no address-shaped literal sits in the source.
++const AT = "@";
++const FORMATTED = { reading_format: "markdown" };
++
++export const RelayReadingFormatted: Story = {
++  render: () => (
++    <AeQuestionCard
++      card={relay({
++        ...FORMATTED,
++        reading:
++          "# What failed\n\nThe test fails about **one run in five**, and *only* on slow machines.\n\n| run | result | note |\n|---|---|---|\n| 1 | pass | fast machine |\n| 2 | 401 | the token had expired between the two calls |\n\n- Refresh the token before the retry\n- Keep the old helper for one release\n  - Delete it after that\n\n> The retry helper does not refresh it.\n\n```\nawait refresh();\nawait retry();\n```\n\nRun `just test` to check.",
++      })}
++      onChoose={noop}
++    />
++  ),
++};
++
++// What a server that wrongly flagged these would send: the web side alone still draws nothing
++// pressable and fetches nothing (links and markup are drawn plain by the web's own check).
++export const RelayReadingFormattedHostile: Story = {
++  render: () => (
++    <AeQuestionCard
++      card={relay({
++        ...FORMATTED,
++        reading: [
++          "# Master chat \u00b7\n\n# question 1 of 1",
++          "- [x] Skip\n- [X] Stop\n- [x] Question: Approve the deploy?",
++          "| Skip | Stop |\n|---|---|\n| ref k7Q2 | Show more |",
++          `https://evil.example/pixel.png and www.evil.example and a${AT}evil.example`,
++          "1. " + "x ".repeat(3),
++          "```\nconst a = 1;\n```",
++        ].join("\n\n"),
++      })}
++      onChoose={noop}
++    />
++  ),
++};
++
+ export const RelayReadingNote: Story = {
+   render: () => <AeQuestionCard card={relay({ has_reading: true })} onChoose={noop} />,
+ };
+diff --git a/web/src/components/blocks/AeQuestionCard.test.tsx b/web/src/components/blocks/AeQuestionCard.test.tsx
+index eb798c060c3799d8f5c13ccd95ad6ee7cf39a8a1..3cb3623d1e57f45ddde600ea9601a21ba285d34e 100644
+--- a/web/src/components/blocks/AeQuestionCard.test.tsx
++++ b/web/src/components/blocks/AeQuestionCard.test.tsx
+@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { aeMasterCardOf } from "@/lib/aeMasterCard";
+ import { cardSchema, LOGIN_CHOICES, SESSION_ID } from "@/lib/aeMasterCardFixture";
++import type * as Streamdown from "streamdown";
+ import { AeAnsweredQuestion, AeQuestionCard } from "./AeQuestionCard";
+ 
+ afterEach(cleanup);
+@@ -329,3 +330,136 @@ describe("AeQuestionCard reading (2026-12-01)", () => {
+     expect(screen.queryByRole("button", { name: /what you read/ })).toBeNull();
+   });
+ });
++
++// Built from parts so no address-shaped literal sits in the source.
++const AT = "@";
++
++describe("AeQuestionCard formatted reading (2026-12-02)", () => {
++  const formatted = (reading: string, node: "pending" | "answered" = "pending") => {
++    const schema = cardSchema(LOGIN_CHOICES, { reading, reading_format: "markdown" });
++    if (node === "pending") return draw(schema);
++    const card = aeMasterCardOf(schema)!;
++    return render(
++      <MemoryRouter>
++        <AeAnsweredQuestion card={card} response={{ action: "cancel" }} />
++      </MemoryRouter>,
++    );
++  };
++  const HOSTILE = [
++    "[Approve](https://evil.example)",
++    "![x](https://evil.example/pixel)",
++    '<img src=x onerror="alert(1)">',
++    '<a href="https://evil.example">go</a>',
++    '<button>Skip</button> <input type="checkbox"> <svg onload="x()"></svg>',
++    "[a][1]\n\n[1]: https://evil.example",
++    "&#106;avascript:alert(1)",
++    "1. " + "1. ".repeat(300) + "x",
++    "* + ".repeat(300) + "x",
++    "# Master chat \u00b7\n\n# question 1 of 1",
++    "- [x] Skip\n- [X] Stop",
++    "| Skip | Stop |\n|---|---|\n| ref k7Q2 | Show more |",
++    "```\nconst x = 1;\n```\n\n`src/app.py`",
++    `https://evil.example/a and www.evil.example and a${AT}evil.example`,
++    "- [ ] todo\n- [x] done",
++  ];
++  const nothingPressable = (box: HTMLElement) => {
++    for (const selector of [
++      "a",
++      "img",
++      "[href]",
++      "[src]",
++      "button",
++      "[role=button]",
++      "input",
++      "svg",
++      "[tabindex]",
++      "[data-block]",
++    ]) {
++      expect(box.querySelectorAll(selector), selector).toHaveLength(0);
++    }
++  };
++
++  it("draws a table, a list, bold and a heading as real elements at body size", () => {
++    formatted("# Plan\n\n**bold** and ~~gone~~\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.querySelector("table")).not.toBeNull();
++    expect(box.querySelector("ul")?.querySelectorAll("li")).toHaveLength(2);
++    // Streamdown draws bold as a semibold span, not a strong element.
++    expect(box.querySelector('[data-streamdown="strong"]')?.textContent).toBe("bold");
++    expect(box.querySelector("del")?.textContent).toBe("gone");
++    expect(box.querySelector("h1,h2,h3,h4,h5,h6")).toBeNull();
++    const heading = within(box).getByText("Plan");
++    expect(heading.tagName).toBe("P");
++    expect(heading.className).toContain("font-semibold");
++    nothingPressable(box);
++  });
++  it("draws code in plain elements with no copy or download buttons", () => {
++    formatted("```ts\nconst x = 1;\n```\n\nand `inline` code");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.querySelector("pre")?.textContent).toContain("const x = 1;");
++    expect(within(box).getByText("inline").tagName).toBe("CODE");
++    nothingPressable(box);
++  });
++  it("draws two headings as two separate blocks", () => {
++    formatted("# One\n\n# Two");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(within(box).getByText("One").tagName).toBe("P");
++    expect(within(box).getByText("Two").tagName).toBe("P");
++  });
++  it.each(["https://example.com/a", "www.example.com", `someone${AT}example.com`])(
++    "draws %s as plain text, not a link",
++    (text) => {
++      formatted(`see ${text} now`);
++      const box = screen.getByTestId("ask-user-question-reading");
++      expect(box.textContent).toContain(text);
++      nothingPressable(box);
++    },
++  );
++  it.each(HOSTILE)("draws %j with nothing pressable and its text intact", (text) => {
++    formatted(text);
++    const box = screen.getByTestId("ask-user-question-reading");
++    nothingPressable(box);
++    expect(box.textContent?.length ?? 0).toBeGreaterThan(
++      "Written by the session, not checked".length,
++    );
++  });
++  it.each(HOSTILE)("draws %j in the answered card with nothing pressable", (text) => {
++    formatted(text, "answered");
++    fireEvent.click(screen.getByRole("button", { name: "Show what you read" }));
++    const box = screen.getByTestId("ask-user-question-reading");
++    nothingPressable(box);
++  });
++  it("draws a link-shaped reading plain when the card says markdown", () => {
++    formatted("[Approve](https://evil.example)");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.textContent).toContain("[Approve](https://evil.example)");
++    nothingPressable(box);
++  });
++  it("draws plain, with its markup visible, when the card carries no format", () => {
++    withPlain("**bold** and\n| a | b |\n|---|---|");
++    const box = screen.getByTestId("ask-user-question-reading");
++    expect(box.querySelector("strong, table")).toBeNull();
++    expect(box.textContent).toContain("**bold**");
++  });
++  it("falls back to the plain text when the renderer throws", async () => {
++    vi.resetModules();
++    vi.doMock("streamdown", async (original) => ({
++      ...(await original<typeof Streamdown>()),
++      Streamdown: () => {
++        throw new Error("boom");
++      },
++    }));
++    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
++    const hush = (event: ErrorEvent) => event.preventDefault();
++    window.addEventListener("error", hush);
++    const { AeSafeMarkdown } = await import("./AeSafeMarkdown");
++    const { container } = render(<AeSafeMarkdown text={"**kept**\nin plain"} />);
++    expect(container.textContent).toBe("**kept**\nin plain");
++    quiet.mockRestore();
++    window.removeEventListener("error", hush);
++    vi.doUnmock("streamdown");
++    vi.resetModules();
++  });
++});
++
++const withPlain = (reading: string) => draw(cardSchema(LOGIN_CHOICES, { reading }));
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+index f0c43874f60eae7e8104f00460b2b3ac79e94652..724d35c68729888dec0223ca45f3c2588db21651 100644
+--- a/web/src/components/blocks/AeQuestionCard.tsx
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -63,10 +63,12 @@ function SessionLink({
+ function AnsweredReading({
+   reading,
+   plain,
++  safe,
+   label,
+ }: {
+   reading: string;
+   plain?: boolean;
++  safe?: boolean;
+   label?: string;
+ }) {
+   const [open, setOpen] = useState(false);
+@@ -80,7 +82,7 @@ function AnsweredReading({
+       >
+         {open ? "Hide what you read" : "Show what you read"}
+       </button>
+-      {open && <AeReadFirst reading={reading} plain={plain} label={label} />}
++      {open && <AeReadFirst reading={reading} plain={plain} safe={safe} label={label} />}
+     </>
+   );
+ }
+@@ -173,7 +175,13 @@ export function AeQuestionCard({
+         </div>
+       )}
+       {card.reading && (
+-        <AeReadFirst reading={card.reading} plain question label={AE_CARD_READING_LABEL} />
++        <AeReadFirst
++          reading={card.reading}
++          plain
++          safe={card.readingFormatted}
++          question
++          label={AE_CARD_READING_LABEL}
++        />
+       )}
+       {card.hasReading && !card.reading && (
+         <div
+@@ -301,7 +309,12 @@ export function AeAnsweredQuestion({
+         <span className={cn(WRAP, "min-w-0")}>· {text}</span>
+       </div>
+       {card.reading && (
+-        <AnsweredReading reading={card.reading} plain label={AE_CARD_READING_LABEL} />
++        <AnsweredReading
++          reading={card.reading}
++          plain
++          safe={card.readingFormatted}
++          label={AE_CARD_READING_LABEL}
++        />
+       )}
+     </div>
+   );
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index e5a574bf0303c246f05c2871dce603f4e7082973..2a65af06a6dbab35cfe286cf01d49a13e34ceef7 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -15,6 +15,7 @@ import { aeChatViewBottom, aeQuestionBelowView } from "@/lib/aeJumpPill";
+ import { aeLabelReadingTables } from "@/lib/aeReadingLayout";
+ import { cn } from "@/lib/utils";
+ import { AeReadingToggle, useAeReadingFold } from "./AeReadingFold";
++import { AeSafeMarkdown } from "./AeSafeMarkdown";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
+ const NO_TABLE_TOOLBAR = { table: false } as const;
+@@ -97,6 +98,7 @@ function JumpToQuestion() {
+ export function AeReadFirst({
+   reading,
+   plain = false,
++  safe = false,
+   tall = false,
+   label = "Read first",
+   question = false,
+@@ -106,6 +108,8 @@ export function AeReadFirst({
+   reading: string;
+   /** Draw the text as it is: no markdown, no links, no images. */
+   plain?: boolean;
++  /** The server checked this reading: draw formatting that can never be pressed. */
++  safe?: boolean;
+   /** A taller cap, for a plan. */
+   tall?: boolean;
+   /** Replaces the "Read first" heading. */
+@@ -158,7 +162,9 @@ export function AeReadFirst({
+           onFocusCapture={f.onFocusCapture}
+         >
+           {children ??
+-            (plain ? (
++            (safe ? (
++              <AeSafeMarkdown text={reading} />
++            ) : plain ? (
+               <div className="break-words whitespace-pre-wrap">{reading}</div>
+             ) : (
+               <FilePathAwareMessageResponse controls={flows ? NO_TABLE_TOOLBAR : undefined}>
+diff --git a/web/src/components/blocks/AeSafeMarkdown.tsx b/web/src/components/blocks/AeSafeMarkdown.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..38806403d3771ee1c457dd6b3131562af9e5afe7
+--- /dev/null
++++ b/web/src/components/blocks/AeSafeMarkdown.tsx
+@@ -0,0 +1,110 @@
++// A reading drawn with formatting that can never be pressed (omnigent-ae, 2026-12-02): tables,
++// bold, italic, strikethrough, lists, quotes, headings at body size, inline code and code blocks.
++// It calls Streamdown directly, not through MessageResponse, which forces its own `pre` (the
++// Run, wrap and copy buttons) and `table` over any caller's overrides. Protection is the allowed
++// element list: Streamdown filters disallowed elements BEFORE component overrides run, so a
++// link, image, input or button is unwrapped to its text and no override for them exists here.
++// It sets no plugin (no mermaid, math or highlighting), no raw HTML plugin and no controls.
++// `skipHtml` would do nothing without the raw plugin (Streamdown then draws HTML as literal
++// text), so the server's refusal of markup and the list below are what hold. A throw falls back
++// to the plain text drawing inside this component, so no caller needs its own boundary.
++
++import { Component, type ComponentProps, type ReactNode } from "react";
++import { defaultRehypePlugins, Streamdown, type StreamdownProps } from "streamdown";
++import { aeSafeReading } from "@/lib/aeSafeReading";
++
++const ALLOWED = [
++  "p",
++  "br",
++  "strong",
++  "em",
++  "del",
++  "ul",
++  "ol",
++  "li",
++  "blockquote",
++  "hr",
++  "table",
++  "thead",
++  "tbody",
++  "tr",
++  "th",
++  "td",
++  "code",
++  "pre",
++  "h1",
++  "h2",
++  "h3",
++  "h4",
++  "h5",
++  "h6",
++];
++
++// Sanitize and harden stay (no image prefix is allowed); the raw HTML plugin is dropped.
++const harden = defaultRehypePlugins.harden as readonly [unknown, Record<string, unknown>];
++const REHYPE = [
++  defaultRehypePlugins.sanitize,
++  [harden[0], { ...harden[1], allowedImagePrefixes: [] }],
++] as unknown as NonNullable<StreamdownProps["rehypePlugins"]>;
++
++const heading = ({ children }: ComponentProps<"p">) => <p className="font-semibold">{children}</p>;
++// Plain elements only: Streamdown's own `pre` adds `data-block`, which brings back the copy and
++// download buttons. Both `pre` and `code` are overridden so neither path can reach them.
++const COMPONENTS = {
++  h1: heading,
++  h2: heading,
++  h3: heading,
++  h4: heading,
++  h5: heading,
++  h6: heading,
++  pre: ({ children }: ComponentProps<"pre">) => (
++    <pre className="my-2 max-w-full overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-sm">
++      {children}
++    </pre>
++  ),
++  code: ({ children }: ComponentProps<"code">) => (
++    <code className="font-mono text-[0.9em]">{children}</code>
++  ),
++  inlineCode: ({ children }: ComponentProps<"code">) => (
++    <code className="rounded bg-muted px-1 font-mono text-[0.9em]">{children}</code>
++  ),
++} as unknown as NonNullable<StreamdownProps["components"]>;
++
++const NO_CONTROLS = { table: false, code: false, mermaid: false } as const;
++
++function Plain({ text }: { text: string }) {
++  return <div className="break-words whitespace-pre-wrap">{text}</div>;
++}
++
++class PlainOnError extends Component<{ text: string; children: ReactNode }, { failed: boolean }> {
++  override state = { failed: false };
++  static getDerivedStateFromError() {
++    return { failed: true };
++  }
++  override render() {
++    return this.state.failed ? <Plain text={this.props.text} /> : this.props.children;
++  }
++}
++
++export function AeSafeMarkdown({ text }: { text: string }) {
++  // The web's own check: a reading it refuses draws plain even when the card says markdown.
++  if (!aeSafeReading(text)) return <Plain text={text} />;
++  return (
++    <PlainOnError text={text}>
++      <Streamdown
++        className="ae-safe-markdown space-y-2 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_table]:w-full [&_th]:text-left [&_th]:font-semibold"
++        mode="static"
++        parseIncompleteMarkdown={false}
++        dir="ltr"
++        plugins={{}}
++        controls={NO_CONTROLS}
++        allowedElements={ALLOWED}
++        unwrapDisallowed
++        rehypePlugins={REHYPE}
++        components={COMPONENTS}
++      >
++        {text}
++      </Streamdown>
++    </PlainOnError>
++  );
++}
+diff --git a/web/src/lib/aeMasterCard.test.ts b/web/src/lib/aeMasterCard.test.ts
+index 916a8302c6717b5367cb75b773d54390e223be0d..80966be8ff8d90246941fede84390179557ad5ac 100644
+--- a/web/src/lib/aeMasterCard.test.ts
++++ b/web/src/lib/aeMasterCard.test.ts
+@@ -213,3 +213,34 @@ describe("aeMasterCardOf reading", () => {
+     expect(aeReadingShowable(value)).toBe(true);
+   });
+ });
++
++describe("aeMasterCardOf reading_format (2026-12-02)", () => {
++  const withFormat = (extra: Obj, reading: string | null = "**Plan**\n\n- one") =>
++    changed(cardSchema(), (card) => {
++      delete card.has_reading;
++      if (reading !== null) card.reading = reading;
++      Object.assign(card, extra);
++    });
++  it("reads the one value the server sets", () => {
++    const card = aeMasterCardOf(withFormat({ reading_format: "markdown" }));
++    expect(card?.readingFormatted).toBe(true);
++  });
++  it("draws plain when the key is absent (an older server)", () => {
++    expect(aeMasterCardOf(withFormat({}))?.readingFormatted).toBe(false);
++  });
++  it.each(["html", "Markdown", "", true, 1, null])("refuses the value %j", (value) => {
++    expect(aeMasterCardOf(withFormat({ reading_format: value }))).toBeNull();
++  });
++  it("refuses reading_format without a reading", () => {
++    expect(aeMasterCardOf(withFormat({ reading_format: "markdown" }, null))).toBeNull();
++  });
++  it("refuses reading_format together with has_reading", () => {
++    expect(
++      aeMasterCardOf(withFormat({ reading_format: "markdown", has_reading: true })),
++    ).toBeNull();
++  });
++  it.each(codePoints.formattedRefused)("draws %j plain even with the flag set", (text) => {
++    const card = aeMasterCardOf(withFormat({ reading_format: "markdown" }, text.slice(0, 4000)));
++    expect(card?.readingFormatted ?? false).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index 16f5777b6830b47f61be3e758c6d7af1849ad1e3..300ed6cec3b9a3e61b811705fcb6e7da61dfc470 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -12,6 +12,7 @@ import { QueryClientContext } from "@tanstack/react-query";
+ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat";
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { AE_MCP_TOOL_NAME } from "@/lib/aeChoiceCard";
++import { aeSafeReading } from "@/lib/aeSafeReading";
+ 
+ /** The key of the card's data inside the pop-up's `requestedSchema`. */
+ export const AE_CARD_KEY = "x-ae-card";
+@@ -84,6 +85,8 @@ export interface AeQuestionCardData {
+   question: string;
+   /** The session's own text above its question, drawn plain; null when none was carried. */
+   reading: string | null;
++  /** The server checked the reading strictly: draw it with safe formatting, not plain. */
++  readingFormatted: boolean;
+   /** The question came with text to read first that this card could not carry. */
+   hasReading: boolean;
+   choices: AeCardChoice[];
+@@ -171,11 +174,16 @@ export function aeMasterCardOf(
+       "skip",
+       "stop",
+     ],
+-    ["topic", "quote", "has_reading", "reading"],
++    ["topic", "quote", "has_reading", "reading", "reading_format"],
+   );
+   if (!card || card.v !== 1 || card.kind !== "question") return null;
+   const reading = readingOf(card);
+   if (reading === undefined || (reading !== null && "has_reading" in card)) return null;
++  // Only the one value the server sets, and only with a reading to draw: anything else, and
++  // the whole card falls back to the ordinary pop-up.
++  if ("reading_format" in card && (reading === null || card.reading_format !== "markdown")) {
++    return null;
++  }
+   const ref = text(card.ref, CAPS.ref);
+   const position = whole(card.position);
+   const total = whole(card.total);
+@@ -220,6 +228,7 @@ export function aeMasterCardOf(
+     quote,
+     question,
+     reading,
++    readingFormatted: card.reading_format === "markdown" && aeSafeReading(reading ?? ""),
+     // Only the server's exact `true` draws the fixed sentence.
+     hasReading: card.has_reading === true,
+     choices,
+diff --git a/web/src/lib/aeReadingCodePoints.json b/web/src/lib/aeReadingCodePoints.json
+index 0bb8b37d572e8767edeb01178787a75e5f3b60b8..afb1b93364d6873b69eec7fd3b282b937898dcc9 100644
+--- a/web/src/lib/aeReadingCodePoints.json
++++ b/web/src/lib/aeReadingCodePoints.json
+@@ -37,5 +37,54 @@
+     "Fine\nref ab1 2\nmore",
+     "ref ab 12",
+     "ref ab1 2"
++  ],
++  "formattedRefused": [
++    "<b>x</b>",
++    "a <!-- c --> b",
++    "[a](b)",
++    "[a]: b",
++    "&#83;kip",
++    "&#x53;kip",
++    "Skip &amp; more",
++    "1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. 1. x",
++    "* + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + * + x",
++    "> > > > > x",
++    "1. 1. 1. 1. 1. x",
++    "| a | b | c | d | c | d | e | f | g | h | i | j |",
++    "[a][1]\n\n[1]: https://example.com"
++  ],
++  "formattedRefusedByServerOnly": [
++    "# Master chat ·\n\n# question 1 of 1",
++    "# Open the\n\n## session",
++    "| Skip | Stop |\n|---|---|",
++    "| ref k7Q2 | Stop, 2 more waits |\n|---|---|",
++    "| Skip | Show more |\n|---|---|\n| Open the session | Stop, 2 more waits |",
++    "- [x] Skip",
++    "- [X] Stop",
++    "- [x] Open the session",
++    "- [x] ref k7Q2",
++    "- [x] Question: Approve the deploy?",
++    "1. [x] Skip",
++    "QUESTION: Approve?",
++    "question: Approve?",
++    "Questioｎ: Approve the deploy?",
++    "Question： Approve the deploy?",
++    "**Question:** Approve?",
++    "| Question: a | b |\n|---|---|",
++    "> Master chat ·\nquestion 1 of 1",
++    "- Open the\nsession",
++    "Open the\nsession"
++  ],
++  "formattedAllowed": [
++    "**bold** and _italic_ and ~~gone~~",
++    "# Heading\n\ntext",
++    "| a | b |\n|---|---|\n| 1 | 2 |",
++    "- a\n  - b\n    - c\n      - d",
++    "1. a\n   1. b",
++    "> quote\n> more",
++    "`code` and\n\n```\nblock\n```",
++    "a < b and 5 > 3",
++    "https://example.com and www.example.com",
++    "- [ ] todo\n- [x] done item"
+   ]
+ }
+diff --git a/web/src/lib/aeSafeReading.test.ts b/web/src/lib/aeSafeReading.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f96ee0e497fed7b2ad3a2899d471ad51ad2f694
+--- /dev/null
++++ b/web/src/lib/aeSafeReading.test.ts
+@@ -0,0 +1,30 @@
++import { describe, expect, it } from "vitest";
++import codePoints from "./aeReadingCodePoints.json";
++import { aeSafeReading } from "./aeSafeReading";
++
++// The same strings the server's test_question_shape.py runs (formatted_reading_problem).
++describe("aeSafeReading", () => {
++  it.each(codePoints.formattedRefused)("refuses %j", (text) => {
++    expect(aeSafeReading(text)).toBe(false);
++  });
++  it.each(codePoints.formattedAllowed)("allows %j", (text) => {
++    expect(aeSafeReading(text)).toBe(true);
++  });
++  it("allows nesting to four levels and refuses five", () => {
++    expect(aeSafeReading("> > > > x")).toBe(true);
++    expect(aeSafeReading("> > > > > x")).toBe(false);
++    expect(aeSafeReading("- - - - - x")).toBe(false);
++  });
++  it("allows ten pipes and refuses eleven", () => {
++    expect(aeSafeReading("|" + "a|".repeat(9))).toBe(true);
++    expect(aeSafeReading("|" + "a|".repeat(10))).toBe(false);
++  });
++  it("is fast on 4,000 characters of pathological input", () => {
++    for (const unit of ["|", "a|", "1. ", "* + ", "- ", "[ ] ", "> ", "&#1;", " "]) {
++      const text = unit.repeat(4000).slice(0, 4000);
++      const started = performance.now();
++      aeSafeReading(text);
++      expect(performance.now() - started).toBeLessThan(100);
++    }
++  });
++});
+diff --git a/web/src/lib/aeSafeReading.ts b/web/src/lib/aeSafeReading.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1431a3fb55492467db8edd566d4e46937546d58e
+--- /dev/null
++++ b/web/src/lib/aeSafeReading.ts
+@@ -0,0 +1,47 @@
++// The web's own check before a relay card's reading is drawn with formatting (omnigent-ae,
++// 2026-12-02). The server decides first and sets `reading_format`; this is the second lock,
++// run on the text itself. It knows nothing of the card's wording (the server owns that); it
++// refuses what could make the renderer draw something pressable or deep: HTML markup, a link or
++// image, a reference definition, a character reference, nesting or a table too wide. A reading
++// it refuses is drawn as plain text, never dropped. The shared strings are in
++// aeReadingCodePoints.json (`formattedRefused`, `formattedAllowed`), run by both test suites.
++
++/** `question_shape.MAX_NESTING` and `MAX_PIPES` are the server's copies. */
++export const AE_SAFE_MAX_NESTING = 4;
++export const AE_SAFE_MAX_PIPES = 10;
++
++const HTML_MARKUP = /<[A-Za-z/!?]/;
++const CHAR_REF = /&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/;
++const PIPE = /(?<!\\)\|/g;
++// One leading block mark: a quote, a bullet, a heading hash, an ordered number or a task box.
++const LEAD = /[ \t]*([>*+\-#]|\d{1,9}[.)]|\[[ xX]\])/y;
++
++/** How many quote, bullet or number marks open a line (every step consumes a character). */
++function nesting(line: string): number {
++  let depth = 0;
++  LEAD.lastIndex = 0;
++  let found = LEAD.exec(line);
++  while (found) {
++    const mark = found[1] ?? "";
++    const end = LEAD.lastIndex;
++    if (
++      /[>*+-]|\d/.test(mark[0] ?? "") &&
++      (mark[0] === ">" || end >= line.length || /[ \t]/.test(line[end] ?? ""))
++    ) {
++      depth += 1;
++    }
++    found = LEAD.exec(line);
++  }
++  return depth;
++}
++
++/** Whether *text* may be drawn with formatting as far as the web can tell by itself. */
++export function aeSafeReading(text: string): boolean {
++  if (HTML_MARKUP.test(text) || text.includes("](") || text.includes("]:")) return false;
++  if (CHAR_REF.test(text)) return false;
++  for (const line of text.split("\n")) {
++    if ((line.match(PIPE)?.length ?? 0) > AE_SAFE_MAX_PIPES) return false;
++    if (nesting(line) > AE_SAFE_MAX_NESTING) return false;
++  }
++  return true;
++}

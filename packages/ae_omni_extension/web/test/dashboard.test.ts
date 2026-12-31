@@ -1,7 +1,8 @@
+import { setStatus } from "../src/api";
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capacity, CapacitySession, Lot, Session } from "../src/api";
-import { renderCapacity } from "../src/capacity";
+import { renderCapacity, slotMoves } from "../src/capacity";
 import { holdMenus, resetMenuState } from "../src/cards";
 import { renderLot, resetLotState } from "../src/lot";
 import { loadSectionState, resetSectionState, SECTIONS_KEY } from "../src/sections";
@@ -127,6 +128,27 @@ describe("the Dashboard", () => {
     expect(working.querySelector('[data-session="b"] .tag-unfiled')?.textContent).toBe("2 unfiled");
     expect(blocked.querySelector(".section-h .count")?.textContent).toBe("1");
     expect(blocked.querySelector('[data-session="c"]')).not.toBeNull();
+  });
+
+  it("a resting chat stays in Working, tagged, outside the count", () => {
+    const { context } = stubContext();
+    const capacity = {
+      limit: 3,
+      slots_used: 1,
+      working: [row("a")],
+      resting: [row("r", { quiet_since: 0 })],
+      blocked: [],
+    } as unknown as Capacity;
+    const view = { capacity, capacityError: null, sessions: [] };
+    const deps = { context, refresh: vi.fn() };
+    const working = host();
+    renderCapacity({ working, blocked: host() }, view, deps);
+    expect(working.querySelector(".section-h .count")?.textContent).toBe("1/3");
+    const cards = [...working.querySelectorAll("[data-session]")];
+    expect(cards.map((card) => card.getAttribute("data-session"))).toEqual(["a", "r"]);
+    expect(cards[1].querySelector(".tag")?.textContent).toBe("resting");
+    const moves = slotMoves(view, deps, { id: "r", title: "r" }).map((item) => item.textContent);
+    expect(moves).toEqual(["Park", "Move to Review", "Move to Blocked"]);
   });
 
   it("parks from a working card through the park form", async () => {
@@ -268,6 +290,15 @@ describe("the Dashboard", () => {
     key(trigger, "ArrowUp");
     expect(menu.hidden).toBe(false);
     expect(document.activeElement).toBe(items[2]);
+  });
+
+  it("a move to Working starts the clock with the status", async () => {
+    const request = vi.fn().mockResolvedValue({ ok: true, status: 200, body: {} });
+    const context = { server: { request } } as unknown as Parameters<typeof setStatus>[0];
+    await setStatus(context, "a", "working");
+    const { labels } = request.mock.calls[0][0].body;
+    expect(labels["ae.status"]).toBe("working");
+    expect(Number(labels["ae.started"])).toBeGreaterThan(Date.now() / 1000 - 60);
   });
 
   it("runs the chosen item: Park opens the park form, a move writes ae.status", async () => {

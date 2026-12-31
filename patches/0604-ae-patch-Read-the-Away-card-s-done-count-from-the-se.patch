@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:16:20 -0800
+Subject: [PATCH] [ae-patch] Read the Away card's done count from the server
+
+The card's total counts every action log row in the window, so a failed
+merge or a start with no result made total minus refused overstate what
+was done. The parser now takes the server's done count, checks that done
+plus refused stays within total, and the title reads both counts.
+---
+ .../components/blocks/AeAwayNoteCard.test.tsx |  1 +
+ web/src/lib/aeAwayNote.test.ts                | 40 +++++++++++++++++--
+ web/src/lib/aeAwayNote.ts                     | 15 ++++---
+ web/src/lib/aeServerNote.test.ts              |  1 +
+ 4 files changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/components/blocks/AeAwayNoteCard.test.tsx b/web/src/components/blocks/AeAwayNoteCard.test.tsx
+index 17adc71a7bfe0bbf009c343d0305e1aed94ec9d2..e5ba244c0a0c5f4777cc07498bace32a0d5c2cb1 100644
+--- a/web/src/components/blocks/AeAwayNoteCard.test.tsx
++++ b/web/src/components/blocks/AeAwayNoteCard.test.tsx
+@@ -8,6 +8,7 @@ const note = aeAwayNoteOf({
+   kind: "away",
+   at: "08:00",
+   total: 2,
++  done: 2,
+   refused: 0,
+   rows: [
+     { action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" },
+diff --git a/web/src/lib/aeAwayNote.test.ts b/web/src/lib/aeAwayNote.test.ts
+index 50308adde689ac17bd60fca8fd0870b208a19417..9a67675939f6e0f0fa3888a45d820425f563a18b 100644
+--- a/web/src/lib/aeAwayNote.test.ts
++++ b/web/src/lib/aeAwayNote.test.ts
+@@ -6,6 +6,7 @@ const card = {
+   kind: "away",
+   at: "08:00",
+   total: 3,
++  done: 2,
+   refused: 1,
+   rows: [
+     { action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" },
+@@ -20,6 +21,7 @@ describe("aeAwayNoteOf", () => {
+       kind: "away",
+       at: "08:00",
+       total: 3,
++      done: 2,
+       refused: 1,
+       rows: card.rows,
+       more: 1,
+@@ -42,9 +44,41 @@ describe("aeAwayNoteOf", () => {
+     expect(aeAwayNoteOf(noRefused)).toBeNull();
+     expect(aeAwayNoteOf({ ...card, refused: 0.5 })).toBeNull();
+     expect(aeAwayNoteOf({ ...card, refused: -1 })).toBeNull();
+-    expect(aeAwayNoteOf({ ...card, refused: 4 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, refused: 2 })).toBeNull(); // done + refused past total
+     expect(aeAwayNoteOf({ ...card, refused: "1" })).toBeNull();
+-    expect(aeAwayNoteOf({ ...card, refused: 3 })).not.toBeNull();
++    expect(aeAwayNoteOf({ ...card, done: 0, refused: 3 })).not.toBeNull();
++  });
++  it("refuses a missing, fractional, negative or too large done count", () => {
++    const { done: _drop, ...noDone } = card;
++    expect(aeAwayNoteOf(noDone)).toBeNull();
++    expect(aeAwayNoteOf({ ...card, done: 0.5 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, done: -1 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, done: 3 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, done: "2" })).toBeNull();
++  });
++  it("reads the server's card for a window with a failed merge and a start with no result", () => {
++    // The exact shape master_mode.summary_card writes for that window.
++    const server = {
++      v: 1,
++      kind: "away",
++      at: "08:00",
++      total: 3,
++      done: 1,
++      refused: 0,
++      rows: [
++        { action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" },
++        { action: "merge", target: "https://github.com/o/r/pull/2", result: "failed" },
++        {
++          action: "merge started",
++          target: "https://github.com/o/r/pull/3",
++          result: "started, no result",
++        },
++      ],
++      more: 0,
++    };
++    const note = aeAwayNoteOf(server);
++    expect(note).not.toBeNull();
++    expect(aeAwayNoteTitle(note!)).toBe("While you were away: 1 done");
+   });
+ });
+ 
+@@ -52,7 +86,7 @@ describe("aeAwayNoteTitle", () => {
+   it("counts done apart from refused, and leaves out zero refused", () => {
+     expect(aeAwayNoteTitle(aeAwayNoteOf(card)!)).toBe("While you were away: 2 done, 1 refused");
+     expect(aeAwayNoteTitle(aeAwayNoteOf({ ...card, refused: 0 })!)).toBe(
+-      "While you were away: 3 done",
++      "While you were away: 2 done",
+     );
+   });
+ });
+diff --git a/web/src/lib/aeAwayNote.ts b/web/src/lib/aeAwayNote.ts
+index 0387d358150df8b21599f4a9138d9e05f432398a..57660a3e15c50a0f6368c537895b71ef6b20e0f1 100644
+--- a/web/src/lib/aeAwayNote.ts
++++ b/web/src/lib/aeAwayNote.ts
+@@ -22,6 +22,8 @@ export interface AeAwayNoteData {
+   at: string;
+   /** Every action log row in the window, shown or not. */
+   total: number;
++  /** How many of `total` finished (a merge that merged, a Steer action that ran). */
++  done: number;
+   /** How many of `total` were refusals. */
+   refused: number;
+   rows: AeAwayNoteRow[];
+@@ -47,11 +49,12 @@ function isCount(value: unknown): value is number {
+ 
+ /** The card's values, or null unless it is exactly what the server writes. */
+ export function aeAwayNoteOf(raw: unknown): AeAwayNoteData | null {
+-  const c = exact(raw, ["v", "kind", "at", "total", "refused", "rows", "more"]);
++  const c = exact(raw, ["v", "kind", "at", "total", "done", "refused", "rows", "more"]);
+   if (!c || c.v !== 1 || c.kind !== "away") return null;
+-  const { at, total, refused, more } = c;
++  const { at, total, done, refused, more } = c;
+   if (typeof at !== "string" || !CLOCK.test(at) || !isCount(total) || !isCount(more)) return null;
+-  if (!isCount(refused) || refused > total) return null;
++  // Rows that are neither done nor refused (a failed merge, a start with no result) count too.
++  if (!isCount(done) || !isCount(refused) || done + refused > total) return null;
+   if (!Array.isArray(c.rows) || c.rows.length < 1 || c.rows.length > AE_AWAY_NOTE_MAX_ROWS) {
+     return null;
+   }
+@@ -64,13 +67,13 @@ export function aeAwayNoteOf(raw: unknown): AeAwayNoteData | null {
+     }
+     rows.push({ action: r.action, target: r.target, result: r.result });
+   }
+-  return { kind: "away", at, total, refused, rows, more };
++  return { kind: "away", at, total, done, refused, rows, more };
+ }
+ 
+ /** "While you were away: 3 done, 1 refused" (no refused part when none were). */
+ export function aeAwayNoteTitle(note: AeAwayNoteData): string {
+-  const done = note.total - note.refused;
+-  return `While you were away: ${done} done${note.refused > 0 ? `, ${note.refused} refused` : ""}`;
++  const refused = note.refused > 0 ? `, ${note.refused} refused` : "";
++  return `While you were away: ${note.done} done${refused}`;
+ }
+ 
+ export function isAeAwayNote(note: object): note is AeAwayNoteData {
+diff --git a/web/src/lib/aeServerNote.test.ts b/web/src/lib/aeServerNote.test.ts
+index 7fbf55a1122deb6f3ffff2ac8408aa466c3ca7e9..5826d860691194b152508ff4eb747c352f4621ba 100644
+--- a/web/src/lib/aeServerNote.test.ts
++++ b/web/src/lib/aeServerNote.test.ts
+@@ -118,6 +118,7 @@ describe("fetchAeServerNotes", () => {
+       kind: "away",
+       at: "08:00",
+       total: 1,
++      done: 1,
+       refused: 0,
+       rows: [{ action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" }],
+       more: 0,

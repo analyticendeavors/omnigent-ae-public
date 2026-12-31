@@ -447,6 +447,49 @@ def test_history_downsamples_to_ninety_six_points_keeping_the_highest() -> None:
     assert max(v for v in view.history.cpu_c if v is not None) == 39.0
 
 
+def test_history_sends_each_buckets_mean_load_beside_its_peak() -> None:
+    # Three posts in the last quarter hour: one spike among quiet readings.
+    history = [
+        box_health.Sample(t=(NOW - timedelta(minutes=5 * i)).timestamp(), load1=load)
+        for i, load in ((2, 2.0), (1, 40.0), (0, 3.0))
+    ]
+    post = make_post()
+    view = box_health.view(box_health.Stored(reading=post, received_at=NOW, history=history), NOW)
+    assert view.history.load1[-1] == 40.0
+    assert view.history.load1_mean[-1] == 15.0
+    assert view.history.load1_mean[0] is None and len(view.history.load1_mean) == 96
+
+
+def test_the_busy_percents_reach_the_history_and_the_details() -> None:
+    store = box_health.BoxHealthStore()
+    for minutes, cpu_busy, gpu_busy in ((10, 40.0, 15.0), (5, 95.26, 81.0), (0, 60.0, 21.04)):
+        post = make_post(at=NOW - timedelta(minutes=minutes))
+        assert post.cpu is not None
+        post.cpu.busy_pct, post.gpu_busy_pct = cpu_busy, gpu_busy
+        store.put(post, now=NOW)
+    kept = store.read()
+    assert kept is not None
+    view = box_health.view(kept, NOW)
+    # The highest of the quarter hour, as every other line; the details say the value now.
+    assert (view.history.cpu_busy_pct[-1], view.history.gpu_busy_pct[-1]) == (95.3, 81.0)
+    assert view.details["heat"]["gpu_busy_pct"] == 21.0
+    assert "gpu" not in {area.id for area in view.areas}
+
+
+def test_samples_from_before_the_busy_percents_still_load(tmp_path: Path) -> None:
+    path = tmp_path / "box.json"
+    old = stored(make_post(), [70, 71]).model_dump(mode="json")
+    del old["reading"]["gpu_busy_pct"]
+    for sample in old["history"]:
+        del sample["cpu_busy_pct"], sample["gpu_busy_pct"]
+    path.write_text(json.dumps(old))
+    kept = box_health.BoxHealthStore(path).read()
+    assert kept is not None
+    view = box_health.view(kept, NOW)
+    assert view.history.cpu_c[-1] == 71 and view.details["heat"]["gpu_busy_pct"] is None
+    assert view.history.cpu_busy_pct == view.history.gpu_busy_pct == [None] * 96
+
+
 def test_settings_rows_carry_hints_and_never_the_admin_logins(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -566,9 +609,12 @@ async def test_a_single_user_runtime_is_everything(client: httpx.AsyncClient) ->
 
 
 def test_the_worst_case_view_stays_under_the_bridge_cap() -> None:
-    """The extension bridge refuses an answer over 32,768 characters; stay under 31,000.
+    """The extension bridge refuses an answer over 32,768 characters; stay under 32,300.
 
-    (Raised from 30,000 on 2026-11-06, when the group share setting added a row.)
+    (Raised from 30,000 on 2026-11-06, when the group share setting added a row,
+    from 31,000 on 2026-12-10 for the browser root setting's row, and from 31,500 on
+    2026-12-17 for four render memory settings and the renders block. Since 2026-12-23 the size
+    is the compact JSON the server sends, which the history's mean load needed room in.)
 
     Every posted string is at its longest the model allows (48 characters, 32 for labels),
     and every list is full."""
@@ -618,6 +664,21 @@ def test_the_worst_case_view_stays_under_the_bridge_cap() -> None:
         docker=Docker(images_reclaim_b=10**12),
     )
     post.failed_user_units = [unit] * 10
+    post.renders = box_health.Renders(
+        avail_b=10**10,
+        avail_min_b=10**10,
+        avail_max_b=10**10,
+        lines=5,
+        span_s=299,
+        gpu_b=10**11,
+        frozen=999,
+        running=999,
+        waiting=999,
+        longest_wait_s=10**6,
+        last_kill_age_s=80000,
+        kills_24h=999,
+        restart_services=999,
+    )
     post.sensors = [Sensor(chip="c" * 32, label="L" * 32, c=99) for _ in range(24)]
     assert post.slow is not None
     post.slow.dirs = [
@@ -637,10 +698,14 @@ def test_the_worst_case_view_stays_under_the_bridge_cap() -> None:
     ]
     view = box_health.view(box_health.Stored(reading=post, received_at=NOW, history=history), NOW)
     dump = view.model_dump(mode="json")
-    size = len(json.dumps(dump))
-    parts = {key: len(json.dumps(value)) for key, value in dump.items()}
-    parts.update({f"details.{k}": len(json.dumps(v)) for k, v in dump["details"].items()})
-    assert size < 31_000, (size, parts)
+
+    def chars(value: object) -> int:  # compact, as the server sends it and the bridge counts it
+        return len(json.dumps(value, separators=(",", ":")))
+
+    size = chars(dump)
+    parts = {key: chars(value) for key, value in dump.items()}
+    parts.update({f"details.{k}": chars(v) for k, v in dump["details"].items()})
+    assert size < 32_300, (size, parts)
 
 
 @pytest.mark.parametrize(
@@ -839,3 +904,168 @@ def test_the_scan_needs_name_no_folder_or_person() -> None:
         if need.key.startswith("scan:"):
             text = f"{need.key} {need.text} {need.detail} {need.facts}"
             assert "Owner" not in text and "cache" not in text
+
+
+# ── the render lane's lines (2026-12-17) ────────────────────────────────────
+
+
+def renders_post(
+    *,
+    lowest: float = 30,
+    highest: float = 30,
+    now: float | None = None,
+    span: int = 290,
+    **kw: Any,
+) -> BoxHealthPost:
+    """A post with a ``renders`` block; sizes are in GiB."""
+    block = box_health.Renders(
+        avail_b=int((highest if now is None else now) * GIB),
+        avail_min_b=int(lowest * GIB),
+        avail_max_b=int(highest * GIB),
+        lines=5,
+        span_s=span,
+        **kw,
+    )
+    return make_post().model_copy(update={"renders": block})
+
+
+def keys_of(post: BoxHealthPost, at: datetime = NOW) -> list[str]:
+    return [n.key for n in view_of(post, now=at).needs]
+
+
+def test_available_memory_under_24_gib_the_whole_5_minutes_is_amber_not_with_one_good_minute() -> (
+    None
+):
+    low = renders_post(lowest=10, highest=24 * GIB / GIB - 1 / GIB)  # one byte under 24 GiB
+    view = view_of(low)
+    assert [n.key for n in view.needs] == ["memory:low"] and view.needs[0].tone == "amber"
+    assert tone_of(view, "memory") == "amber"
+    assert keys_of(renders_post(lowest=10, highest=24)) == []  # one minute at exactly 24 GiB
+    assert keys_of(renders_post(lowest=10, highest=30, now=15)) == []  # one good minute
+    assert keys_of(renders_post(lowest=10, highest=20, span=239)) == []  # too short a look back
+    assert keys_of(renders_post(lowest=10, highest=20, span=240)) == ["memory:low"]
+
+
+def test_under_12_gib_at_the_newest_reading_is_red_with_one_line() -> None:
+    view = view_of(renders_post(lowest=8, highest=20, now=12 - 1 / GIB))
+    assert [(n.key, n.tone) for n in view.needs] == [("memory:low", "red")]
+    assert tone_of(view, "memory") == "red"
+    amber = view_of(renders_post(lowest=8, highest=20, now=12))
+    assert [(n.key, n.tone) for n in amber.needs] == [("memory:low", "amber")]
+
+
+def test_memory_gone_since_the_lanes_last_line_is_red() -> None:
+    """A chat can eat the memory between two minute lines: the relay's own reading counts too."""
+    post = renders_post(lowest=30, highest=30)
+    assert post.memory is not None
+    gone = post.memory.model_copy(update={"available_b": GIB})
+    view = view_of(post.model_copy(update={"memory": gone}))
+    assert [(n.key, n.tone) for n in view.needs] == [("memory:low", "red")]
+    assert tone_of(view, "memory") == "red"
+
+
+def test_a_kill_is_still_told_when_the_lane_stopped_writing() -> None:
+    block = box_health.Renders(kills_24h=1, last_kill_age_s=600)
+    post = make_post(used_pct=95).model_copy(update={"renders": block})
+    # No fresh minute line, so the percentage rule is back beside it.
+    assert sorted(keys_of(post)) == ["kill:render", "memory"]
+
+
+def test_the_percentage_rule_stays_only_without_render_data() -> None:
+    old = make_post(used_pct=95)
+    assert old.memory is not None
+    # 95 percent in use, 30 GiB left
+    big = old.memory.model_copy(update={"total_b": 600 * GIB, "available_b": 30 * GIB})
+    old = old.model_copy(update={"memory": big})
+    assert keys_of(old) == ["memory"]
+    new = old.model_copy(update={"renders": renders_post().renders})
+    assert keys_of(new) == [] and tone_of(view_of(new), "memory") == "green"
+
+
+def test_tmp_queue_wait_and_a_frozen_render_are_amber_at_their_lines() -> None:
+    def tmp(gib_b: int) -> Mount:
+        return Mount(
+            path="/tmp", fstype="tmpfs", size_b=62 * GIB, used_b=gib_b, avail_b=62 * GIB - gib_b
+        )
+
+    over = renders_post().model_copy(update={"mounts": [tmp(16 * GIB + 1)]})
+    assert keys_of(over) == ["memory:tmp"]
+    assert keys_of(renders_post().model_copy(update={"mounts": [tmp(16 * GIB)]})) == []
+    assert keys_of(renders_post(waiting=1, longest_wait_s=7201)) == ["queue:wait"]
+    assert keys_of(renders_post(waiting=1, longest_wait_s=7200)) == []
+    frozen = view_of(renders_post(frozen=1))
+    assert [(n.key, n.tone) for n in frozen.needs] == [("frozen:render", "amber")]
+    assert tone_of(frozen, "memory") == "amber"
+
+
+def test_a_kill_at_23_hours_is_red_and_at_25_hours_is_only_in_details() -> None:
+    recent = view_of(renders_post(kills_24h=1, last_kill_age_s=23 * 3600))
+    assert [(n.key, n.tone) for n in recent.needs] == [("kill:render", "red")]
+    assert recent.needs[0].text == "Render stopped to save memory, 23 h ago"
+    assert tone_of(recent, "memory") == "red"
+    old = view_of(renders_post(kills_24h=0, last_kill_age_s=25 * 3600))
+    assert old.needs == [] and old.details["renders"]["last_kill_age_s"] == 25 * 3600
+    two = view_of(renders_post(kills_24h=2, last_kill_age_s=7200))
+    assert two.needs[0].text == "2 renders stopped to save memory, last 2 h ago"
+
+
+def test_services_needing_a_restart_are_details_only() -> None:
+    view = view_of(renders_post(restart_services=3))
+    assert view.needs == [] and view.tone == "green"
+    assert view.details["renders"]["restart_services"] == 3
+
+
+def test_a_dismissed_kill_stays_gone_between_readings_and_a_new_kill_is_a_new_line() -> None:
+    from ae_omni_policies import attention, attention_dismissals
+
+    def state(at: datetime, age: int, count: int = 1) -> dict[str, Any]:
+        post = renders_post(kills_24h=count, last_kill_age_s=age).model_copy(
+            update={"read_at": at}
+        )
+        need = view_of(post, now=at).needs[0]
+        assert need.key == "kill:render"
+        return attention.box_state(need, attention.box_kind(need.key))
+
+    first = state(NOW, 7200)
+    # Five minutes later, the same kill is 300 s older: same line, still hidden.
+    again = state(NOW + timedelta(minutes=5), 7500)
+    assert attention_dismissals.worse("kill", first, again) is None
+    # A kill a minute ago, with the earlier one still in the 24 h count: a new line.
+    newer = state(NOW + timedelta(minutes=5), 60, count=2)
+    assert attention_dismissals.worse("kill", first, newer) == "another render was stopped"
+    # A second kill 20 s after the dismissed one is a new line too.
+    soon = state(NOW + timedelta(minutes=5), 7480, count=2)
+    assert attention_dismissals.worse("kill", first, soon) == "another render was stopped"
+    assert attention.box_kind("kill:render") == "kill" and attention_dismissals.dismissible("kill")
+
+
+def test_the_new_settings_have_hints_and_defaults() -> None:
+    names = {
+        "AE_BOX_HEALTH_MEM_LOW_GB": ("24", "server"),
+        "AE_BOX_HEALTH_MEM_CRIT_GB": ("12", "server"),
+        "AE_BOX_HEALTH_TMP_WARN_GB": ("16", "server"),
+        "AE_BOX_HEALTH_QUEUE_WAIT_HOURS": ("2", "server"),
+    }
+    by_name = {s.name: s for s in box_health.SETTINGS}
+    for name, (default, side) in names.items():
+        assert (by_name[name].default, by_name[name].side) == (default, side)
+        assert 0 < len(by_name[name].hint) <= box_health.HINT_MAX
+    cfg = box_health.config({"AE_BOX_HEALTH_MEM_LOW_GB": "32"})
+    assert cfg.mem_low_gb == 32 and cfg.mem_crit_gb == 12
+
+
+def test_an_old_post_reaches_a_new_server_and_a_new_post_reaches_an_old_one() -> None:
+    old = json.loads(make_post().model_dump_json(exclude={"renders"}))
+    assert "renders" not in old
+    assert BoxHealthPost.model_validate(old).renders is None  # old relay, new server
+    new = json.loads(renders_post(frozen=1).model_dump_json())
+    assert "renders" in new
+    # An old server's model has no such field and pydantic's default drops unknown ones.
+    assert box_health.BoxHealthPost.model_config.get("extra") in (None, "ignore")
+    assert BoxHealthPost.model_validate({**new, "future_field": 1}).renders is not None
+
+
+def test_the_renders_block_holds_numbers_only() -> None:
+    for name, field in box_health.Renders.model_fields.items():
+        assert field.annotation in (int, int | None) or "int" in str(field.annotation), name
+        assert not any(w in name for w in ("name", "unit", "command", "folder", "job")), name

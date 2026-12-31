@@ -39,11 +39,24 @@ OVERFLOW = "ae.overflow"
 # is matched on, and the repository and branch its pull request will come from.
 ORCH = "ae.orch"
 ORCH_KEY = "ae.orch_key"
+# The chat that opened a standalone chat the owner picked as its child (2026-12-24): the sidebar
+# draws it under that session while that session is listed, and the lead handoff copies it
+# unchanged to the new lead. Any agent can write it, so it never grants anything: the free notes
+# between the two chats come from the server's own record (``chat_pairs``), and this label only
+# narrows it (cleared or changed, the pair is over). Slots, helpers, archive, pin and dock ignore
+# it. The chat stays its own lead with ``ae.orch=1``.
+OPENED_BY = "ae.opened_by"
+# A helper that keeps the account's claude.ai connectors; read by upstream patch 0568.
+CONNECTORS = "ae.connectors"
+CONNECTORS_ON = "on"
 # What ae.orch holds when the orchestrator did not pass its own id: started by the
 # orchestrator, but no parent to group under.
 ORCH_UNKNOWN = "1"
 REPO = "ae.repo"
 BRANCH = "ae.branch"
+# Set on a quiet scheduled run the sweep brought back into the list, so auto-archive leaves it
+# visible until the owner handles it (2026-12-14).
+QUIET_SURFACED = "ae.quiet_surfaced"
 # The role a lead started the session for (create_session role, 2026-10-24) and the
 # id of the role preset the session runs under (set at start, changed by
 # PUT /v1/ae/sessions/{id}/preset).
@@ -86,11 +99,32 @@ BG_SHELLS = "ae.bg_shells"
 # list finds "Claude is on it"; and the fingerprint of the item's state when the chat started.
 ATTENTION = "ae.attention"
 ATTENTION_FP = "ae.attention_fp"
-# Which button started the chat (2026-11-05): "fix" for a Fix chat; a Review sets none.
+# Which button started the chat (2026-11-05): "fix" for a Fix chat, "draft" for a Draft reply
+# chat (2026-12-11); a Review sets none.
 ATTENTION_ACTION = "ae.attention_action"
+# Draft reply (2026-12-11, :mod:`ae_omni_policies.community_draft`): ``off`` when nothing may be
+# posted from the chat (a Diagram Tool form item); the posted comment's id once the one post is
+# made (``pending`` while the GitHub write is under way, ``unknown`` when GitHub did not answer
+# it, so the reply may or may not be on the thread; either blocks every further post); and how
+# many post pop-ups the chat raised, kept here so a restart does not reset it.
+DRAFT_POST = "ae.draft_post"
+DRAFT_POST_OFF = "off"
+DRAFT_POSTED = "ae.draft_posted"
+DRAFT_POSTED_PENDING = "pending"
+DRAFT_POSTED_UNKNOWN = "unknown"
+DRAFT_ASKS = "ae.draft_asks"
+# Set to ``off`` on a Draft reply chat (2026-12-11): the team and roles notice upstream adds to
+# every user message carries the owner's preset text, and a drafter chat must see none of it.
+NOTICE = "ae.notice"
+NOTICE_OFF = "off"
 # A Review all chat (2026-11-04) holds up to BATCH_MAX items: ``ae.attention.1`` .. ``.N``, one
 # item id each, and ``ae.attention_batch`` is how many it was started on.
 ATTENTION_BATCH = "ae.attention_batch"
+# "1" once the batch chat has reported (first move to review, or hold_items). From then on it
+# holds only the item numbers in ATTENTION_KEPT, comma-joined ("1,6"; "" means none), so the
+# items it never takes stop reading "Chat working" (2026-12-29).
+ATTENTION_REPORTED = "ae.attention_reported"
+ATTENTION_KEPT = "ae.attention_kept"
 BATCH_MAX = 20
 
 WORKING = "working"
@@ -244,7 +278,8 @@ def attention_key(number: int) -> str:
 
 
 def attention_ids(labels: Mapping[str, str] | None) -> list[str]:
-    """Every Needs you id a session's labels hold: the single ``ae.attention`` and the batch's."""
+    """Every Needs you id in a session's labels: the single ``ae.attention`` and the batch's,
+    released or not. For what the chat holds now, use :func:`held_attention_ids`."""
     if not labels:
         return []
     out: list[str] = []
@@ -257,4 +292,23 @@ def attention_ids(labels: Mapping[str, str] | None) -> list[str]:
             value = label(labels, key)
             if value:
                 out.append(value)
+    return out
+
+
+def held_attention_ids(labels: Mapping[str, str] | None) -> list[str]:
+    """The Needs you ids a session holds now: what marks an item as having a chat on it.
+
+    The single ``ae.attention`` always counts. A batch holds every item until it has reported
+    (:data:`ATTENTION_REPORTED`), then only the numbers in :data:`ATTENTION_KEPT`; a bad token,
+    or a number outside 1..:data:`BATCH_MAX` or with no label, holds nothing.
+    """
+    if not labels or label(labels, ATTENTION_REPORTED) != "1":
+        return attention_ids(labels)
+    kept = {token.strip() for token in (labels.get(ATTENTION_KEPT) or "").split(",")}
+    single = label(labels, ATTENTION)
+    out = [single] if single else []
+    for number in range(1, BATCH_MAX + 1):
+        value = label(labels, attention_key(number))
+        if str(number) in kept and value:
+            out.append(value)
     return out

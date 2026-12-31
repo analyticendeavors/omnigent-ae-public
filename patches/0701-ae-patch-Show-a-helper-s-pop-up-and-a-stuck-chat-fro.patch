@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:28:53 -0800
+Subject: [PATCH] [ae-patch] Show a helper's pop-up and a stuck chat from the
+ waiting list in the dock, with Allow and Deny sent through the helper's own
+ resolve route (round 4 W2)
+
+---
+ .../components/aeProgress/AeWaitingInbox.tsx  | 54 ++++++++++++++++
+ web/src/lib/aePromptItem.test.ts              | 61 +++++++++++++++++++
+ web/src/lib/aePromptItem.ts                   | 31 ++++++++++
+ web/src/lib/aeWaitingCards.ts                 | 18 +++++-
+ web/src/lib/aeWaitingInbox.ts                 |  4 +-
+ 5 files changed, 165 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/lib/aePromptItem.test.ts
+ create mode 100644 web/src/lib/aePromptItem.ts
+
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 15153a8ebe983474ed3e1d50c0598eb55cfa8dcf..7ce64352714eaf546a33775a5b4b4c12b983ef5b 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -16,7 +16,9 @@ import {
+   useRef,
+   useState,
+ } from "react";
++import { useQueryClient } from "@tanstack/react-query";
+ import { showToast } from "@/components/ui/toast";
++import { aeCanAllow, aeResolvePrompt } from "@/lib/aePromptItem";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
+@@ -121,6 +123,9 @@ function KindButtons({
+   const here = useContext(HereChat);
+   const isStep = aeIsStepId(item.id);
+   if (item.kind === "merge" || item.kind === "stopped") return null;
++  if (item.kind === "prompt" || item.kind === "stuck") {
++    return <PromptActions item={item} here={here} />;
++  }
+   if (item.kind === "conflict") {
+     return (
+       <span className="contents">
+@@ -713,6 +718,55 @@ function RowExplain({ item }: { item: AeWaitingItem }) {
+ }
+ 
+ /** Jump: a chat link in the app, a pull request in a new tab. */
++/** A pop-up's Allow and Deny, answered in the chat that owns it; Open chat for the rest. */
++function PromptActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const press = (allow: boolean) => {
++    setBusy(true);
++    aeResolvePrompt(queryClient, item, allow)
++      .catch(() => showToast("Could not answer the pop-up; open the chat and answer it there."))
++      .finally(() => setBusy(false));
++  };
++  return (
++    <span className="contents">
++      {aeCanAllow(item) && (
++        <>
++          <button
++            type="button"
++            className={MAIN_BTN}
++            disabled={busy}
++            onClick={() => press(true)}
++            data-testid="ae-row-allow"
++          >
++            Allow
++          </button>
++          <button
++            type="button"
++            className={OTHER_BTN}
++            disabled={busy}
++            onClick={() => press(false)}
++            data-testid="ae-row-deny"
++          >
++            Deny
++          </button>
++        </>
++      )}
++      {item.session_id && item.session_id !== here && (
++        <button
++          type="button"
++          className={OTHER_BTN}
++          onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
++          data-testid="ae-row-open-chat"
++        >
++          Open chat ›
++        </button>
++      )}
++    </span>
++  );
++}
++
+ function RowJump({ item }: { item: AeWaitingItem }) {
+   const external = /^https?:/.test(item.url);
+   return (
+diff --git a/web/src/lib/aePromptItem.test.ts b/web/src/lib/aePromptItem.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..92555cd495d97afd73e4a89a54977d2dde44867a
+--- /dev/null
++++ b/web/src/lib/aePromptItem.test.ts
+@@ -0,0 +1,61 @@
++// W2: a pop-up and a stuck chat on the list are answered in their chat, never as a card.
++import { QueryClient } from "@tanstack/react-query";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++import { authenticatedFetch } from "@/lib/identity";
++import { aeCanAllow, aeResolvePrompt } from "@/lib/aePromptItem";
++import { aeWaitingIsCard, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
++
++const fetched = vi.mocked(authenticatedFetch);
++afterEach(() => fetched.mockReset());
++
++const popup = {
++  id: "prompt:el_1",
++  kind: "prompt",
++  session_id: "child_1",
++  elicitation_id: "el_1",
++  is_question: false,
++};
++
++describe("W2: pop-ups and stuck chats from the list", () => {
++  it("never treats a pop-up or a stuck chat as a question card", () => {
++    expect(aeWaitingIsCard({ id: "prompt:el_1" })).toBe(false);
++    expect(aeWaitingIsCard({ id: "stuck:c1" })).toBe(false);
++    expect(aeWaitingKindLabel("prompt")).toBe("POP-UP");
++    expect(aeWaitingKindLabel("stuck")).toBe("STUCK");
++  });
++
++  it("allows a helper's tool pop-up through the helper's own resolve route", async () => {
++    fetched.mockResolvedValue(Response.json({ queued: false }));
++    const qc = new QueryClient();
++    await aeResolvePrompt(qc, popup, true);
++    expect(String(fetched.mock.calls[0][0])).toBe(
++      "/v1/sessions/child_1/elicitations/el_1/resolve",
++    );
++    expect(JSON.parse(String((fetched.mock.calls[0][1] as RequestInit).body))).toEqual({
++      action: "accept",
++    });
++  });
++
++  it("offers no Allow for a question pop-up or a stuck chat", () => {
++    expect(aeCanAllow(popup)).toBe(true);
++    expect(aeCanAllow({ ...popup, is_question: true })).toBe(false);
++    expect(aeCanAllow({ id: "stuck:c1", kind: "stuck", session_id: "c1" })).toBe(false);
++  });
++});
++
++describe("W2: the dock's list", () => {
++  it("lists a helper's pop-up and a stuck chat, and leaves this chat's own pop-up to its card", async () => {
++    const { aeInboxItems } = await import("@/lib/aeWaitingInbox");
++    const base = { text: "t", choices: [], pictures: [], asked_at: null, url: "" };
++    const items = [
++      { ...base, id: "prompt:el_1", kind: "prompt" as const, session_id: "child_1" },
++      { ...base, id: "prompt:el_2", kind: "prompt" as const, session_id: "lead" },
++      { ...base, id: "stuck:c9", kind: "stuck" as const, session_id: "c9" },
++    ];
++    const ids = aeInboxItems(items as never, null, "lead").map((i) => i.id);
++    expect(ids).toEqual(["prompt:el_1", "stuck:c9"]);
++  });
++});
+diff --git a/web/src/lib/aePromptItem.ts b/web/src/lib/aePromptItem.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f96d776d535db8e96488d5053fb87534ff99d32d
+--- /dev/null
++++ b/web/src/lib/aePromptItem.ts
+@@ -0,0 +1,31 @@
++// A pop-up or a stuck chat on the waiting list (round 4 W2): the dock answers a pop-up through
++// the chat's own resolve route, so a helper's pop-up is answered in the helper, not its lead.
++
++import type { QueryClient } from "@tanstack/react-query";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { approve } from "@/lib/sessionsApi";
++
++/** The list item's fields a pop-up's buttons need. */
++export interface AePromptItem {
++  id: string;
++  kind: string;
++  session_id: string | null;
++  elicitation_id?: string;
++  is_question?: boolean;
++}
++
++/** Whether Allow and Deny can answer it here: a tool approval, not a question that needs words. */
++export function aeCanAllow(item: AePromptItem): boolean {
++  return item.kind === "prompt" && Boolean(item.session_id && item.elicitation_id) && !item.is_question;
++}
++
++/** Allow or Deny a pop-up in the chat that owns it, then read the list again. */
++export async function aeResolvePrompt(
++  queryClient: QueryClient,
++  item: AePromptItem,
++  allow: boolean,
++): Promise<void> {
++  if (!aeCanAllow(item)) throw new Error("This pop-up is answered in its chat.");
++  await approve(item.session_id!, item.elicitation_id!, { action: allow ? "accept" : "decline" });
++  await queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index f584d91baaa0f20154bc18bc90e4395341227186..ea26270079d9478615ebb5897c6e48a4787f8727 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -18,7 +18,16 @@ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ 
+ export type AeWaitingKind =
+-  "decide" | "task" | "look" | "vote" | "run" | "merge" | "conflict" | "stopped";
++  | "decide"
++  | "task"
++  | "look"
++  | "vote"
++  | "run"
++  | "merge"
++  | "conflict"
++  | "stopped"
++  | "prompt"
++  | "stuck";
+ 
+ export interface AeWaitingPicture {
+   path: string;
+@@ -85,6 +94,8 @@ export interface AeWaitingItem {
+   elicitation_id?: string;
+   /** A `prompt` item: the tool that asks. */
+   tool_name?: string | null;
++  /** A `prompt` item: a question that needs words, not a tool approval. */
++  is_question?: boolean;
+ }
+ 
+ /** A card a newer one replaced, restorable until `undo_until` (epoch seconds). */
+@@ -136,6 +147,8 @@ export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
+   look: "LOOK",
+   vote: "VOTE",
+   run: "DESKTOP",
++  prompt: "POP-UP",
++  stuck: "STUCK",
+   merge: "MERGE",
+   conflict: "CONFLICT",
+   stopped: "STOPPED",
+@@ -148,7 +161,8 @@ export function aeWaitingKindLabel(kind: string): string {
+ const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look", "vote", "run"]);
+ const CARD_ORDER: Record<string, number> = { decide: 0, vote: 1, run: 2, task: 3, look: 4 };
+ // A `conflict:` item is a pull request's state, never a card: nothing answers or clears it.
+-const PREFIXES = ["step:", "prstep:", "merge:", "conflict:", "stopped:"];
++// A pop-up (`prompt:`) or a chat whose pop-up is gone (`stuck:`) is answered in its chat, never as a card.
++const PREFIXES = ["step:", "prstep:", "merge:", "conflict:", "stopped:", "prompt:", "stuck:"];
+ 
+ /** A progress step, never a card: a step on the user, or a merge wait the server read (`prstep:`). */
+ export const aeIsStepId = (id: string) => id.startsWith("step:") || id.startsWith("prstep:");
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index d00f18ffad5f887aa3e50ae981ab0e8449a463e6..5936b6fef096e0da3be817aedf87b76ed8dbd234 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -70,7 +70,9 @@ export function aeInboxItems(
+     (item) =>
+       !own.has(item.id) &&
+       !merging.has(item.id) &&
+-      !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")),
++      !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")) &&
++      // This chat's own pop-up already shows as its card in the chat and the paused band.
++      !(sessionId && item.session_id === sessionId && item.kind === "prompt"),
+   );
+   if (!sessionId || !view) return listed;
+   const ids = new Set(listed.map((item) => item.id));

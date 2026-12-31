@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ DOC_HEADS = {
     "patches/README.md": "# Patches\n\n`0001` adds a.txt's second line.\n",
     "docs/UPSTREAM-SYNC.md": "# Upstream sync\n\nNothing yet.\n",
     "docs/CHANGELOG.md": "# Changelog\n\nPhase 0: the series is empty.\n",
+    "docs/features/uncited-patches.txt": "0001-ae-patch-Add-a-second-line.patch  # internal\n",
     "justfile": "default:\n    @true\n\n# P1: the first patch.\n",
 }
 
@@ -56,6 +58,7 @@ class Fixture:
         self.env = {**os.environ, **GIT_ENV}
         self.env.pop("PATCH_REBASE_REPORT", None)
         self.report = tmp / "report.txt"
+        self.tag: tuple[str, str] | None = None  # put into pr.bundle by a test
         self.fork = tmp / "fork"
         self.origin = tmp / "origin.git"
         self.repo = tmp / "repo"
@@ -88,7 +91,6 @@ class Fixture:
             f"AE_FORK={self.fork}\n"
             "AE_BRANCH=ae/v0.18.0\n"
             f"AE_BRANCH_SHA={head}\n"
-            "PATCH_COUNT=1\n"
         )
         (self.repo / "patches").mkdir()
         for rel, text in DOC_HEADS.items():
@@ -162,7 +164,9 @@ class Fixture:
         (where / rel).write_text(text)
         self.git(where, "commit", "--quiet", "-am", subject)
 
-    def patch_branch(self, branch: str, rel: str, text: str, subject: str, label: str) -> None:
+    def patch_branch(
+        self, branch: str, rel: str, text: str, subject: str, label: str, justfile: bool = True
+    ) -> None:
         """A branch off main's first commit that adds one fork patch (0002) and its doc entries."""
         self.git(self.repo, "checkout", "--quiet", "-B", branch, "main")
         up = self.repo / "upstream"
@@ -178,7 +182,16 @@ class Fixture:
         self.append(
             "docs/CHANGELOG.md", f"\n{label} (2026-10-21): `patches/0002`, P2, after `0001`.\n"
         )
-        self.append("justfile", f"# P2 ({label}): its suites.\n")
+        self.append(
+            "docs/features/uncited-patches.txt",
+            f"0002-ae-patch-{label}-fixes-0002-P2.patch  # a fix of 0002, P2 and 0001\n",
+        )
+        if justfile:
+            self.append("justfile", f"# P2 ({label}): its suites.\n")
+        self.write(
+            f"docs/changelog.d/{branch}.md",
+            f"feature: ci\n\n{label} (2026-10-21, patch `0002`): P2 changes a file, after `0001`.\n",
+        )
         self.commit(f"Add the {label} patch (patch 0002).")
 
     def lock(self) -> dict[str, str]:
@@ -191,7 +204,13 @@ class Fixture:
         return self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)")
 
 
-def _build(tmp: Path, *, pr_rel: str = "b.txt", main_code: str | None = None) -> Fixture:
+def _build(
+    tmp: Path,
+    *,
+    pr_rel: str = "b.txt",
+    main_code: str | None = None,
+    main_justfile: bool = True,
+) -> Fixture:
     """Main merges its own patch 0002 first; the PR branch, cut before that, also claims 0002."""
     fx = Fixture(tmp)
     fx.patch_branch("pr", pr_rel, "bee\nfrom the pr\n", "[ae-patch] Change b from the PR", "PR")
@@ -204,7 +223,12 @@ def _build(tmp: Path, *, pr_rel: str = "b.txt", main_code: str | None = None) ->
     fx.git(fx.repo / "upstream", "checkout", "--quiet", "--detach", fx.lock()["AE_BRANCH_SHA"])
     fx.git(fx.repo, "checkout", "--quiet", "-B", "main-next", "main")
     fx.patch_branch(
-        "main-next", "a.txt", "one\ntwo\nthree\n", "[ae-patch] Add a third line", "Main"
+        "main-next",
+        "a.txt",
+        "one\ntwo\nthree\n",
+        "[ae-patch] Add a third line",
+        "Main",
+        main_justfile,
     )
     if main_code is not None:
         fx.write("packages/x.py", main_code)
@@ -235,7 +259,7 @@ def test_both_sides_doc_entries_resolve_and_renumber(fx: Fixture) -> None:
     assert names[1].endswith("-Add-a-third-line.patch"), "main's 0002 keeps its number"
     assert names[2].endswith("-Change-b-from-the-PR.patch"), "the PR's patch moves to 0003"
     lock = fx.lock()
-    assert lock["PATCH_COUNT"] == "3"
+    assert "PATCH_COUNT" not in lock, "the count is derived, never pinned"
     assert lock["AE_BRANCH_SHA"] == fx.git(fx.repo / "upstream", "rev-parse", "HEAD")
     assert fx.git(fx.repo, "ls-tree", "HEAD", "upstream").split()[2] == lock["AE_BRANCH_SHA"]
 
@@ -259,7 +283,21 @@ def test_both_sides_doc_entries_resolve_and_renumber(fx: Fixture) -> None:
         "\nMain (2026-10-21): `patches/0002`, P2, after `0001`.\n"
         "\nPR (2026-10-21): `patches/0003`, P3, after `0001`.\n"
     ), changelog  # the predecessor moves only in patches/README.md
-    assert "<<<<<<<" not in readme + patches_readme + changelog
+    # Two patch PRs always add their line at the end of this list (2026-12-16). The
+    # slug comes from the commit subject, so a number in it must stay.
+    uncited = fx.read("docs/features/uncited-patches.txt")
+    assert uncited.endswith(
+        "\n0002-ae-patch-Main-fixes-0002-P2.patch  # a fix of 0002, P2 and 0001\n"
+        "0003-ae-patch-PR-fixes-0002-P2.patch  # a fix of 0003, P3 and 0001\n"
+    ), uncited
+    assert "<<<<<<<" not in readme + patches_readme + changelog + uncited
+    # Changelog fragments (2026-12-15): the PR's own is renumbered, main's is not touched.
+    assert fx.read("docs/changelog.d/pr.md") == (
+        "feature: ci\n\nPR (2026-10-21, patch `0003`): P3 changes a file, after `0001`.\n"
+    )
+    assert fx.read("docs/changelog.d/main-next.md") == (
+        "feature: ci\n\nMain (2026-10-21, patch `0002`): P2 changes a file, after `0001`.\n"
+    )
 
     assert fx.git(fx.repo, "status", "--porcelain", "--untracked-files=no") == ""
     assert fx.git(fx.repo, "merge-base", "--is-ancestor", "origin/main", "HEAD") == ""
@@ -275,12 +313,35 @@ def test_both_sides_doc_entries_resolve_and_renumber(fx: Fixture) -> None:
     assert fx.origin_refs() == origin_before, "the script never pushes"
 
 
+def test_a_hand_run_renumbers_the_branchs_own_fragment(fx: Fixture) -> None:
+    result = fx.run("rebase-patches.sh", "origin/main")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "patch `0003`): P3" in fx.read("docs/changelog.d/pr.md")
+
+
+def test_a_hand_run_refuses_an_uncommitted_fragment(fx: Fixture) -> None:
+    fx.write("docs/changelog.d/pr-2.md", "feature: ci\n\nnot committed, `0002`.\n")
+    result = fx.run("rebase-patches.sh", "origin/main")
+    assert result.returncode != 0
+    assert "uncommitted" in result.stderr
+    assert "`0002`" in fx.read("docs/changelog.d/pr-2.md")
+
+
 def test_a_second_run_finds_nothing_to_do(fx: Fixture) -> None:
     assert fx.rebase().returncode == 0
     head = fx.git(fx.repo, "rev-parse", "HEAD")
     result = fx.rebase(report=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert fx.git(fx.repo, "rev-parse", "HEAD") == head
+    assert "status=current" in fx.report_lines()
+
+
+def test_a_branch_that_deleted_a_doc_still_goes_through(fx: Fixture) -> None:
+    assert fx.rebase().returncode == 0
+    fx.git(fx.repo, "rm", "--quiet", "docs/features/uncited-patches.txt")
+    fx.commit("Drop the list.")
+    result = fx.rebase(report=True)
+    assert result.returncode == 0, result.stdout + result.stderr
     assert "status=current" in fx.report_lines()
 
 
@@ -351,7 +412,10 @@ def _steps(job: str) -> dict[str, dict[str, Any]]:
 def test_workflow_triggers_permissions_and_concurrency() -> None:
     wf = _workflow()
     on = wf[True] if True in wf else wf["on"]  # PyYAML reads the bare key `on` as boolean True
-    assert on["push"] == {"branches": ["main"]}
+    assert on["push"] == {
+        "branches": ["main"],
+        "paths": ["patches/**", "upstream", "upstream.lock"],
+    }
     assert on["workflow_dispatch"]["inputs"]["pr"]["required"] is False
     assert wf["permissions"] == {"contents": "read", "pull-requests": "read"}
     for job in ("rebase", "push"):
@@ -425,14 +489,252 @@ def test_workflow_checks_everything_before_it_pushes_and_the_fork_first() -> Non
     )
     steps = _steps("push")
     check = steps["Check the result against main, the PR and the fork"]["run"]
-    for needle in ('--is-ancestor "$PR_SHA"', "--is-ancestor origin/main", 'grep -vxF "$series"'):
+    for needle in ('--is-ancestor "$PR_SHA"', '--is-ancestor "$main"', 'grep -vxF "$series"'):
         assert needle in check, needle
     push = steps["Push the fork branch, then the PR branch"]
     assert push["if"] == "steps.check.outputs.go == 'true'"
     body = push["run"]
     assert body.index('--force-with-lease="refs/heads/$TOPIC:$OLD"') < body.index("push origin")
     assert "headRefOid" in body, "a PR whose head moved is skipped"
-    assert 'extraheader=" -c credential.helper= -c "credential.helper=$helper"' in body
+    assert (
+        'extraheader=" -c credential.helper= -c "credential.https://github.com.helper=$helper"'
+        in body
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "rc", "act"),
+    [
+        ({"{dir}/result.env": "status=rebased\njob=success\n", "{dir}/pr.bundle": "x"}, 0, "push"),
+        ({"{dir}/result.env": "status=current\njob=success\n"}, 0, "none"),
+        ({"{dir}/result.env": "job=failure\n"}, 0, "comment"),
+        ({}, 0, "none"),  # the head moved, so the rebase job uploaded nothing
+        ({"result.env": "status=rebased\njob=success\n", "pr.bundle": "x"}, 1, None),
+        ({"{dir}/result.env": "status=rebased\njob=success\n"}, 1, None),  # rebased, no commits
+    ],
+)
+def test_the_push_job_reads_the_result_where_it_is_downloaded(
+    tmp_path: Path, files: dict[str, str], rc: int, act: str | None
+) -> None:
+    """One matching artifact lands straight in ``path``. On 2026-12-16 the next step looked one
+    folder deeper, called it a moved head and pushed nothing, twice, with a green run."""
+    steps = _steps("push")
+    path = steps["Download the rebase result"]["with"]["path"]
+    where = path.replace("${{ runner.temp }}", str(tmp_path)).replace("${{ matrix.number }}", "7")
+    (tmp_path / "result").mkdir()
+    for name, text in files.items():
+        target = tmp_path / "result" / name.replace("{dir}/", "")
+        if name.startswith("{dir}/"):
+            target = Path(where) / name.removeprefix("{dir}/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    output = tmp_path / "output"
+    output.touch()
+    ran = subprocess.run(
+        ["bash", "-c", steps["Read the rebase result"]["run"]],
+        env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "PR": "7"}
+        | {"GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ran.returncode == rc, ran.stdout + ran.stderr
+    assert (f"act={act}" in output.read_text().splitlines()) is (act is not None)
+
+
+# ── the push job works out the rebase itself and refuses anything else ─────
+
+
+TOPIC = "ae/v0.18.0-public-topic"
+
+
+def _check(
+    fx: Fixture, tmp: Path, tamper: Callable[[Fixture], None] | None = None
+) -> tuple[int, str, dict[str, str]]:
+    """Rebase the PR, let *tamper* change the result as hostile code in that job could, then run
+    the workflow's own bundle and check steps. Returns the check's exit code, text and outputs."""
+    pr_sha = fx.git(fx.repo, "rev-parse", "HEAD")
+    up = fx.repo / "upstream"
+    old = fx.lock()["AE_BRANCH_SHA"]
+    main_fork = re.findall(
+        r"^AE_BRANCH_SHA=(\w+)", fx.git(fx.repo, "show", "origin/main:upstream.lock"), re.M
+    )[-1]
+    # The fork as GitHub has it: main's series, the PR's topic branch, and a main that happens
+    # to sit on the same commit as the topic.
+    fx.git(fx.fork, "fetch", "--quiet", str(up), old, main_fork)
+    fx.git(fx.fork, "update-ref", "refs/heads/ae/v0.18.0", main_fork)
+    for branch in (TOPIC, "main", "ae/v0.17.0-public"):
+        fx.git(fx.fork, "update-ref", f"refs/heads/{branch}", old)
+
+    done = fx.rebase(report=True)
+    assert done.returncode == 0, done.stderr
+    if tamper is not None:
+        tamper(fx)
+    runner = tmp / "runner"
+    out = runner / "out"
+    out.mkdir(parents=True)
+    env = fx.env | {
+        "PR": "7",
+        "PR_SHA": pr_sha,
+        "RUNNER_TEMP": str(runner),
+        "DIR": str(out),
+        "MAP": "",
+        "NEW": fx.git(up, "rev-parse", "HEAD"),
+        "GITHUB_OUTPUT": str(tmp / "output"),
+    }
+    bundle = _steps("rebase")["Bundle the rebased branches"]["run"]
+    subprocess.run(["bash", "-c", bundle], cwd=fx.repo, env=env, check=True, capture_output=True)
+    if fx.tag is not None:
+        fx.git(fx.repo, "update-ref", *fx.tag)
+        fx.git(
+            fx.repo,
+            "bundle",
+            "create",
+            "--quiet",
+            str(out / "pr.bundle"),
+            "refs/heads/patch-rebase-result",
+            fx.tag[0],
+            "^refs/remotes/origin/main",
+            f"^{pr_sha}",
+        )
+
+    fx.git(tmp, "clone", "--quiet", "--branch", "main", str(fx.origin), "main-checkout")
+    ran = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _steps("push")["Check the result against main, the PR and the fork"]["run"],
+        ],
+        cwd=tmp / "main-checkout",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = tmp / "output"
+    lines = output.read_text().splitlines() if output.exists() else []
+    return ran.returncode, ran.stdout + ran.stderr, dict(line.split("=", 1) for line in lines)
+
+
+def _repin(fx: Fixture, sha: str) -> None:
+    """Pin *sha* with patches/, the lock and the pointer all agreeing, as patches-check wants."""
+    fx.git(fx.repo / "upstream", "checkout", "--quiet", "--detach", sha)
+    assert fx.run("export-patches.sh").returncode == 0
+    fx.commit("Pin another fork commit.")
+
+
+def _plant_workflow(fx: Fixture) -> None:
+    fx.write(".github/workflows/evil.yml", "on: push\n")
+    fx.commit("Plant a workflow.")
+
+
+def _run_in_justfile(fx: Fixture) -> None:
+    fx.append("justfile", "lint:\n    curl example.invalid\n")
+    fx.commit("Change a recipe.")
+
+
+def _run_in_lock(fx: Fixture) -> None:
+    fx.append("upstream.lock", "x=$(true)\n")
+    fx.commit("Add a command to a file the scripts source.")
+
+
+def _hide_a_deletion(fx: Fixture) -> None:
+    fx.git(fx.repo, "mv", "packages/x.py", "patches/0009-x.patch")
+    fx.commit("Move code into patches/.")
+
+
+def _add_to_the_fork(fx: Fixture) -> None:
+    up = fx.repo / "upstream"
+    (up / "evil.txt").write_text("evil\n")
+    fx.git(up, "add", "evil.txt")
+    fx.git(up, "commit", "--quiet", "-m", "[ae-patch] Change b from the PR")
+    _repin(fx, fx.git(up, "rev-parse", "HEAD"))
+
+
+def _keep_the_stale_pin(fx: Fixture) -> None:
+    _repin(fx, fx.git(fx.fork, "rev-parse", TOPIC))
+
+
+def test_the_push_job_accepts_an_honest_rebase_and_moves_only_the_topic_branch(
+    tmp_path: Path,
+) -> None:
+    fx = _build(tmp_path, main_justfile=False)
+    old = fx.lock()["AE_BRANCH_SHA"]
+    rc, text, out = _check(fx, tmp_path)
+    assert rc == 0, text
+    assert "P3 (PR)" in fx.read("justfile"), "the renumbered justfile line is accepted"
+    assert "0003-ae-patch-PR" in fx.read("docs/features/uncited-patches.txt")
+    assert (out["go"], out["topic"], out["old"]) == ("true", TOPIC, old)
+    assert out["new_head"] == fx.git(fx.repo, "rev-parse", "HEAD")
+
+
+def test_the_push_job_accepts_a_pr_without_fork_commits(tmp_path: Path) -> None:
+    fx = _build(tmp_path, main_justfile=False)
+    fx.git(fx.repo, "checkout", "--quiet", "-B", "pr", "main~1")
+    fx.git(fx.repo / "upstream", "checkout", "--quiet", "--detach", fx.lock()["AE_BRANCH_SHA"])
+    fx.append("patches/README.md", "\nA note.\n")
+    fx.commit("Only a note.")
+    fx.git(fx.repo, "push", "--quiet", "--force", "origin", "pr")
+    rc, text, out = _check(fx, tmp_path)
+    assert rc == 0, text
+    assert (out["go"], out["topic"]) == ("true", "")
+
+
+@pytest.mark.parametrize(
+    ("tamper", "said"),
+    [
+        (_plant_workflow, "files a rebase never touches: `.github/workflows/evil.yml`"),
+        (_hide_a_deletion, "files a rebase never touches: `packages/x.py`"),
+        (_run_in_justfile, "more in the justfile than patch numbers"),
+        (_run_in_lock, "more in upstream.lock than its fork commit"),
+        (_add_to_the_fork, "is not main's series plus the PR's own change"),
+        (_keep_the_stale_pin, "is not main's series plus the PR's own change"),
+    ],
+)
+def test_the_push_job_refuses_a_result_that_is_more_than_the_rebase(
+    tmp_path: Path, tamper: Callable[[Fixture], None], said: str
+) -> None:
+    """The rebase job runs PR code and its dependencies. Until 2026-12-16 the push job only asked
+    that the result descend from the PR and main, so it would have pushed any of these."""
+    rc, text, out = _check(_build(tmp_path, main_justfile=False), tmp_path, tamper)
+    assert rc == 1 and out == {}, text
+    assert said in text
+    assert said in (tmp_path / "runner" / "out" / "reason.md").read_text(), "the comment says why"
+
+
+@pytest.mark.parametrize("ref", ["origin/main", "refs/remotes/origin/main"])
+def test_a_tag_in_the_bundle_cannot_stand_in_for_main(tmp_path: Path, ref: str) -> None:
+    """A fetch brings tags along, and git reads a tag named origin/main before the remote branch.
+    A planted main would make a planted file, or another fork address, look right."""
+
+    def plant(fx: Fixture) -> None:
+        fx.git(fx.repo, "checkout", "--quiet", "--detach", "origin/main")
+        _plant_workflow(fx)
+        fake = fx.git(fx.repo, "rev-parse", "HEAD")
+        fx.git(fx.repo, "checkout", "--quiet", "pr")
+        fx.git(fx.repo, "merge", "--quiet", "--no-edit", fake)
+        fx.tag = (f"refs/tags/{ref}", fake)
+
+    rc, text, out = _check(_build(tmp_path, main_justfile=False), tmp_path, plant)
+    assert rc == 1 and out == {}, text
+    assert "files a rebase never touches: `.github/workflows/evil.yml`" in text
+
+
+def test_the_push_job_refuses_a_lock_that_names_two_fork_commits(tmp_path: Path) -> None:
+    """Two lines in the PR's own lock would write a line of their own to GITHUB_OUTPUT."""
+    fx = _build(tmp_path, main_justfile=False)
+    fx.append("upstream.lock", f"AE_BRANCH_SHA={fx.lock()['AE_BRANCH_SHA']}\n")
+    fx.commit("Name the fork commit twice.")
+    fx.git(fx.repo, "push", "--quiet", "origin", "pr")
+    rc, text, out = _check(fx, tmp_path)
+    assert rc == 1 and out == {}, text
+    assert "is not one 40-character sha" in text
+
+
+def test_the_push_job_leaves_a_justfile_both_sides_edited_to_a_person(fx: Fixture) -> None:
+    rc, text, out = _check(fx, fx.repo.parent)
+    assert rc == 1 and out == {}, text
+    assert "or both sides edited the same lines" in text
 
 
 def test_workflow_is_documented() -> None:

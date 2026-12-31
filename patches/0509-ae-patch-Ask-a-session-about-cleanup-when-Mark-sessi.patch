@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:01:07 -0800
+Subject: [PATCH] [ae-patch] Ask a session about cleanup when Mark session done
+ is clicked
+
+---
+ web/src/components/AePrCards.test.tsx | 18 +++++++----
+ web/src/components/AePrCards.tsx      | 23 ++++++++------
+ web/src/lib/aeReviewOffer.ts          |  3 +-
+ web/src/lib/aeSessionDone.test.ts     | 46 +++++++++++++++++++++++++++
+ web/src/lib/aeSessionDone.ts          | 31 ++++++++++++++++++
+ web/src/shell/AeStatusMenu.tsx        |  2 +-
+ 6 files changed, 104 insertions(+), 19 deletions(-)
+ create mode 100644 web/src/lib/aeSessionDone.test.ts
+ create mode 100644 web/src/lib/aeSessionDone.ts
+
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index 4d0c5324940a3abb91a5291e5085f517334f4e78..69b28430c46d7806c63754cdf40b87c9cd0cdc1b 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -183,7 +183,7 @@ describe("AePrCards", () => {
+           session: { id: "s1", status: "working", offer_review: true },
+         });
+       }
+-      if (path === "/v1/sessions/s1") return json({ id: "s1" });
++      if (path === "/v1/ae/sessions/s1/done") return json({ status: "review", asked: true });
+       return json(card(8));
+     });
+     renderCards([{ url: url(8) }]);
+@@ -214,13 +214,17 @@ describe("AePrCards", () => {
+     });
+     const markDone = screen.getByRole("button", { name: "Mark session done" });
+     expect(markDone.getAttribute("title")).toBe(
+-      "Set this session's status to Review (done), which frees one of your slots",
++      "Set this session's status to Review (done), which frees one of your slots, and ask it whether to clean up its temporary files",
+     );
+     fireEvent.click(markDone);
+-    await screen.findByText("Session marked done. Its slot is free.");
+-    const patch = calls.find((call) => call.path === "/v1/sessions/s1")!;
+-    expect(patch.init?.method).toBe("PATCH");
+-    expect(JSON.parse(String(patch.init?.body))).toEqual({ labels: { "ae.status": "review" } });
++    await screen.findByText(
++      "Session marked done. Its slot is free. It will ask before cleaning up.",
++    );
++    const sent = calls.find((call) => call.path === "/v1/ae/sessions/s1/done")!;
++    expect(sent.init?.method).toBe("POST");
++    // The route takes no words from the page, and the page writes no label of its own.
++    expect(sent.init?.body).toBeUndefined();
++    expect(calls.some((call) => call.path === "/v1/sessions/s1")).toBe(false);
+   });
+ 
+   // 2026-09-25: a session with four pull requests offered review after the
+@@ -273,7 +277,7 @@ describe("AePrCards", () => {
+     expect(offer.className).toContain("border-border");
+     expect(offer.className).not.toContain("bg-primary");
+     const hint = document.getElementById(offer.getAttribute("aria-describedby")!);
+-    expect(hint?.textContent).toBe("frees a slot");
++    expect(hint?.textContent).toBe("frees a slot, asks to clean up");
+     expect(screen.queryByTestId("ae-pr-more-open")).toBeNull();
+   });
+ 
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 62b9480418d288612935c48bd007b51c862be013..d70aeb1988e2c07cc6866c3159efd728a055dba2 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -3,10 +3,11 @@
+ // review state, and a Merge button that asks once (method, then Confirm) and
+ // is disabled with the server's reason when CI is red or running, the branch
+ // conflicts, or protection blocks it. After a merge the card shows the result
+-// and offers "Mark session done" (sets `ae.status` to review, through
+-// upstream's labels PATCH, the same write the sidebar's Status submenu makes),
+-// only when no other tracked pull request of the session is still open (patch
+-// P20, 2026-09-25, lib/aeReviewOffer.ts).
++// and offers "Mark session done" only when no other tracked pull request of the
++// session is still open (patch P20, 2026-09-25, lib/aeReviewOffer.ts). Since
++// 2026-11-30 the click calls omnigent-ae's done route (lib/aeSessionDone.ts):
++// it sets `ae.status` to review and asks the session, in one fixed turn, to
++// check for running work and ask the owner before it cleans anything up.
+ //
+ // Which pull requests: upstream's per-session tracking
+ // (https://github.com/omnigent-ai/omnigent/pull/6935), the `prs` list the
+@@ -20,7 +21,8 @@
+ // 2026-09-26, from the owner's screenshots of a 1100 px card: the confirm step is one
+ // row (the method toggle, Confirm merge, Cancel) that wraps to two only when it
+ // does not fit, and the offer after a merge reads "Mark session done" with a
+-// "frees a slot" hint; "Set this session to review" did not say what it does.
++// "frees a slot" hint; "Set this session to review" did not say what it does
++// (the hint also names the cleanup question since 2026-11-30).
+ //
+ // 2026-09-27 (patch P26), the owner's second note that the cards waste space: at
+ // 1200 px every piece sat on its own full-width row. The chips, the outcome or
+@@ -109,9 +111,9 @@ import {
+ } from "@/lib/aePrReceipt";
+ import { cn } from "@/lib/utils";
+ import { aeMoreOpenText, useAeReviewOffer } from "@/lib/aeReviewOffer";
++import { aeSessionDoneText, markAeSessionDone } from "@/lib/aeSessionDone";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import type { AeTablerIconNode } from "@/lib/aeTablerIconData";
+-import { patchAeStatus } from "@/shell/AeStatusMenu";
+ 
+ // GitHub renders a single newline in a PR body as a line break; keep GFM too.
+ const AE_PR_BODY_REMARK_PLUGINS = [...Object.values(defaultRemarkPlugins), remarkBreaks];
+@@ -223,7 +225,8 @@ const ROW_PART = "flex min-w-0 flex-auto flex-wrap items-center gap-x-2 gap-y-1"
+ const METHOD_SHORT: Record<AeMergeMethod, string> = { squash: "Squash", merge: "Merge commit" };
+ 
+ /** What the offer after a merge does, for its tooltip and the hint beside it. */
+-const DONE_TITLE = "Set this session's status to Review (done), which frees one of your slots";
++const DONE_TITLE =
++  "Set this session's status to Review (done), which frees one of your slots, and ask it whether to clean up its temporary files";
+ 
+ /** The all-clear status: one line in place of three green chips. */
+ function ReadyLine({ card }: { card: AePrCard }) {
+@@ -269,7 +272,7 @@ function MergedNote({
+   const hintId = useId();
+   const offer = useAeReviewOffer(sessionId, result, tracked);
+   const review = useMutation({
+-    mutationFn: () => patchAeStatus(sessionId!, "review"),
++    mutationFn: () => markAeSessionDone(sessionId!),
+     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["conversations"] }),
+   });
+   const how = result.method === "squash" ? "squashed" : "merge commit";
+@@ -295,7 +298,7 @@ function MergedNote({
+         result.session?.offer_review &&
+         offer.kind === "offer" &&
+         (review.isSuccess ? (
+-          <span className="text-muted-foreground">Session marked done. Its slot is free.</span>
++          <span className="text-muted-foreground">{aeSessionDoneText(review.data)}</span>
+         ) : (
+           <>
+             {/* Optional, so an outline button, with the hint on screen for touch. */}
+@@ -312,7 +315,7 @@ function MergedNote({
+                 Mark session done
+               </Button>
+               <span id={hintId} className="text-sm text-muted-foreground">
+-                frees a slot
++                frees a slot, asks to clean up
+               </span>
+             </span>
+             {review.isError && (
+diff --git a/web/src/lib/aeReviewOffer.ts b/web/src/lib/aeReviewOffer.ts
+index dcfda01412cb07d563e5dc8a7c44895756bb79bc..fc11d5ef23cf616e40164db9c4e1ca0e1052e366 100644
+--- a/web/src/lib/aeReviewOffer.ts
++++ b/web/src/lib/aeReviewOffer.ts
+@@ -1,4 +1,5 @@
+-// Whether a PR card offers "Mark session done" (sets review) after a merge.
++// Whether a PR card offers "Mark session done" after a merge. The click sets
++// review and asks the session about cleanup (lib/aeSessionDone.ts, 2026-11-30).
+ // Review means the session is done and frees one of the owner's three slots, so the
+ // offer belongs after the merge of the session's last open tracked pull
+ // request, not after the first of several. On 2026-09-25 a session that had
+diff --git a/web/src/lib/aeSessionDone.test.ts b/web/src/lib/aeSessionDone.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cb94a84a89ead6ece145e8cbb93ff2a9a971703
+--- /dev/null
++++ b/web/src/lib/aeSessionDone.test.ts
+@@ -0,0 +1,46 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { aeSessionDoneText, markAeSessionDone } from "@/lib/aeSessionDone";
++import { authenticatedFetch } from "@/lib/identity";
++import type * as Identity from "@/lib/identity";
++
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<typeof Identity>()),
++  authenticatedFetch: vi.fn(),
++}));
++
++const answer = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++
++describe("markAeSessionDone", () => {
++  beforeEach(() => vi.mocked(authenticatedFetch).mockReset());
++
++  it("posts to the done route with no body and answers what the server said", async () => {
++    vi.mocked(authenticatedFetch).mockResolvedValue(answer({ status: "review", asked: true }));
++    await expect(markAeSessionDone("conv a")).resolves.toEqual({ status: "review", asked: true });
++    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/ae/sessions/conv%20a/done", {
++      method: "POST",
++    });
++  });
++
++  it("throws with the status line and the server's detail", async () => {
++    vi.mocked(authenticatedFetch).mockResolvedValue(answer({ detail: "no" }, 502));
++    await expect(markAeSessionDone("s1")).rejects.toThrow("502: no");
++  });
++});
++
++describe("aeSessionDoneText", () => {
++  it("says whether the cleanup question went", () => {
++    expect(aeSessionDoneText({ status: "review", asked: true })).toBe(
++      "Session marked done. Its slot is free. It will ask before cleaning up.",
++    );
++    expect(aeSessionDoneText({ status: "reference", asked: false, reason: "already-done" })).toBe(
++      "Session marked done. Its slot is free.",
++    );
++    expect(aeSessionDoneText({ status: "review", asked: false, reason: "503" })).toBe(
++      "Session marked done. Its slot is free. The cleanup question did not send.",
++    );
++  });
++});
+diff --git a/web/src/lib/aeSessionDone.ts b/web/src/lib/aeSessionDone.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb7a7720213cde25786d41b1e50954815c711c3d
+--- /dev/null
++++ b/web/src/lib/aeSessionDone.ts
+@@ -0,0 +1,31 @@
++// "Mark session done" after a merge: one call to omnigent-ae's
++// `POST /v1/ae/sessions/{id}/done`. The server sets `ae.status` to review and
++// posts one fixed turn asking the session to ask the owner before it cleans
++// anything up; this page sends no words. omnigent-ae, 2026-11-30.
++
++import { authenticatedFetch } from "@/lib/identity";
++import { describeFailure } from "@/shell/AeStatusMenu";
++
++export interface AeSessionDone {
++  status: "review" | "reference";
++  /** Whether the cleanup question reached the session. */
++  asked: boolean;
++  /** Why it was not asked: `already-done`, or what failed. */
++  reason?: string;
++}
++
++/** Mark the session done; throws with the server's answer. */
++export async function markAeSessionDone(sessionId: string): Promise<AeSessionDone> {
++  const res = await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/done`, {
++    method: "POST",
++  });
++  if (!res.ok) throw new Error(await describeFailure(res));
++  return (await res.json()) as AeSessionDone;
++}
++
++/** What the card says once the click went through. */
++export function aeSessionDoneText({ asked, reason }: AeSessionDone): string {
++  const done = "Session marked done. Its slot is free.";
++  if (asked) return `${done} It will ask before cleaning up.`;
++  return reason === "already-done" ? done : `${done} The cleanup question did not send.`;
++}
+diff --git a/web/src/shell/AeStatusMenu.tsx b/web/src/shell/AeStatusMenu.tsx
+index 71f6b0ca3960c5ebbffde048299186d2d207a0de..bd9d0aeee7d6d192d16ec70ef3aa5c0d14b7e8ba 100644
+--- a/web/src/shell/AeStatusMenu.tsx
++++ b/web/src/shell/AeStatusMenu.tsx
+@@ -73,7 +73,7 @@ type Row = Pick<Conversation, "id" | "labels">;
+ // ── the write ────────────────────────────────────────────────────────────
+ 
+ /** A failed response as one sentence: the status line plus the server's `detail`. */
+-async function describeFailure(res: Response): Promise<string> {
++export async function describeFailure(res: Response): Promise<string> {
+   let detail = "";
+   try {
+     const body = (await res.json()) as { detail?: unknown };

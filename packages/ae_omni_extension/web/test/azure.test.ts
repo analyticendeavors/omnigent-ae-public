@@ -254,6 +254,7 @@ describe("the tile", () => {
       spent: 0,
       currency: "USD",
       counted: true,
+      read: false,
       error: "rate limiting",
     };
     const tile = azureTile(view({ subscriptions: [sub] }), true, false, null);
@@ -300,7 +301,7 @@ describe("the card", () => {
     const note = "Azure spend is not configured: put azure-cost-client-secret in Key Vault.";
     const { context } = stubContext([ok({ configured: false, note })]);
     const node = await mount(context);
-    expect(node.querySelector(".empty")?.textContent).toBe(note);
+    expect(node.querySelector(".azure-list .empty")?.textContent).toBe(note);
     expect(getTile("azure")).toMatchObject({ value: "Off", health: "idle" });
   });
 
@@ -321,7 +322,7 @@ describe("the card", () => {
     };
     const { context, request } = stubContext([refused]);
     const node = await mount(context);
-    expect(node.querySelector(".empty")?.textContent).toBe("Azure spend is for admins.");
+    expect(node.querySelector(".azure-list .empty")?.textContent).toBe("Azure spend is for admins.");
     expect(notices(node)).toEqual([]);
     expect(getTile("azure")).toMatchObject({ health: "idle" });
     await vi.advanceTimersByTimeAsync(POLL_MS * 2);
@@ -514,7 +515,7 @@ describe("the card", () => {
     window.dispatchEvent(new Event("focus"));
     await flush();
     expect(node.querySelector(".azure-big")).toBeNull();
-    expect(node.querySelector(".empty")?.textContent).toBe(note);
+    expect(node.querySelector(".azure-list .empty")?.textContent).toBe(note);
     expect(getTile("azure")).toMatchObject({ value: "Off" });
   });
 
@@ -572,7 +573,7 @@ describe("the card", () => {
   it("has no link while the card is not set up", async () => {
     const { context } = stubContext([ok({ configured: false, note: "off" })]);
     const node = await mount(context);
-    expect(node.querySelector(".azure-open")).toBeNull();
+    expect(node.querySelector<HTMLElement>(".azure-open")?.hidden).toBe(true);
   });
 
   it("stops reading once deactivated", async () => {

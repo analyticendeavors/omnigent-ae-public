@@ -12,13 +12,19 @@
 //
 // The card reads on activate and on focus (deduped, with a generation counter like git.ts)
 // and after every action. Every string reaches the page through textContent.
+//
+// Comments tile (2026-12-09): the fourth tile counts the YouTube comments waiting for a reply
+// (`GET /v1/ae/social/comments`, read beside the card) and opens the full view's Comments tab.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import {
   AeRequestError,
   describeError,
   fetchSocial,
+  fetchSocialComments,
   fetchSocialSlot,
+  sendSocialDbx,
+  type SocialComments,
   type SocialSlot,
   type SocialView,
 } from "./api";
@@ -46,12 +52,16 @@ import {
   warnings,
 } from "./socialWords";
 import { copyDraft, openNeedsEditor, openPost, postPosted } from "./socialActions";
+import { dbxButton, dbxChip, dbxWanted } from "./socialDbx";
 import { loadedDraft, rememberDraft, resetDrafts } from "./socialDrafts";
 import { probeShare, usesShareSheet } from "./socialShare";
 import { loadVisual } from "./socialVisual";
-import { activeBanner, bannerNode, noteReturn, onBannerChange } from "./socialPosted";
-import { closeSocialView, openSocialView, pushSocialView, socialViewOpen } from "./socialView";
-import { type Health, registerRefresh, setTile, staleTile, type Tile } from "./tiles";
+import { activeBanner, bannerKeeper, noteReturn, onBannerChange } from "./socialPosted";
+import { commentsTileText } from "./socialComments";
+import { deletedSoFar, withoutDeleted } from "./social/gone";
+import { setSummarySocial } from "./socialSummary";
+import { closeSocialView, openSocialView, pushSocialComments, pushSocialView, socialViewOpen } from "./socialView";
+import { type Health, registerRefresh, serverOld, setTile, staleTile, type Tile } from "./tiles";
 
 export { loadedDraft, resetDrafts } from "./socialDrafts";
 export {
@@ -99,7 +109,16 @@ export function socialTile(view: SocialView | null, error: unknown, now = Date.n
           : behind
             ? "Behind this week"
             : `On pace, streak ${view.score.streak} wk`;
-  return {
+  // What the row on the Services tab adds, so an old or failed YouTube read never passes as "On track" (2026-12-23).
+  // read_at is the last try, so it dates the data only where that try worked; without one the channel was never read.
+  const gaps = Object.entries(view.gaps);
+  // A server with one channel holds an empty reading for the other for good: that one is not missing.
+  const readAny = gaps.some(([channel]) => view.uploads_meta[channel]?.read_at);
+  const never = (channel: string): boolean => !view.uploads_meta[channel]?.read_at && (!readAny || channel in view.channel_ids);
+  const unread = gaps.filter(([channel, gap]) => gap.read_failed || never(channel)).length;
+  const oldReads = gaps.flatMap(([channel, gap]) => (gap.stale && !gap.read_failed ? (view.uploads_meta[channel]?.read_at ?? []) : []));
+  const oldest = oldReads.length ? oldReads.reduce((a, b) => (Date.parse(a) <= Date.parse(b) ? a : b)) : null;
+  const tile: Tile = {
     id: "social",
     value: pill.text,
     summary: pill.text,
@@ -108,7 +127,9 @@ export function socialTile(view: SocialView | null, error: unknown, now = Date.n
       ? `First week · ${view.score.week_posted} of ${view.score.week_target} this week`
       : `Streak ${view.score.streak} wk · ${view.score.week_posted} of ${view.score.week_target} this week`,
     health,
+    ...(unread ? { also: unread === gaps.length ? "YouTube not read" : "part of it not read" } : {}),
   };
+  return serverOld(tile, oldest !== null, oldest);
 }
 
 // ── drawing ─────────────────────────────────────────────────────────────────
@@ -122,12 +143,16 @@ interface Parts {
   warns: HTMLElement;
   next: HTMLElement;
   footer: HTMLElement;
+  /** "Did you post it?", kept across redraws: the one on this card, and the one the Social tab shows on its list. */
+  asks: { card: ReturnType<typeof bannerKeeper>; tab: ReturnType<typeof bannerKeeper> };
 }
 
 interface State {
   view: SocialView | null;
   error: unknown;
   at: number;
+  comments: SocialComments | null;
+  commentsError: unknown;
 }
 
 function scoreBox(label: string, value: string, note: string, good: boolean, extra?: SVGElement): HTMLElement {
@@ -140,7 +165,26 @@ function scoreBox(label: string, value: string, note: string, good: boolean, ext
   );
 }
 
-function drawScores(parts: Parts, view: SocialView): void {
+/** The Comments tile: a button that opens the full view on the Comments tab. */
+function commentsTile(state: State, open: (opener: HTMLElement) => void): HTMLElement {
+  const text = commentsTileText(state.comments, state.commentsError);
+  const tile = el(
+    "button",
+    {
+      type: "button",
+      class: `social-stat social-stat-comments${text.hot ? " is-hot" : ""}`,
+      title: "Open the YouTube comments waiting for a reply",
+      "aria-label": `Comments: ${text.value} ${text.note}. Open the Comments tab`,
+    },
+    el("span", { class: "social-stat-l" }, "Comments"),
+    el("span", { class: "social-stat-n" }, text.value),
+    el("span", { class: "social-stat-note" }, text.note),
+  );
+  tile.addEventListener("click", () => open(tile));
+  return tile;
+}
+
+function drawScores(parts: Parts, view: SocialView, comments: HTMLElement): void {
   const s = view.score;
   replaceChildren(parts.scores, [
     scoreBox(
@@ -162,6 +206,7 @@ function drawScores(parts: Parts, view: SocialView): void {
       s.first_week || s.week_posted >= s.week_target,
       flameIcon(),
     ),
+    comments,
   ]);
 }
 
@@ -182,7 +227,9 @@ function rowFor(slot: SocialSlot, view: SocialView, now: number, first: boolean,
     slot.channel && slot.kind !== "tool" && slot.kind !== "expert"
       ? el("span", { class: "social-chip" }, CHANNEL_NAMES[slot.channel] ?? slot.channel)
       : "",
+    slot.collab ? el("span", { class: "social-chip cx-chip" }, `Collab: ${slot.collab.page}`) : "",
     slot.skippable ? el("span", { class: "social-chip" }, "optional") : "",
+    dbxChip(slot.dbx) ?? "",
   );
   const row = el(
     "div",
@@ -190,7 +237,11 @@ function rowFor(slot: SocialSlot, view: SocialView, now: number, first: boolean,
     el("span", { class: "social-platform" }, platformIcon(slot)),
     el("div", { class: "social-row-text" }, el("span", { class: "social-title" }, slotTitle(slot)), meta),
   );
-  if (first) row.appendChild(actions(slot, view, run));
+  // DBX Tracker (2026-12-05): the first row carries it among its actions; any other row gets a
+  // .social-actions holding only this button.
+  const dbx = dbxWanted(slot.dbx) ? dbxButton(() => run.go(() => sendSocialDbx(run.context, slot.id).then(() => undefined), "refresh")) : null;
+  if (first) row.appendChild(actions(slot, view, run, dbx));
+  else if (dbx) row.appendChild(el("div", { class: "social-actions" }, dbx));
   return row;
 }
 
@@ -217,7 +268,7 @@ function preload(context: ExtensionContext, slot: SocialSlot): void {
   );
 }
 
-function actions(slot: SocialSlot, view: SocialView, run: Runner): HTMLElement {
+function actions(slot: SocialSlot, view: SocialView, run: Runner, dbx: HTMLButtonElement | null): HTMLElement {
   const { context } = run;
   const noDraft = !slot.has_draft;
   const copy = button("Copy", {
@@ -270,7 +321,7 @@ function actions(slot: SocialSlot, view: SocialView, run: Runner): HTMLElement {
     },
   });
   posted.prepend(checkIcon());
-  return el("div", { class: "social-actions" }, copy, openButton, posted);
+  return el("div", { class: "social-actions" }, copy, openButton, posted, dbx ?? "");
 }
 
 /** The line under the header that an action leaves behind; cleared by the next action. */
@@ -279,7 +330,7 @@ function setNote(text: string, tone: "error" | "info"): void {
   note = { text, tone };
 }
 
-function draw(parts: Parts, state: State, context: ExtensionContext, refresh: () => Promise<void>): void {
+function draw(parts: Parts, state: State, context: ExtensionContext, refresh: (fresh?: boolean) => Promise<void>): void {
   const now = Date.now();
   const view = state.view;
   const redraw = () => draw(parts, state, context, refresh);
@@ -305,12 +356,12 @@ function draw(parts: Parts, state: State, context: ExtensionContext, refresh: ()
   // "Did you post it?" shows here while the full view is closed (it shows there when open).
   const asked = socialViewOpen() ? null : activeBanner(view);
   const askedSlot = asked ? view?.slots.find((s) => s.id === asked.slotId) : undefined;
+  const ask = asked ? { context, slotId: asked.slotId, platform: asked.platform, at: asked.at, title: askedSlot ? slotTitle(askedSlot) : "", refresh } : null;
+  if (!ask) parts.asks.tab(null);
   replaceChildren(parts.status, [
     said ? notice(`The Social card could not be read (${said}).`, "error") : null,
     note ? notice(note.text, note.tone) : null,
-    asked
-      ? bannerNode({ context, slotId: asked.slotId, platform: asked.platform, title: askedSlot ? slotTitle(askedSlot) : "", refresh })
-      : null,
+    parts.asks.card(ask),
   ]);
   if (!view) {
     parts.pill.textContent = "";
@@ -319,6 +370,7 @@ function draw(parts: Parts, state: State, context: ExtensionContext, refresh: ()
     for (const part of [parts.scores, parts.warns, parts.next, parts.footer]) replaceChildren(part, []);
     if (!state.error) replaceChildren(parts.next, [el("p", { class: "meta" }, "Reading...")]);
     setTile(socialTile(null, state.error), state.at || undefined);
+    setSummarySocial({ view: null, error: state.error, comments: state.comments, commentsError: state.commentsError, openComments: null });
     return;
   }
   const pill = headerPill(view, now);
@@ -328,7 +380,11 @@ function draw(parts: Parts, state: State, context: ExtensionContext, refresh: ()
     pill.tone === "err" ? alertTriangleIcon() : pill.tone === "ok" ? circleCheckIcon() : null,
     pill.text,
   ]);
-  drawScores(parts, view);
+  drawScores(
+    parts,
+    view,
+    commentsTile(state, (opener) => openSocialView(context, view, opener, refresh, undefined, "comments")),
+  );
   replaceChildren(
     parts.warns,
     warnings(view, now).map((warning) =>
@@ -359,7 +415,20 @@ function draw(parts: Parts, state: State, context: ExtensionContext, refresh: ()
   ]);
   setTile(state.error ? staleTile(socialTile(view, null, now), state.error) : socialTile(view, null, now), state.at);
   parts.popout.disabled = false;
+  pushSocialComments(state.comments, state.commentsError);
   pushSocialView(view, state.error);
+  // The Social tab's summary line (socialSummary.ts) reads the same answer; its Comments chip opens the same tab.
+  setSummarySocial({
+    view,
+    error: state.error,
+    comments: state.comments,
+    commentsError: state.commentsError,
+    openComments: (opener) => openSocialView(context, view, opener, refresh, undefined, "comments"),
+    mountStage: (stage) => openSocialView(context, view, null, refresh, undefined, undefined, stage),
+    // The card is not shown on the Social tab, so its note and its follow-up banner go to the tab.
+    note,
+    banner: ask ? () => parts.asks.tab(ask) : null,
+  });
 }
 
 /** The card's body; activateSocial fills it. The pill goes in the card header (see pillNode). */
@@ -425,21 +494,33 @@ export function activateSocial(context: ExtensionContext, root: HTMLElement): vo
     warns: find(".social-warns"),
     next: find(".social-next"),
     footer: find(".social-footer"),
+    asks: { card: bannerKeeper(), tab: bannerKeeper() },
   };
   const mine = ++generation;
   const live = () => generation === mine;
   stopListening();
   note = null;
   resetDrafts();
-  const state: State = { view: null, error: null, at: 0 };
-  let reading: Promise<void> | null = null;
-  const refresh = (): Promise<void> => {
-    if (reading) return reading;
-    reading = fetchSocial(context)
+  const state: State = { view: null, error: null, at: 0, comments: null, commentsError: null };
+  const refresh = oneRead(() => {
+    // The comments are read beside the card; their failure never hides the card.
+    const comments = fetchSocialComments(context)
+      .then((answer) => {
+        if (!live()) return;
+        // A server from before the inbox answers some other shape; never draw from it.
+        if (!Array.isArray(answer?.items)) throw new Error("the comments answer had no items");
+        state.comments = answer;
+        state.commentsError = null;
+      })
+      .catch((error: unknown) => {
+        if (live()) state.commentsError = error ?? new Error("Request failed");
+      });
+    const before = deletedSoFar();
+    return fetchSocial(context)
       .then(
         (answer) => {
           if (!live()) return;
-          state.view = answer;
+          state.view = withoutDeleted(answer, before);
           state.at = Date.now();
           state.error = null;
         },
@@ -447,14 +528,11 @@ export function activateSocial(context: ExtensionContext, root: HTMLElement): vo
           if (live()) state.error = error ?? new Error("Request failed");
         },
       )
+      .then(() => comments)
       .then(() => {
         if (live()) draw(parts, state, context, refresh);
-      })
-      .finally(() => {
-        reading = null;
       });
-    return reading;
-  };
+  });
   popout.onclick = () => {
     if (state.view) openSocialView(context, state.view, popout, refresh);
   };
@@ -475,8 +553,24 @@ export function activateSocial(context: ExtensionContext, root: HTMLElement): vo
   document.addEventListener("visibilitychange", onFocus);
 }
 
+/** One read at a time: a caller joins the read in flight. With *fresh* it waits that read out
+ *  and then reads again, since a read that began before a change (Send, Skip, Cancel send, New
+ *  suggestion) may not include it (review round 1, 2026-12-09). */
+export function oneRead(read: () => Promise<void>): (fresh?: boolean) => Promise<void> {
+  let reading: Promise<void> | null = null;
+  const run = (fresh = false): Promise<void> => {
+    if (reading) return fresh ? reading.then(() => run()) : reading;
+    reading = read().finally(() => {
+      reading = null;
+    });
+    return reading;
+  };
+  return run;
+}
+
 export function deactivateSocial(): void {
   generation++;
-  closeSocialView();
+  closeSocialView(); // first, so the Social tab draws its notice where the open post was
+  setSummarySocial({ view: null, error: null, comments: null, commentsError: null, openComments: null });
   stopListening();
 }

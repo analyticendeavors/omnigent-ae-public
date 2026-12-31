@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:11:23 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0786: approve the head
+ shown, and a sent fix leaves every place.
+
+Approve sends the head the look card showed, so a card the server moved since approves nothing unseen. The click's own Sent chip ends when the list shows another send or after the 30 second hold. The dock's track no longer names a sent fix as the owner's wait, and a Timeline with no plan lists the sent fix too.
+---
+ web/src/components/AeActionDock.tsx           |  4 +-
+ .../aeProgress/AeFixConflicts.test.tsx        | 54 ++++++++++++++++++-
+ .../components/aeProgress/AeFixConflicts.tsx  | 18 +++++--
+ .../aeProgress/AeLookApprove.test.tsx         | 14 ++++-
+ .../components/aeProgress/AeLookApprove.tsx   |  2 +-
+ .../components/aeProgress/AeProgressSheet.tsx | 14 ++++-
+ .../aeProgress/AeProgressTrack.test.tsx       | 35 ++++++++++++
+ web/src/lib/aeLookApprove.ts                  |  7 +--
+ 8 files changed, 133 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 51ba852ed180647d2534de86900256964b63a314..342ae0c55f45ed5cac4c594774d492dbda87d6a1 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -954,9 +954,9 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     popups.length,
+   );
+   // The first thing on the owner, named on the track when no finish can be told. A merge with
+-  // the owner's yes in is not on them: it merges on its own.
++  // the owner's yes in is not on them: it merges on its own. Nor is a conflict whose fix is sent.
+   const firstOwn = aeWaitingOrder(waiting ?? []).find(
+-    (i) => !i.merging && aeWaitingIsOwn(i, sessionId, family),
++    (i) => !i.merging && !i.fixing && aeWaitingIsOwn(i, sessionId, family),
+   );
+   // The owner's acts the server holds for this chat and its helpers until they are free.
+   const ownQueued = useMemo(
+diff --git a/web/src/components/aeProgress/AeFixConflicts.test.tsx b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+index 0d8ba5df6a20c26a5c319a9495c8ebaac4cc3f05..617c68f948ab89435bf2ce7dd0b52ae8642e9894 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.test.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+@@ -15,7 +15,7 @@ vi.mock("@/lib/routing", () => ({
+ 
+ import { AeFixConflicts } from "./AeFixConflicts";
+ import { AeFixingRow } from "./AeFixingRow";
+-import { aeResetFixMarks } from "@/lib/aeConflictFix";
++import { AE_FIX_HOLD_MS, aeResetFixMarks } from "@/lib/aeConflictFix";
+ import {
+   AE_WAITING_QUERY_KEY,
+   aeResetWaitingTag,
+@@ -179,6 +179,58 @@ describe("Fix conflicts on every surface at once", () => {
+   });
+ });
+ 
++describe("the click's own echo", () => {
++  /** The fix route answers with a send at `sentAt` seconds. */
++  function sends(sentAt: number) {
++    fetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
++      if (path === "/v1/ae/prs/fix-conflicts") {
++        return {
++          ok: true,
++          status: 200,
++          json: async () => ({
++            ok: true,
++            message: "Fix conflicts: merge main in.",
++            session_id: "conv_b",
++            session_title: "Builder",
++            sent_at: sentAt,
++          }),
++        };
++      }
++      if (init?.method === "POST") {
++        return { ok: true, status: 200, json: async () => ({ queue_id: "qa_1" }) };
++      }
++      return { ok: false, status: 404, json: async () => ({}) };
++    });
++  }
++  const props = { sessionId: "s1", prUrl: URL, nowMs: NOW };
++
++  async function press(view: ReturnType<typeof render>) {
++    fireEvent.click(screen.getByTestId("ae-fix-conflicts"));
++    await act(async () => {});
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent(/^Sent to Builder/);
++    return view;
++  }
++
++  it("ends after the hold when the list never lists the fix as the chat's", async () => {
++    vi.useFakeTimers({ shouldAdvanceTime: true });
++    vi.setSystemTime(NOW);
++    sends(NOW / 1000);
++    await press(render(withClient(<AeFixConflicts {...props} />)));
++    act(() => {
++      vi.advanceTimersByTime(AE_FIX_HOLD_MS);
++    });
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent("Fix conflicts");
++    expect(screen.getByTestId("ae-fix-conflicts")).toBeEnabled();
++  });
++
++  it("ends at once when the list shows another send", async () => {
++    sends(NOW / 1000);
++    const view = await press(render(withClient(<AeFixConflicts {...props} />)));
++    view.rerender(withClient(<AeFixConflicts {...props} sentAt={NOW / 1000 + 600} />));
++    expect(screen.getByTestId("ae-fix-conflicts")).not.toHaveTextContent(/^Sent/);
++  });
++});
++
+ describe("Fix conflicts in the dock's row", () => {
+   it("small keeps the button 24 px on a phone: no 44 px minimum, no auto height", () => {
+     render(withClient(<AeFixConflicts sessionId="s1" prUrl={URL} nowMs={0} small />));
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+index 0bf4819be244ab46b96f2feebe9b1a724ea67700..b69277ffab494c3bf2a9275ec9f6319f54a2cff7 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -7,7 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
+ import { useEffect, useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+-import { aeMarkFixing } from "@/lib/aeConflictFix";
++import { AE_FIX_HOLD_MS, aeMarkFixing } from "@/lib/aeConflictFix";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeFixConflicts } from "@/lib/aeWaitingInbox";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+@@ -47,12 +47,22 @@ export function AeFixConflicts({
+   const [busy, setBusy] = useState(false);
+   // The instant echo of a click, until the shared list says the fix is the chat's.
+   const [sentHere, setSentHere] = useState<Sent | null>(null);
++  // It also ends when the list shows another send (a new head's) or after the hold, so a fix
++  // that never became the chat's cannot leave a dead chip.
++  const other = sentHere !== null && sentAt != null && Math.abs(sentAt - sentHere.at) > 1;
+   useEffect(() => {
+-    if (fixing) setSentHere(null);
+-  }, [fixing]);
++    if (fixing || other) setSentHere(null);
++  }, [fixing, other]);
++  useEffect(() => {
++    if (sentHere === null) return;
++    const timer = setTimeout(() => setSentHere(null), AE_FIX_HOLD_MS);
++    return () => clearTimeout(timer);
++  }, [sentHere]);
+   const sent: Sent | null = fixing
+     ? { at: sentAt ?? 0, to: sentTo ?? sessionId, title: sentToTitle ?? null }
+-    : sentHere;
++    : other
++      ? null
++      : sentHere;
+   const fix = async () => {
+     setBusy(true);
+     try {
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+index 93d01457686700499e1bf5ddabd8d139eaac4229..815c51730159eab2707c67fa67236864ce081cb3 100644
+--- a/web/src/components/aeProgress/AeLookApprove.test.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -147,7 +147,7 @@ describe("AeLookApprove", () => {
+     expect(pr.getAttribute("href")).toBe("https://github.com/acme/widgets/pull/42");
+   });
+ 
+-  it("approves with a cookie POST and an empty body", async () => {
++  it("approves with a cookie POST naming the head the card shows", async () => {
+     renderApprove();
+     fireEvent.click(screen.getByTestId("ae-q-look-approve"));
+     await waitFor(() =>
+@@ -156,7 +156,7 @@ describe("AeLookApprove", () => {
+     const [url, init] = mocks.fetch.mock.calls[0] as [string, RequestInit];
+     expect(url).toBe("/v1/ae/cards/card1/approve-look");
+     expect(init.method).toBe("POST");
+-    expect(init.body).toBe("{}");
++    expect(JSON.parse(init.body as string)).toEqual({ sha: SHA });
+     expect(init.credentials).toBe("same-origin");
+     expect(new Headers(init.headers).has("Authorization")).toBe(false);
+   });
+@@ -479,6 +479,16 @@ describe("AeLookApprove: the card follows the live head", () => {
+     expect(JSON.parse(init.body as string).sha).toBe(LIVE);
+   });
+ 
++  it("approves only the head it names: Approve only sends the live head", async () => {
++    routes();
++    renderApprove("sess1", false, { liveHead: LIVE });
++    fireEvent.click(await screen.findByTestId("ae-q-look-approve"));
++    const approve = "/v1/ae/cards/card1/approve-look";
++    await waitFor(() => expect(calls(approve, "POST")).toHaveLength(1));
++    const [, init] = calls(approve, "POST")[0] as [string, RequestInit];
++    expect(JSON.parse(init.body as string)).toEqual({ sha: LIVE });
++  });
++
+   it("names the move from the filed head once the card itself moved", () => {
+     routes();
+     renderApprove(null, false, { sha: LIVE, filedSha: SHA, liveHead: LIVE });
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+index 0df33d359ae825a34311ad86dd72787fa235c326..336b2a286de64bf7b0de75100092370ba9889680 100644
+--- a/web/src/components/aeProgress/AeLookApprove.tsx
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -128,7 +128,7 @@ export function AeLookApprove({
+   const approve = () => {
+     if (done || answered) return;
+     run(async () => {
+-      await approveAeLook(cardId);
++      await approveAeLook(cardId, binding.sha);
+       setDone(true);
+     });
+   };
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 7fb2b1d73632422cdbd835f17fb997695a1a205f..f98c8d0d41bee68d8e4df3c7cb0f7b13dfe1ba86 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -751,6 +751,7 @@ export function AeProgressSheet({
+     <AeWaitingInbox items={others} sessionId={sessionId} nowMs={nowMs} byChat={isMaster} />
+   );
+   const folded = list && view !== null && !unfolded;
++  const fixing = aeFixingRows(waiting, sessionId, family, isMaster);
+   const timeline = view && (
+     <>
+       {view.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+@@ -764,12 +765,21 @@ export function AeProgressSheet({
+             nowMs={nowMs}
+             sessionId={sessionId ?? null}
+             merging={aeMergingRows(waiting, sessionId)}
+-            fixing={aeFixingRows(waiting, sessionId, family, isMaster)}
++            fixing={fixing}
+           />
+           {inboxBox}
+         </>
+       ) : (
+-        <OldHeader view={view} nowMs={nowMs} />
++        <>
++          <OldHeader view={view} nowMs={nowMs} />
++          {fixing.length > 0 && (
++            <section aria-label="Fixes sent" className="mt-2.5 px-1.5 py-1">
++              {fixing.map((item) => (
++                <AeFixingRow key={item.id} item={item} nowMs={nowMs} />
++              ))}
++            </section>
++          )}
++        </>
+       )}
+       {!view.plan && inboxBox}
+       <Asks view={view} nowMs={nowMs} />
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 6eda43d113c18433f879615a61e84f613812cde3..c9c5b06313341206ab963bac9eee6ccf7dc6de5b 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -1223,6 +1223,41 @@ describe("a merge wait with the owner's yes at its head", () => {
+     await waitFor(async () => expect(await track()).toHaveTextContent("after your merge"));
+   });
+ 
++  /** A conflict on this chat's pull request, its fix sent to the chat when `fixing`. */
++  const conflict = (fixing: boolean) =>
++    ({
++      id: "conflict:example/policies#625",
++      kind: "conflict",
++      text: "PR #625 (example/policies) conflicts with main: Tidy the policies",
++      choices: [],
++      pictures: [],
++      session_id: SID,
++      session_title: "Policy cleanup",
++      asked_at: AE_PROGRESS_MERGING_NOW_MS / 1000 - 600,
++      url: "https://github.com/example/policies/pull/625",
++      can_fix: true,
++      fix_sent_at: fixing ? AE_PROGRESS_MERGING_NOW_MS / 1000 - 60 : null,
++      ...(fixing ? { fixing: true, fix_sent_to: SID, fix_chat_busy: true } : {}),
++    }) as AeWaitingItem;
++
++  it("never names a conflict whose fix is sent as what the track waits on", async () => {
++    const held = { ...AE_PROGRESS_MERGING_SAMPLE, finish_basis: "lower_bound", behind_you: 1 };
++    setup(held, null, [conflict(true)]);
++    await waitFor(async () => expect(await track()).toHaveTextContent("3 left"));
++    expect(await track()).not.toHaveTextContent("after your");
++    cleanup();
++    setup(held, null, [conflict(false)]);
++    await waitFor(async () => expect(await track()).toHaveTextContent("after your merge"));
++  });
++
++  it("lists a sent fix in a timeline with no plan", async () => {
++    setup(AE_PROGRESS_SAMPLE, null, [conflict(true)]);
++    const sheet = await openSheet();
++    expect(within(sheet).getByTestId("ae-fixing-row")).toHaveTextContent(
++      /^PR #625 conflict: fix sent .+, working$/,
++    );
++  });
++
+   it("a yes a new push voided counts on the owner as before", async () => {
+     setup(AE_PROGRESS_MERGE_ON_YOU_SAMPLE, null, [
+       aeMergingItemSample(SID, false) as AeWaitingItem,
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+index e13fe0f076cfa7b8cee649500c7ce8fe1f2bd8a9..ea0ba744017f6a03fc675b05e8ffbbaac6bcdd75 100644
+--- a/web/src/lib/aeLookApprove.ts
++++ b/web/src/lib/aeLookApprove.ts
+@@ -31,15 +31,16 @@ export const aeLookRef = (b: AeLookBinding) => `${b.repo}#${b.number}`;
+ /** The head as GitHub shows it short. */
+ export const aeLookShortSha = (b: AeLookBinding) => b.sha.slice(0, 7);
+ 
+-/** `POST /v1/ae/cards/{id}/approve-look` with the browser's cookie. Throws the server's sentence. */
+-export async function approveAeLook(cardId: string): Promise<void> {
++/** `POST /v1/ae/cards/{id}/approve-look` with the browser's cookie and the head the card showed,
++ *  so a card the server moved since approves nothing unseen. Throws the server's sentence. */
++export async function approveAeLook(cardId: string, sha: string): Promise<void> {
+   let res: Response;
+   try {
+     res = await authenticatedFetch(`/v1/ae/cards/${encodeURIComponent(cardId)}/approve-look`, {
+       method: "POST",
+       credentials: "same-origin",
+       headers: { "Content-Type": "application/json" },
+-      body: "{}",
++      body: JSON.stringify({ sha }),
+     });
+   } catch {
+     throw new Error("Could not reach the server, so nothing was approved. Try again.");

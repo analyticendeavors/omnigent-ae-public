@@ -155,6 +155,52 @@ def _subscriptions(raw: str) -> str:
     return ",".join(out)
 
 
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+
+
+def _issue_people(raw: str) -> str:
+    """``github-login=Name=omnigent-login`` entries (2026-12-09, GitHub issues in Needs you)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in _items(raw):
+        parts = [p.strip() for p in item.split("=")]
+        if len(parts) != 3 or not all(parts):
+            raise InvalidValue(f"{_shown(item)!r} is not github-login=Name=omnigent-login")
+        login, name, omni = parts
+        if not _LOGIN.match(login):
+            raise InvalidValue(f"{_shown(login)!r} is not a GitHub login")
+        # One person per GitHub login: a second entry could claim someone else's account.
+        if login.lower() in seen:
+            raise InvalidValue(f"{_shown(login)!r} is listed twice; give each GitHub login once")
+        seen.add(login.lower())
+        for part in (name, omni):
+            if len(part) > 100 or re.search(r"[\x00-\x1f\x7f,=]", part):
+                raise InvalidValue(f"{_shown(part)!r} must be 1 to 100 plain characters")
+        out.append(f"{login}={name}={omni}")
+    return ",".join(out)
+
+
+_SHORTS_KEY = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _shorts_keys(raw: str) -> str:
+    """Host keys or channel codes for the Shorts review issues (2026-12-09): lower-case letters,
+    digits and hyphens, as the review issue writes them."""
+    out = [item.lower() for item in _items(raw)]
+    for item in out:
+        if not _SHORTS_KEY.match(item):
+            raise InvalidValue(f"{_shown(item)!r} must be lower-case letters, digits and hyphens")
+    return ",".join(dict.fromkeys(out))
+
+
+def _shorts_max(raw: str) -> str:
+    """Most approved clips per Shorts publish run, the watcher's ``MAX_APPROVED`` (2026-12-09)."""
+    item = raw.strip()
+    if not item.isdigit() or not 0 < int(item) <= 100:
+        raise InvalidValue(f"{_shown(item)!r} must be a whole number from 1 to 100")
+    return str(int(item))
+
+
 def _decimal(raw: str, *, low: float, high: float, inclusive_high: bool, label: str) -> str:
     if not re.match(r"^\d{1,9}(?:\.\d{1,4})?$", raw):
         raise InvalidValue(f"must be a plain number such as 100 or 0.18, {label}")
@@ -217,6 +263,10 @@ _RULES = {
     "AE_GIT_REPOS": _repo_list,
     "AE_GIT_VIEW_ONLY": _repo_list,
     "AE_GIT_KEEP_BRANCHES": _keep_branches,
+    "AE_GIT_ISSUE_PEOPLE": _issue_people,
+    "AE_SHORTS_HOSTS": _shorts_keys,
+    "AE_SHORTS_CHANNELS": _shorts_keys,
+    "AE_SHORTS_MAX_APPROVED": _shorts_max,
     "AE_DATABRICKS_CREDIT_USD": _usd,
     "AE_DATABRICKS_CREDIT_CADENCE": _cadence,
     "AE_DATABRICKS_CREDIT_START": _day,

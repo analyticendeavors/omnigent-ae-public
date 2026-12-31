@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:20:52 -0800
+Subject: [PATCH] [ae-patch] Show a handoff chat under the chat that opened it
+ in the sidebar, as display only
+
+A standalone chat the server marks with ae.opened_by is drawn under that chat while it is listed, has the same owner and is not archived. It stays its own lead: slots, helpers, archive, pin and spend ignore the link.
+---
+ web/src/components/AeSessionHoverStatus.tsx | 11 +--
+ web/src/lib/aeFamily.test.ts                | 54 +++++++++++++++
+ web/src/lib/aeFamily.ts                     | 77 ++++++++++++++++++---
+ web/src/lib/aeFamilyRead.ts                 |  7 +-
+ web/src/lib/aeFamilyTree.test.ts            | 11 +++
+ web/src/lib/aeFamilyTree.ts                 | 13 +++-
+ web/src/lib/aeFamilyView.ts                 |  4 +-
+ web/src/shell/AeFamilyArchive.tsx           |  4 +-
+ web/src/shell/AeFamilyTree.tsx              | 18 ++++-
+ 9 files changed, 177 insertions(+), 22 deletions(-)
+
+diff --git a/web/src/components/AeSessionHoverStatus.tsx b/web/src/components/AeSessionHoverStatus.tsx
+index 013550ac7eac633ef276dec965e34aee99703abc..60b0de6ef9d6bb85b84e6cec0a685e73ef96cab4 100644
+--- a/web/src/components/AeSessionHoverStatus.tsx
++++ b/web/src/components/AeSessionHoverStatus.tsx
+@@ -11,7 +11,7 @@ import { useAeRoles } from "@/hooks/useAeRoles";
+ import { aeAgentRole, aeFormatCost, aeFormatTokens, aeRoleName } from "@/lib/aeAgentRole";
+ import { AE_MODEL_FAMILY_BG, aeModelFamily, useAeSessionUsages } from "@/lib/aeAgentUsage";
+ import type { Conversation } from "@/hooks/useConversations";
+-import { aeFamilyParent, aeOrchParent } from "@/lib/aeFamily";
++import { aeCascadeMembers, aeFamilyParent, aeOrchParent } from "@/lib/aeFamily";
+ import { AE_FAMILY_BADGES } from "@/lib/aeFamilyBadge";
+ import { type AeRaiseDetail, aeModelPointText, aeRaiseDetail } from "@/lib/aeModelChange";
+ import { relativeTime } from "@/lib/relativeTime";
+@@ -180,7 +180,9 @@ function AeFamilyBlock({
+   const familyRole = families.byRow.get(sessionId);
+   if (!familyRole) return null;
+   const { family } = familyRole;
+-  const isLead = familyRole.isLead && family.members.length > 1;
++  // A handoff chat opened by a member is its own lead, left out of this family's lead block.
++  const cascade = aeCascadeMembers(families, family);
++  const isLead = familyRole.isLead && cascade.length > 1;
+   const under = isLead ? [] : descendantsOf(family.members, sessionId);
+   if (!isLead && under.length === 0) return null;
+   const self = family.members.find((m) => m.id === sessionId);
+@@ -189,7 +191,7 @@ function AeFamilyBlock({
+     <FamilyBlockBody
+       sessionId={sessionId}
+       heading={isLead ? "Family" : "Its sessions"}
+-      members={isLead ? family.members : self ? [self, ...under] : under}
++      members={isLead ? cascade : self ? [self, ...under] : under}
+       isLead={isLead}
+       labels={labels}
+       updatedAt={updatedAt}
+@@ -398,7 +400,8 @@ function AeRoleLine({
+   const role = aeAgentRole({ labels });
+   const familyRole = families.byRow.get(sessionId);
+   const started = role !== null || aeOrchParent(labels) !== null;
+-  const lead = familyRole?.isLead === true && familyRole.family.members.length > 1;
++  const lead =
++    familyRole?.isLead === true && aeCascadeMembers(families, familyRole.family).length > 1;
+   // A child shows its own use; a lead's family total is AeFamilyBlock's.
+   const ids = !lead && started ? [sessionId] : [];
+   const usage = useAeSessionUsages(
+diff --git a/web/src/lib/aeFamily.test.ts b/web/src/lib/aeFamily.test.ts
+index 96772f6a9ab9a52eb74badea139e8352e0774e67..fe8d40b1ff0748b773f56d95e0b1058c9acc5709 100644
+--- a/web/src/lib/aeFamily.test.ts
++++ b/web/src/lib/aeFamily.test.ts
+@@ -4,6 +4,7 @@ import {
+   AE_FAMILY_COLORS,
+   aeFamilies,
+   aeFamilyChildren,
++  aeCascadeMembers,
+   aeFamilyHint,
+   assignFamilyColors,
+   familySlotChain,
+@@ -140,3 +141,56 @@ describe("aeFamilyChildren", () => {
+     expect(aeFamilyChildren(rows, "a").map((c) => c.id)).toEqual(["b"]);
+   });
+ });
++
++describe("a handoff chat opened by another chat", () => {
++  const opened = (opener: string) => ({ "ae.orch": "1", "ae.opened_by": opener });
++
++  it("nests under a listed opener and keeps its own slot and lead status", () => {
++    const rows = [row("opener", {}, "Planner"), row("handoff", opened("opener"), "Build")];
++    const { byRoot, byRow } = aeFamilies(rows);
++    expect(byRoot.get("opener")!.members.map((c) => c.id)).toEqual(["opener", "handoff"]);
++    expect(byRow.get("handoff")).toMatchObject({ opened: true, viaOpener: true, isLead: false });
++    expect(aeFamilyHint(byRow.get("handoff")!)).toBe("Opened by Planner");
++    const byId = new Map(rows.map((r) => [r.id, r] as const));
++    expect(familySlotKey(rows[1], byId)).toBe("handoff");
++    expect(familySlotChain(rows[1], byId)).toEqual([]);
++    expect(aeFamilyChildren(rows, "opener")).toEqual([]);
++    expect(aeCascadeMembers(aeFamilies(rows), byRoot.get("opener")!).map((c) => c.id)).toEqual([
++      "opener",
++    ]);
++  });
++
++  it("shows at the top level when the opener is unlisted, archived or has another owner", () => {
++    const handoff = row("handoff", opened("opener"));
++    expect(aeFamilies([handoff, row("x")]).byRow.has("handoff")).toBe(false);
++    const archived = { ...row("opener"), archived: true } as Conversation;
++    expect(aeFamilies([archived, handoff]).byRow.has("handoff")).toBe(false);
++    const mine = { ...row("opener"), owner: "a" } as Conversation;
++    const theirs = { ...handoff, owner: "b" } as Conversation;
++    expect(aeFamilies([mine, theirs]).byRow.has("handoff")).toBe(false);
++    expect(
++      aeFamilies([mine, { ...handoff, owner: "a" } as Conversation]).byRow.has("handoff"),
++    ).toBe(true);
++  });
++
++  it("draws the handoff chat's own children in the family but out of its cascade", () => {
++    const rows = [
++      row("opener"),
++      row("handoff", opened("opener")),
++      row("kid", { "ae.orch": "handoff" }),
++    ];
++    const all = aeFamilies(rows);
++    expect(all.byRoot.get("opener")!.members.map((c) => c.id)).toEqual([
++      "opener",
++      "handoff",
++      "kid",
++    ]);
++    expect(all.byRow.get("kid")).toMatchObject({ opened: false, viaOpener: true });
++    expect(aeCascadeMembers(all, all.byRoot.get("opener")!).map((c) => c.id)).toEqual(["opener"]);
++  });
++
++  it("ends on an opener loop", () => {
++    const rows = [row("a", { "ae.opened_by": "b" }), row("b", { "ae.opened_by": "a" })];
++    expect(aeFamilies(rows).byRoot.size).toBe(1);
++  });
++});
+diff --git a/web/src/lib/aeFamily.ts b/web/src/lib/aeFamily.ts
+index c19c9c352fea067eb78ca75b7a1b91c89393028a..a131d6144f4ca26e060727731148afe20ff3a233 100644
+--- a/web/src/lib/aeFamily.ts
++++ b/web/src/lib/aeFamily.ts
+@@ -10,6 +10,12 @@ import type { Conversation } from "@/hooks/useConversations";
+ export const AE_ORCH_KEY = "ae.orch";
+ /** What `ae.orch` holds when the starting session gave no id. */
+ export const AE_ORCH_UNKNOWN = "1";
++/**
++ * The chat that opened a handoff (standalone) chat. Display only: the sidebar draws the
++ * chat under it while it is listed. Nothing else reads it, so slots, helpers, archive,
++ * pin and dock treat the handoff chat as the lead it is (patch 0806, 2026-12-19).
++ */
++export const AE_OPENED_BY_KEY = "ae.opened_by";
+ /** Upstream's fork lineage label (`FORK_SOURCE_LABEL_KEY`). */
+ export const AE_FORK_SOURCE_KEY = "omnigent.fork.source_id";
+ 
+@@ -31,6 +37,29 @@ export function aeOrchParent(labels: Labels): string | null {
+   return orch && orch !== AE_ORCH_UNKNOWN ? orch : null;
+ }
+ 
++/** The session `ae.opened_by` names, or `null`. Display only; see `aeOpenerOf`. */
++export function aeOpenedBy(labels: Labels): string | null {
++  return value(labels, AE_OPENED_BY_KEY);
++}
++
++/**
++ * The opener a row is drawn under: `ae.opened_by` when that session is listed (in
++ * `byId`, not archived), is not the row itself, and has the same owner when both are
++ * set. A row with a starter or a fork source keeps that link instead. `null` otherwise,
++ * so a handoff chat whose opener is gone shows at the top level, never hidden.
++ */
++export function aeOpenerOf(
++  row: Pick<Conversation, "id" | "labels" | "owner">,
++  byId: ReadonlyMap<string, Pick<Conversation, "id" | "archived" | "owner">>,
++): string | null {
++  const opener = aeOpenedBy(row.labels);
++  if (opener === null || opener === row.id) return null;
++  const above = byId.get(opener);
++  if (!above || above.archived === true) return null;
++  if (row.owner && above.owner && row.owner !== above.owner) return null;
++  return opener;
++}
++
+ /**
+  * Whether a row is a helper another session started: `ae.orch` names a parent that is
+  * not the row itself and whose chain (as far as `byId` reaches) does not lead back to
+@@ -58,30 +87,30 @@ export function aeFamilyParent(labels: Labels): string | null {
+   return aeOrchParent(labels) ?? value(labels, AE_FORK_SOURCE_KEY);
+ }
+ 
+-function topOf(
+-  row: FamilyRow,
+-  byId: ReadonlyMap<string, FamilyRow>,
+-  parentOf: (labels: Labels) => string | null,
++function topOf<T extends FamilyRow>(
++  row: T,
++  byId: ReadonlyMap<string, T>,
++  parentOf: (row: T) => string | null,
+   /** A cycle's members all resolve to its lowest id, so each shows in one family. */
+   canonicalCycle = false,
+ ): string {
+   let key = row.id;
+   const chain = [key];
+-  let parent = parentOf(row.labels);
++  let parent = parentOf(row);
+   for (let depth = 0; depth < MAX_DEPTH && parent; depth += 1) {
+     const at = chain.indexOf(parent);
+     if (at !== -1) return canonicalCycle ? chain.slice(at).reduce((a, b) => (b < a ? b : a)) : key;
+     key = parent;
+     chain.push(key);
+     const next = byId.get(key);
+-    parent = next ? parentOf(next.labels) : null;
++    parent = next ? parentOf(next) : null;
+   }
+   return key;
+ }
+ 
+ /** The slot a row counts against: its `ae.orch` chain's top, else its own id. */
+ export function familySlotKey(row: FamilyRow, byId: ReadonlyMap<string, FamilyRow>): string {
+-  return topOf(row, byId, aeOrchParent);
++  return topOf(row, byId, (r) => aeOrchParent(r.labels));
+ }
+ 
+ /**
+@@ -119,6 +148,10 @@ export interface AeFamilyRole {
+   forked: boolean;
+   /** The title of the session this row came from, when it is loaded. */
+   parentTitle: string | null;
++  /** Its own link is the chat that opened it (a handoff chat), not a starter or a fork source. */
++  opened: boolean;
++  /** Its chain to the family root passes an opener link, so lead-only actions leave it out. */
++  viaOpener: boolean;
+ }
+ 
+ export interface AeFamilies {
+@@ -226,9 +259,22 @@ export function assignFamilyColors(roots: readonly string[]): Map<string, number
+  */
+ export function aeFamilies(rows: readonly Conversation[], orphans = false): AeFamilies {
+   const byId = new Map(rows.map((row) => [row.id, row] as const));
++  // The display link: starter or fork source, else a listed same-owner opener.
++  const openerOnly = (row: Conversation) =>
++    aeFamilyParent(row.labels) === null ? aeOpenerOf(row, byId) : null;
++  const parentOf = (row: Conversation) => aeFamilyParent(row.labels) ?? openerOnly(row);
++  const viaOpener = (row: Conversation): boolean => {
++    let at: Conversation | undefined = row;
++    for (let depth = 0; depth < MAX_DEPTH && at; depth += 1) {
++      if (openerOnly(at) !== null) return true;
++      const up = aeFamilyParent(at.labels);
++      at = up ? byId.get(up) : undefined;
++    }
++    return false;
++  };
+   const grouped = new Map<string, Conversation[]>();
+   for (const row of rows) {
+-    const root = topOf(row, byId, aeFamilyParent, true);
++    const root = topOf(row, byId, parentOf, true);
+     const members = grouped.get(root);
+     if (members) members.push(row);
+     else grouped.set(root, [row]);
+@@ -256,12 +302,15 @@ export function aeFamilies(rows: readonly Conversation[], orphans = false): AeFa
+     for (const row of members) {
+       // A fork copies its source's ae.orch, so the fork label decides the wording.
+       const source = value(row.labels, AE_FORK_SOURCE_KEY);
+-      const parent = source ?? aeOrchParent(row.labels);
++      const opener = openerOnly(row);
++      const parent = source ?? aeOrchParent(row.labels) ?? opener;
+       byRow.set(row.id, {
+         family,
+         isLead: row.id === root,
+         forked: source !== null,
+         parentTitle: parent ? (byId.get(parent)?.title ?? null) : null,
++        opened: opener !== null,
++        viaOpener: viaOpener(row),
+       });
+     }
+   }
+@@ -299,5 +348,15 @@ export function aeFamilyHint(role: AeFamilyRole): string {
+   const others = role.family.members.length - 1;
+   if (role.isLead) return `Leads ${others} session${others === 1 ? "" : "s"}`;
+   const from = role.parentTitle ?? "a session not listed here";
++  if (role.opened) return `Opened by ${from}`;
+   return role.forked ? `Forked from ${from}` : `Started by ${from}`;
+ }
++
++/**
++ * A family's members for lead-only actions (archive family, spend total, pin cascade):
++ * the ones whose chain to the root passes no opener link. A handoff chat opened by a
++ * member is drawn in the family but is its own lead, so it is left out.
++ */
++export function aeCascadeMembers(families: AeFamilies, family: AeFamily): Conversation[] {
++  return family.members.filter((row) => !families.byRow.get(row.id)?.viaOpener);
++}
+diff --git a/web/src/lib/aeFamilyRead.ts b/web/src/lib/aeFamilyRead.ts
+index 039584d3730665e484b5b5c52a50572921eea13e..cdd32ce6190e5ebe341dfacb9805386dab927d69 100644
+--- a/web/src/lib/aeFamilyRead.ts
++++ b/web/src/lib/aeFamilyRead.ts
+@@ -5,7 +5,7 @@
+ 
+ import type { QueryClient } from "@tanstack/react-query";
+ import { type Conversation, fetchConversationsPage } from "@/hooks/useConversations";
+-import { aeFamilies } from "@/lib/aeFamily";
++import { aeCascadeMembers, aeFamilies } from "@/lib/aeFamily";
+ 
+ const READ_LIMIT = 200;
+ const READ_PAGES = 5;
+@@ -51,5 +51,8 @@ export async function aeReadFamilySessions(queryClient: QueryClient): Promise<Co
+  * top session (it was started by or forked from another one).
+  */
+ export function aeFamilyOf(rows: readonly Conversation[], id: string): Conversation[] {
+-  return aeFamilies(rows, true).byRoot.get(id)?.members ?? [];
++  // Without the handoff chats drawn under a member: each leads its own family (archive, pin).
++  const families = aeFamilies(rows, true);
++  const family = families.byRoot.get(id);
++  return family ? aeCascadeMembers(families, family) : [];
+ }
+diff --git a/web/src/lib/aeFamilyTree.test.ts b/web/src/lib/aeFamilyTree.test.ts
+index 5c537494f0fdfd9b51a4727694c0fd73d7338332..f9dad5a34d46fbc35f9413d1f85c2b3e14dfdaa9 100644
+--- a/web/src/lib/aeFamilyTree.test.ts
++++ b/web/src/lib/aeFamilyTree.test.ts
+@@ -162,6 +162,17 @@ describe("aeFamilyTree", () => {
+     expect(build(ordered).tree.leads.get("lead")!.waiting).toEqual({ count: 0, cards: 0 });
+   });
+ 
++  it("places a handoff chat under the listed chat that opened it", () => {
++    const ordered = [
++      row("lead"),
++      row("helper", orch("lead")),
++      row("handoff", { "ae.orch": "1", "ae.opened_by": "helper" }),
++    ];
++    const { tree } = build(ordered);
++    expect(tree.rows.get("helper")).toMatchObject({ depth: 1 });
++    expect(tree.rows.get("handoff")).toMatchObject({ depth: 2 });
++  });
++
+   it("stands in for a lead that is not listed, as its own entry before its sessions", () => {
+     const archived = row("gone", {}, { archived: true, title: "Old lead" });
+     const ordered = [row("only", orch("gone")), row("rest")];
+diff --git a/web/src/lib/aeFamilyTree.ts b/web/src/lib/aeFamilyTree.ts
+index ac199fb35f75450960a2baa0f98f5f05d277cad5..db9a99619faa38c3f4e793f1853163c317676b27 100644
+--- a/web/src/lib/aeFamilyTree.ts
++++ b/web/src/lib/aeFamilyTree.ts
+@@ -8,7 +8,13 @@
+ import { useMemo, useRef, useSyncExternalStore } from "react";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { aePromptsOf } from "@/lib/aeOpenCounts";
+-import { AE_FORK_SOURCE_KEY, type AeFamilies, type AeFamily, aeOrchParent } from "@/lib/aeFamily";
++import {
++  AE_FORK_SOURCE_KEY,
++  type AeFamilies,
++  type AeFamily,
++  aeOpenerOf,
++  aeOrchParent,
++} from "@/lib/aeFamily";
+ import {
+   AE_CLOSED_SHOWN,
+   type AeClosedInput,
+@@ -188,10 +194,13 @@ export function aeFamilyTree(
+     // Each session under the listed session it forked from or was started by
+     // (a fork copies its source's ae.orch, so the fork label wins), else under
+     // the lead; a session a cycle never reaches goes under the lead too.
++    // A handoff chat with no other link goes under the listed chat that opened it.
++    const memberById = new Map(members.map((c) => [c.id, c] as const));
+     const childrenOf = new Map<string, Conversation[]>();
+     for (const c of openOthers) {
+       const fork = c.labels?.[AE_FORK_SOURCE_KEY]?.trim();
+-      const parent = fork && ids.has(fork) ? fork : aeOrchParent(c.labels);
++      const parent =
++        fork && ids.has(fork) ? fork : (aeOrchParent(c.labels) ?? aeOpenerOf(c, memberById));
+       const key = parent && parent !== c.id && ids.has(parent) ? parent : root;
+       const list = childrenOf.get(key);
+       if (list) list.push(c);
+diff --git a/web/src/lib/aeFamilyView.ts b/web/src/lib/aeFamilyView.ts
+index ec411e7c19c02ce4f291aba3205be9f60e5857bd..ae68e71a619bf9097d49ede920a400b893fcebf3 100644
+--- a/web/src/lib/aeFamilyView.ts
++++ b/web/src/lib/aeFamilyView.ts
+@@ -32,7 +32,9 @@ function signature(families: AeFamilies): string {
+     parts.push(`${family.root}:${family.color}:${family.leadTitle ?? ""}`);
+     for (const member of family.members) {
+       const role = families.byRow.get(member.id);
+-      parts.push(`${member.id}:${role?.forked ? 1 : 0}:${role?.parentTitle ?? ""}`);
++      parts.push(
++        `${member.id}:${role?.forked ? 1 : 0}:${role?.opened ? 1 : 0}:${role?.parentTitle ?? ""}`,
++      );
+     }
+   }
+   return parts.join("\n");
+diff --git a/web/src/shell/AeFamilyArchive.tsx b/web/src/shell/AeFamilyArchive.tsx
+index 79637df4c7e02fa6c66142410deb9789d58228d9..c854100b0091e62687e97da8adfe9604580e66ac 100644
+--- a/web/src/shell/AeFamilyArchive.tsx
++++ b/web/src/shell/AeFamilyArchive.tsx
+@@ -36,6 +36,7 @@ import {
+   type Conversation,
+   useBulkArchiveConversations,
+ } from "@/hooks/useConversations";
++import { aeOpenedBy } from "@/lib/aeFamily";
+ import { aeFamilyOf, aeReadFamilySessions } from "@/lib/aeFamilyRead";
+ import { aeIsClosedMember } from "@/lib/aeFamilyClosed";
+ import type { AeFamilyTree } from "@/lib/aeFamilyTree";
+@@ -219,7 +220,8 @@ export function useAeFamilyArchive(
+   const archiveFamily = (alone: () => void) => {
+     if (gate === "tree") {
+       const treeLead = seen.current.tree?.leads.get(lead.id);
+-      if (!treeLead || treeLead.standIn) {
++      // A handoff chat under its opener is no tree lead, yet it leads its own children.
++      if ((!treeLead || treeLead.standIn) && aeOpenedBy(lead.labels) === null) {
+         alone();
+         return;
+       }
+diff --git a/web/src/shell/AeFamilyTree.tsx b/web/src/shell/AeFamilyTree.tsx
+index 6970733d6630d895ae05335437ab871392f1ac5c..ecc15efe9f70a181277406ef403b73898d94c04d 100644
+--- a/web/src/shell/AeFamilyTree.tsx
++++ b/web/src/shell/AeFamilyTree.tsx
+@@ -18,7 +18,7 @@ import {
+ import type { Conversation } from "@/hooks/useConversations";
+ import { aeAgentRole, aeRoleName } from "@/lib/aeAgentRole";
+ import { useAeSessionUsages } from "@/lib/aeAgentUsage";
+-import { AE_FAMILY_COLORS, aeFamilyHint } from "@/lib/aeFamily";
++import { AE_FAMILY_COLORS, aeCascadeMembers, aeFamilyHint } from "@/lib/aeFamily";
+ import {
+   AE_ARROW_UP_ICON,
+   AE_FAMILY_BADGES,
+@@ -389,9 +389,14 @@ function StandIn({
+   onNavigate?: (e: MouseEvent<HTMLAnchorElement>) => void;
+ }) {
+   const { family } = lead;
++  const { families } = useContext(AeFamilyContext);
+   const known = lead.standIn!.lead;
+   const archived = known?.archived === true;
+-  const { archiveFamily, dialog } = useAeStandInArchive(family.root, family.members);
++  // A handoff chat drawn under a member is its own lead: "Archive family" leaves it open.
++  const { archiveFamily, dialog } = useAeStandInArchive(
++    family.root,
++    aeCascadeMembers(families, family),
++  );
+   const marker = lead.folded ? aeFamilyAwaiting<AeAwaiting>(null, lead.waiting) : null;
+   return (
+     <li className="group relative" data-testid="ae-family-stand-in" data-family={family.root}>
+@@ -420,7 +425,14 @@ function StandIn({
+               family={family}
+               isLead
+               dashed={!known}
+-              hint={aeFamilyHint({ family, isLead: true, forked: false, parentTitle: null })}
++              hint={aeFamilyHint({
++                family,
++                isLead: true,
++                forked: false,
++                parentTitle: null,
++                opened: false,
++                viaOpener: false,
++              })}
+             />
+             <span className={cn("min-w-0 truncate", !known && "italic")}>
+               {known ? (known.title ?? known.id) : "Lead not loaded"}

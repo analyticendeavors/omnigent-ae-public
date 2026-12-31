@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:45:42 -0800
+Subject: [PATCH] [ae-patch] Offer no Done for a merge wait, reread progress
+ after a plan write, and calm the unplaced message line
+
+---
+ .../components/aeProgress/AeProgressSheet.tsx | 14 +++---
+ .../aeProgress/AeProgressTrack.test.tsx       | 20 ++++----
+ web/src/hooks/useAeProgress.test.tsx          | 49 ++++++++++++++++++-
+ web/src/hooks/useAeProgress.ts                | 36 +++++++++++---
+ web/src/lib/aeProgress.test.ts                |  2 +-
+ web/src/lib/aeProgress.ts                     |  2 +-
+ web/src/lib/aeWaitingCards.test.ts            | 29 +++++++++++
+ web/src/lib/aeWaitingCards.ts                 |  8 ++-
+ 8 files changed, 131 insertions(+), 29 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index aa25ec9ced46762116c3a3cb5c99d94a7676504b..806f57497c062e5923ca6910da9c7a9cea8d9415 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -609,12 +609,15 @@ function Asks({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+ 
+ /**
+  * Messages the record has not placed yet: a note about the record, not work, so a quiet muted
+- * line under the asks (no step mark, no ring); only an overdue one is amber.
++ * line under the asks (no step mark, no ring, never amber).
+  */
+ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+   if (messages.length === 0) return null;
+   return (
+-    <ul aria-label="Messages not placed yet" className="mt-1.5 border-t border-border/60 pt-1.5">
++    <ul
++      aria-label="Messages not in the plan yet"
++      className="mt-1.5 border-t border-border/60 pt-1.5"
++    >
+       {messages.map((message, index) => (
+         <li
+           key={message.id || `unplaced-${index}`}
+@@ -622,12 +625,7 @@ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+           data-testid="ae-progress-unplaced"
+           className="flex min-w-0 items-baseline gap-1.5 py-px text-xs text-muted-foreground"
+         >
+-          <span
+-            className={cn("shrink-0 whitespace-nowrap", message.stale && AE_PROGRESS_WARN_TEXT)}
+-          >
+-            {aeUnplacedText(message.at)}
+-            {message.stale && <span className="sr-only">, overdue</span>}
+-          </span>
++          <span className="shrink-0 whitespace-nowrap">{aeUnplacedText(message.at)}</span>
+           {message.text && (
+             <span title={message.text} className="min-w-0 truncate italic">
+               <span aria-hidden="true">· </span>
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index a873bd033f218cbf8dbf680f7fd2601b9c0e6fdc..1a8e71f314437a095a5899c3aeade5a2bd94b896 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -213,10 +213,9 @@ describe("progress track", () => {
+     expect(yours).toHaveClass("text-muted-foreground/70");
+     expect(yours).not.toHaveClass(...AMBER);
+     expect(within(sheet).getByText(/^Finish moved from/)).toHaveClass(...AMBER);
+-    const stale = within(sheet).getByText(/^New message at/, {
+-      selector: "[class~='text-amber-700']",
+-    });
+-    expect(stale).toHaveClass(...AMBER);
++    for (const line of within(sheet).getAllByText(/^Not in the plan yet/)) {
++      expect(line).not.toHaveClass(...AMBER);
++    }
+   });
+ 
+   it("dashes the user's own open step in amber, and sorts the bar's segments as given", () => {
+@@ -320,12 +319,12 @@ describe("progress sheet from an older server", () => {
+     expect(fold).toHaveAttribute("aria-expanded", "true");
+   });
+ 
+-  it("marks unplaced messages, the stale one in the warning tone", async () => {
++  it("lists messages outside the plan as quiet lines, none in the warning tone", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const sheet = await openSheet();
+-    const list = within(sheet).getByRole("list", { name: "Messages not placed yet" });
++    const list = within(sheet).getByRole("list", { name: "Messages not in the plan yet" });
+     const [fresh, stale] = within(list).getAllByRole("listitem");
+-    expect(fresh).toHaveTextContent(/New message at .*, not placed yet/);
++    expect(fresh).toHaveTextContent(/Not in the plan yet at /);
+     expect(fresh).toHaveTextContent("Also sort the export by order date");
+     // A quiet note line, not a step: no mark, no ring, no box, muted words.
+     for (const line of [fresh, stale]) {
+@@ -333,9 +332,10 @@ describe("progress sheet from an older server", () => {
+       expect(line).not.toHaveClass("border", "border-dashed", "rounded-lg");
+       expect(line.querySelector(".rounded-full, svg")).toBeNull();
+     }
+-    expect(within(fresh).getByText(/not placed yet/)).not.toHaveClass(...AMBER);
+-    expect(within(stale).getByText(/not placed yet/)).toHaveClass(...AMBER);
+-    expect(stale).toHaveTextContent(", overdue");
++    for (const line of [fresh, stale]) {
++      expect(within(line).getByText(/Not in the plan yet/)).not.toHaveClass(...AMBER);
++      expect(line).not.toHaveTextContent(/overdue|New message/);
++    }
+   });
+ 
+   it("keys rows with an empty id apart", async () => {
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index f703b81b06b3b8b854f8780bc8af0a7c99fe5915..62bea078a27328276382dbb894fe2a29061bbb6f 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -1,4 +1,4 @@
+-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+ import type { ReactNode } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+@@ -59,6 +59,53 @@ describe("useAeProgress", () => {
+     expect(after.data?.counts.total).toBe(7);
+   });
+ 
++  const toolBlocks = (name: string, callId: string, done: boolean) => {
++    const ctx = { responseId: "resp_1" };
++    const call = { type: "tool_group", ctx, executions: [{ name, callId }] };
++    const result = { type: "tool_result", ctx, name: "", callId, output: "ok" };
++    return (done ? [call, result] : [call]) as never;
++  };
++
++  it("reads again when a set_progress result lands in the chat", async () => {
++    fetched.mockImplementation(async () => Response.json(AE_PROGRESS_SAMPLE));
++    renderHook(() => useAeProgress(CONV), { wrapper });
++    await waitFor(() => expect(fetched).toHaveBeenCalledTimes(1));
++    const land = (name: string, callId: string, done: boolean) =>
++      act(() => useChatStore.setState({ blocks: toolBlocks(name, callId, done) }));
++    // Another tool's result, and a call still running, change nothing.
++    land("mcp__ae__get_progress", "call_0", true);
++    land("mcp__ae__set_progress", "call_1", false);
++    await act(
++      () =>
++        new Promise<void>((resolve) => {
++          setTimeout(resolve, 50);
++        }),
++    );
++    expect(fetched).toHaveBeenCalledTimes(1);
++    land("mcp__ae__set_progress", "call_1", true);
++    await waitFor(() => expect(fetched).toHaveBeenCalledTimes(2));
++  });
++
++  it("reads again when the window comes back, though the app's default does not", async () => {
++    fetched.mockImplementation(async () => Response.json(AE_PROGRESS_SAMPLE));
++    const client = new QueryClient({
++      defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 60_000 } },
++    });
++    renderHook(() => useAeProgress(CONV), {
++      wrapper: ({ children }) => (
++        <QueryClientProvider client={client}>{children}</QueryClientProvider>
++      ),
++    });
++    await waitFor(() => expect(fetched).toHaveBeenCalledTimes(1));
++    try {
++      act(() => focusManager.setFocused(false));
++      act(() => focusManager.setFocused(true));
++      await waitFor(() => expect(fetched).toHaveBeenCalledTimes(2));
++    } finally {
++      focusManager.setFocused(undefined);
++    }
++  });
++
+   it("keeps the timer after a good read", async () => {
+     vi.useFakeTimers();
+     try {
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index 9f13ba8004864015c21073c8de58932db18849f8..b3711f05e13d0adf5bfd70b0b5fd7736c6f28f44 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -1,9 +1,10 @@
+-// One chat's progress view. The server owns it; this reads it on a timer and
+-// again soon after the open chat's status or to-dos change.
++// One chat's progress view. The server owns it; this reads it on a timer, when the window
++// comes back, and soon after the open chat's status, to-dos or record change.
+ 
+ import { useEffect, useRef } from "react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { type AeProgressView, parseAeProgress } from "@/lib/aeProgress";
++import type { AnyBlock } from "@/lib/blocks";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import { useChatStore } from "@/store/chatStore";
+@@ -29,18 +30,40 @@ async function fetchAeProgress(sessionId: string): Promise<AeProgressView | "den
+   return view;
+ }
+ 
++// How far back from the newest block a just-landed result is looked for.
++const WRITE_TAIL = 200;
++const WRITE_TOOL = /(^|__)set_progress$/;
++
++/** The newest `set_progress` call that has its result, "" for none near the end. */
++function lastWrite(blocks: readonly AnyBlock[]): string {
++  const answered = new Set<string>();
++  for (let i = blocks.length - 1; i >= Math.max(0, blocks.length - WRITE_TAIL); i -= 1) {
++    const block = blocks[i]!;
++    if (block.type === "tool_result") answered.add(block.callId);
++    if (block.type !== "tool_group") continue;
++    const write = block.executions.find(
++      (call) => WRITE_TOOL.test(call.name) && answered.has(call.callId),
++    );
++    if (write) return write.callId;
++  }
++  return "";
++}
++
+ export function useAeProgress(sessionId: string | null, enabled = true) {
+   const queryClient = useQueryClient();
+   const on = enabled && !!sessionId && !isTempConvId(sessionId);
+   // Both are null for any chat but the open one (a folded-open child).
+   const status = useChatStore((s) => (s.conversationId === sessionId ? s.sessionStatus : null));
+   const todos = useChatStore((s) => (s.conversationId === sessionId ? s.todos : null));
++  const wrote = useChatStore((s) => (s.conversationId === sessionId ? lastWrite(s.blocks) : ""));
+   const query = useQuery({
+     queryKey: aeProgressQueryKey(sessionId),
+     queryFn: () => fetchAeProgress(sessionId!),
+     select: (read) => (read === "denied" ? null : read),
+     enabled: on,
+     retry: false,
++    // The app turns this off; a window left hidden holds a view older than the record.
++    refetchOnWindowFocus: "always",
+     // react-query holds the timer while the tab is hidden.
+     refetchInterval: (q) => {
+       const read = q.state.data;
+@@ -55,20 +78,21 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+     },
+   });
+ 
+-  const seen = useRef({ status, todos });
++  const seen = useRef({ status, todos, wrote });
+   const invalidatedAt = useRef(0);
+   useEffect(() => {
+-    if (seen.current.status === status && seen.current.todos === todos) return;
++    const last = seen.current;
++    if (last.status === status && last.todos === todos && last.wrote === wrote) return;
+     const timer = setTimeout(
+       () => {
+-        seen.current = { status, todos };
++        seen.current = { status, todos, wrote };
+         invalidatedAt.current = Date.now();
+         if (on) void queryClient.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
+       },
+       Math.max(0, invalidatedAt.current + INVALIDATE_THROTTLE_MS - Date.now()),
+     );
+     return () => clearTimeout(timer);
+-  }, [status, todos, on, sessionId, queryClient]);
++  }, [status, todos, wrote, on, sessionId, queryClient]);
+ 
+   return query;
+ }
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index adeecbde6ea339f912e08341b2c29a01a9436903..69eac31d0c8d6a74cd94c1a91ecabce11a87769d 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -262,7 +262,7 @@ describe("progress words", () => {
+ 
+   it("heads unplaced messages and waiting steps", () => {
+     expect(plain(aeUnplacedText(epoch(13, 40), "en-US", NOW))).toBe(
+-      "New message at 1:40 PM, not placed yet",
++      "Not in the plan yet at 1:40 PM",
+     );
+     expect(aeStartsAfter(byId("c7"), steps)).toBe("starts when Button and menu built is done");
+     expect(aeStartsAfter(byId("c4"), steps)).toBeNull();
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index d3375873a279ac6e2f621c41985270f14f9f9d8f..1b0ba2e0163411f90b28311d7aad47391a143918 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -423,7 +423,7 @@ export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: numbe
+ 
+ export function aeUnplacedText(at: number | null, locale?: string, nowMs?: number): string {
+   const when = at === null ? "" : ` at ${aeClock(at, locale, nowMs)}`;
+-  return `New message${when}, not placed yet`;
++  return `Not in the plan yet${when}`;
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 487a624738c5c681243471a3ea49821264a7e4b6..c3602691f12791379d8c0285734b12bffb8220a0 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -35,6 +35,7 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+ 
+ import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { aeProgressSteps, parseAeProgress } from "@/lib/aeProgress";
++import { aeInboxItems } from "@/lib/aeWaitingInbox";
+ 
+ beforeEach(() => fetchMock.mockReset());
+ 
+@@ -216,3 +217,31 @@ describe("what is on the user in one chat", () => {
+     expect(aeStepMessageUrl(named, null, step("s17"))).toBeNull();
+   });
+ });
++
++describe("a wait on a pull request's merge", () => {
++  const step = (id: string, owner: string) => ({
++    id,
++    name: `Step ${id}`,
++    owner,
++    kind: "wait",
++    state: "running",
++  });
++  const view = parseAeProgress({
++    asks: [
++      { id: "a", title: "Ship", checkpoints: [step("eo-merge", "pr:o/r#378")] },
++      { id: "b", title: "Review", checkpoints: [step("look", "user")] },
++    ],
++    counts: { done: 0, running: 2, total: 2, left: 2, on_you: 2 },
++    machine_unknown: 0,
++    finish: {},
++  })!;
++
++  it("is no step to tick, while a step of the user's still is", () => {
++    expect(aeMovesWithoutCard(view, [], "s1").map((s) => s.id)).toEqual(["look"]);
++    expect(aeInboxItems([], view, "s1").map((i) => i.id)).toEqual(["step:s1:look"]);
++  });
++
++  it("still counts as on the user, as the server counts it", () => {
++    expect(aeOnYouCount(view, [], "s1")).toBe(2);
++  });
++});
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 0c483e8a728cd0c91867811277c62822793e2da0..155f68503672a20ad4997f6ed78e15636fac162d 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -183,7 +183,8 @@ export function aeChatQuestions(
+ 
+ /**
+  * The waits on the user that can be answered now and that no open question card covers: a
+- * step whose card is listed shows as that card, so it is left out here.
++ * step whose card is listed shows as that card, so it is left out here. So is a wait on a
++ * pull request's merge: the merge ends it, never a Done.
+  */
+ export function aeMovesWithoutCard(
+   view: AeProgressView | null | undefined,
+@@ -192,7 +193,10 @@ export function aeMovesWithoutCard(
+   family?: ReadonlySet<string>,
+ ): AeProgressCheckpoint[] {
+   if (!view?.plan) return [];
+-  return aeYourMoves(view).filter((step) => !aeWaitingForStep(questions, sessionId, step, family));
++  return aeYourMoves(view).filter(
++    (step) =>
++      !step.owner.startsWith("pr:") && !aeWaitingForStep(questions, sessionId, step, family),
++  );
+ }
+ 
+ /**

@@ -93,4 +93,22 @@ describe("the dialog", () => {
     dialog.closeButton.click();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
+
+  it("stays open while canClose says no, for Close, Escape and the backdrop; close() always closes", () => {
+    const { opener, body } = setup();
+    let may = false;
+    const onClose = vi.fn();
+    const dialog = openDialog({ title: "T", body, opener, id: "t", canClose: () => may, onClose });
+    dialog.closeButton.click();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    dialog.node.click();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    may = true;
+    dialog.closeButton.click();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    const forced = openDialog({ title: "T", body, opener, id: "t", canClose: () => false });
+    forced.close();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
 });

@@ -1,0 +1,1135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:55:39 -0800
+Subject: [PATCH] [ae-patch] Keep answered cards hidden through reloads and
+ failed long sends, count conflict rows the same with or without a plan, and
+ give the dock merge confirm the card background
+
+Review round 1 of the round 3 web work. A step whose card was answered here counts as covered,
+so the on-you count drops with the card. Long answers carry a line-only action, so a failed send
+brings the card back. A reload hides cards whose answers still wait in the stored queue, and a
+degraded list read no longer forgets hidden ids. Own-chat conflict rows count in both the pane
+heading and the track. The dock merge confirm sits on the card background. Nits: the recommended
+text tile keeps its base classes, Undo sends once and reads the list again, only answer lines
+restore a hidden card, the grouped inbox keeps one tree across 720 px, answered_pending cards are
+not re-answered, a conflict row has no Open chat in its own chat, Fix conflicts comes back at the
+cooldown's end, and the Recommended badge on a fill is an opaque chip that passes 4.5:1.
+---
+ web/src/components/AeActionDock.test.tsx      |  10 +
+ web/src/components/AeActionDock.tsx           |  23 +-
+ .../aeProgress/AeFixConflicts.test.tsx        |  30 +++
+ .../components/aeProgress/AeFixConflicts.tsx  |  15 +-
+ .../aeProgress/AeQuestionCards.test.tsx       |  22 ++
+ .../components/aeProgress/AeQuestionCards.tsx |   7 +-
+ .../aeProgress/AeWaitingInbox.test.tsx        |  50 ++++
+ .../components/aeProgress/AeWaitingInbox.tsx  | 215 ++++++++++--------
+ web/src/lib/aeAnsweredHere.test.ts            |  39 +++-
+ web/src/lib/aeAnsweredHere.ts                 |  59 +++--
+ web/src/lib/aeButtonLook.test.ts              |  29 +++
+ web/src/lib/aeButtonLook.ts                   |   4 +-
+ web/src/lib/aeComposerAnswer.ts               |   3 +-
+ web/src/lib/aeQueuePersist.ts                 |   3 +
+ web/src/lib/aeQueuedActions.ts                |  13 +-
+ web/src/lib/aeWaitingCards.test.ts            |  13 ++
+ web/src/lib/aeWaitingCards.ts                 |  23 +-
+ web/src/lib/aeWaitingInbox.ts                 |  30 ++-
+ web/src/lib/aeWaitingRound3.test.ts           |  40 +++-
+ web/src/store/chatStore.ts                    |   2 +-
+ 20 files changed, 464 insertions(+), 166 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeFixConflicts.test.tsx
+ create mode 100644 web/src/lib/aeButtonLook.test.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 0c88624cb5d21ae34e39bdc65ee6906e623b5ab8..42bb6b3f1ab67fccb3155d8c4ef8edb4e7b3704e 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -529,6 +529,16 @@ describe("AeActionDock", () => {
+     expect(within(confirm).getByRole("button", { name: "Squash into main" })).not.toBeDisabled();
+   });
+ 
++  it("draws the dock's merge confirm on the same card background as the other cards", async () => {
++    serve({ 180: card(180) });
++    renderDock([`Opened ${url(180)}`]);
++    fireEvent.click(await screen.findByTestId("ae-dock-merge"));
++    const confirm = await screen.findByTestId("ae-dock-confirm");
++    expect(confirm.className).toContain("bg-background");
++    expect(confirm.className).toContain("border-border");
++    expect(confirm.className).toContain("rounded-xl");
++  });
++
+   it("a failed Mark ready says so on the button", async () => {
+     serve({ 180: card(180, { draft: true, mergeable: { state: "draft", detail: "" } }) });
+     renderDock([`Opened ${url(180)}`]);
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 8f7ec54285defa9c6c8ea9c60d889d161b36bb9b..147ee2fd0133f1e1a309a8b297bf3b3bbe4c025f 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -97,11 +97,10 @@ import {
+   aeOnYouCount,
+   useAeCardHold,
+   useAeWaitingShown,
+-  aeWaitingIsOwn,
+ } from "@/lib/aeWaitingCards";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+-import { aeConflictItemFor, aeInboxItems } from "@/lib/aeWaitingInbox";
++import { aeConflictItemFor, aeInboxItems, aeOwnRowsOnYou } from "@/lib/aeWaitingInbox";
+ import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+@@ -665,7 +664,7 @@ function DockConfirm({
+   onDone,
+ }: {
+   item: Extract<AeDockItem, { kind: "merge" }>;
+-  /** Its own tray: no line above it, so no divider. */
++  /** Its own tray: the strip above cuts the title, so the card shows it in full. */
+   alone: boolean;
+   sessionId?: string;
+   onDone: () => void;
+@@ -683,7 +682,8 @@ function DockConfirm({
+     );
+   return (
+     <div
+-      className={cn("@container/aepr pb-2", alone && "pt-1 [&>[role=group]]:border-t-0")}
++      // The merge card takes the card background every other card and pop-up has.
++      className="@container/aepr mb-2 rounded-xl border border-border bg-background px-3 py-2.5 [&>[role=group]]:border-t-0 [&>[role=group]]:pt-0"
+       data-testid="ae-dock-confirm"
+     >
+       {/* Its own tray, under a strip that cuts the title: the title in full, two lines at most. */}
+@@ -921,16 +921,13 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const hold = useAeCardHold(sessionId);
+   const inbox = aeInboxItems(waiting, progress, sessionId, family);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+-  // This chat's own and its family's stopped and step lines make a pane too, and count. With a
+-  // plan the server's count above already holds this chat's own, so only the family's are added.
++  // This chat's own and its family's rows make a pane too, and count (aeOwnRowsOnYou: with a plan
++  // the server's count above already holds this chat's own plan steps).
+   // The master chat reaches these through the Your move pill with the rest.
+-  const rowsOnYou = isMaster
+-    ? 0
+-    : inbox.filter(
+-        (item) =>
+-          aeWaitingIsOwn(item, sessionId, family) &&
+-          (item.session_id !== sessionId || !progress?.plan),
+-      ).length;
++  const rowsOnYou = aeOwnRowsOnYou(inbox, sessionId, family, {
++    plan: Boolean(progress?.plan),
++    master: isMaster,
++  });
+   // A chat paused on a pop-up gets the track and tray with no cards: its band and paused pill.
+   const pane = hasCards || rowsOnYou > 0 || popups.length > 0;
+   const onYou = cardsOnYou + rowsOnYou;
+diff --git a/web/src/components/aeProgress/AeFixConflicts.test.tsx b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..647ba0b88fb7d18420b9fd6e49cffa8a3f962850
+--- /dev/null
++++ b/web/src/components/aeProgress/AeFixConflicts.test.tsx
+@@ -0,0 +1,30 @@
++import { act, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++import { AeFixConflicts } from "./AeFixConflicts";
++
++afterEach(() => vi.useRealTimers());
++
++describe("Fix conflicts cooldown", () => {
++  it("turns back into Fix conflicts when the 5 minutes end, with no new clock from above", () => {
++    vi.useFakeTimers();
++    const now = new Date("2026-12-10T12:00:00Z").getTime();
++    vi.setSystemTime(now);
++    render(
++      <AeFixConflicts
++        sessionId="s1"
++        prUrl="https://github.com/o/r/pull/5"
++        sentAt={(now - 4 * 60_000) / 1000}
++        nowMs={now}
++      />,
++    );
++    expect(screen.getByTestId("ae-fix-conflicts")).toBeDisabled();
++    act(() => {
++      vi.advanceTimersByTime(61_000);
++    });
++    expect(screen.getByTestId("ae-fix-conflicts")).toHaveTextContent("Fix conflicts");
++    expect(screen.getByTestId("ae-fix-conflicts")).toBeEnabled();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+index ed3c27d3efc26b26df797ce74a4fa6e74fe8f47a..21bca5bb0761bda922df8052dd174ee2e594e094 100644
+--- a/web/src/components/aeProgress/AeFixConflicts.tsx
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -2,7 +2,7 @@
+ // in. The server reads the pull request again and hands back the line; it goes through the
+ // chat's queue. One head is asked about once per 5 minutes, so the button says when it was sent.
+ 
+-import { useState } from "react";
++import { useEffect, useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
+ import { aeClock } from "@/lib/aeProgress";
+@@ -29,8 +29,17 @@ export function AeFixConflicts({
+ }) {
+   const [busy, setBusy] = useState(false);
+   const [sentHere, setSentHere] = useState<number | null>(null);
++  // Re-rendered once the cooldown ends, so the button comes back without a new clock from above.
++  const [, setEnded] = useState(0);
+   const last = Math.max(sentHere ?? 0, sentAt ? sentAt * 1000 : 0);
+-  const cooling = last > 0 && nowMs - last < COOLDOWN_MS;
++  const now = Math.max(nowMs, Date.now());
++  const cooling = last > 0 && now - last < COOLDOWN_MS;
++  const left = cooling ? last + COOLDOWN_MS - now : 0;
++  useEffect(() => {
++    if (left <= 0) return;
++    const timer = setTimeout(() => setEnded((n) => n + 1), left + 50);
++    return () => clearTimeout(timer);
++  }, [left]);
+   const fix = async () => {
+     setBusy(true);
+     try {
+@@ -45,7 +54,7 @@ export function AeFixConflicts({
+   const label = busy
+     ? "Fixing…"
+     : cooling
+-      ? `last sent ${aeClock(last / 1000, undefined, nowMs)}`
++      ? `last sent ${aeClock(last / 1000, undefined, now)}`
+       : "Fix conflicts";
+   return (
+     <button
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 51ebf30ae5b25f4640501d5298f4ccd37bc3dd36..54abda41d3e5d9846f10a2c6eefdf2702e53e3b5 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -762,5 +762,27 @@ describe("AeQuestionCards round 3", () => {
+     await act(async () => {});
+     expect(fetchMock).toHaveBeenCalledWith("/v1/ae/cards/card_old/restore", expect.anything());
+     expect(texts()).toEqual(["The user restored your question Old [card card_old]"]);
++    // Done once: a second press cannot send the restore line again, and the list is read again.
++    expect(screen.getByTestId("ae-q-replaced-undo")).toBeDisabled();
++    fireEvent.click(screen.getByTestId("ae-q-replaced-undo"));
++    await act(async () => {});
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    expect(client.getQueryState(AE_WAITING_QUERY_KEY)?.isInvalidated).toBe(true);
++  });
++
++  it("draws the recommended text tile with the tile's base classes", () => {
++    renderCards(
++      [
++        item({
++          choices: ["Ten a month", "Twenty a month"],
++          choice_details: ["Covers half", "Covers all"],
++          recommended: 0,
++        }),
++      ],
++      SID,
++    );
++    const tile = screen.getAllByTestId("ae-q-choice")[0];
++    expect(tile.className).toContain("rounded-lg");
++    expect(tile.className).toContain("bg-primary");
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 96922e42ef7666b0d8fb308ba62ef18f98e893f1..42208b5cdf7ab147d13c7f24cd765e7804b24a98 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -5,6 +5,7 @@
+ // when the line sends, and the waiting list then refetches.
+ 
+ import { useQueryClient } from "@tanstack/react-query";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { type RefObject, useEffect, useRef, useState } from "react";
+ import {
+   AE_CARD_ANSWER_MAX,
+@@ -606,7 +607,7 @@ export function QuestionCard({
+                 key={choiceKeys[index]}
+                 type="button"
+                 disabled={busy}
+-                className={cn(index === recommended ? AE_TILE_MAIN : TILE, "max-md:min-h-11")}
++                className={cn(TILE, index === recommended && AE_TILE_MAIN, "max-md:min-h-11")}
+                 onClick={() => send(choice)}
+                 data-testid="ae-q-choice"
+               >
+@@ -761,13 +762,15 @@ function ReplacedLine({ item }: { item: AeWaitingItem }) {
+   // Read once a render; the line drops out on the next poll after the window closes.
+   const [nowMs] = useState(() => Date.now());
+   const rows = useAeReplacedBy(item.id, nowMs);
++  const queryClient = useQueryClient();
++  // Stays set after a restore, so a second press cannot send the restore line again.
+   const [busy, setBusy] = useState(false);
+   const row = rows[0];
+   if (!row || !item.session_id) return null;
+   const undo = () => {
+     setBusy(true);
+     aeRestoreCard(row.id, item.session_id!).then(
+-      () => setBusy(false),
++      () => void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY }),
+       (error: unknown) => {
+         setBusy(false);
+         showToast(
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index f77be89b8518aa69a7f9f486f92374785350c51f..7ed188ceb90fdbae9b3721503303122f9d195d2b 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -474,8 +474,58 @@ describe("a conflict in the inbox", () => {
+     expect(within(r).getByTestId("ae-fix-conflicts")).toBeDisabled();
+   });
+ 
++  it("has no Open chat in the pane of the chat it belongs to", () => {
++    renderInbox([CONFLICT], "conv_a");
++    expect(within(row("conflict:o/r#377")).queryByTestId("ae-row-open-chat")).toBeNull();
++  });
++
+   it("has no Fix conflicts for a pull request its chat may not fix", () => {
+     renderInbox([{ ...CONFLICT, can_fix: false }]);
+     expect(within(row("conflict:o/r#377")).queryByTestId("ae-fix-conflicts")).toBeNull();
+   });
+ });
++
++describe("the grouped inbox across the 720 px switch", () => {
++  it("keeps the same row elements across 720 px, so typed text and open states survive", () => {
++    let width = 600;
++    const watchers: (() => void)[] = [];
++    vi.stubGlobal(
++      "ResizeObserver",
++      class {
++        constructor(cb: () => void) {
++          watchers.push(cb);
++        }
++        observe() {}
++        disconnect() {}
++      },
++    );
++    const spy = vi
++      .spyOn(HTMLElement.prototype, "clientWidth", "get")
++      .mockImplementation(() => width);
++    try {
++      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++      render(
++        <QueryClientProvider client={client}>
++          <AeWaitingInbox
++            items={[
++              item({ id: "card_a", session_id: "conv_b", choices: [] }),
++              item({ id: "card_c", session_id: "conv_c", session_title: "Other", choices: [] }),
++            ]}
++            sessionId="conv_master"
++            nowMs={0}
++            byChat
++          />
++        </QueryClientProvider>,
++      );
++      const before = row("card_a");
++      expect(screen.getByTestId("ae-inbox-by-chat").dataset.wide).toBeUndefined();
++      width = 900;
++      act(() => watchers.forEach((watch) => watch()));
++      expect(screen.getByTestId("ae-inbox-by-chat").dataset.wide).toBe("");
++      expect(row("card_a")).toBe(before);
++    } finally {
++      spy.mockRestore();
++      vi.unstubAllGlobals();
++    }
++  });
++});
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index a10c4eff31efe6176738571ad9999742650a87f7..c3f5e21693e0a10564ce7e17be4e62bcff4603a6 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -7,7 +7,15 @@
+ // when the line sends, so a line deleted from the queue leaves the row answerable.
+ 
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
++import {
++  createContext,
++  useContext,
++  useEffect,
++  useId,
++  useLayoutEffect,
++  useRef,
++  useState,
++} from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+@@ -86,6 +94,9 @@ export function AeKindTag({ kind, className }: { kind: string; className?: strin
+ export type Box = "vote" | "results" | null;
+ 
+ /** The buttons a row's kind takes, before its x and Jump: the main action filled, the rest outlined. */
++/** The chat whose pane draws the inbox. */
++const HereChat = createContext<string | null>(null);
++
+ function KindButtons({
+   item,
+   promptOpen,
+@@ -103,6 +114,8 @@ function KindButtons({
+ }) {
+   const navigate = useNavigate();
+   const openPage = useAeOpenPage();
++  // The chat whose pane draws the list: a row of its own needs no Open chat.
++  const here = useContext(HereChat);
+   const isStep = item.id.startsWith("step:");
+   if (item.kind === "merge" || item.kind === "stopped") return null;
+   if (item.kind === "conflict") {
+@@ -116,7 +129,7 @@ function KindButtons({
+             nowMs={nowMs}
+           />
+         )}
+-        {item.session_id && (
++        {item.session_id && item.session_id !== here && (
+           <button
+             type="button"
+             className={OTHER_BTN}
+@@ -814,61 +827,63 @@ export function AeWaitingInbox({
+   if (visible.length === 0 && !pending) return null;
+   const many = !embedded && (groups.length > 1 || groups.some((g) => !g.current));
+   return (
+-    <section
+-      ref={sectionRef}
+-      aria-label={embedded ? "Steps on you" : "Your move"}
+-      data-testid={embedded ? "ae-q-steps" : "ae-progress-your-move"}
+-      className={
+-        embedded
+-          ? "mt-1"
+-          : "mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[6px] dark:border-[#e8a23a]/50 dark:bg-[#e8a23a]/[0.07]"
+-      }
+-    >
+-      {visible.length > 0 && !embedded && (
+-        <h3
+-          ref={headingRef}
+-          tabIndex={-1}
+-          className={cn(
+-            "mb-0.5 text-[11.5px] font-normal tracking-wider uppercase focus:outline-none",
+-            AMBER,
+-          )}
+-        >
+-          {aeInboxTitle(visible.length, groups.length)}
+-        </h3>
+-      )}
+-      {byChat && !embedded ? (
+-        <ByChat groups={groups} queued={queued} nowMs={nowMs} onClear={clear} />
+-      ) : (
+-        groups.map((group) => (
+-          <Group
+-            key={group.sessionId}
+-            group={group}
+-            heading={many}
+-            queued={queued}
+-            nowMs={nowMs}
+-            onClear={clear}
+-          />
+-        ))
+-      )}
+-      {pending && (
+-        <div
+-          role="status"
+-          className="mt-1.5 flex items-center gap-3 rounded-[9px] border border-border bg-background px-3 py-1.5 text-[13px] dark:border-[#4a4d57] dark:bg-[#1f2026]"
+-          data-testid="ae-inbox-toast"
+-        >
+-          <span className="flex-1">{aeClearedText(pending.reason)}</span>
+-          <button
+-            ref={undoRef}
+-            type="button"
+-            className="cursor-pointer font-semibold text-link hover:underline focus-visible:underline focus-visible:outline-none"
+-            onClick={undo}
+-            data-testid="ae-inbox-undo"
++    <HereChat.Provider value={sessionId ?? null}>
++      <section
++        ref={sectionRef}
++        aria-label={embedded ? "Steps on you" : "Your move"}
++        data-testid={embedded ? "ae-q-steps" : "ae-progress-your-move"}
++        className={
++          embedded
++            ? "mt-1"
++            : "mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[6px] dark:border-[#e8a23a]/50 dark:bg-[#e8a23a]/[0.07]"
++        }
++      >
++        {visible.length > 0 && !embedded && (
++          <h3
++            ref={headingRef}
++            tabIndex={-1}
++            className={cn(
++              "mb-0.5 text-[11.5px] font-normal tracking-wider uppercase focus:outline-none",
++              AMBER,
++            )}
+           >
+-            Undo
+-          </button>
+-        </div>
+-      )}
+-    </section>
++            {aeInboxTitle(visible.length, groups.length)}
++          </h3>
++        )}
++        {byChat && !embedded ? (
++          <ByChat groups={groups} queued={queued} nowMs={nowMs} onClear={clear} />
++        ) : (
++          groups.map((group) => (
++            <Group
++              key={group.sessionId}
++              group={group}
++              heading={many}
++              queued={queued}
++              nowMs={nowMs}
++              onClear={clear}
++            />
++          ))
++        )}
++        {pending && (
++          <div
++            role="status"
++            className="mt-1.5 flex items-center gap-3 rounded-[9px] border border-border bg-background px-3 py-1.5 text-[13px] dark:border-[#4a4d57] dark:bg-[#1f2026]"
++            data-testid="ae-inbox-toast"
++          >
++            <span className="flex-1">{aeClearedText(pending.reason)}</span>
++            <button
++              ref={undoRef}
++              type="button"
++              className="cursor-pointer font-semibold text-link hover:underline focus-visible:underline focus-visible:outline-none"
++              onClick={undo}
++              data-testid="ae-inbox-undo"
++            >
++              Undo
++            </button>
++          </div>
++        )}
++      </section>
++    </HereChat.Provider>
+   );
+ }
+ 
+@@ -985,55 +1000,53 @@ function ByChat({
+       />
+     );
+   };
+-  if (wide) {
+-    return (
++  // One tree at every width, so rows keep their state across 720 px: narrow, each chat's items
++  // open under its line; wide, the lines fill column one and the open chat's items column two.
++  // The last row takes the detail's spare height, so the lines stay packed at the top.
++  return (
++    <div
++      ref={ref}
++      className="@container/bychat"
++      data-testid="ae-inbox-by-chat"
++      data-wide={wide ? "" : undefined}
++    >
+       <div
+-        ref={ref}
+-        className="grid grid-cols-[300px_1fr] items-start gap-[14px]"
+-        data-testid="ae-inbox-by-chat"
+-        data-wide=""
++        className="@min-[720px]/bychat:grid @min-[720px]/bychat:grid-cols-[300px_1fr] @min-[720px]/bychat:gap-x-[14px]"
++        style={{ gridTemplateRows: `repeat(${groups.length}, auto) 1fr` }}
+       >
+-        <div>{groups.map(line)}</div>
+-        {open && (
+-          <div id={detailId} data-testid="ae-inbox-chat-detail">
+-            <div className="flex items-baseline justify-between gap-2 pt-2">
+-              <b className="min-w-0 truncate text-[13.5px] font-semibold">{open.title}</b>
+-              {open.sessionId && (
+-                <Link
+-                  to={`/c/${encodeURIComponent(open.sessionId)}`}
+-                  className="shrink-0 text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:items-center"
+-                  data-testid="ae-inbox-open-chat"
+-                >
+-                  Open chat ›
+-                </Link>
+-              )}
+-            </div>
+-            <ul>{rows(open)}</ul>
++        {groups.map((group, index) => (
++          <div
++            key={group.sessionId}
++            className="@min-[720px]/bychat:contents"
++            data-testid="ae-inbox-group"
++            data-stopped={group.stopped ? "" : undefined}
++          >
++            <div className="@min-[720px]/bychat:col-start-1">{line(group, index)}</div>
++            {open?.sessionId === group.sessionId && (
++              <div
++                id={detailId}
++                style={{ gridRow: `1 / span ${groups.length + 1}` }}
++                className="mb-1.5 ml-[9px] border-l-2 border-[#d4972a] pl-4 @min-[720px]/bychat:col-start-2 @min-[720px]/bychat:m-0 @min-[720px]/bychat:border-0 @min-[720px]/bychat:p-0"
++                data-testid="ae-inbox-chat-detail"
++              >
++                <div className="hidden items-baseline justify-between gap-2 pt-2 @min-[720px]/bychat:flex">
++                  <b className="min-w-0 truncate text-[13.5px] font-semibold">{group.title}</b>
++                  {group.sessionId && (
++                    <Link
++                      to={`/c/${encodeURIComponent(group.sessionId)}`}
++                      className="shrink-0 text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:items-center"
++                      data-testid="ae-inbox-open-chat"
++                    >
++                      Open chat ›
++                    </Link>
++                  )}
++                </div>
++                <ul>{rows(group)}</ul>
++              </div>
++            )}
+           </div>
+-        )}
++        ))}
+       </div>
+-    );
+-  }
+-  return (
+-    <div ref={ref} data-testid="ae-inbox-by-chat">
+-      {groups.map((group, index) => (
+-        <div
+-          key={group.sessionId}
+-          data-testid="ae-inbox-group"
+-          data-stopped={group.stopped ? "" : undefined}
+-        >
+-          {line(group, index)}
+-          {open?.sessionId === group.sessionId && (
+-            <ul
+-              id={detailId}
+-              className="mb-1.5 ml-[9px] border-l-2 border-[#d4972a] pl-4"
+-              data-testid="ae-inbox-chat-detail"
+-            >
+-              {rows(group)}
+-            </ul>
+-          )}
+-        </div>
+-      ))}
+     </div>
+   );
+ }
+diff --git a/web/src/lib/aeAnsweredHere.test.ts b/web/src/lib/aeAnsweredHere.test.ts
+index 65125a891aa327b6f6847a9cdb11fccbce75230e..cf9a11e18a83b16f484006450e58881eaf9e6cf2 100644
+--- a/web/src/lib/aeAnsweredHere.test.ts
++++ b/web/src/lib/aeAnsweredHere.test.ts
+@@ -6,6 +6,7 @@ import {
+   aeAnswerNotSent,
+   aeAnswerSendingAgain,
+   aeHideAnswered,
++  aeHideRestoredAnswers,
+   aeResetAnsweredHere,
+   aeShownItems,
+ } from "@/lib/aeAnsweredHere";
+@@ -17,7 +18,7 @@ beforeEach(() => aeResetAnsweredHere());
+ describe("cards answered in this tab", () => {
+   it("hides a card the moment its answer is queued, and keeps the same array while nothing changes", () => {
+     expect(aeShownItems(items)).toBe(items);
+-    aeHideAnswered("c1", ["[card c1]"]);
++    aeHideAnswered("c1");
+     const shown = aeShownItems(items);
+     expect(shown.map((i) => i.id)).toEqual(["c2", "step:s1:a"]);
+     expect(aeShownItems(items)).toBe(shown);
+@@ -38,12 +39,36 @@ describe("cards answered in this tab", () => {
+     expect(aeAnswerFailed("c2")).toBe(false);
+   });
+ 
+-  it("opens the card again when its queued line is deleted, by action or by marker", () => {
+-    aeHideAnswered("c1", ["[card c1]"]);
+-    aeHideAnswered("c2", ["[card c2]"]);
+-    aeAnsweredDequeued("Hold [card c1]");
+-    aeAnsweredDequeued("some long answer", "c2");
+-    expect(aeShownItems(items)).toHaveLength(3);
++  it("opens the card again only when the deleted line is that card's answer", () => {
++    aeHideAnswered("c1");
++    aeHideAnswered("c2");
++    // A plain line that happens to quote the marker leaves the card hidden.
++    aeAnsweredDequeued(undefined);
++    aeAnsweredDequeued({ kind: "explain", itemId: "c1" });
++    expect(aeShownItems(items).map((i) => i.id)).toEqual(["step:s1:a"]);
++    aeAnsweredDequeued({ kind: "answer", itemId: "c2" });
++    expect(aeShownItems(items).map((i) => i.id)).toEqual(["c2", "step:s1:a"]);
++  });
++
++  it("keeps the hidden cards through a read that could not see every source", () => {
++    aeHideAnswered("c1");
++    aeShownItems([{ id: "c2" }], false);
++    expect(aeAnsweredHidden("c1")).toBe(true);
++    aeShownItems([{ id: "c2" }], true);
++    expect(aeAnsweredHidden("c1")).toBe(false);
++  });
++
++  it("hides again after a reload the cards whose answers still wait in the queue", () => {
++    aeHideRestoredAnswers([
++      { aeAction: { kind: "answer", itemId: "c1" } },
++      { aeAction: { kind: "answer", itemId: "c2" }, requiresRetry: true },
++      { aeAction: { kind: "explain", itemId: "step:s1:a" } },
++      {},
++    ]);
++    expect(aeAnsweredHidden("c1")).toBe(true);
++    // A line held for Retry shows its card with the not-sent line.
++    expect(aeAnswerFailed("c2")).toBe(true);
++    expect(aeShownItems(items).map((i) => i.id)).toEqual(["c2", "step:s1:a"]);
+   });
+ 
+   it("forgets a hidden card once the list drops it, so a restored card shows", () => {
+diff --git a/web/src/lib/aeAnsweredHere.ts b/web/src/lib/aeAnsweredHere.ts
+index 7504a7fd5f85c30bf99934ebc1b41ef9a59d98b6..1d24314414f08f1540d7f0e8696e5e4b55196ee3 100644
+--- a/web/src/lib/aeAnsweredHere.ts
++++ b/web/src/lib/aeAnsweredHere.ts
+@@ -2,17 +2,13 @@
+ // the chat works, and the server hears of it only when the line sends; until then the card kept
+ // its row, its "on you" count and the sidebar mark. This hides it the moment the answer is
+ // queued and shows it again, with an error line, only if the send fails or the line is deleted.
++// A reload hides them again from the stored queue (aeQueuePersist.ts).
+ // A per-tab stand-in: once the server records an answer as it is queued, delete this file and
+ // its callers. It imports nothing of the app, so the store and the card modules can both use it.
+ 
+ import { useSyncExternalStore } from "react";
+ 
+-interface Hidden {
+-  /** The markers its answer line carries, so a deleted line with no action still finds it. */
+-  markers: readonly string[];
+-}
+-
+-const hidden = new Map<string, Hidden>();
++const hidden = new Set<string>();
+ const failed = new Set<string>();
+ const listeners = new Set<() => void>();
+ let version = 0;
+@@ -33,12 +29,31 @@ export function useAeAnsweredHere(): number {
+ }
+ 
+ /** The answer to *itemId* was queued here: hide its card until the list drops it. */
+-export function aeHideAnswered(itemId: string, markers: readonly string[] = []): void {
+-  hidden.set(itemId, { markers });
++export function aeHideAnswered(itemId: string): void {
++  hidden.add(itemId);
+   failed.delete(itemId);
+   changed();
+ }
+ 
++/** What a queued line says of itself, as far as this file needs it. */
++interface QueuedAnswer {
++  aeAction?: { kind: string; itemId: string };
++  requiresRetry?: boolean;
++}
++
++/** After a reload: hide the cards whose answers still wait in the queue; a held line shows failed. */
++export function aeHideRestoredAnswers(lines: readonly QueuedAnswer[]): void {
++  let hit = false;
++  for (const line of lines) {
++    if (line.aeAction?.kind !== "answer") continue;
++    hidden.add(line.aeAction.itemId);
++    if (line.requiresRetry) failed.add(line.aeAction.itemId);
++    else failed.delete(line.aeAction.itemId);
++    hit = true;
++  }
++  if (hit) changed();
++}
++
+ /** The answer's send failed: show the card again, with an error line. */
+ export function aeAnswerNotSent(itemId: string): void {
+   if (!hidden.has(itemId) || failed.has(itemId)) return;
+@@ -57,17 +72,11 @@ export function aeAnswerFailed(itemId: string): boolean {
+   return failed.has(itemId);
+ }
+ 
+-/** A queued line was deleted: the card it answered is open again. */
+-export function aeAnsweredDequeued(text: string, itemId?: string): void {
+-  let hit = false;
+-  for (const [id, entry] of hidden) {
+-    if (id === itemId || entry.markers.some((marker) => text.includes(marker))) {
+-      hidden.delete(id);
+-      failed.delete(id);
+-      hit = true;
+-    }
+-  }
+-  if (hit) changed();
++/** A queued line was deleted: when it was a card's answer, that card is open again. */
++export function aeAnsweredDequeued(action: QueuedAnswer["aeAction"]): void {
++  if (action?.kind !== "answer" || !hidden.delete(action.itemId)) return;
++  failed.delete(action.itemId);
++  changed();
+ }
+ 
+ /** Whether this tab hides the card: answered here and not failed. */
+@@ -81,13 +90,17 @@ let lastOut: readonly { id: string }[] = [];
+ 
+ /**
+  * *items* less the cards hidden here, the same array while nothing changed (so caches keyed on
+- * it hold). An id the list no longer has is forgotten: a card restored later is shown.
++ * it hold). An id a whole read (*complete*: no degraded source) no longer has is forgotten, so a
++ * card restored later is shown; a partial read forgets nothing.
+  */
+-export function aeShownItems<T extends { id: string }>(items: readonly T[]): readonly T[] {
++export function aeShownItems<T extends { id: string }>(
++  items: readonly T[],
++  complete = true,
++): readonly T[] {
+   if (items === lastIn && version === lastVersion) return lastOut as readonly T[];
+-  if (hidden.size > 0) {
++  if (complete && hidden.size > 0) {
+     const present = new Set(items.map((item) => item.id));
+-    for (const id of hidden.keys()) {
++    for (const id of hidden) {
+       if (!present.has(id)) {
+         hidden.delete(id);
+         failed.delete(id);
+diff --git a/web/src/lib/aeButtonLook.test.ts b/web/src/lib/aeButtonLook.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..13af4ed922f7c710d45d32c4f9c7a521f6b9a76b
+--- /dev/null
++++ b/web/src/lib/aeButtonLook.test.ts
+@@ -0,0 +1,29 @@
++import { describe, expect, it } from "vitest";
++import { AE_BADGE_ON_FILL } from "./aeButtonLook";
++
++const lum = (hex: string) => {
++  const [r, g, b] = [1, 3, 5].map((i) => {
++    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
++    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
++  });
++  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
++};
++const ratio = (a: string, b: string) => {
++  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
++  return (hi + 0.05) / (lo + 0.05);
++};
++const pick = (re: RegExp) => AE_BADGE_ON_FILL.match(re)?.[1];
++
++describe("the Recommended badge on a filled tile", () => {
++  // An opaque chip reads the same on every palette's primary fill (violet, Dracula, nord...).
++  it.each([
++    ["light", /(?:^| )bg-\[(#[0-9a-f]{6})\]/i, /(?:^| )text-\[(#[0-9a-f]{6})\]/i],
++    ["dark", /dark:bg-\[(#[0-9a-f]{6})\]/i, /dark:text-\[(#[0-9a-f]{6})\]/i],
++  ])("has an opaque %s chip whose label passes 4.5:1", (_mode, bg, text) => {
++    const back = pick(bg);
++    const fore = pick(text);
++    expect(back).toBeTruthy();
++    expect(fore).toBeTruthy();
++    expect(ratio(back!, fore!)).toBeGreaterThanOrEqual(4.5);
++  });
++});
+diff --git a/web/src/lib/aeButtonLook.ts b/web/src/lib/aeButtonLook.ts
+index 791fd93a37e5883927c2bba02b16574845163390..446768679ced003adab0064edcbc850ff96387c4 100644
+--- a/web/src/lib/aeButtonLook.ts
++++ b/web/src/lib/aeButtonLook.ts
+@@ -26,9 +26,9 @@ export const AE_TILE_MAIN =
+ export const AE_BADGE =
+   "ml-1.5 inline-block rounded-full border border-brand-accent/60 bg-brand-accent/[0.18] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-pink-700 dark:text-[#f9a8d4]";
+ 
+-/** The Recommended badge on a filled button: dark primary in light, light primary in dark. */
++/** The Recommended badge on a filled button: an opaque pink chip, so it passes on every palette's fill. */
+ export const AE_BADGE_ON_FILL =
+-  "ml-1.5 inline-block rounded-full border border-[rgba(249,168,212,.7)] bg-white/10 px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-[#ffd1e5] dark:border-[rgba(190,24,93,.6)] dark:bg-[rgba(223,60,133,.12)] dark:text-[#9d174d]";
++  "ml-1.5 inline-block rounded-full border border-[#f9a8d4] bg-[#fdf2f8] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-[#9d174d] dark:border-[#be185d] dark:bg-[#fdf2f8] dark:text-[#9d174d]";
+ 
+ /** Explain more as words, with a circled "?". */
+ export const AE_EXPLAIN =
+diff --git a/web/src/lib/aeComposerAnswer.ts b/web/src/lib/aeComposerAnswer.ts
+index 7fcfdf868b2a459747752e0452ba6ed9ce8d3b16..76e17a036a7b0c8f1eeca7369da9748c3c799364 100644
+--- a/web/src/lib/aeComposerAnswer.ts
++++ b/web/src/lib/aeComposerAnswer.ts
+@@ -17,7 +17,8 @@ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+     (text: string, files?: readonly File[]): boolean => {
+       if (files && files.length > 0) return false;
+       const list = queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY);
+-      const hit = aeComposerAnswer(text, list ? aeShownItems(list.items) : undefined, sessionId);
++      const shown = list ? aeShownItems(list.items, list.degraded.length === 0) : undefined;
++      const hit = aeComposerAnswer(text, shown, sessionId);
+       if (!hit) return false;
+       try {
+         aeAnswerItem(hit.item, hit.choice);
+diff --git a/web/src/lib/aeQueuePersist.ts b/web/src/lib/aeQueuePersist.ts
+index 09613e95c3daaee6857abe7a83fc354c3acffa6c..44e7e6d6807686115a9ebb1c7510090e9325b85c 100644
+--- a/web/src/lib/aeQueuePersist.ts
++++ b/web/src/lib/aeQueuePersist.ts
+@@ -24,6 +24,7 @@ import { isAeSplitPane } from "@/lib/aeSplitLayout";
+ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
+ import { randomUUID } from "@/lib/randomUUID";
+ import { readComposerDraft } from "@/lib/replyDraft";
++import { aeHideRestoredAnswers } from "@/lib/aeAnsweredHere";
+ import { type AeQueuedAction, aeReadQueuedAction } from "@/lib/aeQueuedActions";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import { useChatStore, type QueuedMessage } from "@/store/chatStore";
+@@ -402,6 +403,8 @@ async function restore(): Promise<void> {
+       ],
+     }));
+   }
++  // [ae] A card answered before the reload stays hidden while its answer waits in the queue.
++  aeHideRestoredAnswers(restored);
+   writeQueue(useChatStore.getState().queuedMessages);
+ 
+   const heldBack = restored.length - auto;
+diff --git a/web/src/lib/aeQueuedActions.ts b/web/src/lib/aeQueuedActions.ts
+index 273afab64b5d8d3f58b47f663ac7747de3167ad9..a4f9e4cf03f862d48a7d4c51f046ef7c05acbd73 100644
+--- a/web/src/lib/aeQueuedActions.ts
++++ b/web/src/lib/aeQueuedActions.ts
+@@ -21,6 +21,8 @@ export interface AeQueuedAction {
+   stepName?: string;
+   reason?: AeDismissReason;
+   answer?: string;
++  /** An answer too long for the answer route: the line carries it and nothing is posted. */
++  lineOnly?: boolean;
+ }
+ 
+ const KINDS = new Set(["answer", "dismiss", "explain", "step-dismiss"]);
+@@ -43,10 +45,11 @@ export function aeReadQueuedAction(raw: unknown): AeQueuedAction | undefined {
+     action.reason = r.reason as AeDismissReason;
+   }
+   if (typeof r.answer === "string") action.answer = r.answer;
++  if (r.lineOnly === true && action.kind === "answer") action.lineOnly = true;
+   if ((action.kind === "dismiss" || action.kind === "step-dismiss") && !action.reason)
+     return undefined;
+   if (action.kind === "step-dismiss" && !action.stepId) return undefined;
+-  if (action.kind === "answer" && !action.answer) return undefined;
++  if (action.kind === "answer" && !action.answer && !action.lineOnly) return undefined;
+   return action;
+ }
+ 
+@@ -148,6 +151,14 @@ export async function aeQueuedSent(
+   action: AeQueuedAction,
+   queryClient: QueryClient | null,
+ ): Promise<void> {
++  if (action.lineOnly) {
++    if (inFlight.get(action.itemId)?.action === action) {
++      inFlight.delete(action.itemId);
++      changed();
++    }
++    await queryClient?.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++    return;
++  }
+   inFlight.set(action.itemId, { action, token: ++nextToken });
+   changed();
+   try {
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index d556388d41dbf09101ec7c3bfedd63049c9f5385..be8af3028f1e9c87d4b6d7c35aeb72f55d2357b2 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -36,6 +36,7 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+ import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { aeProgressSteps, parseAeProgress } from "@/lib/aeProgress";
+ import { aeInboxItems } from "@/lib/aeWaitingInbox";
++import { aeHideAnswered, aeResetAnsweredHere } from "@/lib/aeAnsweredHere";
+ 
+ beforeEach(() => fetchMock.mockReset());
+ 
+@@ -190,6 +191,18 @@ describe("what is on the user in one chat", () => {
+     expect(aeOnYouCount(view({ s11: "card_budget" }), others, "s1")).toBe(2);
+   });
+ 
++  it("counts a step whose card was answered here as covered: the count drops and no step row shows", () => {
++    aeResetAnsweredHere();
++    const linked = view({ s11: "card_budget" });
++    expect(aeOnYouCount(linked, [budget], "s1")).toBe(2);
++    aeHideAnswered("card_budget");
++    // The shown list no longer has the card; its step must not come back as a row or a count.
++    expect(aeOnYouCount(linked, [], "s1")).toBe(1);
++    expect(aeMovesWithoutCard(linked, [], "s1").map((step) => step.id)).toEqual(["s17"]);
++    expect(aeInboxItems([], linked, "s1").map((one) => one.id)).toEqual(["step:s1:s17"]);
++    aeResetAnsweredHere();
++  });
++
+   it("counts the questions alone with no record or an older server's view", () => {
+     expect(aeOnYouCount(null, [budget], "s1")).toBe(1);
+     expect(aeOnYouCount(undefined, undefined, "s1")).toBe(0);
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index c34bb0eec9319ff748fc2733cdff5fa83cabc0c9..f0c7ad58c1a0e2eabc6fa240d4058d13231ddd8c 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -16,7 +16,7 @@ import {
+ } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+-import { aeShownItems, useAeAnsweredHere } from "@/lib/aeAnsweredHere";
++import { aeAnsweredHidden, aeShownItems, useAeAnsweredHere } from "@/lib/aeAnsweredHere";
+ 
+ export type AeWaitingKind =
+   "decide" | "task" | "look" | "vote" | "run" | "merge" | "conflict" | "stopped";
+@@ -224,10 +224,21 @@ export function aeMovesWithoutCard(
+ ): AeProgressCheckpoint[] {
+   if (!view?.plan) return [];
+   return aeYourMoves(view).filter(
+-    (step) => !onMerge(step) && !aeWaitingForStep(questions, sessionId, step, family),
++    (step) => !onMerge(step) && !coveredBy(questions, sessionId, step, family),
+   );
+ }
+ 
++/** A listed card covers its step, and so does its card answered in this tab (hidden, not gone). */
++function coveredBy(
++  questions: readonly AeWaitingItem[],
++  sessionId: string | null | undefined,
++  step: AeProgressCheckpoint,
++  family?: ReadonlySet<string>,
++): boolean {
++  if (step.cardId && aeAnsweredHidden(step.cardId)) return true;
++  return aeWaitingForStep(questions, sessionId, step, family) !== null;
++}
++
+ const onMerge = (step: AeProgressCheckpoint) => step.owner.startsWith("pr:");
+ 
+ /** The waiting list's ids for this chat's merge waits, which are never a row. */
+@@ -256,7 +267,7 @@ export function aeOnYouCount(
+   const questions = aeChatQuestions(items, sessionId, family);
+   if (!view?.plan) return questions.length;
+   const covered = aeYourMoves(view).filter((step) =>
+-    aeWaitingForStep(questions, sessionId, step, family),
++    coveredBy(questions, sessionId, step, family),
+   ).length;
+   return questions.length + Math.max(0, view.plan.onYou - covered);
+ }
+@@ -325,7 +336,7 @@ const countsByList = new WeakMap<readonly AeWaitingItem[], Map<string, number>>(
+ 
+ function countsOf(list: AeWaitingList | undefined): ReadonlyMap<string, number> {
+   if (!list) return NO_CARDS;
+-  const shown = aeShownItems(list.items);
++  const shown = aeShownItems(list.items, list.degraded.length === 0);
+   let counts = countsByList.get(shown);
+   if (!counts) {
+     counts = aeOpenCardCounts(shown);
+@@ -382,8 +393,8 @@ export function useAeOpenCards(sessionId: string): number {
+  */
+ export function useAeWaitingShown(): readonly AeWaitingItem[] | undefined {
+   useAeAnsweredHere();
+-  const items = useAeWaitingList().data?.items;
+-  return items ? aeShownItems(items) : undefined;
++  const list = useAeWaitingList().data;
++  return list ? aeShownItems(list.items, list.degraded.length === 0) : undefined;
+ }
+ 
+ /** The older cards `cardId` replaced that can still be put back, as of `nowSec`. */
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 664395c5ba9cad79eeebcf662e776544703f9b4c..e04c8224ab5595c06037733d026e87abfcaaf381 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -12,6 +12,7 @@ import {
+   aeMovesWithoutCard,
+   aeStepMessageUrl,
+   aeWaitingIsCard,
++  aeWaitingIsOwn,
+ } from "@/lib/aeWaitingCards";
+ import type { AeQueuedAction } from "@/lib/aeQueuedActions";
+ import {
+@@ -22,8 +23,6 @@ import {
+   aeExplainLine,
+   aeStepClearedLine,
+   aeStepDoneLine,
+-  aeItemMarkers,
+-  aeMarkerText,
+   aeStepIdOf,
+ } from "@/lib/aeWaitingActions";
+ import { aeHideAnswered } from "@/lib/aeAnsweredHere";
+@@ -80,6 +79,25 @@ export function aeInboxItems(
+   return [...listed, ...steps];
+ }
+ 
++/**
++ * The rows the track's "N on you" adds to the cards: this chat's and its family's. With a plan the
++ * server's count already holds this chat's own plan steps, so those are left out; its conflict
++ * and stopped rows are not plan steps and always count. The master chat counts none here.
++ */
++export function aeOwnRowsOnYou(
++  inbox: readonly AeWaitingItem[],
++  sessionId: string | null | undefined,
++  family: ReadonlySet<string> | undefined,
++  { plan, master }: { plan: boolean; master: boolean },
++): number {
++  if (master || !sessionId) return 0;
++  return inbox.filter(
++    (item) =>
++      aeWaitingIsOwn(item, sessionId, family) &&
++      (item.session_id !== sessionId || !plan || !item.id.startsWith("step:")),
++  ).length;
++}
++
+ export interface AeInboxGroup {
+   sessionId: string;
+   title: string;
+@@ -166,9 +184,10 @@ export function aeAnswerItem(item: AeWaitingItem, text: string): void {
+   }
+   const line = aeAnswerLine(item, text);
+   // Hidden here at once: the line may wait in the queue while the chat works.
+-  aeHideAnswered(item.id, aeItemMarkers(item).map(aeMarkerText));
++  aeHideAnswered(item.id);
+   if (text.length > AE_CARD_ANSWER_MAX) {
+-    aeDeliver(sessionId, line);
++    // The line alone carries it; the action only reports a failed send, so the card comes back.
++    aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, lineOnly: true });
+     return;
+   }
+   aeDeliver(sessionId, line, { kind: "answer", itemId: item.id, sessionId, answer: text });
+@@ -218,7 +237,8 @@ export function aeComposerAnswer(
+   if (!said || !items || !sessionId) return null;
+   const hits: { item: AeWaitingItem; choice: string }[] = [];
+   for (const item of items) {
+-    if (item.session_id !== sessionId || !aeWaitingIsCard(item)) continue;
++    // A card whose answer the server already has is not answered twice.
++    if (item.session_id !== sessionId || !aeWaitingIsCard(item) || item.answered_pending) continue;
+     const choice = item.choices.find((c) => c.trim().toLowerCase() === said);
+     if (choice !== undefined) hits.push({ item, choice });
+   }
+diff --git a/web/src/lib/aeWaitingRound3.test.ts b/web/src/lib/aeWaitingRound3.test.ts
+index 52bf7a18149bb95850d69bdeea1449f55308bd42..d71b968a8dd41164365ff4db359de135bac266e3 100644
+--- a/web/src/lib/aeWaitingRound3.test.ts
++++ b/web/src/lib/aeWaitingRound3.test.ts
+@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ const fetchMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ 
+-import { aeAnsweredHidden, aeResetAnsweredHere } from "@/lib/aeAnsweredHere";
++import { aeAnsweredHidden, aeAnswerFailed, aeResetAnsweredHere } from "@/lib/aeAnsweredHere";
++import { aeActionNotSent, aeQueuedSent } from "@/lib/aeQueuedActions";
+ import { type AePrCard, aePrConflicts } from "@/lib/aePrs";
+ import { type AeWaitingItem, aeReplacedBy } from "@/lib/aeWaitingCards";
+ import {
+@@ -11,6 +12,7 @@ import {
+   aeChatSummary,
+   aeComposerAnswer,
+   aeConflictItemFor,
++  aeOwnRowsOnYou,
+   aeFixConflicts,
+   aeRestoreCard,
+ } from "@/lib/aeWaitingInbox";
+@@ -68,6 +70,42 @@ describe("composer text as a card's answer", () => {
+   });
+ });
+ 
++describe("round 3 review fixes", () => {
++  it("does not answer a card whose answer the server already has", () => {
++    expect(aeComposerAnswer("Build as drawn", [item({ answered_pending: true })], "s1")).toBeNull();
++  });
++
++  it("gives an answer too long for the answer route a line-only action, so a failed send shows the card again", async () => {
++    const long = "x".repeat(2001);
++    aeAnswerItem(item({ choices: [] }), long);
++    const queuedLine = useChatStore.getState().queuedMessages[0];
++    expect(queuedLine.aeAction).toEqual({
++      kind: "answer",
++      itemId: "card_a",
++      sessionId: "s1",
++      lineOnly: true,
++    });
++    expect(aeAnsweredHidden("card_a")).toBe(true);
++    aeActionNotSent(queuedLine.aeAction!);
++    expect(aeAnswerFailed("card_a")).toBe(true);
++    // Sent, it posts nothing: the line alone carries the answer.
++    await aeQueuedSent(queuedLine.aeAction!, null);
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("counts this chat's conflict rows on the track with or without a plan, and its plan steps only without", () => {
++    const rows = [
++      item({ id: "conflict:o/r#5", kind: "conflict", choices: [] }),
++      item({ id: "step:s1:a", kind: "task", choices: [] }),
++      item({ id: "step:s2:b", kind: "task", choices: [], session_id: "s2" }),
++    ];
++    const family = new Set(["s2"]);
++    expect(aeOwnRowsOnYou(rows, "s1", family, { plan: true, master: false })).toBe(2);
++    expect(aeOwnRowsOnYou(rows, "s1", family, { plan: false, master: false })).toBe(3);
++    expect(aeOwnRowsOnYou(rows, "s1", family, { plan: false, master: true })).toBe(0);
++  });
++});
++
+ describe("a chat's line in the grouped inbox", () => {
+   it("counts answers, steps, pull requests and stopped, with a red mark", () => {
+     const group = {
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 784d71bc7ff305823039f6447e4736df2d0bd67f..ac9e4d55f9fff8e116184a387f367113beaf7601 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -2013,7 +2013,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+ 
+   dequeueMessage: (queueId) => {
+     const gone = get().queuedMessages.find((m) => m.queueId === queueId);
+-    if (gone) aeAnsweredDequeued(gone.text, gone.aeAction?.itemId);
++    if (gone) aeAnsweredDequeued(gone.aeAction);
+     setActive((s) => ({
+       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
+     }));

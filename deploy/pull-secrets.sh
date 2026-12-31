@@ -15,8 +15,8 @@
 #                                  OMNIGENT_OIDC_CLIENT_SECRET, OMNIGENT_OIDC_COOKIE_SECRET, optional: AE_GITHUB_TOKEN,
 #                                  AE_FABRIC_WAKE_URL_AETRAINING, AE_FABRIC_SUSPEND_KEY_AETRAINING, AE_FABRIC_CAPACITIES_URL,
 #                                  AE_FABRIC_CAPACITIES_KEY, AE_DATABRICKS_CLIENT_ID, AE_DATABRICKS_CLIENT_SECRET,
-#                                  AE_AZURE_COST_TENANT_ID, AE_AZURE_COST_CLIENT_ID, AE_AZURE_COST_CLIENT_SECRET, AE_SHARED_ACCOUNTS_KEY, AE_CARD_SECRETS_KEY, AE_DECISION_API_KEY, AE_DECISION_ENDPOINT, AE_SPEECH_KEY  (the server)
-#   /secure/env/omnigent-host.env  CLAUDE_CODE_OAUTH_TOKEN      (the host)
+#                                  AE_AZURE_COST_TENANT_ID, AE_AZURE_COST_CLIENT_ID, AE_AZURE_COST_CLIENT_SECRET, AE_SHARED_ACCOUNTS_KEY, AE_CARD_SECRETS_KEY, AE_DECISION_API_KEY, AE_DECISION_ENDPOINT, AE_SPEECH_KEY, AE_GUEST_GIST_TOKEN, AE_GUEST_GIST_ID, AE_COMMUNITY_POST_TOKEN, AE_ACCESS_BROKER_KEY  (the server)
+#   /secure/env/omnigent-host.env  CLAUDE_CODE_OAUTH_TOKEN, optional: AE_AZURE_OPENAI_BACKUP_KEY, AE_AZURE_OPENAI_BACKUP_SC_KEY (the host)
 #
 # The non-secret settings live in config/server.env and config/host.env (from
 # the .example files), never here. The OIDC pair (2026-10-14,
@@ -66,6 +66,11 @@ KV_CF_ACCESS_CLIENT_SECRET="${KV_CF_ACCESS_CLIENT_SECRET:-cf-access-svc-taskstor
 KV_OIDC_CLIENT_SECRET="${KV_OIDC_CLIENT_SECRET:-omnigent-oidc-client-secret}"
 KV_OIDC_COOKIE_SECRET="${KV_OIDC_COOKIE_SECRET:-omnigent-oidc-cookie-secret}"
 KV_CLAUDE_CODE_OAUTH_TOKEN="${KV_CLAUDE_CODE_OAUTH_TOKEN:-claude-code-oauth-token}"
+# Optional, host only: a manually selected Azure OpenAI backup provider.
+KV_AZURE_OPENAI_BACKUP_KEY="${KV_AZURE_OPENAI_BACKUP_KEY:-azure-openai-backup-key}"
+# Optional, host only (2026-12-02): one key for a second Azure OpenAI resource whose
+# deployments back several providers (deploy/README.md "Optional Azure OpenAI backup").
+KV_AZURE_OPENAI_BACKUP_SC_KEY="${KV_AZURE_OPENAI_BACKUP_SC_KEY:-azure-openai-backup-sc-key}"
 # Optional (2026-09-24, the Your move page's pull request section; since the
 # PR cards' Merge button the same day, read and write): a fine-grained token
 # on the repos the sessions open pull requests in, scopes in deploy/README.md.
@@ -81,6 +86,17 @@ KV_DECISION_ENDPOINT="${KV_DECISION_ENDPOINT:-foundry-decision-endpoint}"
 # Optional (2026-11-09, the natural voices in Speak replies): the Azure Speech key. The region is
 # plain config (AE_SPEECH_REGION in config/server.env). Absent, replies use the device's voices.
 KV_AZURE_SPEECH_KEY="${KV_AZURE_SPEECH_KEY:-azure-speech-key}"
+# Optional (2026-12-10, the Livestreams card): a token with Gists access and the guest pipeline's
+# gist id. Absent, the card stays off.
+KV_GUEST_GIST_TOKEN="${KV_GUEST_GIST_TOKEN:-guest-pipeline-gist-token}"
+KV_GUEST_GIST_ID="${KV_GUEST_GIST_ID:-guest-pipeline-gist-id}"
+# Optional (2026-12-11, Draft reply on the Admin Center's From the community rows): a token
+# that may comment on issues and pull requests of the owner's public repositories and nothing
+# else. Absent, an approved reply is posted with AE_GITHUB_TOKEN.
+KV_COMMUNITY_POST_TOKEN="${KV_COMMUNITY_POST_TOKEN:-omnigent-ae-community-post-token}"
+# Optional (2026-12-24, access requests): the box key of the off-box access broker, which runs
+# only its listed jobs. Absent (or without AE_ACCESS_BROKER_URL), access requests are off.
+KV_ACCESS_BROKER_KEY="${KV_ACCESS_BROKER_KEY:-ae-access-broker-box-key}"
 # Optional (2026-10-16, the Admin Center's Fabric section): the aetraining capacity's
 # Logic App wake URL (the shared wake link; its query carries the trigger's
 # signature) and the suspend key that turns on Off for it. Absent, the page
@@ -95,7 +111,7 @@ KV_FABRIC_SUSPEND_KEY_AETRAINING="${KV_FABRIC_SUSPEND_KEY_AETRAINING:-aetraining
 # each; without them it shows only the AE_FABRIC_WAKE_URL_<NAME> ones, as before.
 KV_FABRIC_CAPACITIES_URL="${KV_FABRIC_CAPACITIES_URL:-fabric-capacities-url}"
 KV_FABRIC_CAPACITIES_KEY="${KV_FABRIC_CAPACITIES_KEY:-fabric-capacities-key}"
-# Optional (2026-10-19, the Admin Center's Databricks section): the ae-admin-center
+# Optional (2026-10-19, the Admin Center's Databricks section): the Admin Center's
 # service principal's OAuth client ID and secret on the AWS workspace. Both are
 # needed; absent, the section says how to add them.
 KV_DATABRICKS_CLIENT_ID="${KV_DATABRICKS_CLIENT_ID:-databricks-mvp-client-id}"
@@ -126,11 +142,12 @@ MODE=640
 # them (secrets_health.py, 2026-10-22).
 SERVER_KEYS=(POSTGRES_PASSWORD AE_CF_ACCESS_CLIENT_ID AE_CF_ACCESS_CLIENT_SECRET OMNIGENT_OIDC_CLIENT_SECRET OMNIGENT_OIDC_COOKIE_SECRET)
 HOST_KEYS=(CLAUDE_CODE_OAUTH_TOKEN)
+HOST_OPTIONAL_KEYS=(AE_AZURE_OPENAI_BACKUP_KEY AE_AZURE_OPENAI_BACKUP_SC_KEY)
 # The Admin Center's Secrets section lists both server arrays from its own copy
 # (packages/ae_omni_policies/src/ae_omni_policies/secrets_health.py, with what
 # each key turns on); a test fails when the two differ, so a new key goes there too.
 # Written when the vault has them, reported but never required by --check.
-SERVER_OPTIONAL_KEYS=(AE_GITHUB_TOKEN AE_FABRIC_WAKE_URL_AETRAINING AE_FABRIC_SUSPEND_KEY_AETRAINING AE_FABRIC_CAPACITIES_URL AE_FABRIC_CAPACITIES_KEY AE_DATABRICKS_CLIENT_ID AE_DATABRICKS_CLIENT_SECRET AE_AZURE_COST_TENANT_ID AE_AZURE_COST_CLIENT_ID AE_AZURE_COST_CLIENT_SECRET AE_SHARED_ACCOUNTS_KEY AE_CARD_SECRETS_KEY AE_DECISION_API_KEY AE_DECISION_ENDPOINT AE_SPEECH_KEY)
+SERVER_OPTIONAL_KEYS=(AE_GITHUB_TOKEN AE_FABRIC_WAKE_URL_AETRAINING AE_FABRIC_SUSPEND_KEY_AETRAINING AE_FABRIC_CAPACITIES_URL AE_FABRIC_CAPACITIES_KEY AE_DATABRICKS_CLIENT_ID AE_DATABRICKS_CLIENT_SECRET AE_AZURE_COST_TENANT_ID AE_AZURE_COST_CLIENT_ID AE_AZURE_COST_CLIENT_SECRET AE_SHARED_ACCOUNTS_KEY AE_CARD_SECRETS_KEY AE_DECISION_API_KEY AE_DECISION_ENDPOINT AE_SPEECH_KEY AE_GUEST_GIST_TOKEN AE_GUEST_GIST_ID AE_COMMUNITY_POST_TOKEN AE_ACCESS_BROKER_KEY)
 
 usage() {
   # The header comment, up to the first blank-free `set` line.
@@ -172,15 +189,15 @@ check() {
         rc=1
       fi
     done
-    if [ "$f" = "$SERVER_ENV" ]; then
-      for k in "${SERVER_OPTIONAL_KEYS[@]}"; do
-        if grep -qs "^${k}=." "$f"; then
-          printf '  ok     %s (optional)\n' "$k"
-        else
-          printf '  absent %s (optional)\n' "$k"
-        fi
-      done
-    fi
+    local optional_keys=("${SERVER_OPTIONAL_KEYS[@]}")
+    [ "$f" = "$HOST_ENV" ] && optional_keys=("${HOST_OPTIONAL_KEYS[@]}")
+    for k in "${optional_keys[@]}"; do
+      if grep -qs "^${k}=." "$f"; then
+        printf '  ok     %s (optional)\n' "$k"
+      else
+        printf '  absent %s (optional)\n' "$k"
+      fi
+    done
   done
   return "$rc"
 }
@@ -264,7 +281,9 @@ main() {
   local AE_FABRIC_CAPACITIES_URL AE_FABRIC_CAPACITIES_KEY
   local AE_DATABRICKS_CLIENT_ID AE_DATABRICKS_CLIENT_SECRET AE_SHARED_ACCOUNTS_KEY AE_CARD_SECRETS_KEY
   local AE_AZURE_COST_TENANT_ID AE_AZURE_COST_CLIENT_ID AE_AZURE_COST_CLIENT_SECRET
-  local AE_DECISION_API_KEY AE_DECISION_ENDPOINT AE_SPEECH_KEY
+  local AE_DECISION_API_KEY AE_DECISION_ENDPOINT AE_SPEECH_KEY AE_AZURE_OPENAI_BACKUP_KEY
+  local AE_AZURE_OPENAI_BACKUP_SC_KEY AE_GUEST_GIST_TOKEN AE_GUEST_GIST_ID
+  local AE_COMMUNITY_POST_TOKEN AE_ACCESS_BROKER_KEY
   note "reading ${#SERVER_KEYS[@]} + ${#HOST_KEYS[@]} secrets from vault '$VAULT'"
   fetch POSTGRES_PASSWORD "$KV_POSTGRES_PASSWORD"
   fetch AE_CF_ACCESS_CLIENT_ID "$KV_CF_ACCESS_CLIENT_ID"
@@ -272,6 +291,8 @@ main() {
   fetch OMNIGENT_OIDC_CLIENT_SECRET "$KV_OIDC_CLIENT_SECRET"
   fetch OMNIGENT_OIDC_COOKIE_SECRET "$KV_OIDC_COOKIE_SECRET"
   fetch CLAUDE_CODE_OAUTH_TOKEN "$KV_CLAUDE_CODE_OAUTH_TOKEN"
+  fetch_optional AE_AZURE_OPENAI_BACKUP_KEY "$KV_AZURE_OPENAI_BACKUP_KEY" "the Azure OpenAI backup provider"
+  fetch_optional AE_AZURE_OPENAI_BACKUP_SC_KEY "$KV_AZURE_OPENAI_BACKUP_SC_KEY" "the second Azure OpenAI resource's providers"
   fetch_optional AE_GITHUB_TOKEN "$KV_GITHUB_TOKEN" "the Your move page's pull request section"
   fetch_optional AE_FABRIC_WAKE_URL_AETRAINING "$KV_FABRIC_WAKE_URL_AETRAINING" "the Admin Center's aetraining card"
   fetch_optional AE_FABRIC_SUSPEND_KEY_AETRAINING "$KV_FABRIC_SUSPEND_KEY_AETRAINING" "Off on the Admin Center's aetraining card"
@@ -287,6 +308,10 @@ main() {
   fetch_optional AE_DECISION_API_KEY "$KV_DECISION_API_KEY" "the Decision-1 preset advisor"
   fetch_optional AE_DECISION_ENDPOINT "$KV_DECISION_ENDPOINT" "the Decision-1 preset advisor"
   fetch_optional AE_SPEECH_KEY "$KV_AZURE_SPEECH_KEY" "the natural voices in Speak replies"
+  fetch_optional AE_GUEST_GIST_TOKEN "$KV_GUEST_GIST_TOKEN" "the Livestreams card"
+  fetch_optional AE_GUEST_GIST_ID "$KV_GUEST_GIST_ID" "the Livestreams card"
+  fetch_optional AE_COMMUNITY_POST_TOKEN "$KV_COMMUNITY_POST_TOKEN" "a separate token for Draft reply posts"
+  fetch_optional AE_ACCESS_BROKER_KEY "$KV_ACCESS_BROKER_KEY" "access requests through the off-box broker"
 
   local stamp
   stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -343,11 +368,29 @@ main() {
     if [ -n "$AE_SPEECH_KEY" ]; then
       printf '%s=%s\n' AE_SPEECH_KEY "$AE_SPEECH_KEY"
     fi
+    if [ -n "$AE_GUEST_GIST_TOKEN" ]; then
+      printf '%s=%s\n' AE_GUEST_GIST_TOKEN "$AE_GUEST_GIST_TOKEN"
+    fi
+    if [ -n "$AE_GUEST_GIST_ID" ]; then
+      printf '%s=%s\n' AE_GUEST_GIST_ID "$AE_GUEST_GIST_ID"
+    fi
+    if [ -n "$AE_COMMUNITY_POST_TOKEN" ]; then
+      printf '%s=%s\n' AE_COMMUNITY_POST_TOKEN "$AE_COMMUNITY_POST_TOKEN"
+    fi
+    if [ -n "$AE_ACCESS_BROKER_KEY" ]; then
+      printf '%s=%s\n' AE_ACCESS_BROKER_KEY "$AE_ACCESS_BROKER_KEY"
+    fi
   } > "$tmp/server.env"
   {
     printf '# Written by deploy/pull-secrets.sh (omnigent-ae) at %s. Do not edit; rerun the script.\n' "$stamp"
     printf '# Read by the ae-omnigent-host user unit (EnvironmentFile).\n'
     printf '%s=%s\n' CLAUDE_CODE_OAUTH_TOKEN "$CLAUDE_CODE_OAUTH_TOKEN"
+    if [ -n "$AE_AZURE_OPENAI_BACKUP_KEY" ]; then
+      printf '%s=%s\n' AE_AZURE_OPENAI_BACKUP_KEY "$AE_AZURE_OPENAI_BACKUP_KEY"
+    fi
+    if [ -n "$AE_AZURE_OPENAI_BACKUP_SC_KEY" ]; then
+      printf '%s=%s\n' AE_AZURE_OPENAI_BACKUP_SC_KEY "$AE_AZURE_OPENAI_BACKUP_SC_KEY"
+    fi
   } > "$tmp/host.env"
 
   note "placing $SERVER_ENV and $HOST_ENV ($MODE $OWNER:$GROUP; sudo may prompt)"

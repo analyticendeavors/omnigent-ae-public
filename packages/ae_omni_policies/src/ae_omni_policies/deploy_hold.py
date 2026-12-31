@@ -31,6 +31,23 @@ when this one replaced it). A record without them reads as before.
 :meth:`DeployHoldStore.set_via_master` never shortens a hold that is running, and
 :meth:`DeployHoldStore.end_via_master` ends only a hold the same user set through the master
 chat, putting the covered hold back when it still runs.
+
+2026-12-11: a hold is an owner hold (``kind`` ``"owner"``, also what a record with no ``kind``
+reads as) or a chat hold (``kind`` ``"chat"``, with ``session_id`` and ``title``). Measured from
+journald, 12 holds blocked 1056 passes from 2026-12-06 to 12-11, because nothing ended a hold
+when the chat that wanted it went idle. A chat hold is set by a chat for itself (or by the master
+chat for one chat, ``for_session``); the server ends it when that chat goes idle, closes or
+fails (:func:`ae_omni_policies.deploy_hold_release.check`), and ``deploy/auto-update.sh``
+lets a server-only release through it. An owner hold (Admin Center, a direct call with no chat,
+the master chat with no ``for_session``) runs to its time limit as before. A chat never shortens
+or replaces an owner hold in force (:meth:`DeployHoldStore.set_for_chat`). A chat idle on
+purpose, waiting on the owner, loses its hold: intended. Known gap, not fixed: an agent that
+calls the route directly with no chat gets an owner hold. When a chat hold ends, a small
+``released`` note (who, why, when) stays for an hour in a sibling file, for ``deploy_status``.
+
+The CLI prints a ``chat <session_id>`` line BEFORE the last line for a chat hold; the last line
+stays exactly ``held <until epoch> <set_by>``, so a script that reads only the last line treats
+every hold as an owner hold (today's behaviour, safe).
 """
 
 from __future__ import annotations
@@ -60,6 +77,12 @@ MAX_HOURS = 3
 _MAX_SPAN_S = MAX_HOURS * 3600 + 60
 CODE_NOT_SAVED = "deploy_hold_not_saved"
 VIA_MASTER = "master_chat"
+KIND_OWNER = "owner"
+KIND_CHAT = "chat"
+RELEASE_REASONS = ("idle", "closed", "failed")
+#: How long a released note stays for ``deploy_status``.
+RELEASED_KEEP_S = 3600
+_TITLE_CAP = 80
 _SPACE = re.compile(r"\s+")
 
 
@@ -72,7 +95,10 @@ class HoldRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hours: StrictInt = Field(ge=CHOICES[0], le=MAX_HOURS)
-    via: Literal["master_chat"] | None = None
+    via: Literal["master_chat", "chat"] | None = None
+    #: With ``via`` ``"chat"``: the chat the hold is for (the caller's own, or the one the master
+    #: chat names).
+    session_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class HoldView(BaseModel):
@@ -85,6 +111,10 @@ class HoldView(BaseModel):
     remaining_s: int
     choices: list[int]
     error: str | None
+    kind: str | None = None
+    session_id: str | None = None
+    title: str | None = None
+    released: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +123,10 @@ class Covered:
 
     until: int
     by: str
+    kind: str = KIND_OWNER
+    session_id: str | None = None
+    title: str | None = None
+    first_set_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +138,11 @@ class Hold:
     set_by: str
     via: str | None = None
     covers: Covered | None = None
+    kind: str = KIND_OWNER
+    session_id: str | None = None
+    title: str | None = None
+    #: A chat hold: when its chat first held (renewals keep it); the 3 hour cap counts from it.
+    first_set_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +175,13 @@ def _now(now: int | None) -> int:
     return int(time.time()) if now is None else now
 
 
+def _plain_epoch(value: object) -> int | None:
+    """*value* when it is a plausible whole epoch time, else ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 < value < _MAX_EPOCH_S:
+        return value
+    return None
+
+
 def _parse(raw: object) -> Hold:
     """A stored hold, checked; raises ValueError with the reason when it is not one."""
     if not isinstance(raw, dict):
@@ -166,8 +212,52 @@ def _parse(raw: object) -> Hold:
             and isinstance(c_by, str)
             and c_by.strip()
         ):
-            covers = Covered(until=c_until, by=c_by)
-    return Hold(until=until, set_at=set_at, set_by=set_by, via=via, covers=covers)
+            c_sid = raw_covers.get("session_id")
+            c_chat = (
+                raw_covers.get("kind") == KIND_CHAT
+                and isinstance(c_sid, str)
+                and bool(c_sid.strip())
+                and not _SPACE.search(c_sid.strip())
+            )
+            c_title = raw_covers.get("title")
+            c_first = raw_covers.get("first_set_at")
+            covers = Covered(
+                until=c_until,
+                by=c_by,
+                kind=KIND_CHAT if c_chat else KIND_OWNER,
+                session_id=c_sid.strip() if c_chat and isinstance(c_sid, str) else None,
+                title=(
+                    _clip(c_title)
+                    if c_chat and isinstance(c_title, str) and c_title.strip()
+                    else None
+                ),
+                first_set_at=_plain_epoch(c_first) if c_chat else None,
+            )
+    # 2026-12-11: no ``kind`` (an old file), or a chat hold with no chat id, reads as owner.
+    session_id = raw.get("session_id")
+    chat = (
+        raw.get("kind") == KIND_CHAT
+        and isinstance(session_id, str)
+        and bool(session_id.strip())
+        and not _SPACE.search(session_id.strip())
+    )
+    title = raw.get("title")
+    return Hold(
+        first_set_at=_plain_epoch(raw.get("first_set_at")) if chat else None,
+        until=until,
+        set_at=set_at,
+        set_by=set_by,
+        via=via,
+        covers=covers,
+        kind=KIND_CHAT if chat else KIND_OWNER,
+        session_id=session_id.strip() if chat and isinstance(session_id, str) else None,
+        title=_clip(title) if chat and isinstance(title, str) and title.strip() else None,
+    )
+
+
+def _clip(title: str) -> str:
+    one = _SPACE.sub(" ", title).strip()
+    return one if len(one) <= _TITLE_CAP else one[: _TITLE_CAP - 1].rstrip() + "…"
 
 
 @dataclass(frozen=True)
@@ -195,6 +285,7 @@ class DeployHoldStore:
         self._lock = threading.RLock()
         self._path = path
         self._memory: Hold | None = None
+        self._memory_released: dict[str, object] | None = None
 
     @property
     def path(self) -> Path | None:
@@ -258,21 +349,39 @@ class DeployHoldStore:
         if hold.via is not None:
             body["via"] = hold.via
         if hold.covers is not None:
-            body["covers"] = {"until": hold.covers.until, "by": hold.covers.by}
+            cov: dict[str, object] = {"until": hold.covers.until, "by": hold.covers.by}
+            if hold.covers.kind == KIND_CHAT:
+                cov.update(
+                    kind=KIND_CHAT,
+                    session_id=hold.covers.session_id,
+                    title=hold.covers.title,
+                    first_set_at=hold.covers.first_set_at,
+                )
+            body["covers"] = cov
+        if hold.kind == KIND_CHAT:
+            body["kind"] = KIND_CHAT
+            body["session_id"] = hold.session_id
+            body["title"] = hold.title
+            if hold.first_set_at is not None:
+                body["first_set_at"] = hold.first_set_at
+        self._write_json(self._path, body, "hold")
+
+    @staticmethod
+    def _write_json(path: Path, body: dict[str, object], what: str) -> None:
         tmp: str | None = None
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".ae-deploy-hold-", dir=str(self._path.parent))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".ae-deploy-hold-", dir=str(path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(body, handle, separators=(",", ":"))
-            os.replace(tmp, self._path)
+            os.replace(tmp, path)
         except OSError as exc:
             if tmp is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
             raise DeployHoldSaveError(
-                f"could not write {self._path} ({exc}); check that the folder is writable "
-                "and has space, then retry."
+                f"could not write the {what} file {path} ({exc}); check that the folder is "
+                "writable and has space, then retry."
             ) from exc
 
     def set(self, hours: int, user: str, *, now: int | None = None) -> Hold:
@@ -288,6 +397,22 @@ class DeployHoldStore:
         with self._lock:
             self._put(hold)
         return hold
+
+    def set_no_shorter(
+        self, hours: int, user: str, *, now: int | None = None
+    ) -> tuple[Hold | None, Hold | None]:
+        """:meth:`set`, unless the hold in force ends later: ``(new hold, None)`` or
+        ``(None, running)`` with nothing changed.
+
+        :raises ValueError: *hours* is not one of :data:`CHOICES`.
+        :raises DeployHoldSaveError: The file could not be written.
+        """
+        start = _now(now)
+        with self._lock:
+            current = self.read(now=start).hold
+            if current is not None and current.until > start + hours * 3600:
+                return None, current
+            return self.set(hours, user, now=start), None
 
     def _put(self, hold: Hold) -> None:
         """Store *hold* (caller holds the lock)."""
@@ -317,17 +442,141 @@ class DeployHoldStore:
         until = start + hours * 3600
         with self._lock:
             current = self.read(now=start).hold
-            if current is not None and current.until >= until:
+            # Only an owner hold covers an owner ask; a chat hold is replaced (2026-12-11).
+            if current is not None and current.kind == KIND_OWNER and current.until >= until:
                 return None, current
             covers = None
             if current is not None:
                 if current.via == VIA_MASTER and current.set_by == who:
                     covers = current.covers
                 else:
-                    covers = Covered(until=current.until, by=current.set_by)
+                    covers = Covered(
+                        until=current.until,
+                        by=current.set_by,
+                        kind=current.kind,
+                        session_id=current.session_id,
+                        title=current.title,
+                        first_set_at=current.first_set_at,
+                    )
+                if current.kind == KIND_CHAT:
+                    until = max(until, current.until)
             hold = Hold(until=until, set_at=start, set_by=who, via=VIA_MASTER, covers=covers)
             self._put(hold)
         return hold, None
+
+    def set_for_chat(
+        self,
+        session_id: str,
+        title: str,
+        hours: int,
+        set_by: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[Hold | None, Hold | None]:
+        """Hold deploys for one chat: ``(new hold, None)`` or ``(None, running)`` with nothing
+        changed (2026-12-11).
+
+        An owner hold in force always wins and is returned, however short. A chat hold in force
+        is never replaced by another chat's, and the same chat asking again extends its own (never
+        shortened, and never past :data:`MAX_HOURS` from when it first held).
+
+        :raises ValueError: *hours* is not one of :data:`CHOICES`, or *session_id* is empty.
+        :raises DeployHoldSaveError: The file could not be written.
+        """
+        if hours not in CHOICES:
+            raise ValueError(f"hours must be one of {CHOICES}, not {hours!r}")
+        sid = session_id.strip()
+        if not sid or _SPACE.search(sid):
+            raise ValueError("session_id must be one chat id with no spaces")
+        start = _now(now)
+        until = start + hours * 3600
+        with self._lock:
+            current = self.read(now=start).hold
+            first = start
+            if current is not None:
+                # An owner hold, or another chat's, stays; this chat is not protected by it.
+                if current.kind == KIND_OWNER or current.session_id != sid:
+                    return None, current
+                first = current.first_set_at or current.set_at
+                until = min(until, first + MAX_HOURS * 3600)
+                if current.until >= until:
+                    return None, current
+            hold = Hold(
+                first_set_at=first,
+                until=until,
+                set_at=start,
+                set_by=set_by.strip() or "local",
+                kind=KIND_CHAT,
+                session_id=sid,
+                title=_clip(title) if title.strip() else None,
+            )
+            self._put(hold)
+        return hold, None
+
+    def _released_path(self) -> Path | None:
+        return (
+            None
+            if self._path is None
+            else self._path.with_name(self._path.stem + "-released.json")
+        )
+
+    def released(self, *, now: int | None = None) -> dict[str, object] | None:
+        """The note a chat hold's release left, while under :data:`RELEASED_KEEP_S` old; else
+        ``None`` (an unreadable note too)."""
+        at = _now(now)
+        with self._lock:
+            if self._path is None:
+                note = self._memory_released
+            else:
+                try:
+                    raw = json.loads(self._released_path().read_text(encoding="utf-8"))  # type: ignore[union-attr]
+                except (OSError, ValueError):
+                    return None
+                note = raw if isinstance(raw, dict) else None
+        if note is None:
+            return None
+        released_at = note.get("at")
+        if not isinstance(released_at, int) or at - released_at > RELEASED_KEEP_S:
+            return None
+        return {
+            "session_id": note.get("session_id"),
+            "title": note.get("title"),
+            "reason": note.get("reason"),
+            "at": _iso(released_at),
+        }
+
+    def release_chat(
+        self, session_id: str, reason: str, *, set_at: int | None = None, now: int | None = None
+    ) -> Hold | None:
+        """End the hold only when it is a chat hold for *session_id*; returns it, else ``None``.
+
+        With *set_at*, only when the hold still has that ``set_at`` (a renewed hold stays).
+        Leaves a ``released`` note (:meth:`released`). An owner hold, or another chat's, stays.
+
+        :raises ValueError: *reason* is not one of :data:`RELEASE_REASONS`.
+        :raises DeployHoldSaveError: The file or the note could not be written or removed.
+        """
+        if reason not in RELEASE_REASONS:
+            raise ValueError(f"reason must be one of {RELEASE_REASONS}, not {reason!r}")
+        at = _now(now)
+        with self._lock:
+            current = self.read(now=at).hold
+            if current is None or current.kind != KIND_CHAT or current.session_id != session_id:
+                return None
+            if set_at is not None and current.set_at != set_at:
+                return None
+            self.clear(now=at)
+            note: dict[str, object] = {
+                "session_id": session_id,
+                "title": current.title,
+                "reason": reason,
+                "at": at,
+            }
+            if self._path is None:
+                self._memory_released = note
+            else:
+                self._write_json(self._released_path(), note, "released note")  # type: ignore[arg-type]
+        return current
 
     def clear_if_until(self, until: int, *, now: int | None = None) -> bool:
         """End the hold only when it is the one that ends at *until*; ``True`` when it did.
@@ -366,7 +615,15 @@ class DeployHoldStore:
                 return EndResult("foreign", current)
             covers = current.covers
             if covers is not None and covers.until > at:
-                restored = Hold(until=covers.until, set_at=at, set_by=covers.by)
+                restored = Hold(
+                    until=covers.until,
+                    set_at=at,
+                    set_by=covers.by,
+                    kind=covers.kind,
+                    session_id=covers.session_id,
+                    title=covers.title,
+                    first_set_at=covers.first_set_at,
+                )
                 self._put(restored)
                 return EndResult("restored", current, restored)
             self.clear(now=at)
@@ -394,8 +651,13 @@ class DeployHoldStore:
         return before
 
 
-def view(reading: Reading, *, now: int | None = None) -> HoldView:
-    """The routes' answer for *reading*."""
+def view(
+    reading: Reading,
+    *,
+    now: int | None = None,
+    released: dict[str, object] | None = None,
+) -> HoldView:
+    """The routes' answer for *reading*; *released* is :meth:`DeployHoldStore.released`."""
     hold = reading.hold
     if hold is None:
         return HoldView(
@@ -406,6 +668,7 @@ def view(reading: Reading, *, now: int | None = None) -> HoldView:
             remaining_s=0,
             choices=list(CHOICES),
             error=reading.error,
+            released=released,
         )
     return HoldView(
         held=True,
@@ -415,6 +678,9 @@ def view(reading: Reading, *, now: int | None = None) -> HoldView:
         remaining_s=max(0, hold.until - _now(now)),
         choices=list(CHOICES),
         error=reading.error,
+        kind=hold.kind,
+        session_id=hold.session_id,
+        title=hold.title,
     )
 
 
@@ -448,11 +714,12 @@ def reset_store(replacement: DeployHoldStore | None = None) -> None:
 
 
 def main(*, now: int | None = None) -> int:
-    """The CLI ``deploy/auto-update.sh`` reads: one line on stdout, exit 0; or exit 2.
+    """The CLI ``deploy/auto-update.sh`` reads: the last stdout line, exit 0; or exit 2.
 
     ``none`` when no hold is in force; ``held <until epoch> <set_by>`` while one
     is, with any whitespace in the user name replaced by ``_`` so the line splits
-    into exactly three words. A corrupt or unreadable file prints the reason on
+    into exactly three words. A chat hold (2026-12-11) prints ``chat <session_id>`` on a line
+    before that last line. A corrupt or unreadable file prints the reason on
     stderr, nothing on stdout, and exits 2.
     """
     reading = store().read(now=now)
@@ -463,6 +730,8 @@ def main(*, now: int | None = None) -> int:
     if hold is None:
         print("none")
     else:
+        if hold.kind == KIND_CHAT:
+            print(f"chat {hold.session_id}")
         print(f"held {hold.until} {_SPACE.sub('_', hold.set_by.strip())}")
     return 0
 
@@ -471,7 +740,11 @@ __all__ = [
     "CHOICES",
     "CODE_NOT_SAVED",
     "DATA_DIR",
+    "KIND_CHAT",
+    "KIND_OWNER",
     "MAX_HOURS",
+    "RELEASED_KEEP_S",
+    "RELEASE_REASONS",
     "STATE_FILE_ENV",
     "VIA_MASTER",
     "Covered",

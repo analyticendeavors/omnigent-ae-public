@@ -11,7 +11,9 @@ Two files on the server's ``/data`` volume, one writer each, every write a temp 
 atomic rename, so neither side ever reads a half-written file:
 
 - the request file ``ae-deploy-request.json``, written only by the server (:func:`write`):
-  ``{"version": 1, "id", "tag", "at": <epoch s>, "by": "<user>"}``;
+  ``{"version": 1, "id", "tag", "at": <epoch s>, "by": "<user>", "host": "restart"|"stays"}``
+  (``host`` added 2026-12-04: the rule the owner's pop-up applied; a file without it reads as
+  ``restart``, any other value makes the file unusable);
 - the taken file ``ae-deploy-taken.json``, written only by the CLI (:func:`take`):
   ``{"version": 1, "id": "<id of the last request it answered>"}``.
 
@@ -26,10 +28,13 @@ half-up can never end the script's pass:
 - ``peek [<epoch>]``: ``pending`` or ``none``; changes nothing. With an epoch (the time of the
   failure the script is backing off from) only a request written after it counts, so one
   request lifts one backoff. A missing or non-numeric argument counts every pending request.
-- ``take <tag>``: ``deploy`` when a pending request names exactly that tag (and records it as
-  taken); ``stale`` when a pending request names another tag (recorded as taken, so it is
-  dropped); ``none`` otherwise. The tag is checked against the shape of a release tag before
-  any use.
+- ``take <tag> [restart|stays]``: ``deploy`` when a pending request names exactly that tag (and
+  records it as taken); ``stale`` when a pending request names another tag (recorded as taken,
+  so it is dropped); ``narrower`` when the request was approved as ``stays`` (only the server
+  restarts, so the pop-up named only turns waiting on an approval) and the pass says
+  ``restart`` (recorded as taken and dropped: the host restart would cut turns the owner was
+  not shown); ``none`` otherwise. No second word counts as ``restart``. The tag is checked
+  against the shape of a release tag before any use.
 """
 
 from __future__ import annotations
@@ -59,6 +64,9 @@ _TAG = re.compile(r"^ae-v\d+(?:\.\d+)+$")
 _MAX_TAG_LEN = 40
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_EPOCH_S = 10**11
+#: The host rules a request can carry (``restart`` names every turn; ``stays`` only approvals).
+RESTART, STAYS = "restart", "stays"
+_RULES = (RESTART, STAYS)
 #: A request or taken file is a few hundred bytes; a larger one is refused unread (it reads as
 #: ``none``, as a broken file does), so a planted huge file cannot slow the server or the CLI.
 MAX_FILE_BYTES = 4096
@@ -79,6 +87,7 @@ class Request:
     tag: str
     at: int
     by: str
+    host: str = RESTART
 
 
 class RequestSaveError(OSError):
@@ -98,8 +107,11 @@ def _parse_request(raw: object) -> Request:
         raise ValueError("the request time is not epoch seconds")
     if not isinstance(by, str) or not by.strip():
         raise ValueError("the request has no requester")
+    host = raw.get("host", RESTART)
+    if host not in _RULES:
+        raise ValueError("the request's host rule is neither restart nor stays")
     assert isinstance(tag, str)
-    return Request(id=rid, tag=tag, at=at, by=by)
+    return Request(id=rid, tag=tag, at=at, by=by, host=host)
 
 
 def _read_json(path: Path) -> object:
@@ -184,19 +196,26 @@ class DeployRequestStore:
             return "served", request
         return "pending", request
 
-    def write(self, tag: str, user: str, *, now: int | None = None) -> Request:
+    def write(
+        self, tag: str, user: str, *, now: int | None = None, host: str = RESTART
+    ) -> Request:
         """Record a request for *tag* (the server's only write).
 
-        :raises ValueError: *tag* is not a release tag.
+        :param host: The rule the owner's pop-up applied: ``restart`` (every turn named) or
+            ``stays`` (only the server restarts; only turns waiting on an approval named).
+        :raises ValueError: *tag* is not a release tag, or *host* is not a rule.
         :raises RequestSaveError: The file could not be written.
         """
         if not valid_tag(tag):
             raise ValueError(f"{tag!r} is not a release tag")
+        if host not in _RULES:
+            raise ValueError(f"{host!r} is neither restart nor stays")
         request = Request(
             id=secrets.token_urlsafe(12),
             tag=tag,
             at=int(time.time()) if now is None else now,
             by=user.strip() or "local",
+            host=host,
         )
         with self._lock:
             if self._request_path is None:
@@ -210,14 +229,16 @@ class DeployRequestStore:
                         "tag": request.tag,
                         "at": request.at,
                         "by": request.by,
+                        "host": request.host,
                     },
                     ".ae-deploy-request-",
                 )
         return request
 
-    def take(self, tag: str, *, now: int | None = None) -> str:
-        """The CLI's answer for *tag*: ``deploy``, ``stale`` or ``none`` (never raises)."""
-        if not valid_tag(tag):
+    def take(self, tag: str, *, now: int | None = None, host: str = RESTART) -> str:
+        """The CLI's answer for *tag* on a pass whose host verdict is *host*: ``deploy``,
+        ``stale``, ``narrower`` or ``none`` (never raises)."""
+        if not valid_tag(tag) or host not in _RULES:
             return "none"
         with self._lock:
             state, request = self.state(now=now)
@@ -227,7 +248,9 @@ class DeployRequestStore:
                 self._mark_taken(request.id)
             except OSError:
                 return "none"  # not recorded, so not acted on: the next pass asks again
-            return "deploy" if request.tag == tag else "stale"
+            if request.tag != tag:
+                return "stale"
+            return "narrower" if request.host == STAYS and host == RESTART else "deploy"
 
     def _mark_taken(self, request_id: str) -> None:
         if self._taken_path is None:
@@ -269,9 +292,9 @@ def reset_store(replacement: DeployRequestStore | None = None) -> None:
 def main(argv: list[str] | None = None, *, now: int | None = None) -> int:
     """The CLI ``deploy/auto-update.sh`` calls: one word on stdout, always exit 0.
 
-    ``peek [<epoch>]`` prints ``pending`` or ``none``. ``take <tag>`` prints ``deploy``,
-    ``stale`` or ``none`` and records the request as taken for the first two. Anything else, a
-    broken file or an unreadable folder prints ``none``.
+    ``peek [<epoch>]`` prints ``pending`` or ``none``. ``take <tag> [restart|stays]`` prints
+    ``deploy``, ``stale``, ``narrower`` or ``none`` and records the request as taken for all
+    but ``none``. Anything else, a broken file or an unreadable folder prints ``none``.
     """
     args = list(sys.argv[1:] if argv is None else argv)
     answer = "none"
@@ -282,8 +305,8 @@ def main(argv: list[str] | None = None, *, now: int | None = None) -> int:
                 int(args[1]) if len(args) == 2 and args[1].isascii() and args[1].isdigit() else 0
             )
             answer = "pending" if state == "pending" and request and request.at > since else "none"
-        elif len(args) == 2 and args[0] == "take":
-            answer = store().take(args[1], now=now)
+        elif len(args) in (2, 3) and args[0] == "take":
+            answer = store().take(args[1], now=now, host=args[2] if len(args) == 3 else RESTART)
     except Exception:  # noqa: BLE001 (the script must always get one word; a bug reads as none)
         answer = "none"
     print(answer)
@@ -294,6 +317,8 @@ __all__ = [
     "MAX_AGE_S",
     "MAX_FILE_BYTES",
     "REQUEST_FILE_ENV",
+    "RESTART",
+    "STAYS",
     "TAKEN_FILE_ENV",
     "DeployRequestStore",
     "Request",

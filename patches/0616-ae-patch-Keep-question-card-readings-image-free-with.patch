@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:16:48 -0800
+Subject: [PATCH] [ae-patch] Keep question card readings image-free with a
+ no-image plugin list (patch 0616)
+
+---
+ web/src/components/ai-elements/message.tsx    | 22 ++++++++-------
+ .../ai-elements/streamdown-security.ts        | 28 ++++++++++++++++---
+ web/src/components/blocks/AeAskCard.test.tsx  |  2 +-
+ web/src/components/blocks/AeReadFirst.tsx     |  6 +++-
+ 4 files changed, 42 insertions(+), 16 deletions(-)
+
+diff --git a/web/src/components/ai-elements/message.tsx b/web/src/components/ai-elements/message.tsx
+index 3aa1a5cfa08d8b75bb8081795ad5311ab1033587..23acef13a46973bfd471c2a844ddf45cb7f9d013 100644
+--- a/web/src/components/ai-elements/message.tsx
++++ b/web/src/components/ai-elements/message.tsx
+@@ -37,12 +37,7 @@ import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
+ import { mermaidOptionsForTheme } from "./MermaidError";
+ import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
+ 
+-import {
+-  CHAT_LINK_SAFETY,
+-  FILE_LINK_STREAMDOWN_REHYPE_PLUGINS,
+-  SECURE_STREAMDOWN_REHYPE_PLUGINS,
+-  STREAMDOWN_PLUGINS,
+-} from "./streamdown-security";
++import { CHAT_LINK_SAFETY, messageRehypePlugins, STREAMDOWN_PLUGINS } from "./streamdown-security";
+ 
+ export type MessageProps = HTMLAttributes<HTMLDivElement> & {
+   from: UIMessage["role"];
+@@ -317,6 +312,8 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
+    * Opt-in: only callers that supply that override may set it.
+    */
+   markFileLinks?: boolean;
++  /** With `markFileLinks`, draw local and data images inline; false keeps none. */
++  images?: boolean;
+ };
+ 
+ function getChatCodeControls(controls: StreamdownProps["controls"]): StreamdownProps["controls"] {
+@@ -621,7 +618,14 @@ function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
+ }
+ 
+ export const MessageResponse = memo(
+-  ({ className, components, controls, markFileLinks = false, ...props }: MessageResponseProps) => {
++  ({
++    className,
++    components,
++    controls,
++    markFileLinks = false,
++    images = true,
++    ...props
++  }: MessageResponseProps) => {
+     const themeMode = useResolvedThemeMode();
+     const messageComponents = useMemo(
+       () => ({ ...components, pre: ChatCodeBlockPre, table: ChatTable }),
+@@ -651,9 +655,7 @@ export const MessageResponse = memo(
+           controls={messageControls}
+           mermaid={mermaidOptions}
+           // Block remote image fetches that can exfiltrate data through URLs.
+-          rehypePlugins={
+-            markFileLinks ? FILE_LINK_STREAMDOWN_REHYPE_PLUGINS : SECURE_STREAMDOWN_REHYPE_PLUGINS
+-          }
++          rehypePlugins={messageRehypePlugins(markFileLinks, images)}
+         />
+       </MarkdownErrorBoundary>
+     );
+diff --git a/web/src/components/ai-elements/streamdown-security.ts b/web/src/components/ai-elements/streamdown-security.ts
+index 25ea18247280a3a1cb0cb394b199e0db642adce3..4d470e6c3a7b5dbbab7c69555d4ead8645d00dfd 100644
+--- a/web/src/components/ai-elements/streamdown-security.ts
++++ b/web/src/components/ai-elements/streamdown-security.ts
+@@ -34,6 +34,22 @@ export const STREAMDOWN_PLUGINS = {
+ };
+ export const SECURE_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(false);
+ export const FILE_LINK_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(true);
++// File links without inline images, for readings in question cards.
++export const FILE_LINK_NO_IMAGE_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(
++  true,
++  false,
++);
++
++/** The rehype plugins for a message: file links and inline images each opt in. */
++export function messageRehypePlugins(
++  markFileLinks: boolean,
++  images: boolean,
++): StreamdownRehypePlugins {
++  if (!markFileLinks) return SECURE_STREAMDOWN_REHYPE_PLUGINS;
++  return images
++    ? FILE_LINK_STREAMDOWN_REHYPE_PLUGINS
++    : FILE_LINK_NO_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
++}
+ 
+ // Attribute carrying the workspace path a file link names, percent-decoded
+ // from its (unhardened) href so it matches the real filename on disk.
+@@ -229,7 +245,10 @@ function isHardenOptions(value: unknown): value is StreamdownHardenOptions {
+   );
+ }
+ 
+-function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehypePlugins {
++function createStreamdownRehypePlugins(
++  markFileLinks: boolean,
++  chatImages = markFileLinks,
++): StreamdownRehypePlugins {
+   const plugins: StreamdownRehypePlugins = [];
+   let sawSanitize = false;
+ 
+@@ -242,7 +261,7 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+ 
+     // Chat lets data image srcs through sanitize; `filterChatImages` then keeps
+     // only raster ones and local image paths, and harden blocks the rest.
+-    if (key === "sanitize" && markFileLinks && Array.isArray(plugin)) {
++    if (key === "sanitize" && chatImages && Array.isArray(plugin)) {
+       plugins.push([plugin[0], withDataImageSrc(plugin[1])] as StreamdownPluginTuple);
+       continue;
+     }
+@@ -256,8 +275,9 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+     // which drops the marker attribute as unknown. Sanitize has also already
+     // stripped any dangerous href, leaving nothing to hand over for such a link.
+     if (markFileLinks) {
+-      plugins.push(markWorkspaceFileLinks, filterChatImages);
++      plugins.push(markWorkspaceFileLinks);
+     }
++    if (chatImages) plugins.push(filterChatImages);
+ 
+     if (!isStreamdownHardenPlugin(plugin)) {
+       throw new Error("Streamdown harden plugin must be a [plugin, options] tuple");
+@@ -265,7 +285,7 @@ function createStreamdownRehypePlugins(markFileLinks: boolean): StreamdownRehype
+ 
+     plugins.push([
+       plugin[0],
+-      { ...plugin[1], allowedImagePrefixes: [], ...(markFileLinks && { allowDataImages: true }) },
++      { ...plugin[1], allowedImagePrefixes: [], ...(chatImages && { allowDataImages: true }) },
+     ] satisfies StreamdownPluginTuple);
+   }
+ 
+diff --git a/web/src/components/blocks/AeAskCard.test.tsx b/web/src/components/blocks/AeAskCard.test.tsx
+index 229dfb5f672e121faff68a8e092743ad1fa7bd87..43b05479bd37fa05511c1be46133ecc20293439b 100644
+--- a/web/src/components/blocks/AeAskCard.test.tsx
++++ b/web/src/components/blocks/AeAskCard.test.tsx
+@@ -123,7 +123,7 @@ describe("AeAskCard reading (2026-12-01)", () => {
+     expect(box.querySelector("[onerror]")).toBeNull();
+   });
+ 
+-  it.each(["https://e.example/p.png", "data:image/png;base64,AA", "/v1/x"])(
++  it.each(["https://e.example/p.png", "data:image/png;base64,AA", "/v1/x", "out/sheet.png"])(
+     "fetches no image from %s",
+     (src) => {
+       withReading(`![x](${src})`);
+diff --git a/web/src/components/blocks/AeReadFirst.tsx b/web/src/components/blocks/AeReadFirst.tsx
+index 5e990bcf689f18eac5080464414d008619fef7a6..366ea4a440d90979e4fa39c3ab26b04f88dab26e 100644
+--- a/web/src/components/blocks/AeReadFirst.tsx
++++ b/web/src/components/blocks/AeReadFirst.tsx
+@@ -168,7 +168,11 @@ export function AeReadFirst({
+             ) : plain ? (
+               <div className="break-words whitespace-pre-wrap">{reading}</div>
+             ) : (
+-              <FilePathAwareMessageResponse controls={flows ? NO_TABLE_TOOLBAR : undefined}>
++              // A question card's reading fetches no image, local or embedded.
++              <FilePathAwareMessageResponse
++                controls={flows ? NO_TABLE_TOOLBAR : undefined}
++                images={false}
++              >
+                 {reading}
+               </FilePathAwareMessageResponse>
+             ))}

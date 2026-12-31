@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:33:17 -0800
+Subject: [PATCH] [ae-patch] Give the master chat's own question card the reply
+ box
+
+The ask card in the master chat had tiles only, while every other choice
+pop-up lets the owner type an answer. An answer that fit no tile needed a
+separate message.
+
+aeAskCardOf now reports whether the pop-up carries the optional typed field
+beside its choice, and AeAskCard then draws the same reply box under its
+tiles. Typed words go back as the card's answer, one answer is sent once,
+and the answered card says what was typed. A schema with any other extra
+field is drawn as the plain pop-up.
+---
+ web/src/components/blocks/AeAskCard.test.tsx  | 100 ++++++++++++++++++
+ web/src/components/blocks/AeQuestionCard.tsx  |  20 +++-
+ .../components/blocks/ApprovalCard.test.tsx   |  28 +++++
+ web/src/components/blocks/ApprovalCard.tsx    |   4 +-
+ web/src/lib/aeAskCard.test.ts                 |  52 ++++++++-
+ web/src/lib/aeMasterCard.ts                   |  32 ++++--
+ web/src/lib/aeMasterCardFixture.ts            |  23 +++-
+ 7 files changed, 243 insertions(+), 16 deletions(-)
+
+diff --git a/web/src/components/blocks/AeAskCard.test.tsx b/web/src/components/blocks/AeAskCard.test.tsx
+index 43b05479bd37fa05511c1be46133ecc20293439b..fbbb34953f3a2ffa7d629c50e8bd9e27f0b4dd46 100644
+--- a/web/src/components/blocks/AeAskCard.test.tsx
++++ b/web/src/components/blocks/AeAskCard.test.tsx
+@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
+ import { createRef } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import { useAeCardKeys } from "@/hooks/useAeCardKeys";
+ import { aeAskCardOf } from "@/lib/aeMasterCard";
+ import { askSchema, SESSION_ID } from "@/lib/aeMasterCardFixture";
+ import { AeAnsweredAsk, AeAskCard } from "./AeQuestionCard";
+@@ -177,3 +178,102 @@ describe("AeAskCard reading (2026-12-01)", () => {
+     expect(screen.queryByRole("button", { name: /what you read/ })).toBeNull();
+   });
+ });
++
++describe("AeAskCard typed answer (2026-12-21)", () => {
++  function Keys() {
++    useAeCardKeys();
++    return null;
++  }
++  const drawTyped = () => {
++    const onChoose = vi.fn();
++    const onSend = vi.fn();
++    const card = aeAskCardOf(askSchema(undefined, { walk: true, session: true, typed: true }))!;
++    render(
++      <MemoryRouter>
++        <Keys />
++        <div data-ae-main-chat="">
++          <div data-ae-question="elic_ask">
++            <AeAskCard card={card} onChoose={onChoose} typed={{ mode: "answer", onSend }} />
++          </div>
++        </div>
++      </MemoryRouter>,
++    );
++    const box = screen.getByTestId<HTMLTextAreaElement>("ae-typed-answer-box");
++    return { card, onChoose, onSend, box };
++  };
++  const tile = () => screen.getByRole<HTMLButtonElement>("button", { name: "Upload now" });
++
++  it("draws the reply box under the tiles, above the footer, only when typed", () => {
++    const { box, card } = drawTyped();
++    expect(box.placeholder).toBe("Or type your own answer…");
++    const after = (a: Element, b: Element) =>
++      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
++    expect(after(tile(), box)).toBe(true);
++    expect(after(box, screen.getByRole("button", { name: card.stop!.value }))).toBe(true);
++    cleanup();
++    draw();
++    expect(screen.queryByTestId("ae-typed-answer")).toBeNull();
++  });
++
++  it("sends typed words once and then takes no tile", () => {
++    const { box, onSend, onChoose, card } = drawTyped();
++    fireEvent.change(box, { target: { value: "  Hold until Friday " } });
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    fireEvent.click(tile());
++    fireEvent.click(screen.getByRole("button", { name: card.stop!.value }));
++    expect(onSend).toHaveBeenCalledTimes(1);
++    expect(onSend).toHaveBeenCalledWith("Hold until Friday");
++    expect(onChoose).not.toHaveBeenCalled();
++    expect(box.disabled).toBe(true);
++    expect(tile().disabled).toBe(true);
++  });
++
++  it("closes the box once a tile is picked", () => {
++    const { box, onSend, onChoose } = drawTyped();
++    fireEvent.change(box, { target: { value: "Hold" } });
++    fireEvent.click(tile());
++    expect(onChoose).toHaveBeenCalledWith({ choice: "Upload now" });
++    expect(box.disabled).toBe(true);
++    fireEvent.keyDown(box, { key: "Enter" });
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    expect(onSend).not.toHaveBeenCalled();
++  });
++
++  it("answers a digit on the page, never one typed in the box, and Enter there picks no tile", () => {
++    vi.useFakeTimers({ toFake: ["Date"] });
++    // jsdom has no layout: every element counts as in view.
++    const rect = vi
++      .spyOn(Element.prototype, "getBoundingClientRect")
++      .mockReturnValue({ top: 10, bottom: 50 } as DOMRect);
++    try {
++      const { box, onChoose, onSend } = drawTyped();
++      vi.advanceTimersByTime(700); // past the window in which a new card takes no key
++      box.focus();
++      fireEvent.keyDown(box, { key: "2" });
++      fireEvent.keyDown(box, { key: "Enter" });
++      expect(onChoose).not.toHaveBeenCalled();
++      expect(onSend).not.toHaveBeenCalled();
++      box.blur();
++      // The same key outside the box does pick, so the keys were live above.
++      fireEvent.keyDown(document.body, { key: "2" });
++      expect(onChoose).toHaveBeenCalledWith({ choice: "Upload now" });
++    } finally {
++      rect.mockRestore();
++      vi.useRealTimers();
++    }
++  });
++
++  it("shows the typed line on the answered card", () => {
++    const card = aeAskCardOf(askSchema(undefined, { session: true, typed: true }))!;
++    render(
++      <AeAnsweredAsk
++        card={card}
++        response={{ action: "accept", content: { typed_answer: "Hold until Friday" } }}
++      />,
++    );
++    const line = screen.getByTestId("ae-ask-answered");
++    expect(line.textContent).toContain("You typed: Hold until Friday");
++    expect(line.dataset.kind).toBe("pick");
++  });
++});
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+index 89633a213ed0d3d6bd81cef21ea4cfbb8c0a7482..5d8a8689ba0e82189b6ebdea18b861746d072270 100644
+--- a/web/src/components/blocks/AeQuestionCard.tsx
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -30,9 +30,11 @@ import {
+ import { Link, useLocation } from "@/lib/routing";
+ import { sessionNavigationSearch } from "@/lib/sessionNavigation";
+ import { AE_KEY_CHIP_MCARD } from "@/lib/aeTile";
++import type { AeTypedSend } from "@/lib/aeTypedAnswer";
+ import { cn } from "@/lib/utils";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ import { AeReadFirst } from "./AeReadFirst";
++import { AeTypedAnswerRow } from "./AeTypedAnswerRow";
+ 
+ // Text from a session may have no spaces at all; every such string wraps inside the card.
+ const WRAP = "[overflow-wrap:anywhere]";
+@@ -332,16 +334,19 @@ export function AeAnsweredQuestion({
+ /**
+  * The master chat's own question (2026-11-29): the agent's words, so the card says so, has no ref,
+  * no place in a walk and no numbers, and every choice is a tile whose label is bold. A relay tile
+- * says exactly what it sends; Skip and Stop belong to a walk, Not now to a plain question.
++ * says exactly what it sends; Skip and Stop belong to a walk, Not now to a plain question. With
++ * `typed` the owner can type an answer under the tiles instead; one answer goes, once.
+  */
+ export function AeAskCard({
+   card,
+   onChoose,
++  typed,
+   className,
+   revealRef,
+ }: {
+   card: AeAskCardData;
+   onChoose: (content: Record<string, string>) => void;
++  typed?: AeTypedSend;
+   className?: string;
+   revealRef?: RefObject<HTMLSpanElement | null>;
+ }) {
+@@ -350,11 +355,12 @@ export function AeAskCard({
+   const rootRef = useRef<HTMLDivElement>(null);
+   const isArmed = useAeArmed(rootRef);
+   useAeCardKeyRegistration({ kind: "choice", root: () => rootRef.current, armed: isArmed });
+-  const pick = (value: string) => () => {
++  const once = (send: () => void) => {
+     if (sent) return;
+     setSent(true);
+-    onChoose({ [AE_CARD_FIELD]: value });
++    send();
+   };
++  const pick = (value: string) => () => once(() => onChoose({ [AE_CARD_FIELD]: value }));
+   const footers = [card.skip, card.stop, card.notNow].filter((f) => f !== null);
+   return (
+     <div
+@@ -446,6 +452,14 @@ export function AeAskCard({
+             );
+           })}
+         </div>
++        {typed && (
++          <AeTypedAnswerRow
++            mode={typed.mode}
++            draft={typed.draft}
++            disabled={sent}
++            onSend={(words) => once(() => typed.onSend(words))}
++          />
++        )}
+       </fieldset>
+       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+         {footers.map((footer) => (
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index a72a52763aa360d33a5dc4d3486d81eb504bc116..553d4b452e706028710d2da700fd3a090c7a2ea0 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -2560,6 +2560,34 @@ describe("ApprovalCard — the master chat's own ask card (2026-11-29)", () => {
+     });
+     expect(screen.getByTestId("ae-ask-answered").textContent).toContain('You picked "Upload now"');
+   });
++
++  it("sends typed words as the answer, alone and once, and shows them on the answered card (2026-12-21)", () => {
++    const submitSpy = vi.fn();
++    useChatStore.setState({ submitApproval: submitSpy } as Partial<
++      ReturnType<typeof useChatStore.getState>
++    >);
++    const schema = askSchema(undefined, { session: true, typed: true });
++    renderAsk({ schema });
++    fireEvent.change(screen.getByTestId("ae-typed-answer-box"), { target: { value: "Friday" } });
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    fireEvent.click(screen.getByTestId("ae-typed-answer-send"));
++    expect(submitSpy).toHaveBeenCalledTimes(1);
++    expect(submitSpy.mock.calls[0].slice(0, 3)).toEqual([
++      "elic_ask",
++      "accept",
++      { typed_answer: "Friday" },
++    ]);
++    cleanup();
++    renderAsk({
++      schema,
++      status: "responded",
++      response: { action: "accept", content: { typed_answer: "Friday" } },
++    });
++    expect(screen.getByTestId("ae-ask-answered").textContent).toContain("You typed: Friday");
++    cleanup();
++    renderAsk();
++    expect(screen.queryByTestId("ae-typed-answer")).toBeNull();
++  });
+ });
+ 
+ describe("ApprovalCard — the master chat's queue card (2026-11-30)", () => {
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 1dec89965504387731454e1d5d51cec5196dfbeb..fdd4be760ab6cfde7f62285ce363c1fe1c1b118f 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -422,7 +422,8 @@ export function ApprovalCard({
+     aeChoice && !isExternalUrl ? aeChoiceCardParts(message, toolName, aeChoice) : null;
+   // AE: the reply box for the owner's own words on a choice card.
+   const aeTypedOwn = useAeTypedOwnChat(elicitationId);
+-  const aeTyped = aeTypedFor(aeChoice?.typed, {
++  const aeAskMode = aeAsk?.typed ? "answer" : undefined;
++  const aeTyped = aeTypedFor(aeAsk ? aeAskMode : aeChoice?.typed, {
+     elicitationId,
+     inOwnChat: !onSubmit && !requester && !scopedConversationId && aeTypedOwn,
+     answer: (words) => submit(elicitationId, "accept", { [AE_TYPED_FIELD]: words }),
+@@ -919,6 +920,7 @@ export function ApprovalCard({
+       <AeAskCard
+         card={aeAsk}
+         onChoose={submitSchemaAnswers}
++        typed={aeTyped}
+         className={className}
+         revealRef={cardRef}
+       />
+diff --git a/web/src/lib/aeAskCard.test.ts b/web/src/lib/aeAskCard.test.ts
+index 2cc677e700c9b826e77636544ed96253ceec9c87..58c854e0292bd818b1ef666c49413eb23b02da6c 100644
+--- a/web/src/lib/aeAskCard.test.ts
++++ b/web/src/lib/aeAskCard.test.ts
+@@ -6,7 +6,7 @@ import {
+   AE_ASK_NOT_NOW,
+ } from "@/lib/aeMasterCard";
+ import codePoints from "@/lib/aeReadingCodePoints.json";
+-import { askSchema, changed, SESSION_ID } from "@/lib/aeMasterCardFixture";
++import { askSchema, changed, SESSION_ID, TYPED_PROP } from "@/lib/aeMasterCardFixture";
+ 
+ const walk = () => askSchema(undefined, { walk: true, session: true, waited: "2d 14h" });
+ 
+@@ -162,3 +162,53 @@ describe("aeAskCardOf reading", () => {
+     expect(aeReadingShowable(`see${String.fromCodePoint(point)}this`)).toBe(false);
+   });
+ });
++
++describe("aeAskCardOf typed answer (2026-12-21)", () => {
++  interface Fields {
++    properties: Record<string, unknown>;
++    required?: unknown;
++  }
++  const typed = (edit: (schema: Fields) => void = () => undefined) =>
++    changed(askSchema(undefined, { walk: true, session: true, typed: true }), (_card, schema) =>
++      edit(schema as unknown as Fields),
++    );
++
++  it("says whether the pop-up takes typed words", () => {
++    expect(aeAskCardOf(typed())?.typed).toBe(true);
++    expect(aeAskCardOf(walk())?.typed).toBe(false);
++    expect(aeAskCardOf(typed((s) => void (s.required = [])))?.typed).toBe(true);
++  });
++
++  it.each<[string, (schema: Fields) => void]>([
++    ["listed values", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, enum: ["a"] })],
++    ["a default", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, default: "yes" })],
++    ["another type", (s) => void (s.properties.typed_answer = { ...TYPED_PROP, type: "number" })],
++    ["no object", (s) => void (s.properties.typed_answer = "words")],
++    ["a required choice", (s) => void (s.required = ["choice"])],
++    ["a required typed field", (s) => void (s.required = ["typed_answer"])],
++    ["a third field", (s) => void (s.properties.note = TYPED_PROP)],
++    [
++      "another name",
++      (s) => {
++        delete s.properties.typed_answer;
++        s.properties.note = TYPED_PROP;
++      },
++    ],
++  ])("refuses a typed field with %s", (_name, edit) => {
++    expect(aeAskCardOf(typed(edit))).toBeNull();
++  });
++
++  it("says what was typed on the answered line, only for a card that takes words", () => {
++    const words = { action: "accept", content: { typed_answer: " Hold until Friday " } };
++    expect(aeAskAnsweredLine(aeAskCardOf(typed())!, words)).toEqual({
++      text: "You typed: Hold until Friday",
++      kind: "pick",
++    });
++    expect(aeAskAnsweredLine(aeAskCardOf(walk())!, words).text).toBe("Closed elsewhere");
++  });
++
++  it("does not show typed words that came with a value the card never offered", () => {
++    const both = { action: "accept", content: { choice: "Other", typed_answer: "Friday" } };
++    expect(aeAskAnsweredLine(aeAskCardOf(typed())!, both).text).toBe("Closed elsewhere");
++  });
++});
+diff --git a/web/src/lib/aeMasterCard.ts b/web/src/lib/aeMasterCard.ts
+index 300ed6cec3b9a3e61b811705fcb6e7da61dfc470..e545e68ffb8e25457708d4640ed349a8eab41139 100644
+--- a/web/src/lib/aeMasterCard.ts
++++ b/web/src/lib/aeMasterCard.ts
+@@ -13,10 +13,11 @@ import { AE_MASTER_CHAT_QUERY_KEY, readAeMasterChatId } from "@/lib/aeMasterChat
+ import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { AE_MCP_TOOL_NAME } from "@/lib/aeChoiceCard";
+ import { aeSafeReading } from "@/lib/aeSafeReading";
++import { AE_TYPED_FIELD, aeIsTypedProp, aeTypedAnswered } from "@/lib/aeTypedAnswer";
+ 
+ /** The key of the card's data inside the pop-up's `requestedSchema`. */
+ export const AE_CARD_KEY = "x-ae-card";
+-/** The one field the pop-up carries. */
++/** The field the pop-up's tiles answer; the ask card may carry the typed answer beside it. */
+ export const AE_CARD_FIELD = "choice";
+ /** The words a recommended choice's value ends with; the tile shows a tag instead. */
+ export const AE_RECOMMENDS_SUFFIX = " (the session recommends)";
+@@ -486,6 +487,21 @@ export interface AeAskCardData {
+   skip: { value: string; label: string } | null;
+   stop: { value: string; label: string } | null;
+   notNow: { value: string; label: string } | null;
++  /** The pop-up takes the owner's own words as its answer, so the card has the reply box. */
++  typed: boolean;
++}
++
++/**
++ * Whether the pop-up's fields are the choice alone (false) or the choice beside the tool's typed
++ * field, neither required (true). Null for any other set of fields: the plain pop-up draws those.
++ */
++function askTakesWords(schema: Record<string, unknown>, props: Obj): boolean | null {
++  const others = Object.keys(props).filter((name) => name !== AE_CARD_FIELD);
++  if (others.length === 0) return false;
++  const typed = props[AE_TYPED_FIELD];
++  if (others.length !== 1 || !isObj(typed) || "default" in typed) return null;
++  if (Array.isArray(schema.required) ? schema.required.length > 0 : schema.required) return null;
++  return aeIsTypedProp(AE_TYPED_FIELD, typed, false) ? true : null;
+ }
+ 
+ function parseAskChoice(raw: unknown): AeAskChoice | null {
+@@ -508,7 +524,8 @@ function parseAskChoice(raw: unknown): AeAskChoice | null {
+  * whose values are the label or the label plus " (Recommended)"; at most one recommended and only
+  * the first; `relay` and `waited` only with a session, `waited` only in a walk; either Skip and
+  * Stop (a walk) or the one fixed Not now button; every string within its cap; and the schema's own
+- * enum listing exactly the choices then the footer values.
++ * enum listing exactly the choices then the footer values. The one field allowed beside the choice
++ * is the typed answer (2026-12-21), which gives the card its reply box.
+  */
+ export function aeAskCardOf(
+   requestedSchema: Record<string, unknown> | null | undefined,
+@@ -567,7 +584,9 @@ export function aeAskCardOf(
+   const expected = [...choices.map((c) => c.value), ...footers];
+   if (!Array.isArray(offered) || offered.length !== expected.length) return null;
+   if (!expected.every((value, i) => offered[i] === value)) return null;
+-  return { question, reading, choices, session, waited, skip, stop, notNow };
++  const typed = isObj(props) ? askTakesWords(requestedSchema, props) : null;
++  if (typed === null) return null;
++  return { question, reading, choices, session, waited, skip, stop, notNow, typed };
+ }
+ 
+ /** The answered ask card in one line. It never says sent: only the tool knows what it posted. */
+@@ -586,9 +605,10 @@ export function aeAskAnsweredLine(
+   if (card.stop && picked === card.stop.value) return { text: "Stopped here", kind: "stop" };
+   if (card.notNow && picked === card.notNow.value) return { text: "Not now", kind: "dismissed" };
+   const choice = card.choices.find((c) => c.value === picked);
+-  return choice
+-    ? { text: `You picked "${choice.label}"`, kind: "pick" }
+-    : { text: "Closed elsewhere", kind: "elsewhere" };
++  if (choice) return { text: `You picked "${choice.label}"`, kind: "pick" };
++  // No id: it only finds the words of a decline, and those returned above.
++  const said = picked ? null : aeTypedAnswered("", response, card.typed ? "answer" : undefined);
++  return said ? { text: said, kind: "pick" } : { text: "Closed elsewhere", kind: "elsewhere" };
+ }
+ 
+ /** The ask card to draw for this pop-up, under the same master chat rules as the other cards. */
+diff --git a/web/src/lib/aeMasterCardFixture.ts b/web/src/lib/aeMasterCardFixture.ts
+index 0a1ebb4d671187d382ed0f515feb28be17bbd370..66bcc0b849120d960ef772c96146a9c8e573951f 100644
+--- a/web/src/lib/aeMasterCardFixture.ts
++++ b/web/src/lib/aeMasterCardFixture.ts
+@@ -127,15 +127,25 @@ export interface AskFixtureChoice {
+   relay?: boolean;
+ }
+ 
+-/** A tool-shaped ask pop-up schema (2026-11-29): a walk when `walk` is true, else Not now. */
++/** The typed field as `ask_card.typed_property` builds it (2026-12-21). */
++export const TYPED_PROP = { type: "string", title: "Or type your own answer", maxLength: 2000 };
++
++/** A tool-shaped ask pop-up schema (2026-11-29): a walk when `walk` is true, else Not now;
++ * with `typed`, the typed field beside the choice and nothing required. */
+ export function askSchema(
+   choices: AskFixtureChoice[] = [
+     { label: "Hold for the thumbnail", recommended: true, relay: true },
+     { label: "Upload now", relay: true },
+   ],
+-  opts: { walk?: boolean; session?: boolean; waited?: string; extra?: Obj } = {},
++  opts: {
++    walk?: boolean;
++    session?: boolean;
++    waited?: string;
++    typed?: boolean;
++    extra?: Obj;
++  } = {},
+ ): Record<string, unknown> {
+-  const { walk = false, session = false, waited, extra = {} } = opts;
++  const { walk = false, session = false, waited, typed = false, extra = {} } = opts;
+   const rows = choices.map((c) => ({
+     value: `${c.label}${c.recommended ? " (Recommended)" : ""}`,
+     label: c.label,
+@@ -152,8 +162,11 @@ export function askSchema(
+   const values = [...rows.map((r) => r.value), ...Object.values(footers).map((f) => f.value)];
+   return {
+     type: "object",
+-    properties: { choice: { type: "string", title: "message", enum: values } },
+-    required: ["choice"],
++    properties: {
++      choice: { type: "string", title: "message", enum: values },
++      ...(typed ? { typed_answer: TYPED_PROP } : {}),
++    },
++    ...(typed ? {} : { required: ["choice"] }),
+     "x-ae-card": {
+       v: 1,
+       kind: "ask",

@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:07:28 -0800
+Subject: [PATCH] [ae-patch] Scheduled panel: list one-time wake-ups with
+ Cancel
+
+---
+ .../aeRail/AeRailScheduled.test.tsx           |  95 ++++++++++++++
+ web/src/components/aeRail/AeRailScheduled.tsx | 122 +++++++++++++++++-
+ web/src/lib/aeWakeups.test.ts                 |  80 ++++++++++++
+ web/src/lib/aeWakeups.ts                      |  80 ++++++++++++
+ 4 files changed, 371 insertions(+), 6 deletions(-)
+ create mode 100644 web/src/lib/aeWakeups.test.ts
+ create mode 100644 web/src/lib/aeWakeups.ts
+
+diff --git a/web/src/components/aeRail/AeRailScheduled.test.tsx b/web/src/components/aeRail/AeRailScheduled.test.tsx
+index f8beb97ae5f9dafca4584754a7cbea1d3650b28c..be3c0725a4a4fd9b63037119283808473025169d 100644
+--- a/web/src/components/aeRail/AeRailScheduled.test.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.test.tsx
+@@ -70,6 +70,21 @@ function child(id: string, busy: boolean): ChildSessionInfo {
+ 
+ let tasks: Record<string, unknown>[];
+ let patchAnswer: () => Response;
++let wakes: Record<string, unknown>[];
++let wakesAnswer: (() => Response) | null;
++let deleteAnswer: () => Response;
++
++function wake(extra: Record<string, unknown>): Record<string, unknown> {
++  return {
++    id: "w1",
++    session_id: "conv_me",
++    at: Date.now() / 1000 + 3600,
++    note: "Look at the deploy",
++    state: "pending",
++    reason: null,
++    ...extra,
++  };
++}
+ 
+ function show() {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+@@ -84,11 +99,18 @@ function show() {
+ beforeEach(() => {
+   tasks = [];
+   patchAnswer = () => json(200, wire({ state: "paused" }));
++  wakes = [];
++  wakesAnswer = null;
++  deleteAnswer = () => json(200, { state: "cancelled" });
+   mocks.children = [];
+   mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+     if ((init?.method ?? "GET") === "GET" && url.startsWith("/v1/scheduled-tasks")) {
+       return Promise.resolve(json(200, { scheduled_tasks: tasks }));
+     }
++    if (url === "/v1/ae/sessions/conv_me/wakeups") {
++      return Promise.resolve(wakesAnswer ? wakesAnswer() : json(200, { wakeups: wakes }));
++    }
++    if (init?.method === "DELETE") return Promise.resolve(deleteAnswer());
+     if (init?.method === "PATCH") return Promise.resolve(patchAnswer());
+     return Promise.resolve(json(404, {}));
+   });
+@@ -189,4 +211,77 @@ describe("AeRailScheduled", () => {
+       await screen.findByText(/Could not read the scheduled tasks: database down/),
+     ).toBeInTheDocument();
+   });
++
++  it("lists a one-time wake-up after the check-in and counts it", async () => {
++    tasks = [wire({ name: "AE orchestrator check-in", prompt: "session_id conv_me" })];
++    wakes = [wake({})];
++    show();
++    const row = await screen.findByTestId("ae-wakeup-row");
++    expect(row).toHaveTextContent("Look at the deploy");
++    expect(row).toHaveTextContent(/^Look at the deploy.*Once, /);
++    expect(row.querySelector("svg")).not.toBeNull();
++    const all = screen.getAllByTestId(/ae-(schedule|wakeup)-row/);
++    expect(all[0]).toHaveAttribute("data-testid", "ae-schedule-row");
++    expect(all[1]).toBe(row);
++    const section = screen.getByRole("region", { name: "Scheduled" });
++    expect(within(section).getByText("2 active")).toBeInTheDocument();
++    expect(
++      screen.getByText("Before closing: 2 schedules active, no agents running."),
++    ).toBeInTheDocument();
++  });
++
++  it("cancels a wake-up with DELETE and shows the cancelled line", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () => {
++      wakes = [wake({ state: "cancelled" })];
++      return json(200, { state: "cancelled" });
++    };
++    show();
++    mocks.fetch.mockClear();
++    fireEvent.click(
++      await screen.findByRole("button", { name: "Cancel wake-up: Look at the deploy" }),
++    );
++    await waitFor(() =>
++      expect(mocks.fetch).toHaveBeenCalledWith("/v1/ae/wakeups/w1", { method: "DELETE" }),
++    );
++    expect(await screen.findByText("Cancelled. It will not fire.")).toBeInTheDocument();
++    expect(screen.queryByRole("button", { name: /Cancel wake-up/ })).toBeNull();
++  });
++
++  it("says what failed when a cancel does not go through", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () => json(500, { error: { code: "internal", message: "store is offline" } });
++    show();
++    fireEvent.click(await screen.findByRole("button", { name: /Cancel wake-up/ }));
++    expect(await screen.findByRole("alert")).toHaveTextContent(
++      "Could not cancel it: store is offline. Try again; until then it will still fire.",
++    );
++  });
++
++  it("says a wake-up being posted cannot be stopped", async () => {
++    wakes = [wake({})];
++    deleteAnswer = () =>
++      json(409, { error: { code: "conflict", message: "posting", state: "posting" } });
++    show();
++    fireEvent.click(await screen.findByRole("button", { name: /Cancel wake-up/ }));
++    expect(await screen.findByRole("alert")).toHaveTextContent(
++      "It is being posted now and cannot be stopped.",
++    );
++  });
++
++  it("shows why a wake-up did not fire", async () => {
++    wakes = [wake({ state: "failed", reason: "the chat was archived" })];
++    show();
++    expect(await screen.findByText("Did not fire: the chat was archived.")).toBeInTheDocument();
++  });
++
++  it("keeps the task rows when the wake-ups cannot be read", async () => {
++    tasks = [wire({ id: OTHER, name: "Nightly", prompt: "conv_me" })];
++    wakesAnswer = () => json(503, { error: { code: "unavailable", message: "no route" } });
++    show();
++    expect(await screen.findByText("Nightly")).toBeInTheDocument();
++    expect(
++      await screen.findByText(/Could not read the one-time wake-ups: no route/),
++    ).toBeInTheDocument();
++  });
+ });
+diff --git a/web/src/components/aeRail/AeRailScheduled.tsx b/web/src/components/aeRail/AeRailScheduled.tsx
+index de3b439f6cd362ec03824da87cc7168dc81bc5b5..ba12df1e0754c34d11c01a8927d54d5892d0b3fd 100644
+--- a/web/src/components/aeRail/AeRailScheduled.tsx
++++ b/web/src/components/aeRail/AeRailScheduled.tsx
+@@ -15,6 +15,15 @@ import {
+   scheduleWhen,
+   schedulesForSession,
+ } from "@/lib/aeRailScheduled";
++import {
++  AE_WAKEUPS_POLL_MS,
++  AE_WAKEUP_CANCELLED_TEXT,
++  type AeWakeup,
++  aeWakeupsKey,
++  cancelAeWakeup,
++  listAeWakeups,
++  wakeupWhen,
++} from "@/lib/aeWakeups";
+ import { type AeRailSectionProps, useAeRailSectionActive } from "@/lib/aeSessionRail";
+ import { listScheduledTasks, type ScheduledTask } from "@/lib/scheduledTasksApi";
+ import { splitAgentSections } from "@/shell/aeAgentsPaneModel";
+@@ -36,15 +45,30 @@ export function AeRailScheduled({ sessionId }: AeRailSectionProps) {
+     staleTime: 10_000,
+     refetchOnWindowFocus: true,
+   });
++  const wakeQuery = useQuery<AeWakeup[]>({
++    queryKey: aeWakeupsKey(sessionId),
++    queryFn: () => listAeWakeups(sessionId),
++    enabled: active,
++    staleTime: 10_000,
++    refetchOnWindowFocus: true,
++    refetchInterval: (q) =>
++      q.state.data?.some((w) => w.state === "pending") ? AE_WAKEUPS_POLL_MS : false,
++  });
++  const wakes = wakeQuery.data ?? [];
++  const pendingWakes = wakes.filter((w) => w.state === "pending" || w.state === "posting");
++  const settledWakes = wakes.filter((w) => w.state === "cancelled" || w.state === "failed");
+   const created = loaded ? createdScheduleIds(loaded.blocks) : NO_IDS;
+   const rows = query.data ? schedulesForSession(query.data, sessionId, created) : [];
+-  const activeCount = rows.filter((task) => task.state === "active").length;
++  const activeCount = rows.filter((task) => task.state === "active").length + pendingWakes.length;
+   return (
+     <AeRailSection id="scheduled" summary={activeCount > 0 ? `${activeCount} active` : undefined}>
+       <AeScheduledBody
+         sessionId={sessionId}
+         active={active}
+         rows={rows}
++        pendingWakes={pendingWakes}
++        settledWakes={settledWakes}
++        wakeError={wakeQuery.error}
+         activeCount={activeCount}
+         loading={query.isPending && query.fetchStatus !== "idle"}
+         error={query.error}
+@@ -57,6 +81,9 @@ function AeScheduledBody({
+   sessionId,
+   active,
+   rows,
++  pendingWakes,
++  settledWakes,
++  wakeError,
+   activeCount,
+   loading,
+   error,
+@@ -64,6 +91,9 @@ function AeScheduledBody({
+   sessionId: string;
+   active: boolean;
+   rows: ScheduledTask[];
++  pendingWakes: AeWakeup[];
++  settledWakes: AeWakeup[];
++  wakeError: Error | null;
+   activeCount: number;
+   loading: boolean;
+   error: Error | null;
+@@ -72,21 +102,42 @@ function AeScheduledBody({
+   const { children } = useChildSessions(active ? root : null);
+   const running = splitAgentSections(children, null).running.length;
+   const now = new Date();
++  const checkins = rows.filter(isAeCheckin);
++  const others = rows.filter((task) => !isAeCheckin(task));
++  const shown = rows.length + pendingWakes.length + settledWakes.length;
+   return (
+     <div className="text-sm">
+-      {error && rows.length === 0 ? (
++      {error && shown === 0 ? (
+         <AeRailMuted className="text-destructive">
+           Could not read the scheduled tasks: {error.message}. It retries when this section opens or
+           the tab regains focus.
+         </AeRailMuted>
+-      ) : loading && rows.length === 0 ? (
++      ) : loading && shown === 0 ? (
+         <AeRailMuted>Reading the scheduled tasks…</AeRailMuted>
+-      ) : rows.length === 0 ? (
++      ) : shown === 0 && !wakeError ? (
+         <AeRailMuted>Nothing scheduled for this session.</AeRailMuted>
+       ) : (
+-        rows.map((task) => <AeScheduleRow key={task.id} task={task} now={now} />)
++        <>
++          {checkins.map((task) => (
++            <AeScheduleRow key={task.id} task={task} now={now} />
++          ))}
++          {pendingWakes.map((wake) => (
++            <AeWakeupRow key={wake.id} wake={wake} now={now} />
++          ))}
++          {others.map((task) => (
++            <AeScheduleRow key={task.id} task={task} now={now} />
++          ))}
++          {settledWakes.map((wake) => (
++            <AeWakeupRow key={wake.id} wake={wake} now={now} />
++          ))}
++        </>
+       )}
+-      {(rows.length > 0 || running > 0) && (
++      {wakeError && (
++        <AeRailMuted className="text-destructive">
++          Could not read the one-time wake-ups: {wakeError.message}.
++        </AeRailMuted>
++      )}
++      {(shown > 0 || running > 0) && (
+         <div className="mt-2 flex items-start gap-1.5 border-t border-border pt-2 text-xs text-muted-foreground">
+           <AeRailIcon name="info" className="mt-px size-3.5" />
+           <span>{beforeClosingLine(activeCount, running)}</span>
+@@ -151,3 +202,62 @@ function AeScheduleRow({ task, now }: { task: ScheduledTask; now: Date }) {
+     </div>
+   );
+ }
++
++function AeWakeupRow({ wake, now }: { wake: AeWakeup; now: Date }) {
++  const queryClient = useQueryClient();
++  const [error, setError] = useState<string | null>(null);
++  const [busy, setBusy] = useState(false);
++  if (wake.state === "cancelled") {
++    return (
++      <div data-testid="ae-wakeup-row" className="py-1">
++        <AeRailMuted>{AE_WAKEUP_CANCELLED_TEXT}</AeRailMuted>
++      </div>
++    );
++  }
++  if (wake.state === "failed") {
++    return (
++      <div data-testid="ae-wakeup-row" className="py-1">
++        <AeRailMuted>Did not fire: {wake.reason ?? "no reason was recorded"}.</AeRailMuted>
++      </div>
++    );
++  }
++  const cancel = () => {
++    setError(null);
++    setBusy(true);
++    cancelAeWakeup(wake.id)
++      .then(() => queryClient.invalidateQueries({ queryKey: aeWakeupsKey(wake.sessionId) }))
++      .catch((err: Error) => {
++        setError(`Could not cancel it: ${err.message}. Try again; until then it will still fire.`);
++        void queryClient.invalidateQueries({ queryKey: aeWakeupsKey(wake.sessionId) });
++      })
++      .finally(() => setBusy(false));
++  };
++  return (
++    <div data-testid="ae-wakeup-row" className="py-1">
++      <div className="flex items-start gap-2">
++        <AeRailIcon name="clock" className="mt-0.5 text-muted-foreground" />
++        <div className="min-w-0 flex-1">
++          <div className="truncate" title={wake.note}>
++            {wake.note}
++          </div>
++          <div className="truncate text-xs text-muted-foreground">{wakeupWhen(wake.at, now)}</div>
++        </div>
++        <button
++          type="button"
++          onClick={cancel}
++          disabled={busy || wake.state === "posting"}
++          aria-label={`Cancel wake-up: ${wake.note}`}
++          className="flex min-h-7 shrink-0 items-center gap-1 self-center rounded-md border border-border bg-muted px-2 text-xs hover:bg-muted/70 disabled:cursor-wait disabled:opacity-60"
++        >
++          <AeRailIcon name="close" className="size-3.5" />
++          Cancel
++        </button>
++      </div>
++      {error && (
++        <p role="alert" className="mt-1 ml-6 text-xs text-destructive">
++          {error}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/lib/aeWakeups.test.ts b/web/src/lib/aeWakeups.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ea661d8a0b746e1cba1eb3efaf84828907b2cb8
+--- /dev/null
++++ b/web/src/lib/aeWakeups.test.ts
+@@ -0,0 +1,80 @@
++// Tests for the one-time wake-up helpers: the parser, the "Once, ..." line and the cancel call.
++
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++import {
++  AE_WAKEUP_POSTING_TEXT,
++  aeWakeupOf,
++  cancelAeWakeup,
++  listAeWakeups,
++  wakeupWhen,
++} from "./aeWakeups";
++
++function json(status: number, body: unknown): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++afterEach(() => mocks.fetch.mockReset());
++
++describe("aeWakeupOf", () => {
++  const good = { id: "w1", session_id: "s", at: 1000, note: "look", state: "pending" };
++  it("reads a record", () => {
++    expect(aeWakeupOf(good)).toEqual({
++      id: "w1",
++      sessionId: "s",
++      at: 1000,
++      note: "look",
++      state: "pending",
++      reason: null,
++    });
++  });
++  it("drops records without an id, a time or a known state", () => {
++    expect(aeWakeupOf({ ...good, id: "" })).toBeNull();
++    expect(aeWakeupOf({ ...good, at: "soon" })).toBeNull();
++    expect(aeWakeupOf({ ...good, state: "weird" })).toBeNull();
++    expect(aeWakeupOf(null)).toBeNull();
++  });
++});
++
++describe("wakeupWhen", () => {
++  const now = new Date(2026, 11, 15, 9, 0);
++  const at = (d: Date) => d.getTime() / 1000;
++  it("says today, tomorrow, a weekday and a far date", () => {
++    expect(wakeupWhen(at(new Date(2026, 11, 15, 18, 5)), now)).toMatch(/^Once, today .*6:05/);
++    expect(wakeupWhen(at(new Date(2026, 11, 16, 18, 5)), now)).toMatch(/^Once, tomorrow .*6:05/);
++    expect(wakeupWhen(at(new Date(2026, 11, 18, 18, 5)), now)).toMatch(/^Once, Fri .*6:05/);
++    expect(wakeupWhen(at(new Date(2027, 0, 20, 18, 5)), now)).toMatch(/^Once, Jan 20, .*6:05/);
++  });
++});
++
++describe("listAeWakeups and cancelAeWakeup", () => {
++  it("lists the chat's wake-ups and skips bad records", async () => {
++    mocks.fetch.mockResolvedValue(
++      json(200, { wakeups: [{ id: "w1", at: 5, state: "fired" }, { id: "" }] }),
++    );
++    const list = await listAeWakeups("conv_me");
++    expect(mocks.fetch).toHaveBeenCalledWith("/v1/ae/sessions/conv_me/wakeups");
++    expect(list.map((w) => w.id)).toEqual(["w1"]);
++  });
++  it("sends DELETE and resolves on 200", async () => {
++    mocks.fetch.mockResolvedValue(json(200, { state: "cancelled" }));
++    await cancelAeWakeup("w1");
++    expect(mocks.fetch).toHaveBeenCalledWith("/v1/ae/wakeups/w1", { method: "DELETE" });
++  });
++  it("maps a 409 posting and a 404 to errors", async () => {
++    mocks.fetch.mockResolvedValueOnce(
++      json(409, { error: { code: "conflict", message: "posting", state: "posting" } }),
++    );
++    await expect(cancelAeWakeup("w1")).rejects.toThrow(AE_WAKEUP_POSTING_TEXT);
++    mocks.fetch.mockResolvedValueOnce(
++      json(404, { error: { code: "not_found", message: "no wake-up w1" } }),
++    );
++    await expect(cancelAeWakeup("w1")).rejects.toThrow("no wake-up w1");
++  });
++});
+diff --git a/web/src/lib/aeWakeups.ts b/web/src/lib/aeWakeups.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8fed9f83269d6052de32ecfd9e5bb9c72e97481
+--- /dev/null
++++ b/web/src/lib/aeWakeups.ts
+@@ -0,0 +1,80 @@
++// One-time wake-ups (omnigent-ae), the page's side. The server holds them and posts the note
++// into the chat when the time comes (packages/ae_omni_policies/src/ae_omni_policies/wakeups.py).
++// This file lists a chat's wake-ups for the rail's Scheduled section and asks the server to
++// cancel one. Constants and pure parts live here, not in the component, so a test that mocks
++// the component module keeps them.
++
++import { authenticatedFetch } from "@/lib/identity";
++import { formatNextRun } from "@/lib/aeRailScheduled";
++import { apiErrorFromResponse } from "@/lib/sessionsApi";
++
++export type AeWakeupState = "pending" | "posting" | "fired" | "cancelled" | "failed";
++
++export interface AeWakeup {
++  id: string;
++  sessionId: string;
++  /** When it fires, epoch seconds. */
++  at: number;
++  note: string;
++  state: AeWakeupState;
++  /** Why a failed wake-up did not fire. */
++  reason: string | null;
++}
++
++const STATES: readonly string[] = ["pending", "posting", "fired", "cancelled", "failed"];
++
++export const AE_WAKEUP_CANCELLED_TEXT = "Cancelled. It will not fire.";
++export const AE_WAKEUP_POSTING_TEXT = "It is being posted now and cannot be stopped.";
++/** How often the rail re-reads the list while a wake-up is still pending. */
++export const AE_WAKEUPS_POLL_MS = 60_000;
++
++export function aeWakeupsKey(sessionId: string) {
++  return ["ae-rail", "wakeups", sessionId] as const;
++}
++
++/** One wire record, or null when it lacks an id, a time or a known state. */
++export function aeWakeupOf(raw: unknown): AeWakeup | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const r = raw as Record<string, unknown>;
++  if (typeof r.id !== "string" || !r.id) return null;
++  if (typeof r.at !== "number" || !Number.isFinite(r.at)) return null;
++  if (typeof r.state !== "string" || !STATES.includes(r.state)) return null;
++  return {
++    id: r.id,
++    sessionId: typeof r.session_id === "string" ? r.session_id : "",
++    at: r.at,
++    note: typeof r.note === "string" ? r.note : "",
++    state: r.state as AeWakeupState,
++    reason: typeof r.reason === "string" && r.reason ? r.reason : null,
++  };
++}
++
++export async function listAeWakeups(sessionId: string): Promise<AeWakeup[]> {
++  const res = await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/wakeups`);
++  if (!res.ok) throw await apiErrorFromResponse(res);
++  const body = (await res.json()) as { wakeups?: unknown };
++  if (!Array.isArray(body.wakeups)) return [];
++  return body.wakeups.flatMap((raw) => aeWakeupOf(raw) ?? []);
++}
++
++/** Cancel one wake-up. A 409 means it is already being posted; that is thrown as plain text. */
++export async function cancelAeWakeup(id: string): Promise<void> {
++  const res = await authenticatedFetch(`/v1/ae/wakeups/${encodeURIComponent(id)}`, {
++    method: "DELETE",
++  });
++  if (res.ok) return;
++  if (res.status === 409) {
++    // The server answers {"error": {"code", "message", "state"}} (omnigent-ae router _error).
++    const body = (await res.json().catch(() => ({}))) as { error?: { state?: unknown } };
++    if (body.error?.state === "posting") throw new Error(AE_WAKEUP_POSTING_TEXT);
++  }
++  throw await apiErrorFromResponse(res);
++}
++
++/** "Once, today 6:05 PM", "Once, tomorrow 6:05 PM", "Once, Tue 6:05 PM", "Once, Oct 20, 6:05 PM". */
++export function wakeupWhen(at: number, now: Date): string {
++  const next = new Date(at * 1000);
++  const when = formatNextRun(next, now);
++  const today = next.toDateString() === now.toDateString();
++  return `Once, ${today ? `today ${when}` : when}`;
++}

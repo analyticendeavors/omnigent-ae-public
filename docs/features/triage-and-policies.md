@@ -44,6 +44,8 @@ Small things the agent folds into the current task are marked with an `Absorbed:
 
 Parked work becomes a task with a note a fresh session can resume from: the thread, where it stands, the next physical step, and how urgent it is. The Dashboard lists the lot by urgency, date and tag, and Resume starts a session with the note.
 
+Agents can also file, change and finish a task: `create_task`, `update_task` (title, notes, due date, tags, size) and `complete_task`, which finishes any task or marks it dropped. Each change is read back and answered with what the task said before and after.
+
 **Where:** The Parking Lot on the Session Dashboard. It needs a task service (`AE_TASK_STORE_URL`); without one the section says how to add it.<br>
 **Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies); [`packages/ae_omni_extension`](../../packages/ae_omni_extension)
 
@@ -51,22 +53,32 @@ Parked work becomes a task with a note a fresh session can resume from: the thre
 
 A lead can hand work off by starting a new chat itself: `create_session` with `standalone: true`, the handoff note as the brief and the preset the note names. The new chat holds its own slot, joins no family, and you get its link, which opens the new chat inside Omnigent rather than a browser tab, as any chat link to another session (`/c/<id>`) does. When every slot is taken, the lead gives you the note to paste instead.
 
+Before such a chat opens, a pop-up asks "Are we opening a child or a standalone session?" (2026-12-24). The agent does not choose. **Child of this chat** shows the new chat under the one that opened it and lets the two message each other with `post_message` without the Send card: up to 8 notes an hour and 30 a day between them, each with a first line naming the sending chat and saying it is not from you, with no 2,000 character limit. **Standalone session** is top level and every message to or from it asks as before. Dismiss the pop-up and nothing opens; the same when the runner cannot show it, because it answers that as a dismissal, and the agent is told to tell you. Where the client has no pop-ups at all, the chat opens standalone. Siblings (two chats opened by the same one) still ask, archived, parked and reference chats still refuse, and clearing the child's `ae.opened_by` label ends the pair. Known limit: this guards against a forgetful agent, not a deliberate workaround, and the older family exemption is not a hard boundary either.
+
 **Where:** Ask the lead for a handoff; the new chat appears in the sidebar.<br>
 **Built from:** core patch [`0194`](../../patches/0194-ae-patch-Switch-to-another-session-inside-the-app-wh.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
 
 ## Closed chats leave the list
 
-A chat that has sat idle in reference for ten minutes, with nothing running and no approval or gate open, is archived the same way the Archive button does it. A failed chat (its runner gone, nothing running) is archived like an idle one, unless its runner only just dropped and Omnigent may still resume it, and the helpers of a lead you archived by hand follow once nothing in them runs. A chat someone unarchives is left alone until its status changes, and chats shared with anyone else are never archived this way. Neither is your master chat: it sits in reference so it holds no slot, and it is meant to stay open. `AE_AUTO_ARCHIVE=0` turns it off and `AE_AUTO_ARCHIVE_MINUTES` sets the wait.
+A chat that has sat idle in reference for ten minutes, with nothing running and no approval or gate open, is archived the same way the Archive button does it. A failed chat (its runner gone, nothing running) is archived like an idle one, unless its runner only just dropped and Omnigent may still resume it, and the helpers of a lead you archived by hand follow once nothing in them runs. A helper with no owner of its own (a built-in sub-agent, whose access comes from its lead) cannot be archived this way and is left quietly. A chat someone unarchives is left alone until its status changes, and chats shared with anyone else are never archived this way. Neither is your master chat: it sits in reference so it holds no slot, and it is meant to stay open. `AE_AUTO_ARCHIVE=0` turns it off and `AE_AUTO_ARCHIVE_MINUTES` sets the wait. Typing into an archived chat brings it back: a line you send from the app (typed, a picture, a card answer or a vote) into an archived chat you own unarchives it and sets it to working, so it shows in your list and counts again, and the line goes in with no question, also when the limit is full. Background notes, check-ins, scheduled runs and posts by a lead, a helper or an agent do not bring it back, nor does a line from a person with edit rights; a master chat comes back with no status. If the unarchive fails or takes over two seconds, the line goes in anyway. It works with `AE_HELD_MESSAGES=0` too. The sweep archives it again ten minutes after you next close it.
 
 **Where:** On its own, on the server; the archived chats are under Archived in the sidebar.<br>
 **Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
 
 ## The rabbit-hole check
 
-Once a session passes four hours or sixty prompts, its next prompt asks before it runs. Accepting covers the rest of that session, so it costs one click, at the moment a long session is most likely to have drifted. Its approval card gives the reason and folds the held request's code under Show details, as the slot cap's warning card does. A helper that a lead started (a family child) follows its lead's answer: once the lead has accepted the check, the helper's next prompt runs without asking again. If the lead declined or was never asked, the helper asks for itself, and so does any helper whose lead the server cannot verify.
+A chat that has worked four hours, or taken sixty messages the owner typed, asks once whether it is still one task. The clock counts only the time the chat's own turns ran (since 2026-12-17): a night idle, a wait for an answer and an open pop-up add nothing. Nothing is held meanwhile. Messages go in, the turn finishes, and at its end a card appears above the composer, with a CHECK row in the waiting list. Chats started by another chat are not asked.
 
-**Where:** An approval card in the chat; the hours and prompts are parameters on Settings > Global Policies.<br>
-**Built from:** core patch [`0156`](../../patches/0156-ae-patch-Fold-a-request-phase-approval-card-s-code-u.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
+The card names the worked time and how many asks the chat's progress record holds, with each ask's state and a bar (five at most). A chat with no record gets the number of messages instead. The card has three answers:
+
+- **Keep going** closes the card. A chat is asked once, so the card does not come back.
+- **Hand off what is left** asks once more, then tells the chat to write up what is left and start a new chat. It is missing where the chat cannot do that.
+- **Park it** sets the chat's status to parked.
+
+The waiting list's row has Keep going and Open chat. The card stays until one of the three is pressed.
+
+**Where:** Above the composer, and in Your move; the hours and messages are parameters on Settings > Global Policies. `AE_RABBIT_CARD=0` turns the card off.<br>
+**Built from:** core patches [`0156`](../../patches/0156-ae-patch-Fold-a-request-phase-approval-card-s-code-u.patch), [`0785`](../../patches/0785-ae-patch-Ask-whether-a-long-chat-is-still-one-task-o.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
 
 ## Hurry modes
 
@@ -75,12 +87,42 @@ Typing `triage off`, `triage capture` or `triage on` sets the session's `ae.tria
 **Where:** Any chat.<br>
 **Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
 
+## Spawn Watch
+
+A lead that starts helpers faster than it can follow them, or starts a helper on Opus where its preset runs that role on a smaller model, gets a one-line note on the result of that start (2026-12-16). The rate note fires when one lead has started more than 15 helpers in a rolling hour (7,519 starts over 51 days put the 95th percentile of a lead's busiest hour at 13), once per lead per hour, and tells it to send follow-ups to a running helper instead of starting a new one. The model note fires once per role per hour when a helper names Opus and the lead's preset runs that role on Sonnet or Haiku; a role the preset leaves open, runs on the lead's own model or runs on another model (Fable, say) never warns. A reviewer is judged by its own persona's slot (the persona is read from the description, as the preset log does), and a role set to follow the lead is judged by the lead's model. It only warns: a start is never blocked or delayed, and any error lets it through. It stays quiet while a deploy wrap-up note is waiting, so the restart notice is not hidden. Every start is one line in `/data/ae-spawn-log.jsonl` (time, lead, tool, role, model; never the description or prompt), which is also the counter, so the count survives a restart. `per_hour` (0 turns the rate note off) and `opus_check` are parameters on Settings > Global Policies. A box that already has its policies seeded needs "AE Spawn Watch" added once there. A note is marked as told only once it is delivered, and a queued note waits up to an hour for its own start to answer (a foreground helper answers only when it ends), or 5 minutes where the result carries nothing to match it by, so a start that is denied or fails, or a note lost to a restart, never uses up the hour. What stays open: a note is held in the server process that saw the start, so with more than one server worker it can be lost, and a nested helper's result can in rare cases carry its lead's note. It does not see a `claude -p` run from a shell, a start made through a child session, or `sys_session_create` (the native hook skips `mcp__omnigent__*` tools), and a slow all-day fleet stays under an hourly count.
+
+Two more notes keep fix rounds on the helper that already has the context (2026-12-16; core patches [`0770`](../../patches/0770-ae-patch-Fix-rounds-go-back-to-the-PR-s-builder-and-.patch) and [`0771`](../../patches/0771-ae-patch-Fix-the-review-findings-on-the-fix-round-pr.patch) hold the preset wording). Over 28 days 93% of fix rounds and fix checks started a fresh agent, about 45k tokens each before any work. The first note goes on a fresh fix start when this lead started or continued the same role for that PR in the last 6 hours (once per lead, role and PR per 24 hours). The second goes on a builder's fix round past `fix_rounds` (2 by default) on one PR, counting fresh starts and follow-ups (once per lead and PR per 24 hours), and also arrives on the result of a SendMessage or post_message. `fix_rounds` set to 0 turns both off. A note for a foreground helper arrives with its result.
+
+A follow-up is judged by who receives it: each start's result records the helper's id, role and PR number, and a message to an unknown id or to a role other than builder or reviewer counts for nothing. Only explicit phrases count, on the first line: "fix round", "round N fixes", or fix, apply or address followed within a few words by "findings" (a builder's round), and "fix check", "re-review" or "verify the fix" (a check). A message to a reviewer is never a builder's round. The log keeps ids, roles, numbers and flags, never text. What stays open: a description that names no PR (about 30%), a builder start before the PR exists, wording without one of the phrases, the same PR number in two repositories, a fix start through `create_session` or a shell, and a new PR opened to dodge the cap. `report` also prints builder fix rounds per PR for the last 24 hours.
+
+**Where:** The lead's context, and the log; `python -m ae_omni_policies.spawn_watch report` prints it. Settings > Global Policies, "AE Spawn Watch".<br>
+**Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
+
 ## A pop-up guard that was removed
 
 Patches 0318 and 0319 refused a question card that arrived with no reply text above it, by reading the Claude transcript when the tool call started. On 2026-11-09 patch 0324 removed them: interactive Claude Code writes the reply text to the transcript, and fires its MessageDisplay hook, only after the tool-call check has returned, so the check could never see the text and always read "none". The rule now lives as an agent instruction: write the answer or proposal as reply text before asking.
 
 **Where:** Nothing to find; the policy and the transcript check are gone.<br>
 **Built from:** core patches [`0318`](../../patches/0318-ae-patch-Stamp-whether-reply-text-came-before-a-pop-.patch), [`0319`](../../patches/0319-ae-patch-Fix-the-review-findings-on-the-pop-up-reply.patch), [`0324`](../../patches/0324-ae-patch-Remove-the-pop-up-reply-text-stamp-interact.patch)
+
+## Pop-ups need something to read
+
+A Claude question pop-up that holds only a question can be stopped. A pop-up like that asks you to decide with nothing in front of you, and agents that have never heard of the reading format keep sending them. With the policy on, the call is denied when none of its questions carries text above a last line that starts with `Question:`, and the reason tells the agent how to write one and ask again, and where each choice's details go: above the `Question:` line only what applies to every choice, and what each choice does in that choice's own description, as one short summary line (not wrapped), a line break, then the details (2026-12-02, wording only; nothing new is denied); the chat also shows a "Blocked by policy" notice carrying that reason, example included. It is off until added on Settings > Global Policies (adding it there switches it on). It checks only the pop-up's own text, never what was written in the chat before it, and only Claude's `AskUserQuestion` pop-ups are blocked: Codex questions, plan reviews and `mcp__ae__ask_user` go through as before.
+
+Added 2026-12.
+
+**Where:** Settings > Global Policies, "AE Pop-up Needs Reading".<br>
+**Built from:** [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
+
+## A server restart no longer asks for approval
+
+Why: every tool call of a Claude chat is checked by the server's policies first. A deploy leaves the server answering 502 for up to about 50 seconds. The check gave up after about one second and turned the call into a "Run this command?" card, so each deploy stopped every working chat until someone approved.
+
+The check now keeps trying for up to 120 seconds, and the same rules then decide. Nothing is approved by the wait itself: with no verdict after 120 seconds the call still asks, and a deny after the restart is a deny. A prompt in a chat whose Claude started before this change gets 20 seconds (patch [`0850`](../../patches/0850-ae-patch-Keep-a-prompt-s-wait-inside-the-hook-limit-.patch)), because Claude's own 30 second limit applies to that check there; past it the prompt is blocked, as before.
+
+The hook now also carries its own timeout of 25 hours. It had none, so Claude's default of 10 minutes for a tool call could end a check that was still waiting for an approval, and Claude then runs the call. Every wait inside the hook ends before it does (patch [`0849`](../../patches/0849-ae-patch-Fix-the-review-findings-on-answered-cards-a.patch)): the server denies an approval nobody answered after a day, and an approval cut by a restart on the way ends in a question, never in silence. A chat takes both changes when its Claude process next starts.
+
+**Built from:** core patch [`0845`](../../patches/0845-ae-patch-Wait-out-a-server-restart-before-a-policy-c.patch)
 
 ## Agents that ship with it
 

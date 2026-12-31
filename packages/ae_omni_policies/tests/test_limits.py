@@ -1103,7 +1103,9 @@ async def test_route_answers_one_sessions_view(client: httpx.AsyncClient) -> Non
     mine = await client.get("/v1/ae/limits", params={"session_id": "conv_b"})
     assert mine.status_code == 200, mine.text
     body = mine.json()
-    assert set(body) == {"now", "harnesses"} and body["harnesses"]["codex"] is None
+    assert (
+        set(body) - {"can_refresh"} == {"now", "harnesses"} and body["harnesses"]["codex"] is None
+    )
     claude = body["harnesses"]["claude"]
     assert [w["used_percent"] for w in claude["windows"]] == [25, 4]
     assert (claude["account"], claude["account_label"]) == ("Backup", "Backup label")

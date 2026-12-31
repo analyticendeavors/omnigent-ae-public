@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:25:08 -0800
+Subject: [PATCH] [ae-patch] Keep the next question of a pop-up on screen
+
+On an iPhone, Next left the question below the view: the new reading is drawn a moment later, the card shrinks and regrows, and Safari has no scroll anchoring.
+---
+ .../components/blocks/AskUserQuestionForm.tsx |  2 +
+ web/src/hooks/useAeStepIntoView.test.tsx      | 72 +++++++++++++++++++
+ web/src/hooks/useAeStepIntoView.ts            | 59 +++++++++++++++
+ web/src/lib/aeJumpToCard.test.ts              | 19 +++++
+ web/src/lib/aeJumpToCard.ts                   | 33 ++++++---
+ 5 files changed, 176 insertions(+), 9 deletions(-)
+ create mode 100644 web/src/hooks/useAeStepIntoView.test.tsx
+ create mode 100644 web/src/hooks/useAeStepIntoView.ts
+
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index a2a5f26183829826956476f84ee8a6f2714eee17..c4321e8b64e269983f6e400c839958a5e932e182 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -39,6 +39,7 @@ import { cn } from "@/lib/utils";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+ import { aeSplitDescription, aeSplitReading } from "@/lib/aeReadFirst";
+ import { useAeArmed } from "@/hooks/useAeArmed";
++import { useAeStepIntoView } from "@/hooks/useAeStepIntoView";
+ import { useAeCardKeyRegistration } from "@/hooks/useAeCardKeys";
+ import { clickAeTile } from "@/lib/aeCardKeys";
+ import { AeActionTile } from "./AeActionTile";
+@@ -120,6 +121,7 @@ export function AskUserQuestionForm({
+   // scope per copy, a label here would tick the other copy's input.
+   const fieldScope = useId();
+   const isArmed = useAeArmed(rootRef);
++  useAeStepIntoView(rootRef, currentIndex);
+   const sentRef = useRef(false);
+   // True once the latest key action ran `onSubmit` (a pick sets `sentRef`; a multi-select, several-question or Other answer does not).
+   const submittedRef = useRef(false);
+diff --git a/web/src/hooks/useAeStepIntoView.test.tsx b/web/src/hooks/useAeStepIntoView.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..799656992e41e9973d48f2317c58cb2e9e220c8c
+--- /dev/null
++++ b/web/src/hooks/useAeStepIntoView.test.tsx
+@@ -0,0 +1,72 @@
++// Next in a pop-up with several questions brings the next question into view.
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const jump = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/aeJumpToCard", () => ({ aeJumpToCard: jump }));
++
++import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
++import { aeStepScroll } from "@/hooks/useAeStepIntoView";
++import type { ClaudeQuestion } from "@/lib/askUserQuestion";
++
++const q = (question: string): ClaudeQuestion => ({
++  question,
++  multiSelect: false,
++  options: [{ label: "A" }, { label: "B" }],
++});
++function show(questions: ClaudeQuestion[], chat = true) {
++  render(
++    <div role={chat ? "log" : undefined}>
++      <div data-ae-question="e1" data-testid="card">
++        <AskUserQuestionForm questions={questions} onSubmit={vi.fn()} onReject={vi.fn()} />
++      </div>
++    </div>,
++  );
++}
++type Call = [() => Element | null, { release: boolean }];
++const last = () => jump.mock.calls.at(-1) as unknown as Call;
++
++beforeEach(() => void jump.mockClear());
++afterEach(cleanup);
++
++describe("stepping through a pop-up's questions", () => {
++  it("does nothing when the pop-up opens", () => {
++    show([q("One?"), q("Two?")]);
++    expect(jump).not.toHaveBeenCalled();
++  });
++
++  it("holds the form on every Next and Prev", () => {
++    show([q("One?"), q("Two?")]);
++    fireEvent.click(screen.getByTestId("ask-user-question-next"));
++    expect(jump).toHaveBeenCalledTimes(1);
++    expect(last()[0]()).toBe(screen.getByTestId("ask-user-question-form"));
++    expect(last()[1].release).toBe(true);
++    fireEvent.click(screen.getByTestId("ask-user-question-prev"));
++    expect(jump).toHaveBeenCalledTimes(2);
++  });
++
++  it("leaves the chat's bottom-lock alone from the dock's copy", () => {
++    show([q("One?"), q("Two?")], false);
++    fireEvent.click(screen.getByTestId("ask-user-question-next"));
++    expect(last()[1].release).toBe(false);
++  });
++});
++
++describe("where the question goes", () => {
++  const view = { top: 88, bottom: 556 };
++  const scroll = (top: number, bottom: number) => aeStepScroll({ question: { top, bottom }, view });
++
++  it("brings the buttons up when the card grew below the view", () => {
++    expect(scroll(700, 1080)).toBe(524);
++  });
++
++  it("brings the question down when it sits under the header, and leaves one in view alone", () => {
++    expect(scroll(20, 400)).toBe(-68);
++    expect(scroll(150, 550)).toBe(0);
++  });
++
++  it("starts a question taller than the view at its top", () => {
++    expect(scroll(300, 900)).toBe(212);
++    expect(scroll(88, 688)).toBe(0);
++  });
++});
+diff --git a/web/src/hooks/useAeStepIntoView.ts b/web/src/hooks/useAeStepIntoView.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4300166be5732fcecc741806e0a5f3304049a5bf
+--- /dev/null
++++ b/web/src/hooks/useAeStepIntoView.ts
+@@ -0,0 +1,59 @@
++// Prev and Next in a pop-up with several questions keep the question on screen (omnigent-ae,
++// 2026-12-23). The next question's reading is drawn a moment after the press: the card shrinks, the
++// browser clamps the scroll to the shorter chat, then the card grows back below the view. Safari
++// has no scroll anchoring to undo that, so on an iPhone the question ended up off screen.
++
++import { type RefObject, useLayoutEffect, useRef } from "react";
++import { scrollParent } from "@/hooks/useAeRevealTop";
++import { aeChatViewBottom } from "@/lib/aeJumpPill";
++import { aeJumpToCard } from "@/lib/aeJumpToCard";
++
++const CHAT = '[role="log"]';
++const CARD = "[data-ae-question]";
++const PROGRESS = '[data-testid="ask-user-question-progress"]';
++/** Clears the header and the chat's top fade, as `.turn-fold-row` in index.css does. */
++const CHAT_TOP_PX = 88;
++
++interface Edges {
++  top: number;
++  bottom: number;
++}
++
++/**
++ * How far to scroll so the question and its buttons sit in *view*: the card's bottom edge at the
++ * view's, with what there is to read above it. A question taller than the view starts at its top.
++ */
++export function aeStepScroll({ question, view }: { question: Edges; view: Edges }): number {
++  if (question.bottom - question.top > view.bottom - view.top) return question.top - view.top;
++  if (question.bottom > view.bottom) return question.bottom - view.bottom;
++  return Math.min(0, question.top - view.top);
++}
++
++function pinStep(form: Element): void {
++  const scroller = form instanceof HTMLElement ? scrollParent(form) : null;
++  if (!scroller || form.getBoundingClientRect().height === 0) return;
++  const box = scroller.getBoundingClientRect();
++  const inChat = form.closest(CHAT) !== null;
++  const top = (form.querySelector(PROGRESS) ?? form).getBoundingClientRect().top;
++  scroller.scrollTop += aeStepScroll({
++    question: { top, bottom: (form.closest(CARD) ?? form).getBoundingClientRect().bottom },
++    view: {
++      top: box.top + (inChat ? CHAT_TOP_PX : 0),
++      bottom: inChat ? aeChatViewBottom(box.bottom) : box.bottom,
++    },
++  });
++}
++
++/** After a step to another question, bring it into view and hold it there while the card settles. */
++export function useAeStepIntoView(root: RefObject<HTMLElement | null>, index: number): void {
++  const shown = useRef(index);
++  useLayoutEffect(() => {
++    if (shown.current === index) return;
++    shown.current = index;
++    aeJumpToCard(() => root.current, {
++      pin: pinStep,
++      // The dock's own copy of the form scrolls in its tray, so the chat keeps its place.
++      release: root.current?.closest(CHAT) != null,
++    });
++  }, [root, index]);
++}
+diff --git a/web/src/lib/aeJumpToCard.test.ts b/web/src/lib/aeJumpToCard.test.ts
+index 5accf9ae15888bd727ff32bd3920af53edfb4533..65565cb18598cd21aec5142e96140cbc4f49a7b6 100644
+--- a/web/src/lib/aeJumpToCard.test.ts
++++ b/web/src/lib/aeJumpToCard.test.ts
+@@ -125,6 +125,25 @@ describe("aeJumpToCard", () => {
+     expect(removedReaderListeners()).toBe(4);
+   });
+ 
++  it("waits for a card hidden while its text loads, and pins one that grows in place", () => {
++    const card = fakeCard(300);
++    let height = 200;
++    card.el.getBoundingClientRect = () => ({ top: card.top, height }) as DOMRect;
++    const pin = vi.fn();
++    aeJumpToCard(() => card.el, { pin });
++    height = 0;
++    now = AE_JUMP_QUIET_MS + 100;
++    runFrame();
++    expect(frames.size).toBe(1);
++    height = 600;
++    now += 16;
++    runFrame();
++    expect(pin).toHaveBeenCalledTimes(2);
++    now += AE_JUMP_QUIET_MS;
++    runFrame();
++    expect(frames.size).toBe(0);
++  });
++
+   it("does nothing when the card is gone", () => {
+     aeJumpToCard(() => null);
+     expect(release).not.toHaveBeenCalled();
+diff --git a/web/src/lib/aeJumpToCard.ts b/web/src/lib/aeJumpToCard.ts
+index 61cecadb108a54b39268dd62affb349e7f2ee1a6..8ddfa87403e492c594673cb8e66d8a149340cc34 100644
+--- a/web/src/lib/aeJumpToCard.ts
++++ b/web/src/lib/aeJumpToCard.ts
+@@ -21,16 +21,27 @@ let stopActive: (() => void) | null = null;
+ 
+ /**
+  * Bring the element `find` returns into view and hold it there while the rows above it settle.
+- * `find` is called again on every frame, since the card can re-render as a new node.
++ * `find` is called again on every frame, since the card can re-render as a new node. `pin` puts it
++ * where it belongs (the middle by default); `release` false leaves the chat's bottom-lock alone.
+  */
+-export function aeJumpToCard(find: () => Element | null | undefined): void {
++export function aeJumpToCard(
++  find: () => Element | null | undefined,
++  {
++    pin = (el) => el.scrollIntoView(PIN),
++    release = true,
++  }: { pin?: (el: Element) => void; release?: boolean } = {},
++): void {
+   stopActive?.();
+   const first = find();
+   if (!first) return;
+-  releaseConversationScrollLock();
+-  first.scrollIntoView(PIN);
++  if (release) releaseConversationScrollLock();
++  pin(first);
+   const deadline = performance.now() + AE_JUMP_BUDGET_MS;
+-  let lastTop = first.getBoundingClientRect().top;
++  const spot = (el: Element) => {
++    const { top, height } = el.getBoundingClientRect();
++    return { top, height };
++  };
++  let last = spot(first);
+   let lastMove = performance.now();
+   let frame = 0;
+   // The reader's own scroll or press ends the hold; a held key's auto-repeat does not.
+@@ -51,13 +62,17 @@ export function aeJumpToCard(find: () => Element | null | undefined): void {
+     const el = find();
+     if (!el || performance.now() >= deadline) return stop();
+     const now = performance.now();
+-    const top = el.getBoundingClientRect().top;
+-    if (Math.abs(top - lastTop) < 1) {
++    const seen = spot(el);
++    // A card that grows without moving can still run past the bottom of the view.
++    const still = Math.abs(seen.top - last.top) < 1 && !(Math.abs(seen.height - last.height) >= 1);
++    if (seen.height === 0) {
++      lastMove = now; // hidden while its text loads: wait for it to be drawn
++    } else if (still) {
+       if (now - lastMove >= AE_JUMP_QUIET_MS) return stop();
+     } else {
+       lastMove = now;
+-      el.scrollIntoView(PIN);
+-      lastTop = el.getBoundingClientRect().top;
++      pin(el);
++      last = spot(el);
+     }
+     frame = requestAnimationFrame(tick);
+   };

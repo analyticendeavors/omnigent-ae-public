@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:52:22 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0823 preset History
+
+History follows the server's can_undo only, and the card reads the list again when the
+nearest undo_until passes. A row mid-action or showing an error stays in the main list,
+so a late Undo's refusal is seen. History groups by preset id, titled by the newest
+suggestion.
+---
+ web/src/hooks/useAePresetReview.ts            |   1 +
+ web/src/lib/aePresetHistory.test.ts           | 109 ++++++++++++------
+ web/src/lib/aePresetHistory.ts                |  55 ++++++---
+ web/src/pages/settings/AePresetHistory.tsx    |   2 +-
+ .../settings/AePresetInsightsBlock.test.tsx   |  28 +++++
+ .../pages/settings/AePresetInsightsBlock.tsx  |  32 ++++-
+ 6 files changed, 168 insertions(+), 59 deletions(-)
+
+diff --git a/web/src/hooks/useAePresetReview.ts b/web/src/hooks/useAePresetReview.ts
+index f96be1c7758fafa157f7a15f5445c64361111c7e..65986757b7c5b13fdbf7477fc2656d3e9e4bede5 100644
+--- a/web/src/hooks/useAePresetReview.ts
++++ b/web/src/hooks/useAePresetReview.ts
+@@ -30,6 +30,7 @@ export interface AePresetSuggestion {
+   id: string;
+   review_id: string;
+   kind: "own" | "starter" | "no_change";
++  preset_id?: string;
+   preset_title?: string | null;
+   title: string;
+   why: string;
+diff --git a/web/src/lib/aePresetHistory.test.ts b/web/src/lib/aePresetHistory.test.ts
+index 7d1622076c4ce376e6e49f04ab984cac9ac05f6b..74d2c891e34bfe46ef296960b4fa979085a67a67 100644
+--- a/web/src/lib/aePresetHistory.test.ts
++++ b/web/src/lib/aePresetHistory.test.ts
+@@ -3,7 +3,12 @@
+ 
+ import { describe, expect, it } from "vitest";
+ import type { AePresetSuggestion } from "@/hooks/useAePresetReview";
+-import { aeIsPresetHistory, aePresetHistoryGroups, aeUndoUntilText } from "./aePresetHistory";
++import {
++  aeIsPresetHistory,
++  aeNextUndoEnd,
++  aePresetHistoryGroups,
++  aeUndoUntilText,
++} from "./aePresetHistory";
+ 
+ const NOW = Date.parse("2026-12-22T12:00:00Z");
+ 
+@@ -25,45 +30,57 @@ function sg(patch: Partial<AePresetSuggestion> = {}): AePresetSuggestion {
+ }
+ 
+ describe("aeIsPresetHistory", () => {
+-  it("folds applied ones past Undo and dismissed ones, and nothing else", () => {
+-    expect(aeIsPresetHistory(sg(), NOW)).toBe(true);
+-    expect(aeIsPresetHistory(sg({ status: "dismissed" }), NOW)).toBe(true);
+-    expect(aeIsPresetHistory(sg({ can_undo: true, undo_until: "2026-12-23T00:00:00Z" }), NOW)).toBe(
++  it("folds applied ones the server ended Undo on, and dismissed ones, and nothing else", () => {
++    expect(aeIsPresetHistory(sg())).toBe(true);
++    expect(aeIsPresetHistory(sg({ status: "dismissed" }))).toBe(true);
++    // The server decides, never the browser clock: a past undo_until with can_undo stays.
++    expect(aeIsPresetHistory(sg({ can_undo: true, undo_until: "2026-12-22T11:59:00Z" }))).toBe(
+       false,
+     );
+-    // A card left open past the end folds the row without waiting for the server.
+-    expect(aeIsPresetHistory(sg({ can_undo: true, undo_until: "2026-12-22T11:59:00Z" }), NOW)).toBe(
+-      true,
+-    );
+-    expect(aeIsPresetHistory(sg({ can_undo: true }), NOW)).toBe(false);
+-    expect(aeIsPresetHistory(sg({ status: "open", can_apply: true }), NOW)).toBe(false);
+-    expect(aeIsPresetHistory(sg({ status: "undone" }), NOW)).toBe(false);
+-    expect(aeIsPresetHistory(sg({ kind: "starter", status: "dismissed" }), NOW)).toBe(false);
++    expect(aeIsPresetHistory(sg({ status: "open", can_apply: true }))).toBe(false);
++    expect(aeIsPresetHistory(sg({ status: "undone" }))).toBe(false);
++    expect(aeIsPresetHistory(sg({ kind: "starter", status: "dismissed" }))).toBe(false);
++  });
++
++  it("keeps a row that is mid-action or showing an error", () => {
++    expect(aeIsPresetHistory(sg(), new Set(["a"]))).toBe(false);
++    expect(aeIsPresetHistory(sg(), new Set(["other"]))).toBe(true);
++  });
++});
++
++describe("aeNextUndoEnd", () => {
++  it("waits for the nearest future end, plus a second", () => {
++    const rows = [
++      sg({ id: "x", can_undo: true, undo_until: "2026-12-22T13:00:00Z" }),
++      sg({ id: "y", can_undo: true, undo_until: "2026-12-22T12:30:00Z" }),
++      sg({ id: "z", can_undo: true, undo_until: "2026-12-22T11:00:00Z" }),
++      sg({ id: "w", can_undo: false, undo_until: "2026-12-22T12:10:00Z" }),
++    ];
++    expect(aeNextUndoEnd(rows, NOW)).toBe(30 * 60_000 + 1000);
++    expect(aeNextUndoEnd([sg()], NOW)).toBeNull();
++    expect(aeNextUndoEnd(undefined, NOW)).toBeNull();
+   });
+ });
+ 
+ describe("aePresetHistoryGroups", () => {
+   it("groups by preset, newest group and line first, with the server's short line", () => {
+-    const groups = aePresetHistoryGroups(
+-      [
+-        sg({ id: "s1", done_at: "2026-12-21T10:00:00Z" }),
+-        sg({
+-          id: "q1",
+-          preset_title: "Quick fix",
+-          done_at: "2026-12-21T12:00:00Z",
+-          history_text: "Reviewer 1: Sonnet 5.5 to Sonnet 5.6",
+-        }),
+-        sg({ id: "s2", done_at: "2026-12-21T11:00:00Z", history_text: "" }),
+-        sg({
+-          id: "b1",
+-          preset_title: "Balanced",
+-          status: "dismissed",
+-          done_at: "2026-12-07T10:00:00Z",
+-        }),
+-        sg({ id: "live", status: "open", can_apply: true }),
+-      ],
+-      NOW,
+-    );
++    const groups = aePresetHistoryGroups([
++      sg({ id: "s1", done_at: "2026-12-21T10:00:00Z" }),
++      sg({
++        id: "q1",
++        preset_title: "Quick fix",
++        done_at: "2026-12-21T12:00:00Z",
++        history_text: "Reviewer 1: Sonnet 5.5 to Sonnet 5.6",
++      }),
++      sg({ id: "s2", done_at: "2026-12-21T11:00:00Z", history_text: "" }),
++      sg({
++        id: "b1",
++        preset_title: "Balanced",
++        status: "dismissed",
++        done_at: "2026-12-07T10:00:00Z",
++      }),
++      sg({ id: "live", status: "open", can_apply: true }),
++    ]);
+     expect(groups.map((g) => g.preset)).toEqual(["Quick fix", "Solo", "Balanced"]);
+     expect(groups[1].lines.map((l) => l.id)).toEqual(["s2", "s1"]);
+     // No short line from the server: the title stands in.
+@@ -75,8 +92,30 @@ describe("aePresetHistoryGroups", () => {
+   });
+ 
+   it("is empty with nothing finished", () => {
+-    expect(aePresetHistoryGroups(undefined, NOW)).toEqual([]);
+-    expect(aePresetHistoryGroups([sg({ status: "open" })], NOW)).toEqual([]);
++    expect(aePresetHistoryGroups(undefined)).toEqual([]);
++    expect(aePresetHistoryGroups([sg({ status: "open" })])).toEqual([]);
++  });
++
++  it("groups by preset id: same titles stay apart, a renamed preset stays together", () => {
++    const groups = aePresetHistoryGroups([
++      sg({
++        id: "n",
++        preset_id: "p1",
++        preset_title: "Quick fix 2",
++        done_at: "2026-12-21T12:00:00Z",
++      }),
++      sg({ id: "o", preset_id: "p1", preset_title: "Quick fix", done_at: "2026-12-20T12:00:00Z" }),
++      sg({
++        id: "t",
++        preset_id: "p2",
++        preset_title: "Quick fix 2",
++        done_at: "2026-12-19T12:00:00Z",
++      }),
++    ]);
++    expect(groups.map((g) => [g.key, g.preset, g.lines.map((l) => l.id)])).toEqual([
++      ["p1", "Quick fix 2", ["n", "o"]],
++      ["p2", "Quick fix 2", ["t"]],
++    ]);
+   });
+ });
+ 
+diff --git a/web/src/lib/aePresetHistory.ts b/web/src/lib/aePresetHistory.ts
+index 643ad742d0096014ca6abb81594eeec17990cfe4..ce426cbcd98add01a20bc570ea1a6f63390c92c5 100644
+--- a/web/src/lib/aePresetHistory.ts
++++ b/web/src/lib/aePresetHistory.ts
+@@ -2,7 +2,9 @@
+ // preset-history-r1). An applied suggestion keeps its full row and Undo for 24 hours
+ // (the server sets `undo_until` and `can_undo`, and refuses a late Undo); after that
+ // it, and any dismissed one, folds into a History section at the bottom of the card,
+-// grouped by preset, newest first. This file only sorts and words; the server decides.
++// grouped by preset, newest first. This file only sorts and words; the server decides
++// (its `can_undo`, never the browser clock), and the card reads the list again when the
++// nearest `undo_until` passes.
+ 
+ import type { AePresetSuggestion } from "@/hooks/useAePresetReview";
+ 
+@@ -16,20 +18,35 @@ export interface AePresetHistoryLine {
+ }
+ 
+ export interface AePresetHistoryGroup {
++  /** The preset id, or the title when the server sent no id. */
++  key: string;
+   preset: string;
+   lines: AePresetHistoryLine[];
+ }
+ 
+ const at = (iso: string | null | undefined) => (iso ? Date.parse(iso) : Number.NaN);
+ 
+-/** True for the user's own suggestion that belongs in History rather than the main list. */
+-export function aeIsPresetHistory(s: AePresetSuggestion, now: number = Date.now()): boolean {
+-  if (s.kind !== "own") return false;
+-  if (s.status === "dismissed") return true;
+-  if (s.status !== "applied") return false;
+-  // The server ends Undo; a card left open past `undo_until` folds the row without a refetch.
+-  const until = at(s.undo_until);
+-  return !s.can_undo || (!Number.isNaN(until) && until <= now);
++/** True for the user's own suggestion that belongs in History rather than the main list:
++ * dismissed, or applied with Undo over. Ids in `keep` (a row mid-action or showing an
++ * error) stay in the main list so its message is seen. */
++export function aeIsPresetHistory(s: AePresetSuggestion, keep?: ReadonlySet<string>): boolean {
++  if (s.kind !== "own" || keep?.has(s.id)) return false;
++  return s.status === "dismissed" || (s.status === "applied" && !s.can_undo);
++}
++
++/** Milliseconds until the nearest future `undo_until` among rows that still offer Undo,
++ * plus a second, capped for setTimeout; null when none is waiting. */
++export function aeNextUndoEnd(
++  all: AePresetSuggestion[] | undefined,
++  now: number = Date.now(),
++): number | null {
++  let next = Number.POSITIVE_INFINITY;
++  for (const s of all ?? []) {
++    const until = at(s.undo_until);
++    if (s.can_undo && !Number.isNaN(until) && until > now) next = Math.min(next, until);
++  }
++  if (!Number.isFinite(next)) return null;
++  return Math.min(next - now + 1000, 2_147_483_647);
+ }
+ 
+ /** "Dec 21", or "" for a missing or unreadable time. */
+@@ -39,30 +56,32 @@ function day(iso: string | null | undefined): string {
+   return new Date(when).toLocaleDateString([], { month: "short", day: "numeric" });
+ }
+ 
+-/** History grouped by preset: the group with the newest change first, each newest first. */
++/** History grouped by preset id (two presets may share a title, and a renamed one keeps
++ * one group), titled by its newest suggestion: the group with the newest change first,
++ * each newest first. */
+ export function aePresetHistoryGroups(
+   all: AePresetSuggestion[] | undefined,
+-  now: number = Date.now(),
++  keep?: ReadonlySet<string>,
+ ): AePresetHistoryGroup[] {
+-  const items = (all ?? []).filter((s) => aeIsPresetHistory(s, now));
++  const items = (all ?? []).filter((s) => aeIsPresetHistory(s, keep));
+   const time = (s: AePresetSuggestion) => {
+     const t = at(s.done_at ?? s.created_at);
+     return Number.isNaN(t) ? 0 : t;
+   };
+   items.sort((a, b) => time(b) - time(a));
+-  const groups = new Map<string, AePresetHistoryLine[]>();
++  const groups = new Map<string, AePresetHistoryGroup>();
+   for (const s of items) {
+-    const preset = s.preset_title || "Other";
+-    const lines = groups.get(preset) ?? [];
+-    lines.push({
++    const key = s.preset_id ?? `title:${s.preset_title ?? ""}`;
++    const group = groups.get(key) ?? { key, preset: s.preset_title || "Other", lines: [] };
++    group.lines.push({
+       id: s.id,
+       day: day(s.done_at ?? s.created_at),
+       text: s.history_text || s.title,
+       result: s.status === "dismissed" ? "Dismissed" : "Applied",
+     });
+-    groups.set(preset, lines);
++    groups.set(key, group);
+   }
+-  return [...groups].map(([preset, lines]) => ({ preset, lines }));
++  return [...groups.values()];
+ }
+ 
+ /** "Undo until Dec 23, 4:10 PM", or "" when the server sent no end. */
+diff --git a/web/src/pages/settings/AePresetHistory.tsx b/web/src/pages/settings/AePresetHistory.tsx
+index de297470e8908385f2901a3fffe9e9ad5dd3eb5c..d565238d89f3cb1f064d2852cfbfae2ede759646 100644
+--- a/web/src/pages/settings/AePresetHistory.tsx
++++ b/web/src/pages/settings/AePresetHistory.tsx
+@@ -32,7 +32,7 @@ export function AePresetHistory({ groups }: { groups: AePresetHistoryGroup[] })
+       {open && (
+         <div id={listId} className="border-t border-border pb-2">
+           {groups.map((g) => (
+-            <div key={g.preset} className="border-t border-border/60 first:border-t-0">
++            <div key={g.key} className="border-t border-border/60 first:border-t-0">
+               <div className="px-4 pt-2 pb-0.5 text-xs font-semibold">
+                 {g.preset}
+                 <span className="ml-1.5 font-normal text-muted-foreground">
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.test.tsx b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+index 17717a67a4888575adf9640c0f6c542d0915d759..d8082ab11311faeff473c66b147036cec5c3ed03 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.test.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.test.tsx
+@@ -636,6 +636,34 @@ describe("Apply all", () => {
+ });
+ 
+ describe("Undo window and History", () => {
++  it("a late Undo keeps the row and its message, even once the server ends Undo", async () => {
++    const message = "Undo ends 24 hours after Apply. Change the preset on the Roles page instead.";
++    const row = suggestion({
++      status: "applied",
++      can_apply: false,
++      can_undo: true,
++      undo_until: "2099-01-02T16:10:00Z",
++    });
++    serve({
++      suggestions: [row],
++      post: {
++        "/v1/ae/preset-suggestions/sg_1/undo": json(
++          { error: { code: "undo_expired", message } },
++          409,
++        ),
++      },
++    });
++    mount(stateOf({ insights: ON }));
++    await screen.findByTestId("ae-preset-suggestion-sg_1");
++    // The next read says Undo is over.
++    Object.assign(row, { can_undo: false, undo_until: "2026-01-01T00:00:00Z" });
++    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
++    expect(await screen.findByRole("alert")).toHaveTextContent(message);
++    await waitFor(() => expect(screen.queryByRole("button", { name: "Undo" })).toBeNull());
++    expect(screen.getByTestId("ae-preset-suggestion-sg_1")).toBeInTheDocument();
++    expect(screen.queryByTestId("ae-preset-history")).toBeNull();
++  });
++
+   it("an applied one inside the window says until when Undo lasts", async () => {
+     serve({
+       suggestions: [
+diff --git a/web/src/pages/settings/AePresetInsightsBlock.tsx b/web/src/pages/settings/AePresetInsightsBlock.tsx
+index b1d04b02fff13183d9750dddf50ce6318eb280c1..ef53dd3faff73c2059b2010cb57cae391c504956 100644
+--- a/web/src/pages/settings/AePresetInsightsBlock.tsx
++++ b/web/src/pages/settings/AePresetInsightsBlock.tsx
+@@ -17,7 +17,12 @@ import {
+   aeApplyAllSummary,
+   aeApplyAllTarget,
+ } from "@/lib/aePresetApplyAll";
+-import { aeIsPresetHistory, aePresetHistoryGroups, aeUndoUntilText } from "@/lib/aePresetHistory";
++import {
++  aeIsPresetHistory,
++  aeNextUndoEnd,
++  aePresetHistoryGroups,
++  aeUndoUntilText,
++} from "@/lib/aePresetHistory";
+ import { AePresetHistory } from "./AePresetHistory";
+ import { Button } from "@/components/ui/button";
+ import { Switch } from "@/components/ui/switch";
+@@ -60,8 +65,13 @@ const LIVE = new Set(["open", "applying", "applied", "undoing", "undone"]);
+ 
+ /** The suggestions this block lists: the user's own that are live (open, applied, undone or
+  * mid-change). An applied one whose Undo has ended goes to History instead. */
+-export function aeOwnSuggestions(all: AePresetSuggestion[] | undefined): AePresetSuggestion[] {
+-  return (all ?? []).filter((s) => s.kind === "own" && LIVE.has(s.status) && !aeIsPresetHistory(s));
++export function aeOwnSuggestions(
++  all: AePresetSuggestion[] | undefined,
++  keep?: ReadonlySet<string>,
++): AePresetSuggestion[] {
++  return (all ?? []).filter(
++    (s) => s.kind === "own" && LIVE.has(s.status) && !aeIsPresetHistory(s, keep),
++  );
+ }
+ 
+ function Row({
+@@ -279,7 +289,19 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+     }, POLL_MS);
+     return () => clearInterval(timer);
+   }, [watchFrom, lastReviewAt, queryClient]);
+-  const mine = aeOwnSuggestions(suggestionsQuery.data);
++  // A row mid-action or showing an error stays in the list even once its Undo has ended.
++  const keep = new Set([...busyIds, ...Object.keys(failures)]);
++  const mine = aeOwnSuggestions(suggestionsQuery.data, keep);
++  // Read the list again when the nearest Undo ends, so its row folds into History.
++  const undoEnd = aeNextUndoEnd(suggestionsQuery.data);
++  useEffect(() => {
++    if (undoEnd === null) return;
++    const timer = setTimeout(
++      () => void queryClient.invalidateQueries({ queryKey: AE_PRESET_SUGGESTIONS_QUERY_KEY }),
++      undoEnd,
++    );
++    return () => clearTimeout(timer);
++  }, [undoEnd, queryClient]);
+   const target = aeApplyAllTarget(suggestionsQuery.data);
+   const applyAll = async () => {
+     if (!target.reviewId) return;
+@@ -499,7 +521,7 @@ export function AePresetInsightsBlock({ state }: { state: AeRolesState }) {
+               onAct={(action) => void act(s.id, action)}
+             />
+           ))}
+-          <AePresetHistory groups={aePresetHistoryGroups(suggestionsQuery.data)} />
++          <AePresetHistory groups={aePresetHistoryGroups(suggestionsQuery.data, keep)} />
+         </>
+       )}
+     </div>

@@ -150,6 +150,9 @@ _PROBE_ARGS = (
 USAGE_LOGINS_ENV = "AE_LIMITS_USAGE_LOGINS"
 DEFAULT_USAGE_LOGINS = Path("~/.omnigent/ae/usage-logins")
 USAGE_LOGIN_EVERY_S = 12 * 60
+# A forced run (the UI's refresh button, ``--force``) skips the 12 minute wait but not this one,
+# so repeated clicks never hammer Anthropic (2026-12-01).
+USAGE_LOGIN_FORCE_FLOOR_S = 60
 USAGE_LOGIN_TIMEOUT_S = 30.0
 SLOT_NAME = re.compile(r"slot-[0-9]{1,3}")
 SLOT_ACCOUNT = "account"
@@ -683,9 +686,11 @@ _SKIPPED = "skipped"
 
 
 async def _read_slot(
-    claude_bin: str, slot: Path, account: str, now: datetime
+    claude_bin: str, slot: Path, account: str, now: datetime, *, force: bool = False
 ) -> AccountProbe | str | None:
     """Read one slot under its lock, unless it was read less than 12 minutes ago.
+
+    With *force* the wait is :data:`USAGE_LOGIN_FORCE_FLOOR_S` (60 seconds) instead.
 
     The lock comes before the age check, so two runs (the timer and a hand run)
     never read, and so never refresh, the same login at once; the sign-in
@@ -705,7 +710,8 @@ async def _read_slot(
         stamp = slot / SLOT_STAMP
         with contextlib.suppress(OSError):
             # A stamp in the future (the clock stepped back) counts as due.
-            if 0 <= now.timestamp() - stamp.stat().st_mtime < USAGE_LOGIN_EVERY_S:
+            wait = USAGE_LOGIN_FORCE_FLOOR_S if force else USAGE_LOGIN_EVERY_S
+            if 0 <= now.timestamp() - stamp.stat().st_mtime < wait:
                 return _SKIPPED
         try:
             reply = await read_claude_usage(
@@ -741,6 +747,8 @@ async def read_usage_logins(
     *,
     known: set[str | None] | None = None,
     now: datetime | None = None,
+    force: bool = False,
+    counts: dict[str, int] | None = None,
 ) -> tuple[list[AccountProbe], str | None, list[tuple[Path, datetime]]]:
     """Read every due usage login side by side; readings, one journal line, stamps.
 
@@ -748,6 +756,9 @@ async def read_usage_logins(
         list is empty or unreadable (nothing is skipped then). A slot for a
         host login that has left the list is skipped; a ``shared:`` account is
         always read, and the server hides one its shared store dropped.
+    :param force: Skip the 12 minute wait; a slot read under 60 seconds ago is still skipped.
+    :param counts: Filled with ``read``, ``skipped`` and ``unreadable`` slot counts when given
+        (for ``--report-json``); never a name.
     :returns: The readings; a line that counts slots and never names one
         (``None`` when there is no slot); and the stamps to write with
         :func:`stamp_usage_logins` once the readings are delivered.
@@ -765,7 +776,7 @@ async def read_usage_logins(
     # One slot's surprise (an odd reply, a validation error) is that slot's miss;
     # it must never cost the default login's and Codex's posts (2026-11-16 review).
     raw = await asyncio.gather(
-        *(_read_slot(claude_bin, slot, account, now) for slot, account in due),
+        *(_read_slot(claude_bin, slot, account, now, force=force) for slot, account in due),
         return_exceptions=True,
     )
     for result in raw:
@@ -780,9 +791,12 @@ async def read_usage_logins(
     ]
     skipped = sum(1 for r in results if r == _SKIPPED)
     missed = sum(1 for r in results if r is None)
+    if counts is not None:
+        counts.update(read=len(probes), skipped=skipped, unreadable=missed)
+    wait_label = f"{USAGE_LOGIN_FORCE_FLOOR_S} s" if force else f"{USAGE_LOGIN_EVERY_S // 60} min"
     line = (
         f"claude: usage logins: {len(probes)} read, {skipped} read under "
-        f"{USAGE_LOGIN_EVERY_S // 60} min ago, {missed} unreadable"
+        f"{wait_label} ago, {missed} unreadable"
     )
     if unlisted:
         line += f", {unlisted} for a login no longer on this host"
@@ -861,6 +875,8 @@ async def run(
     plan_label: str | None = None,
     usage_logins: Path | None = None,
     dry_run: bool = False,
+    force: bool = False,
+    counts: dict[str, int] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     out: Any = None,
 ) -> int:
@@ -937,6 +953,8 @@ async def run(
                 usage_logins,
                 known={k.account for k in known} or None,
                 now=now,
+                force=force,
+                counts=counts,
             )
             if line is not None:
                 print(line, file=out)
@@ -1031,11 +1049,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"the codex executable (default: ${CODEX_BIN_ENV}, else codex on PATH)",
     )
     parser.add_argument("--dry-run", action="store_true", help="print, do not post")
+    parser.add_argument(
+        "--report-json",
+        action="store_true",
+        help='print one last line of slot counts, {"read": n, "skipped": n, "unreadable": n}',
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="also read usage logins read under 12 minutes ago (never one under 60 seconds)",
+    )
     args = parser.parse_args(argv)
     codex_bin = args.codex_bin or os.environ.get(CODEX_BIN_ENV) or shutil.which("codex")
     claude_bin = args.claude_bin or os.environ.get(CLAUDE_BIN_ENV) or shutil.which("claude")
     plan_label = (os.environ.get(CLAUDE_PLAN_ENV) or "").strip() or None
-    return asyncio.run(
+    counts = {"read": 0, "skipped": 0, "unreadable": 0}
+    status = asyncio.run(
         run(
             claude_path=args.claude_file or claude_file(),
             codex_bin=codex_bin,
@@ -1045,8 +1074,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             usage_logins=usage_logins_root(),
             settings=omni.Settings.from_env(),
             dry_run=args.dry_run,
+            force=args.force,
+            counts=counts,
         )
     )
+    if args.report_json:
+        print(json.dumps(counts))
+    return status
 
 
 if __name__ == "__main__":

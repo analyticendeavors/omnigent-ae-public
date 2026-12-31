@@ -555,3 +555,98 @@ async def test_link_issue_outcomes() -> None:
     assert not_linked["reason"] == "404 no task T2"
     assert not_linked["issue_url"] == "https://x/2"
     assert not_linked["instruction"].startswith("The task and the issue both exist")
+
+
+def _listing(etag: str, title: str) -> httpx.Response:
+    return httpx.Response(200, json={"tasks": [{"title": title}]}, headers={"ETag": etag})
+
+
+async def _titles(settings: Settings = SETTINGS) -> list[str] | None:
+    # A new client each time, as the routes do: what is kept must outlive it.
+    async with TaskStoreClient(settings) as client:
+        result = await client.list_tasks()
+    return [task["title"] for task in result.data["tasks"]] if result.ok else None
+
+
+async def test_list_tasks_asks_only_for_what_changed() -> None:
+    other = Settings(app_url=BASE, client_id="other-client.access", client_secret="s3")
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.get("/api/tasks")
+        route.side_effect = [
+            _listing('W/"1"', "a"),
+            httpx.Response(304),
+            _listing('"2"', "b"),
+            httpx.Response(403, json={"error": "no"}),
+            httpx.Response(304),
+            _listing('"9"', "theirs"),
+            httpx.Response(304),
+        ]
+        assert await _titles() == ["a"]
+        assert await _titles() == ["a"]  # 304: the kept answer
+        assert await _titles() == ["b"]  # changed
+        assert await _titles() is None  # an error is not papered over
+        assert await _titles() == ["b"]  # and the validator survives it
+        assert await _titles(other) == ["theirs"]
+        assert await _titles() == ["b"]
+    sent = [call.request.headers.get("if-none-match") for call in route.calls]
+    assert sent == [None, 'W/"1"', 'W/"1"', '"2"', '"2"', None, '"2"']
+
+
+async def test_a_caller_cannot_change_the_kept_list() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        mock.get("/api/tasks").side_effect = [_listing('"1"', "a"), *[httpx.Response(304)] * 2]
+        async with TaskStoreClient(SETTINGS) as client:
+            for _ in range(2):
+                (await client.list_tasks()).data["tasks"].clear()
+        assert await _titles() == ["a"]
+
+
+async def test_nothing_kept_means_nothing_served() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.get("/api/tasks")
+        route.side_effect = [
+            httpx.Response(304),
+            httpx.Response(304),
+            _listing('"1"', "a"),
+            httpx.Response(200, json={"tasks": []}),  # no ETag: forget "a"
+            httpx.Response(200, json={"tasks": []}),
+        ]
+        assert await _titles() is None  # a 304 with nothing kept, resent once
+        assert await _titles() == ["a"]
+        assert await _titles() == []
+        assert await _titles() == []
+    assert route.calls[-1].request.headers.get("if-none-match") is None
+
+
+async def test_a_304_for_another_list_is_read_again() -> None:
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.get("/api/tasks")
+        route.side_effect = [
+            _listing('"1"', "a"),
+            httpx.Response(304, headers={"ETag": 'W/"1"'}),
+            httpx.Response(304, headers={"ETag": '"2"'}),
+            _listing('"2"', "b"),
+        ]
+        assert await _titles() == ["a"]
+        assert await _titles() == ["a"]  # the weak form of the same tag
+        assert await _titles() == ["b"]
+    assert route.calls[-1].request.headers.get("if-none-match") is None
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        httpx.Response(200, json={"tasks": []}, headers={"ETag": "*"}),
+        httpx.Response(200, json={"tasks": []}, headers=[(b"ETag", b'"\xe9"')]),
+        httpx.Response(200, json={"error": "unavailable"}, headers={"ETag": '"1"'}),
+    ],
+    ids=["star", "not-ascii", "no-list"],
+)
+async def test_an_odd_answer_is_not_kept(odd: httpx.Response) -> None:
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.get("/api/tasks")
+        route.side_effect = [odd, _listing('"2"', "b")]
+        async with TaskStoreClient(SETTINGS) as client:
+            await client.list_tasks()
+        assert await _titles() == ["b"]
+    assert route.calls[-1].request.headers.get("if-none-match") is None

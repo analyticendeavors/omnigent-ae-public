@@ -24,7 +24,8 @@ stored login. The view never names the box admins.
 
 The extension bridge refuses an answer over 32,768 characters, so every list is
 capped and the history is downsampled; ``test_box_health.py`` builds the worst case
-and checks the view stays under 30,000.
+and checks the view stays under 32,300 (raised from 31,500 on 2026-12-17: four more
+settings rows and the renders block).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,6 +98,7 @@ FIXED_PARTS = frozenset(
         "slow scans",
         "slow scans cut short",
         "cleanup",
+        "runners",
     }
 )
 """The failed parts the relay can name besides the two per-user forms below."""
@@ -374,6 +376,14 @@ class AutoAged(BaseModel):
     bytes: Count = 0
 
 
+class AutoItems(BaseModel):
+    """Old scratchpad items the hourly clean removed from chat folders it keeps (last pass).
+    Apart from the chat-folder counts: these folders stay."""
+
+    count: Count
+    bytes: Count = 0
+
+
 class SweepRun(BaseModel):
     """The last unattended ``/tmp`` sweep (``box_cleanup --sweep``), as counts only."""
 
@@ -397,6 +407,7 @@ class Cleanup(BaseModel):
     """``AE_BOX_HEALTH_CLEANUP`` on the box; off hides every button and stops the aging."""
     actions: list[OfferItem] = Field(default_factory=list, max_length=12)
     auto_aged: list[AutoAged] = Field(default_factory=list, max_length=5)
+    auto_items: AutoItems | None = None
     last_sweep: SweepRun | None = None
     """Optional: older relays do not post it, and older servers ignore it."""
 
@@ -448,6 +459,49 @@ class Guard(BaseModel):
     """How long, in minutes, it has been above zero without a clear reading."""
 
 
+class Renders(BaseModel):
+    """What the render lane and its queue say, as counts, sizes and ages only (2026-12-17).
+
+    Never a job, script, unit, folder or session name. Optional on the post: an older relay
+    does not send it, and an older server drops it (pydantic ignores unknown fields here).
+    """
+
+    avail_b: Count | None = None
+    """Available memory at the newest minute line; ``None`` (with the two below) when the lane
+    wrote none in the last three minutes."""
+    avail_min_b: Count | None = None
+    avail_max_b: Count | None = None
+    lines: Count = 0
+    """How many minute lines the last five minutes held (the two bounds above cover them)."""
+    span_s: Count = 0
+    """How far back the oldest of those lines reaches."""
+    gpu_b: Count | None = None
+    frozen: Count = 0
+    running: Count | None = None
+    waiting: Count | None = None
+    longest_wait_s: Count | None = None
+    last_kill_age_s: Count | None = None
+    """Seconds since the newest kill in the last 7 days."""
+    kills_24h: Count = 0
+    restart_services: Count | None = None
+    """Services that run without the kill protection until restarted."""
+
+
+class Spinner(BaseModel):
+    """A runner that held about one core with idle children (``box_health_spin``)."""
+
+    pid: Annotated[int, Field(ge=1, le=10**9)]
+    session_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")] | None = None
+    minutes: Annotated[int, Field(ge=0, le=10**7)]
+    hot_tid: Annotated[int, Field(ge=1, le=10**9)] | None = None
+    dump: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,120}\.txt$")] | None = None
+    """The dump file's name in ``~/.omnigent/spin-dumps`` on the box."""
+    stacks: bool = False
+    """Whether that dump holds Python stacks (``py-spy`` answered)."""
+    retrying: bool = False
+    """Whether the relay will try for the dump again on a later pass."""
+
+
 class BoxHealthPost(BaseModel):
     """The relay's body."""
 
@@ -459,6 +513,8 @@ class BoxHealthPost(BaseModel):
     """Parts the relay could not read (``sensors``, ``docker``, ``units``, ...)."""
     sensors: list[Sensor] = Field(default_factory=list, max_length=24)
     gpu_power_w: Annotated[float, Field(ge=0, le=5000)] | None = None
+    gpu_busy_pct: Annotated[float, Field(ge=0, le=100)] | None = None
+    """Optional: older relays do not post it, and a box without an AMD GPU has none."""
     cpu: Cpu | None = None
     memory: Memory | None = None
     mounts: list[Mount] = Field(default_factory=list, max_length=20)
@@ -468,7 +524,14 @@ class BoxHealthPost(BaseModel):
     """System units that failed and may not be named (everything but ae-, systemd, docker)."""
     failed_user_units_other: Count = 0
     guard: Guard | None = None
+    orphan_browsers_stopped: Count = 0
+    """Orphaned headless test browsers the relay stopped on this pass. Optional: older relays
+    do not post it, and older servers ignore it."""
     slow: SlowScan | None = None
+    renders: Renders | None = None
+    """Optional: older relays do not post it, and older servers ignore it."""
+    spinners: list[Spinner] = Field(default_factory=list, max_length=10)
+    """Optional: older relays do not post it, and older servers ignore it."""
 
     @field_validator("read_at")
     @classmethod
@@ -568,6 +631,30 @@ SETTINGS: tuple[Setting, ...] = (
         "server",
     ),
     Setting(
+        "AE_BOX_HEALTH_MEM_LOW_GB",
+        "24",
+        "Available memory under this many GiB for 5 minutes turns the card amber.",
+        "server",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_MEM_CRIT_GB",
+        "12",
+        "Available memory under this many GiB right now turns the card red.",
+        "server",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_TMP_WARN_GB",
+        "16",
+        "More than this many GiB in /tmp (a RAM disk) turns it amber.",
+        "server",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_QUEUE_WAIT_HOURS",
+        "2",
+        "A render job waiting longer than this many hours turns the card amber.",
+        "server",
+    ),
+    Setting(
         "AE_BOX_HEALTH_LITTER_WARN",
         "5000",
         "Top-level /tmp entries older than the stale age, past this count for one user, get a "
@@ -618,6 +705,12 @@ SETTINGS: tuple[Setting, ...] = (
         "AE_BOX_HEALTH_STALE_DAYS",
         "2",
         "A session folder or /tmp entry untouched this many days counts as stale.",
+        "host",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_ITEM_DAYS",
+        "7",
+        "Kept chats' scratchpad items unread and unwritten this many days go hourly (relatime).",
         "host",
     ),
     Setting(
@@ -682,6 +775,26 @@ SETTINGS: tuple[Setting, ...] = (
         "host",
     ),
     Setting(
+        "AE_BOX_HEALTH_BROWSER_ROOT",
+        "/var/tmp/ae-omnigent-{uid}/",
+        "Headless test browsers over 1 hour old, orphaned, with a profile in this folder are "
+        "stopped. Cleanup off stops none.",
+        "host",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_RUNNER_SPIN_PCT",
+        "80",
+        "A runner over this percent of one core, with idle children, counts as spinning. "
+        "It is reported, never stopped.",
+        "host",
+    ),
+    Setting(
+        "AE_BOX_HEALTH_RUNNER_SPIN_MINUTES",
+        "30",
+        "Minutes a runner must average over that line before it gets a dump and a Needs you line.",
+        "host",
+    ),
+    Setting(
         "AE_BOX_HEALTH_STATE_FILE",
         "~/.local/state/ae-omnigent/box-health.json",
         "Where the box keeps its slow scans and CPU counters between passes.",
@@ -702,6 +815,10 @@ class Config:
     disk_warn_pct: float
     disk_crit_pct: float
     mem_warn_pct: float
+    mem_low_gb: float
+    mem_crit_gb: float
+    tmp_warn_gb: float
+    queue_wait_hours: float
     litter_warn: int
     litter_warn_mb: float
     docker_reclaim_warn_gb: float
@@ -734,6 +851,10 @@ def config(environ: Mapping[str, str] | None = None) -> Config:
         disk_warn_pct=_number(env, "AE_BOX_HEALTH_DISK_WARN_PCT", 85, 1, 100),
         disk_crit_pct=_number(env, "AE_BOX_HEALTH_DISK_CRIT_PCT", 95, 1, 100),
         mem_warn_pct=_number(env, "AE_BOX_HEALTH_MEM_WARN_PCT", 90, 1, 100),
+        mem_low_gb=_number(env, "AE_BOX_HEALTH_MEM_LOW_GB", 24, 0.1, 10**5),
+        mem_crit_gb=_number(env, "AE_BOX_HEALTH_MEM_CRIT_GB", 12, 0.1, 10**5),
+        tmp_warn_gb=_number(env, "AE_BOX_HEALTH_TMP_WARN_GB", 16, 0.1, 10**5),
+        queue_wait_hours=_number(env, "AE_BOX_HEALTH_QUEUE_WAIT_HOURS", 2, 0.01, 10**4),
         litter_warn=int(_number(env, "AE_BOX_HEALTH_LITTER_WARN", 5000, 1, 10**9)),
         litter_warn_mb=_number(env, "AE_BOX_HEALTH_LITTER_WARN_MB", 500, 1, 10**7),
         docker_reclaim_warn_gb=_number(
@@ -765,6 +886,9 @@ class Sample(BaseModel):
     cpu_c: float | None = None
     nvme_c: float | None = None
     load1: float | None = None
+    # Samples stored before 2026-12-29 lack the two busy percents.
+    cpu_busy_pct: float | None = None
+    gpu_busy_pct: float | None = None
     mem_pct: float | None = None
     disk_pct: float | None = None
 
@@ -817,6 +941,8 @@ def sample_of(post: BoxHealthPost) -> Sample:
         cpu_c=cpu_temp(post),
         nvme_c=nvme_temp(post),
         load1=post.cpu.load1 if post.cpu else None,
+        cpu_busy_pct=post.cpu.busy_pct if post.cpu else None,
+        gpu_busy_pct=post.gpu_busy_pct,
         mem_pct=memory_pct(post),
         disk_pct=worst_mount_pct(post),
     )
@@ -956,6 +1082,11 @@ class History(BaseModel):
     cpu_c: list[float | None] = Field(default_factory=list)
     nvme_c: list[float | None] = Field(default_factory=list)
     load1: list[float | None] = Field(default_factory=list)
+    #: The mean load of each bucket, beside the peaks in ``load1`` (2026-12-23): an average of
+    #: peaks can name the wrong busiest hour.
+    load1_mean: list[float | None] = Field(default_factory=list)
+    cpu_busy_pct: list[float | None] = Field(default_factory=list)
+    gpu_busy_pct: list[float | None] = Field(default_factory=list)
     mem_pct: list[float | None] = Field(default_factory=list)
     disk_pct: list[float | None] = Field(default_factory=list)
 
@@ -1063,13 +1194,24 @@ def _downsample(history: list[Sample]) -> History:
         return History()
     end = history[-1].t
     out = History(end=datetime.fromtimestamp(end, UTC))
-    names = ("cpu_c", "nvme_c", "load1", "mem_pct", "disk_pct")
+    names = (
+        "cpu_c",
+        "nvme_c",
+        "load1",
+        "cpu_busy_pct",
+        "gpu_busy_pct",
+        "mem_pct",
+        "disk_pct",
+    )
     series: dict[str, list[float | None]] = {n: [None] * VIEW_POINTS for n in names}
     start = end - VIEW_POINTS * BUCKET_S
+    loads: list[list[float]] = [[] for _ in range(VIEW_POINTS)]
     for sample in history:
         if sample.t <= start:
             continue
         index = min(VIEW_POINTS - 1, int((sample.t - start - 1e-6) // BUCKET_S))
+        if sample.load1 is not None:
+            loads[index].append(sample.load1)
         for name in names:
             value = getattr(sample, name)
             if value is None:
@@ -1078,6 +1220,7 @@ def _downsample(history: list[Sample]) -> History:
             series[name][index] = value if current is None else max(current, value)
     for name in names:
         setattr(out, name, [_round(v) for v in series[name]])
+    out.load1_mean = [_round(sum(v) / len(v)) if v else None for v in loads]
     return out
 
 
@@ -1326,10 +1469,37 @@ def view(stored: Stored | None, now: datetime, cfg: Config | None = None) -> Box
         "chassis_c": _round(chassis),
         "gpu_c": _round(gpu),
         "gpu_power_w": _round(post.gpu_power_w),
+        "gpu_busy_pct": _round(post.gpu_busy_pct),
         "sensors": [
             {"chip": s.chip, "label": s.label, "c": _round(s.c)} for s in post.sensors[:16]
         ],
     }
+
+    for spin in post.spinners:
+        who = f"session {spin.session_id}" if spin.session_id else f"pid {spin.pid}"
+        thread = f", busiest thread {spin.hot_tid}" if spin.hot_tid else ""
+        dump = (
+            f"Stack dump on the box: ~/.omnigent/spin-dumps/{spin.dump}."
+            if spin.dump and spin.stacks
+            else f"The dump ~/.omnigent/spin-dumps/{spin.dump} has no stack yet, retrying."
+            if spin.dump and spin.retrying
+            else "No dump yet, retrying."
+            if spin.retrying
+            else f"The dump ~/.omnigent/spin-dumps/{spin.dump} has no Python stack; see why in it."
+            if spin.dump
+            else "No dump was written."
+        )
+        add(
+            1.0,
+            f"heat:runner-spin:{spin.pid}",
+            "heat",
+            "amber",
+            f"Runner for {who} is spinning",
+            f"The runner (pid {spin.pid}{thread}) has held about one core for {spin.minutes} "
+            f"minutes with idle children. {dump} Nothing was killed.",
+        )
+        heat_tone = _worse(heat_tone, "amber")
+        areas["heat"].tone = heat_tone
 
     # CPU
     cpu = post.cpu
@@ -1370,8 +1540,15 @@ def view(stored: Stored | None, now: datetime, cfg: Config | None = None) -> Box
             id="memory", label="Memory", tone="grey", value="not read", title="No memory reading"
         )
     else:
-        mem_tone = _band(mem_used_pct, cfg.mem_warn_pct, max(97.0, cfg.mem_warn_pct))
         used = mem.total_b - mem.available_b
+        # 2026-12-17: with the render lane's readings the card judges what is left to use, not
+        # the percentage in use (the lane kills renders from 12 GiB left); a host without them
+        # keeps the percentage rule.
+        mem_tone = (
+            "green"
+            if post.renders is not None and post.renders.avail_b is not None
+            else _band(mem_used_pct, cfg.mem_warn_pct, max(97.0, cfg.mem_warn_pct))
+        )
         if mem_tone in ("amber", "red"):
             add(
                 mem_used_pct / cfg.mem_warn_pct,
@@ -1402,6 +1579,11 @@ def view(stored: Stored | None, now: datetime, cfg: Config | None = None) -> Box
             "used_pct": _round(mem_used_pct),
             "tmpfs": tmpfs[:6],
         }
+    if post.renders is not None:
+        area = areas["memory"]
+        tone = _render_needs(post, cfg, add, details)
+        if area.tone != "grey":
+            areas["memory"] = area.model_copy(update={"tone": _worse(area.tone, tone)})
 
     # Storage
     mount_rows: list[dict[str, Any]] = []
@@ -1740,6 +1922,111 @@ _AREAS = (
     ("storage", "Storage"),
     ("bloat", "Bloat"),
 )
+
+
+LOW_SPAN_S = 240
+"""The lane's lines must reach back this far before "for 5 minutes" is said. A slow box writes
+fewer of them, so the reach counts, not their number."""
+
+
+def _render_needs(
+    post: BoxHealthPost,
+    cfg: Config,
+    add: Callable[..., None],
+    details: dict[str, Any],
+) -> Tone:
+    """The render lane's lines (2026-12-17), all in the Memory area; the area's tone.
+
+    Amber: available memory under the low line for the whole last 5 minutes (every line of a
+    window that reaches back 4 minutes), /tmp over its line, a job waited too long, a render is
+    frozen. Red: available memory under the critical line now, by the lower of the lane's last
+    line and the relay's own reading; any kill in 24 hours. Services needing a restart are Details
+    only. Keys are stable per cause; a new kill moves ``kill_at`` (see ``attention``)."""
+    r = post.renders
+    assert r is not None
+    tone: Tone = "green"
+
+    def need(
+        tone_: Literal["amber", "red"],
+        score: float,
+        key: str,
+        text: str,
+        detail: str,
+        facts: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal tone
+        tone = _worse(tone, tone_)
+        add(score, key, "memory", tone_, text, detail, facts=facts)
+
+    low, crit = cfg.mem_low_gb * GIB, cfg.mem_crit_gb * GIB
+    left = r.avail_b
+    if left is not None and post.memory is not None:
+        left = min(left, post.memory.available_b)
+    if left is not None and left < crit:
+        need(
+            "red",
+            2.0,
+            "memory:low",
+            f"Memory low: {_gib(left)} GiB left",
+            f"Renders are stopped to save the box when less than {cfg.mem_crit_gb:g} GiB is left.",
+        )
+    elif (
+        left is not None
+        and r.avail_max_b is not None
+        and r.span_s >= LOW_SPAN_S
+        and r.avail_max_b < low
+    ):
+        need(
+            "amber",
+            1.5,
+            "memory:low",
+            f"Memory under {cfg.mem_low_gb:g} GiB for 5 minutes",
+            f"{_gib(left)} GiB left now. A render may be stopped if it keeps falling.",
+        )
+    if r.kills_24h > 0 and r.last_kill_age_s is not None:
+        ago = ago_words(r.last_kill_age_s)
+        need(
+            "red",
+            1.9,
+            "kill:render",
+            f"Render stopped to save memory, {ago}"
+            if r.kills_24h == 1
+            else f"{r.kills_24h} renders stopped to save memory, last {ago}",
+            "The memory guard ended it because the box was running out of memory. "
+            "Start it again unless its queue already did.",
+            facts={"kill_at": int(post.read_at.timestamp()) - r.last_kill_age_s},
+        )
+    tmp = next((m for m in post.mounts if m.path == "/tmp"), None)
+    if tmp is not None and tmp.used_b > cfg.tmp_warn_gb * GIB:
+        need(
+            "amber",
+            1.2,
+            "memory:tmp",
+            f"/tmp holds {size_words(tmp.used_b)}",
+            "/tmp is a RAM disk, so every file there takes memory renders could use.",
+            facts={"metric": tmp.used_b / GIB},
+        )
+    if r.longest_wait_s is not None and r.longest_wait_s > cfg.queue_wait_hours * 3600:
+        need(
+            "amber",
+            1.1,
+            "queue:wait",
+            f"A render has waited {ago_words(r.longest_wait_s).removesuffix(' ago')}",
+            f"{r.waiting or 0} waiting, {r.running or 0} running. Memory may be too tight "
+            "for the next job.",
+            facts={"metric": r.longest_wait_s / 3600},
+        )
+    if r.frozen > 0:
+        need(
+            "amber",
+            1.0,
+            "frozen:render",
+            f"{counted(r.frozen, 'render')} frozen",
+            "A frozen render keeps all its memory. Stop it and start it again later.",
+            facts={"metric": r.frozen},
+        )
+    details["renders"] = r.model_dump()
+    return tone
 
 
 def _user_details(user: UserHealth) -> dict[str, Any]:

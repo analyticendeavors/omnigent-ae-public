@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:00:57 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0811: forget always
+ removes the file, read errors keep it, only regular files load
+
+forget now deletes the session's file even when memory holds no entry, so a
+file left behind by a failed write or listing cannot replay after a restart.
+The load no longer deletes a file it could not open or read (that is skipped
+for this process); only content that was read and is invalid or expired is
+removed. The load reads only regular files, so a named pipe cannot block it
+while it holds the lock and a symlink is neither followed nor deleted. A
+future stored_at clamped to now is written back so its age counts from this
+load across later restarts.
+---
+ .../routes/_sessions/ae_session_suggestion.py | 28 ++++++++--
+ .../integration/test_ae_session_suggestion.py | 51 +++++++++++++++++++
+ 2 files changed, 74 insertions(+), 5 deletions(-)
+
+diff --git a/omnigent/server/routes/_sessions/ae_session_suggestion.py b/omnigent/server/routes/_sessions/ae_session_suggestion.py
+index d6b227a7f99923bf7fcebc9e65bfd538e1c054f2..b411fa862fc3d715477ede3cafe8762610b95a6d 100644
+--- a/omnigent/server/routes/_sessions/ae_session_suggestion.py
++++ b/omnigent/server/routes/_sessions/ae_session_suggestion.py
+@@ -23,6 +23,7 @@ import logging
+ import math
+ import os
+ import re
++import stat
+ import tempfile
+ import threading
+ import time
+@@ -174,10 +175,21 @@ def _load_locked() -> None:
+             if not name.endswith(".json") or not _SESSION_ID_RE.fullmatch(path.stem):
+                 continue
+             session_id = path.stem
+-            entry: tuple[float, dict[str, Any]] | None = None
++            # Regular files only: opening a named pipe with no writer would block
++            # forever while holding the lock, and a link may point anywhere.
++            if not stat.S_ISREG(os.lstat(path).st_mode):
++                continue
+             try:
+                 with path.open("rb") as handle:
+-                    doc = json.loads(handle.read(_MAX_FILE_BYTES))
++                    raw = handle.read(_MAX_FILE_BYTES)
++            except OSError as exc:
++                # Unreadable is not invalid: keep the file, skip it for this process.
++                _warn_once("load", exc)
++                continue
++            entry: tuple[float, dict[str, Any]] | None = None
++            clamped = False
++            try:
++                doc = json.loads(raw)
+                 stored_at = doc["stored_at"] if isinstance(doc, dict) else None
+                 event = _valid_event(session_id, doc["event"]) if isinstance(doc, dict) else None
+                 if (
+@@ -186,15 +198,19 @@ def _load_locked() -> None:
+                     and math.isfinite(stored_at)
+                     and event is not None
+                 ):
++                    clamped = stored_at > now
+                     stored_at = min(float(stored_at), now)
+                     if now - stored_at <= _MAX_AGE_S:
+                         entry = (stored_at, event)
+-            except (OSError, ValueError, KeyError):
++            except (ValueError, KeyError):
+                 entry = None
+             if entry is None:
+                 path.unlink(missing_ok=True)
+             else:
+                 found.append((entry[0], session_id, entry[1]))
++                if clamped:
++                    # Count the age from this load across later restarts.
++                    _write_file(session_id, entry[0], entry[1])
+         except Exception as exc:  # noqa: BLE001 (one bad file must not stop the load)
+             _warn_once("load", exc)
+     found.sort(key=lambda item: item[0])
+@@ -209,8 +225,10 @@ def forget(session_id: str) -> None:
+     with _lock:
+         # Load first, or a later load would bring back the entry dropped here.
+         _load_locked()
+-        if _latest.pop(session_id, None) is not None:
+-            _delete_file(session_id)
++        _latest.pop(session_id, None)
++        # Always, even with no memory entry: after a failed write or listing,
++        # memory and disk can disagree, and a skipped file would replay after a restart.
++        _delete_file(session_id)
+         _forgotten_at[session_id] = time.monotonic()
+         _forgotten_at.move_to_end(session_id)
+         while len(_forgotten_at) > _MAX_SESSIONS:
+diff --git a/tests/server/integration/test_ae_session_suggestion.py b/tests/server/integration/test_ae_session_suggestion.py
+index 7ed2c95e828ea08925856b8a28f40ceb2b840af5..27484841ad8bd08cfd604f686d131b0cb5170300 100644
+--- a/tests/server/integration/test_ae_session_suggestion.py
++++ b/tests/server/integration/test_ae_session_suggestion.py
+@@ -277,6 +277,7 @@ async def test_forget_and_running_remove_the_file(
+     assert not (store_dir / f"{session_id}.json").exists()
+ 
+     assert (await _post(client, session_id, {"suggestion": "Again"})).status_code == 202
++    assert (store_dir / f"{session_id}.json").exists()
+     session_helpers._publish_status(session_id, "running")
+     assert not (store_dir / f"{session_id}.json").exists()
+ 
+@@ -297,6 +298,8 @@ async def test_future_stored_at_is_clamped(store_dir: Path) -> None:
+ 
+     assert ae_session_suggestion.snapshot_for("conv_f") != []
+     assert ae_session_suggestion._latest["conv_f"][0] <= time.time()
++    on_disk = json.loads((store_dir / "conv_f.json").read_text())
++    assert on_disk["stored_at"] <= time.time()
+ 
+ 
+ async def test_bad_files_are_ignored_and_deleted(store_dir: Path) -> None:
+@@ -380,3 +383,51 @@ async def test_disk_error_on_write_keeps_the_route_and_memory_working(
+     assert ae_session_suggestion.snapshot_for(session_id)[0]["suggestion"] == "Still here"
+     # The failed write left no temp file behind.
+     assert not store_dir.exists() or list(store_dir.iterdir()) == []
++
++
++async def test_forget_removes_a_file_that_memory_does_not_hold(store_dir: Path) -> None:
++    ae_session_suggestion.snapshot_for("conv_none")  # load once, the directory is empty
++    path = _write_entry(store_dir, "conv_x", time.time(), _event("conv_x", "Hi"))
++    assert "conv_x" not in ae_session_suggestion._latest
++
++    ae_session_suggestion.forget("conv_x")
++
++    assert not path.exists()
++
++
++async def test_unreadable_file_is_kept_and_the_rest_load(
++    monkeypatch: pytest.MonkeyPatch, store_dir: Path
++) -> None:
++    now = time.time()
++    bad = _write_entry(store_dir, "conv_bad", now, _event("conv_bad", "Hi"))
++    _write_entry(store_dir, "conv_ok", now, _event("conv_ok", "Fine"))
++    real_open = Path.open
++
++    def _open(self: Path, *args: Any, **kwargs: Any) -> Any:
++        if self.name == "conv_bad.json":
++            raise OSError("io error")
++        return real_open(self, *args, **kwargs)
++
++    monkeypatch.setattr(Path, "open", _open)
++
++    assert ae_session_suggestion.snapshot_for("conv_ok") != []
++    assert bad.exists()
++    assert ae_session_suggestion.snapshot_for("conv_bad") == []
++
++
++async def test_only_regular_files_load(tmp_path: Path, store_dir: Path) -> None:
++    target = _write_entry(
++        tmp_path / "elsewhere", "conv_target", time.time(), _event("conv_l", "Hi")
++    )
++    store_dir.mkdir(parents=True, exist_ok=True)
++    link = store_dir / "conv_l.json"
++    link.symlink_to(target)
++    if hasattr(os, "mkfifo"):
++        os.mkfifo(store_dir / "conv_p.json")
++
++    assert ae_session_suggestion.snapshot_for("conv_l") == []
++    assert ae_session_suggestion.snapshot_for("conv_p") == []
++    assert link.is_symlink()
++    assert target.exists()
++    if hasattr(os, "mkfifo"):
++        assert (store_dir / "conv_p.json").exists()

@@ -1,0 +1,559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:25:44 -0800
+Subject: [PATCH] [ae-patch] Show the closed progress bar as blocks of what is
+ left with a short finish, and as a thin line under the words on a phone
+
+---
+ .../components/aeProgress/AeProgressMarks.tsx |  28 ++++-
+ .../components/aeProgress/AeProgressSheet.tsx |   9 +-
+ .../aeProgress/AeProgressTrack.stories.tsx    |  24 ++++
+ .../aeProgress/AeProgressTrack.test.tsx       |  70 ++++++++----
+ .../components/aeProgress/AeProgressTrack.tsx | 105 ++++++++++--------
+ .../components/aeProgress/aeProgressSample.ts |   7 ++
+ web/src/lib/aeProgress.test.ts                |  21 +++-
+ web/src/lib/aeProgress.ts                     |  24 +++-
+ 8 files changed, 209 insertions(+), 79 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressMarks.tsx b/web/src/components/aeProgress/AeProgressMarks.tsx
+index 5fe09227d16df46fbe254d6f81ecbaef4339a33c..dc37b4cd72ab07b13b468bc4c5a847a48b6912e3 100644
+--- a/web/src/components/aeProgress/AeProgressMarks.tsx
++++ b/web/src/components/aeProgress/AeProgressMarks.tsx
+@@ -65,29 +65,45 @@ const SEGMENT: Record<AeProgressSegment, string> = {
+   waiting: "bg-muted-foreground/25",
+ };
+ 
+-/** Segments in the order given (the callers sort them); `thin` is the track's. */
++/** How the bar draws: the sheet's bar, the track's blocks, or the phone's line under the words. */
++export type AeProgressBarLook = "bar" | "blocks" | "line";
++
++// The blocks and the line hold only open steps, so waiting reads a shade stronger.
++const LOOK: Record<AeProgressBarLook, { bar: string; segment: string; waiting?: string }> = {
++  bar: { bar: "gap-0.5", segment: "h-1.5 rounded-full" },
++  blocks: { bar: "gap-0.5", segment: "h-2 rounded-[1.5px]", waiting: "bg-muted-foreground/40" },
++  line: { bar: "gap-[1.5px]", segment: "h-[3px] rounded-[1px]", waiting: "bg-muted-foreground/40" },
++};
++
++/** Segments in the order given (the callers sort them). */
+ export function AeProgressBar({
+   segments,
+   className,
+-  thin = false,
++  look = "bar",
+   testId = "ae-progress-bar",
+ }: {
+   segments: AeProgressSegment[];
+   className?: string;
+-  thin?: boolean;
++  look?: AeProgressBarLook;
+   testId?: string;
+ }) {
+   return (
+-    <span aria-hidden="true" data-testid={testId} className={cn("flex gap-0.5", className)}>
++    <span
++      aria-hidden="true"
++      data-testid={testId}
++      data-look={look}
++      className={cn("flex", LOOK[look].bar, className)}
++    >
+       {segments.map((segment, index) => (
+         <span
+           // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
+           key={index}
+           data-segment={segment}
+           className={cn(
+-            "min-w-0 flex-1 rounded-full",
+-            thin ? "h-[5px] rounded-xs" : "h-1.5",
++            "min-w-0 flex-1",
++            LOOK[look].segment,
+             SEGMENT[segment],
++            segment === "waiting" && LOOK[look].waiting,
+           )}
+         />
+       ))}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 31bea05a57d48c706ef11fcd38f96d3d64445460..e5f5267025dc645c08aad49fe1dff4ea79b64ee0 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -16,6 +16,7 @@ import {
+   aeDoneToday,
+   aeFinishedAsks,
+   aeFinishText,
++  aeLeftSegments,
+   aeMachineFinishText,
+   aeMachineUnknownText,
+   aeMovedSince,
+@@ -291,7 +292,7 @@ function SinceBand({ seen, nowMs }: { seen: AeProgressSeen | null; nowMs: number
+   );
+ }
+ 
+-/** "15 left", "10 done today", the buckets and the sorted bar. */
++/** "15 left", "10 done today", the buckets and a block per open step, as the track draws. */
+ function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   const plan = view.plan!;
+   const done = aeDoneToday(view, nowMs).length;
+@@ -321,7 +322,11 @@ function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+           ))}
+         </p>
+       )}
+-      <AeProgressBar segments={aeProgressSegments(view, nowMs)} className="mt-2.5" />
++      <AeProgressBar
++        segments={aeLeftSegments(view)}
++        look="blocks"
++        className="mt-2.5 gap-[3px] [&>span]:h-2.5"
++      />
+     </>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index 2882a3ac9f81429236f88040e028cbbb0f2ddf42..dff1ef563bafd72ae04c70aca6af49d320af92d1 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -6,10 +6,13 @@ import { AeActionDock } from "@/components/AeActionDock";
+ import { ComposerWorkspaceBar } from "@/components/composer/ComposerControls";
+ import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+ import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
++import { parseAeProgress } from "@/lib/aeProgress";
+ import type { AePrCard } from "@/lib/aePrs";
+ import { useChatStore } from "@/store/chatStore";
++import { AeProgressTrack } from "./AeProgressTrack";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
++  AE_PROGRESS_LEFT_SAMPLE,
+   AE_PROGRESS_LONG_ASK_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+@@ -223,3 +226,24 @@ export const PlanFirstLookOpen: Story = {
+ export const PlanLongAskOpen: Story = {
+   args: { ...PLAN, answer: AE_PROGRESS_LONG_ASK_SAMPLE, open: "timeline" },
+ };
++
++/** The track alone at a measured width: 309 px at a 1210 px window, 144 px on a phone. */
++function TrackAt({ width }: { width: number }) {
++  const view = parseAeProgress(AE_PROGRESS_LEFT_SAMPLE)!;
++  return (
++    <div style={{ width }} className="flex rounded-lg bg-card">
++      <AeProgressTrack
++        view={view}
++        nowMs={AE_PROGRESS_PLAN_NOW_MS}
++        open={false}
++        onClick={() => {}}
++      />
++    </div>
++  );
++}
++export const TrackDesktop309: Story = { render: () => <TrackAt width={309} /> };
++export const TrackPhone144: Story = { render: () => <TrackAt width={144} /> };
++export const PlanLeft: Story = {
++  args: { ...PLAN, answer: AE_PROGRESS_LEFT_SAMPLE, prs: [draft(594)] },
++};
++export const PlanLeftOpen: Story = { args: { ...PlanLeft.args, open: "timeline" } };
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index f5811d7da65ea34efd14766c76b1ec8b70e209b0..3df9a1386d24ed959fce92e1f04a47ef6e032fad 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -70,18 +70,19 @@ afterEach(() => {
+ });
+ 
+ describe("progress track", () => {
+-  it("shows the sorted bar, what is left and the finish", async () => {
++  it("shows a block per open step, what is left and the short finish", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const row = await track();
+     expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("5 left");
+     expect(row).not.toHaveTextContent("Now:");
+     // An older server sends no buckets: no pill, and the one finish.
+     expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^about /);
++    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^~\d/);
+     const segments = [...screen.getByTestId("ae-progress-bar").children].map((one) =>
+       one.getAttribute("data-segment"),
+     );
+-    expect(segments).toEqual(["done", "done", "running", "running", "you", "waiting", "waiting"]);
++    // Done steps are words in the sheet, never blocks.
++    expect(segments).toEqual(["running", "running", "you", "waiting", "waiting"]);
+     expect(row).toHaveAccessibleName(/^Progress: 5 left, about .*\. Open the timeline$/);
+     expect(row).toHaveAttribute("type", "button");
+     expect(row).toHaveAttribute("aria-expanded", "false");
+@@ -95,22 +96,38 @@ describe("progress track", () => {
+     const pill = screen.getByTestId("ae-progress-on-you");
+     expect(pill).toHaveTextContent("2 on you");
+     expect(pill).toHaveClass("border-warning", ...AMBER);
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^machine ~1:10/);
+-    expect(screen.getByTestId("ae-progress-bar").children).toHaveLength(25);
++    // The short finish: "~1:10 AM Wed", no "machine"; the label keeps the full words.
++    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^~1:10 AM Wed$/);
++    const bar = screen.getByTestId("ae-progress-bar");
++    expect(bar).toHaveAttribute("data-look", "blocks");
++    expect([...bar.children].map((one) => one.getAttribute("data-segment"))).toEqual([
++      ...Array(5).fill("running"),
++      ...Array(2).fill("you"),
++      ...Array(8).fill("waiting"),
++    ]);
+     expect(row).toHaveAccessibleName(/^Progress: 15 left, 2 on you, machine work done about /);
+   });
+ 
+-  it("gives way by the row's own width: the finish, the bar, then the pill", async () => {
++  it("gives way by the row's own width: the blocks narrow, the finish goes, the line takes over", async () => {
+     vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
+     setup(AE_PROGRESS_PLAN_SAMPLE);
+-    await track();
+-    expect(screen.getByTestId("ae-progress-finish").className).toContain("@max-[400px]:hidden");
+-    const bar = screen.getByTestId("ae-progress-bar").className;
+-    expect(bar).toContain("@max-[250px]:w-16");
+-    // Beside a pill the bar goes first, so what waits on the user stays in view.
+-    expect(bar).toContain("@max-[200px]:hidden");
+-    expect(bar).not.toContain("@max-[110px]:hidden");
+-    expect(screen.getByTestId("ae-progress-on-you").className).toContain("@max-[140px]:hidden");
++    const row = await track();
++    // jsdom has no container queries, so the tiers are read from the classes.
++    expect(row.className).toContain("@container");
++    expect(screen.getByTestId("ae-progress-finish").className).toContain("@max-[260px]:hidden");
++    const blocks = screen.getByTestId("ae-progress-bar").className;
++    // The blocks take what the words leave, so the words never give way first.
++    expect(blocks).toContain("grow");
++    expect(blocks).toContain("max-w-30");
++    expect(blocks).toContain("@max-[200px]:hidden");
++    const line = screen.getByTestId("ae-progress-line");
++    expect(line).toHaveAttribute("data-look", "line");
++    expect(line.className).toContain("hidden");
++    expect(line.className).toContain("@max-[200px]:flex");
++    expect(line.className).toContain("absolute");
++    expect(line.children).toHaveLength(15);
++    expect(line.firstElementChild!.className).toContain("h-[3px]");
++    expect(screen.getByTestId("ae-progress-on-you").className).toContain("@max-[110px]:hidden");
+   });
+ 
+   it("hides the pill when nothing is on the user", async () => {
+@@ -118,17 +135,24 @@ describe("progress track", () => {
+     setup({ ...plan, counts: { ...plan.counts, on_you: 0, on_you_now: 0, waiting: 10 } });
+     await track();
+     expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
+-    // With no pill to make room for, the bar keeps its place down to 110 px.
+-    const bar = screen.getByTestId("ae-progress-bar").className;
+-    expect(bar).toContain("@max-[110px]:hidden");
+-    expect(bar).not.toContain("@max-[200px]:hidden");
++    const segments = [...screen.getByTestId("ae-progress-line").children];
++    expect(segments.map((one) => one.getAttribute("data-segment"))).not.toContain("you");
++  });
++
++  it("draws no blocks and no line once nothing is left", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    setup({ ...plan, counts: { ...plan.counts, left: 0, on_you: 0, on_you_now: 0, waiting: 0 } });
++    await track();
++    expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("All done");
++    expect(screen.queryByTestId("ae-progress-bar")).toBeNull();
++    expect(screen.queryByTestId("ae-progress-line")).toBeNull();
+   });
+ 
+   it("keeps the clock time while the wait on the user is ahead", async () => {
+     setup(AE_PROGRESS_WAIT_AHEAD_SAMPLE);
+     const row = await track();
+     const finish = screen.getByTestId("ae-progress-finish");
+-    expect(finish).toHaveTextContent(/^about /);
++    expect(finish).toHaveTextContent(/^~\d/);
+     expect(finish).not.toHaveClass("text-amber-700");
+     expect(row).toHaveAccessibleName(/, about .*\. Open the timeline$/);
+     const sheet = await openSheet();
+@@ -324,6 +348,12 @@ describe("progress sheet from a newer server", () => {
+     expect(sheet).toHaveTextContent("5 running · 2 on you · 8 waiting to start");
+     expect(within(sheet).getByText("5 running")).toHaveClass("text-brand-accent");
+     expect(within(sheet).getByText("2 on you")).toHaveClass(...AMBER);
++    // The header's blocks are the track's: what is left, no done block.
++    const [, header] = screen.getAllByTestId("ae-progress-bar");
++    expect(sheet).toContainElement(header!);
++    const segments = [...header!.children].map((one) => one.getAttribute("data-segment"));
++    expect(segments).toHaveLength(15);
++    expect(segments).not.toContain("done");
+   });
+ 
+   it("tells the machine finish, the waits and what each answer starts", async () => {
+@@ -359,7 +389,7 @@ describe("progress sheet from a newer server", () => {
+   it("marks the slim bar's machine finish when steps have no time yet", async () => {
+     setup(AE_PROGRESS_PLAN_UNMEASURED_SAMPLE);
+     const row = await track();
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^machine ~1:10 AM Wed\+$/);
++    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^~1:10 AM Wed\+$/);
+     expect(row).toHaveAccessibleName(/about 1:10 AM Wed, plus 1 step with no time yet\. Open/);
+   });
+ 
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 7e8df764261933e7110cac42b4798d54f50a9f9a..38ba47838ea168dd7e03fa9da605af1283db4d71 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -6,7 +6,7 @@ import {
+   AE_PROGRESS_WARN_TEXT,
+   aeLeft,
+   aeLeftText,
+-  aeProgressSegments,
++  aeLeftSegments,
+   aeTrackFinish,
+   aeTrackLabel,
+   type AeProgressView,
+@@ -14,58 +14,73 @@ import {
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar } from "./AeProgressMarks";
+ 
+-// Each tier is the row's own content at its widest: the bar, "15 left", the
+-// "4 on you" pill and "machine ~12:30 PM Tue", plus the gaps. The finish goes
+-// first, then the bar narrows. With a pill, the bar goes next and the pill last:
+-// what waits on the user outranks the bar (measured 2026-12-09 on a phone, where
+-// the row had 144 px: "15 left" 39 px, "1 on you" 73 px, gaps 8 px).
+-const FINISH_GONE = "@max-[400px]:hidden";
+-const BAR_NARROW = "@max-[250px]:w-16";
+-const BAR_GONE_BESIDE_PILL = "@max-[200px]:hidden";
+-// 140 px holds the widest pair, "120 left" and "12 on you" (135 px), with room to spare.
+-const PILL_GONE = "@max-[140px]:hidden";
+-const BAR_GONE = "@max-[110px]:hidden";
++// Each tier is the track button's own width (measured 2026-12-09: 309 px at a
++// 1210 px window, 131 to 144 px on a 390 px phone). The blocks take the room
++// the words leave, 48 to 120 px, then the finish goes. Under 200 px the blocks
++// become a thin line under the words, so "14 left" (39 px) and "2 on you"
++// (73 px) keep the row. The widest pair, "120 left" and "12 on you", needs
++// 133 px; under that the pill ends in an ellipsis, and it goes under 110 px.
++const FINISH_GONE = "@max-[260px]:hidden";
++const BLOCKS_GONE = "@max-[200px]:hidden";
++const LINE_SHOWN = "hidden @max-[200px]:flex";
++const ROW_ABOVE_LINE = "@max-[200px]:pb-1";
++const PILL_GONE = "@max-[110px]:hidden";
+ 
+ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+-  const segments = aeProgressSegments(view, nowMs);
++  const segments = aeLeftSegments(view);
+   const onYou = view.plan?.onYou ?? 0;
+   const finish = aeTrackFinish(view, undefined, nowMs);
+   return (
+     <>
++      <span
++        className={cn(
++          "flex h-full w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap @max-[160px]:gap-1.5",
++          segments.length > 0 && ROW_ABOVE_LINE,
++        )}
++      >
++        {segments.length > 0 && (
++          <AeProgressBar
++            segments={segments}
++            look="blocks"
++            className={cn(
++              "max-w-30 min-w-12 grow basis-0 overflow-hidden",
++              segments.length > 20 && "gap-px",
++              BLOCKS_GONE,
++            )}
++          />
++        )}
++        <span data-testid="ae-progress-left" className="shrink-0 font-semibold text-foreground">
++          {aeLeftText(aeLeft(view))}
++        </span>
++        {onYou > 0 && (
++          <span
++            data-testid="ae-progress-on-you"
++            className={cn(
++              "min-w-0 shrink-0 truncate rounded-full border border-warning px-2 text-[13px] leading-[18px] font-semibold @max-[200px]:shrink",
++              AE_PROGRESS_WARN_TEXT,
++              PILL_GONE,
++            )}
++          >
++            {onYou} on you
++          </span>
++        )}
++        {finish !== null && (
++          <span
++            data-testid="ae-progress-finish"
++            className={cn("min-w-0 truncate text-muted-foreground", FINISH_GONE)}
++          >
++            {finish}
++          </span>
++        )}
++      </span>
+       {segments.length > 0 && (
+         <AeProgressBar
+           segments={segments}
+-          thin
+-          className={cn(
+-            "w-30 min-w-0 shrink gap-px overflow-hidden",
+-            BAR_NARROW,
+-            onYou > 0 ? BAR_GONE_BESIDE_PILL : BAR_GONE,
+-          )}
++          look="line"
++          testId="ae-progress-line"
++          className={cn("pointer-events-none absolute inset-x-1 bottom-px", LINE_SHOWN)}
+         />
+       )}
+-      <span data-testid="ae-progress-left" className="shrink-0 font-semibold text-foreground">
+-        {aeLeftText(aeLeft(view))}
+-      </span>
+-      {onYou > 0 && (
+-        <span
+-          data-testid="ae-progress-on-you"
+-          className={cn(
+-            "shrink-0 rounded-full border border-warning px-2 text-[13px] leading-[18px] font-semibold",
+-            AE_PROGRESS_WARN_TEXT,
+-            PILL_GONE,
+-          )}
+-        >
+-          {onYou} on you
+-        </span>
+-      )}
+-      {finish !== null && (
+-        <span
+-          data-testid="ae-progress-finish"
+-          className={cn("min-w-0 truncate text-muted-foreground", FINISH_GONE)}
+-        >
+-          {finish}
+-        </span>
+-      )}
+     </>
+   );
+ }
+@@ -102,11 +117,9 @@ export const AeProgressTrack = forwardRef<
+       aria-expanded={open}
+       aria-controls={controls}
+       onClick={onClick}
+-      className="@container order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
++      className="@container relative order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+     >
+-      <span className="flex w-full min-w-0 items-center gap-2.5 overflow-hidden whitespace-nowrap @max-[300px]:gap-2">
+-        <TrackRow view={view} nowMs={nowMs} />
+-      </span>
++      <TrackRow view={view} nowMs={nowMs} />
+     </button>
+   );
+ });
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 2e1c701c26dcfbc8eb3e0be527fd27f4cfbb4668..05c17363c14c63e616e2b0ffbc6c4cc247253615 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -524,3 +524,10 @@ export const AE_PROGRESS_LONG_ASK_SAMPLE = {
+     ...AE_PROGRESS_PLAN_SAMPLE.asks.slice(1),
+   ],
+ };
++
++/** The closed bar's shape: 14 left (5 running, 2 on you, 7 waiting), machine work done today. */
++export const AE_PROGRESS_LEFT_SAMPLE = {
++  ...AE_PROGRESS_PLAN_SAMPLE,
++  counts: { ...AE_PROGRESS_PLAN_SAMPLE.counts, left: 14, waiting: 7 },
++  machine_finish_at: pm(23, 24),
++};
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index f9b7260180b9a20bb6e0d08b9f061f603f87e207..3591079f13dd69c1932c32ec74005c7fbe48a6cf 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -25,6 +25,7 @@ import {
+   aeMovedText,
+   aeOwnerRole,
+   aeProgressOwner,
++  aeLeftSegments,
+   aeProgressSegments,
+   aeProgressShows,
+   aeProgressSteps,
+@@ -140,12 +141,15 @@ describe("progress words", () => {
+   it("names the weekday of a time that is not today", () => {
+     const afterMidnight = { ...full, finishAt: epoch(25, 0) };
+     expect(plain(aeFinishText(afterMidnight, "en-US", NOW))).toBe("about 1:00 AM Tue");
++    expect(plain(aeTrackFinish(afterMidnight, "en-US", NOW))).toBe("~1:00 AM Tue");
+     const yesterday = { ...byId("c1"), endedAt: epoch(-1, 12) };
+     expect(plain(aeStepTime(yesterday, NOW, "en-US"))).toBe("11:12 PM Sun");
+   });
+ 
+   it("tells the finish, or nothing", () => {
+     expect(plain(aeFinishText(full, "en-US", NOW))).toBe("about 2:30 PM");
++    // The track's short finish carries no weekday today.
++    expect(plain(aeTrackFinish(full, "en-US", NOW))).toBe("~2:30 PM");
+     expect(aeFinishText(bare)).toBeNull();
+   });
+ 
+@@ -214,6 +218,9 @@ describe("progress words", () => {
+       checkpoints: [...ask.checkpoints, { ...byId("c1"), state: "dropped" as const }],
+     };
+     expect(aeProgressSegments({ ...full, asks: [dropped] }, NOW)).toHaveLength(5);
++    // What is left: the open steps alone, a dropped one not among them.
++    expect(aeLeftSegments({ ...full, asks: [dropped] })).not.toContain("done");
++    expect(aeLeftSegments(full)).toEqual(["running", "running", "you", "waiting", "waiting"]);
+     expect(aeAskLine(dropped, steps)).toMatchObject({ done: 2, total: 5, open: true });
+   });
+ 
+@@ -313,6 +320,15 @@ describe("the plan from a newer server", () => {
+     expect(aeFinishedAsks(withFresh, aeDoneToday(withFresh, EVENING))).toBe(4);
+   });
+ 
++  it("draws what is left as one block per open step, with no done block", () => {
++    expect(aeLeftSegments(view)).toEqual([
++      ...Array(5).fill("running"),
++      ...Array(2).fill("you"),
++      ...Array(8).fill("waiting"),
++    ]);
++    expect(aeLeftSegments(view)).toEqual(aeProgressSegments(view, EVENING).slice(10));
++  });
++
+   it("sorts the bar: done today, running, on you, waiting", () => {
+     const segments = aeProgressSegments(view, EVENING);
+     expect(segments).toHaveLength(25);
+@@ -332,7 +348,8 @@ describe("the plan from a newer server", () => {
+ 
+   it("tells the machine finish and what each answer starts", () => {
+     expect(plain(aeMachineFinishText(view, "en-US", EVENING))).toBe("about 1:10 AM Wed");
+-    expect(plain(aeTrackFinish(view, "en-US", EVENING))).toBe("machine ~1:10 AM Wed");
++    // The track's short finish: the weekday only because 1:10 AM is tomorrow.
++    expect(plain(aeTrackFinish(view, "en-US", EVENING))).toBe("~1:10 AM Wed");
+     expect(aeAnswerStarts(view, EVENING)).toBe("~45 min more");
+     const none = live.map((s) => ({ ...s, unlocksAt: s.unlocksAt === null ? null : 0 }));
+     const flat = { ...view, asks: [{ ...view.asks[0]!, checkpoints: none }] };
+@@ -345,7 +362,7 @@ describe("the plan from a newer server", () => {
+     expect(aeMachineFinishText(unmeasured)).toBe("unknown");
+     expect(aeTrackFinish(unmeasured)).toBe("finish unknown");
+     const more = { ...view, plan: { ...view.plan!, machineUnknown: 2 } };
+-    expect(plain(aeTrackFinish(more, "en-US", EVENING))).toBe("machine ~1:10 AM Wed+");
++    expect(plain(aeTrackFinish(more, "en-US", EVENING))).toBe("~1:10 AM Wed+");
+     expect(plain(aeTrackLabel(more, "en-US", EVENING))).toBe(
+       "Progress: 15 left, 2 on you, machine work done about 1:10 AM Wed, plus 2 steps with no time yet. Open the timeline",
+     );
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 18537ab0f1c16e250116b042b191650f9040d7e4..cfc2faa888081eac898ae98a05a563a440f6f57f 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -346,17 +346,24 @@ export function aeProgressOwner(owner: string): AeProgressOwner {
+ 
+ export const aeCountText = (view: AeProgressView) => `${view.counts.done} of ${view.counts.total}`;
+ 
+-/** The track's finish: the machine finish on a newer server, else the one finish. */
++/**
++ * The track's short finish, "~3:24 PM" (the weekday only on another day): the
++ * machine finish on a newer server, else the one finish. The label says it in full.
++ */
+ export function aeTrackFinish(
+   view: AeProgressView,
+   locale?: string,
+   nowMs?: number,
+ ): string | null {
+-  if (!view.plan) return aeFinishText(view, locale, nowMs);
++  if (!view.plan) {
++    if (aeNeedsYou(view, nowMs)) return null;
++    if (view.finishUnknown) return "finish unknown";
++    return view.finishAt === null ? null : `~${aeClock(view.finishAt, locale, nowMs)}`;
++  }
+   const at = view.plan.machineFinishAt;
+   // "+": steps with no measured time come on top of the measured finish.
+   const more = (view.plan.machineUnknown ?? 0) > 0 ? "+" : "";
+-  if (at !== null) return `machine ~${aeClock(at, locale, nowMs)}${more}`;
++  if (at !== null) return `~${aeClock(at, locale, nowMs)}${more}`;
+   return view.finishUnknown && view.plan.left > 0 ? "finish unknown" : null;
+ }
+ 
+@@ -492,6 +499,17 @@ export function aeProgressSegments(view: AeProgressView, nowMs: number): AeProgr
+   ];
+ }
+ 
++/**
++ * What is left, one block per open step: running, on the user, then waiting.
++ * The closed track and the sheet's plan header both draw it; done steps stay words.
++ */
++export function aeLeftSegments(view: AeProgressView): AeProgressSegment[] {
++  const { plan } = view;
++  if (!plan) return sortSegments(aeProgressSteps(view).filter(isOpen).map(bucket));
++  const { running, onYou, waiting } = aeBucketCounts(plan);
++  return [...repeat("running", running), ...repeat("you", onYou), ...repeat("waiting", waiting)];
++}
++
+ /** Open steps, from the server's count when it sends one. */
+ export const aeLeft = (view: AeProgressView) =>
+   view.plan?.left ?? aeProgressSteps(view).filter(isOpen).length;

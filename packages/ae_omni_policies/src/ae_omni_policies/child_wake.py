@@ -36,6 +36,13 @@ When it stays quiet:
   (session, id and params) already produced a note. A failed or dropped post gives
   the key back.
 
+What the note quotes (2026-12-21): a picked value only when the pop-up offered it, and typed
+words only when they came from the browser of the child's owner, on a server that checks this
+(:func:`ae_omni_policies.browser_click.installed`). Any session holding the owner's login can
+answer a pop-up, and the note reads as the owner's word, so anything else is named as an answer
+that came, with none of its text. The mark is readable here because upstream starts each observer
+with ``create_task``, which copies the request's context.
+
 It rides upstream's elicitation-observers registry (patch 0216), registered from
 the app lifespan, and runs off the resolve request: a failure is logged and never
 reaches the route. Without the patch it stays off.
@@ -55,7 +62,8 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI
 
-from ae_omni_policies import labels, merge_watch
+from ae_omni_policies import browser_click, labels, merge_watch
+from ae_omni_policies.ask_card import RECOMMENDED_SUFFIX, TYPED_FIELD
 from ae_omni_policies.continuation import CHILD_WAKE_PREFIX, PICK_CAP, TITLE_CAP
 
 try:  # Patch 0216; absent on an unpatched upstream.
@@ -120,13 +128,83 @@ def _enum_label(schema: Mapping[str, Any], value: Any) -> str | None:
     return None
 
 
-def picked(data: Mapping[str, Any], pending: Mapping[str, Any]) -> str:
+#: What a note's pick starts with when the owner typed instead of picking.
+TYPED_PICK = "no option and typed: "
+#: The pick in a note about an answer it does not quote. Each reads on from "the user picked", the
+#: shape :data:`ae_omni_policies.continuation._CHILD_WAKE` lets through, and has no period.
+NOT_OFFERED = "no option: an answer came that is not one of the options"
+NO_OPTIONS = "no option: a field with no options got an answer, its text is not repeated here"
+NOT_THE_BROWSER = "no option: an answer came that was not from the owner's browser"
+
+
+def _offers_typed(properties: Any) -> bool:
+    """Whether the pop-up declared the typed field as plain text with no listed values."""
+    prop = properties.get(TYPED_FIELD) if isinstance(properties, dict) else None
+    return isinstance(prop, dict) and prop.get("type") == "string" and "enum" not in prop
+
+
+def _offered(params: Any, field: str) -> list[Any] | None:
+    """The values the pop-up offered for *field*, ``[]`` for a field it does not have, or ``None``
+    for a field with no list of values (free text).
+
+    They are its ``enum`` or ``oneOf`` (with both, the values in both), or the option labels of a
+    harness's own question, which sends no schema and answers ``{question: label}``."""
+    if not isinstance(params, dict):
+        return []
+    schema = params.get("requestedSchema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    prop = properties.get(field) if isinstance(properties, dict) else None
+    if isinstance(prop, dict):
+        listed, one_of = prop.get("enum"), prop.get("oneOf")
+        if not isinstance(one_of, list):
+            return list(listed) if isinstance(listed, list) else None
+        consts = [row["const"] for row in one_of if isinstance(row, dict) and "const" in row]
+        return [v for v in consts if v in listed] if isinstance(listed, list) else consts
+    asked = params.get("ask_user_question")
+    questions = asked.get("questions") if isinstance(asked, dict) else None
+    for question in questions if isinstance(questions, list) else []:
+        if isinstance(question, dict) and field == (
+            question.get("id") or question.get("question")
+        ):
+            rows = question.get("options")
+            if not isinstance(rows, list) or not rows:
+                return None
+            return [row.get("label") for row in rows if isinstance(row, dict)]
+    return []
+
+
+def _is_offered(value: Any, offered: list[Any] | None) -> bool:
+    """Whether *value* is one of *offered*, or the bare label of the recommended one, which
+    ``ask_user`` takes as that option."""
+    if not isinstance(value, str) or not offered:
+        return False
+    return value in offered or f"{value}{RECOMMENDED_SUFFIX}" in offered
+
+
+def _from_owners_browser(child: Any, store: Any, elicitation_id: str) -> bool:
+    """Whether the answer being handled came from the browser of *child*'s owner; ``True`` on a
+    server without that check. It reads a context variable, so call it from the observer's own
+    task or a thread that task starts."""
+    if not browser_click.installed():
+        return True
+    from omnigent.inner import ae_roles
+
+    mark = browser_click.came_from_browser.get()
+    return mark is not None and mark == (ae_roles._owner(child, store), child.id, elicitation_id)
+
+
+def picked(
+    data: Mapping[str, Any], pending: Mapping[str, Any], *, owners_browser: bool = True
+) -> str:
     """What the owner picked, in words: the enum label or value on accept, else the verdict.
 
     :param data: The verdict payload (``action``, optional ``content``).
     :param pending: The pending ``response.elicitation_request`` event.
-    :returns: e.g. ``"Continue the operation"``, ``"Decline"``, ``"Cancel"``. Periods are
-        dropped, so the note's one closing period stays the only one after "picked".
+    :param owners_browser: What :func:`_from_owners_browser` said; ``False`` quotes no typed words.
+    :returns: e.g. ``"Continue the operation"``, ``"Decline"``, ``"Cancel"``,
+        ``"no option and typed: <words>"`` for a typed answer, or :data:`NOT_OFFERED`,
+        :data:`NO_OPTIONS` or :data:`NOT_THE_BROWSER` for an answer the note does not quote.
+        Periods are dropped, so the note's one closing period stays the only one after "picked".
     """
     action = data.get("action")
     if action == "decline":
@@ -137,9 +215,28 @@ def picked(data: Mapping[str, Any], pending: Mapping[str, Any]) -> str:
     params = pending.get("params")
     schema = params.get("requestedSchema") if isinstance(params, dict) else None
     properties = schema.get("properties") if isinstance(schema, dict) else None
+    typed = content.get(TYPED_FIELD) if isinstance(content, dict) else None
+    if isinstance(typed, str) and typed.strip() and _offers_typed(properties):
+        others = [(k, v) for k, v in content.items() if k != TYPED_FIELD and v not in (None, "")]
+        if not all(_is_offered(value, _offered(params, field)) for field, value in others):
+            return NOT_OFFERED  # ask_user refuses such an answer, words and all
+        if not owners_browser:
+            return NOT_THE_BROWSER
+        # The owner's own words, not an offered option: the note says so.
+        said = f"{TYPED_PICK}{' '.join(typed.split())}"
+        return labels.clip(said, PICK_CAP).replace(".", "").strip()
+    if _offers_typed(properties):
+        # A blank typed field beside a pick: the pick is the answer. Neither: nothing was answered.
+        rest = content.items() if isinstance(content, dict) else ()
+        content = {key: value for key, value in rest if key != TYPED_FIELD}
+        if not any(isinstance(value, str) and value.strip() for value in content.values()):
+            return "Decline"
     if isinstance(content, dict) and len(content) == 1:
         (field, value), *_ = content.items()
         if isinstance(value, str) and value.strip():
+            offered = _offered(params, field)
+            if not _is_offered(value, offered):
+                return NO_OPTIONS if offered is None else NOT_OFFERED
             field_schema = properties.get(field) if isinstance(properties, dict) else None
             named = _enum_label(field_schema, value) if isinstance(field_schema, dict) else None
             # Clip first: a cut label then loses its "..." and the note still matches.
@@ -225,6 +322,7 @@ async def on_resolved(
         lead_id = await asyncio.to_thread(valid_lead_id, child, store)
         if lead_id is None:
             return
+        owners = await asyncio.to_thread(_from_owners_browser, child, store, elicitation_id)
         key = _key(session_id, elicitation_id, pending)
         if not _claim(key):
             key = None
@@ -236,7 +334,7 @@ async def on_resolved(
             waited += POLL_S
             state = await _read_state(store, lead_id)
         if state == "idle":
-            text = note_text(session_id, child.title, picked(data, pending))
+            text = note_text(session_id, child.title, picked(data, pending, owners_browser=owners))
             if await _post(_app, _identity, store, lead_id, text):
                 key = None
     except Exception:  # noqa: BLE001 (a wake note is best effort and must not surface anywhere)

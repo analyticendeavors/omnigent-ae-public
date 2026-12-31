@@ -155,6 +155,7 @@ function kindLabel(slot: SocialSlot): string {
   if (slot.platform === "yt_community") return "Community";
   if (slot.kind === "tool") return "Tool";
   if (slot.kind === "expert") return "Expert";
+  if (slot.kind === "own") return "Post";
   return "LinkedIn";
 }
 

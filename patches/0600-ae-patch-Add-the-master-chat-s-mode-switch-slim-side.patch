@@ -1,0 +1,1130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:47:41 -0800
+Subject: [PATCH] [ae-patch] Add the master chat's mode switch, slim side panel
+ and away card
+
+The master chat's rail shows only a slim panel: the mode switch (Ask first, Steer, Away with an
+end time the owner sets), the deploy line, wake-ups and this chat's running cost. Other chats
+keep their sections and never show it. A checked 'While you were away' card draws the server's
+summary of the Away window.
+---
+ .../components/aeRail/AeRailMaster.test.tsx   | 192 ++++++++++++
+ web/src/components/aeRail/AeRailMaster.tsx    | 291 ++++++++++++++++++
+ web/src/components/aeRail/registry.ts         |   2 +
+ web/src/components/blocks/AeAwayNoteCard.tsx  |  35 +++
+ .../components/blocks/AeServerNoteCard.tsx    |   5 +-
+ web/src/lib/aeAwayNote.test.ts                |  38 +++
+ web/src/lib/aeAwayNote.ts                     |  65 ++++
+ web/src/lib/aeMasterMode.test.ts              |  56 ++++
+ web/src/lib/aeMasterMode.ts                   | 161 ++++++++++
+ web/src/lib/aeServerNote.test.ts              |  21 ++
+ web/src/lib/aeServerNote.ts                   |  12 +-
+ web/src/lib/aeSessionRail.ts                  |   2 +
+ web/src/shell/AeSessionRail.test.tsx          |  25 +-
+ web/src/shell/AeSessionRail.tsx               |   7 +-
+ 14 files changed, 903 insertions(+), 9 deletions(-)
+ create mode 100644 web/src/components/aeRail/AeRailMaster.test.tsx
+ create mode 100644 web/src/components/aeRail/AeRailMaster.tsx
+ create mode 100644 web/src/components/blocks/AeAwayNoteCard.tsx
+ create mode 100644 web/src/lib/aeAwayNote.test.ts
+ create mode 100644 web/src/lib/aeAwayNote.ts
+ create mode 100644 web/src/lib/aeMasterMode.test.ts
+ create mode 100644 web/src/lib/aeMasterMode.ts
+
+diff --git a/web/src/components/aeRail/AeRailMaster.test.tsx b/web/src/components/aeRail/AeRailMaster.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..81a04f2498b65af5c107e4fd350b84937455d367
+--- /dev/null
++++ b/web/src/components/aeRail/AeRailMaster.test.tsx
+@@ -0,0 +1,192 @@
++// Tests for the master chat's slim panel: the mode switch posts only the owner's click, Away
++// asks for an end time first and is off where the server refuses it, and the cost line is a
++// running total for this chat only.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { useChatStore } from "@/store/chatStore";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++vi.mock("@/lib/aeMasterLive", () => ({
++  aeLiveClock: (v: string) => v,
++  useAeLiveCard: () => ({
++    data: {
++      deploy: { held: true, until: "17:32", running: null, merged: [{}, {}], mergedMore: 1 },
++    },
++    error: null,
++  }),
++}));
++
++import { AeRailMaster, runningTokens } from "./AeRailMaster";
++
++const SESSION = "m".repeat(32);
++
++function json(status: number, body: unknown): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++function modeBody(extra: Record<string, unknown> = {}) {
++  return {
++    mode: "ask",
++    away_until: null,
++    merges: 0,
++    merge_cap: 5,
++    away_available: true,
++    wakes_today: 2,
++    ...extra,
++  };
++}
++
++let current = modeBody();
++
++function route(url: string, init?: RequestInit): Response {
++  if (url === "/v1/ae/master-chat/mode" && init?.method === "POST") {
++    const sent = JSON.parse(String(init.body)) as { mode: string; away_until?: number };
++    current = modeBody({ mode: sent.mode, away_until: sent.away_until ?? null });
++    return json(200, current);
++  }
++  if (url === "/v1/ae/master-chat/mode") return json(200, current);
++  if (url.startsWith("/v1/scheduled-tasks") || url.includes("scheduled")) return json(200, []);
++  return json(404, {});
++}
++
++function renderPanel() {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={client}>
++      <AeRailMaster sessionId={SESSION} />
++    </QueryClientProvider>,
++  );
++}
++
++function posts(): unknown[] {
++  return mocks.fetch.mock.calls
++    .filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
++    .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as unknown);
++}
++
++describe("AeRailMaster", () => {
++  beforeEach(() => {
++    current = modeBody();
++    mocks.fetch.mockReset();
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
++      Promise.resolve(route(url, init)),
++    );
++  });
++  afterEach(cleanup);
++
++  it("shows the mode, deploy, wake-ups and cost groups with helper text", async () => {
++    renderPanel();
++    const ask = await screen.findByRole("radio", { name: "Ask first" });
++    expect(ask.getAttribute("aria-checked")).toBe("true");
++    expect(ask.getAttribute("title")).toMatch(/waits for your yes/);
++    expect(screen.getByTestId("ae-rail-master-deploy").textContent).toContain(
++      "Held to 17:32 · 3 merged waiting",
++    );
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-rail-master-wakes").textContent).toContain("2 today"),
++    );
++    expect(screen.getByTestId("ae-rail-master-cost").textContent).toContain("not today's spend");
++    for (const id of ["mode", "deploy", "wakes", "cost"]) {
++      expect(screen.getByTestId(`ae-rail-master-${id}`).querySelector("p")).not.toBeNull();
++    }
++  });
++
++  it("posts Steer on a click", async () => {
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Steer" }));
++    await waitFor(() => expect(posts()).toEqual([{ mode: "steer" }]));
++    await waitFor(() =>
++      expect(screen.getByRole("radio", { name: "Steer" }).getAttribute("aria-checked")).toBe(
++        "true",
++      ),
++    );
++  });
++
++  it("asks for an end time before Away and posts it only on Hand over", async () => {
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Away" }));
++    expect(posts()).toEqual([]);
++    const handover = screen.getByTestId("ae-rail-master-handover");
++    expect(handover.textContent).toContain("May: everything in Steer");
++    expect(handover.textContent).toContain("Never: force push");
++    fireEvent.change(screen.getByLabelText("Away ends at"), { target: { value: "08:00" } });
++    fireEvent.click(screen.getByRole("button", { name: "Hand over" }));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    const sent = posts()[0] as { mode: string; away_until: number };
++    expect(sent.mode).toBe("away");
++    const end = new Date(sent.away_until * 1000);
++    expect([end.getHours(), end.getMinutes()]).toEqual([8, 0]);
++    expect(sent.away_until * 1000).toBeGreaterThan(Date.now());
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-rail-master-mode-hint").textContent).toMatch(/Away until/),
++    );
++  });
++
++  it("Steer only leaves the hand-over without Away", async () => {
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Away" }));
++    fireEvent.click(screen.getByRole("button", { name: "Steer only" }));
++    await waitFor(() => expect(posts()).toEqual([{ mode: "steer" }]));
++  });
++
++  it("turns Away off where the server has no browser check", async () => {
++    current = modeBody({ away_available: false });
++    renderPanel();
++    const away = await screen.findByRole("radio", { name: "Away" });
++    expect((away as HTMLButtonElement).disabled).toBe(true);
++    expect(away.getAttribute("title")).toMatch(/browser sign-in check/);
++    fireEvent.click(away);
++    expect(posts()).toEqual([]);
++  });
++
++  it("shows the server's refusal", async () => {
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
++      Promise.resolve(
++        init?.method === "POST"
++          ? json(403, { error: { message: "Away needs the browser sign-in check." } })
++          : route(url, init),
++      ),
++    );
++    renderPanel();
++    fireEvent.click(await screen.findByRole("radio", { name: "Steer" }));
++    expect(await screen.findByText("Away needs the browser sign-in check.")).toBeTruthy();
++  });
++
++  it("reads cost only from this chat's own store", async () => {
++    useChatStore.setState({
++      conversationId: "other",
++      sessionCostUsd: 9,
++      sessionUsageByModel: null,
++      tokensUsed: null,
++      contextWindow: null,
++    });
++    renderPanel();
++    expect(screen.getByTestId("ae-rail-master-cost").textContent).toContain("Not read yet");
++    cleanup();
++    useChatStore.setState({ conversationId: SESSION, tokensUsed: 50_000, contextWindow: 200_000 });
++    renderPanel();
++    expect(screen.getByTestId("ae-rail-master-cost").textContent).toContain("context 25% used");
++  });
++});
++
++describe("runningTokens", () => {
++  const usage = (total: number | null) => ({
++    inputTokens: null,
++    outputTokens: null,
++    totalTokens: total,
++    cacheReadInputTokens: null,
++    cacheCreationInputTokens: null,
++    totalCostUsd: null,
++  });
++  it("sums every model and is unknown when any is", () => {
++    expect(runningTokens({ a: usage(1000), b: usage(500) })).toBe(1500);
++    expect(runningTokens({ a: usage(1000), b: usage(null) })).toBeNull();
++    expect(runningTokens(null)).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeRail/AeRailMaster.tsx b/web/src/components/aeRail/AeRailMaster.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..18abc24fa86219833410a490078becfb9f04380c
+--- /dev/null
++++ b/web/src/components/aeRail/AeRailMaster.tsx
+@@ -0,0 +1,291 @@
++// The master chat's slim side panel (omnigent-ae, 2026-12-03): the mode switch, the deploy
++// line, wake-ups and this chat's running cost. The rail shows only this section beside the
++// master chat and never beside any other chat (aeRailSectionsFor).
++
++import { useQuery } from "@tanstack/react-query";
++import { type ReactNode, useState } from "react";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { aeLiveClock, useAeLiveCard } from "@/lib/aeMasterLive";
++import {
++  AE_AWAY_MAX_HOURS,
++  AE_AWAY_MAY,
++  AE_AWAY_NEVER,
++  AE_MASTER_MODE_HINTS,
++  AE_MASTER_MODE_LABELS,
++  AE_MASTER_MODES,
++  type AeMasterMode,
++  aeAwayClock,
++  aeAwayEndFrom,
++  useAeMasterMode,
++  useSetAeMasterMode,
++} from "@/lib/aeMasterMode";
++import { formatNextRun, isAeCheckin, schedulesForSession } from "@/lib/aeRailScheduled";
++import { type AeRailSectionProps, useAeRailSectionActive } from "@/lib/aeSessionRail";
++import { listScheduledTasks, type ScheduledTask } from "@/lib/scheduledTasksApi";
++import type { ModelUsage } from "@/lib/types";
++import { cn } from "@/lib/utils";
++import { useChatStore } from "@/store/chatStore";
++import { formatTokens } from "../AePlanLimits";
++import { AeRailSection } from "./AeRailSection";
++import { AeRailMuted } from "./aeRailUi";
++
++const NO_IDS: ReadonlySet<string> = new Set();
++const AE_RAIL_MASTER_SCHEDULED_KEY = ["ae-rail", "master", "scheduled-tasks"] as const;
++const AWAY_DEFAULT_END = "08:00";
++
++/** One labelled group: the label column, then its content and helper line. */
++function Group({
++  label,
++  hint,
++  children,
++  testId,
++  stacked = false,
++}: {
++  label: string;
++  hint: string;
++  children: ReactNode;
++  testId: string;
++  /** The label above the content (the mode switch needs the full width). */
++  stacked?: boolean;
++}) {
++  return (
++    <div
++      className="flex min-w-0 flex-col gap-1"
++      data-testid={testId}
++      role="group"
++      aria-label={label}
++    >
++      <div className={cn("flex min-w-0 gap-2", stacked ? "flex-col" : "items-baseline")}>
++        <span className="w-24 shrink-0 text-xs font-medium text-muted-foreground" title={hint}>
++          {label}
++        </span>
++        <div className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{children}</div>
++      </div>
++      <AeRailMuted className="py-0">{hint}</AeRailMuted>
++    </div>
++  );
++}
++
++function ModeSwitch({ sessionId }: { sessionId: string }) {
++  const query = useAeMasterMode(true);
++  const setMode = useSetAeMasterMode();
++  const [handingOver, setHandingOver] = useState(false);
++  const [endAt, setEndAt] = useState(AWAY_DEFAULT_END);
++  const state = query.data;
++  if (query.isLoading) return <AeRailMuted>Loading…</AeRailMuted>;
++  if (query.error) {
++    return <AeRailMuted className="text-destructive">{query.error.message}</AeRailMuted>;
++  }
++  if (!state) return <AeRailMuted>This server has no modes yet.</AeRailMuted>;
++
++  const pick = (mode: AeMasterMode) => {
++    if (mode === "away") {
++      setHandingOver(true);
++      return;
++    }
++    setHandingOver(false);
++    setMode.mutate({ mode, awayUntil: null });
++  };
++  const handOver = () => {
++    const until = aeAwayEndFrom(endAt, new Date());
++    if (until === null) return;
++    setMode.mutate({ mode: "away", awayUntil: until }, { onSuccess: () => setHandingOver(false) });
++  };
++  const awayOff = !state.awayAvailable;
++  const awayOffHint =
++    "Away needs the browser sign-in check, which is not installed here. Use Steer.";
++  const current = handingOver ? "away" : state.mode;
++  const hint =
++    state.mode === "away" && state.awayUntil !== null && !handingOver
++      ? `Away until ${aeAwayClock(state.awayUntil)} · ${state.merges} of ${state.mergeCap} merges used. Ends early when you write here.`
++      : AE_MASTER_MODE_HINTS[current];
++
++  return (
++    <div className="flex min-w-0 flex-col gap-2">
++      <div
++        role="radiogroup"
++        aria-label="Master chat mode"
++        className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted p-0.5"
++        data-session={sessionId}
++      >
++        {AE_MASTER_MODES.map((mode) => {
++          const disabled = setMode.isPending || (mode === "away" && awayOff);
++          const checked = current === mode;
++          return (
++            <button
++              key={mode}
++              type="button"
++              role="radio"
++              aria-checked={checked}
++              disabled={disabled}
++              title={mode === "away" && awayOff ? awayOffHint : AE_MASTER_MODE_HINTS[mode]}
++              data-ae-mode={mode}
++              onClick={() => pick(mode)}
++              className={cn(
++                "min-h-7 truncate rounded-md px-2 text-xs font-medium",
++                checked
++                  ? "bg-background text-foreground shadow-sm"
++                  : "text-muted-foreground hover:text-foreground",
++                disabled && "cursor-not-allowed opacity-50",
++              )}
++            >
++              {AE_MASTER_MODE_LABELS[mode]}
++            </button>
++          );
++        })}
++      </div>
++      <AeRailMuted className="py-0" data-testid="ae-rail-master-mode-hint">
++        {awayOff && current !== "away" ? `${hint} ${awayOffHint}` : hint}
++      </AeRailMuted>
++      {handingOver && (
++        <div
++          className="flex min-w-0 flex-col gap-2 rounded-md border border-border p-2"
++          data-testid="ae-rail-master-handover"
++        >
++          <label className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">
++            <span>Hand over until</span>
++            <Input
++              type="time"
++              value={endAt}
++              onChange={(e) => setEndAt(e.target.value)}
++              aria-label="Away ends at"
++              title={`Away ends at this time, at most ${AE_AWAY_MAX_HOURS} hours from now.`}
++              className="h-7 w-28"
++            />
++            <span>?</span>
++          </label>
++          <AeRailMuted className="py-0">
++            {`Away ends at a time you set (${AE_AWAY_MAX_HOURS} hours at most), or when you write here.`}
++          </AeRailMuted>
++          <p className="text-xs">{AE_AWAY_MAY}</p>
++          <p className="text-xs">{AE_AWAY_NEVER}</p>
++          <div className="flex flex-wrap gap-2">
++            <Button size="sm" onClick={handOver} disabled={setMode.isPending}>
++              Hand over
++            </Button>
++            <Button
++              size="sm"
++              variant="outline"
++              onClick={() => pick("steer")}
++              disabled={setMode.isPending}
++              title={AE_MASTER_MODE_HINTS.steer}
++            >
++              Steer only
++            </Button>
++          </div>
++        </div>
++      )}
++      {setMode.error && (
++        <AeRailMuted className="py-0 text-destructive">{setMode.error.message}</AeRailMuted>
++      )}
++    </div>
++  );
++}
++
++function DeployLine({ sessionId }: { sessionId: string }) {
++  const { data, error } = useAeLiveCard(sessionId);
++  if (error) return <span className="text-destructive">Could not read the deploy state.</span>;
++  if (!data) return <span className="text-muted-foreground">Not read yet</span>;
++  const { deploy } = data;
++  const waiting = deploy.merged.length + deploy.mergedMore;
++  const head = deploy.held
++    ? `Held${deploy.until ? ` to ${aeLiveClock(deploy.until) ?? deploy.until}` : ""}`
++    : deploy.running
++      ? `${deploy.running} running`
++      : "Not held";
++  return <span>{waiting > 0 ? `${head} · ${waiting} merged waiting` : head}</span>;
++}
++
++function WakeLine({ sessionId, wakesToday }: { sessionId: string; wakesToday: number | null }) {
++  const query = useQuery<ScheduledTask[]>({
++    queryKey: AE_RAIL_MASTER_SCHEDULED_KEY,
++    queryFn: listScheduledTasks,
++    staleTime: 10_000,
++    refetchOnWindowFocus: true,
++  });
++  if (query.error) return <span className="text-destructive">Could not read the check-ins.</span>;
++  const checkin = (query.data ? schedulesForSession(query.data, sessionId, NO_IDS) : []).find(
++    (task) => isAeCheckin(task) && task.state === "active",
++  );
++  const next = checkin?.nextRunAt ? new Date(checkin.nextRunAt) : null;
++  const parts = [
++    !query.data
++      ? "Reading…"
++      : next && !Number.isNaN(next.getTime())
++        ? `Next check ${formatNextRun(next, new Date())}`
++        : "No check-in scheduled",
++  ];
++  if (wakesToday !== null) parts.push(`${wakesToday} today`);
++  return <span>{parts.join(" · ")}</span>;
++}
++
++/** Tokens over every model this chat and its helpers used; null when any is unknown. */
++export function runningTokens(byModel: Record<string, ModelUsage> | null): number | null {
++  const models = Object.values(byModel ?? {});
++  if (models.length === 0) return null;
++  let total = 0;
++  for (const m of models) {
++    if (m.totalTokens == null) return null;
++    total += m.totalTokens;
++  }
++  return total;
++}
++
++function CostLine({ sessionId }: { sessionId: string }) {
++  const own = useChatStore((s) => s.conversationId === sessionId);
++  const byModel = useChatStore((s) => s.sessionUsageByModel);
++  const cost = useChatStore((s) => s.sessionCostUsd);
++  const used = useChatStore((s) => s.tokensUsed);
++  const size = useChatStore((s) => s.contextWindow);
++  if (!own) return <span className="text-muted-foreground">Not read yet</span>;
++  const parts: string[] = [];
++  const tokens = runningTokens(byModel);
++  parts.push(
++    tokens === null ? "Running total unknown" : `Running total ${formatTokens(tokens)} tokens`,
++  );
++  if (cost != null) parts.push(`$${cost.toFixed(2)}`);
++  if (used != null && size) parts.push(`context ${Math.round((used / size) * 100)}% used`);
++  return <span>{parts.join(" · ")}</span>;
++}
++
++export function AeRailMaster({ sessionId }: AeRailSectionProps) {
++  const active = useAeRailSectionActive("master");
++  const mode = useAeMasterMode(active);
++  const summary = mode.data ? AE_MASTER_MODE_LABELS[mode.data.mode] : undefined;
++  return (
++    <AeRailSection id="master" summary={summary}>
++      <div className="flex min-w-0 flex-col gap-3" data-testid="ae-rail-master">
++        <Group
++          label="Mode"
++          hint="Only your click changes the mode; the master chat cannot."
++          testId="ae-rail-master-mode"
++          stacked
++        >
++          <ModeSwitch sessionId={sessionId} />
++        </Group>
++        <Group
++          label="Deploy"
++          hint="The deploy hold and merged work waiting to ship. No mode lets the master chat hold or deploy."
++          testId="ae-rail-master-deploy"
++        >
++          <DeployLine sessionId={sessionId} />
++        </Group>
++        <Group
++          label="Wake-ups"
++          hint="When the check-in wakes this chat next, and how often it woke today."
++          testId="ae-rail-master-wakes"
++        >
++          <WakeLine sessionId={sessionId} wakesToday={mode.data ? mode.data.wakesToday : null} />
++        </Group>
++        <Group
++          label="This chat's cost"
++          hint="A running total since this chat began, with its helpers; not today's spend."
++          testId="ae-rail-master-cost"
++        >
++          <CostLine sessionId={sessionId} />
++        </Group>
++      </div>
++    </AeRailSection>
++  );
++}
+diff --git a/web/src/components/aeRail/registry.ts b/web/src/components/aeRail/registry.ts
+index c5c73e2adf60bbab3a384dfb85d38ed17fbbe673..2ce4b0dc8ff8a48a3f42531d05512775454f8f6f 100644
+--- a/web/src/components/aeRail/registry.ts
++++ b/web/src/components/aeRail/registry.ts
+@@ -12,6 +12,7 @@ import { AeRailConnectors } from "./AeRailConnectors";
+ import { AeRailSentFiles } from "./AeRailSentFiles";
+ import { AeRailOutputs } from "./AeRailOutputs";
+ import { AeRailChanges } from "./AeRailChanges";
++import { AeRailMaster } from "./AeRailMaster";
+ 
+ export const AE_RAIL_COMPONENTS: Record<AeRailSectionId, ComponentType<AeRailSectionProps>> = {
+   triage: AeRailTriage,
+@@ -24,4 +25,5 @@ export const AE_RAIL_COMPONENTS: Record<AeRailSectionId, ComponentType<AeRailSec
+   sent: AeRailSentFiles,
+   outputs: AeRailOutputs,
+   changes: AeRailChanges,
++  master: AeRailMaster,
+ };
+diff --git a/web/src/components/blocks/AeAwayNoteCard.tsx b/web/src/components/blocks/AeAwayNoteCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..05eaef2b106da23bd4bdf29add09ca2df233f273
+--- /dev/null
++++ b/web/src/components/blocks/AeAwayNoteCard.tsx
+@@ -0,0 +1,35 @@
++// Draws the server's "While you were away" card (see lib/aeAwayNote.ts).
++
++import { InfoIcon } from "lucide-react";
++import type { AeAwayNoteData } from "@/lib/aeAwayNote";
++
++export function AeAwayNoteCard({ note }: { note: AeAwayNoteData }) {
++  const title = `While you were away: ${note.total} action${note.total === 1 ? "" : "s"}`;
++  return (
++    <div
++      role="group"
++      aria-label={title}
++      data-testid="ae-away-note"
++      className="flex min-w-0 flex-col gap-2 overflow-hidden rounded-lg border bg-card px-4 py-3 text-card-foreground"
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2">
++        <InfoIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span className="font-semibold">{title}</span>
++        <span className="whitespace-nowrap text-muted-foreground">{note.at}</span>
++      </div>
++      <ul className="flex min-w-0 flex-col gap-1 text-sm">
++        {note.rows.map((row, i) => (
++          // oxlint-disable-next-line react/no-array-index-key -- the server's rows are a fixed list and two may match
++          <li key={i} className="[overflow-wrap:anywhere]">
++            <span className="font-medium">{row.action}</span>
++            {row.target && <span className="font-mono text-xs">{` ${row.target}`}</span>}
++            {row.result && <span className="text-muted-foreground">{` (${row.result})`}</span>}
++          </li>
++        ))}
++      </ul>
++      {note.more > 0 && (
++        <p className="text-sm text-muted-foreground">{`And ${note.more} earlier, in the action log.`}</p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/AeServerNoteCard.tsx b/web/src/components/blocks/AeServerNoteCard.tsx
+index 22ac59d1868acf20727589ccc2dd58cfa23ddfe8..77299d89b7cb0ad7446f859df92b939d5b899ac7 100644
+--- a/web/src/components/blocks/AeServerNoteCard.tsx
++++ b/web/src/components/blocks/AeServerNoteCard.tsx
+@@ -19,6 +19,8 @@ import { withBasePath } from "@/lib/basePath";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
+ import { cn } from "@/lib/utils";
++import { isAeAwayNote } from "@/lib/aeAwayNote";
++import { AeAwayNoteCard } from "./AeAwayNoteCard";
+ import { SessionRouteLink } from "./AeSessionLink";
+ 
+ const WRAP = "[overflow-wrap:anywhere]";
+@@ -184,7 +186,8 @@ function InMaster({
+   children: ReactNode;
+ }) {
+   const note = useAeServerNote(masterId, itemId);
+-  return note ? <AeServerNoteCard note={note} /> : children;
++  if (!note) return children;
++  return isAeAwayNote(note) ? <AeAwayNoteCard note={note} /> : <AeServerNoteCard note={note} />;
+ }
+ 
+ /** `children` is the message as markdown, drawn unless this message is a listed server note. */
+diff --git a/web/src/lib/aeAwayNote.test.ts b/web/src/lib/aeAwayNote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e633a360a6805782a0941498f0961a8739d7f6c3
+--- /dev/null
++++ b/web/src/lib/aeAwayNote.test.ts
+@@ -0,0 +1,38 @@
++import { describe, expect, it } from "vitest";
++import { aeAwayNoteOf } from "./aeAwayNote";
++
++const card = {
++  v: 1,
++  kind: "away",
++  at: "08:00",
++  total: 2,
++  rows: [
++    { action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" },
++    { action: "steer resume", target: "s1", result: "done" },
++  ],
++  more: 0,
++};
++
++describe("aeAwayNoteOf", () => {
++  it("reads the card the server writes", () => {
++    expect(aeAwayNoteOf(card)).toEqual({
++      kind: "away",
++      at: "08:00",
++      total: 2,
++      rows: card.rows,
++      more: 0,
++    });
++  });
++  it("refuses anything else", () => {
++    expect(aeAwayNoteOf({ ...card, extra: 1 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, kind: "note" })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, total: 5 })).toBeNull();
++    expect(aeAwayNoteOf({ ...card, at: "8 AM" })).toBeNull();
++    expect(
++      aeAwayNoteOf({ ...card, rows: [{ ...card.rows[0], who: "x" }, card.rows[1]] }),
++    ).toBeNull();
++    expect(
++      aeAwayNoteOf({ ...card, rows: [{ ...card.rows[0], target: "x".repeat(121) }, card.rows[1]] }),
++    ).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeAwayNote.ts b/web/src/lib/aeAwayNote.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa5ed4163d8ac6fc5ae93b911edc16ceef1189d2
+--- /dev/null
++++ b/web/src/lib/aeAwayNote.ts
+@@ -0,0 +1,65 @@
++// The "While you were away" card (omnigent-ae, 2026-12-03): posted once when an Away window
++// ends, built by the server only from the owner's own action log lines, and drawn only when
++// GET /v1/ae/master-chat/notes lists it and every key and cap is as the server writes it.
++
++/** The most rows the server lists; the rest are counted in `more`. */
++export const AE_AWAY_NOTE_MAX_ROWS = 8;
++const FIELD_CAP = 120;
++const TOTAL_MAX = 100_000;
++const CLOCK = /^\d\d:\d\d$/;
++
++export interface AeAwayNoteRow {
++  action: string;
++  target: string;
++  result: string;
++}
++
++export interface AeAwayNoteData {
++  kind: "away";
++  at: string;
++  total: number;
++  rows: AeAwayNoteRow[];
++  more: number;
++}
++
++type Obj = Record<string, unknown>;
++
++function exact(value: unknown, keys: string[]): Obj | null {
++  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
++  const found = Object.keys(value);
++  if (found.length !== keys.length || !keys.every((key) => found.includes(key))) return null;
++  return value as Obj;
++}
++
++function isField(value: unknown): value is string {
++  return typeof value === "string" && Array.from(value).length <= FIELD_CAP;
++}
++
++function isCount(value: unknown): value is number {
++  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= TOTAL_MAX;
++}
++
++/** The card's values, or null unless it is exactly what the server writes. */
++export function aeAwayNoteOf(raw: unknown): AeAwayNoteData | null {
++  const c = exact(raw, ["v", "kind", "at", "total", "rows", "more"]);
++  if (!c || c.v !== 1 || c.kind !== "away") return null;
++  const { at, total, more } = c;
++  if (typeof at !== "string" || !CLOCK.test(at) || !isCount(total) || !isCount(more)) return null;
++  if (!Array.isArray(c.rows) || c.rows.length < 1 || c.rows.length > AE_AWAY_NOTE_MAX_ROWS) {
++    return null;
++  }
++  if (c.rows.length + more !== total) return null;
++  const rows: AeAwayNoteRow[] = [];
++  for (const entry of c.rows) {
++    const r = exact(entry, ["action", "target", "result"]);
++    if (!r || !isField(r.action) || !r.action || !isField(r.target) || !isField(r.result)) {
++      return null;
++    }
++    rows.push({ action: r.action, target: r.target, result: r.result });
++  }
++  return { kind: "away", at, total, rows, more };
++}
++
++export function isAeAwayNote(note: object): note is AeAwayNoteData {
++  return (note as { kind?: unknown }).kind === "away";
++}
+diff --git a/web/src/lib/aeMasterMode.test.ts b/web/src/lib/aeMasterMode.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fa8cf6b5058491f9a6ee43436fb511f35802955
+--- /dev/null
++++ b/web/src/lib/aeMasterMode.test.ts
+@@ -0,0 +1,56 @@
++import { describe, expect, it } from "vitest";
++import { AE_RAIL_SECTIONS } from "@/lib/aeSessionRail";
++import { aeAwayEndFrom, aeMasterModeOf, aeRailSectionsFor } from "./aeMasterMode";
++
++describe("aeRailSectionsFor", () => {
++  it("shows only the slim panel beside the master chat", () => {
++    expect(aeRailSectionsFor(AE_RAIL_SECTIONS, true)).toEqual(["master"]);
++  });
++  it("never shows the master panel beside another chat", () => {
++    const shown = aeRailSectionsFor(AE_RAIL_SECTIONS, false);
++    expect(shown).not.toContain("master");
++    expect(shown).toHaveLength(AE_RAIL_SECTIONS.length - 1);
++  });
++});
++
++describe("aeMasterModeOf", () => {
++  const body = {
++    mode: "away",
++    away_until: 1_800_000_000,
++    merges: 1,
++    merge_cap: 5,
++    away_available: true,
++    wakes_today: 3,
++  };
++  it("reads the server's answer", () => {
++    expect(aeMasterModeOf(body)).toEqual({
++      mode: "away",
++      awayUntil: 1_800_000_000,
++      merges: 1,
++      mergeCap: 5,
++      awayAvailable: true,
++      wakesToday: 3,
++    });
++  });
++  it("refuses an unknown mode or an Away without an end", () => {
++    expect(aeMasterModeOf({ ...body, mode: "auto" })).toBeNull();
++    expect(aeMasterModeOf({ ...body, away_until: null })).toBeNull();
++    expect(aeMasterModeOf(null)).toBeNull();
++  });
++  it("reads Away as off unless the server says the check is there", () => {
++    expect(aeMasterModeOf({ ...body, away_available: "yes" })?.awayAvailable).toBe(false);
++  });
++});
++
++describe("aeAwayEndFrom", () => {
++  const now = new Date(2026, 11, 3, 22, 30);
++  it("is today when the time is still ahead, else tomorrow", () => {
++    expect(new Date(aeAwayEndFrom("23:00", now)! * 1000).getDate()).toBe(3);
++    const next = new Date(aeAwayEndFrom("08:00", now)! * 1000);
++    expect([next.getDate(), next.getHours()]).toEqual([4, 8]);
++  });
++  it("refuses a malformed time", () => {
++    expect(aeAwayEndFrom("8am", now)).toBeNull();
++    expect(aeAwayEndFrom("25:00", now)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeMasterMode.ts b/web/src/lib/aeMasterMode.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0be83b24030cbda9476b71089ae087b4e4ca1e0
+--- /dev/null
++++ b/web/src/lib/aeMasterMode.ts
+@@ -0,0 +1,161 @@
++// The master chat's mode (omnigent-ae, 2026-12-03): Ask first, Steer or Away with an end
++// time. Only the owner's own click sets it (POST /v1/ae/master-chat/mode, a browser-only
++// route); the master chat itself has no tool that sets or extends a mode. The slim side panel
++// (AeRailMaster) reads and sets it here.
++
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++import type { AeRailSectionId } from "@/lib/aeSessionRail";
++
++export const AE_MASTER_MODES = ["ask", "steer", "away"] as const;
++export type AeMasterMode = (typeof AE_MASTER_MODES)[number];
++
++export const AE_MASTER_MODE_QUERY_KEY = ["ae", "master-chat", "mode"] as const;
++
++/** The server's cap on one Away window, in hours. */
++export const AE_AWAY_MAX_HOURS = 24;
++
++export const AE_MASTER_MODE_LABELS: Record<AeMasterMode, string> = {
++  ask: "Ask first",
++  steer: "Steer",
++  away: "Away",
++};
++
++/** Helper text for each mode, shown as the button's tooltip and under the switch. */
++export const AE_MASTER_MODE_HINTS: Record<AeMasterMode, string> = {
++  ask: "Reports only. Every merge, resume and nudge waits for your yes.",
++  steer:
++    "Resumes stopped work, re-briefs red pull requests and closes finished helpers it started. Merges and deploys wait for you.",
++  away: "Everything in Steer, plus merges of green, reviewed pull requests through the merge gate. Away ends at a time you set, or when you write here.",
++};
++
++/** The Away hand-over question's two lines. Deploys gain nothing in Away, so May names none. */
++export const AE_AWAY_MAY =
++  "May: everything in Steer, plus merge pull requests that are green and reviewed (through the merge gate).";
++export const AE_AWAY_NEVER = "Never: force push, delete work, answer a design question for you.";
++
++export interface AeMasterModeState {
++  mode: AeMasterMode;
++  /** Epoch seconds, only in Away. */
++  awayUntil: number | null;
++  merges: number;
++  mergeCap: number;
++  /** False where the browser sign-in check is not installed: the server refuses Away. */
++  awayAvailable: boolean;
++  wakesToday: number;
++}
++
++const count = (v: unknown): number =>
++  typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
++
++/** The server's answer, or null when it is not one. */
++export function aeMasterModeOf(raw: unknown): AeMasterModeState | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const body = raw as Record<string, unknown>;
++  const mode = body.mode;
++  if (typeof mode !== "string" || !(AE_MASTER_MODES as readonly string[]).includes(mode)) {
++    return null;
++  }
++  const until = body.away_until;
++  const awayUntil = typeof until === "number" && Number.isFinite(until) ? until : null;
++  if (mode === "away" && awayUntil === null) return null;
++  return {
++    mode: mode as AeMasterMode,
++    awayUntil: mode === "away" ? awayUntil : null,
++    merges: count(body.merges),
++    mergeCap: count(body.merge_cap),
++    awayAvailable: body.away_available === true,
++    wakesToday: count(body.wakes_today),
++  };
++}
++
++async function errorText(res: Response, fallback: string): Promise<string> {
++  const body = (await res.json().catch(() => null)) as {
++    error?: { message?: unknown };
++    detail?: unknown;
++  } | null;
++  const message = body?.error?.message;
++  return typeof message === "string" && message ? message : `${fallback} (${res.status}).`;
++}
++
++/** `GET /v1/ae/master-chat/mode`. An older server (404) has no modes: null. */
++export async function fetchAeMasterMode(): Promise<AeMasterModeState | null> {
++  const res = await authenticatedFetch("/v1/ae/master-chat/mode", { method: "GET" });
++  if (res.status === 404) return null;
++  if (!res.ok) throw new Error(await errorText(res, "Reading the mode failed"));
++  const state = aeMasterModeOf(await res.json());
++  if (!state) throw new Error("The server's mode answer was not understood.");
++  return state;
++}
++
++/** `POST /v1/ae/master-chat/mode`. Throws the server's sentence on a refusal. */
++export async function setAeMasterMode(
++  mode: AeMasterMode,
++  awayUntil: number | null,
++): Promise<AeMasterModeState> {
++  const res = await authenticatedFetch("/v1/ae/master-chat/mode", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(mode === "away" ? { mode, away_until: awayUntil } : { mode }),
++  });
++  if (!res.ok) throw new Error(await errorText(res, "Changing the mode failed"));
++  const state = aeMasterModeOf(await res.json());
++  if (!state) throw new Error("The server's mode answer was not understood.");
++  return state;
++}
++
++/** The mode, read only while `on` (the open chat is the master chat). */
++export function useAeMasterMode(on: boolean) {
++  return useQuery({
++    queryKey: AE_MASTER_MODE_QUERY_KEY,
++    queryFn: fetchAeMasterMode,
++    enabled: on,
++    refetchInterval: on ? 60_000 : false,
++    refetchOnWindowFocus: true,
++    staleTime: 5_000,
++    retry: false,
++  });
++}
++
++export function useSetAeMasterMode() {
++  const client = useQueryClient();
++  return useMutation({
++    mutationFn: ({ mode, awayUntil }: { mode: AeMasterMode; awayUntil: number | null }) =>
++      setAeMasterMode(mode, awayUntil),
++    onSuccess: (state) => client.setQueryData(AE_MASTER_MODE_QUERY_KEY, state),
++  });
++}
++
++/**
++ * The next time the clock reads `hhmm` (local), as epoch seconds: today when still ahead,
++ * else tomorrow. Null for a malformed value.
++ */
++export function aeAwayEndFrom(hhmm: string, now: Date): number | null {
++  const m = /^(\d{2}):(\d{2})$/.exec(hhmm);
++  if (!m) return null;
++  const [h, min] = [Number(m[1]), Number(m[2])];
++  if (h > 23 || min > 59) return null;
++  const end = new Date(now);
++  end.setHours(h, min, 0, 0);
++  if (end.getTime() <= now.getTime()) end.setDate(end.getDate() + 1);
++  return Math.floor(end.getTime() / 1000);
++}
++
++/** "08:00" for an epoch-seconds end time, in the viewer's own clock. */
++export function aeAwayClock(epochSeconds: number): string {
++  return new Date(epochSeconds * 1000).toLocaleTimeString(undefined, {
++    hour: "2-digit",
++    minute: "2-digit",
++  });
++}
++
++/**
++ * The rail sections a chat shows: the master chat shows only its slim panel; every other chat
++ * keeps today's sections and never the master panel.
++ */
++export function aeRailSectionsFor(
++  order: readonly AeRailSectionId[],
++  isMaster: boolean,
++): AeRailSectionId[] {
++  return isMaster ? order.filter((id) => id === "master") : order.filter((id) => id !== "master");
++}
+diff --git a/web/src/lib/aeServerNote.test.ts b/web/src/lib/aeServerNote.test.ts
+index 7670247972dae8bede717b8ff64c97c7635eecd2..54fe50dbb757044a4487f22a071493e25852fd73 100644
+--- a/web/src/lib/aeServerNote.test.ts
++++ b/web/src/lib/aeServerNote.test.ts
+@@ -112,6 +112,27 @@ describe("fetchAeServerNotes", () => {
+     expect(fetchMock).toHaveBeenCalledWith("/v1/ae/master-chat/notes", { method: "GET" });
+   });
+ 
++  it("keeps a checked away card next to the notes", async () => {
++    const away = {
++      v: 1,
++      kind: "away",
++      at: "08:00",
++      total: 1,
++      rows: [{ action: "merge", target: "https://github.com/o/r/pull/1", result: "merged" }],
++      more: 0,
++    };
++    answer(200, {
++      session_id: "m",
++      notes: [
++        { item: "msg_away", card: away },
++        { item: "msg_bad_away", card: { ...away, total: 9 } },
++      ],
++    });
++    const got = await fetchAeServerNotes();
++    expect([...got.notes.keys()]).toEqual(["msg_away"]);
++    expect(got.notes.get("msg_away")).toMatchObject({ kind: "away", total: 1 });
++  });
++
+   it("reads a 404 as no notes and throws on any other failure", async () => {
+     answer(404, {});
+     expect((await fetchAeServerNotes()).notes.size).toBe(0);
+diff --git a/web/src/lib/aeServerNote.ts b/web/src/lib/aeServerNote.ts
+index b5fee4c02d2b2c8ecea0a6fc80fba2308549e335..e328c13cf14808bcbb6ede1abd64b77d4b5c0a35 100644
+--- a/web/src/lib/aeServerNote.ts
++++ b/web/src/lib/aeServerNote.ts
+@@ -10,6 +10,7 @@
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useEffect } from "react";
+ import { authenticatedFetch } from "@/lib/identity";
++import { type AeAwayNoteData, aeAwayNoteOf } from "@/lib/aeAwayNote";
+ 
+ /** How a server note's text starts. A hint to ask the server, never proof of anything. */
+ export const AE_SERVER_NOTE_HINT = "**Server note · ";
+@@ -83,7 +84,7 @@ export type AeServerNoteData = AeFamilyNoteData | AeWatchNoteData;
+ 
+ export interface AeServerNotes {
+   sessionId: string | null;
+-  notes: ReadonlyMap<string, AeServerNoteData>;
++  notes: ReadonlyMap<string, AeServerNoteData | AeAwayNoteData>;
+ }
+ 
+ type Obj = Record<string, unknown>;
+@@ -187,10 +188,10 @@ export async function fetchAeServerNotes(): Promise<AeServerNotes> {
+   if (res.status === 404) return NO_NOTES;
+   if (!res.ok) throw new Error(`Reading the server notes failed (${res.status}).`);
+   const body = (await res.json()) as { session_id?: unknown; notes?: unknown } | null;
+-  const notes = new Map<string, AeServerNoteData>();
++  const notes = new Map<string, AeServerNoteData | AeAwayNoteData>();
+   for (const entry of Array.isArray(body?.notes) ? body.notes : []) {
+     const listed = exact(entry, ["item", "card"]);
+-    const card = listed ? aeServerNoteOf(listed.card) : null;
++    const card = listed ? (aeServerNoteOf(listed.card) ?? aeAwayNoteOf(listed.card)) : null;
+     if (card && typeof listed?.item === "string") notes.set(listed.item, card);
+   }
+   const sessionId = typeof body?.session_id === "string" ? body.session_id : null;
+@@ -208,7 +209,10 @@ const NOTES_QUERY = {
+  * that lacks the item may be older than the note, so it is asked again at once, then after each
+  * of `AE_SERVER_NOTE_RETRY_MS`; after that the message stays text. Needs a query client.
+  */
+-export function useAeServerNote(sessionId: string, itemId: string): AeServerNoteData | null {
++export function useAeServerNote(
++  sessionId: string,
++  itemId: string,
++): AeServerNoteData | AeAwayNoteData | null {
+   const client = useQueryClient();
+   const { data } = useQuery({ ...NOTES_QUERY, staleTime: Infinity });
+   const note = data?.sessionId === sessionId ? (data.notes.get(itemId) ?? null) : null;
+diff --git a/web/src/lib/aeSessionRail.ts b/web/src/lib/aeSessionRail.ts
+index a759416eb090c7592ca16f76f418d7c2d6d6d5f4..4c6f8f292f0831fb1571f0b50a114eda8ba30dc8 100644
+--- a/web/src/lib/aeSessionRail.ts
++++ b/web/src/lib/aeSessionRail.ts
+@@ -19,6 +19,7 @@ export const AE_RAIL_SECTIONS = [
+   "sent",
+   "outputs",
+   "changes",
++  "master",
+ ] as const;
+ 
+ export type AeRailSectionId = (typeof AE_RAIL_SECTIONS)[number];
+@@ -34,6 +35,7 @@ export const AE_RAIL_TITLES: Record<AeRailSectionId, string> = {
+   sent: "Sent files",
+   outputs: "Outputs",
+   changes: "Changes",
++  master: "Master chat",
+ };
+ 
+ /** Sections folded until the person unfolds them on this device. */
+diff --git a/web/src/shell/AeSessionRail.test.tsx b/web/src/shell/AeSessionRail.test.tsx
+index 641567b60a31f9f94075981e80a18bcf3943f114..888b49b6d5206f4c70f35725c713b789d86c6095 100644
+--- a/web/src/shell/AeSessionRail.test.tsx
++++ b/web/src/shell/AeSessionRail.test.tsx
+@@ -15,7 +15,15 @@ import {
+   workspaceTabOpener,
+ } from "./AeSessionRail";
+ 
+-const { isMobileMock } = vi.hoisted(() => ({ isMobileMock: vi.fn(() => false) }));
++const { isMobileMock, masterIdMock } = vi.hoisted(() => ({
++  isMobileMock: vi.fn(() => false),
++  masterIdMock: vi.fn((): string | null => null),
++}));
++
++vi.mock("@/lib/aeMasterCard", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("@/lib/aeMasterCard")>()),
++  useAeMasterChatIdIfCached: () => masterIdMock(),
++}));
+ 
+ vi.mock("@/hooks/useIsMobileViewport", () => ({
+   useIsMobileViewport: () => isMobileMock(),
+@@ -111,9 +119,22 @@ describe("AeSessionRail", () => {
+     render(<AeSessionRail sessionId="s-1" />);
+     expect(sectionOrder().slice(0, 3)).toEqual(["usage", "triage", "environment"]);
+     expect(screen.getByText("usage body for s-1")).toBeInTheDocument();
++    // Every section but the master chat's own panel.
+     expect(screen.getAllByRole("button", { name: /^Drag to reorder/ })).toHaveLength(
+-      AE_RAIL_SECTIONS.length,
++      AE_RAIL_SECTIONS.length - 1,
+     );
++    expect(sectionOrder()).not.toContain("master");
++  });
++
++  it("shows only the slim panel beside the master chat", () => {
++    masterIdMock.mockReturnValue("s-1");
++    try {
++      render(<AeSessionRail sessionId="s-1" />);
++      expect(sectionOrder()).toEqual(["master"]);
++      expect(screen.getByText("master body for s-1")).toBeInTheDocument();
++    } finally {
++      masterIdMock.mockReturnValue(null);
++    }
+   });
+ 
+   it("renders nothing while closed or while the right panel is maximized", () => {
+diff --git a/web/src/shell/AeSessionRail.tsx b/web/src/shell/AeSessionRail.tsx
+index d826b3b29e8fb739c67e7ac54a26c900d7b23420..0fae8b3c883f80e381f298e9aa9fcefa40801890 100644
+--- a/web/src/shell/AeSessionRail.tsx
++++ b/web/src/shell/AeSessionRail.tsx
+@@ -54,6 +54,8 @@ import {
+   aeRailReservedWidth,
+   useAeSessionRailStore,
+ } from "@/lib/aeSessionRail";
++import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
++import { aeRailSectionsFor } from "@/lib/aeMasterMode";
+ import { cn } from "@/lib/utils";
+ 
+ export { aeRailFloats, aeRailReservedWidth };
+@@ -412,7 +414,8 @@ export function AeSessionRailList({
+   sessionId: string;
+   className?: string;
+ }) {
+-  const order = useAeSessionRailStore((s) => s.order);
++  const fullOrder = useAeSessionRailStore((s) => s.order);
++  const order = aeRailSectionsFor(fullOrder, useAeMasterChatIdIfCached() === sessionId);
+   const moveTo = useAeSessionRailStore((s) => s.moveTo);
+   const focus = useAeSessionRailStore((s) => s.focus);
+   const listRef = useRef<HTMLDivElement>(null);
+@@ -445,7 +448,7 @@ export function AeSessionRailList({
+ 
+   const onDragEnd = ({ active, over }: DragEndEvent) => {
+     if (!over || active.id === over.id) return;
+-    const index = order.indexOf(over.id as AeRailSectionId);
++    const index = fullOrder.indexOf(over.id as AeRailSectionId);
+     if (index >= 0) moveTo(active.id as AeRailSectionId, index);
+   };
+ 

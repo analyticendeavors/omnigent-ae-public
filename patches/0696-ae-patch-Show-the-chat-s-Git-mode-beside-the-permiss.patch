@@ -1,0 +1,1234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:19:42 -0800
+Subject: [PATCH] [ae-patch] Show the chat's Git mode beside the permission
+ mode as one split chip, put the Git mode line in the lead's notice, and give
+ look cards an Approve beside the pull request the server bound
+
+---
+ omnigent/harnesses/claude_native/hook.py      |  20 +-
+ omnigent/inner/ae_roles.py                    |  26 +-
+ .../test_framework_context_gate.py            |  11 +
+ tests/inner/conftest.py                       |   8 +
+ tests/inner/test_ae_roles.py                  |  27 +++
+ .../aeProgress/AeLookApprove.test.tsx         |  88 +++++++
+ .../components/aeProgress/AeLookApprove.tsx   |  75 ++++++
+ .../components/aeProgress/AeQuestionCards.tsx |   6 +
+ .../composer/AeGitModeChip.test.tsx           | 178 ++++++++++++++
+ web/src/components/composer/AeGitModeChip.tsx | 225 ++++++++++++++++++
+ .../components/composer/ComposerControls.tsx  |  13 +-
+ web/src/lib/aeGitMode.ts                      | 154 ++++++++++++
+ web/src/lib/aeLookApprove.ts                  |  53 +++++
+ web/src/lib/aeWaitingCards.ts                 |   2 +
+ web/src/pages/ChatPage.composer.test.tsx      |   8 +
+ web/src/pages/ChatPage.mention.test.tsx       |   8 +
+ web/src/pages/ChatPage.statusLine.test.tsx    |   8 +
+ web/src/pages/ChatPage.tsx                    |  35 ++-
+ 18 files changed, 923 insertions(+), 22 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeLookApprove.test.tsx
+ create mode 100644 web/src/components/aeProgress/AeLookApprove.tsx
+ create mode 100644 web/src/components/composer/AeGitModeChip.test.tsx
+ create mode 100644 web/src/components/composer/AeGitModeChip.tsx
+ create mode 100644 web/src/lib/aeGitMode.ts
+ create mode 100644 web/src/lib/aeLookApprove.ts
+
+diff --git a/omnigent/harnesses/claude_native/hook.py b/omnigent/harnesses/claude_native/hook.py
+index 7a6e888e51acc4256d4e36889f93f2555ce1f983..1c1b4675e9bf6a020a951e93ffdefd47364ac048 100644
+--- a/omnigent/harnesses/claude_native/hook.py
++++ b/omnigent/harnesses/claude_native/hook.py
+@@ -1136,6 +1136,9 @@ _LEAD_LINE = re.compile(r"^- Lead: .*$\n?", re.MULTILINE)
+ _PROGRESS_LINE = re.compile(
+     r"^- (Progress: \d+ new messages? (?:is|are) not placed in the record; .*)$\n?", re.MULTILINE
+ )
++_GIT_MODE_LINE = re.compile(
++    r"^- (Git mode: (?:Ask me to merge|Merge when ready|Through to main)\.)$\n?", re.MULTILINE
++)
+ _INTERRUPT_MARK = b"[Request interrupted by user"
+ NOTICE_WITHDRAWN = "Omnigent notice withdrawn: auto collaboration is off for this chat."
+ # A full send older than this no longer counts as "this turn" (Stop never fired).
+@@ -1161,9 +1164,9 @@ def _split_notice(text: str) -> tuple[str, str]:
+ 
+ 
+ def _notice_hash(notice: str) -> str:
+-    """Hash of *notice* without its per-turn lines: ``- Lead:`` (routing changes that one)
+-    and ``- Progress:`` (the count of unplaced messages)."""
+-    stable = _PROGRESS_LINE.sub("", _LEAD_LINE.sub("", notice))
++    """Hash of *notice* without its per-turn lines: ``- Lead:`` (routing changes that one),
++    ``- Progress:`` (the count of unplaced messages) and ``- Git mode:`` (the owner's setting)."""
++    stable = _GIT_MODE_LINE.sub("", _PROGRESS_LINE.sub("", _LEAD_LINE.sub("", notice)))
+     return hashlib.sha256(stable.encode("utf-8")).hexdigest()
+ 
+ 
+@@ -1185,7 +1188,12 @@ def _notice_marker(notice: str, digest: str) -> str:
+     lead_part = f"; Lead: {lead.group(1)}." if lead else "."
+     progress = _PROGRESS_LINE.search(notice)
+     progress_part = f" {progress.group(1)}" if progress else ""
+-    return f"Omnigent notice v{digest[:8]} still in force{preset_part}{lead_part}{progress_part}"
++    git_mode = _GIT_MODE_LINE.search(notice)
++    git_part = f" {git_mode.group(1)}" if git_mode else ""
++    return (
++        f"Omnigent notice v{digest[:8]} still in force{preset_part}{lead_part}{git_part}"
++        f"{progress_part}"
++    )
+ 
+ 
+ def _read_framework_state(bridge_dir: Path) -> dict[str, object]:
+@@ -1307,9 +1315,9 @@ def _gate_notice(
+     refresh = since + 1 >= FRAMEWORK_REFRESH_EVERY and not in_turn
+     if changed or rewound or refresh or not locked:
+         with contextlib.suppress(OSError):
+-            # A resend must not repeat an old count; the next prompt carries the new one.
++            # A resend must not repeat an old count or mode; the next prompt carries the new one.
+             (bridge_dir / CLAUDE_FRAMEWORK_LAST_FILE).write_text(
+-                _PROGRESS_LINE.sub("", notice), encoding="utf-8"
++                _GIT_MODE_LINE.sub("", _PROGRESS_LINE.sub("", notice)), encoding="utf-8"
+             )
+         _write_framework_state(
+             bridge_dir,
+diff --git a/omnigent/inner/ae_roles.py b/omnigent/inner/ae_roles.py
+index 53cca8797b8bd949a6f252a9fb905c1e47d07d44..8d94e9fe85134f90135d7598db0bf124051ab4f4 100644
+--- a/omnigent/inner/ae_roles.py
++++ b/omnigent/inner/ae_roles.py
+@@ -348,6 +348,9 @@ def with_roles(
+     unplaced = _progress_unplaced(store, conv.id)
+     if unplaced > 0:
+         roles["progress_unplaced"] = unplaced
++    git_mode = _git_mode_line(store, conv.id)
++    if git_mode:
++        roles["git_mode"] = git_mode
+     return {**effective_mode(notice, roles), "ae_roles": roles}
+ 
+ 
+@@ -587,6 +590,24 @@ def _progress_unplaced(store: ConversationStore, session_id: str) -> int:
+         return 0
+ 
+ 
++def _git_mode_line(store: ConversationStore, session_id: str) -> str | None:
++    """``Git mode: <words>`` for the lead's notice, or ``None`` without the omnigent-ae store."""
++    try:
++        from ae_omni_policies import git_mode
++
++        line = git_mode.notice_line(session_id, store)
++    except Exception:  # noqa: BLE001 (a missing or broken store must never block a turn)
++        return None
++    return line if isinstance(line, str) and line.startswith("Git mode: ") else None
++
++
++def _git_mode_text(line: object) -> str | None:
++    """The per-turn ``- Git mode:`` line; the hook leaves it out of the notice hash."""
++    if not isinstance(line, str) or not line.startswith("Git mode: "):
++        return None
++    return f"- {line[:60]}."
++
++
+ def _progress_line(count: object) -> str | None:
+     """The per-turn reminder line; the hook leaves it out of the notice hash."""
+     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+@@ -643,7 +664,8 @@ def _tools(roles: dict[str, Any]) -> str:
+ def render_roles(roles: object) -> str | None:
+     """The lead's roles block for ``ae_roles`` metadata, or ``None``.
+ 
+-    At most 12 lines, counting the ``- Progress:`` line shown while messages are unplaced.
++    At most 13 lines, counting the ``- Git mode:`` line and the ``- Progress:`` line shown
++    while messages are unplaced.
+     """
+     if not isinstance(roles, dict):
+         return None
+@@ -651,6 +673,8 @@ def render_roles(roles: object) -> str | None:
+     tools = _tools(roles)
+     # Never the block's last line: stripping it must leave the hashed text unchanged.
+     progress = _progress_line(roles.get("progress_unplaced"))
++    git_mode = _git_mode_text(roles.get("git_mode"))
++    progress = "\n".join(line for line in (progress, git_mode) if line) or None
+     if roles.get("lead_picks") is True:
+         presets = [p for p in roles.get("presets") or [] if isinstance(p, dict)]
+         if not presets:
+diff --git a/tests/harnesses/claude_native/test_framework_context_gate.py b/tests/harnesses/claude_native/test_framework_context_gate.py
+index 79976a09270ca42950915bf93ebd099ad90c7b5b..ecf1df99f1a0faf1f99e4574cdd4e5f764620a20 100644
+--- a/tests/harnesses/claude_native/test_framework_context_gate.py
++++ b/tests/harnesses/claude_native/test_framework_context_gate.py
+@@ -431,6 +431,17 @@ def test_a_changing_progress_count_never_resends_the_notice(monkeypatch, capsys,
+     assert _is_marker(_prompt(monkeypatch, capsys, tmp_path / "True", changed)) is False
+ 
+ 
++def test_a_git_mode_change_rides_the_marker_without_a_resend(
++    monkeypatch, capsys, tmp_path
++) -> None:
++    head, tail = BODY + "\n", "- Last line."
++    ask, ready = "- Git mode: Ask me to merge.\n", "- Git mode: Merge when ready.\n"
++    assert _prompt(monkeypatch, capsys, tmp_path, head + ask + tail) == head + ask + tail
++    marker = _prompt(monkeypatch, capsys, tmp_path, head + ready + tail)
++    assert _is_marker(marker) and "Git mode: Merge when ready." in marker, marker
++    assert _start(monkeypatch, capsys, tmp_path, "compact") == head + tail
++
++
+ @pytest.mark.parametrize("source", ["compact", "resume"])
+ def test_a_resend_drops_the_old_progress_count(monkeypatch, capsys, tmp_path, source) -> None:
+     line = (
+diff --git a/tests/inner/conftest.py b/tests/inner/conftest.py
+index b90694b3a6e9697bcce7392a0f490a0b15818b2d..6148f42292292d4596af2a61ba2b68f2a661a831 100644
+--- a/tests/inner/conftest.py
++++ b/tests/inner/conftest.py
+@@ -43,6 +43,14 @@ def short_tmp_parent() -> Iterator[pathlib.Path]:
+         shutil.rmtree(parent, ignore_errors=True)
+ 
+ 
++@pytest.fixture(autouse=True)
++def _no_ae_git_mode_line(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Keep the lead notice off the omnigent-ae Git mode store; its own tests set the line."""
++    from omnigent.inner import ae_roles
++
++    monkeypatch.setattr(ae_roles, "_git_mode_line", lambda store, session_id: None)
++
++
+ @pytest.fixture(autouse=True)
+ def _stub_executor_catalog_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+     """Keep executor unit tests deterministic without catalog auth or network access."""
+diff --git a/tests/inner/test_ae_roles.py b/tests/inner/test_ae_roles.py
+index 014bae64532dcad60157d95b1bbeb3cb2af058b1..f806f27100a3ba378d9900af2daeee8943d7c574 100644
+--- a/tests/inner/test_ae_roles.py
++++ b/tests/inner/test_ae_roles.py
+@@ -1306,6 +1306,33 @@ def test_unplaced_messages_add_one_progress_line_for_a_lead_only(
+     assert expected not in block(1, labels={"ae.orch": "conv_lead"})
+ 
+ 
++def test_the_git_mode_line_follows_the_lead_line_for_a_lead_only(
++    prefs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(
++        ae_roles, "_git_mode_line", lambda store, sid: "Git mode: Merge when ready"
++    )
++
++    def block(labels: dict[str, str] | None = None) -> list[str]:
++        notice = team_notice(conversation(labels), owner_store())
++        return (render_team_notice(notice) or "").splitlines()
++
++    lines = block()
++    assert lines[lines.index("- Git mode: Merge when ready.") - 1].startswith("- Lead:")
++    picks = block(team_label(roles={"preset": "lead-picks"}))
++    assert "- Git mode: Merge when ready." in picks
++    assert picks[-1] != "- Git mode: Merge when ready."
++    assert not [ln for ln in block({"ae.orch": "conv_lead"}) if "Git mode" in ln]
++
++
++def test_a_missing_or_odd_git_mode_store_adds_no_line(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.undo()
++    monkeypatch.setitem(sys.modules, "ae_omni_policies", None)
++    assert ae_roles._git_mode_line(owner_store(), "conv") is None
++    assert ae_roles._git_mode_text("Away") is None
++    assert ae_roles._git_mode_text("Git mode: Ask me to merge") == "- Git mode: Ask me to merge."
++
++
+ def test_a_broken_progress_module_never_blocks_the_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setitem(sys.modules, "ae_omni_policies", None)
+     assert ae_roles._progress_unplaced(owner_store(), "conv") == 0
+diff --git a/web/src/components/aeProgress/AeLookApprove.test.tsx b/web/src/components/aeProgress/AeLookApprove.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2d0274e88506b878aaddccfac02facec552c5e9
+--- /dev/null
++++ b/web/src/components/aeProgress/AeLookApprove.test.tsx
+@@ -0,0 +1,88 @@
++// Tests for a look card's Approve: it shows the pull request the server bound to the card (repo,
++// number, title, short head SHA), posts with the browser's cookie and no body fields, and shows
++// the server's refusal sentence.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++import { AeLookApprove } from "./AeLookApprove";
++import { aeLookBinding } from "@/lib/aeLookApprove";
++
++const SHA = "0123456789abcdef0123456789abcdef01234567";
++const BOUND = { repo: "acme/widgets", number: 42, sha: SHA, title: "Fix the widget menu" };
++
++function json(status: number, body: unknown): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++function renderApprove() {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const binding = aeLookBinding(BOUND);
++  if (!binding) throw new Error("binding");
++  return render(
++    <QueryClientProvider client={client}>
++      <AeLookApprove cardId="card1" binding={binding} />
++    </QueryClientProvider>,
++  );
++}
++
++describe("aeLookBinding", () => {
++  it("reads the server's binding and refuses anything malformed", () => {
++    expect(aeLookBinding(BOUND)).toEqual(BOUND);
++    expect(aeLookBinding({ ...BOUND, title: "" })?.title).toBeNull();
++    expect(aeLookBinding(null)).toBeNull();
++    expect(aeLookBinding({ ...BOUND, repo: "no-slash" })).toBeNull();
++    expect(aeLookBinding({ ...BOUND, number: 0 })).toBeNull();
++    expect(aeLookBinding({ ...BOUND, sha: "not a sha" })).toBeNull();
++  });
++});
++
++describe("AeLookApprove", () => {
++  beforeEach(() => {
++    mocks.fetch.mockReset();
++    mocks.fetch.mockResolvedValue(json(200, {}));
++  });
++  afterEach(cleanup);
++
++  it("shows the bound pull request beside the button", () => {
++    renderApprove();
++    const pr = screen.getByTestId("ae-q-look-pr");
++    expect(pr.textContent).toBe("acme/widgets#42Fix the widget menu0123456");
++    expect(pr.getAttribute("href")).toBe("https://github.com/acme/widgets/pull/42");
++  });
++
++  it("approves with a cookie POST and an empty body", async () => {
++    renderApprove();
++    fireEvent.click(screen.getByTestId("ae-q-look-approve"));
++    await waitFor(() =>
++      expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approved"),
++    );
++    const [url, init] = mocks.fetch.mock.calls[0] as [string, RequestInit];
++    expect(url).toBe("/v1/ae/cards/card1/approve-look");
++    expect(init.method).toBe("POST");
++    expect(init.body).toBe("{}");
++    expect(init.credentials).toBe("same-origin");
++    expect(new Headers(init.headers).has("Authorization")).toBe(false);
++  });
++
++  it("shows the server's refusal sentence", async () => {
++    mocks.fetch.mockResolvedValue(
++      json(409, {
++        error: { message: "The head moved since the card was filed; nothing was approved." },
++      }),
++    );
++    renderApprove();
++    fireEvent.click(screen.getByTestId("ae-q-look-approve"));
++    expect((await screen.findByTestId("ae-q-look-error")).textContent).toBe(
++      "The head moved since the card was filed; nothing was approved.",
++    );
++    expect(screen.getByTestId("ae-q-look-approve").textContent).toBe("Approve");
++  });
++});
+diff --git a/web/src/components/aeProgress/AeLookApprove.tsx b/web/src/components/aeProgress/AeLookApprove.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6250220505e784777b91a10e886ea56113f5ade
+--- /dev/null
++++ b/web/src/components/aeProgress/AeLookApprove.tsx
+@@ -0,0 +1,75 @@
++import { useState } from "react";
++import { useQueryClient } from "@tanstack/react-query";
++import { GitPullRequestIcon } from "lucide-react";
++import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
++import { aeLookRef, aeLookShortSha, approveAeLook, type AeLookBinding } from "@/lib/aeLookApprove";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { cn } from "@/lib/utils";
++
++/**
++ * A look card's Approve beside the pull request it approves, as the server read it from GitHub:
++ * owner/repo#number, title and short head SHA. Approving records the look for that head only.
++ */
++export function AeLookApprove({ cardId, binding }: { cardId: string; binding: AeLookBinding }) {
++  const client = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  const [done, setDone] = useState(false);
++  const [failure, setFailure] = useState<string | null>(null);
++  const approve = () => {
++    if (busy || done) return;
++    setBusy(true);
++    setFailure(null);
++    approveAeLook(cardId)
++      .then(
++        () => {
++          setDone(true);
++          void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++        },
++        (error: unknown) => setFailure(error instanceof Error ? error.message : String(error)),
++      )
++      .finally(() => setBusy(false));
++  };
++  const url = `https://github.com/${binding.repo}/pull/${binding.number}`;
++  return (
++    <div className="mt-1.5 mb-2" data-testid="ae-q-look">
++      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
++        <button
++          type="button"
++          disabled={busy || done}
++          className={cn(AE_BTN, AE_BTN_MAIN)}
++          onClick={approve}
++          aria-label={`Approve the look of ${aeLookRef(binding)} at ${aeLookShortSha(binding)}`}
++          data-testid="ae-q-look-approve"
++        >
++          {done ? "Approved" : "Approve"}
++        </button>
++        <a
++          href={url}
++          target="_blank"
++          rel="noreferrer"
++          className="flex min-w-0 flex-1 basis-56 items-center gap-1.5 text-[12.5px] text-muted-foreground hover:text-foreground"
++          title={binding.title ?? undefined}
++          data-testid="ae-q-look-pr"
++        >
++          <GitPullRequestIcon className="size-3.5 shrink-0" aria-hidden />
++          <span className="min-w-0 truncate font-semibold text-foreground">
++            {aeLookRef(binding)}
++          </span>
++          {binding.title && <span className="min-w-0 truncate">{binding.title}</span>}
++          <code className="shrink-0 rounded bg-muted px-1 font-mono text-[11.5px]">
++            {aeLookShortSha(binding)}
++          </code>
++        </a>
++      </div>
++      {failure && (
++        <p
++          role="alert"
++          className="mt-1 text-[12.5px] text-red-600 dark:text-red-400"
++          data-testid="ae-q-look-error"
++        >
++          {failure}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 42208b5cdf7ab147d13c7f24cd765e7804b24a98..531fce74518d01d487796edd2ab92a3855e51855 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -56,6 +56,8 @@ import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
+ import { cn } from "@/lib/utils";
+ import { AeAwaitingMarker } from "@/components/AeAwaitingMarker";
+ import { AePausedBand } from "@/components/aeProgress/AePausedBand";
++import { AeLookApprove } from "@/components/aeProgress/AeLookApprove";
++import { aeLookBinding } from "@/lib/aeLookApprove";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
+ import { AE_AWAITING_TITLE } from "@/lib/aeAwaiting";
+ 
+@@ -327,6 +329,7 @@ export function QuestionCard({
+   const answerRow = useRef<HTMLDivElement>(null);
+   const pinFits = useAePinRoom(answerRow);
+   const [moreOpen, setMoreOpen] = useState(false);
++  const lookBinding = item.kind === "look" ? aeLookBinding(item.merge_pr) : null;
+   // The full-size viewer: a choice's picture (with Pick) or one of the plain pictures.
+   const [viewer, setViewer] = useState<{ index: number; pick: boolean } | null>(null);
+   useEffect(() => {
+@@ -557,6 +560,9 @@ export function QuestionCard({
+           </button>
+         </div>
+       )}
++      {item.kind === "look" && lookBinding && !gone && (
++        <AeLookApprove cardId={item.id} binding={lookBinding} />
++      )}
+       {prompt && (
+         <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+           <AePromptBlock prompt={prompt} testId="ae-q-prompt" />
+diff --git a/web/src/components/composer/AeGitModeChip.test.tsx b/web/src/components/composer/AeGitModeChip.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..61c697c6e47a3968a9a6d9cd1999293f7626c115
+--- /dev/null
++++ b/web/src/components/composer/AeGitModeChip.test.tsx
+@@ -0,0 +1,178 @@
++// Tests for the composer's split chip: the Git half reads the chat's mode, sets it with the
++// browser's cookie (never a bearer header), shows the server's refusal, and a helper chat shows
++// its lead's mode read only. Without a Git mode the permission chip renders alone.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++import { AeComposerModeSplit } from "./AeGitModeChip";
++import {
++  AE_GIT_MODE_CHILD_NOTE,
++  AE_GIT_MODE_FOOTER,
++  AE_GIT_MODE_HINTS,
++  AE_GIT_MODES,
++} from "@/lib/aeGitMode";
++
++const SESSION = "s".repeat(32);
++const URL = `/v1/ae/sessions/${SESSION}/git-mode`;
++
++function json(status: number, body: unknown): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { "Content-Type": "application/json" },
++  });
++}
++
++let current: Record<string, unknown> = { mode: "ready", default: false, lead_id: null };
++let refuse: { status: number; body: unknown } | null = null;
++
++function route(url: string, init?: RequestInit): Response {
++  if (url !== URL) return json(404, {});
++  if (init?.method === "PUT") {
++    if (refuse) return json(refuse.status, refuse.body);
++    const sent = JSON.parse(String(init.body)) as { mode: string };
++    current = { ...current, mode: sent.mode };
++    return json(200, current);
++  }
++  return json(200, current);
++}
++
++function renderSplit(permission = true) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={client}>
++      <AeComposerModeSplit
++        sessionId={SESSION}
++        permissionWords="Bypass permissions"
++        renderPermission={(inSplit) =>
++          permission ? (
++            <button type="button" data-testid="perm" data-in-split={String(inSplit)}>
++              {inSplit ? "Bypass" : "Bypass permissions"}
++            </button>
++          ) : null
++        }
++      />
++    </QueryClientProvider>,
++  );
++}
++
++async function openMenu() {
++  const chip = await screen.findByTestId("composer-git-mode-chip");
++  fireEvent.pointerDown(chip, { button: 0, ctrlKey: false, pointerType: "mouse" });
++  return screen.findByTestId("composer-git-mode-menu");
++}
++
++function puts(): RequestInit[] {
++  return mocks.fetch.mock.calls
++    .map(([, init]) => init as RequestInit | undefined)
++    .filter((init): init is RequestInit => init?.method === "PUT");
++}
++
++describe("AeComposerModeSplit", () => {
++  beforeEach(() => {
++    current = { mode: "ready", default: false, lead_id: null };
++    refuse = null;
++    mocks.fetch.mockReset();
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
++      Promise.resolve(route(url, init)),
++    );
++  });
++  afterEach(cleanup);
++
++  it("puts the permission word and the Git icon in one pill", async () => {
++    renderSplit();
++    const chip = await screen.findByTestId("composer-git-mode-chip");
++    expect(chip.getAttribute("data-git-mode")).toBe("ready");
++    expect(chip.getAttribute("aria-label")).toBe("Git mode: Merge when ready");
++    const split = screen.getByTestId("composer-mode-split");
++    expect(split.contains(screen.getByTestId("perm"))).toBe(true);
++    expect(screen.getByTestId("perm").getAttribute("data-in-split")).toBe("true");
++  });
++
++  it("lists the three modes in order with a hint under each and the footer", async () => {
++    renderSplit();
++    const menu = await openMenu();
++    const rows = AE_GIT_MODES.map((mode) => screen.getByTestId(`composer-git-mode-option-${mode}`));
++    expect(rows.map((row) => row.textContent)).toEqual([
++      `Ask me to merge${AE_GIT_MODE_HINTS.ask}`,
++      `Merge when ready${AE_GIT_MODE_HINTS.ready}`,
++      `Through to main${AE_GIT_MODE_HINTS.main}`,
++    ]);
++    for (const mode of AE_GIT_MODES) {
++      const hint = AE_GIT_MODE_HINTS[mode];
++      expect(hint.length).toBeGreaterThan(0);
++      expect(hint.length).toBeLessThanOrEqual(140);
++    }
++    expect(AE_GIT_MODE_HINTS.ready).toContain("change screens");
++    expect(menu.textContent).toContain(AE_GIT_MODE_FOOTER);
++    expect(screen.getByTestId("composer-git-mode-option-ready").getAttribute("data-state")).toBe(
++      "checked",
++    );
++  });
++
++  it("sets the mode with a PUT that carries no bearer token", async () => {
++    renderSplit();
++    await openMenu();
++    fireEvent.click(screen.getByTestId("composer-git-mode-option-main"));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    const init = puts()[0];
++    expect(JSON.parse(String(init.body))).toEqual({ mode: "main" });
++    expect(init.credentials).toBe("same-origin");
++    expect(new Headers(init.headers).has("Authorization")).toBe(false);
++    await waitFor(() =>
++      expect(screen.getByTestId("composer-git-mode-chip").getAttribute("data-git-mode")).toBe(
++        "main",
++      ),
++    );
++  });
++
++  it("shows the server's refusal sentence when the write fails", async () => {
++    refuse = {
++      status: 403,
++      body: { error: { message: "Only the chat's owner can set its Git mode; nothing changed." } },
++    };
++    renderSplit();
++    await openMenu();
++    fireEvent.click(screen.getByTestId("composer-git-mode-option-ask"));
++    const alert = await screen.findByTestId("composer-git-mode-error");
++    expect(alert.textContent).toBe("Only the chat's owner can set its Git mode; nothing changed.");
++    expect(screen.getByTestId("composer-git-mode-chip").getAttribute("data-git-mode")).toBe(
++      "ready",
++    );
++  });
++
++  it("shows a helper chat its lead's mode read only, with the note", async () => {
++    current = { mode: "ask", default: false, lead_id: "lead123" };
++    renderSplit();
++    const chip = await screen.findByTestId("composer-git-mode-chip");
++    expect(chip.getAttribute("aria-label")).toBe("Git mode: Ask me to merge (the lead's)");
++    await openMenu();
++    expect(screen.getByTestId("composer-git-mode-child-note").textContent).toBe(
++      AE_GIT_MODE_CHILD_NOTE,
++    );
++    const main = screen.getByTestId("composer-git-mode-option-main");
++    expect(main.getAttribute("data-disabled")).not.toBeNull();
++    fireEvent.click(main);
++    expect(puts()).toHaveLength(0);
++  });
++
++  it("renders the permission chip alone when the server has no Git mode route", async () => {
++    mocks.fetch.mockImplementation(() => Promise.resolve(json(404, {})));
++    renderSplit();
++    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
++    await waitFor(() =>
++      expect(screen.getByTestId("perm").getAttribute("data-in-split")).toBe("false"),
++    );
++    expect(screen.queryByTestId("composer-mode-split")).toBeNull();
++  });
++
++  it("shows the Git half alone when the harness has no permission mode", async () => {
++    renderSplit(false);
++    await screen.findByTestId("composer-git-mode-chip");
++    expect(screen.queryByTestId("perm")).toBeNull();
++  });
++});
+diff --git a/web/src/components/composer/AeGitModeChip.tsx b/web/src/components/composer/AeGitModeChip.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dd92824ecc29cc7f4ee70015a39a06bc4481a7e
+--- /dev/null
++++ b/web/src/components/composer/AeGitModeChip.tsx
+@@ -0,0 +1,225 @@
++import { useState, type ReactNode } from "react";
++import {
++  ChevronDownIcon,
++  CircleHelpIcon,
++  GitMergeIcon,
++  RocketIcon,
++  ShieldAlertIcon,
++  TriangleAlertIcon,
++  type LucideIcon,
++} from "lucide-react";
++import {
++  DropdownMenu,
++  DropdownMenuContent,
++  DropdownMenuRadioGroup,
++  DropdownMenuRadioItem,
++  DropdownMenuTrigger,
++} from "@/components/ui/dropdown-menu";
++import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
++import {
++  AE_GIT_MODE_CHILD_NOTE,
++  AE_GIT_MODE_FOOTER,
++  AE_GIT_MODE_HINTS,
++  AE_GIT_MODE_LABELS,
++  AE_GIT_MODE_TITLE,
++  AE_GIT_MODES,
++  AE_SPLIT_HALF_CLASS,
++  useAeGitMode,
++  useSetAeGitMode,
++  type AeGitMode,
++} from "@/lib/aeGitMode";
++import { cn } from "@/lib/utils";
++
++/** Each mode's icon and its tint, so the closed chip shows the state without words. */
++const MODE_ICON: Record<AeGitMode, { Icon: LucideIcon; tint: string; menuTint: string }> = {
++  ask: { Icon: CircleHelpIcon, tint: "text-muted-foreground", menuTint: "text-muted-foreground" },
++  ready: {
++    Icon: GitMergeIcon,
++    tint: "text-emerald-600 dark:text-emerald-400",
++    // The menu row tints every svg muted; `!` keeps the mode's own colour.
++    menuTint: "text-emerald-600! dark:text-emerald-400!",
++  },
++  main: {
++    Icon: RocketIcon,
++    tint: "text-violet-600 dark:text-violet-400",
++    menuTint: "text-violet-600! dark:text-violet-400!",
++  },
++};
++
++function GitModeHalf({ sessionId }: { sessionId: string }) {
++  const query = useAeGitMode(sessionId);
++  const setMode = useSetAeGitMode(sessionId);
++  const [open, setOpen] = useState(false);
++  const [failure, setFailure] = useState<string | null>(null);
++  const state = query.data ?? null;
++  const readError = query.error instanceof Error ? query.error.message : null;
++  const isChild = state?.leadId != null;
++  const busy = setMode.isPending;
++  const { Icon, tint } = state
++    ? MODE_ICON[state.mode]
++    : { Icon: TriangleAlertIcon, tint: "text-amber-600 dark:text-amber-400" };
++  const words = state ? AE_GIT_MODE_LABELS[state.mode] : "not available";
++
++  const choose = (next: string) => {
++    if (!state || isChild || busy) return;
++    if (next === state.mode) {
++      setOpen(false);
++      return;
++    }
++    setFailure(null);
++    setMode.mutate(next as AeGitMode, {
++      onSuccess: () => setOpen(false),
++      onError: (error) => setFailure(error instanceof Error ? error.message : String(error)),
++    });
++  };
++
++  return (
++    <DropdownMenu
++      open={open}
++      onOpenChange={(next) => {
++        setOpen(next);
++        if (!next) setFailure(null);
++      }}
++    >
++      <DropdownMenuTrigger asChild>
++        <button
++          type="button"
++          className={cn(
++            "flex cursor-pointer items-center gap-0.5 bg-transparent text-foreground transition-colors",
++            AE_SPLIT_HALF_CLASS,
++          )}
++          aria-label={`${AE_GIT_MODE_TITLE}: ${words}${isChild ? " (the lead's)" : ""}`}
++          aria-busy={busy || undefined}
++          data-testid="composer-git-mode-chip"
++          data-git-mode={state?.mode ?? "unknown"}
++        >
++          <Icon className={cn("size-3.5 shrink-0", tint)} aria-hidden />
++          <ChevronDownIcon className="size-4 shrink-0 opacity-60" aria-hidden />
++        </button>
++      </DropdownMenuTrigger>
++      <DropdownMenuContent
++        align="start"
++        className="w-[19rem] max-w-[calc(100vw-2rem)] whitespace-normal"
++        data-testid="composer-git-mode-menu"
++      >
++        <div className="px-2 py-1 text-xs text-muted-foreground">{AE_GIT_MODE_TITLE}</div>
++        {readError && (
++          <p
++            className="px-2 py-1 text-xs text-destructive"
++            role="alert"
++            data-testid="composer-git-mode-read-error"
++          >
++            {readError}
++          </p>
++        )}
++        {state && (
++          <DropdownMenuRadioGroup value={state.mode} onValueChange={choose}>
++            {AE_GIT_MODES.map((mode) => {
++              const item = MODE_ICON[mode];
++              return (
++                <DropdownMenuRadioItem
++                  key={mode}
++                  value={mode}
++                  disabled={isChild || busy}
++                  onSelect={(event) => event.preventDefault()}
++                  className="items-start gap-2 py-1.5 whitespace-normal"
++                  data-testid={`composer-git-mode-option-${mode}`}
++                >
++                  <item.Icon className={cn("mt-0.5 size-3.5", item.menuTint)} aria-hidden />
++                  <span className="min-w-0 flex-1">
++                    <span className="block text-ui">{AE_GIT_MODE_LABELS[mode]}</span>
++                    <span
++                      className="mt-px block text-xs leading-snug text-muted-foreground"
++                      data-testid={`composer-git-mode-hint-${mode}`}
++                    >
++                      {AE_GIT_MODE_HINTS[mode]}
++                    </span>
++                  </span>
++                </DropdownMenuRadioItem>
++              );
++            })}
++          </DropdownMenuRadioGroup>
++        )}
++        {isChild && (
++          <p
++            className="mx-0.5 mt-1 rounded-md bg-muted/60 px-2 py-1.5 text-xs leading-snug text-muted-foreground"
++            data-testid="composer-git-mode-child-note"
++          >
++            {AE_GIT_MODE_CHILD_NOTE}
++          </p>
++        )}
++        {failure && (
++          <p
++            className="px-2 py-1.5 text-xs leading-snug text-destructive"
++            role="alert"
++            data-testid="composer-git-mode-error"
++          >
++            {failure}
++          </p>
++        )}
++        <div
++          className="mx-0.5 mt-1.5 flex gap-1.5 border-t border-border px-1.5 pt-2 pb-0.5 text-xs leading-snug text-muted-foreground"
++          data-testid="composer-git-mode-footer"
++        >
++          <ShieldAlertIcon
++            className="mt-px size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
++            aria-hidden
++          />
++          <span>{AE_GIT_MODE_FOOTER}</span>
++        </div>
++      </DropdownMenuContent>
++    </DropdownMenu>
++  );
++}
++
++/**
++ * The permission chip and the chat's Git mode as one split pill: the permission word and its
++ * menu on the left, the Git mode icon and its menu on the right. Hover shows both in words.
++ * With no Git mode to show (no session, or a server without the route) the permission chip
++ * renders alone, as before.
++ */
++export function AeComposerModeSplit({
++  sessionId,
++  renderPermission,
++  permissionWords,
++}: {
++  sessionId: string | null;
++  /** The permission picker, told whether it sits in the split; null when the harness has none. */
++  renderPermission: (inSplit: boolean) => ReactNode;
++  /** The permission mode in full words, for the tooltip. */
++  permissionWords: string | null;
++}) {
++  const query = useAeGitMode(sessionId);
++  const [tipOpen, setTipOpen] = useState(false);
++  // A menu trigger prevents the pointerdown the tooltip closes on; hide it until the pointer comes back.
++  const [tipHeld, setTipHeld] = useState(false);
++  const showGit = !!sessionId && (query.data != null || query.isError);
++  if (!showGit) return <>{renderPermission(false)}</>;
++  const permission = renderPermission(true);
++  const gitWords = query.data ? AE_GIT_MODE_LABELS[query.data.mode] : "Git mode not available";
++  return (
++    <TooltipProvider>
++      <Tooltip open={tipOpen && !tipHeld} onOpenChange={setTipOpen}>
++        <TooltipTrigger asChild>
++          <span
++            onPointerDownCapture={() => setTipHeld(true)}
++            onPointerEnter={() => setTipHeld(false)}
++            className="inline-flex h-8 min-w-0 shrink-0 items-center rounded-lg bg-foreground/[0.07] px-0.5 md:h-7"
++            data-testid="composer-mode-split"
++          >
++            {permission}
++            {!!permission && (
++              <span className="mx-px h-3.5 w-px shrink-0 bg-foreground/20" aria-hidden />
++            )}
++            <GitModeHalf sessionId={sessionId} />
++          </span>
++        </TooltipTrigger>
++        <TooltipContent side="top" className="text-xs" data-testid="composer-mode-split-tooltip">
++          {permissionWords && <span className="font-semibold">{permissionWords}</span>}
++          {permissionWords && <span aria-hidden>·</span>}
++          <span>{gitWords}</span>
++        </TooltipContent>
++      </Tooltip>
++    </TooltipProvider>
++  );
++}
+diff --git a/web/src/components/composer/ComposerControls.tsx b/web/src/components/composer/ComposerControls.tsx
+index 73eb2737437555c7f27f9149870d3deb024d7934..178744a649fa585f724f9d2ae993ef8747f1f3c6 100644
+--- a/web/src/components/composer/ComposerControls.tsx
++++ b/web/src/components/composer/ComposerControls.tsx
+@@ -145,6 +145,9 @@ export function ComposerPermissionPicker({
+   interactiveWhileLoading = false,
+   onSelect,
+   testIdPrefix = "composer",
++  chipText,
++  chipClassName,
++  hideTitle = false,
+ }: {
+   label: string;
+   value: string;
+@@ -158,6 +161,11 @@ export function ComposerPermissionPicker({
+   interactiveWhileLoading?: boolean;
+   onSelect: (value: string) => void;
+   testIdPrefix?: string;
++  /** The visible word when it differs from `value` (a shorter one); `value` stays the name. */
++  chipText?: string;
++  chipClassName?: string;
++  /** Drop the native title when a wrapping tooltip already says it. */
++  hideTitle?: boolean;
+ }) {
+   return (
+     <DropdownMenu>
+@@ -169,9 +177,10 @@ export function ComposerPermissionPicker({
+           className={cn(
+             "flex h-8 min-w-0 w-auto cursor-pointer items-center justify-center gap-1 rounded-lg bg-transparent px-2 text-foreground transition-colors hover:bg-muted/70 dark:hover:bg-muted/50 disabled:cursor-default disabled:opacity-50 md:h-7",
+             loading && "disabled:opacity-100",
++            chipClassName,
+           )}
+           aria-label={`${label}: ${value}`}
+-          title={`${label}: ${value}`}
++          title={hideTitle ? undefined : `${label}: ${value}`}
+           data-testid={`${testIdPrefix}-permission-chip`}
+           data-permission-concept={permissionModeConcept(harness, selectedValue)}
+         >
+@@ -180,7 +189,7 @@ export function ComposerPermissionPicker({
+             <span
+               className={cn("min-w-0 truncate text-ui font-normal", COMPOSER_COLLAPSED_LABEL_CLASS)}
+             >
+-              {value}
++              {chipText ?? value}
+             </span>
+           )}
+           <ChevronDownIcon className="size-4 shrink-0 opacity-60" />
+diff --git a/web/src/lib/aeGitMode.ts b/web/src/lib/aeGitMode.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..764f281c1b5dfef616223ffe55752933926e58a3
+--- /dev/null
++++ b/web/src/lib/aeGitMode.ts
+@@ -0,0 +1,154 @@
++// A chat's Git mode (omnigent-ae, 2026-12-11): how its pull requests merge. The server keeps it
++// (GET and PUT /v1/ae/sessions/{id}/git-mode); the composer's split chip reads and sets it here.
++// This module is the one home of the mode names, hints and footer: the chip reads them, and no
++// Settings or Admin Center page repeats them.
++
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++
++export const AE_GIT_MODES = ["ask", "ready", "main"] as const;
++export type AeGitMode = (typeof AE_GIT_MODES)[number];
++
++/** The menu's heading and the tooltip's prefix. */
++export const AE_GIT_MODE_TITLE = "Git mode";
++
++/** The words the owner sees; the server's notice line uses the same ones. */
++export const AE_GIT_MODE_LABELS: Record<AeGitMode, string> = {
++  ask: "Ask me to merge",
++  ready: "Merge when ready",
++  main: "Through to main",
++};
++
++/** One line under each mode in the menu (at most 140 characters each). */
++export const AE_GIT_MODE_HINTS: Record<AeGitMode, string> = {
++  ask: "Every merge waits for you. The chat files its pull request for your look and keeps working.",
++  ready:
++    "Merges once green and reviewed. In omnigent-ae most pull requests change screens, so they still wait for your look.",
++  main: "As Merge when ready, then follows the change through to production and checks it live.",
++};
++
++/** The menu's footer: what stops for the owner in every mode. */
++export const AE_GIT_MODE_FOOTER =
++  "Every mode still stops for you on screen changes, security files, flaky checks and bridge merges.";
++
++/** Shown in a helper chat's menu, whose mode is its lead's and cannot be set here. */
++export const AE_GIT_MODE_CHILD_NOTE =
++  "This helper uses its lead's Git mode. Change it on the lead chat.";
++
++export interface AeGitModeState {
++  mode: AeGitMode;
++  /** True when nothing is stored and the server's default applies. */
++  isDefault: boolean;
++  /** The lead's session id when this chat is a family helper (read only); else null. */
++  leadId: string | null;
++}
++
++export const aeGitModeQueryKey = (sessionId: string) => ["ae", "git-mode", sessionId] as const;
++
++/** The server's answer, or null when it is not one. */
++export function aeGitModeOf(raw: unknown): AeGitModeState | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const body = raw as Record<string, unknown>;
++  const mode = body.mode;
++  if (typeof mode !== "string" || !(AE_GIT_MODES as readonly string[]).includes(mode)) return null;
++  const lead = body.lead_id;
++  return {
++    mode: mode as AeGitMode,
++    isDefault: body.default === true,
++    leadId: typeof lead === "string" && lead ? lead : null,
++  };
++}
++
++const FAILED = {
++  read: {
++    network: "Could not reach the server to read the Git mode. Check the connection.",
++    fallback: "Reading the Git mode failed",
++  },
++  change: {
++    network:
++      "Could not reach the server, so the Git mode did not change. Check the connection and try again.",
++    fallback: "Changing the Git mode failed",
++  },
++} as const;
++type Failing = keyof typeof FAILED;
++
++/** The server's refusal sentence (`error.message` or a guard's `detail`), else a fallback. */
++export async function aeGitModeErrorText(res: Response, what: Failing): Promise<string> {
++  const body = (await res.json().catch(() => null)) as {
++    error?: { message?: unknown };
++    detail?: unknown;
++  } | null;
++  const message = body?.error?.message ?? body?.detail;
++  if (typeof message === "string" && message) return message;
++  return `${FAILED[what].fallback} (${res.status}). Reload the page and try again.`;
++}
++
++async function send(sessionId: string, what: Failing, init: RequestInit): Promise<Response> {
++  try {
++    // The browser's own session cookie; the write route refuses any bearer token.
++    return await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/git-mode`, {
++      ...init,
++      credentials: "same-origin",
++    });
++  } catch {
++    throw new Error(FAILED[what].network);
++  }
++}
++
++/** `GET /v1/ae/sessions/{id}/git-mode`. An older server (404 with no route) shows no chip: null. */
++export async function fetchAeGitMode(sessionId: string): Promise<AeGitModeState | null> {
++  const res = await send(sessionId, "read", { method: "GET" });
++  if (res.status === 404) return null;
++  if (!res.ok) throw new Error(await aeGitModeErrorText(res, "read"));
++  return aeGitModeOf(await res.json());
++}
++
++/** `PUT /v1/ae/sessions/{id}/git-mode`. Throws the server's sentence on a refusal. */
++export async function setAeGitMode(sessionId: string, mode: AeGitMode): Promise<AeGitModeState> {
++  const res = await send(sessionId, "change", {
++    method: "PUT",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ mode }),
++  });
++  if (!res.ok) throw new Error(await aeGitModeErrorText(res, "change"));
++  const state = aeGitModeOf(await res.json());
++  if (!state) throw new Error("The server's Git mode answer was not understood.");
++  return state;
++}
++
++export function useAeGitMode(sessionId: string | null) {
++  return useQuery({
++    queryKey: aeGitModeQueryKey(sessionId ?? ""),
++    queryFn: () => fetchAeGitMode(sessionId ?? ""),
++    enabled: !!sessionId,
++    refetchOnWindowFocus: true,
++    staleTime: 30_000,
++    retry: false,
++  });
++}
++
++export function useSetAeGitMode(sessionId: string) {
++  const client = useQueryClient();
++  return useMutation({
++    mutationFn: (mode: AeGitMode) => setAeGitMode(sessionId, mode),
++    onSuccess: (state) => client.setQueryData(aeGitModeQueryKey(sessionId), state),
++  });
++}
++
++/** The permission word on the split chip, which is narrower: "Bypass permissions" reads "Bypass". */
++export function aeSplitPermissionWord(label: string): string {
++  return label === "Bypass permissions" ? "Bypass" : label;
++}
++
++/** A half of the split chip; the permission picker's trigger takes these classes inside it. */
++export const AE_SPLIT_HALF_CLASS =
++  "h-7 rounded-md px-1.5 hover:bg-foreground/10 dark:hover:bg-foreground/10 md:h-6";
++
++/** The permission picker's props when it is the split chip's left half. */
++export function aeSplitPermissionProps(label: string) {
++  return {
++    chipText: aeSplitPermissionWord(label),
++    chipClassName: AE_SPLIT_HALF_CLASS,
++    hideTitle: true,
++  };
++}
+diff --git a/web/src/lib/aeLookApprove.ts b/web/src/lib/aeLookApprove.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..59aff11967e73e11cf2055cd14a811aced3c04b2
+--- /dev/null
++++ b/web/src/lib/aeLookApprove.ts
+@@ -0,0 +1,53 @@
++// A look card's Approve (omnigent-ae, 2026-12-11). The server binds the card to one pull request
++// head when it files it ({repo, number, sha, title}, read from GitHub, never the chat's text);
++// Approve records the owner's look for exactly that head and never merges.
++
++import { authenticatedFetch } from "@/lib/identity";
++import { aeGitModeErrorText } from "@/lib/aeGitMode";
++
++export interface AeLookBinding {
++  repo: string;
++  number: number;
++  sha: string;
++  title: string | null;
++}
++
++/** The card's bound pull request, or null when the card carries none (or a malformed one). */
++export function aeLookBinding(raw: unknown): AeLookBinding | null {
++  if (typeof raw !== "object" || raw === null) return null;
++  const body = raw as Record<string, unknown>;
++  const { repo, number, sha, title } = body;
++  if (typeof repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repo)) return null;
++  if (typeof number !== "number" || !Number.isInteger(number) || number < 1) return null;
++  if (typeof sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(sha)) return null;
++  return { repo, number, sha, title: typeof title === "string" && title.trim() ? title : null };
++}
++
++/** `owner/repo#123`. */
++export const aeLookRef = (b: AeLookBinding) => `${b.repo}#${b.number}`;
++
++/** The head as GitHub shows it short. */
++export const aeLookShortSha = (b: AeLookBinding) => b.sha.slice(0, 7);
++
++/** `POST /v1/ae/cards/{id}/approve-look` with the browser's cookie. Throws the server's sentence. */
++export async function approveAeLook(cardId: string): Promise<void> {
++  let res: Response;
++  try {
++    res = await authenticatedFetch(`/v1/ae/cards/${encodeURIComponent(cardId)}/approve-look`, {
++      method: "POST",
++      credentials: "same-origin",
++      headers: { "Content-Type": "application/json" },
++      body: "{}",
++    });
++  } catch {
++    throw new Error("Could not reach the server, so nothing was approved. Try again.");
++  }
++  if (!res.ok) {
++    const text = await aeGitModeErrorText(res, "change");
++    throw new Error(
++      text.startsWith("Changing the Git mode failed")
++        ? `Approve failed (${res.status}). Reload the page and try again.`
++        : text,
++    );
++  }
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index f0c7ad58c1a0e2eabc6fa240d4058d13231ddd8c..d1c1ece65c45fea8179d121745da326c13501594 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -64,6 +64,8 @@ export interface AeWaitingItem {
+   fix_sent_at?: number | null;
+   /** The ids of the replaced cards this card now carries. */
+   replaces?: string[];
++  /** A look card's bound pull request as the server read it: {repo, number, sha, title}. */
++  merge_pr?: unknown;
+ }
+ 
+ /** A card a newer one replaced, restorable until `undo_until` (epoch seconds). */
+diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
+index 0e0d59fc49ad7dfc225233d7eb408574fae3844e..d414e1f44a0248a81c244fde864ffde018590354 100644
+--- a/web/src/pages/ChatPage.composer.test.tsx
++++ b/web/src/pages/ChatPage.composer.test.tsx
+@@ -157,6 +157,14 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
+ // 2026-10-14: that session mounts AeTeamControl, which needs a query client and
+ // the sidebar's data; stub it like the other provider-backed pieces.
+ vi.mock("@/components/AeTeamControl", () => ({ SessionTeamControl: () => null }));
++// The Git mode half reads the server through React Query; these pages render without a client.
++vi.mock("@/components/composer/AeGitModeChip", () => ({
++  AeComposerModeSplit: ({
++    renderPermission,
++  }: {
++    renderPermission: (inSplit: boolean) => unknown;
++  }) => renderPermission(false),
++}));
+ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
+   ...(await importOriginal<typeof UseHostsModule>()),
+   useHosts: () => ({ data: [] }),
+diff --git a/web/src/pages/ChatPage.mention.test.tsx b/web/src/pages/ChatPage.mention.test.tsx
+index abf862777ba8889a1343a47e0f5546b6dd7a923d..4e9aa448d84c22f5dc8ea0d7ee4f63160343a679 100644
+--- a/web/src/pages/ChatPage.mention.test.tsx
++++ b/web/src/pages/ChatPage.mention.test.tsx
+@@ -80,6 +80,14 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
+ // 2026-10-14: that session mounts AeTeamControl, which needs a query client and
+ // the sidebar's data; stub it like the other provider-backed pieces.
+ vi.mock("@/components/AeTeamControl", () => ({ SessionTeamControl: () => null }));
++// The Git mode half reads the server through React Query; these pages render without a client.
++vi.mock("@/components/composer/AeGitModeChip", () => ({
++  AeComposerModeSplit: ({
++    renderPermission,
++  }: {
++    renderPermission: (inSplit: boolean) => unknown;
++  }) => renderPermission(false),
++}));
+ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
+   ...(await importOriginal<typeof UseHostsModule>()),
+   useHosts: () => ({ data: [] }),
+diff --git a/web/src/pages/ChatPage.statusLine.test.tsx b/web/src/pages/ChatPage.statusLine.test.tsx
+index 771bbc6e5beca5575a98a3c4bc0b50e63223337f..dfb876077af3c4570b32157772ce9adb2801a8f0 100644
+--- a/web/src/pages/ChatPage.statusLine.test.tsx
++++ b/web/src/pages/ChatPage.statusLine.test.tsx
+@@ -93,6 +93,14 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
+ // 2026-10-14: that session mounts AeTeamControl, which needs a query client and
+ // the sidebar's data; stub it like the other provider-backed pieces.
+ vi.mock("@/components/AeTeamControl", () => ({ SessionTeamControl: () => null }));
++// The Git mode half reads the server through React Query; these pages render without a client.
++vi.mock("@/components/composer/AeGitModeChip", () => ({
++  AeComposerModeSplit: ({
++    renderPermission,
++  }: {
++    renderPermission: (inSplit: boolean) => unknown;
++  }) => renderPermission(false),
++}));
+ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
+   ...(await importOriginal<typeof UseHostsModule>()),
+   useHosts: (opts: unknown) => useHostsMock(opts),
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 25f604a52ba48adaf069bec49a7cd18a2f5b0b67..7a2973baaf1a1696fffc7eadd0e8428b7850455b 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -80,6 +80,8 @@ import { SessionTeamControl } from "@/components/AeTeamControl";
+ import { aeNoteStartOn } from "@/hooks/useAeSessionPreset";
+ import { AeClaudeAccountSubmenu } from "@/shell/AeClaudeAccountSubmenu";
+ import { AeCompactSessionChoices } from "@/components/composer/AeCompactSessionChoices";
++import { AeComposerModeSplit } from "@/components/composer/AeGitModeChip";
++import { aeSplitPermissionProps } from "@/lib/aeGitMode";
+ import { agentDisplayLabel } from "@/components/AgentInfo";
+ import {
+   BRAIN_HARNESS_LABELS,
+@@ -4056,19 +4058,26 @@ function ComposerImpl(
+                   />
+                 </span>
+               )}
+-              {(showClaudePermissionMode || showCodexApprovalMode) && (
+-                <ComposerPermissionPicker
+-                  label="Permission mode"
+-                  value={permissionLabel || "Permission mode"}
+-                  harness={sessionHarness}
+-                  selectedValue={
+-                    showClaudePermissionMode ? claudePermissionMode : codexApprovalMode
+-                  }
+-                  options={permissionOptions}
+-                  disabled={isReadOnly || unreachable || configBusy}
+-                  onSelect={(mode) => void changePermission(mode)}
+-                />
+-              )}
++              <AeComposerModeSplit
++                sessionId={subAgentLabel ? null : composerSessionId}
++                permissionWords={permissionLabel || null}
++                renderPermission={(inSplit) =>
++                  (showClaudePermissionMode || showCodexApprovalMode) && (
++                    <ComposerPermissionPicker
++                      label="Permission mode"
++                      value={permissionLabel || "Permission mode"}
++                      harness={sessionHarness}
++                      selectedValue={
++                        showClaudePermissionMode ? claudePermissionMode : codexApprovalMode
++                      }
++                      options={permissionOptions}
++                      disabled={isReadOnly || unreachable || configBusy}
++                      onSelect={(mode) => void changePermission(mode)}
++                      {...(inSplit ? aeSplitPermissionProps(permissionLabel) : {})}
++                    />
++                  )
++                }
++              />
+             </>
+           ),
+           trailing: (

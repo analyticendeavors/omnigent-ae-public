@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:48:51 -0800
+Subject: [PATCH] [ae-patch] Tell a hidden page when a look card turns ready
+
+The waiting list is not polled on a hidden page, so the notification only came once the page was looked at again. It is now read once a minute there while such a card waits, and the notification comes once per card.
+---
+ .../aeProgress/AeHandedOffBand.test.tsx       |  2 ++
+ .../components/aeProgress/AeHandedOffBand.tsx | 14 +++++---
+ web/src/hooks/useIdleNotifications.test.tsx   | 35 ++++++++++++++++++-
+ web/src/hooks/useIdleNotifications.ts         | 26 ++++++++++++--
+ 4 files changed, 68 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.test.tsx b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+index 25b4956cd00360004659b7c53e5bfe7c133ca7c1..905ea90dd81bfee5af6766646e51d434c8e6b65b 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.test.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+@@ -135,6 +135,8 @@ describe("AeHandedOffBand", () => {
+     poll(handedOf([]));
+     expect(cardOf("card_look").getByRole("textbox")).toHaveValue("Bigger");
+     expect(cardOf("card_look").queryByTestId("ae-q-dismiss")).toBeNull();
++    fireEvent.change(cardOf("card_look").getByRole("textbox"), { target: { value: "" } });
++    expect(cardOf("card_look").getByRole("textbox")).toHaveValue("");
+   });
+ 
+   it("keeps each card's typed reply across polls, and holds it for the dock", () => {
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.tsx b/web/src/components/aeProgress/AeHandedOffBand.tsx
+index 9a693a263de2751b13115b81d0ef5890b1ab292d..5f6b62f26325932e8ff1e7abc5a09cb48571968f 100644
+--- a/web/src/components/aeProgress/AeHandedOffBand.tsx
++++ b/web/src/components/aeProgress/AeHandedOffBand.tsx
+@@ -3,7 +3,7 @@
+ // its chat, where the card says what it would run.
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
+ import { QuestionCard } from "@/components/aeProgress/AeQuestionCards";
+ import { AE_BTN, AE_BTN_OTHER, AE_NEUTRAL_CARD } from "@/lib/aeButtonLook";
+ import { type AeHandedOff, aeHandedOffHoldKey, aeHandedOffLabel } from "@/lib/aeFamilyHandedOff";
+@@ -38,9 +38,11 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+-  // A look card that stops being ready under a typed reply left the band, but is not answered.
++  // A look card that stops being ready under a typed reply left the band, but is not answered. It
++  // stays while the band does, so emptying the reply to rewrite it does not take it away.
++  const typed = useRef(new Set<string>());
+   const unready = (useAeWaitingShown() ?? []).filter(
+-    (item) => item.getting_ready && item.id in drafts,
++    (item) => item.getting_ready && typed.current.has(item.id),
+   );
+   const live = new Set([...handed.cards, ...unready].map((card) => card.id));
+   const gone = Object.values(drafts).flatMap(({ item }) => (live.has(item.id) ? [] : [item]));
+@@ -50,7 +52,7 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+   const count = cards.filter((item) => !answered(item)).length + handed.prompts.length;
+ 
+   // The dock keeps the tray open while a reply is typed, and drops the hold with the band.
+-  const held = cards.find((card) => drafts[card.id]) ?? null;
++  const held = cards.find((card) => drafts[card.id] || card.getting_ready) ?? null;
+   useEffect(() => {
+     aeSetCardHold(queryClient, aeHandedOffHoldKey(sessionId), held ? { item: held } : null);
+   }, [queryClient, sessionId, held]);
+@@ -59,7 +61,8 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+     [queryClient, sessionId],
+   );
+ 
+-  const edit = (item: AeWaitingItem, change: Partial<Omit<Draft, "item">>) =>
++  const edit = (item: AeWaitingItem, change: Partial<Omit<Draft, "item">>) => {
++    if (change.text || change.files?.length) typed.current.add(item.id);
+     setDrafts((was) => {
+       const draft = { ...(was[item.id] ?? { text: "", files: [] }), ...change, item };
+       if (draft.text || draft.files.length > 0) return { ...was, [item.id]: draft };
+@@ -67,6 +70,7 @@ function Band({ sessionId, handed, onAnswered }: BandProps) {
+       const { [item.id]: _dropped, ...others } = was;
+       return others;
+     });
++  };
+ 
+   if (cards.length + handed.prompts.length === 0) return null;
+   return (
+diff --git a/web/src/hooks/useIdleNotifications.test.tsx b/web/src/hooks/useIdleNotifications.test.tsx
+index f3147235770d8f727595ab16e3d92ea4aae16a0c..68abb28052e1ce812f463ff6e8afd00036bd1c90 100644
+--- a/web/src/hooks/useIdleNotifications.test.tsx
++++ b/web/src/hooks/useIdleNotifications.test.tsx
+@@ -5,7 +5,7 @@ import {
+ } from "@/hooks/useConversations";
+ 
+ vi.mock("@/hooks/useSidebarData", () => ({ useLoadedConversations: () => useTestConversations() }));
+-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { cleanup, renderHook as renderHookBare, act } from "@testing-library/react";
+ import type { ReactNode } from "react";
+ 
+@@ -207,6 +207,8 @@ describe("useIdleNotifications look cards", () => {
+     renderHook(() => useIdleNotifications());
+     expect(showMock).not.toHaveBeenCalled();
+     list(look());
++    // Stuck, it can go quiet and come back: still one notification.
++    list(look({ getting_ready: true }));
+     list(look({ asked_at: 2 }));
+     expect(showMock).toHaveBeenCalledOnce();
+     expect(showMock.mock.calls[0][0]).toMatchObject({
+@@ -216,6 +218,37 @@ describe("useIdleNotifications look cards", () => {
+     });
+   });
+ 
++  it("reads the list on a hidden page only while such a card waits", () => {
++    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
++    const read = vi.spyOn(client, "invalidateQueries");
++    const reads = (ms: number) => {
++      read.mockClear();
++      act(() => void vi.advanceTimersByTime(ms));
++      return read.mock.calls.length;
++    };
++    try {
++      setConversations([conv("a", "idle")]);
++      list(look({ getting_ready: true }));
++      renderHook(() => useIdleNotifications());
++      focusManager.setFocused(true);
++      expect(reads(120_000)).toBe(0); // the sidebar's own poll does it
++      focusManager.setFocused(false);
++      expect(reads(120_000)).toBe(2);
++      list(look());
++      expect(reads(120_000)).toBe(0);
++    } finally {
++      focusManager.setFocused(undefined);
++    }
++  });
++
++  it("leaves a card to the turn's own notification while its chat works", () => {
++    setConversations([conv("a", "running")]);
++    list(look({ getting_ready: true }));
++    renderHook(() => useIdleNotifications());
++    list(look());
++    expect(showMock).not.toHaveBeenCalled();
++  });
++
+   it("stays quiet for one ready from the start, one answered, and the chat in view", () => {
+     setConversations([conv("a", "idle"), conv("b", "idle")]);
+     setWindowFocused(true);
+diff --git a/web/src/hooks/useIdleNotifications.ts b/web/src/hooks/useIdleNotifications.ts
+index eddd148edb350593c7988eaab4bf421bb16aa8ec..6cea2a79cc018718e646ce376d33a6c3889c6d53 100644
+--- a/web/src/hooks/useIdleNotifications.ts
++++ b/web/src/hooks/useIdleNotifications.ts
+@@ -36,10 +36,11 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
+ // manages permission, so that gate doesn't apply.
+ 
+ import { useEffect, useRef } from "react";
+-import { type QueryClient, useQueryClient } from "@tanstack/react-query";
++import { focusManager, type QueryClient, useQueryClient } from "@tanstack/react-query";
+ import { cachedApprovalSummaryText } from "@/lib/aeApprovalToast";
+ import { useAeBadgeCount } from "@/lib/aeBadgeScope";
+ import { aeNotifyText, aeWaitingCardFor, useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { aeWaitsOnOwner } from "@/lib/aeWaitsOnOwner";
+ import { useNavigate } from "@/lib/routing";
+ import type { Conversation } from "@/hooks/useConversations";
+@@ -77,6 +78,8 @@ const ELICITATION_BODY = "Agent is asking for your input.";
+ const IDLE_SETTLE_MS = 10_000;
+ // A card asked this long before the chat started running still counts as this run's.
+ const CARD_CLOCK_SLACK_MS = 30_000;
++// How often a hidden page reads the waiting list while a look card is getting ready.
++const HIDDEN_LIST_READ_MS = 60_000;
+ 
+ /**
+  * Attach a one-shot listener that requests notification permission on the
+@@ -294,6 +297,20 @@ export function useIdleNotifications(activeConversationId?: string): void {
+   // request turned ready with no turn of the chat), so this is its first notification.
+   const waitingItems = useAeWaitingShown();
+   const unreadyLooks = useRef<ReadonlySet<string>>(new Set());
++  const saidReady = useRef(new Set<string>()); // once a card: a stuck one can come and go
++  const anyUnready = waitingItems?.some((item) => item.kind === "look" && item.getting_ready);
++  // The list is not polled while the page is hidden, which is when this notification matters.
++  useEffect(() => {
++    if (!anyUnready) return;
++    const timer = setInterval(() => {
++      if (focusManager.isFocused()) return;
++      void queryClient.invalidateQueries(
++        { queryKey: AE_WAITING_QUERY_KEY },
++        { cancelRefetch: false },
++      );
++    }, HIDDEN_LIST_READ_MS);
++    return () => clearInterval(timer);
++  }, [anyUnready, queryClient]);
+   useEffect(() => {
+     if (waitingItems === undefined) return;
+     const was = unreadyLooks.current;
+@@ -301,9 +318,12 @@ export function useIdleNotifications(activeConversationId?: string): void {
+     unreadyLooks.current = new Set(looks.filter((i) => i.getting_ready).map((i) => i.id));
+     if (!isNativeShell() && getNotificationPermission() !== "granted") return;
+     for (const item of looks) {
+-      if (!was.has(item.id) || !aeWaitsOnOwner(item)) continue;
++      if (!was.has(item.id) || !aeWaitsOnOwner(item) || saidReady.current.has(item.id)) continue;
+       const chat = latestConversations.current?.find((one) => one.id === item.session_id);
+-      if (!chat || (windowFocusedRef.current && chat.id === activeIdRef.current)) continue;
++      // A chat at work says so itself when its turn ends.
++      if (!chat || chat.status === "running") continue;
++      if (windowFocusedRef.current && chat.id === activeIdRef.current) continue;
++      saidReady.current.add(item.id);
+       notify(chat, aeNotifyText(item.text), navigateRef.current, item.url);
+     }
+   }, [waitingItems]);

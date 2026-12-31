@@ -74,6 +74,11 @@ export function workingRows(view: CapacityView): {
   return { working, blocked };
 }
 
+/** Working chats gone quiet: listed in Working, outside the count (server answer only). */
+function restingRows(view: CapacityView): CapacitySession[] {
+  return view.capacity?.resting ?? [];
+}
+
 function fromSession(session: Session, now: number): CapacitySession {
   const started = startedAt(session);
   return {
@@ -130,7 +135,8 @@ export function slotMoves(
   row: { id: string; title: string },
 ): HTMLButtonElement[] {
   const { working, blocked } = workingRows(view);
-  if (working.some((at) => at.id === row.id)) return movesOf(deps, row, "working");
+  const listed = [...working, ...restingRows(view)];
+  if (listed.some((at) => at.id === row.id)) return movesOf(deps, row, "working");
   if (blocked.some((at) => at.id === row.id)) return movesOf(deps, row, "blocked");
   return [];
 }
@@ -140,6 +146,7 @@ function sessionCard(
   row: CapacitySession,
   shown: AeStatus,
   session: Session | undefined,
+  resting = false,
 ): HTMLElement {
   const unfiled = session ? countOf(session, "ae.unfiled") : 0;
   const moves = movesOf(deps, row, shown);
@@ -149,6 +156,7 @@ function sessionCard(
     kind: shown,
     icon: statusIcon(shown),
     tags: [
+      resting ? el("span", { class: "tag tag-resting" }, "resting") : null,
       row.gate === "open" ? el("span", { class: "tag tag-gate" }, "gate open") : null,
       unfiled > 0 ? el("span", { class: "tag tag-unfiled" }, `${unfiled} unfiled`) : null,
     ],
@@ -179,7 +187,10 @@ export function renderCapacity(
   // again; the heading keeps the true count and says where it went.
   const skip = view.inYourMove;
   const drawn = (rows: CapacitySession[]) => (skip ? rows.filter((row) => !skip.has(row.id)) : rows);
+  const resting = restingRows(view);
+  const listed = working.length + resting.length;
   const workingShown = drawn(working);
+  const restingShown = drawn(resting);
   const blockedShown = drawn(blocked);
 
   const byId = new Map(view.sessions.map((session) => [session.id, session]));
@@ -187,7 +198,7 @@ export function renderCapacity(
     "working",
     "Working",
     `${used}/${limit}`,
-    inYourMoveNote(working.length - workingShown.length, working.length),
+    inYourMoveNote(listed - workingShown.length - restingShown.length, listed),
   );
   const target = body(node);
   if (view.capacityError && !view.capacity) {
@@ -201,7 +212,9 @@ export function renderCapacity(
   const list = el("div", { class: "cards" });
   for (const row of workingShown)
     list.appendChild(sessionCard(deps, row, "working", byId.get(row.id)));
-  if (working.length === 0) list.appendChild(empty("No working sessions. Every slot is free."));
+  for (const row of restingShown)
+    list.appendChild(sessionCard(deps, row, "working", byId.get(row.id), true));
+  if (listed === 0) list.appendChild(empty("No working sessions. Every slot is free."));
   target.appendChild(list);
   replaceChildren(hosts.working, [node]);
 

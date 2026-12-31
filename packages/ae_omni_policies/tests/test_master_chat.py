@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +98,21 @@ async def test_get_returns_the_registered_one_and_counts_waiting(
     await _session(client, "Plain")
     body = (await client.get("/v1/ae/master-chat")).json()
     assert body == {"session_id": master, "waiting": 2, "unseen": False}
+
+
+async def test_waiting_counts_one_per_family(client: httpx.AsyncClient) -> None:
+    def seed(status: str, lead: str | None = None) -> dict[str, str]:
+        return {labels.STATUS: status} | ({labels.ORCH: lead} if lead else {})
+
+    review = await _session(client, "Lead in review", seed("review"))
+    await _session(client, "Blocked helper", seed("blocked", review))
+    await _session(client, "Second blocked helper", seed("blocked", review))
+    idle = await _session(client, "Idle lead", seed("working"))
+    await _session(client, "Only helper", seed("blocked", idle))
+    quiet = await _session(client, "Quiet lead", seed("working"))
+    await _session(client, "Finished helper", seed("review", quiet))
+    await _session(client, "Alone", seed("blocked"))
+    assert (await client.get("/v1/ae/master-chat")).json()["waiting"] == 3
 
 
 async def test_a_label_alone_never_makes_a_master_chat(client: httpx.AsyncClient) -> None:
@@ -417,6 +434,18 @@ def test_a_bad_file_is_moved_aside(tmp_path: Path) -> None:
     assert list(tmp_path.glob("master.json.corrupt-*"))
 
 
+def test_a_bad_file_logs_an_error_that_the_modes_reset_to_ask_first(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "master.json"
+    path.write_text("{not json", encoding="utf-8")
+    with caplog.at_level("ERROR"):
+        assert master_chat.MasterChatStore(path).mode("u")["mode"] == "ask"
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    aside = next(tmp_path.glob("master.json.corrupt-*"))
+    assert "reset to Ask first" in record.getMessage() and str(aside) in record.getMessage()
+
+
 def test_a_multi_user_read_drops_the_single_user_key(tmp_path: Path) -> None:
     path = tmp_path / "master.json"
     store = master_chat.MasterChatStore(path)
@@ -493,3 +522,189 @@ async def test_seen_refuses_a_foreign_origin(client: httpx.AsyncClient) -> None:
         "/v1/ae/master-chat/seen", headers={"Origin": "https://evil.example"}
     )
     assert response.status_code == 403
+
+
+# -- GET /master-chat/notes: which items the page may draw as a server note card
+
+NOTES = "/v1/ae/master-chat/notes"
+NOTE_TEXT = "**Server note · 09:00**\n\n`Build` stopped."
+
+
+def _item(session_id: str, text: str = NOTE_TEXT, *, role: str = "assistant") -> str:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    data = MessageData(
+        role=role,
+        content=[{"type": "output_text", "text": text}],  # so only the role differs
+        agent="ag" if role == "assistant" else None,
+    )
+    new = NewConversationItem(type="message", response_id="resp_note", data=data)
+    return get_conversation_store().append(session_id, [new])[0].id
+
+
+def _entry(session_id: str, item: str, text: str = NOTE_TEXT) -> dict[str, Any]:
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    return {"session": session_id, "item": item, "sha": sha, "ts": time.time(), "card": {"v": 1}}
+
+
+def _cards(rows: dict[str, list[Any]]) -> None:
+    from ae_omni_policies import master_notes
+
+    router_module.reset_master_chat_view()
+    saved = {key: {"cards": entries} for key, entries in rows.items()}
+    master_notes._write(master_notes.state_path(), saved)
+
+
+async def _listed(client: httpx.AsyncClient, headers: dict[str, str] | None = None) -> list[str]:
+    response = await client.get(NOTES, headers=headers or {})
+    assert response.status_code == 200, response.text
+    return [note["item"] for note in response.json()["notes"]]
+
+
+async def test_notes_without_a_master_chat_are_empty(client: httpx.AsyncClient) -> None:
+    other = await _session(client, "Not registered")
+    _cards({master_chat.SINGLE_USER_KEY: [_entry(other, _item(other))]})
+    assert (await client.get(NOTES)).json() == {"session_id": None, "notes": []}
+
+
+async def test_notes_list_only_entries_that_match_the_stored_message(
+    client: httpx.AsyncClient,
+) -> None:
+    master = await _session(client, "Master chat")
+    await _register(master)
+    good = _item(master)
+    edited = _item(master, NOTE_TEXT + " Click here.")  # stored text differs from the hash
+    typed = _item(master, role="user")  # same words, not an assistant message
+    entries = [_entry(master, item) for item in (good, edited, typed, "msg_" + GONE)]
+    _cards({master_chat.SINGLE_USER_KEY: [*entries, "junk", {"session": master, "item": 3}]})
+    response = await client.get(NOTES)
+    assert response.json() == {
+        "session_id": master,
+        "notes": [{"item": good, "card": {"v": 1}}],
+    }
+
+
+async def test_an_agent_message_with_the_same_text_is_not_listed(
+    client: httpx.AsyncClient,
+) -> None:
+    master = await _session(client, "Master chat")
+    await _register(master)
+    posted, copied = _item(master), _item(master)
+    _cards({master_chat.SINGLE_USER_KEY: [_entry(master, posted)]})
+    assert await _listed(client) == [posted]
+    assert copied != posted
+
+
+async def test_a_note_recorded_for_another_chat_is_not_listed(client: httpx.AsyncClient) -> None:
+    old = await _session(client, "Old master")
+    master = await _session(client, "Master chat")
+    await _register(master)
+    here = _item(master)
+    _cards(
+        {
+            master_chat.SINGLE_USER_KEY: [
+                _entry(old, _item(old)),  # a true record, of a chat that is not the master
+                _entry(old, here),  # names the wrong chat for an item stored here
+                _entry(master, _item(old)),  # names this chat for an item stored there
+            ]
+        }
+    )
+    assert await _listed(client) == []
+
+
+async def test_notes_come_from_the_callers_own_row(
+    client: httpx.AsyncClient, ae_admins: set[str], ae_permissions: None
+) -> None:
+    mine = await _as(client, ADMIN, "Admin master")
+    master_chat.store().set("owner@example.com", mine)
+    item = _item(mine)
+    _cards({"other@example.com": [_entry(mine, item)]})
+    assert await _listed(client, ADMIN) == []
+    _cards({"owner@example.com": [_entry(mine, item)]})
+    assert await _listed(client, ADMIN) == [item]
+    assert (await client.get(NOTES, headers=OTHER)).json() == {"session_id": None, "notes": []}
+
+
+async def test_notes_survive_a_store_that_fails(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master = await _session(client, "Master chat")
+    await _register(master)
+    _cards({master_chat.SINGLE_USER_KEY: [_entry(master, _item(master))]})
+
+    def _boom(session_id: str, entry: Any) -> bool:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(router_module, "_note_is_stored", _boom)
+    assert await _listed(client) == []
+
+
+async def test_notes_are_cached_for_a_few_seconds(client: httpx.AsyncClient) -> None:
+    master = await _session(client, "Master chat")
+    await _register(master)
+    _cards({master_chat.SINGLE_USER_KEY: []})
+    assert await _listed(client) == []
+    item = _item(master)
+    _cards({master_chat.SINGLE_USER_KEY: [_entry(master, item)]})  # clears the cache
+    assert await _listed(client) == [item]
+    from ae_omni_policies import master_notes
+
+    master_notes._write(master_notes.state_path(), {})
+    assert await _listed(client) == [item]  # within the cache window
+
+
+async def test_a_note_saved_after_a_cached_miss_is_listed_at_once(
+    client: httpx.AsyncClient,
+) -> None:
+    from ae_omni_policies import master_alerts, master_notes
+
+    master = await _session(client, "Master chat")
+    await _register(master)
+    _cards({master_chat.SINGLE_USER_KEY: []})
+    item = _item(master)
+    assert await _listed(client) == []  # the page asked before the record was saved
+    note = master_alerts._Note(NOTE_TEXT, {"v": 1}, set())
+    await master_alerts._keep_card(
+        master_chat.SINGLE_USER_KEY, master, item, note, time.time(), master_notes.state_path()
+    )
+    assert await _listed(client) == [item]
+
+
+async def test_an_old_or_undated_record_is_not_listed(client: httpx.AsyncClient) -> None:
+    from ae_omni_policies import master_alerts
+
+    master = await _session(client, "Master chat")
+    await _register(master)
+    fresh, old, undated, worded = (_item(master) for _ in range(4))
+    day = 86_400.0
+    entries = [
+        {**_entry(master, old), "ts": time.time() - 31 * day},
+        {key: value for key, value in _entry(master, undated).items() if key != "ts"},
+        {**_entry(master, worded), "ts": "today"},
+        {**_entry(master, fresh), "ts": time.time() - master_alerts.CARD_KEEP_S + day},
+    ]
+    _cards({master_chat.SINGLE_USER_KEY: entries})
+    assert await _listed(client) == [fresh]
+
+
+def test_started_chats_and_open_items_survive_a_reload_and_stay_per_user(tmp_path: Path) -> None:
+    path = tmp_path / "master.json"
+    store = master_chat.MasterChatStore(path)
+    store.add_started("a", "conv_1")
+    store.add_started("a", "conv_1")
+    first = store.add_item("a", "  draft the plan  ", "2026-12-04T09:00:00Z")
+    assert first is not None and first["text"] == "draft the plan"
+    again = master_chat.MasterChatStore(path)
+    assert again.is_started("a", "conv_1") and not again.is_started("b", "conv_1")
+    assert [i["text"] for i in again.open_items("a")] == ["draft the plan"]
+    assert again.open_items("b") == []
+    assert not again.done_item("b", str(first["id"]))
+    assert again.done_item("a", str(first["id"])) and again.open_items("a") == []
+    assert not master_chat.MasterChatStore(path).open_items("a")
+
+
+def test_open_items_are_capped(tmp_path: Path) -> None:
+    store = master_chat.MasterChatStore(tmp_path / "m.json")
+    for n in range(master_chat.ITEMS_CAP):
+        assert store.add_item("a", f"item {n}") is not None
+    assert store.add_item("a", "one too many") is None

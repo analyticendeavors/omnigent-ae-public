@@ -75,7 +75,16 @@ from typing import Any, Literal
 import httpx
 from fastapi import APIRouter, FastAPI
 
-from ae_omni_policies import auth, github, labels, prs, sessions
+from ae_omni_policies import (
+    auth,
+    git_issues,
+    github,
+    github_callers,
+    labels,
+    pr_conflicts,
+    prs,
+    sessions,
+)
 from ae_omni_policies.continuation import MERGE_WATCH_PREFIX
 
 _logger = logging.getLogger(__name__)
@@ -87,6 +96,8 @@ DATA_FILE_NAME = "ae-merge-watch.json"
 
 #: Seconds between polls of the open pull requests (approved by the owner, 2026-10-21).
 POLL_INTERVAL_S = 10.0
+#: How long a failed read of the token's own login is not tried again.
+LOGIN_RETRY_S = 5 * 60
 #: Seconds between reads of which pull requests the sessions track. Each read asks
 #: the session's runner or host, which looks the pull request up with ``gh``, so
 #: this is two minutes rather than one (review, 2026-10-21).
@@ -189,6 +200,7 @@ class StateFile:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self._memory: dict[str, dict[str, Any]] = {}
+        self._conflicts: dict[str, dict[str, Any]] = {}
 
     def load(self) -> dict[str, Watched]:
         """Every record; an unreadable file is logged and read as empty."""
@@ -216,18 +228,38 @@ class StateFile:
                 records[record.key] = record
         return records
 
-    def save(self, records: Mapping[str, Watched]) -> None:
+    def load_conflicts(self) -> dict[str, dict[str, Any]]:
+        """The conflict entries (:mod:`ae_omni_policies.pr_conflicts`); none when unreadable."""
+        rows: Any = self._conflicts
+        if self.path is not None:
+            try:
+                body = json.loads(self.path.read_text(encoding="utf-8"))
+                rows = body.get("conflicts") if isinstance(body, dict) else None
+            except (OSError, ValueError):
+                return {}  # :meth:`load` says why
+        if not isinstance(rows, dict):
+            return {}
+        return {key: dict(row) for key, row in rows.items() if isinstance(row, dict)}
+
+    def save(
+        self,
+        records: Mapping[str, Watched],
+        conflicts: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
         """Replace the file with *records*; a failed write is logged, never raised."""
         rows = {key: asdict(record) for key, record in records.items()}
+        held = dict(conflicts or {})
         if self.path is None:
             self._memory = json.loads(json.dumps(rows))
+            self._conflicts = json.loads(json.dumps(held))
             return
         tmp: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".ae-merge-watch-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump({"version": 1, "prs": rows}, handle, separators=(",", ":"))
+                body = {"version": 1, "prs": rows, "conflicts": held}
+                json.dump(body, handle, separators=(",", ":"))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.path)
@@ -320,11 +352,7 @@ def note_text(record: Watched, pull: Mapping[str, Any]) -> str:
 
 
 def _rate_limited(answer: github.ConditionalPull) -> bool:
-    if answer.status == 429:
-        return True
-    return answer.status == 403 and (
-        answer.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in answer.headers
-    )
+    return github.is_rate_limited(answer.status, answer.headers)
 
 
 class MergeWatcher:
@@ -336,6 +364,7 @@ class MergeWatcher:
     :param store: Where the records live between restarts.
     :param clock: Epoch seconds (tests pin it).
     :param transport: An httpx transport for GitHub (tests mock it).
+    :param release: Runs the presses held through GitHub's limit (:mod:`.kept_press`).
     """
 
     def __init__(
@@ -347,16 +376,22 @@ class MergeWatcher:
         store: StateFile,
         clock: Callable[[], float] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        release: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._settings = settings
+        self._release = release
         self._discover = discover
         self._post = post
         self._store = store
         self._clock = clock or time.time
         self._client = github.GitHubClient(settings, transport=transport)
         self.records: dict[str, Watched] = store.load()
-        self.paused_until = 0.0
-        self._rate_strikes = 0
+        self.conflicts: dict[str, dict[str, Any]] = store.load_conflicts()
+        self._login_retry_at = 0.0
+        #: Account (``github_reader.Reader.name``) to when it takes polls again, and its strikes:
+        #: one account at GitHub's limit stops only the pull requests it reads (2026-12-23).
+        self.paused: dict[str, float] = {}
+        self._rate_strikes: dict[str, int] = {}
         self._next_discovery = 0.0
         self._discovery: asyncio.Task[dict[str, list[str]] | None] | None = None
         self._dirty = False
@@ -391,14 +426,19 @@ class MergeWatcher:
             if self._discovery.done():
                 finished, self._discovery = self._discovery, None
                 self._take_scan(finished, self._clock())
-        now = self._clock()
-        if now >= self.paused_until:
-            await self._poll(now)
+        if self._release is not None:
+            # Before the polls and outside their pause: it reads only what a press waits on.
+            try:
+                await self._release()
+            except Exception:
+                _logger.exception("merge watcher: could not run the held presses; trying again")
+        await self._poll(self._clock())
         self._prune(self._clock())
         if self._dirty:
             self._save()
         await self._deliver()
 
+    @github_callers.labelled(github_callers.MERGE_WATCH)
     async def run(self) -> None:
         """Tick every :data:`POLL_INTERVAL_S` until cancelled; a failed tick is logged."""
         try:
@@ -425,8 +465,35 @@ class MergeWatcher:
         }
 
     def _save(self) -> None:
-        self._store.save(self.records)
+        self._store.save(self.records, self.conflicts)
         self._dirty = False
+
+    async def own_authors(self) -> set[str]:
+        """Whose branches Fix conflicts is offered for: this server's login and its bot."""
+        authors = set(git_issues.BOT_LOGINS) - {"github-actions"}
+        if self._settings.login:
+            authors.add(self._settings.login)
+        if self._clock() < self._login_retry_at:
+            return authors
+        try:
+            authors.add(await self._client.token_login())
+        except github.GitHubError as exc:
+            self._login_retry_at = self._clock() + LOGIN_RETRY_S
+            _logger.warning("merge watcher: could not read the token's login: %s", exc)
+        return authors
+
+    def claim_fix(
+        self, key: str, head: str, now: float, session_id: str | None = None
+    ) -> float | None:
+        """Note a Fix conflicts for *head*, sent to chat *session_id*; the earlier time when it
+        is still cooling down."""
+        held = self.conflicts.setdefault(key, {})
+        sent = held.get("sent_at")
+        if held.get("sent_head") == head and sent and now - sent < pr_conflicts.COOLDOWN_S:
+            return sent
+        held["sent_head"], held["sent_at"], held["sent_to"] = head, now, session_id
+        self._save()
+        return None
 
     def _take_scan(self, finished: asyncio.Future[Scan | None], now: float) -> None:
         try:
@@ -475,16 +542,37 @@ class MergeWatcher:
 
         async def one(record: Watched) -> None:
             async with gate:
-                if self._clock() < self.paused_until:
+                if self._clock() < self.paused.get(self._client.count_key(record.repo), 0.0):
                     return
+                # A pull request with no conflict entry yet is read in full once.
+                # A cooldown alone is not a reading.
+                known = "conflict" in self.conflicts.get(record.key, {}) or record.state in (
+                    "merged",
+                    "closed",
+                )
+                read_at = time.time()
                 try:
                     answer = await self._client.pull_if_changed(
-                        record.repo, record.number, record.etag
+                        record.repo,
+                        record.number,
+                        record.etag if known else None,
+                        follow=True,
                     )
+                except github.HeldBack:
+                    # Nothing was sent, to keep the bot's last calls. Not a failure: the next poll
+                    # tries again, so a merge is told as soon as the count refills.
+                    return
                 except github.GitHubError as exc:
                     self._failed(record, now, str(exc))
                     return
                 self._answered(record, answer, now)
+                # A renamed repository's pull request is watched for its merge under the new name,
+                # but Git mode keeps its rules by owner/repo: a read that followed a rename never
+                # answers for the old name, so its gate still asks (2026-12-22).
+                if answer.status == 200 and answer.pull is not None and not answer.moved_to:
+                    await _observe_git_mode(
+                        record, answer.pull, self._post, read_at, answer.by_app
+                    )
 
         await asyncio.gather(*(one(record) for record in due))
 
@@ -494,18 +582,22 @@ class MergeWatcher:
             return
         if answer.status == 304:
             record.errors, record.next_poll = 0, 0.0
-            self._rate_strikes = 0
+            self._rate_strikes.pop(answer.account, None)
             return
         if answer.status != 200 or answer.pull is None:
             self._failed(record, now, f"answered {answer.status}")
             return
         record.errors, record.next_poll = 0, 0.0
-        self._rate_strikes = 0
+        self._rate_strikes.pop(answer.account, None)
         record.etag = answer.etag
         self._dirty = True
         if answer.headers.get("x-ratelimit-remaining") == "0":
             self._pause(answer, now)
         pull = answer.pull
+        # Every full read feeds the held card, so merge and step items see a 10 second old head,
+        # not a card up to a minute old (2026-12-17).
+        if not answer.moved_to:
+            prs.note_pull(record.repo, record.number, pull)
         record.title = _one_line(str(pull.get("title") or record.title or f"#{record.number}"))
         state = prs.pull_state(pull)
         before = record.state
@@ -515,11 +607,23 @@ class MergeWatcher:
                 record.note, record.settled_at = None, None
                 record.notified, record.pending = [], {}
             record.state = "open"
+            before_entry = self.conflicts.get(record.key, {})
+            self.conflicts[record.key] = entry = pr_conflicts.entry(before_entry, pull, now)
+            if entry.get("conflict") is None:
+                # GitHub has not worked out this head's mergeable: keep no ETag, so the next
+                # poll reads it in full; a 304 could otherwise hide the conflict it then finds.
+                record.etag = None
+            head = str((pull.get("head") or {}).get("sha") or "")
+            changed = before_entry.get("head") and head and head != before_entry.get("head")
+            if changed and not answer.moved_to:
+                self._rebind_looks(record, head)
             return
+        self.conflicts.pop(record.key, None)
         if state == before:
             return
         record.state = "merged" if state == "merged" else "closed"
         record.settled_at = now
+        self._settle_looks(record, pull)
         changed_at = _epoch(pull.get("merged_at") or pull.get("closed_at"))
         recent = changed_at is not None and now - changed_at <= FIRST_SIGHT_WINDOW_S
         if before == "open" or (before == "unknown" and recent):
@@ -534,8 +638,31 @@ class MergeWatcher:
                 len(record.pending),
             )
 
+    def _settle_looks(self, record: Watched, pull: Mapping[str, Any]) -> None:
+        """Answer the pull request's open look cards, since nothing is left to approve. A
+        cards-store error is logged and never stops the poll."""
+        try:
+            from ae_omni_policies import cards
+
+            cards.settle_look_cards_for(
+                cards.shared_state(), record.repo, record.number, prs.look_settled_line(pull)
+            )
+        except Exception:  # noqa: BLE001 (the watcher never fails on the cards store)
+            _logger.warning("merge watcher: could not settle look cards of %s", record.key)
+
+    def _rebind_looks(self, record: Watched, head: str) -> None:
+        """Move the pull request's open look cards to its new *head*, so a press acts on what
+        GitHub has. A cards-store error is logged and never stops the poll."""
+        try:
+            from ae_omni_policies import cards
+
+            cards.rebind_look_cards_for(cards.shared_state(), record.repo, record.number, head)
+        except Exception:  # noqa: BLE001 (the watcher never fails on the cards store)
+            _logger.warning("merge watcher: could not move look cards of %s", record.key)
+
     def _pause(self, answer: github.ConditionalPull, now: float) -> None:
-        if now < self.paused_until:
+        account = answer.account
+        if now < self.paused.get(account, 0.0):
             # Already paused by another answer in the same round: one strike per pause.
             return
         wait: float | None = None
@@ -546,18 +673,17 @@ class MergeWatcher:
         elif answer.headers.get("x-ratelimit-remaining") == "0" and reset.isdigit():
             wait = float(reset) - now
         if answer.status in (403, 429):
-            self._rate_strikes += 1
+            self._rate_strikes[account] = self._rate_strikes.get(account, 0) + 1
         if wait is None or wait <= 0:
-            wait = RATE_LIMIT_DEFAULT_S * 2 ** max(0, self._rate_strikes - 1)
+            wait = RATE_LIMIT_DEFAULT_S * 2 ** max(0, self._rate_strikes.get(account, 0) - 1)
         wait = min(wait, RATE_LIMIT_MAX_S)
-        until = now + wait
-        if until > self.paused_until:
-            self.paused_until = until
-            _logger.warning(
-                "merge watcher: GitHub rate limit (%s); pausing polls for %.0f s",
-                answer.status,
-                wait,
-            )
+        self.paused[account] = now + wait
+        _logger.warning(
+            "merge watcher: GitHub rate limit (%s); pausing the polls of %s for %.0f s",
+            answer.status,
+            "one GitHub App installation" if answer.by_app else "the server's own account",
+            wait,
+        )
 
     def _failed(self, record: Watched, now: float, why: str) -> None:
         record.errors += 1
@@ -566,6 +692,13 @@ class MergeWatcher:
         log("merge watcher: reading %s failed (%s); backing off", record.key, why)
 
     def _prune(self, now: float) -> None:
+        # A cooldown noted for a pull request that is not watched goes once it has run out.
+        for key, held in list(self.conflicts.items()):
+            if key not in self.records and now - (held.get("sent_at") or 0) >= (
+                pr_conflicts.COOLDOWN_S
+            ):
+                del self.conflicts[key]
+                self._dirty = True
         for key, record in list(self.records.items()):
             if record.pending:
                 continue
@@ -574,6 +707,7 @@ class MergeWatcher:
                 not settled and now - record.seen_at > PRUNE_OPEN_S
             ):
                 del self.records[key]
+                self.conflicts.pop(key, None)
                 self._dirty = True
 
     async def _deliver(self) -> None:
@@ -630,6 +764,86 @@ class MergeWatcher:
 # ── live wiring: the server's own routes, as the session's owner ───────────
 
 
+async def _observe_git_mode(
+    record: Watched,
+    pull: Mapping[str, Any],
+    post: Post,
+    read_at: float | None = None,
+    by_app: bool = False,
+) -> None:
+    """Tell the Git mode store what this read of GitHub saw (:func:`git_mode.observe`): a merge
+    drops the pull request's floor, and another head or a close voids its look approval for
+    good, unless the approval is newer than the read (*read_at*, wall clock); then the lead
+    chat gets one withdrawal note. The read also refreshes the gate's cache
+    (:func:`git_mode_pulls.remember`). A store that cannot be saved is logged; the gate's own
+    read fails closed."""
+    from ae_omni_policies import git_mode, git_mode_pulls
+
+    url = f"https://github.com/{record.repo.lower()}/pull/{record.number}"
+    head = str((pull.get("head") or {}).get("sha") or "").lower() or None
+    git_mode_pulls.remember(url, dict(pull), read_at, by_app=by_app)
+    yeses: dict[str, dict[str, Any]] = {}
+    try:
+        voided = await asyncio.to_thread(
+            git_mode.observe,
+            git_mode.shared_state(),
+            url,
+            head,
+            prs.pull_state(dict(pull)),
+            observed_at=read_at,
+            yes_out=yeses,
+        )
+    except Exception:  # noqa: BLE001 (the watcher never fails on the Git mode store)
+        _logger.warning("merge watcher: could not note %s in the Git mode store", url)
+        return
+    if voided is not None:
+        await tell_look_withdrawn(post, url, voided)
+    for gone_url, yes in yeses.items():
+        await tell_yes_withdrawn(post, gone_url, yes)
+
+
+async def tell_look_withdrawn(post: Post, url: str, approval: Mapping[str, Any]) -> str:
+    """Post the one server note saying the owner's look approval of *url* was voided, into the
+    lead chat of the session that filed the card (``approval["session"]``). Called once per
+    void: the approval is deleted in the same transaction. Answers the outcome; never raises."""
+    from ae_omni_policies import git_mode
+    from ae_omni_policies.continuation import look_withdrawn_text
+
+    if approval.get("card") == git_mode.MERGE_FOR_ME_CARD:
+        return "skipped"  # a Merge for me press wrote it; the yes's own note says it
+    return await _tell_lead(post, approval, look_withdrawn_text(url), url)
+
+
+async def tell_yes_withdrawn(post: Post, url: str, yes: Mapping[str, Any]) -> str:
+    """Post the one server note saying the owner's Merge for me yes for *url* was voided, into
+    the lead chat of the session it was pressed on (``yes["session"]``). Called once per void.
+    Answers the outcome; never raises."""
+    from ae_omni_policies.continuation import owner_yes_withdrawn_text
+
+    return await _tell_lead(post, yes, owner_yes_withdrawn_text(url), url)
+
+
+async def _tell_lead(post: Post, record: Mapping[str, Any], text: str, url: str) -> str:
+    """Post *text* into the lead chat of ``record["session"]``; answers the outcome."""
+    from omnigent.runtime import get_conversation_store
+
+    from ae_omni_policies import git_mode
+
+    session_id = str(record.get("session") or "")
+    if not session_id:
+        return "skipped"
+    try:
+        held = await asyncio.to_thread(git_mode.resolve, session_id, get_conversation_store())
+        lead = held.lead_id
+    except Exception:  # noqa: BLE001 (an unreadable store still gets the note to the card's chat)
+        lead = session_id
+    try:
+        return str(await post(lead, text))
+    except Exception:  # noqa: BLE001 (a failed note never fails the read that voided it)
+        _logger.warning("git mode: could not tell %s about the owner's yes on %s", lead, url)
+        return "failed"
+
+
 class OwnerIdentity:
     """Request headers that act as a session's owner on this server's own routes."""
 
@@ -670,6 +884,19 @@ class OwnerIdentity:
 
     async def headers(self, session_id: str) -> dict[str, str] | None:
         """The owner's credentials, or ``None`` when the server cannot act as them."""
+        from omnigent.server.auth import auth_mode
+
+        if auth_mode(auth.provider()) == "none":
+            return {}
+        owner = await asyncio.to_thread(self.owner, session_id)
+        return await self.headers_for_user(owner)
+
+    async def headers_for_user(self, user_id: str | None) -> dict[str, str] | None:
+        """Credentials for *user_id* exactly as given; never looks up a session's owner.
+
+        ``None`` (no identity) gets no token: ``{}`` where the server needs none, ``None`` where
+        it needs an identity (the caller cannot act).
+        """
         from omnigent.server.auth import (
             auth_mode,
             authentication_requires_identity,
@@ -680,29 +907,38 @@ class OwnerIdentity:
         mode = auth_mode(provider)
         if mode == "none":
             return {}
-        owner = await asyncio.to_thread(self.owner, session_id)
         if mode == "header":
-            if owner:
-                return {resolve_auth_header(): owner}
+            if user_id:
+                return {resolve_auth_header(): user_id}
             return None if authentication_requires_identity(provider) else {}
-        if mode in ("oidc", "accounts") and owner:
+        if mode in ("oidc", "accounts") and user_id:
             # The mint reads the account generation from the database: off the loop.
-            token = await asyncio.to_thread(provider.mint_runner_token, owner, TOKEN_TTL_S)
+            token = await asyncio.to_thread(provider.mint_runner_token, user_id, TOKEN_TTL_S)
             return {"authorization": f"Bearer {token}"} if token else None
         return None
 
 
 async def _call(
-    app: FastAPI, method: str, path: str, headers: dict[str, str], body: Any = None
+    app: FastAPI,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: Any = None,
+    *,
+    timeout: float | None = None,
 ) -> httpx.Response:
-    """In process, or through ``AE_SELF_URL`` when set, as ``router._loopback`` does."""
+    """In process, or through ``AE_SELF_URL`` when set, as ``router._loopback`` does.
+
+    *timeout* is the HTTP loopback's client timeout, :data:`_LOOPBACK_TIMEOUT_S` when not given.
+    """
+    timeout = _LOOPBACK_TIMEOUT_S if timeout is None else timeout
     self_url = (os.environ.get("AE_SELF_URL") or "").rstrip("/")
     if self_url:
-        async with httpx.AsyncClient(base_url=self_url, timeout=_LOOPBACK_TIMEOUT_S) as http:
+        async with httpx.AsyncClient(base_url=self_url, timeout=timeout) as http:
             return await http.request(method, path, json=body, headers=headers)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://ae-loopback", timeout=_LOOPBACK_TIMEOUT_S
+        transport=transport, base_url="http://ae-loopback", timeout=timeout
     ) as http:
         return await http.request(method, path, json=body, headers=headers)
 
@@ -712,8 +948,8 @@ async def discover_live(app: FastAPI, identity: OwnerIdentity, watched: set[str]
 
     Read: every session touched in the last :data:`ACTIVE_S`, and every session in
     *watched* whatever its age, so an old session still waiting on a merge is not
-    lost (review, 2026-10-21). ``tracked_by_session`` reads at most
-    ``prs.MAX_SESSIONS`` per call, so the rows go in batches of that size.
+    lost (review, 2026-10-21). One call reads them all, so the cap on full reads
+    (:mod:`ae_omni_policies.tracked_read`) holds for the whole pass.
     """
     now = time.time()
     rows = [
@@ -729,14 +965,9 @@ async def discover_live(app: FastAPI, identity: OwnerIdentity, watched: set[str]
             return httpx.Response(401)
         return await _call(app, "GET", path, headers)
 
-    found: dict[str, list[str]] = {}
-    failed: set[str] = set()
-    for start in range(0, len(rows), prs.MAX_SESSIONS):
-        batch = rows[start : start + prs.MAX_SESSIONS]
-        by_url, errors, _scanned = await prs.tracked_by_session(batch, fetch)
-        failed |= {str(row.get("session_id")) for row in errors}
-        for url, refs in by_url.items():
-            found.setdefault(url, []).extend(ref["id"] for ref in refs)
+    by_url, errors, _scanned = await prs.tracked_by_session(rows, fetch, cap=None)
+    failed = {str(row.get("session_id")) for row in errors}
+    found = {url: [ref["id"] for ref in refs] for url, refs in by_url.items()}
     return Scan(by_url=found, read=frozenset(row.id for row in rows) - failed)
 
 
@@ -847,27 +1078,59 @@ def _handoff_target(session_id: str) -> str:
         return session_id
     seen = {session_id}
     current = session_id
+    start_owner: str | None = None
     for _ in range(HANDOFF_HOPS):
         try:
             conv = store.get_conversation(current)
+            if conv is not None and start_owner is None:
+                start_owner = _owner_of(conv, store)
         except Exception:  # noqa: BLE001 (post to where we are)
             break
         target = labels.label(conv.labels if conv else None, labels.HANDOFF_TO)
         if not target or target in seen:
+            break
+        # ``ae.*`` labels are not reserved: a hop to another owner's chat is never followed.
+        try:
+            nxt = store.get_conversation(target)
+            if nxt is None or _owner_of(nxt, store) != start_owner:
+                _logger.warning(
+                    "merge watcher: %s names a hand-off to %s, which has another owner; not "
+                    "followed",
+                    current,
+                    target,
+                )
+                break
+        except Exception:  # noqa: BLE001 (post to where we are)
             break
         seen.add(target)
         current = target
     return current
 
 
+def _owner_of(conv: Any, store: Any) -> str:
+    from omnigent.inner import ae_roles
+
+    return str(ae_roles._owner(conv, store))
+
+
 async def post_live(
-    app: FastAPI, identity: OwnerIdentity, session_id: str, text: str
+    app: FastAPI, identity: OwnerIdentity, session_id: str, text: str, *, follow: bool = True
 ) -> PostOutcome:
     """``POST /v1/sessions/{id}/events`` with *text* as a user message, as the owner.
 
-    A session that handed off to a new lead is not posted to: its ``ae.handoff_to`` is followed.
+    A session that handed off to a new lead is not posted to: its ``ae.handoff_to`` is followed,
+    unless *follow* is false (the caller already resolved and checked the destination). A
+    master chat whose owner set Off is never posted to (``"drop"``).
     """
-    session_id = await asyncio.to_thread(_handoff_target, session_id)
+    if follow:
+        session_id = await asyncio.to_thread(_handoff_target, session_id)
+    from ae_omni_policies import master_mode
+
+    if await asyncio.to_thread(master_mode.master_off, session_id):
+        # Off: merge notes, child prompt wakes and child reports into the master chat are
+        # dropped, not retried, so leaving Off floods nothing.
+        _logger.info("merge watcher: %s is a master chat set to Off; note dropped", session_id)
+        return "drop"
     headers = await identity.headers(session_id)
     if headers is None:
         _logger.warning(
@@ -904,6 +1167,12 @@ async def post_live(
         _logger.warning("merge watcher: posting to %s failed: %r", session_id, exc)
         return "retry"
     if response.status_code < 300:
+        from ae_omni_policies import compact_queue  # late: it imports this module
+
+        if denied := compact_queue.denied_reason(response.text):
+            # Never "retry": a refused post would ask the owner again on every tick.
+            _logger.warning("merge watcher: %s refused the note: %s", session_id, denied)
+            return "drop"
         return "posted"
     if response.status_code >= 400 and _WORKSPACE_GONE_RE.search(response.text):
         _logger.info(
@@ -921,6 +1190,10 @@ async def post_live(
     return "drop"
 
 
+#: The running watcher, for the routes that read its conflicts; ``None`` when it is off.
+current: MergeWatcher | None = None
+
+
 def start(app: FastAPI) -> asyncio.Task[None] | None:
     """Start the watcher on the running loop, or ``None`` when it is off."""
     if not enabled():
@@ -930,12 +1203,16 @@ def start(app: FastAPI) -> asyncio.Task[None] | None:
     if not settings.configured:
         _logger.info("merge watcher off: the server has no GitHub token (%s)", github.TOKEN_ENV)
         return None
+    from ae_omni_policies.router import release_kept_presses  # late: it imports this module
+
     identity = OwnerIdentity()
-    watcher = MergeWatcher(
+    global current
+    watcher = current = MergeWatcher(
         settings,
         discover=partial(discover_live, app, identity),
         post=partial(post_live, app, identity),
         store=StateFile(state_path()),
+        release=partial(release_kept_presses, app),
     )
     return asyncio.get_running_loop().create_task(watcher.run(), name="ae-merge-watch")
 

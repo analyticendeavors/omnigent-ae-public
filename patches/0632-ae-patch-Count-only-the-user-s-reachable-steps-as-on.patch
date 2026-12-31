@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:23:19 -0800
+Subject: [PATCH] [ae-patch] Count only the user's reachable steps as on you
+ and show the measured machine finish beside its unmeasured steps
+
+The slim bar's pill, the card header and the Your move strip now read counts.on_you, which a newer server counts only for user steps that can be acted on now; the strip title drops its now and later split. A view from an older server (no machine_unknown) takes on_you_now as on you and counts the rest as waiting.
+
+The machine finish block keeps the measured finish when some reachable machine steps have no measured time and adds a muted "+N steps with no time yet" line; with no measured work left it reads unknown with the same line. An older server's view keeps the named unknown step line.
+---
+ .../components/aeProgress/AeProgressSheet.tsx | 11 ++++-
+ .../aeProgress/AeProgressTrack.stories.tsx    |  4 ++
+ .../aeProgress/AeProgressTrack.test.tsx       | 38 +++++++++++----
+ .../components/aeProgress/aeProgressSample.ts | 18 ++++++--
+ web/src/lib/aeProgress.test.ts                | 46 +++++++++++++++----
+ web/src/lib/aeProgress.ts                     | 32 ++++++++-----
+ 6 files changed, 112 insertions(+), 37 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index bd785e72e5111d1d9bc8fb6b5df4eb434b59b28c..ed77e051e69df09524346ad0a65a7c5f6db111bb 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -17,6 +17,7 @@ import {
+   aeFinishedAsks,
+   aeFinishText,
+   aeMachineFinishText,
++  aeMachineUnknownText,
+   aeMovedSince,
+   aeMovedText,
+   aeOnYou,
+@@ -353,7 +354,13 @@ function MachineFinish({
+ }) {
+   const plan = view.plan!;
+   const finish = aeMachineFinishText(view, undefined, nowMs);
+-  const unknown = finish === "unknown" ? aeUnknownFinishText(view, nowMs) : null;
++  // A newer server counts the unmeasured steps; an older one names the first.
++  const unknown =
++    plan.machineUnknown !== null
++      ? aeMachineUnknownText(plan)
++      : finish === "unknown"
++        ? aeUnknownFinishText(view, nowMs)
++        : null;
+   const starts = aeAnswerStarts(view, nowMs);
+   const moved = aeMovedSince(seen, undefined, nowMs);
+   if (finish === null && plan.onYou === 0 && moved === null) return null;
+@@ -407,7 +414,7 @@ function YourMove({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+       className="mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[7px]"
+     >
+       <h3 className={cn(LABEL, "mb-0.5 font-normal", AE_PROGRESS_WARN_TEXT)}>
+-        {aeYourMoveTitle(plan, Math.max(plan.onYouNow, moves.length))}
++        {aeYourMoveTitle(Math.max(plan.onYou, moves.length))}
+       </h3>
+       <ul>
+         {moves.map((step, index) => (
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index 3bd8dfc8a91f13268637401286d2e9314e9a5df7..2882a3ac9f81429236f88040e028cbbb0f2ddf42 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -15,6 +15,7 @@ import {
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+   AE_PROGRESS_PLAN_SAMPLE,
++  AE_PROGRESS_PLAN_UNMEASURED_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS,
+   AE_PROGRESS_TOMORROW_SAMPLE,
+@@ -213,6 +214,9 @@ export const Plan: Story = { args: { ...PLAN, prs: [card(57)] } };
+ export const PlanOpen: Story = {
+   args: { ...PLAN, seen: AE_PROGRESS_SEEN_SAMPLE, open: "timeline" },
+ };
++export const PlanUnmeasuredOpen: Story = {
++  args: { ...PLAN, answer: AE_PROGRESS_PLAN_UNMEASURED_SAMPLE, open: "timeline" },
++};
+ export const PlanFirstLookOpen: Story = {
+   args: { ...PLAN, seen: { seen_at: null, since: null }, open: "timeline" },
+ };
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 2b4bc51d69e123cb070ec37c4a917f62ec1a90ea..6f13d8aec7b011f30445b69563064aa39f86e90a 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -15,6 +15,7 @@ import {
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+   AE_PROGRESS_PLAN_SAMPLE,
++  AE_PROGRESS_PLAN_UNMEASURED_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS,
+   AE_PROGRESS_SEEN_SAMPLE,
+@@ -92,11 +93,11 @@ describe("progress track", () => {
+     const row = await track();
+     expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("15 left");
+     const pill = screen.getByTestId("ae-progress-on-you");
+-    expect(pill).toHaveTextContent("4 on you");
++    expect(pill).toHaveTextContent("2 on you");
+     expect(pill).toHaveClass("border-warning", ...AMBER);
+     expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^machine ~1:10/);
+     expect(screen.getByTestId("ae-progress-bar").children).toHaveLength(25);
+-    expect(row).toHaveAccessibleName(/^Progress: 15 left, 4 on you, machine work done about /);
++    expect(row).toHaveAccessibleName(/^Progress: 15 left, 2 on you, machine work done about /);
+   });
+ 
+   it("gives way by the row's own width: the finish, the bar, the pill", async () => {
+@@ -314,9 +315,9 @@ describe("progress sheet from a newer server", () => {
+     const sheet = await openSheet();
+     expect(within(sheet).getByRole("heading", { level: 3, name: "15 left" })).toBeInTheDocument();
+     expect(within(sheet).getByText("10 done today")).toHaveClass("text-success");
+-    expect(sheet).toHaveTextContent("5 running · 4 on you · 6 waiting to start");
++    expect(sheet).toHaveTextContent("5 running · 2 on you · 8 waiting to start");
+     expect(within(sheet).getByText("5 running")).toHaveClass("text-brand-accent");
+-    expect(within(sheet).getByText("4 on you")).toHaveClass(...AMBER);
++    expect(within(sheet).getByText("2 on you")).toHaveClass(...AMBER);
+   });
+ 
+   it("tells the machine finish, the waits and what each answer starts", async () => {
+@@ -324,12 +325,31 @@ describe("progress sheet from a newer server", () => {
+     await openSheet();
+     const block = screen.getByTestId("ae-progress-machine");
+     expect(block).toHaveTextContent(/Machine work done\s*about 1:10/);
+-    expect(block).toHaveTextContent("Then 4 wait on you; each answer starts its next step");
++    expect(block).toHaveTextContent("Then 2 wait on you; each answer starts its next step");
++    expect(block).not.toHaveTextContent("with no time yet");
+     expect(block).toHaveTextContent("~45 min more");
+     expect(await within(block).findByText("+38 min (2 asks)")).toHaveClass(...AMBER);
+     expect(block).toHaveTextContent(/Moved since 9:51/);
+   });
+ 
++  it("keeps the measured machine finish and counts the steps with no time yet", async () => {
++    setup(AE_PROGRESS_PLAN_UNMEASURED_SAMPLE);
++    await openSheet();
++    const block = screen.getByTestId("ae-progress-machine");
++    expect(block).toHaveTextContent(/Machine work done\s*about 1:10/);
++    expect(within(block).getByText("+1 step with no time yet")).toHaveClass(
++      "text-muted-foreground",
++    );
++  });
++
++  it("says unknown with the count when no measured machine work is left", async () => {
++    setup({ ...AE_PROGRESS_PLAN_SAMPLE, machine_finish_at: null, machine_unknown: 2 });
++    await openSheet();
++    const block = screen.getByTestId("ae-progress-machine");
++    expect(block).toHaveTextContent(/Machine work done\s*unknown/);
++    expect(block).toHaveTextContent("+2 steps with no time yet");
++  });
++
+   it("drops the answer clause when no answer starts measured work", async () => {
+     const plan = AE_PROGRESS_PLAN_SAMPLE;
+     const asks = plan.asks.map((ask) => ({
+@@ -342,7 +362,7 @@ describe("progress sheet from a newer server", () => {
+     setup({ ...plan, asks });
+     await openSheet();
+     const block = screen.getByTestId("ae-progress-machine");
+-    expect(block).toHaveTextContent("Then 4 wait on you");
++    expect(block).toHaveTextContent("Then 2 wait on you");
+     expect(block).not.toHaveTextContent("each answer");
+     expect(block).not.toHaveTextContent("Moved since");
+   });
+@@ -351,10 +371,10 @@ describe("progress sheet from a newer server", () => {
+     setup(AE_PROGRESS_PLAN_SAMPLE);
+     await openSheet();
+     const strip = within(screen.getByTestId("ae-progress-your-move"));
+-    expect(strip.getByRole("heading")).toHaveTextContent("Your move · 2 now, 2 later");
++    expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 2$/);
+     const moves = strip.getAllByRole("listitem");
+     expect(moves.map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^Vote: Follow, On-sale, Accesssince 8:59/),
++      expect.stringMatching(/^Vote on Follow, On-sale, Accesssince 8:59/),
+       expect.stringMatching(/^Send the Find the Others replysince 9:41/),
+     ]);
+   });
+@@ -443,7 +463,7 @@ describe("progress sheet from a newer server", () => {
+       rowOf("Regulars PR 346 CI, merge, deploy").getByRole("link", { name: "PR #346" }),
+     ).toHaveAttribute("href", "https://github.com/example/drizzle/pull/346");
+     unfold("Polish audit, top nav");
+-    const vote = rowOf("Owner vote on polish changes");
++    const vote = rowOf("Vote on the polish changes");
+     expect(vote.getByText("YOU")).toBeInTheDocument();
+     expect(vote.getByRole("img", { name: "Next" })).toHaveClass("border-dashed", "border-warning");
+   });
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 3dcd7ead640fd167df373197bf0a133c870768d2..95da94b9dcfbe9f61d8dfff7b9b81d99e241e9ab 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -201,7 +201,8 @@ export const AE_PROGRESS_NEEDS_YOU_SAMPLE = withWait(null, { state: "needs_you"
+ 
+ // ---------------------------------------------------------------------------
+ // A long evening's chat, from a newer server: 11 asks (3 of them finished and
+-// gone from the live record), 21 live steps, 4 waits on the user (2 reachable).
++// gone from the live record), 21 live steps, 4 waits on the user: 2 reachable
++// (on you), 2 still behind open work (counted as waiting).
+ // Every name is made up. The clock is 10:01 PM on 2026-12-08, viewer's zone.
+ 
+ const pm = (hour: number, minute: number, day = 8) =>
+@@ -221,9 +222,10 @@ const done = (id: string, ask: string, name: string, endedAt: number) =>
+ 
+ export const AE_PROGRESS_PLAN_SAMPLE = {
+   has_record: true,
+-  counts: { done: 6, running: 5, total: 21, left: 15, on_you: 4, on_you_now: 2, waiting: 6 },
++  counts: { done: 6, running: 5, total: 21, left: 15, on_you: 2, on_you_now: 2, waiting: 8 },
+   finish_at: pm(1, 55, 9),
+   machine_finish_at: pm(1, 10, 9),
++  machine_unknown: 0,
+   finish_unknown: false,
+   unknown_step: null,
+   waits_on_user: true,
+@@ -301,7 +303,7 @@ export const AE_PROGRESS_PLAN_SAMPLE = {
+       waits_on_you: true,
+       checkpoints: [
+         done("s10", "r4", "Follow, On-sale, Access vote page", pm(20, 59)),
+-        plan("s11", "r4", "Vote: Follow, On-sale, Access", "needs_you", {
++        plan("s11", "r4", "Vote on Follow, On-sale, Access", "needs_you", {
+           owner: "user",
+           owner_label: "You",
+           kind: "wait",
+@@ -335,7 +337,7 @@ export const AE_PROGRESS_PLAN_SAMPLE = {
+           started_at: pm(21, 39),
+           remaining_min: 15,
+         }),
+-        plan("s15", "r5", "Owner vote on polish changes", "next", {
++        plan("s15", "r5", "Vote on the polish changes", "next", {
+           owner: "user",
+           owner_label: "You",
+           kind: "wait",
+@@ -381,7 +383,7 @@ export const AE_PROGRESS_PLAN_SAMPLE = {
+           started_at: pm(21, 55),
+           remaining_min: 24,
+         }),
+-        plan("s19", "r7", "Owner vote on sponsor credit", "next", {
++        plan("s19", "r7", "Vote on sponsor credit", "next", {
+           owner: "user",
+           owner_label: "You",
+           kind: "wait",
+@@ -495,6 +497,12 @@ export const AE_PROGRESS_SEEN_SAMPLE = {
+   },
+ };
+ 
++/** The plan sample with one reachable machine step that has no measured time yet. */
++export const AE_PROGRESS_PLAN_UNMEASURED_SAMPLE = {
++  ...AE_PROGRESS_PLAN_SAMPLE,
++  machine_unknown: 1,
++};
++
+ /** The plan sample with a 60-step first ask, for the mini bar's width bound. */
+ export const AE_PROGRESS_LONG_ASK_SAMPLE = {
+   ...AE_PROGRESS_PLAN_SAMPLE,
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index b7cd6e3351e97bf8d7713de1e5ba38ddbdce17b5..fc7710c5a18d605e3353e8fa8ee3902ec306bede 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -20,6 +20,7 @@ import {
+   aeLeft,
+   aeLeftText,
+   aeMachineFinishText,
++  aeMachineUnknownText,
+   aeMovedSince,
+   aeMovedText,
+   aeOwnerRole,
+@@ -246,12 +247,20 @@ describe("the plan from a newer server", () => {
+   it("reads the buckets, the machine finish and the finished list", () => {
+     expect(view.plan).toEqual({
+       left: 15,
+-      onYou: 4,
+-      onYouNow: 2,
+-      waiting: 6,
++      onYou: 2,
++      waiting: 8,
+       machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
++      machineUnknown: 0,
++    });
++    expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 2, waiting: 8 });
++    // An older server counted later waits in on_you: only on_you_now is on the user.
++    const counts = { ...AE_PROGRESS_PLAN_SAMPLE.counts, on_you: 4, waiting: 6 };
++    const old = { ...AE_PROGRESS_PLAN_SAMPLE, machine_unknown: undefined, counts };
++    expect(parseAeProgress(old)!.plan).toMatchObject({
++      onYou: 2,
++      waiting: 8,
++      machineUnknown: null,
+     });
+-    expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 4, waiting: 6 });
+     expect(aeLeftText(15)).toBe("15 left");
+     expect(aeLeftText(0)).toBe("All done");
+     expect(view.finished).toHaveLength(5);
+@@ -302,16 +311,16 @@ describe("the plan from a newer server", () => {
+     expect(segments).toHaveLength(25);
+     expect(segments.filter((s) => s === "done")).toHaveLength(10);
+     expect(segments.slice(10, 15)).toEqual(Array(5).fill("running"));
+-    expect(segments.slice(15, 19)).toEqual(Array(4).fill("you"));
++    expect(segments.slice(15, 17)).toEqual(Array(2).fill("you"));
++    expect(segments.slice(17)).toEqual(Array(8).fill("waiting"));
+   });
+ 
+   it("lists the reachable waits on the user, longest waiting first", () => {
+     expect(aeYourMoves(view).map((s) => s.name)).toEqual([
+-      "Vote: Follow, On-sale, Access",
++      "Vote on Follow, On-sale, Access",
+       "Send the Find the Others reply",
+     ]);
+-    expect(aeYourMoveTitle(view.plan!, 2)).toBe("Your move · 2 now, 2 later");
+-    expect(aeYourMoveTitle({ ...view.plan!, onYou: 2 }, 2)).toBe("Your move · 2 now");
++    expect(aeYourMoveTitle(2)).toBe("Your move · 2");
+   });
+ 
+   it("tells the machine finish and what each answer starts", () => {
+@@ -323,14 +332,31 @@ describe("the plan from a newer server", () => {
+     expect(aeAnswerStarts(flat, EVENING)).toBeNull();
+     const unmeasured = {
+       ...view,
+-      plan: { ...view.plan!, machineFinishAt: null },
++      plan: { ...view.plan!, machineFinishAt: null, machineUnknown: 1 },
+       finishUnknown: true,
+     };
+     expect(aeMachineFinishText(unmeasured)).toBe("unknown");
+     expect(aeTrackFinish(unmeasured)).toBe("finish unknown");
++    // A newer server with nothing unmeasured and no finish has none to tell.
++    const nothing = { ...unmeasured, plan: { ...unmeasured.plan, machineUnknown: 0 } };
++    expect(aeMachineFinishText(nothing)).toBeNull();
++    // An older server sends no count: finish_unknown decides, as before.
++    const older = { ...unmeasured, plan: { ...unmeasured.plan, machineUnknown: null } };
++    expect(aeMachineFinishText(older)).toBe("unknown");
+     expect(plain(aeTrackLabel(view, "en-US", EVENING))).toBe(
+-      "Progress: 15 left, 4 on you, machine work done about 1:10 AM Wed. Open the timeline",
++      "Progress: 15 left, 2 on you, machine work done about 1:10 AM Wed. Open the timeline",
++    );
++  });
++
++  it("counts the machine steps with no time yet beside the finish", () => {
++    expect(aeMachineUnknownText(view.plan!)).toBeNull();
++    expect(aeMachineUnknownText({ ...view.plan!, machineUnknown: 1 })).toBe(
++      "+1 step with no time yet",
++    );
++    expect(aeMachineUnknownText({ ...view.plan!, machineUnknown: 3 })).toBe(
++      "+3 steps with no time yet",
+     );
++    expect(aeMachineUnknownText({ ...view.plan!, machineUnknown: null })).toBeNull();
+   });
+ 
+   it("writes one line per ask", () => {
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index abcf4d8316fe4b5803d230fc7553d42f586c2c21..de695b682c20e6016b0f351f84b555cf8808637e 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -69,11 +69,13 @@ export interface AeProgressFinished {
+ /** The open steps by bucket, which sum to `left`, and the machine finish. Newer servers only. */
+ export interface AeProgressPlan {
+   left: number;
++  /** The user's steps they can act on now; one still behind open work counts as waiting. */
+   onYou: number;
+-  onYouNow: number;
+   waiting: number;
+-  /** When every open machine step not behind a wait on the user is done. */
++  /** When the measured open machine work not behind a wait on the user is done. */
+   machineFinishAt: number | null;
++  /** Reachable machine steps with no measured time, which the finish leaves out; null when old. */
++  machineUnknown: number | null;
+ }
+ 
+ export interface AeProgressUnplaced {
+@@ -144,13 +146,16 @@ function parseCheckpoint(raw: Json): AeProgressCheckpoint {
+ function parsePlan(counts: Json, raw: Json): AeProgressPlan | null {
+   const left = num(counts.left);
+   if (left === null) return null;
+-  const onYou = num(counts.on_you) ?? 0;
++  const sent = num(counts.on_you) ?? 0;
++  const machineUnknown = num(raw.machine_unknown);
++  // An older server also counted the user's later steps in on_you; on_you_now is the reachable part.
++  const onYou = machineUnknown === null ? Math.min(sent, num(counts.on_you_now) ?? 0) : sent;
+   return {
+     left,
+     onYou,
+-    onYouNow: Math.min(onYou, num(counts.on_you_now) ?? 0),
+-    waiting: num(counts.waiting) ?? 0,
++    waiting: (num(counts.waiting) ?? 0) + sent - onYou,
+     machineFinishAt: num(raw.machine_finish_at),
++    machineUnknown,
+   };
+ }
+ 
+@@ -505,13 +510,10 @@ export function aeYourMoves(view: AeProgressView): AeProgressCheckpoint[] {
+     .sort((a, b) => (a.waitingSince ?? Infinity) - (b.waitingSince ?? Infinity));
+ }
+ 
+-/** "Your move · 2 now, 2 later". */
+-export function aeYourMoveTitle(plan: AeProgressPlan, now: number): string {
+-  const later = plan.onYou - now;
+-  return `Your move · ${now} now${later > 0 ? `, ${later} later` : ""}`;
+-}
++/** "Your move · 2". */
++export const aeYourMoveTitle = (count: number) => `Your move · ${count}`;
+ 
+-/** The machine finish; "unknown" when a reachable step has no measured time. */
++/** The machine finish; "unknown" when only steps with no measured time are left. */
+ export function aeMachineFinishText(
+   view: AeProgressView,
+   locale?: string,
+@@ -519,9 +521,17 @@ export function aeMachineFinishText(
+ ): string | null {
+   const at = view.plan?.machineFinishAt ?? null;
+   if (at !== null) return aeAboutClock(at, locale, nowMs);
++  const unmeasured = view.plan?.machineUnknown ?? null;
++  if (unmeasured !== null) return unmeasured > 0 ? "unknown" : null;
+   return view.finishUnknown ? "unknown" : null;
+ }
+ 
++/** "+2 steps with no time yet": the reachable machine steps the finish leaves out. */
++export function aeMachineUnknownText(plan: AeProgressPlan): string | null {
++  const count = plan.machineUnknown ?? 0;
++  return count > 0 ? `+${count} ${count === 1 ? "step" : "steps"} with no time yet` : null;
++}
++
+ /** "~45 min more": the most any one answer starts now; null when none starts anything measured. */
+ export function aeAnswerStarts(view: AeProgressView, nowMs: number): string | null {
+   const most = Math.max(

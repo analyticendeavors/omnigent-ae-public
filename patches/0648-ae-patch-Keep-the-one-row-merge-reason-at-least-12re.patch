@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:47:54 -0800
+Subject: [PATCH] [ae-patch] Keep the one-row merge reason at least 12rem wide
+ and skip the waiting-list read for a running chat's updates
+
+A long base branch in the merge button's label squeezed the one-row reason to a few
+letters; the reason now keeps at least 12rem from 30rem up, so the buttons wrap below it.
+A stream update for a running chat no longer rereads the waiting list, because a running
+chat's open cards are not shown; a partial row with no status is still read.
+---
+ web/src/components/AePrCards.test.tsx         |  4 +-
+ web/src/components/AePrCards.tsx              |  3 +-
+ .../SessionUpdatesProvider.aeCards.test.tsx   | 38 ++++++++++++++++---
+ web/src/hooks/SessionUpdatesProvider.tsx      |  6 ++-
+ 4 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index cba6f164b8d3eb1d82fa54b86f5c19a77d505032..363b2d61f182645ddc53252cfec489a70628f71f 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -418,7 +418,9 @@ describe("AePrCards", () => {
+       expect(group.className).toContain("@[30rem]/aepr:flex-row");
+       expect(group.className).toContain("@[30rem]/aepr:items-center");
+       expect(why.className).toContain("@[30rem]/aepr:flex-1");
+-      expect(why.className).toContain("@[30rem]/aepr:min-w-0");
++      // A long branch in the button label wraps the buttons below, never squeezes the reason.
++      expect(why.className).toContain("@[30rem]/aepr:min-w-[12rem]");
++      expect(why.className).not.toContain("min-w-0");
+       expect(row.className).toContain("@[30rem]/aepr:flex-none");
+       expect([...group.children].slice(0, 2)).toEqual([why, row]);
+       expect(within(row).queryByRole("radiogroup")).toBeNull();
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 03637ae157dfdae0677619038ad8e3c6b070a629..93c819e7d921247542422321074a99ac3e45168c 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -387,7 +387,8 @@ export function ConfirmMerge({
+         <p
+           className={cn(
+             "text-sm text-muted-foreground wrap-anywhere",
+-            oneRow && "@[30rem]/aepr:min-w-0 @[30rem]/aepr:flex-1",
++            // At least 12rem: a long branch in the button label wraps the buttons below.
++            oneRow && "@[30rem]/aepr:min-w-[12rem] @[30rem]/aepr:flex-1",
+           )}
+           data-testid="ae-pr-recommended-why"
+         >
+diff --git a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+index 024093bff29231ed48c6c4c07c4c4fde00498dd9..ca1a1b7e46fb2ff4146263b52e33dbf401ce18b0 100644
+--- a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+@@ -77,7 +77,10 @@ function frameHandler(): (frame: unknown) => void {
+   return call[0] as unknown as (frame: unknown) => void;
+ }
+ 
+-const changed = (id: string) => ({ type: "changed", items: [{ ...conv(id), status: "running" }] });
++const changed = (id: string, status = "running") => ({
++  type: "changed",
++  items: [{ ...conv(id), status }],
++});
+ const waitingReads = () =>
+   fetchMock.mock.calls.filter(([url]) => String(url).includes("/v1/ae/cards/waiting")).length;
+ 
+@@ -109,13 +112,13 @@ describe("SessionUpdatesProvider and open question cards", () => {
+     expect(screen.getByTestId("mark").textContent).toBe("1");
+     const handler = frameHandler();
+     // A chat with no card changing reads nothing.
+-    act(() => handler(changed("conv_b")));
++    act(() => handler(changed("conv_b", "idle")));
+     expect(waitingReads()).toBe(0);
+     // A burst of updates for the marked chat reads the list once.
+     act(() => {
+-      handler(changed("conv_a"));
+-      handler(changed("conv_a"));
+-      handler(changed("conv_a"));
++      handler(changed("conv_a", "idle"));
++      handler(changed("conv_a", "idle"));
++      handler(changed("conv_a", "idle"));
+     });
+     await waitFor(() => expect(screen.getByTestId("mark").textContent).toBe("0"));
+     // The burst's held changes are not read again once the first read cleared the chat.
+@@ -148,7 +151,7 @@ describe("SessionUpdatesProvider and open question cards", () => {
+       );
+       const handler = frameHandler();
+       for (let i = 0; i < 10; i += 1) {
+-        act(() => handler(changed("conv_a")));
++        act(() => handler(changed("conv_a", "idle")));
+         // eslint-disable-next-line no-await-in-loop -- each second of the stream runs in order
+         await act(async () => {
+           await vi.advanceTimersByTimeAsync(1_000);
+@@ -160,4 +163,27 @@ describe("SessionUpdatesProvider and open question cards", () => {
+       vi.useRealTimers();
+     }
+   });
++
++  it("skips the read for a running chat's frame, but not for a frame with no status", async () => {
++    const client = new QueryClient();
++    seed(client);
++    render(
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <SessionUpdatesProvider>
++            <Mark />
++          </SessionUpdatesProvider>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    const handler = frameHandler();
++    // A running chat's cards are hidden, so its stream reads nothing.
++    act(() => handler(changed("conv_a")));
++    expect(waitingReads()).toBe(0);
++    // Frames carry partial rows: one without a status is still read.
++    const { status: _status, ...partial } = changed("conv_a").items[0];
++    act(() => handler({ type: "changed", items: [partial] }));
++    await waitFor(() => expect(screen.getByTestId("mark").textContent).toBe("0"));
++    expect(waitingReads()).toBe(1);
++  });
+ });
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index 7cc534c1b26ec89ef307b867e768d3cb0917f857..3aaddfe2b71af77e571623f63f76500860f60663 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -398,7 +398,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+         case "snapshot":
+         case "changed": {
+           syncCommentsFingerprints(frame.items);
+-          if (frame.type === "changed") aeCards.changed(frame.items.map((item) => item.id));
++          // A running chat's cards are hidden (aeCardsShown), so its frames need no read;
++          // a partial row with no status still counts.
++          if (frame.type === "changed") {
++            aeCards.changed(frame.items.filter((i) => i.status !== "running").map((i) => i.id));
++          }
+           if (frame.type === "snapshot") {
+             // A snapshot restates the full watch-set, so fingerprints for
+             // sessions outside it are de-watched leftovers — prune them to

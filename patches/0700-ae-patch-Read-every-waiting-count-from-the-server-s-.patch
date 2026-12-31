@@ -1,0 +1,950 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:04:21 -0800
+Subject: [PATCH] [ae-patch] Read every waiting count from the server's one
+ list, poll it every 5 s with If-None-Match, name what the work waits on when
+ no finish is known, and clear the pill above the phone line (round 4 W1, W3,
+ W6, W7)
+
+---
+ web/src/components/AeActionDock.test.tsx      |   5 +-
+ web/src/components/AeActionDock.tsx           |  18 +-
+ .../aeProgress/AeProgressTrack.test.tsx       |  16 +-
+ .../components/aeProgress/AeProgressTrack.tsx |  22 ++-
+ .../aeProgress/AeTrackPillGap.test.tsx        |  17 ++
+ .../SessionUpdatesProvider.aeCards.test.tsx   |  34 +++-
+ web/src/lib/aeComposerAnswer.ts               |   3 +-
+ web/src/lib/aeOneList.test.ts                 |  90 ++++++++++
+ web/src/lib/aeProgress.test.ts                |   4 +
+ web/src/lib/aeProgress.ts                     |  51 ++++++
+ web/src/lib/aeWaitingCards.test.ts            |  54 ++----
+ web/src/lib/aeWaitingCards.ts                 | 165 +++++++++++++-----
+ web/src/shell/Sidebar.aeStatus.test.tsx       |   5 +-
+ 13 files changed, 374 insertions(+), 110 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeTrackPillGap.test.tsx
+ create mode 100644 web/src/lib/aeOneList.test.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 42bb6b3f1ab67fccb3155d8c4ef8edb4e7b3704e..40a8c814284ce165c6e6c280fe8ac89efa952cc2 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2030,6 +2030,7 @@ describe("the dock with this chat's open questions", () => {
+     progress: object | null,
+     items: AeWaitingItem[],
+     pending: Question[] = [],
++    bySession?: Record<string, number>,
+   ) {
+     serve({});
+     const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
+@@ -2047,6 +2048,7 @@ describe("the dock with this chat's open questions", () => {
+         counts: {},
+         total: items.length,
+         degraded: [],
++        ...(bySession ? { counts_by_session: bySession } : {}),
+       });
+     });
+     return view;
+@@ -2096,7 +2098,8 @@ describe("the dock with this chat's open questions", () => {
+   });
+ 
+   it("opens the tray on the questions and the chat's steps, the Timeline fold after them", async () => {
+-    renderWithQuestions(PLAN_WITH_CARD, [ask(), OWNERS]);
++    // The two cards and the step s17 no card covers: the server counts 3 for this chat.
++    renderWithQuestions(PLAN_WITH_CARD, [ask(), OWNERS], [], { s1: 3 });
+     await screen.findByTestId("ae-progress-left");
+     const track = screen.getByTestId("ae-progress-track");
+     expect(within(track).getByTestId("ae-progress-on-you")).toHaveTextContent("3 on you");
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 147ee2fd0133f1e1a309a8b297bf3b3bbe4c025f..3c9cc4cd3ccd879390e1855c6920271dc1e51c0f 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -91,11 +91,14 @@ import {
+   postAeHandoffSnooze,
+ } from "@/lib/aeCompactSuggestion";
+ import { aeLimitGateShort, aeLimitGateText } from "@/lib/aeLimitGate";
+-import { aeProgressShows } from "@/lib/aeProgress";
++import { aeProgressShows, aeWaitWord } from "@/lib/aeProgress";
+ import {
+   aeChatQuestions,
+   aeOnYouCount,
++  aeWaitingIsOwn,
++  aeWaitingOrder,
+   useAeCardHold,
++  useAeWaitingList,
+   useAeWaitingShown,
+ } from "@/lib/aeWaitingCards";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+@@ -908,14 +911,14 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const progress = aeProgressShows(view) ? view : null;
+   // This chat's open questions, from the list the sidebar already polls: they open the tray
+   // first, and with no record they alone make the track and the tray.
+-  const waiting = useAeWaitingShown();
++  const waitingList = useAeWaitingList().data;
++  const waiting = waitingList?.items;
+   // Other chats' waits show only in the master chat; every other chat lists its own and those
+   // of the family chats it started.
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+   const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
+   const questions = aeChatQuestions(waiting, sessionId, family);
+-  const cardsOnYou = aeOnYouCount(progress, waiting, sessionId, family);
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+@@ -930,7 +933,13 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   });
+   // A chat paused on a pop-up gets the track and tray with no cards: its band and paused pill.
+   const pane = hasCards || rowsOnYou > 0 || popups.length > 0;
+-  const onYou = cardsOnYou + rowsOnYou;
++  // The server's one count for this chat and its family: every surface shows the same number.
++  const onYou = aeOnYouCount(waitingList, sessionId, family, progress?.plan?.onYou ?? 0);
++  // The first thing on the owner, named on the track when no finish can be told.
++  const firstOwn = aeWaitingOrder(waiting ?? []).find((i) => aeWaitingIsOwn(i, sessionId, family));
++  const firstWait = firstOwn
++    ? aeWaitWord(firstOwn.id.startsWith("prstep:") ? "merge" : firstOwn.kind)
++    : null;
+   // A master chat with nothing of its own shows just a "Your move · N" pill for every chat's
+   // waits, which opens the same tray at the inbox; no strip.
+   const othersWaiting = !pane && isMaster ? inbox.length : 0;
+@@ -1113,6 +1122,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           nowMs={nowMs}
+           onYou={onYou}
+           paused={popups.length}
++          wait={firstWait}
+           open={timelineOpen}
+           controls={timelineOpen ? trayId : undefined}
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 5b3653e4a4d50fe4c44ee6640ddbe97a9c13a92d..718554169c46f18d46236c731e49e54f8193f340 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -705,8 +705,12 @@ describe("questions first in the open pane", () => {
+   });
+ 
+   it("counts a card plus a step no card covers, and a covered step once", async () => {
+-    // Two reachable steps on the user (s11, s17); s11 waits on the listed card.
+-    setup(plan({ cards: { s11: "card_budget" } }), null, [question()]);
++    // Two reachable steps on the user (s11, s17); s11 waits on the listed card, so the server
++    // lists the card and the step s17: 2 for this chat.
++    setup(plan({ cards: { s11: "card_budget" } }), null, [
++      question(),
++      question({ id: "step:conv_progress_track:s17", kind: "task" }),
++    ]);
+     // The pill shows the card alone until the record arrives.
+     await screen.findByTestId("ae-progress-left");
+     expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent(/^2 on you$/);
+@@ -714,7 +718,11 @@ describe("questions first in the open pane", () => {
+   });
+ 
+   it("adds a card no step names to the steps on the user", async () => {
+-    setup(AE_PROGRESS_PLAN_SAMPLE, null, [question()]);
++    setup(AE_PROGRESS_PLAN_SAMPLE, null, [
++      question(),
++      question({ id: "step:conv_progress_track:s11", kind: "task" }),
++      question({ id: "step:conv_progress_track:s17", kind: "task" }),
++    ]);
+     await screen.findByTestId("ae-progress-left");
+     expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent(/^3 on you$/);
+   });
+@@ -725,7 +733,7 @@ describe("questions first in the open pane", () => {
+       question({ id: "step:conv_progress_track:s17", kind: "task" }),
+     ]);
+     await screen.findByTestId("ae-progress-left");
+-    expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent(/^2 on you$/);
++    expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent(/^1 on you$/);
+   });
+ 
+   it("shows the pill alone with open questions and no progress record", async () => {
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 1e0c5f33b36e6b73fd2872bafa0ccddba0fadd90..0f18d7cbbb9a22dca70327c01b8a007b0f6f9e76 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -13,6 +13,7 @@ import {
+   aeLeftSegments,
+   aeTrackFinish,
+   aeTrackLabel,
++  aeTrackWaitLine,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+ import { cn } from "@/lib/utils";
+@@ -27,7 +28,10 @@ import { AeProgressBar } from "./AeProgressMarks";
+ const FINISH_GONE = "@max-[260px]:hidden";
+ const BLOCKS_GONE = "@max-[200px]:hidden";
+ const LINE_SHOWN = "hidden @max-[200px]:flex";
+-const ROW_ABOVE_LINE = "@max-[200px]:pb-1";
++// The 3 px line sits 1 px off the 24 px button's bottom (top at 20 px). The row ends 8 px up
++// and the pill is 16 px tall there, so 4 px stay clear between the pill and the line.
++const ROW_ABOVE_LINE = "@max-[200px]:pb-2 @max-[200px]:leading-4";
++const PILL_ABOVE_LINE = "@max-[200px]:leading-[14px]";
+ const PILL_GONE = "@max-[110px]:hidden";
+ 
+ function OnYouPill({ onYou, className }: { onYou: number; className?: string }) {
+@@ -36,6 +40,7 @@ function OnYouPill({ onYou, className }: { onYou: number; className?: string })
+       data-testid="ae-progress-on-you"
+       className={cn(
+         "min-w-0 shrink-0 truncate rounded-full border border-warning px-2 text-[13px] leading-[18px] font-semibold @max-[200px]:shrink",
++        PILL_ABOVE_LINE,
+         AE_PROGRESS_WARN_TEXT,
+         className,
+       )}
+@@ -52,6 +57,7 @@ function PausedPill({ paused, className }: { paused: number; className?: string
+       data-testid="ae-progress-paused"
+       className={cn(
+         "shrink-0 rounded-full border border-brand-accent bg-brand-accent px-2 text-[13px] leading-[18px] font-semibold whitespace-nowrap text-white",
++        PILL_ABOVE_LINE,
+         className,
+       )}
+     >
+@@ -65,11 +71,13 @@ function TrackRow({
+   nowMs,
+   onYou,
+   paused,
++  wait,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+   onYou: number;
+   paused: number;
++  wait?: string | null;
+ }) {
+   if (!view) {
+     return (
+@@ -80,7 +88,8 @@ function TrackRow({
+     );
+   }
+   const segments = aeLeftSegments(view);
+-  const finish = aeTrackFinish(view, undefined, nowMs);
++  // With no finish to tell, the counts and what holds the work up take its place (vote 3A).
++  const finish = aeTrackWaitLine(view.plan, wait) ?? aeTrackFinish(view, undefined, nowMs);
+   return (
+     <>
+       <span
+@@ -149,12 +158,17 @@ export const AeProgressTrack = forwardRef<
+     onYou: number;
+     /** This chat's pop-ups, which pause it: the pink pill's count. */
+     paused?: number;
++    /** What the first wait on the owner is ("vote", "merge"), for the line with no finish. */
++    wait?: string | null;
+     open: boolean;
+     /** The tray's id, while it is open. */
+     controls?: string;
+     onClick: () => void;
+   }
+->(function AeProgressTrack({ view, nowMs, onYou, paused = 0, open, controls, onClick }, ref) {
++>(function AeProgressTrack(
++  { view, nowMs, onYou, paused = 0, wait = null, open, controls, onClick },
++  ref,
++) {
+   return (
+     // type="button": this sits inside the composer's form. The container
+     // queries inside measure this button, so its row is a child.
+@@ -168,7 +182,7 @@ export const AeProgressTrack = forwardRef<
+       onClick={onClick}
+       className="@container relative order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+     >
+-      <TrackRow view={view} nowMs={nowMs} onYou={onYou} paused={paused} />
++      <TrackRow view={view} nowMs={nowMs} onYou={onYou} paused={paused} wait={wait} />
+     </button>
+   );
+ });
+diff --git a/web/src/components/aeProgress/AeTrackPillGap.test.tsx b/web/src/components/aeProgress/AeTrackPillGap.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c3ce69ed4fbce218c6c827f3971a9d565f7552f
+--- /dev/null
++++ b/web/src/components/aeProgress/AeTrackPillGap.test.tsx
+@@ -0,0 +1,17 @@
++// W7: on a phone the "N on you" pill keeps clear space above the thin progress line.
++import { render, screen } from "@testing-library/react";
++import { describe, expect, it } from "vitest";
++import { AeProgressTrack } from "@/components/aeProgress/AeProgressTrack";
++import { parseAeProgress } from "@/lib/aeProgress";
++import { AE_PROGRESS_PLAN_SAMPLE } from "./aeProgressSample";
++
++describe("W7: the pill and the line", () => {
++  it("ends the row 8 px up and draws a 16 px pill under 200 px, 4 px above the line", () => {
++    const view = parseAeProgress(AE_PROGRESS_PLAN_SAMPLE)!;
++    render(<AeProgressTrack view={view} nowMs={0} onYou={2} open={false} onClick={() => {}} />);
++    const pill = screen.getByTestId("ae-progress-on-you");
++    expect(pill.className).toContain("@max-[200px]:leading-[14px]");
++    expect(pill.parentElement!.className).toContain("@max-[200px]:pb-2");
++    expect(screen.getByTestId("ae-progress-line").className).toContain("bottom-px");
++  });
++});
+diff --git a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+index 21d241f84b39a6b153088c2b52d6a9e7c1629232..4cc0a4ea6cd1229faf192abbfe52660a3f056517 100644
+--- a/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.aeCards.test.tsx
+@@ -1,5 +1,5 @@
+ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -92,9 +92,25 @@ beforeEach(() => {
+     status: 200,
+     json: async () => listOf([]),
+   }));
++  // The poller's read on mount still finds the card open; the provider's reread finds it gone.
++  fetchMock.mockImplementationOnce(async () => ({
++    ok: true,
++    status: 200,
++    json: async () => listOf([card]),
++  }));
+ });
+ 
+-afterEach(() => cleanup());
++// The tab sits in the background so the 5 s poll is paused: past the poller's one read on mount,
++// every read counted below is the provider's own.
++beforeEach(() => focusManager.setFocused(false));
++afterEach(() => {
++  focusManager.setFocused(undefined);
++  cleanup();
++});
++async function settled(): Promise<number> {
++  await waitFor(() => expect(waitingReads()).toBe(1));
++  return waitingReads();
++}
+ 
+ describe("SessionUpdatesProvider and open question cards", () => {
+   it("rereads the waiting list once when a marked chat changes, and the mark clears", async () => {
+@@ -110,10 +126,11 @@ describe("SessionUpdatesProvider and open question cards", () => {
+       </QueryClientProvider>,
+     );
+     expect(screen.getByTestId("mark").textContent).toBe("1");
++    const base = await settled();
+     const handler = frameHandler();
+     // A chat with no card changing reads nothing.
+     act(() => handler(changed("conv_b", "idle")));
+-    expect(waitingReads()).toBe(0);
++    expect(waitingReads()).toBe(base);
+     // A burst of updates for the marked chat reads the list once.
+     act(() => {
+       handler(changed("conv_a", "idle"));
+@@ -127,7 +144,7 @@ describe("SessionUpdatesProvider and open question cards", () => {
+         setTimeout(r, 5_100);
+       });
+     });
+-    expect(waitingReads()).toBe(1);
++    expect(waitingReads()).toBe(base + 1);
+   }, 10_000);
+ 
+   it("reads a marked chat's changes at most once per 5 s while its card stays open", async () => {
+@@ -149,6 +166,10 @@ describe("SessionUpdatesProvider and open question cards", () => {
+           </MemoryRouter>
+         </QueryClientProvider>,
+       );
++      await act(async () => {
++        await vi.advanceTimersByTimeAsync(0);
++      });
++      const base = waitingReads();
+       const handler = frameHandler();
+       for (let i = 0; i < 10; i += 1) {
+         act(() => handler(changed("conv_a", "idle")));
+@@ -158,7 +179,7 @@ describe("SessionUpdatesProvider and open question cards", () => {
+         });
+       }
+       // 10 s of streaming: the first change, then one read per 5 s gap.
+-      expect(waitingReads()).toBe(3);
++      expect(waitingReads()).toBe(base + 3);
+     } finally {
+       vi.useRealTimers();
+     }
+@@ -176,9 +197,10 @@ describe("SessionUpdatesProvider and open question cards", () => {
+         </MemoryRouter>
+       </QueryClientProvider>,
+     );
++    const base = await settled();
+     const handler = frameHandler();
+     act(() => handler(changed("conv_a")));
+     await waitFor(() => expect(screen.getByTestId("mark").textContent).toBe("0"));
+-    expect(waitingReads()).toBe(1);
++    expect(waitingReads()).toBe(base + 1);
+   });
+ });
+diff --git a/web/src/lib/aeComposerAnswer.ts b/web/src/lib/aeComposerAnswer.ts
+index 76e17a036a7b0c8f1eeca7369da9748c3c799364..5f1b463c66f31453fc015e424121507b7ea32538 100644
+--- a/web/src/lib/aeComposerAnswer.ts
++++ b/web/src/lib/aeComposerAnswer.ts
+@@ -2,7 +2,6 @@
+ // A per-tab stand-in, kept in this one hook so it can go once the server records answers itself.
+ import { useQueryClient } from "@tanstack/react-query";
+ import { useCallback } from "react";
+-import { aeShownItems } from "@/lib/aeAnsweredHere";
+ import { AE_WAITING_QUERY_KEY, type AeWaitingList } from "@/lib/aeWaitingCards";
+ import { aeAnswerItem, aeComposerAnswer } from "@/lib/aeWaitingInbox";
+ 
+@@ -17,7 +16,7 @@ export function useAeComposerAnswer(sessionId: string | null | undefined) {
+     (text: string, files?: readonly File[]): boolean => {
+       if (files && files.length > 0) return false;
+       const list = queryClient.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY);
+-      const shown = list ? aeShownItems(list.items, list.degraded.length === 0) : undefined;
++      const shown = list?.items;
+       const hit = aeComposerAnswer(text, shown, sessionId);
+       if (!hit) return false;
+       try {
+diff --git a/web/src/lib/aeOneList.test.ts b/web/src/lib/aeOneList.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aba691c86b4a08a2b882cb3a0afa521680fd210d
+--- /dev/null
++++ b/web/src/lib/aeOneList.test.ts
+@@ -0,0 +1,90 @@
++// Round 4 part W: every counter reads the server's one waiting list.
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++
++import { authenticatedFetch } from "@/lib/identity";
++import {
++  AE_WAITING_LIST_POLL_MS,
++  aeOnYouCount,
++  aeOpenCardCounts,
++  aeResetWaitingTag,
++  fetchAeWaiting,
++} from "@/lib/aeWaitingCards";
++import { aeTrackWaitLine, aeWaitWord, type AeProgressPlan } from "@/lib/aeProgress";
++
++const fetched = vi.mocked(authenticatedFetch);
++
++const body = {
++  items: [{ id: "card_a", kind: "decide", session_id: "s1" }],
++  queued: [{ id: "card_b", kind: "vote", session_id: "s1", state: "queued", queue_id: "q1" }],
++  counts: { decide: 1 },
++  counts_by_session: { s1: 1 },
++  counts_by_family: { s1: 1 },
++  total: 1,
++  degraded: [],
++};
++
++afterEach(() => {
++  fetched.mockReset();
++  aeResetWaitingTag();
++});
++
++describe("W1: counters read the list's counts", () => {
++  it("a chat's count is counts_by_session, whatever the items' kinds", () => {
++    const list = {
++      counts_by_session: { s1: 2, s2: 1 },
++      items: [
++        { id: "stuck:s1", kind: "stuck", session_id: "s1" },
++        { id: "step:s1:a", kind: "task", session_id: "s1" },
++      ],
++    } as Parameters<typeof aeOpenCardCounts>[0];
++    expect(aeOpenCardCounts(list).get("s1")).toBe(2);
++    expect(aeOnYouCount(list, "s1")).toBe(2);
++    expect(aeOnYouCount(list, "s1", new Set(["s2"]))).toBe(3);
++  });
++});
++
++describe("W3: the list is polled with If-None-Match", () => {
++  it("polls every 5 seconds", () => {
++    expect(AE_WAITING_LIST_POLL_MS).toBe(5_000);
++  });
++
++  it("reads queued and the per-chat counts, sends the tag back and keeps the body on a 304", async () => {
++    fetched.mockResolvedValueOnce(Response.json(body, { headers: { ETag: '"t1"' } }));
++    const first = await fetchAeWaiting();
++    expect(first.queued.map((i) => i.id)).toEqual(["card_b"]);
++    expect(first.counts_by_session).toEqual({ s1: 1 });
++    fetched.mockResolvedValueOnce(new Response(null, { status: 304 }));
++    const second = await fetchAeWaiting();
++    const sent = fetched.mock.calls[1][1] as RequestInit;
++    expect((sent.headers as Record<string, string>)["If-None-Match"]).toBe('"t1"');
++    expect(second).toBe(first);
++  });
++});
++
++describe("W6: the track line names counts and what it waits on (vote 3A)", () => {
++  const plan = (over: Partial<AeProgressPlan>): AeProgressPlan => ({
++    left: 8,
++    onYou: 1,
++    waiting: 0,
++    machineFinishAt: null,
++    machineUnknown: 3,
++    onYouAfter: 1,
++    finishBasis: "lower_bound",
++    behindYou: 3,
++    overdue: 1,
++    idle: 0,
++    ...over,
++  });
++
++  it("says 1 overdue · after your vote", () => {
++    expect(aeTrackWaitLine(plan({}), aeWaitWord("vote"))).toBe("1 overdue · after your vote");
++    expect(aeTrackWaitLine(plan({ overdue: 0 }), aeWaitWord("merge"))).toBe("after your merge");
++    expect(aeTrackWaitLine(plan({ overdue: 2, behindYou: 0 }), "vote")).toBe("2 overdue");
++  });
++
++  it("says nothing of its own when the finish is measured", () => {
++    expect(aeTrackWaitLine(plan({ finishBasis: "measured" }), "vote")).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index 69eac31d0c8d6a74cd94c1a91ecabce11a87769d..b65fe5c90bc653035116b86a3dfb7270bc2a7c25 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -295,6 +295,10 @@ describe("the plan from a newer server", () => {
+       machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
+       machineUnknown: 0,
+       onYouAfter: 4,
++      finishBasis: null,
++      behindYou: 0,
++      overdue: 0,
++      idle: 0,
+     });
+     expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 2, waiting: 8 });
+     // An older server counted later waits in on_you: only on_you_now is on the user.
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index ca2049383b7559a9ff9d73065488641b1190ef98..ad33101df2a40c23de14604d45de9cc09fd6377b 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -84,6 +84,14 @@ export interface AeProgressPlan {
+   machineUnknown: number | null;
+   /** The user's steps the machine work reaches, now or later: the forecast after its finish. */
+   onYouAfter: number;
++  /** "measured" when the machine finish covers all the work left; "lower_bound" otherwise. */
++  finishBasis?: "measured" | "lower_bound" | null;
++  /** Open machine steps behind a wait on the user or a merge. */
++  behindYou?: number;
++  /** Machine steps past their guessed time. */
++  overdue?: number;
++  /** Machine steps nobody is working on. */
++  idle?: number;
+ }
+ 
+ export interface AeProgressUnplaced {
+@@ -168,9 +176,52 @@ function parsePlan(counts: Json, raw: Json): AeProgressPlan | null {
+     machineUnknown,
+     // An older server's on_you counted every open user step, the nearest forecast it sends.
+     onYouAfter: num(raw.on_you_after) ?? sent,
++    finishBasis:
++      raw.finish_basis === "measured" || raw.finish_basis === "lower_bound"
++        ? raw.finish_basis
++        : null,
++    behindYou: num(raw.behind_you) ?? 0,
++    overdue: num(raw.overdue) ?? 0,
++    idle: num(raw.idle) ?? 0,
+   };
+ }
+ 
++/** What the owner's wait is, by the waiting item's kind: "vote", "merge", "answer". */
++export function aeWaitWord(kind: string | null | undefined): string {
++  switch (kind) {
++    case "vote":
++      return "vote";
++    case "merge":
++    case "conflict":
++      return "merge";
++    case "look":
++      return "look";
++    case "run":
++      return "desktop run";
++    case "task":
++      return "step";
++    case "stopped":
++    case "stuck":
++      return "restart";
++    default:
++      return "answer";
++  }
++}
++
++/**
++ * The track's line when no finish can be told (vote 3A): the counts and what holds the work up,
++ * "1 overdue · after your vote". `wait` names the first thing on the owner; null when the finish
++ * is measured or nothing late or held is known.
++ */
++export function aeTrackWaitLine(plan: AeProgressPlan | null, wait?: string | null): string | null {
++  if (!plan || plan.finishBasis !== "lower_bound") return null;
++  const parts: string[] = [];
++  if (plan.overdue) parts.push(`${plan.overdue} overdue`);
++  if (plan.idle) parts.push(`${plan.idle} idle`);
++  if (plan.behindYou && wait) parts.push(`after your ${wait}`);
++  return parts.length ? parts.join(" · ") : null;
++}
++
+ /** The steps the counts, the dots and the bar cover: all but dropped and parked. */
+ const isCounted = (step: AeProgressRow) => step.state !== "dropped" && step.state !== "parked";
+ 
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index be8af3028f1e9c87d4b6d7c35aeb72f55d2357b2..b292b80e19c12a7d125be64fb29cd1111c1ab089 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -36,7 +36,6 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+ import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { aeProgressSteps, parseAeProgress } from "@/lib/aeProgress";
+ import { aeInboxItems } from "@/lib/aeWaitingInbox";
+-import { aeHideAnswered, aeResetAnsweredHere } from "@/lib/aeAnsweredHere";
+ 
+ beforeEach(() => fetchMock.mockReset());
+ 
+@@ -60,17 +59,13 @@ describe("aeWaitingCards", () => {
+     expect(order).toEqual(["d-old", "d-new", "task", "look", "step:s1:a", "merge:o/r#2"]);
+   });
+ 
+-  it("counts each chat's open question cards, never a step, a merge or a stopped chat", () => {
+-    const counts = aeOpenCardCounts([
+-      item({ id: "card_a", session_id: "s1" }),
+-      item({ id: "card_b", kind: "look", session_id: "s1" }),
+-      item({ id: "card_c", kind: "task", session_id: "s2" }),
+-      item({ id: "step:s3:t1", kind: "task", session_id: "s3" }),
+-      item({ id: "stopped:s4", kind: "stopped", session_id: "s4" }),
+-      item({ id: "merge:o/r#2", kind: "merge", session_id: null }),
+-    ]);
++  it("counts each chat from the server's counts_by_session, a pop-up left to the row's pause", () => {
++    const counts = aeOpenCardCounts({
++      counts_by_session: { s1: 3, s2: 1, s3: 1 },
++      items: [item({ id: "prompt:e1", kind: "prompt", session_id: "s3" })],
++    });
+     expect([...counts]).toEqual([
+-      ["s1", 2],
++      ["s1", 3],
+       ["s2", 1],
+     ]);
+   });
+@@ -178,35 +173,12 @@ describe("what is on the user in one chat", () => {
+   }
+   const budget = item({ id: "card_budget", asked_at: 200 });
+ 
+-  it("counts each question once and each step no question covers", () => {
+-    expect(aeOnYouCount(view(), [budget], "s1")).toBe(3);
+-    expect(aeOnYouCount(view({ s11: "card_budget" }), [budget], "s1")).toBe(2);
+-    expect(aeOnYouCount(view({ s11: "card_budget", s17: "card_x" }), [budget], "s1")).toBe(2);
+-    // Another chat's card, a step item and a merge are not this chat's questions.
+-    const others = [
+-      item({ id: "card_budget", session_id: "s2" }),
+-      item({ id: "step:s1:s17", kind: "task" }),
+-      item({ id: "merge:o/r#1", kind: "merge" }),
+-    ];
+-    expect(aeOnYouCount(view({ s11: "card_budget" }), others, "s1")).toBe(2);
+-  });
+-
+-  it("counts a step whose card was answered here as covered: the count drops and no step row shows", () => {
+-    aeResetAnsweredHere();
+-    const linked = view({ s11: "card_budget" });
+-    expect(aeOnYouCount(linked, [budget], "s1")).toBe(2);
+-    aeHideAnswered("card_budget");
+-    // The shown list no longer has the card; its step must not come back as a row or a count.
+-    expect(aeOnYouCount(linked, [], "s1")).toBe(1);
+-    expect(aeMovesWithoutCard(linked, [], "s1").map((step) => step.id)).toEqual(["s17"]);
+-    expect(aeInboxItems([], linked, "s1").map((one) => one.id)).toEqual(["step:s1:s17"]);
+-    aeResetAnsweredHere();
+-  });
+-
+-  it("counts the questions alone with no record or an older server's view", () => {
+-    expect(aeOnYouCount(null, [budget], "s1")).toBe(1);
+-    expect(aeOnYouCount(undefined, undefined, "s1")).toBe(0);
+-    expect(aeOnYouCount(view(), [budget], null)).toBe(0 + 2);
++  it("reads the track's count from the list, the chat and its family", () => {
++    const list = { counts_by_session: { s1: 2, kid: 1, other: 4 } };
++    expect(aeOnYouCount(list, "s1")).toBe(2);
++    expect(aeOnYouCount(list, "s1", new Set(["kid"]))).toBe(3);
++    expect(aeOnYouCount(undefined, "s1")).toBe(0);
++    expect(aeOnYouCount(list, null)).toBe(0);
+   });
+ 
+   it("leaves out of Your move the steps whose card is listed", () => {
+@@ -273,6 +245,6 @@ describe("a wait on a pull request's merge", () => {
+   });
+ 
+   it("still counts as on the user, as the server counts it", () => {
+-    expect(aeOnYouCount(view, [], "s1")).toBe(2);
++    expect(aeOnYouCount({ counts_by_session: { s1: 2 } }, "s1")).toBe(2);
+   });
+ });
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index 5c5e3fb72dead6b990d7f4dc57b4c0bee692ef45..f584d91baaa0f20154bc18bc90e4395341227186 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -16,7 +16,6 @@ import {
+ } from "@/lib/aeProgress";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+-import { aeAnsweredHidden, aeShownItems, useAeAnsweredHere } from "@/lib/aeAnsweredHere";
+ 
+ export type AeWaitingKind =
+   "decide" | "task" | "look" | "vote" | "run" | "merge" | "conflict" | "stopped";
+@@ -68,6 +67,24 @@ export interface AeWaitingItem {
+   merge_pr?: unknown;
+   /** A merge wait's pull request facts as the server read them (`prstep:` items); else null. */
+   pr?: unknown;
++  /** The chat this item's family hangs from (its lead, or itself). */
++  family_root?: string | null;
++  /** "open", or "queued" in the list's `queued` array: the owner acted, the chat has not heard. */
++  state?: "open" | "queued";
++  /** A queued item's entry in the server's answer queue, for Undo. */
++  queue_id?: string;
++  /** The line the queued act posts. */
++  queued_line?: string;
++  /** Epoch seconds the act was queued. */
++  queued_at?: number;
++  /** "answer", "dismiss" or "step". */
++  queued_act?: string;
++  /** An act that came back from a failed send: what went wrong. */
++  queue_error?: string;
++  /** A `prompt` item: the pop-up's elicitation id. */
++  elicitation_id?: string;
++  /** A `prompt` item: the tool that asks. */
++  tool_name?: string | null;
+ }
+ 
+ /** A card a newer one replaced, restorable until `undo_until` (epoch seconds). */
+@@ -91,11 +108,18 @@ export interface AeWaitingList {
+   degraded: string[];
+   /** Replaced cards still restorable; never counted. */
+   replaced?: AeReplacedRow[];
++  /** Acts the owner made that wait to be posted; never counted. */
++  queued: AeWaitingItem[];
++  /** The server's one count rule, per chat and per family root. */
++  counts_by_session: Record<string, number>;
++  counts_by_family: Record<string, number>;
+ }
+ 
+ export { AE_WAITING_QUERY_KEY };
+ /** The dock's own cadence for its pull request cards (AE_PR_POLL_MS); never faster. */
+ export const AE_WAITING_POLL_MS = 30_000;
++/** The waiting list's own read while the tab is visible: an unchanged list costs a 304. */
++export const AE_WAITING_LIST_POLL_MS = 5_000;
+ /** A notification's body is cut here, like the approval toast's line. */
+ export const AE_WAITING_NOTIFY_CHARS = 120;
+ /**
+@@ -235,14 +259,13 @@ export function aeMovesWithoutCard(
+   );
+ }
+ 
+-/** A listed card covers its step, and so does its card answered in this tab (hidden, not gone). */
++/** A listed card covers its step. */
+ function coveredBy(
+   questions: readonly AeWaitingItem[],
+   sessionId: string | null | undefined,
+   step: AeProgressCheckpoint,
+   family?: ReadonlySet<string>,
+ ): boolean {
+-  if (step.cardId && aeAnsweredHidden(step.cardId)) return true;
+   return aeWaitingForStep(questions, sessionId, step, family) !== null;
+ }
+ 
+@@ -262,21 +285,48 @@ export function aeMergeWaitIds(
+ }
+ 
+ /**
+- * The track's "N on you": the open questions this chat lists plus the server's reachable steps on the
+- * user less those a listed question covers, so a step and its card count once.
++ * The list's per-chat counts: the server's `counts_by_session`, or, from a server that sends
++ * none, the same fold it makes (every listed item that names a chat counts once).
++ */
++export function aeCountsBySession(
++  list: Partial<Pick<AeWaitingList, "counts_by_session" | "items">> | undefined,
++): Record<string, number> {
++  if (!list) return {};
++  if (list.counts_by_session) return list.counts_by_session;
++  const out: Record<string, number> = {};
++  for (const item of list.items ?? []) {
++    if (item.session_id) out[item.session_id] = (out[item.session_id] ?? 0) + 1;
++  }
++  return out;
++}
++
++/** The server's count for a chat and the chats it started: the one rule every surface reads. */
++export function aeListCount(
++  list: Partial<Pick<AeWaitingList, "counts_by_session" | "items">> | undefined,
++  sessionId: string | null | undefined,
++  family?: ReadonlySet<string>,
++): number {
++  if (!list || !sessionId) return 0;
++  const ids = new Set([sessionId, ...(family ?? [])]);
++  let total = 0;
++  const counts = aeCountsBySession(list);
++  for (const id of ids) total += counts[id] ?? 0;
++  return total;
++}
++
++/**
++ * The track's "N on you": the list's count for this chat and its family, nothing of its own.
++ * Before the first read of the list it shows `unread`, the progress record's own count, which
++ * the server builds from the same list (round 4 S1.7).
+  */
+ export function aeOnYouCount(
+-  view: AeProgressView | null | undefined,
+-  items: readonly AeWaitingItem[] | undefined,
++  list: Partial<Pick<AeWaitingList, "counts_by_session" | "items">> | undefined,
+   sessionId: string | null | undefined,
+   family?: ReadonlySet<string>,
++  unread = 0,
+ ): number {
+-  const questions = aeChatQuestions(items, sessionId, family);
+-  if (!view?.plan) return questions.length;
+-  const covered = aeYourMoves(view).filter((step) =>
+-    coveredBy(questions, sessionId, step, family),
+-  ).length;
+-  return questions.length + Math.max(0, view.plan.onYou - covered);
++  if (!list) return sessionId ? unread : 0;
++  return aeListCount(list, sessionId, family);
+ }
+ 
+ /** Where a step's Jump goes: the message that set its ask; null when none is named. */
+@@ -311,11 +361,15 @@ async function readJson(res: Response): Promise<unknown> {
+   }
+ }
+ 
+-export async function fetchAeWaiting(): Promise<AeWaitingList> {
+-  // `conflicts=1`: this page draws the conflict kind (an older page would draw it as a question).
+-  const res = await authenticatedFetch("/v1/ae/cards/waiting?conflicts=1", { method: "GET" });
+-  if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
+-  const body = (await readJson(res)) as Partial<AeWaitingList> | null;
++// The last full answer and its tag: a 304 hands back the same object, so nothing re-renders.
++let lastTag: string | null = null;
++let lastList: AeWaitingList | null = null;
++
++const record = (raw: unknown): Record<string, number> =>
++  raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, number>) : {};
++
++/** The list as the server sent it, every field defaulted. */
++export function aeReadWaitingList(body: Partial<AeWaitingList> | null): AeWaitingList {
+   const items = Array.isArray(body?.items) ? body.items : [];
+   return {
+     items,
+@@ -323,31 +377,61 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+     total: typeof body?.total === "number" ? body.total : items.length,
+     degraded: Array.isArray(body?.degraded) ? body.degraded : [],
+     replaced: Array.isArray(body?.replaced) ? body.replaced : [],
++    queued: Array.isArray(body?.queued) ? body.queued : [],
++    counts_by_session: aeCountsBySession({
++      items,
++      counts_by_session: body?.counts_by_session ? record(body.counts_by_session) : undefined,
++    }),
++    counts_by_family: record(body?.counts_by_family),
+   };
+ }
+ 
+-/** Open question cards by chat id: real cards of kind `decide`, `task` or `look`. */
+-export function aeOpenCardCounts(items: readonly AeWaitingItem[]): Map<string, number> {
++export async function fetchAeWaiting(): Promise<AeWaitingList> {
++  const headers: Record<string, string> = {};
++  if (lastTag && lastList) headers["If-None-Match"] = lastTag;
++  const res = await authenticatedFetch("/v1/ae/cards/waiting", { method: "GET", headers });
++  if (res.status === 304 && lastList) return lastList;
++  if (!res.ok) throw new Error(`Could not read what waits on you (${res.status})`);
++  const list = aeReadWaitingList((await readJson(res)) as Partial<AeWaitingList> | null);
++  lastTag = res.headers?.get?.("ETag") ?? null;
++  lastList = list;
++  return list;
++}
++
++/** Test seam: forget the last tag. */
++export function aeResetWaitingTag(): void {
++  lastTag = null;
++  lastList = null;
++}
++
++/**
++ * What waits on the owner by chat id, from the server's `counts_by_session`. A pop-up is left
++ * out here because the row already shows it as paused (its own count); every other kind counts.
++ */
++export function aeOpenCardCounts(
++  list: Partial<Pick<AeWaitingList, "items" | "counts_by_session">>,
++): Map<string, number> {
+   const counts = new Map<string, number>();
+-  for (const item of items) {
+-    if (!item.session_id || !CARD_KINDS.has(item.kind) || !aeWaitingIsCard(item)) continue;
+-    counts.set(item.session_id, (counts.get(item.session_id) ?? 0) + 1);
++  for (const [id, n] of Object.entries(aeCountsBySession(list))) if (n > 0) counts.set(id, n);
++  for (const item of list.items ?? []) {
++    if (item.kind !== "prompt" || !item.session_id) continue;
++    const left = (counts.get(item.session_id) ?? 0) - 1;
++    if (left > 0) counts.set(item.session_id, left);
++    else counts.delete(item.session_id);
+   }
+   return counts;
+ }
+ 
+ const NO_CARDS: ReadonlyMap<string, number> = new Map();
+ // One count per read of the list, however many sidebar rows ask.
+-// Keyed on the shown items, so a card answered in this tab drops out of the count at once.
+-const countsByList = new WeakMap<readonly AeWaitingItem[], Map<string, number>>();
++const countsByList = new WeakMap<AeWaitingList, Map<string, number>>();
+ 
+ function countsOf(list: AeWaitingList | undefined): ReadonlyMap<string, number> {
+   if (!list) return NO_CARDS;
+-  const shown = aeShownItems(list.items, list.degraded.length === 0);
+-  let counts = countsByList.get(shown);
++  let counts = countsByList.get(list);
+   if (!counts) {
+-    counts = aeOpenCardCounts(shown);
+-    countsByList.set(shown, counts);
++    counts = aeOpenCardCounts(list);
++    countsByList.set(list, counts);
+   }
+   return counts;
+ }
+@@ -356,10 +440,10 @@ function countsOf(list: AeWaitingList | undefined): ReadonlyMap<string, number>
+ const WAITING_POLL = {
+   queryKey: AE_WAITING_QUERY_KEY,
+   queryFn: fetchAeWaiting,
+-  refetchInterval: AE_WAITING_POLL_MS,
++  refetchInterval: AE_WAITING_LIST_POLL_MS,
+   refetchIntervalInBackground: false,
+-  refetchOnWindowFocus: true,
+-  staleTime: 10_000,
++  refetchOnWindowFocus: "always",
++  staleTime: 0,
+   retry: false,
+ } as const;
+ 
+@@ -378,30 +462,19 @@ const WAITING_CACHE = {
+  * Exactly one caller passes `poll` (the sidebar's session list); the rest follow its reads.
+  */
+ export function useAeOpenCardCounts({ poll = false } = {}): ReadonlyMap<string, number> {
+-  useAeAnsweredHere();
+   return countsOf(useQuery(poll ? WAITING_POLL : WAITING_CACHE).data);
+ }
+ 
+ /** One chat's open question cards, from the same shared list. */
+ export function useAeOpenCards(sessionId: string): number {
+-  const answered = useAeAnsweredHere();
+   return (
+-    useQuery({
+-      ...WAITING_CACHE,
+-      // The answered version keys the select, so a hide here re-runs it.
+-      select: (list) => (answered >= 0 ? (countsOf(list).get(sessionId) ?? 0) : 0),
+-    }).data ?? 0
++    useQuery({ ...WAITING_CACHE, select: (list) => countsOf(list).get(sessionId) ?? 0 }).data ?? 0
+   );
+ }
+ 
+-/**
+- * The list's items less the cards answered in this tab: what the dock, the track and the inbox
+- * draw. The queued-answer chip reads the whole list, since it names the card it answers.
+- */
++/** The list's open items: what the dock, the track and the inbox draw. Queued acts are apart. */
+ export function useAeWaitingShown(): readonly AeWaitingItem[] | undefined {
+-  useAeAnsweredHere();
+-  const list = useAeWaitingList().data;
+-  return list ? aeShownItems(list.items, list.degraded.length === 0) : undefined;
++  return useAeWaitingList().data?.items;
+ }
+ 
+ /** The older cards `cardId` replaced that can still be put back, as of `nowSec`. */
+diff --git a/web/src/shell/Sidebar.aeStatus.test.tsx b/web/src/shell/Sidebar.aeStatus.test.tsx
+index 88e0610ec52a5fd25465454a3cc9f5a30675b050..ea51cfd964bb21ccdd551178005fb1ba822ec7df 100644
+--- a/web/src/shell/Sidebar.aeStatus.test.tsx
++++ b/web/src/shell/Sidebar.aeStatus.test.tsx
+@@ -377,7 +377,7 @@ describe("open question card marker", () => {
+       screen.getByRole("link", { name: new RegExp(`Session ${id}`) }).closest("li")!,
+     ).queryAllByTestId("session-state-badge");
+ 
+-  it("marks a chat with an open card like a pending pop-up, and not one with only a step", () => {
++  it("marks a chat with an open card like a pending pop-up, and one with only a step as the server counts it", () => {
+     mockConversations([conv("c"), conv("s"), conv("p", { pending_elicitations_count: 1 })]);
+     renderSidebar([], [waitingItem("card_1", "c"), waitingItem("step:s:t1", "s", "task")]);
+     const [card] = badgeOf("c");
+@@ -385,7 +385,8 @@ describe("open question card marker", () => {
+     expect(card).toHaveAccessibleName("Waiting on you, chat keeps working. 1 question");
+     expect(within(card).getByTestId("ae-awaiting-marker")).toBeInTheDocument();
+     expect(badgeOf("p")[0]).toHaveAccessibleName("Paused until you answer. 1 approval prompt");
+-    expect(badgeOf("s")).toHaveLength(0);
++    // Round 4 W1: the list's count is the one rule, and a step on the owner counts in it.
++    expect(badgeOf("s")[0]).toHaveAttribute("data-state", "awaiting");
+   });
+ 
+   it("opens the marker's own tooltip on a pointer hover, after the row's card", async () => {

@@ -1,0 +1,2574 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:42:53 -0800
+Subject: [PATCH] [ae-patch] Rework the progress timeline around what is left,
+ what is on the user and what changed since the last look
+
+The slim bar over the composer now shows a sorted bar (done today, running,
+on the user, waiting), the count left, an amber pill for the steps on the
+user and the machine finish. The timeline card heads with what is left and
+done today, the machine finish and how far it moved, the user's reachable
+moves, and one line per open ask that unfolds into its open steps; past six
+open asks, five show and the rest fold with what finished today. Opening
+the timeline posts to the progress seen route once and draws a band of what
+changed since the last look. A view from an older server, with no counts
+left, keeps the older header and draws no band.
+---
+ web/src/components/AeActionDock.test.tsx      |   2 +-
+ web/src/components/AeActionDock.tsx           |   8 +-
+ .../components/aeProgress/AeProgressMarks.tsx |  44 +-
+ .../components/aeProgress/AeProgressSheet.tsx | 471 +++++++++++++++---
+ .../aeProgress/AeProgressTrack.stories.tsx    |  32 +-
+ .../aeProgress/AeProgressTrack.test.tsx       | 327 ++++++++----
+ .../components/aeProgress/AeProgressTrack.tsx | 168 ++-----
+ .../components/aeProgress/aeProgressSample.ts | 295 +++++++++++
+ web/src/hooks/useAeProgressSeen.ts            |  47 ++
+ web/src/lib/aeProgress.test.ts                | 186 ++++++-
+ web/src/lib/aeProgress.ts                     | 420 ++++++++++++++--
+ 11 files changed, 1623 insertions(+), 377 deletions(-)
+ create mode 100644 web/src/hooks/useAeProgressSeen.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index d7b36f158b72673be749de83d5043d61e2815016..24d7dd179516b97f95e02c857af1097dcbad8789 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1478,7 +1478,7 @@ describe("the dock with the chat's progress", () => {
+     const button = await screen.findByTestId("ae-progress-track");
+     expect(button.parentElement).toBe(screen.getByTestId("ae-action-dock"));
+     expect(button).toHaveClass("order-first", "flex-1", "min-w-0");
+-    expect(button).toHaveAccessibleName(/^Progress: 2 of 7 done, .*\. Open the timeline$/);
++    expect(button).toHaveAccessibleName(/^Progress: 5 left, .*\. Open the timeline$/);
+     expect(screen.getByTestId("ae-timeline-caret")).toBeTruthy();
+     expect(screen.queryByTestId("ae-dock-caret")).toBeNull();
+     expect(screen.queryByTestId("ae-dock-row")).toBeNull();
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 37ee93b9d64a5461674d3a8a1d8b865ebafa0b21..dd789998a96f4179d3d0a980298cbf70343be7c4 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -1151,8 +1151,12 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+             )}
+             {timelineOpen && (
+               <div>
+-                <h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>
+-                <AeProgressSheet view={progress!} nowMs={nowMs} />
++                <AeProgressSheet
++                  view={progress!}
++                  nowMs={nowMs}
++                  sessionId={sessionId}
++                  heading={<h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>}
++                />
+               </div>
+             )}
+           </div>
+diff --git a/web/src/components/aeProgress/AeProgressMarks.tsx b/web/src/components/aeProgress/AeProgressMarks.tsx
+index 45083c6590f54f14346d369045af78a48f05f460..5fe09227d16df46fbe254d6f81ecbaef4339a33c 100644
+--- a/web/src/components/aeProgress/AeProgressMarks.tsx
++++ b/web/src/components/aeProgress/AeProgressMarks.tsx
+@@ -1,6 +1,10 @@
+ // The step marks and the segmented bar the track and the sheet both draw.
+ 
+-import { AE_PROGRESS_STATE_LABEL, type AeProgressState } from "@/lib/aeProgress";
++import {
++  AE_PROGRESS_STATE_LABEL,
++  type AeProgressSegment,
++  type AeProgressState,
++} from "@/lib/aeProgress";
+ import { cn } from "@/lib/utils";
+ 
+ const MARK: Record<AeProgressState, string> = {
+@@ -18,23 +22,30 @@ const GLYPH: Partial<Record<AeProgressState, string>> = {
+   dropped: "–",
+ };
+ 
+-/** One step's state. `bare` is the track's dot: no glyph, and the row's name tells it. */
++/**
++ * One step's state. `bare` is the track's dot: no glyph, and the row's name
++ * tells it. `you` dashes an open step the user ends in amber.
++ */
+ export function AeProgressMark({
+   state,
+   bare = false,
++  you = false,
+   className,
+ }: {
+   state: AeProgressState;
+   bare?: boolean;
++  you?: boolean;
+   className?: string;
+ }) {
++  const yours = you && (state === "next" || state === "needs_you");
+   return (
+     <span
+       {...(bare ? {} : { role: "img", "aria-label": AE_PROGRESS_STATE_LABEL[state] })}
+       data-state-mark={state}
++      data-you={yours || undefined}
+       className={cn(
+         "inline-flex size-4 shrink-0 items-center justify-center rounded-full border-[1.5px] text-[10px] leading-none font-extrabold",
+-        MARK[state],
++        yours ? "border-dashed border-warning" : MARK[state],
+         className,
+       )}
+     >
+@@ -47,32 +58,37 @@ export function AeProgressMark({
+   );
+ }
+ 
+-const SEGMENT: Record<AeProgressState, string> = {
+-  next: "bg-border",
+-  running: "bg-brand-accent",
++const SEGMENT: Record<AeProgressSegment, string> = {
+   done: "bg-success",
+-  needs_you: "bg-border",
+-  dropped: "bg-border",
+-  parked: "bg-border",
++  running: "bg-brand-accent",
++  you: "bg-warning",
++  waiting: "bg-muted-foreground/25",
+ };
+ 
++/** Segments in the order given (the callers sort them); `thin` is the track's. */
+ export function AeProgressBar({
+   segments,
+   className,
++  thin = false,
+   testId = "ae-progress-bar",
+ }: {
+-  segments: AeProgressState[];
++  segments: AeProgressSegment[];
+   className?: string;
++  thin?: boolean;
+   testId?: string;
+ }) {
+   return (
+-    <span aria-hidden="true" data-testid={testId} className={cn("flex gap-px", className)}>
+-      {segments.map((state, index) => (
++    <span aria-hidden="true" data-testid={testId} className={cn("flex gap-0.5", className)}>
++      {segments.map((segment, index) => (
+         <span
+           // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
+           key={index}
+-          data-segment={state}
+-          className={cn("h-1.5 min-w-0 flex-1 rounded-full", SEGMENT[state])}
++          data-segment={segment}
++          className={cn(
++            "min-w-0 flex-1 rounded-full",
++            thin ? "h-[5px] rounded-xs" : "h-1.5",
++            SEGMENT[segment],
++          )}
+         />
+       ))}
+     </span>
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 3736ec22743ec64ad2354bdf0d2c8b7a9f0144e2..e9de08b5d33fc02d3a611a25404c62d378e6eb5d 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -1,26 +1,41 @@
+-// The timeline in the action dock's tray: the steps grouped by the user's asks.
++// The timeline in the action dock's tray: what is left, what waits on the
++// user, one line per open ask, and what finished since the user last looked.
+ 
+ import { useId, useState, type ReactNode } from "react";
+-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
++import { ChevronDownIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
+ import { useAeProgress } from "@/hooks/useAeProgress";
++import { useAeProgressSeen } from "@/hooks/useAeProgressSeen";
+ import {
+-  aeAskCounts,
+-  aeAskHeading,
++  aeAnswerStarts,
++  aeAskFinish,
++  aeAskLine,
++  aeBucketCounts,
++  aeClock,
+   aeCountText,
+-  AE_PROGRESS_WARN_TEXT,
++  aeDoneToday,
++  aeFinishedAsks,
+   aeFinishText,
++  aeMachineFinishText,
++  aeMovedSince,
+   aeMovedText,
++  aeOnYou,
++  aeOwnerRole,
++  AE_PROGRESS_WARN_TEXT,
+   aeProgressOwner,
+   aeProgressSegments,
+   aeProgressSteps,
+-  aeRunningFor,
++  aeSinceLines,
+   aeStartsAfter,
+   aeStepTime,
+   aeUnknownFinishText,
+   aeUnplacedText,
++  aeYourMoves,
++  aeYourMoveTitle,
++  type AeDoneStep,
+   type AeProgressAsk,
+   type AeProgressCheckpoint,
+   type AeProgressRow,
++  type AeProgressSeen,
+   type AeProgressUnplaced,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+@@ -30,13 +45,12 @@ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+ 
+ const SMALL = "col-span-2 col-start-2 flex min-w-0 gap-1 text-xs whitespace-nowrap";
+ const LINK = "shrink-0 text-foreground underline-offset-2 hover:underline";
++const LABEL = "text-[11.5px] tracking-wider text-muted-foreground uppercase";
++/** Past this many open asks, all but the first five fold away. */
++const ASKS_SHOWN = 6;
+ 
+ /** The small line under a row, by who runs it. Null when there is nothing to say. */
+-function ownerLine(
+-  step: AeProgressRow,
+-  startsAfter: string | null,
+-  nowMs: number,
+-): ReactNode | null {
++function ownerLine(step: AeProgressRow, startsAfter: string | null): ReactNode | null {
+   const owner = aeProgressOwner(step.owner);
+   const parts: ReactNode[] = [];
+   if (owner.kind === "session") {
+@@ -52,13 +66,15 @@ function ownerLine(
+       </Link>,
+     );
+   } else if (owner.kind === "agent") {
+-    parts.push("Helper");
+-    const running = aeRunningFor(step, nowMs);
+-    if (running) parts.push(running);
++    parts.push(
++      <span key="role" className="text-foreground/80">
++        {aeOwnerRole(step.owner)}
++      </span>,
++    );
+   } else if (owner.kind === "pr") {
+     parts.push(
+       <a key="pr" href={owner.url} target="_blank" rel="noreferrer" className={LINK}>
+-        Pull request #{owner.number}
++        PR #{owner.number}
+       </a>,
+     );
+   }
+@@ -153,10 +169,21 @@ function StepRow({
+   const owner = aeProgressOwner(step.owner);
+   const Chevron = unfolded ? ChevronDownIcon : ChevronRightIcon;
+   const muted = step.state === "done" || step.state === "dropped" || step.state === "parked";
++  const yours = aeOnYou(step) && !muted;
+   return (
+     <li className="grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-x-2 py-1">
+-      <AeProgressMark state={step.state} />
++      <AeProgressMark state={step.state} you={yours} />
+       <span className={cn("flex min-w-0 items-center gap-1", !time && "col-span-2")}>
++        {yours && (
++          <span
++            className={cn(
++              "shrink-0 rounded-[5px] border border-warning px-1 text-[10px] leading-[15px] font-bold tracking-wider",
++              AE_PROGRESS_WARN_TEXT,
++            )}
++          >
++            YOU
++          </span>
++        )}
+         <span
+           title={step.name}
+           className={cn(
+@@ -185,7 +212,7 @@ function StepRow({
+         <span
+           data-testid="ae-progress-time"
+           className={cn(
+-            "min-w-20 text-right text-xs whitespace-nowrap tabular-nums",
++            "min-w-16 text-right text-xs whitespace-nowrap tabular-nums",
+             step.state === "running"
+               ? "font-medium text-brand-accent"
+               : step.state === "next" || step.state === "needs_you"
+@@ -202,52 +229,347 @@ function StepRow({
+   );
+ }
+ 
+-function AskGroup({
+-  ask,
+-  index,
++/** The blue band on top: what happened since the user last opened this timeline. */
++function SinceBand({ seen }: { seen: AeProgressSeen | null }) {
++  const lines = aeSinceLines(seen?.since ?? null);
++  if (lines.length === 0) return null;
++  const when = seen?.seenAt ?? null;
++  return (
++    <section
++      aria-label="Since you looked"
++      data-testid="ae-progress-since"
++      className="mt-1 mb-2.5 rounded-xl border border-info/35 bg-info/10 px-[11px] py-2 text-[13px]"
++    >
++      <h3 className={cn(LABEL, "mb-0.5 font-normal text-info")}>
++        {when === null ? "Since you last looked" : `Since you looked at ${aeClock(when)}`}
++      </h3>
++      <ul>
++        {lines.map((line, index) => (
++          <li
++            // oxlint-disable-next-line react/no-array-index-key -- a fixed order, rebuilt whole
++            key={index}
++            className={cn(
++              "flex items-baseline gap-2 py-px",
++              line.kind === "moved" && "text-muted-foreground",
++            )}
++          >
++            <span
++              aria-hidden="true"
++              className={cn(
++                "w-3 shrink-0 text-center",
++                line.kind === "done" && "text-success",
++                line.kind === "asks" && AE_PROGRESS_WARN_TEXT,
++                line.kind === "more" && "text-success",
++              )}
++            >
++              {line.kind === "asks" ? (
++                "+"
++              ) : line.kind === "moved" ? (
++                <RotateCwIcon className="inline size-3" />
++              ) : (
++                "✓"
++              )}
++            </span>
++            <span className="min-w-0 break-words">{line.text}</span>
++          </li>
++        ))}
++      </ul>
++    </section>
++  );
++}
++
++/** "15 left", "10 done today", the buckets and the sorted bar. */
++function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++  const plan = view.plan!;
++  const done = aeDoneToday(view, nowMs).length;
++  const { running, onYou, waiting } = aeBucketCounts(plan);
++  const parts: ReactNode[] = [];
++  if (running > 0) parts.push(<span className="text-brand-accent">{running} running</span>);
++  if (onYou > 0) parts.push(<span className={AE_PROGRESS_WARN_TEXT}>{onYou} on you</span>);
++  if (waiting > 0) parts.push(`${waiting} waiting to start`);
++  return (
++    <>
++      <div className="mt-1.5 flex items-baseline justify-between gap-2.5">
++        <h3 className="text-[22px] leading-tight font-bold tracking-tight">{plan.left} left</h3>
++        {done > 0 && (
++          <span className="text-xs whitespace-nowrap text-success">{done} done today</span>
++        )}
++      </div>
++      {parts.length > 0 && (
++        <p className="mt-0.5 text-[12.5px] text-muted-foreground">
++          {parts.map((part, index) => (
++            // oxlint-disable-next-line react/no-array-index-key -- a fixed order, rebuilt whole
++            <span key={index}>
++              {index > 0 && " · "}
++              {part}
++            </span>
++          ))}
++        </p>
++      )}
++      <AeProgressBar segments={aeProgressSegments(view, nowMs)} className="mt-2.5" />
++    </>
++  );
++}
++
++/** The header an older server's view gets: done of total, and the one finish. */
++function OldHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++  const unknown = aeUnknownFinishText(view, nowMs);
++  const finish = unknown === null ? aeFinishText(view, undefined, nowMs) : null;
++  const moved = aeMovedText(view);
++  const { running } = view.counts;
++  return (
++    <>
++      <div className="mt-2 flex items-baseline justify-between gap-3">
++        <h3 className="min-w-0 font-semibold">
++          {`${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`}
++        </h3>
++        {finish !== null && (
++          <span className="text-xs whitespace-nowrap text-muted-foreground">{finish}</span>
++        )}
++      </div>
++      {unknown !== null && <p className="mt-1 text-xs text-muted-foreground">{unknown}</p>}
++      <AeProgressBar segments={aeProgressSegments(view, nowMs)} className="mt-2 gap-[3px]" />
++      {moved && <p className={cn("mt-2 text-xs", AE_PROGRESS_WARN_TEXT)}>{moved}</p>}
++    </>
++  );
++}
++
++const LINE = "flex items-baseline justify-between gap-2.5";
++
++/** When the machine work is done, what then waits on the user, and how far it moved. */
++function MachineFinish({
+   view,
++  seen,
+   nowMs,
+ }: {
+-  ask: AeProgressAsk;
+-  index: number;
+   view: AeProgressView;
++  seen: AeProgressSeen | null;
+   nowMs: number;
+ }) {
+-  const steps: AeProgressCheckpoint[] = aeProgressSteps(view);
++  const plan = view.plan!;
++  const finish = aeMachineFinishText(view, undefined, nowMs);
++  const unknown = finish === "unknown" ? aeUnknownFinishText(view, nowMs) : null;
++  const starts = aeAnswerStarts(view, nowMs);
++  const moved = aeMovedSince(seen, undefined, nowMs);
++  if (finish === null && plan.onYou === 0 && moved === null) return null;
+   return (
+-    <section className="mt-1 border-t border-border pt-2">
+-      <h4 className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
+-        <span className="col-span-2 flex items-center gap-2 text-[11.5px] font-normal tracking-wider whitespace-nowrap text-muted-foreground uppercase">
+-          {aeAskHeading(index, ask.at)}
+-          {index > 0 && ask.addedMin !== null && ask.addedMin > 0 && (
+-            <span
+-              className={cn(
+-                "rounded-full border border-warning px-1.5 leading-[18px] tracking-normal normal-case",
+-                AE_PROGRESS_WARN_TEXT,
+-              )}
+-            >
+-              +{Math.round(ask.addedMin)} min
++    <section
++      aria-label="Machine finish"
++      data-testid="ae-progress-machine"
++      className="mt-2.5 px-1.5 py-1"
++    >
++      <div className={LINE}>
++        <span>{finish === null ? "Machine work is done" : "Machine work done"}</span>
++        {finish !== null && (
++          <span
++            className={cn("whitespace-nowrap", finish !== "unknown" && "text-[15px] font-semibold")}
++          >
++            {finish}
++          </span>
++        )}
++      </div>
++      {unknown !== null && unknown !== "Finish unknown" && (
++        <p className="text-[12.5px] text-muted-foreground">{unknown}</p>
++      )}
++      {plan.onYou > 0 && (
++        <div className={cn(LINE, "text-[12.5px] text-muted-foreground")}>
++          <span className="min-w-0">
++            Then <span className={AE_PROGRESS_WARN_TEXT}>{plan.onYou} wait on you</span>
++            {starts !== null && "; each answer starts its next step"}
++          </span>
++          {starts !== null && <span className="whitespace-nowrap">{starts}</span>}
++        </div>
++      )}
++      {moved !== null && (
++        <div className={cn(LINE, "mt-0.5 text-[12.5px] text-muted-foreground")}>
++          <span>{moved.label}</span>
++          <span className={cn("whitespace-nowrap", AE_PROGRESS_WARN_TEXT)}>{moved.by}</span>
++        </div>
++      )}
++    </section>
++  );
++}
++
++/** The amber strip: the waits on the user that can be answered now. */
++function YourMove({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++  const moves = aeYourMoves(view);
++  if (moves.length === 0) return null;
++  const plan = view.plan!;
++  return (
++    <section
++      aria-label="Your move"
++      data-testid="ae-progress-your-move"
++      className="mt-2.5 mb-1 rounded-xl border border-warning/40 bg-warning/[0.08] px-[11px] py-[7px]"
++    >
++      <h3 className={cn(LABEL, "mb-0.5 font-normal", AE_PROGRESS_WARN_TEXT)}>
++        {aeYourMoveTitle(plan, Math.max(plan.onYouNow, moves.length))}
++      </h3>
++      <ul>
++        {moves.map((step, index) => (
++          <li
++            key={step.id || `move-${index}`}
++            className="flex justify-between gap-2 py-0.5 text-[13px]"
++          >
++            <span title={step.name} className="min-w-0 truncate">
++              {step.name}
+             </span>
+-          )}
+-        </span>
++            {step.waitingSince !== null && (
++              <span className={cn("shrink-0 whitespace-nowrap", AE_PROGRESS_WARN_TEXT)}>
++                since {aeClock(step.waitingSince, undefined, nowMs)}
++              </span>
++            )}
++          </li>
++        ))}
++      </ul>
++    </section>
++  );
++}
++
++/** One open ask: title, mini bar, "n of m · what runs"; a tap unfolds its open steps. */
++function AskRow({
++  ask,
++  steps,
++  nowMs,
++  defaultOpen,
++}: {
++  ask: AeProgressAsk;
++  steps: AeProgressCheckpoint[];
++  nowMs: number;
++  defaultOpen: boolean;
++}) {
++  const [open, setOpen] = useState(defaultOpen);
++  const stepsId = useId();
++  const line = aeAskLine(ask, steps);
++  const finish = aeAskFinish(ask, line, undefined, nowMs);
++  const Chevron = open ? ChevronDownIcon : ChevronRightIcon;
++  return (
++    <li
++      data-testid="ae-progress-ask"
++      className={cn(
++        "border-t border-border/60 py-[7px]",
++        open && "-mx-2 rounded-[10px] border-transparent bg-foreground/[0.03] px-2",
++      )}
++    >
++      <button
++        type="button"
++        aria-expanded={open}
++        aria-controls={open ? stepsId : undefined}
++        onClick={() => setOpen((was) => !was)}
++        className="grid w-full grid-cols-[minmax(0,1fr)_auto] gap-x-2.5 gap-y-px rounded text-left focus-visible:ring-2 focus-visible:ring-ring"
++      >
+         <span title={ask.title} className="min-w-0 truncate font-semibold">
+           {ask.title}
+         </span>
+-        <span className="rounded-full border border-border px-1.5 text-xs leading-[18px] font-semibold whitespace-nowrap text-muted-foreground tabular-nums">
+-          {aeAskCounts(ask)}
++        <span
++          className={cn(
++            "flex items-center gap-1 text-xs whitespace-nowrap",
++            finish?.yours ? AE_PROGRESS_WARN_TEXT : "text-muted-foreground",
++          )}
++        >
++          {finish?.text}
++          <Chevron aria-hidden="true" className="size-3 text-muted-foreground" />
+         </span>
+-      </h4>
+-      <ul>
+-        {ask.checkpoints.map((step, position) => (
+-          <StepRow
+-            key={step.id || `step-${position}`}
+-            step={step}
+-            time={aeStepTime(step, nowMs)}
+-            line={ownerLine(step, aeStartsAfter(step, steps), nowMs)}
++        <span className="col-span-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
++          <AeProgressBar
++            segments={line.segments}
++            testId="ae-progress-ask-bar"
++            className="w-auto shrink-0 [&>span]:h-[5px] [&>span]:w-[9px] [&>span]:flex-none [&>span]:rounded-xs"
++          />
++          <span className="min-w-0 truncate">
++            {`${line.done} of ${line.total}`}
++            {line.doing && ` · ${line.doing}`}
++          </span>
++        </span>
++      </button>
++      {open && (
++        <ul id={stepsId} className="pt-1 pl-0.5">
++          {ask.checkpoints
++            .filter((step) => step.state !== "done")
++            .map((step, position) => (
++              <StepRow
++                key={step.id || `step-${position}`}
++                step={step}
++                time={aeStepTime(step, nowMs)}
++                line={ownerLine(step, aeStartsAfter(step, steps))}
++              />
++            ))}
++        </ul>
++      )}
++    </li>
++  );
++}
++
++function FinishedList({ done, nowMs }: { done: AeDoneStep[]; nowMs: number }) {
++  return (
++    <ul aria-label="Finished today" className="pb-1">
++      {done.map((step, index) => (
++        <li
++          key={step.id || `done-${index}`}
++          className="grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-x-2 py-1"
++        >
++          <AeProgressMark state="done" />
++          <span title={step.name} className="min-w-0 truncate text-muted-foreground">
++            {step.name}
++          </span>
++          <span className="text-right text-xs whitespace-nowrap text-muted-foreground tabular-nums">
++            {step.endedAt === null ? "" : aeClock(step.endedAt, undefined, nowMs)}
++          </span>
++          {step.askTitle && (
++            <span className="col-span-2 col-start-2 min-w-0 truncate text-xs text-muted-foreground">
++              {step.askTitle}
++            </span>
++          )}
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++/** The open asks, a row each; past six, five show and the rest fold with what finished today. */
++function Asks({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++  const [unfolded, setUnfolded] = useState(false);
++  const steps = aeProgressSteps(view);
++  const open = view.asks.filter((ask) => aeAskLine(ask, steps).open);
++  const shown = open.length > ASKS_SHOWN && !unfolded ? open.slice(0, ASKS_SHOWN - 1) : open;
++  const more = open.length - shown.length;
++  const done = aeDoneToday(view, nowMs);
++  const finishedAsks = aeFinishedAsks(view, done);
++  // The first ask with a running step opens on its own.
++  const [running] = useState(() => open.find((ask) => aeAskLine(ask, steps).running)?.id ?? null);
++  const asks = (n: number) => `${n} ${n === 1 ? "ask" : "asks"}`;
++  const summary =
++    more > 0
++      ? `+${more} more open ${more === 1 ? "ask" : "asks"}${finishedAsks > 0 ? ` · ✓ ${finishedAsks} finished today` : ""}`
++      : done.length > 0
++        ? `✓ Finished today · ${done.length} ${done.length === 1 ? "step" : "steps"}${finishedAsks > 0 ? `, ${asks(finishedAsks)}` : ""}`
++        : null;
++  return (
++    <>
++      <ul className={cn(!view.plan && "mt-1")}>
++        {shown.map((ask, index) => (
++          <AskRow
++            key={ask.id || `ask-${index}`}
++            ask={ask}
++            steps={steps}
++            nowMs={nowMs}
++            defaultOpen={ask.id !== "" && ask.id === running}
+           />
+         ))}
+       </ul>
+-    </section>
++      {(summary !== null || unfolded) && (
++        <button
++          type="button"
++          aria-expanded={unfolded}
++          data-testid="ae-progress-fold"
++          onClick={() => setUnfolded((was) => !was)}
++          className="flex w-full items-center justify-between gap-2 rounded border-t border-border/60 pt-[7px] pb-0.5 text-left text-[13px] text-foreground/70 focus-visible:ring-2 focus-visible:ring-ring"
++        >
++          <span className="min-w-0 truncate">{unfolded ? "Finished today" : summary}</span>
++          <span className="shrink-0 text-muted-foreground">{unfolded ? "hide ‹" : "show ›"}</span>
++        </button>
++      )}
++      {unfolded && <FinishedList done={done} nowMs={nowMs} />}
++    </>
+   );
+ }
+ 
+@@ -288,38 +610,39 @@ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+ }
+ 
+ /** Draws a view that has a record (`aeProgressShows`). */
+-export function AeProgressSheet({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+-  const unknown = aeUnknownFinishText(view, nowMs);
+-  const finish = unknown === null ? aeFinishText(view, undefined, nowMs) : null;
+-  const moved = aeMovedText(view);
+-  const { running } = view.counts;
++export function AeProgressSheet({
++  view,
++  nowMs,
++  sessionId,
++  heading,
++}: {
++  view: AeProgressView;
++  nowMs: number;
++  /** The chat whose timeline this is: opening it records a look. */
++  sessionId?: string | null;
++  /** The tray's own heading: under the since band, above the rest. */
++  heading?: ReactNode;
++}) {
++  const seen = useAeProgressSeen(view.plan ? sessionId : null);
+   return (
+     <div
+       role="region"
+       aria-label="Progress timeline"
+       data-testid="ae-progress-sheet"
+-      className="py-2 text-sm"
++      className="pb-2 text-sm"
+     >
+-      <div className="flex items-baseline justify-between gap-3">
+-        <h3 className="min-w-0 font-semibold">
+-          {`${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`}
+-        </h3>
+-        {finish !== null && (
+-          <span className="text-xs whitespace-nowrap text-muted-foreground">{finish}</span>
+-        )}
+-      </div>
+-      {unknown !== null && <p className="mt-1 text-xs text-muted-foreground">{unknown}</p>}
+-      <AeProgressBar segments={aeProgressSegments(view)} className="mt-2 gap-[3px]" />
+-      {moved && <p className={cn("mt-2 text-xs", AE_PROGRESS_WARN_TEXT)}>{moved}</p>}
+-      {view.asks.map((ask, index) => (
+-        <AskGroup
+-          key={ask.id || `ask-${index}`}
+-          ask={ask}
+-          index={index}
+-          view={view}
+-          nowMs={nowMs}
+-        />
+-      ))}
++      {view.plan && <SinceBand seen={seen} />}
++      {heading}
++      {view.plan ? (
++        <>
++          <PlanHeader view={view} nowMs={nowMs} />
++          <MachineFinish view={view} seen={seen} nowMs={nowMs} />
++          <YourMove view={view} nowMs={nowMs} />
++        </>
++      ) : (
++        <OldHeader view={view} nowMs={nowMs} />
++      )}
++      <Asks view={view} nowMs={nowMs} />
+       <Unplaced messages={view.unplaced} />
+     </div>
+   );
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index 18a9f6b9386d52683d44c064eac89387b5396e7a..63d8cc4c7f440f83183e35f30a4fdc5871aa8c65 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -12,10 +12,13 @@ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
++  AE_PROGRESS_PLAN_NOW_MS,
++  AE_PROGRESS_PLAN_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS,
+   AE_PROGRESS_TOMORROW_SAMPLE,
+   AE_PROGRESS_TWELVE_SAMPLE,
++  AE_PROGRESS_SEEN_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+   AE_PROGRESS_WAIT_AHEAD_SAMPLE,
+ } from "./aeProgressSample";
+@@ -64,15 +67,22 @@ interface FrameProps {
+   /** The pull requests the chat has opened; each is an item in the dock. */
+   prs: AePrCard[];
+   open: keyof typeof OPENER | false;
++  /** What the seen route answers when the timeline opens; none is a 404. */
++  seen?: object;
++  /** The story's clock. */
++  nowMs?: number;
+ }
+ 
+ /** The workspace bar as the chat mounts it, answered from samples at its 1:55 PM. */
+-function Frame({ answer, prs, open }: FrameProps) {
++function Frame({ answer, prs, open, seen, nowMs = AE_PROGRESS_SAMPLE_NOW_MS }: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+-    Date.now = () => AE_PROGRESS_SAMPLE_NOW_MS;
++    Date.now = () => nowMs;
+     window.fetch = async (input, init) => {
+       const url = String(input instanceof Request ? input.url : input);
++      if (url.endsWith("/progress/seen")) {
++        return seen ? Response.json(seen) : new Response("{}", { status: 404 });
++      }
+       if (url.includes("/progress")) {
+         return Response.json(url.includes("conv_builder") ? AE_PROGRESS_CHILD_SAMPLE : answer);
+       }
+@@ -179,7 +189,9 @@ export const RecordThreeItemsOpen: Story = {
+   args: { prs: [card(57), card(58), draft(59)], open: "list" },
+ };
+ export const Unknown: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE } };
+-export const UnknownOpen: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE, open: "timeline" } };
++export const UnknownOpen: Story = {
++  args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE, open: "timeline" },
++};
+ export const TwelveSteps: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE } };
+ export const TwelveStepsNoFinish: Story = {
+   args: { answer: { ...AE_PROGRESS_TWELVE_SAMPLE, finish_at: null }, prs: [card(57)] },
+@@ -190,4 +202,16 @@ export const Tomorrow: Story = {
+ export const WaitAheadOpen: Story = {
+   args: { answer: AE_PROGRESS_WAIT_AHEAD_SAMPLE, open: "timeline" },
+ };
+-export const NeedsYouOpen: Story = { args: { answer: AE_PROGRESS_NEEDS_YOU_SAMPLE, open: "timeline" } };
++export const NeedsYouOpen: Story = {
++  args: { answer: AE_PROGRESS_NEEDS_YOU_SAMPLE, open: "timeline" },
++};
++
++/** A long evening's chat from a newer server, with what finished since the last look. */
++const PLAN = { answer: AE_PROGRESS_PLAN_SAMPLE, nowMs: AE_PROGRESS_PLAN_NOW_MS };
++export const Plan: Story = { args: { ...PLAN, prs: [card(57)] } };
++export const PlanOpen: Story = {
++  args: { ...PLAN, seen: AE_PROGRESS_SEEN_SAMPLE, open: "timeline" },
++};
++export const PlanFirstLookOpen: Story = {
++  args: { ...PLAN, seen: { seen_at: null, since: null }, open: "timeline" },
++};
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 15571425a908ca89b0cdbfdab8174819213e876b..3ed047223946caa0d3a2975fb4be5b3134903545 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -12,17 +12,23 @@ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
++  AE_PROGRESS_PLAN_NOW_MS,
++  AE_PROGRESS_PLAN_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS,
++  AE_PROGRESS_SEEN_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+   AE_PROGRESS_WAIT_AHEAD_SAMPLE,
+ } from "./aeProgressSample";
+ 
+ const fetched = vi.mocked(authenticatedFetch);
+ 
+-function setup(answer: object | null) {
++function setup(answer: object | null, seen: object | null = null) {
+   fetched.mockImplementation(async (input) => {
+     if (String(input).includes("conv_builder")) return Response.json(AE_PROGRESS_CHILD_SAMPLE);
++    if (String(input).endsWith("/progress/seen")) {
++      return seen ? Response.json(seen) : new Response("{}", { status: 404 });
++    }
+     return answer ? Response.json(answer) : new Response("{}", { status: 404 });
+   });
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+@@ -41,6 +47,15 @@ async function openSheet() {
+   return screen.findByRole("region", { name: "Progress timeline" });
+ }
+ const rowOf = (name: string) => within(screen.getByText(name).closest("li")!);
++/** Unfolds an ask's row, unless it opened on its own. */
++function unfold(title: string) {
++  const row = screen
++    .getAllByTestId("ae-progress-ask")
++    .find((one) => one.textContent?.startsWith(title))!;
++  const button = within(row).getAllByRole("button")[0]!;
++  if (button.getAttribute("aria-expanded") !== "true") fireEvent.click(button);
++}
++const AMBER = ["text-amber-700", "dark:text-amber-400"] as const;
+ 
+ beforeEach(() => {
+   fetched.mockReset();
+@@ -53,78 +68,52 @@ afterEach(() => {
+ });
+ 
+ describe("progress track", () => {
+-  it("shows the dots, the count, the running step and the finish", async () => {
++  it("shows the sorted bar, what is left and the finish", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const row = await track();
+-    expect(row).toHaveTextContent("2 of 7");
+-    expect(row).toHaveTextContent("Now: Button and menu built");
+-    // The raw text, as a screen reader or a copy gets it.
+-    expect(row.textContent).toMatch(/2 of 7 · Now: Button and menu built · \+1 more about /);
++    expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("5 left");
++    expect(row).not.toHaveTextContent("Now:");
++    // An older server sends no buckets: no pill, and the one finish.
++    expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
+     expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^about /);
+-    expect(
+-      screen.getByTestId("ae-progress-dots").querySelectorAll("[data-state-mark]"),
+-    ).toHaveLength(7);
+-    expect(row).toHaveAccessibleName(/^Progress: 2 of 7 done, about .*\. Open the timeline$/);
++    const segments = [...screen.getByTestId("ae-progress-bar").children].map((one) =>
++      one.getAttribute("data-segment"),
++    );
++    expect(segments).toEqual(["done", "done", "running", "running", "you", "waiting", "waiting"]);
++    expect(row).toHaveAccessibleName(/^Progress: 5 left, about .*\. Open the timeline$/);
+     expect(row).toHaveAttribute("type", "button");
+     expect(row).toHaveAttribute("aria-expanded", "false");
+   });
+ 
+-  it.each([
+-    [12, "ae-progress-dots", "ae-progress-bar"],
+-    [13, "ae-progress-bar", "ae-progress-dots"],
+-  ])("draws %i counted steps as %s", async (count, drawn, absent) => {
+-    const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+-    const checkpoints = Array.from({ length: count }, (_, i) => ({
+-      ...ask.checkpoints[0]!,
+-      id: `m${i}`,
+-    }));
+-    setup({
+-      ...AE_PROGRESS_SAMPLE,
+-      counts: { done: count, running: 0, total: count },
+-      asks: [{ ...ask, checkpoints }],
+-    });
+-    await track();
+-    expect(screen.getByTestId(drawn)).toBeInTheDocument();
+-    expect(screen.queryByTestId(absent)).toBeNull();
+-  });
+-
+-  it.each([
+-    ["no finish", null, "@max-[186px]:hidden"],
+-    ["a finish", AE_PROGRESS_SAMPLE.finish_at, "@max-[294px]:hidden"],
+-  ])("hides twelve dots by the row's own width with %s", async (_label, finishAt, rule) => {
+-    const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+-    const checkpoints = Array.from({ length: 12 }, (_, i) => ({
+-      ...ask.checkpoints[0]!,
+-      id: `m${i}`,
+-    }));
+-    setup({
+-      ...AE_PROGRESS_SAMPLE,
+-      finish_at: finishAt,
+-      counts: { done: 10, running: 0, total: 12 },
+-      asks: [{ ...ask, checkpoints }],
+-    });
+-    await track();
+-    expect(screen.getByTestId("ae-progress-dots").className).toContain(rule);
++  it("shows the on-you pill and the machine finish from a newer server", async () => {
++    vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    const row = await track();
++    expect(screen.getByTestId("ae-progress-left")).toHaveTextContent("15 left");
++    const pill = screen.getByTestId("ae-progress-on-you");
++    expect(pill).toHaveTextContent("4 on you");
++    expect(pill).toHaveClass("border-warning", ...AMBER);
++    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent(/^machine ~1:10/);
++    expect(screen.getByTestId("ae-progress-bar").children).toHaveLength(25);
++    expect(row).toHaveAccessibleName(/^Progress: 15 left, 4 on you, machine work done about /);
+   });
+ 
+-  it("sizes the dots strip to its dots: a max width and short connectors", async () => {
+-    setup(AE_PROGRESS_SAMPLE);
++  it("gives way by the row's own width: the finish, the bar, the pill", async () => {
++    vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
++    setup(AE_PROGRESS_PLAN_SAMPLE);
+     await track();
+-    const strip = screen.getByTestId("ae-progress-dots");
+-    expect(strip.className).toContain("max-w-35");
+-    expect(strip.className).not.toMatch(/(^| )w-35/);
+-    expect(strip.querySelector(".w-4")).not.toBeNull();
++    expect(screen.getByTestId("ae-progress-finish").className).toContain("@max-[400px]:hidden");
++    const bar = screen.getByTestId("ae-progress-bar").className;
++    expect(bar).toContain("@max-[250px]:w-16");
++    expect(bar).toContain("@max-[110px]:hidden");
++    expect(screen.getByTestId("ae-progress-on-you").className).toContain("@max-[150px]:hidden");
+   });
+ 
+-  it("draws a bar past twelve steps, with no finish once a wait is reached", async () => {
+-    const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+-    const many = Array.from({ length: 13 }, (_, i) => ({ ...ask.checkpoints[0], id: `m${i}` }));
+-    const asks = [{ ...ask, checkpoints: many }];
+-    setup({ ...AE_PROGRESS_SAMPLE, waits_on_user: true, finish_at: null, asks });
++  it("hides the pill when nothing is on the user", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    setup({ ...plan, counts: { ...plan.counts, on_you: 0, on_you_now: 0, waiting: 10 } });
+     await track();
+-    expect(screen.queryByTestId("ae-progress-dots")).toBeNull();
+-    expect(screen.getByTestId("ae-progress-bar").children).toHaveLength(13);
+-    expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
++    expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
+   });
+ 
+   it("keeps the clock time while the wait on the user is ahead", async () => {
+@@ -132,7 +121,6 @@ describe("progress track", () => {
+     const row = await track();
+     const finish = screen.getByTestId("ae-progress-finish");
+     expect(finish).toHaveTextContent(/^about /);
+-    expect(finish).toHaveClass("font-semibold");
+     expect(finish).not.toHaveClass("text-amber-700");
+     expect(row).toHaveAccessibleName(/, about .*\. Open the timeline$/);
+     const sheet = await openSheet();
+@@ -142,54 +130,45 @@ describe("progress track", () => {
+     expect(rowOf("Your Merge click").getByText("yours")).toBeInTheDocument();
+   });
+ 
+-  it("draws no time cell on a done step with no end time", async () => {
+-    const [ask, ...rest] = AE_PROGRESS_SAMPLE.asks;
+-    const [first, ...others] = ask!.checkpoints;
+-    setup({
+-      ...AE_PROGRESS_SAMPLE,
+-      asks: [{ ...ask!, checkpoints: [{ ...first!, ended_at: null }, ...others] }, ...rest],
+-    });
+-    await openSheet();
+-    const row = screen.getByText(first!.name).closest("li")!;
+-    expect(within(row).getByRole("img", { name: "Done" })).toBeInTheDocument();
+-    expect(within(row).queryByTestId("ae-progress-time")).toBeNull();
+-    expect(screen.getByText(first!.name).parentElement).toHaveClass("col-span-2");
+-  });
+-
+   it("never says it needs the user once the wait is reached", async () => {
+     setup(AE_PROGRESS_NEEDS_YOU_SAMPLE);
+     const row = await track();
+-    const amber = ["text-amber-700", "dark:text-amber-400"] as const;
+     expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
+-    expect(row).toHaveAccessibleName("Progress: 2 of 7 done. Open the timeline");
++    expect(row).toHaveAccessibleName("Progress: 5 left. Open the timeline");
+     expect(row.textContent).not.toMatch(/needs you/i);
+     const sheet = await openSheet();
+     expect(sheet.textContent).not.toMatch(/needs you|clock stops here/i);
+     expect(within(sheet).getByRole("heading", { level: 3 }).nextElementSibling).toBeNull();
+     const yours = rowOf("Your Merge click").getByText("yours");
+     expect(yours).toHaveClass("text-muted-foreground/70");
+-    expect(yours).not.toHaveClass(...amber);
+-    expect(within(sheet).getByText("+10 min")).toHaveClass(...amber);
+-    expect(within(sheet).getByText(/^Finish moved from/)).toHaveClass(...amber);
++    expect(yours).not.toHaveClass(...AMBER);
++    expect(within(sheet).getByText(/^Finish moved from/)).toHaveClass(...AMBER);
+     const stale = within(sheet).getByText(/^New message at/, {
+       selector: "[class~='text-amber-700']",
+     });
+-    expect(stale).toHaveClass(...amber);
++    expect(stale).toHaveClass(...AMBER);
+   });
+ 
+-  it("draws the user's own step exactly like a next step", () => {
++  it("dashes the user's own open step in amber, and sorts the bar's segments as given", () => {
+     const { container } = render(
+       <>
+         <AeProgressMark state="next" />
+-        <AeProgressMark state="needs_you" />
+-        <AeProgressBar segments={["next", "needs_you"]} />
++        <AeProgressMark state="next" you />
++        <AeProgressMark state="done" you />
++        <AeProgressBar segments={["done", "running", "you", "waiting"]} />
+       </>,
+     );
+-    const [next, yours] = container.querySelectorAll("[data-state-mark]");
+-    expect(yours!.className).toBe(next!.className);
+-    expect(yours!.innerHTML).toBe(next!.innerHTML);
+-    const [nextBar, yourBar] = container.querySelectorAll("[data-segment]");
+-    expect(yourBar!.className).toBe(nextBar!.className);
++    const [next, yours, done] = container.querySelectorAll("[data-state-mark]");
++    expect(next).not.toHaveClass("border-dashed");
++    expect(yours).toHaveClass("border-dashed", "border-warning");
++    expect(done).not.toHaveClass("border-dashed");
++    const bar = [...container.querySelectorAll("[data-segment]")];
++    expect(bar.map((one) => one.className.match(/bg-[\w-]+/)?.[0])).toEqual([
++      "bg-success",
++      "bg-brand-accent",
++      "bg-warning",
++      "bg-muted-foreground",
++    ]);
+   });
+ 
+   it("says the finish is unknown, on the track and in the sheet", async () => {
+@@ -203,6 +182,7 @@ describe("progress track", () => {
+       "Finish unknown: no measured time yet for Three reviews and fixes",
+     );
+     expect(rowOf("Three reviews and fixes").getByText("unknown")).toBeInTheDocument();
++    unfold("Date format setting for the CSV");
+     expect(rowOf("Date format setting").getAllByText(/min in$/)).not.toHaveLength(0);
+   });
+ 
+@@ -220,20 +200,22 @@ describe("progress track", () => {
+   });
+ });
+ 
+-describe("progress sheet", () => {
+-  it("groups the steps by ask, with each added time and the moved line", async () => {
++describe("progress sheet from an older server", () => {
++  it("keeps the older header and the moved line, with a row per open ask", async () => {
+     setup(AE_PROGRESS_SAMPLE);
+     const sheet = await openSheet();
+     expect(sheet).toHaveTextContent("2 of 7 done · 2 running");
+     expect(sheet).toHaveTextContent(/Finish moved from .* to .*: 2 asks added/);
+-    const groups = within(sheet).getAllByRole("heading", { level: 4 });
+-    expect(groups).toHaveLength(3);
+-    expect(groups[0]).toHaveTextContent(/Ask 1 · /);
+-    expect(groups[0]).toHaveTextContent("2 / 5");
+-    expect(groups[0]).not.toHaveTextContent("min");
+-    expect(groups[1]).toHaveTextContent(/Ask 2 · added .*\+10 min/);
+-    expect(groups[2]).toHaveTextContent("+5 min");
+-    expect(within(sheet).getByRole("img", { name: "Your step" })).toBeInTheDocument();
++    expect(screen.queryByTestId("ae-progress-since")).toBeNull();
++    expect(screen.queryByTestId("ae-progress-machine")).toBeNull();
++    expect(screen.queryByTestId("ae-progress-your-move")).toBeNull();
++    // No seen call to an older server: its view has no plan.
++    expect(fetched.mock.calls.some(([url]) => String(url).endsWith("/seen"))).toBe(false);
++    const asks = within(sheet).getAllByTestId("ae-progress-ask");
++    expect(asks).toHaveLength(3);
++    expect(asks[0]).toHaveTextContent("2 of 5 · Builder chat on Button and menu built");
++    expect(within(sheet).getByRole("img", { name: "Your step" })).toHaveAttribute("data-you");
++    expect(rowOf("Your Merge click").getByText("YOU")).toHaveClass(...AMBER);
+   });
+ 
+   it("writes each owner's small line", async () => {
+@@ -246,7 +228,9 @@ describe("progress sheet", () => {
+       "href",
+       "/c/conv_builder",
+     );
++    unfold("Date format setting for the CSV");
+     expect(rowOf("Date format setting").getByText("Helper")).toBeInTheDocument();
++    unfold("Screenshot for the release notes");
+     expect(
+       rowOf("Screenshot of the new menu").getByText("starts when Button and menu built is done"),
+     ).toBeInTheDocument();
+@@ -287,7 +271,7 @@ describe("progress sheet", () => {
+       unplaced: AE_PROGRESS_SAMPLE.unplaced.map((message) => ({ ...message, id: "" })),
+     });
+     const sheet = await openSheet();
+-    expect(within(sheet).getAllByRole("heading", { level: 4 })).toHaveLength(2);
++    expect(within(sheet).getAllByTestId("ae-progress-ask")).toHaveLength(2);
+     expect(noId.checkpoints.length).toBeGreaterThan(1);
+     expect(AE_PROGRESS_SAMPLE.unplaced.length).toBeGreaterThan(1);
+     expect(errors.mock.calls.filter((call) => /\bkey\b/.test(call.join(" ")))).toEqual([]);
+@@ -318,3 +302,146 @@ describe("progress sheet", () => {
+     expect(button).not.toHaveAttribute("aria-controls");
+   });
+ });
++
++describe("progress sheet from a newer server", () => {
++  beforeEach(() => {
++    vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
++  });
++
++  it("heads with what is left, done today and the buckets", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    const sheet = await openSheet();
++    expect(within(sheet).getByRole("heading", { level: 3, name: "15 left" })).toBeInTheDocument();
++    expect(within(sheet).getByText("10 done today")).toHaveClass("text-success");
++    expect(sheet).toHaveTextContent("5 running · 4 on you · 6 waiting to start");
++    expect(within(sheet).getByText("5 running")).toHaveClass("text-brand-accent");
++    expect(within(sheet).getByText("4 on you")).toHaveClass(...AMBER);
++  });
++
++  it("tells the machine finish, the waits and what each answer starts", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE, AE_PROGRESS_SEEN_SAMPLE);
++    await openSheet();
++    const block = screen.getByTestId("ae-progress-machine");
++    expect(block).toHaveTextContent(/Machine work done\s*about 1:10/);
++    expect(block).toHaveTextContent("Then 4 wait on you; each answer starts its next step");
++    expect(block).toHaveTextContent("~45 min more");
++    expect(await within(block).findByText("+38 min (2 asks)")).toHaveClass(...AMBER);
++    expect(block).toHaveTextContent(/Moved since 9:51/);
++  });
++
++  it("drops the answer clause when no answer starts measured work", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    const asks = plan.asks.map((ask) => ({
++      ...ask,
++      checkpoints: ask.checkpoints.map((c) => ({
++        ...c,
++        unlocks_at: "unlocks_at" in c && c.unlocks_at === null ? null : 0,
++      })),
++    }));
++    setup({ ...plan, asks });
++    await openSheet();
++    const block = screen.getByTestId("ae-progress-machine");
++    expect(block).toHaveTextContent("Then 4 wait on you");
++    expect(block).not.toHaveTextContent("each answer");
++    expect(block).not.toHaveTextContent("Moved since");
++  });
++
++  it("pins the user's reachable moves with their since times", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    await openSheet();
++    const strip = within(screen.getByTestId("ae-progress-your-move"));
++    expect(strip.getByRole("heading")).toHaveTextContent("Your move · 2 now, 2 later");
++    const moves = strip.getAllByRole("listitem");
++    expect(moves.map((one) => one.textContent)).toEqual([
++      expect.stringMatching(/^Vote: Follow, On-sale, Accesssince 8:59/),
++      expect.stringMatching(/^Send the Find the Others replysince 9:41/),
++    ]);
++  });
++
++  it("draws the since band from the seen answer, once per opening", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE, AE_PROGRESS_SEEN_SAMPLE);
++    const sheet = await openSheet();
++    const band = await within(sheet).findByTestId("ae-progress-since");
++    expect(band).toHaveTextContent(/Since you looked at 9:51/);
++    expect(
++      within(band)
++        .getAllByRole("listitem")
++        .map((one) => one.textContent),
++    ).toEqual([
++      "✓Regulars fix round 3 merged with main",
++      "✓Progress timeline chat opened",
++      "+2 asks: Sponsor credit vote pages, timeline redesign",
++      "Finish moved +38 min",
++    ]);
++    // The band sits above the tray's heading.
++    const heading = within(sheet).getByRole("heading", { level: 2, name: "Timeline" });
++    expect(band.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    const seenCalls = () =>
++      fetched.mock.calls.filter(
++        ([url, init]) => String(url).endsWith("/progress/seen") && init?.method === "POST",
++      );
++    expect(seenCalls()).toHaveLength(1);
++    expect(String(seenCalls()[0]![0])).toBe("/v1/ae/sessions/conv_progress_track/progress/seen");
++    // A poll while open keeps the band; closing and opening again asks again.
++    fireEvent.click(screen.getByTestId("ae-progress-track"));
++    expect(screen.queryByTestId("ae-progress-since")).toBeNull();
++    await openSheet();
++    await waitFor(() => expect(seenCalls()).toHaveLength(2));
++  });
++
++  it("draws no band on a first look, or when the route is missing", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE, { seen_at: null, since: null });
++    await openSheet();
++    await waitFor(() =>
++      expect(fetched.mock.calls.some(([url]) => String(url).endsWith("/seen"))).toBe(true),
++    );
++    expect(screen.queryByTestId("ae-progress-since")).toBeNull();
++    expect(screen.getByTestId("ae-progress-sheet")).toHaveTextContent("15 left");
++  });
++
++  it("writes one line per open ask; past six, five show and the rest fold", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    const sheet = await openSheet();
++    const asks = within(sheet).getAllByTestId("ae-progress-ask");
++    expect(asks).toHaveLength(5);
++    expect(asks[0]).toHaveTextContent(
++      /^Regulars 1A~11:30.*4 of 6 · Reviewer on Regulars fix check 3/,
++    );
++    expect(asks[1]).toHaveTextContent("1 of 2 · PR #344 checks");
++    expect(asks[3]).toHaveTextContent(/^Big group; Follow, On-sale, Accesson you/);
++    expect(within(asks[3]!).getByText("on you")).toHaveClass(...AMBER);
++    const fold = screen.getByTestId("ae-progress-fold");
++    expect(fold).toHaveTextContent("+3 more open asks · ✓ 3 finished today");
++    fireEvent.click(fold);
++    expect(within(sheet).getAllByTestId("ae-progress-ask")).toHaveLength(8);
++    const done = within(sheet).getByRole("list", { name: "Finished today" });
++    expect(within(done).getAllByRole("listitem")).toHaveLength(10);
++    expect(done).not.toHaveTextContent("Done yesterday");
++  });
++
++  it("opens the ask with a running step on its own, with its open steps and roles", async () => {
++    setup(AE_PROGRESS_PLAN_SAMPLE);
++    const sheet = await openSheet();
++    const [regulars] = within(sheet).getAllByTestId("ae-progress-ask");
++    expect(within(regulars!).getAllByRole("button")[0]).toHaveAttribute("aria-expanded", "true");
++    // Done steps fold into "Finished today"; the open ones show.
++    expect(within(regulars!).queryByText("Regulars data model")).toBeNull();
++    expect(rowOf("Regulars fix check 3").getByText("Reviewer")).toBeInTheDocument();
++    expect(
++      rowOf("Regulars PR 346 CI, merge, deploy").getByRole("link", { name: "PR #346" }),
++    ).toHaveAttribute("href", "https://github.com/example/drizzle/pull/346");
++    unfold("Polish audit, top nav");
++    const vote = rowOf("Owner vote on polish changes");
++    expect(vote.getByText("YOU")).toBeInTheDocument();
++    expect(vote.getByRole("img", { name: "Next" })).toHaveClass("border-dashed", "border-warning");
++  });
++
++  it("folds finished work alone when every open ask fits", async () => {
++    const plan = AE_PROGRESS_PLAN_SAMPLE;
++    setup({ ...plan, asks: plan.asks.slice(0, 5) });
++    await openSheet();
++    expect(screen.getByTestId("ae-progress-fold")).toHaveTextContent(
++      "✓ Finished today · 10 steps, 3 asks",
++    );
++  });
++});
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index 475b051d0fa949a746708c03abf55429d48ceaff..3acce0313f7227a20a005238d4474742ccfaebf1 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -1,150 +1,60 @@
+ // The progress part of the workspace bar's first row; a click opens the
+ // action dock's tray at the timeline.
+ 
+-import { Fragment, forwardRef, useEffect, useState } from "react";
++import { forwardRef, useEffect, useState } from "react";
+ import {
+-  AE_PROGRESS_MAX_DOTS,
+-  aeCountText,
+-  aeFinishText,
++  AE_PROGRESS_WARN_TEXT,
++  aeLeft,
+   aeProgressSegments,
++  aeTrackFinish,
+   aeTrackLabel,
+-  aeTrackSummary,
+-  type AeProgressState,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
+ import { cn } from "@/lib/utils";
+-import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
++import { AeProgressBar } from "./AeProgressMarks";
+ 
+-// The dots cannot shrink, so a row too narrow for them draws the bar instead.
+-// The bar can shrink to nothing: the count and finish never clip. Each width is
+-// the row's own content (no padding of its own): the marks, the count and the
+-// finish at their widest in each size class, plus the gaps between them.
+-type FinishSize = "none" | "short" | "long";
+-type CountSize = "small" | "large";
+-
+-const NARROW: Record<
+-  "few" | "many",
+-  Record<FinishSize, Record<CountSize, { dots: string; bar: string }>>
+-> = {
+-  few: {
+-    none: {
+-      small: { dots: "@max-[154px]:hidden", bar: "@max-[154px]:flex" },
+-      large: { dots: "@max-[170px]:hidden", bar: "@max-[170px]:flex" },
+-    },
+-    short: {
+-      small: { dots: "@max-[262px]:hidden", bar: "@max-[262px]:flex" },
+-      large: { dots: "@max-[278px]:hidden", bar: "@max-[278px]:flex" },
+-    },
+-    long: {
+-      small: { dots: "@max-[298px]:hidden", bar: "@max-[298px]:flex" },
+-      large: { dots: "@max-[314px]:hidden", bar: "@max-[314px]:flex" },
+-    },
+-  },
+-  many: {
+-    none: {
+-      small: { dots: "@max-[170px]:hidden", bar: "@max-[170px]:flex" },
+-      large: { dots: "@max-[186px]:hidden", bar: "@max-[186px]:flex" },
+-    },
+-    short: {
+-      small: { dots: "@max-[278px]:hidden", bar: "@max-[278px]:flex" },
+-      large: { dots: "@max-[294px]:hidden", bar: "@max-[294px]:flex" },
+-    },
+-    long: {
+-      small: { dots: "@max-[314px]:hidden", bar: "@max-[314px]:flex" },
+-      large: { dots: "@max-[330px]:hidden", bar: "@max-[330px]:flex" },
+-    },
+-  },
+-};
+-
+-// Under 48px the bar reads as ticks, so it goes.
+-const BAR_GONE: Record<FinishSize, Record<CountSize, string>> = {
+-  none: { small: "@max-[98px]:hidden", large: "@max-[114px]:hidden" },
+-  short: { small: "@max-[206px]:hidden", large: "@max-[222px]:hidden" },
+-  long: { small: "@max-[242px]:hidden", large: "@max-[258px]:hidden" },
+-};
+-
+-interface RowSize {
+-  finish: FinishSize;
+-  count: CountSize;
+-}
+-
+-function rowSize(count: string, finish: string | null): RowSize {
+-  return {
+-    finish: finish === null ? "none" : finish.length > "about 12:30 PM".length ? "long" : "short",
+-    count: count.length > "2 of 7".length ? "large" : "small",
+-  };
+-}
+-
+-function Dots({ segments, size }: { segments: AeProgressState[]; size: RowSize }) {
+-  if (segments.length === 0) return null;
+-  const gone = BAR_GONE[size.finish][size.count];
+-  if (segments.length > AE_PROGRESS_MAX_DOTS) {
+-    return (
+-      <AeProgressBar
+-        segments={segments}
+-        className={cn("w-35 min-w-0 shrink overflow-hidden", gone)}
+-      />
+-    );
+-  }
+-  const narrow = NARROW[segments.length > 8 ? "many" : "few"][size.finish][size.count];
+-  return (
+-    <>
+-      <span
+-        aria-hidden="true"
+-        data-testid="ae-progress-dots"
+-        className={cn("flex max-w-35 min-w-0 shrink items-center overflow-hidden", narrow.dots)}
+-      >
+-        {segments.map((state, index) => (
+-          // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
+-          <Fragment key={index}>
+-            {index > 0 && (
+-              <span
+-                className={cn(
+-                  "h-0.5 w-4 min-w-0 shrink",
+-                  state === "done" ? "bg-success" : "bg-border",
+-                )}
+-              />
+-            )}
+-            <AeProgressMark
+-              state={state}
+-              bare
+-              className={segments.length > 8 ? "size-2.5" : "size-[13px]"}
+-            />
+-          </Fragment>
+-        ))}
+-      </span>
+-      <AeProgressBar
+-        segments={segments}
+-        testId="ae-progress-narrow-bar"
+-        className={cn("hidden w-35 min-w-0 shrink overflow-hidden", narrow.bar, gone)}
+-      />
+-    </>
+-  );
+-}
++// Each tier is the row's own content at its widest: the bar, "15 left", the
++// "4 on you" pill and "machine ~12:30 PM Tue", plus the gaps. The finish goes
++// first, then the bar narrows, then the pill, then the bar.
++const FINISH_GONE = "@max-[400px]:hidden";
++const BAR_NARROW = "@max-[250px]:w-16";
++const PILL_GONE = "@max-[150px]:hidden";
++const BAR_GONE = "@max-[110px]:hidden";
+ 
+ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+-  const { now, more } = aeTrackSummary(view);
+-  const finish = aeFinishText(view, undefined, nowMs);
++  const segments = aeProgressSegments(view, nowMs);
++  const onYou = view.plan?.onYou ?? 0;
++  const finish = aeTrackFinish(view, undefined, nowMs);
+   return (
+     <>
+-      <Dots segments={aeProgressSegments(view)} size={rowSize(aeCountText(view), finish)} />
+-      {/* The words share one box, so both forms space their "·" alike. */}
+-      <span className="flex grow items-center gap-1 text-muted-foreground">
+-        <span className="shrink-0 font-semibold text-foreground">{aeCountText(view)}</span>
+-        {now !== null && (
+-          <span data-testid="ae-progress-now" className="flex w-0 min-w-0 grow @max-[420px]:hidden">
+-            {/* The leading spaces are for the read-out text; the layout drops them. */}
+-            <span className="min-w-0 truncate"> · Now: {now}</span>
+-            {more > 0 && <span className="shrink-0 pl-1"> · +{more} more</span>}
+-          </span>
+-        )}
++      {segments.length > 0 && (
++        <AeProgressBar
++          segments={segments}
++          thin
++          className={cn("w-30 min-w-0 shrink gap-px overflow-hidden", BAR_NARROW, BAR_GONE)}
++        />
++      )}
++      <span data-testid="ae-progress-left" className="shrink-0 font-semibold text-foreground">
++        {aeLeft(view)} left
+       </span>
++      {onYou > 0 && (
++        <span
++          data-testid="ae-progress-on-you"
++          className={cn(
++            "shrink-0 rounded-full border border-warning px-2 text-[13px] leading-[18px] font-semibold",
++            AE_PROGRESS_WARN_TEXT,
++            PILL_GONE,
++          )}
++        >
++          {onYou} on you
++        </span>
++      )}
+       {finish !== null && (
+         <span
+           data-testid="ae-progress-finish"
+-          className={cn("shrink-0", view.finishUnknown ? "text-muted-foreground" : "font-semibold")}
++          className={cn("min-w-0 truncate text-muted-foreground", FINISH_GONE)}
+         >
+-          {/* A space for the read-out text, as before the dots. */} {finish}
++          {finish}
+         </span>
+       )}
+     </>
+@@ -185,7 +95,7 @@ export const AeProgressTrack = forwardRef<
+       onClick={onClick}
+       className="@container order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+     >
+-      <span className="flex w-full min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap @max-[420px]:gap-2 @max-[300px]:gap-1.5">
++      <span className="flex w-full min-w-0 items-center gap-2.5 overflow-hidden whitespace-nowrap @max-[300px]:gap-2">
+         <TrackRow view={view} nowMs={nowMs} />
+       </span>
+     </button>
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index ebb00563dc3cb0d1eaf08000b056e06a9a102504..a5f95bb090a462f7654978fa0bb6073e1b52e1e3 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -198,3 +198,298 @@ export const AE_PROGRESS_WAIT_AHEAD_SAMPLE = withWait(at(14, 30), { state: "next
+ 
+ /** The work has reached that wait. */
+ export const AE_PROGRESS_NEEDS_YOU_SAMPLE = withWait(null, { state: "needs_you" });
++
++// ---------------------------------------------------------------------------
++// A long evening's chat, from a newer server: 11 asks (3 of them finished and
++// gone from the live record), 21 live steps, 4 waits on the user (2 reachable).
++// Every name is made up. The clock is 10:01 PM on 2026-12-08, viewer's zone.
++
++const pm = (hour: number, minute: number, day = 8) =>
++  new Date(2026, 11, day, hour, minute).getTime() / 1000;
++
++export const AE_PROGRESS_PLAN_NOW_MS = pm(22, 1) * 1000;
++
++const REPO = "pr:example/drizzle";
++const plan = (id: string, ask: string, name: string, state: string, more: object = {}) =>
++  step(id, ask, name, state, { unlocks_at: null, waiting_since: null, ...more });
++const done = (id: string, ask: string, name: string, endedAt: number) =>
++  plan(id, ask, name, "done", {
++    owner: "agent:Builder: " + name,
++    owner_label: "Builder: " + name,
++    ended_at: endedAt,
++  });
++
++export const AE_PROGRESS_PLAN_SAMPLE = {
++  has_record: true,
++  counts: { done: 6, running: 5, total: 21, left: 15, on_you: 4, on_you_now: 2, waiting: 6 },
++  finish_at: pm(1, 55, 9),
++  machine_finish_at: pm(1, 10, 9),
++  finish_unknown: false,
++  unknown_step: null,
++  waits_on_user: true,
++  moved: null,
++  asks: [
++    {
++      id: "r2",
++      title: "Regulars 1A",
++      message_id: null,
++      at: pm(10, 26),
++      added_min: null,
++      finish_at: pm(23, 30),
++      waits_on_you: false,
++      checkpoints: [
++        done("s1", "r2", "Regulars data model", pm(14, 12)),
++        done("s2", "r2", "Regulars page build", pm(16, 40)),
++        done("s3", "r2", "Regulars fix round 2", pm(19, 5)),
++        done("s4", "r2", "Regulars fix round 3 and merge main", pm(21, 57)),
++        plan("s5", "r2", "Regulars fix check 3", "running", {
++          owner: "agent:Reviewer: fix check 3",
++          owner_label: "Reviewer: fix check 3",
++          kind: "review",
++          started_at: pm(21, 57),
++        }),
++        plan("s6", "r2", "Regulars PR 346 CI, merge, deploy", "next", {
++          owner: `${REPO}#346`,
++          owner_label: "PR example/drizzle#346",
++          remaining_min: 40,
++          after: ["s5"],
++        }),
++      ],
++    },
++    {
++      id: "r1",
++      title: "Drizzle overnight build and merges",
++      message_id: null,
++      at: pm(9, 23),
++      added_min: null,
++      finish_at: pm(22, 43),
++      waits_on_you: false,
++      checkpoints: [
++        done("s7", "r1", "Overnight build", pm(20, 31)),
++        plan("s8", "r1", "Cleanup PR 344 CI, merge, deploy", "running", {
++          owner: `${REPO}#344`,
++          owner_label: "PR example/drizzle#344",
++          started_at: pm(21, 30),
++          remaining_min: 38,
++        }),
++      ],
++    },
++    {
++      id: "r3",
++      title: "Calendar event pictures",
++      message_id: null,
++      at: pm(15, 2),
++      added_min: 30,
++      finish_at: pm(22, 20),
++      waits_on_you: false,
++      checkpoints: [
++        plan("s9", "r3", "Calendar pictures PR 345 CI", "running", {
++          owner: `${REPO}#345`,
++          owner_label: "PR example/drizzle#345",
++          started_at: pm(21, 50),
++          remaining_min: 19,
++        }),
++      ],
++    },
++    {
++      id: "r4",
++      title: "Big group; Follow, On-sale, Access",
++      message_id: null,
++      at: pm(17, 44),
++      added_min: 60,
++      finish_at: null,
++      waits_on_you: true,
++      checkpoints: [
++        done("s10", "r4", "Follow, On-sale, Access vote page", pm(20, 59)),
++        plan("s11", "r4", "Vote: Follow, On-sale, Access", "needs_you", {
++          owner: "user",
++          owner_label: "You",
++          kind: "wait",
++          after: ["s10"],
++          waiting_since: pm(20, 59),
++          unlocks_at: pm(22, 46),
++        }),
++        plan("s12", "r4", "Build the picked option", "next", {
++          owner: "agent:Builder: picked option",
++          remaining_min: 35,
++          after: ["s11"],
++        }),
++        plan("s13", "r4", "Review the picked option", "next", {
++          owner: "agent:Reviewer: picked option",
++          remaining_min: 10,
++          after: ["s12"],
++        }),
++      ],
++    },
++    {
++      id: "r5",
++      title: "Polish audit, top nav",
++      message_id: null,
++      at: pm(12, 4),
++      added_min: 25,
++      finish_at: pm(23, 10),
++      waits_on_you: false,
++      checkpoints: [
++        plan("s14", "r5", "Polish audit on the live site and vote page", "running", {
++          owner: "agent:Auditor: live site and vote page",
++          started_at: pm(21, 39),
++          remaining_min: 15,
++        }),
++        plan("s15", "r5", "Owner vote on polish changes", "next", {
++          owner: "user",
++          owner_label: "You",
++          kind: "wait",
++          after: ["s14"],
++          unlocks_at: pm(22, 40),
++        }),
++        plan("s16", "r5", "Polish fixes", "next", {
++          owner: "agent:Builder: polish fixes",
++          remaining_min: 30,
++          after: ["s15"],
++        }),
++      ],
++    },
++    {
++      id: "r6",
++      title: "Find the Others reply",
++      message_id: null,
++      at: pm(21, 41),
++      added_min: 0,
++      finish_at: null,
++      waits_on_you: true,
++      checkpoints: [
++        plan("s17", "r6", "Send the Find the Others reply", "next", {
++          owner: "user",
++          owner_label: "You",
++          kind: "wait",
++          waiting_since: pm(21, 41),
++          unlocks_at: 0,
++        }),
++      ],
++    },
++    {
++      id: "r7",
++      title: "Sponsor credit vote pages",
++      message_id: null,
++      at: pm(21, 53),
++      added_min: 20,
++      finish_at: pm(22, 25),
++      waits_on_you: false,
++      checkpoints: [
++        plan("s18", "r7", "Sponsor credit vote pages", "running", {
++          owner: "agent:Builder: sponsor credit vote pages",
++          started_at: pm(21, 55),
++          remaining_min: 24,
++        }),
++        plan("s19", "r7", "Owner vote on sponsor credit", "next", {
++          owner: "user",
++          owner_label: "You",
++          kind: "wait",
++          after: ["s18"],
++          unlocks_at: 0,
++        }),
++      ],
++    },
++    {
++      id: "r8",
++      title: "Timeline redesign",
++      message_id: null,
++      at: pm(21, 58),
++      added_min: 18,
++      finish_at: pm(1, 10, 9),
++      waits_on_you: false,
++      checkpoints: [
++        plan("s20", "r8", "Timeline server build", "next", {
++          owner: "agent:Builder: timeline server",
++          remaining_min: 90,
++          after: ["s5"],
++        }),
++        plan("s21", "r8", "Timeline web build", "next", {
++          owner: "agent:Builder: timeline web",
++          remaining_min: 95,
++          after: ["s20"],
++        }),
++      ],
++    },
++  ],
++  rows: [],
++  hidden: 0,
++  unplaced: [],
++  finished: [
++    {
++      id: "f1",
++      ask: "r9",
++      ask_title: "Progress timeline chat",
++      name: "Progress timeline chat opened",
++      owner: "lead",
++      owner_label: "Lead",
++      kind: "build",
++      ended_at: pm(21, 52),
++    },
++    {
++      id: "f2",
++      ask: "r10",
++      ask_title: "Wall overnight checks",
++      name: "Wall checks green",
++      owner: "lead",
++      owner_label: "Lead",
++      kind: "build",
++      ended_at: pm(19, 40),
++    },
++    {
++      id: "f3",
++      ask: "r10",
++      ask_title: "Wall overnight checks",
++      name: "Wall deploy",
++      owner: "lead",
++      owner_label: "Lead",
++      kind: "build",
++      ended_at: pm(18, 2),
++    },
++    {
++      id: "f4",
++      ask: "r11",
++      ask_title: "Venue sources sweep",
++      name: "Venue sources sweep",
++      owner: "agent:Helper sweep",
++      owner_label: "Helper sweep",
++      kind: "build",
++      ended_at: pm(15, 15),
++    },
++    {
++      id: "f0",
++      ask: "r12",
++      ask_title: "Yesterday's ask",
++      name: "Done yesterday",
++      owner: "lead",
++      owner_label: "Lead",
++      kind: "build",
++      ended_at: pm(23, 0, 7),
++    },
++  ],
++};
++
++/** What `POST .../progress/seen` answers on the second look of the evening. */
++export const AE_PROGRESS_SEEN_SAMPLE = {
++  seen_at: pm(21, 51),
++  since: {
++    done: [
++      {
++        name: "Regulars fix round 3 merged with main",
++        ask_title: "Regulars 1A",
++        ended_at: pm(21, 57),
++      },
++      {
++        name: "Progress timeline chat opened",
++        ask_title: "Progress timeline chat",
++        ended_at: pm(21, 52),
++      },
++    ],
++    done_count: 2,
++    asks_added: [
++      { title: "Sponsor credit vote pages", at: pm(21, 53) },
++      { title: "timeline redesign", at: pm(21, 58) },
++    ],
++    moved_min: 38,
++  },
++};
+diff --git a/web/src/hooks/useAeProgressSeen.ts b/web/src/hooks/useAeProgressSeen.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..deb6f2886f3af2b809a16123b7240fc6a2cb98b0
+--- /dev/null
++++ b/web/src/hooks/useAeProgressSeen.ts
+@@ -0,0 +1,47 @@
++// What finished since the user last looked at a chat's timeline. The look is
++// recorded once per opening of the timeline, and the answer is kept until it
++// closes, so a poll can never clear the band before it is drawn.
++
++import { useEffect, useRef, useState } from "react";
++import { type AeProgressSeen, parseAeProgressSeen } from "@/lib/aeProgress";
++import { authenticatedFetch } from "@/lib/identity";
++import { isTempConvId } from "@/lib/tempConversationId";
++
++async function postSeen(sessionId: string): Promise<AeProgressSeen | null> {
++  try {
++    const res = await authenticatedFetch(
++      `/v1/ae/sessions/${encodeURIComponent(sessionId)}/progress/seen`,
++      { method: "POST" },
++    );
++    return res.ok ? parseAeProgressSeen(await res.json()) : null;
++  } catch {
++    // Nothing to show: the timeline reads the same without the band.
++    return null;
++  }
++}
++
++/**
++ * Calls `POST /v1/ae/sessions/{id}/progress/seen` once while mounted. Null
++ * until it answers, and on any failure (an older server has no such route):
++ * the band is only ever extra.
++ */
++export function useAeProgressSeen(sessionId: string | null | undefined): AeProgressSeen | null {
++  const [seen, setSeen] = useState<{ id: string; answer: AeProgressSeen | null } | null>(null);
++  // StrictMode mounts twice; a second call would answer "nothing since" and
++  // wipe the band, so both mounts share the one answer.
++  const asked = useRef<{ id: string; answer: Promise<AeProgressSeen | null> } | null>(null);
++  useEffect(() => {
++    if (!sessionId || isTempConvId(sessionId)) return;
++    if (asked.current?.id !== sessionId) {
++      asked.current = { id: sessionId, answer: postSeen(sessionId) };
++    }
++    let live = true;
++    void asked.current.answer.then((answer) => {
++      if (live) setSeen({ id: sessionId, answer });
++    });
++    return () => {
++      live = false;
++    };
++  }, [sessionId]);
++  return seen && seen.id === sessionId ? seen.answer : null;
++}
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index e1d7635d23ae6d76cbc28de8002f7d990ddbda7c..db91ecda2c8a4df85fa4f847757c325cc9e57cc7 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -1,27 +1,42 @@
+ import { describe, expect, it } from "vitest";
+ import {
+   AE_PROGRESS_NO_RECORD_SAMPLE,
++  AE_PROGRESS_PLAN_NOW_MS as EVENING,
++  AE_PROGRESS_PLAN_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS as NOW,
++  AE_PROGRESS_SEEN_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+ } from "@/components/aeProgress/aeProgressSample";
+ import {
+   aeAboutClock,
+-  aeAskCounts,
+-  aeAskHeading,
++  aeAnswerStarts,
++  aeAskFinish,
++  aeAskLine,
++  aeBucketCounts,
++  aeDoneToday,
++  aeFinishedAsks,
+   aeFinishText,
++  aeLeft,
++  aeMachineFinishText,
++  aeMovedSince,
+   aeMovedText,
++  aeOwnerRole,
+   aeProgressOwner,
+   aeProgressSegments,
+   aeProgressShows,
+   aeProgressSteps,
+   aeStartsAfter,
++  aeSinceLines,
+   aeStepTime,
++  aeTrackFinish,
+   aeTrackLabel,
+-  aeTrackSummary,
+   aeUnknownFinishText,
+   aeUnplacedText,
++  aeYourMoves,
++  aeYourMoveTitle,
+   parseAeProgress,
++  parseAeProgressSeen,
+ } from "./aeProgress";
+ 
+ const full = parseAeProgress(AE_PROGRESS_SAMPLE)!;
+@@ -32,7 +47,7 @@ const byId = (id: string, view = full) => aeProgressSteps(view).find((s) => s.id
+ const epoch = (hour: number, minute: number) =>
+   new Date(2026, 10, 30, hour, minute).getTime() / 1000;
+ /** Newer ICU puts a narrow no-break space before AM/PM. */
+-const plain = (value: string | null) => value?.replace(/ /g, " ");
++const plain = (value: string | null | undefined) => value?.replace(/ /g, " ");
+ 
+ describe("parseAeProgress", () => {
+   it("reads a full view", () => {
+@@ -108,7 +123,7 @@ describe("progress words", () => {
+     expect(aeStepTime(byId("c4", unknown), NOW)).toBe("unknown");
+     expect(aeStepTime(byId("c6", unknown), NOW)).toBe("4 min in");
+     expect(aeStepTime(byId("c5", unknown), NOW)).toBe("yours");
+-    expect(aeTrackLabel(unknown)).toBe("Progress: 2 of 7 done, finish unknown. Open the timeline");
++    expect(aeTrackLabel(unknown)).toBe("Progress: 5 left, finish unknown. Open the timeline");
+   });
+ 
+   it("reads a figure under a minute as 1, and only a missing one as unknown", () => {
+@@ -143,7 +158,7 @@ describe("progress words", () => {
+     const finish = aeFinishText(view, "en-US", NOW);
+     expect(finish === null ? null : plain(finish)).toBe(told);
+     expect(plain(aeTrackLabel(view, "en-US", NOW))).toBe(
+-      `Progress: ${["2 of 7 done", told].filter(Boolean).join(", ")}. Open the timeline`,
++      `Progress: ${["5 left", told].filter(Boolean).join(", ")}. Open the timeline`,
+     );
+   });
+ 
+@@ -158,16 +173,16 @@ describe("progress words", () => {
+     expect(aeStepTime({ ...row, remainingMin: 5 }, NOW)).toBe("~5 min");
+   });
+ 
+-  it("summarises the track", () => {
+-    expect(aeTrackSummary(full)).toEqual({ now: "Button and menu built", more: 1 });
++  it("labels the track from an older server's view", () => {
++    expect(aeLeft(full)).toBe(5);
+     expect(plain(aeTrackLabel(full, "en-US", NOW))).toBe(
+-      "Progress: 2 of 7 done, about 2:30 PM. Open the timeline",
++      "Progress: 5 left, about 2:30 PM. Open the timeline",
+     );
+   });
+ 
+   it("names the close while the tray is open", () => {
+     expect(aeTrackLabel(unknown, undefined, NOW, true)).toBe(
+-      "Progress: 2 of 7 done, finish unknown. Close the timeline",
++      "Progress: 5 left, finish unknown. Close the timeline",
+     );
+   });
+ 
+@@ -181,29 +196,26 @@ describe("progress words", () => {
+     expect(aeMovedText(bare)).toBeNull();
+   });
+ 
+-  it("lists one segment per counted step, in ask order", () => {
+-    expect(aeProgressSegments(full)).toEqual([
++  it("sorts an older server's segments: done, running, on you, waiting", () => {
++    expect(aeProgressSegments(full, NOW)).toEqual([
+       "done",
+       "done",
+       "running",
+-      "next",
+-      "needs_you",
+       "running",
+-      "next",
++      "you",
++      "waiting",
++      "waiting",
+     ]);
+     const ask = full.asks[0]!;
+     const dropped = {
+       ...ask,
+       checkpoints: [...ask.checkpoints, { ...byId("c1"), state: "dropped" as const }],
+     };
+-    expect(aeProgressSegments({ ...full, asks: [dropped] })).toHaveLength(5);
+-    expect(aeAskCounts(dropped)).toBe("2 / 5");
++    expect(aeProgressSegments({ ...full, asks: [dropped] }, NOW)).toHaveLength(5);
++    expect(aeAskLine(dropped, steps)).toMatchObject({ done: 2, total: 5, open: true });
+   });
+ 
+-  it("heads asks, unplaced messages and waiting steps", () => {
+-    expect(plain(aeAskHeading(0, epoch(13, 5), "en-US", NOW))).toBe("Ask 1 · 1:05 PM");
+-    expect(plain(aeAskHeading(1, epoch(13, 40), "en-US", NOW))).toBe("Ask 2 · added 1:40 PM");
+-    expect(aeAskHeading(2, null)).toBe("Ask 3");
++  it("heads unplaced messages and waiting steps", () => {
+     expect(plain(aeUnplacedText(epoch(13, 40), "en-US", NOW))).toBe(
+       "New message at 1:40 PM, not placed yet",
+     );
+@@ -224,3 +236,135 @@ describe("progress words", () => {
+     expect(aeProgressOwner("lead")).toEqual({ kind: "other" });
+   });
+ });
++
++describe("the plan from a newer server", () => {
++  const view = parseAeProgress(AE_PROGRESS_PLAN_SAMPLE)!;
++  const live = aeProgressSteps(view);
++  const ask = (id: string) => view.asks.find((one) => one.id === id)!;
++
++  it("reads the buckets, the machine finish and the finished list", () => {
++    expect(view.plan).toEqual({
++      left: 15,
++      onYou: 4,
++      onYouNow: 2,
++      waiting: 6,
++      machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
++    });
++    expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 4, waiting: 6 });
++    expect(view.finished).toHaveLength(5);
++    expect(ask("r4")).toMatchObject({ waitsOnYou: true, finishAt: null });
++    expect(live.find((s) => s.id === "s11")).toMatchObject({
++      unlocksAt: expect.any(Number),
++      waitingSince: expect.any(Number),
++    });
++    // An older server's view has no plan, so the card draws its older header.
++    expect(full.plan).toBeNull();
++    expect(full.finished).toEqual([]);
++  });
++
++  it("counts done today from live steps and the finished list, once per id", () => {
++    const done = aeDoneToday(view, EVENING);
++    // Six live, four archived today; the one from yesterday is left out.
++    expect(done).toHaveLength(10);
++    expect(done[0]!.name).toBe("Regulars fix round 3 and merge main");
++    expect(aeFinishedAsks(view, done)).toBe(3);
++    const again = { ...view, finished: [...view.finished, { ...view.finished[0]!, id: "s4" }] };
++    expect(aeDoneToday(again, EVENING)).toHaveLength(10);
++  });
++
++  it("sorts the bar: done today, running, on you, waiting", () => {
++    const segments = aeProgressSegments(view, EVENING);
++    expect(segments).toHaveLength(25);
++    expect(segments.filter((s) => s === "done")).toHaveLength(10);
++    expect(segments.slice(10, 15)).toEqual(Array(5).fill("running"));
++    expect(segments.slice(15, 19)).toEqual(Array(4).fill("you"));
++  });
++
++  it("lists the reachable waits on the user, longest waiting first", () => {
++    expect(aeYourMoves(view).map((s) => s.name)).toEqual([
++      "Vote: Follow, On-sale, Access",
++      "Send the Find the Others reply",
++    ]);
++    expect(aeYourMoveTitle(view.plan!, 2)).toBe("Your move · 2 now, 2 later");
++    expect(aeYourMoveTitle({ ...view.plan!, onYou: 2 }, 2)).toBe("Your move · 2 now");
++  });
++
++  it("tells the machine finish and what each answer starts", () => {
++    expect(plain(aeMachineFinishText(view, "en-US", EVENING))).toBe("about 1:10 AM Wed");
++    expect(plain(aeTrackFinish(view, "en-US", EVENING))).toBe("machine ~1:10 AM Wed");
++    expect(aeAnswerStarts(view, EVENING)).toBe("~45 min more");
++    const none = live.map((s) => ({ ...s, unlocksAt: s.unlocksAt === null ? null : 0 }));
++    const flat = { ...view, asks: [{ ...view.asks[0]!, checkpoints: none }] };
++    expect(aeAnswerStarts(flat, EVENING)).toBeNull();
++    const unmeasured = {
++      ...view,
++      plan: { ...view.plan!, machineFinishAt: null },
++      finishUnknown: true,
++    };
++    expect(aeMachineFinishText(unmeasured)).toBe("unknown");
++    expect(aeTrackFinish(unmeasured)).toBe("finish unknown");
++    expect(plain(aeTrackLabel(view, "en-US", EVENING))).toBe(
++      "Progress: 15 left, 4 on you, machine work done about 1:10 AM Wed. Open the timeline",
++    );
++  });
++
++  it("writes one line per ask", () => {
++    const regulars = aeAskLine(ask("r2"), live);
++    expect(regulars).toMatchObject({ done: 4, total: 6, running: true });
++    expect(regulars.doing).toBe("Reviewer on Regulars fix check 3");
++    expect(regulars.segments).toEqual(["done", "done", "done", "done", "running", "waiting"]);
++    expect(aeAskLine(ask("r1"), live).doing).toBe("PR #344 checks");
++    const vote = aeAskLine(ask("r4"), live);
++    expect(vote.doing).toBe("waits on you");
++    expect(aeAskFinish(ask("r4"), vote)).toEqual({ text: "on you", yours: true });
++    expect(plain(aeAskFinish(ask("r2"), regulars, "en-US", EVENING)?.text)).toBe("~11:30 PM");
++    expect(aeAskLine(ask("r8"), live).doing).toBe("next: Timeline server build");
++  });
++
++  it("names an agent's role, or Helper", () => {
++    expect(aeOwnerRole("agent:Reviewer: fix check 3")).toBe("Reviewer");
++    expect(aeOwnerRole("agent:date format")).toBe("Helper");
++    expect(aeOwnerRole("agent:fix the thing: now")).toBe("Helper");
++    expect(aeOwnerRole("lead")).toBe("Helper");
++  });
++});
++
++describe("since the user looked", () => {
++  const seen = parseAeProgressSeen(AE_PROGRESS_SEEN_SAMPLE)!;
++
++  it("reads the seen answer, and a first look", () => {
++    expect(seen.since).toMatchObject({ doneCount: 2, movedMin: 38 });
++    expect(parseAeProgressSeen({ seen_at: null, since: null })).toEqual({
++      seenAt: null,
++      since: null,
++    });
++    expect(parseAeProgressSeen("nope")).toBeNull();
++  });
++
++  it("writes four band lines at most", () => {
++    expect(aeSinceLines(seen.since).map((line) => line.text)).toEqual([
++      "Regulars fix round 3 merged with main",
++      "Progress timeline chat opened",
++      "2 asks: Sponsor credit vote pages, timeline redesign",
++      "Finish moved +38 min",
++    ]);
++    const many = { ...seen.since!, doneCount: 7 };
++    expect(aeSinceLines(many).map((line) => line.text)).toEqual([
++      "Regulars fix round 3 merged with main",
++      "+6 more done",
++      "2 asks: Sponsor credit vote pages, timeline redesign",
++      "Finish moved +38 min",
++    ]);
++    const quiet = { ...many, asksAdded: [], movedMin: 0 };
++    expect(aeSinceLines(quiet).map((line) => line.kind)).toEqual(["done", "done", "more"]);
++    expect(aeSinceLines({ ...quiet, done: [], doneCount: 0 })).toEqual([]);
++    expect(aeSinceLines(null)).toEqual([]);
++  });
++
++  it("tells how far the machine finish moved", () => {
++    expect(plain(aeMovedSince(seen, "en-US", EVENING)?.label)).toBe("Moved since 9:51 PM");
++    expect(aeMovedSince(seen)?.by).toBe("+38 min (2 asks)");
++    expect(aeMovedSince({ ...seen, since: { ...seen.since!, movedMin: 0 } })).toBeNull();
++    expect(aeMovedSince(null)).toBeNull();
++  });
++});
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index bb4e919f6f5cb056dac6aaa3582cecd4009a4ab8..da838dbee82d3ea41f4fb1f0a0b15d0afa3788ba 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -36,6 +36,10 @@ export interface AeProgressCheckpoint extends AeProgressRow {
+   remainingMin: number | null;
+   over: boolean;
+   after: string[];
++  /** A wait on the user: the machine finish of the work behind it if answered now; 0 when none. */
++  unlocksAt: number | null;
++  /** A wait on the user: when it became reachable. */
++  waitingSince: number | null;
+ }
+ 
+ export interface AeProgressAsk {
+@@ -43,9 +47,35 @@ export interface AeProgressAsk {
+   title: string;
+   at: number | null;
+   addedMin: number | null;
++  /** When this ask's machine steps are done; null when unknown or none are left. */
++  finishAt: number | null;
++  /** An open step of the user's in this ask is reachable now. */
++  waitsOnYou: boolean;
+   checkpoints: AeProgressCheckpoint[];
+ }
+ 
++/** A step that finished in the last 48 h and left the live record. */
++export interface AeProgressFinished {
++  id: string;
++  ask: string;
++  askTitle: string;
++  name: string;
++  owner: string;
++  ownerLabel: string | null;
++  kind: string;
++  endedAt: number | null;
++}
++
++/** The open steps by bucket, which sum to `left`, and the machine finish. Newer servers only. */
++export interface AeProgressPlan {
++  left: number;
++  onYou: number;
++  onYouNow: number;
++  waiting: number;
++  /** When every open machine step not behind a wait on the user is done. */
++  machineFinishAt: number | null;
++}
++
+ export interface AeProgressUnplaced {
+   id: string;
+   at: number | null;
+@@ -66,6 +96,9 @@ export interface AeProgressView {
+   rows: AeProgressRow[];
+   hidden: number;
+   unplaced: AeProgressUnplaced[];
++  /** Null from a server that sends no `counts.left`: the card then draws its older header. */
++  plan: AeProgressPlan | null;
++  finished: AeProgressFinished[];
+ }
+ 
+ type Json = Record<string, unknown>;
+@@ -103,6 +136,21 @@ function parseCheckpoint(raw: Json): AeProgressCheckpoint {
+     remainingMin: num(raw.remaining_min),
+     over: raw.over === true,
+     after: Array.isArray(raw.after) ? raw.after.filter((v) => typeof v === "string") : [],
++    unlocksAt: num(raw.unlocks_at),
++    waitingSince: num(raw.waiting_since),
++  };
++}
++
++function parsePlan(counts: Json, raw: Json): AeProgressPlan | null {
++  const left = num(counts.left);
++  if (left === null) return null;
++  const onYou = num(counts.on_you) ?? 0;
++  return {
++    left,
++    onYou,
++    onYouNow: Math.min(onYou, num(counts.on_you_now) ?? 0),
++    waiting: num(counts.waiting) ?? 0,
++    machineFinishAt: num(raw.machine_finish_at),
+   };
+ }
+ 
+@@ -116,6 +164,8 @@ export function parseAeProgress(raw: unknown): AeProgressView | null {
+     title: text(ask.title),
+     at: num(ask.at),
+     addedMin: num(ask.added_min),
++    finishAt: num(ask.finish_at),
++    waitsOnYou: ask.waits_on_you === true,
+     checkpoints: objects(ask.checkpoints).map(parseCheckpoint),
+   }));
+   const rows = objects(raw.rows).map(parseRow);
+@@ -148,6 +198,17 @@ export function parseAeProgress(raw: unknown): AeProgressView | null {
+       text: text(message.text),
+       stale: message.stale === true,
+     })),
++    plan: parsePlan(counts, raw),
++    finished: objects(raw.finished).map((step) => ({
++      id: text(step.id),
++      ask: text(step.ask),
++      askTitle: text(step.ask_title),
++      name: text(step.name),
++      owner: text(step.owner),
++      ownerLabel: text(step.owner_label) || null,
++      kind: text(step.kind),
++      endedAt: num(step.ended_at),
++    })),
+   };
+ }
+ 
+@@ -159,18 +220,6 @@ export function aeProgressSteps(view: AeProgressView): AeProgressCheckpoint[] {
+   return view.asks.flatMap((ask) => ask.checkpoints);
+ }
+ 
+-/** One state per counted step, in ask order: the track's dots and the sheet's bar. */
+-export function aeProgressSegments(view: AeProgressView): AeProgressState[] {
+-  return aeProgressSteps(view)
+-    .filter(isCounted)
+-    .map((step) => step.state);
+-}
+-
+-export function aeAskCounts(ask: AeProgressAsk): string {
+-  const counted = ask.checkpoints.filter(isCounted);
+-  return `${counted.filter((s) => s.state === "done").length} / ${counted.length}`;
+-}
+-
+ function clockFormat(locale?: string): Intl.DateTimeFormat {
+   return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" });
+ }
+@@ -288,12 +337,16 @@ export function aeProgressOwner(owner: string): AeProgressOwner {
+ 
+ export const aeCountText = (view: AeProgressView) => `${view.counts.done} of ${view.counts.total}`;
+ 
+-/** The middle of the track: the running step, and how many more run beside it. */
+-export function aeTrackSummary(view: AeProgressView): { now: string | null; more: number } {
+-  const steps: AeProgressRow[] = aeProgressSteps(view);
+-  const running = steps.filter((step) => step.state === "running");
+-  const more = Math.max(view.counts.running, running.length) - 1;
+-  return { now: running[0]?.name ?? null, more: running[0] ? more : 0 };
++/** The track's finish: the machine finish on a newer server, else the one finish. */
++export function aeTrackFinish(
++  view: AeProgressView,
++  locale?: string,
++  nowMs?: number,
++): string | null {
++  if (!view.plan) return aeFinishText(view, locale, nowMs);
++  const at = view.plan.machineFinishAt;
++  if (at !== null) return `machine ~${aeClock(at, locale, nowMs)}`;
++  return view.finishUnknown && view.plan.left > 0 ? "finish unknown" : null;
+ }
+ 
+ export function aeTrackLabel(
+@@ -302,9 +355,15 @@ export function aeTrackLabel(
+   nowMs?: number,
+   open = false,
+ ): string {
+-  const count = `${aeCountText(view)} done`;
+-  const finish = aeFinishText(view, locale, nowMs);
+-  return `Progress: ${[count, finish].filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
++  const onYou = view.plan?.onYou ?? 0;
++  const at = view.plan?.machineFinishAt ?? null;
++  const finish = view.plan
++    ? at === null
++      ? aeTrackFinish(view, locale, nowMs)
++      : `machine work done ${aeAboutClock(at, locale, nowMs)}`
++    : aeFinishText(view, locale, nowMs);
++  const parts = [`${aeLeft(view)} left`, onYou > 0 ? `${onYou} on you` : null, finish];
++  return `Progress: ${parts.filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+ export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: number): string | null {
+@@ -317,19 +376,316 @@ export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: numbe
+   return `Finish moved from ${from} to ${to}${why}`;
+ }
+ 
+-/** "Ask 1 · 1:05 PM"; every later one reads "Ask 2 · added 1:40 PM". */
+-export function aeAskHeading(
+-  index: number,
+-  at: number | null,
++export function aeUnplacedText(at: number | null, locale?: string, nowMs?: number): string {
++  const when = at === null ? "" : ` at ${aeClock(at, locale, nowMs)}`;
++  return `New message${when}, not placed yet`;
++}
++
++// ---------------------------------------------------------------------------
++// The plan: buckets, the machine finish, the user's moves and what finished.
++
++/** A bar segment, sorted: done, running, on the user, waiting to start. */
++export type AeProgressSegment = "done" | "running" | "you" | "waiting";
++
++const SEGMENT_ORDER: AeProgressSegment[] = ["done", "running", "you", "waiting"];
++
++/** A step the user ends: theirs, marked as theirs, or a wait on a pull request's merge. */
++export const aeOnYou = (step: AeProgressRow) =>
++  step.owner === "user" ||
++  step.state === "needs_you" ||
++  (step.kind === "wait" && step.owner.startsWith("pr:"));
++
++const isOpen = (step: AeProgressRow) => isCounted(step) && step.state !== "done";
++
++function bucket(step: AeProgressRow): AeProgressSegment {
++  if (step.state === "done") return "done";
++  if (aeOnYou(step)) return "you";
++  return step.state === "running" ? "running" : "waiting";
++}
++
++const repeat = (segment: AeProgressSegment, times: number): AeProgressSegment[] =>
++  Array.from({ length: Math.max(0, times) }, () => segment);
++
++const sortSegments = (segments: AeProgressSegment[]) =>
++  SEGMENT_ORDER.flatMap((one) => segments.filter((other) => other === one));
++
++/**
++ * Every step a step waits on is settled: done, dropped, parked, or gone from
++ * the live record (the server keeps finished ones apart).
++ */
++export function aeReachable(step: AeProgressCheckpoint, steps: AeProgressCheckpoint[]): boolean {
++  return step.after.every((id) => {
++    const other = steps.find((one) => one.id === id);
++    return !other || !isOpen(other);
++  });
++}
++
++const sameDay = (epochS: number, nowMs: number) =>
++  new Date(epochS * 1000).toDateString() === new Date(nowMs).toDateString();
++
++export interface AeDoneStep {
++  id: string;
++  ask: string;
++  askTitle: string;
++  name: string;
++  endedAt: number | null;
++}
++
++/**
++ * The steps done today in the viewer's zone, newest first: live done steps
++ * (one with no end time counts) and the server's finished list, once per id.
++ */
++export function aeDoneToday(view: AeProgressView, nowMs: number): AeDoneStep[] {
++  const live: AeDoneStep[] = view.asks.flatMap((ask) =>
++    ask.checkpoints
++      .filter((step) => step.state === "done")
++      .map((step) => ({
++        id: step.id,
++        ask: ask.id,
++        askTitle: ask.title,
++        name: step.name,
++        endedAt: step.endedAt,
++      })),
++  );
++  const ids = new Set(live.map((step) => step.id).filter(Boolean));
++  const archived = view.finished.filter((step) => !step.id || !ids.has(step.id));
++  return [...live, ...archived]
++    .filter((step) => step.endedAt === null || sameDay(step.endedAt, nowMs))
++    .sort((a, b) => (b.endedAt ?? Infinity) - (a.endedAt ?? Infinity));
++}
++
++/** Asks with every counted step done, live or only in the finished list. */
++export function aeFinishedAsks(view: AeProgressView, done: AeDoneStep[]): number {
++  const live = new Set(view.asks.map((ask) => ask.id));
++  const whole = view.asks.filter(
++    (ask) => ask.checkpoints.some(isCounted) && !ask.checkpoints.some(isOpen),
++  ).length;
++  const gone = new Set(done.map((step) => step.ask).filter((ask) => ask && !live.has(ask)));
++  return whole + gone.size;
++}
++
++/** The track's and the sheet's bar: done today, then the open steps by bucket. */
++export function aeProgressSegments(view: AeProgressView, nowMs: number): AeProgressSegment[] {
++  const { plan } = view;
++  if (!plan) return sortSegments(aeProgressSteps(view).filter(isCounted).map(bucket));
++  const running = plan.left - plan.onYou - plan.waiting;
++  return [
++    ...repeat("done", aeDoneToday(view, nowMs).length),
++    ...repeat("running", running),
++    ...repeat("you", plan.onYou),
++    ...repeat("waiting", plan.waiting),
++  ];
++}
++
++/** Open steps, from the server's count when it sends one. */
++export const aeLeft = (view: AeProgressView) =>
++  view.plan?.left ?? aeProgressSteps(view).filter(isOpen).length;
++
++/** "5 running", "4 on you", "6 waiting to start": the header's second line. */
++export function aeBucketCounts(plan: AeProgressPlan) {
++  return {
++    running: Math.max(0, plan.left - plan.onYou - plan.waiting),
++    onYou: plan.onYou,
++    waiting: plan.waiting,
++  };
++}
++
++/** The open waits on the user that can be answered now, longest waiting first. */
++export function aeYourMoves(view: AeProgressView): AeProgressCheckpoint[] {
++  const steps = aeProgressSteps(view);
++  return steps
++    .filter((step) => isOpen(step) && aeOnYou(step) && aeReachable(step, steps))
++    .sort((a, b) => (a.waitingSince ?? Infinity) - (b.waitingSince ?? Infinity));
++}
++
++/** "Your move · 2 now, 2 later". */
++export function aeYourMoveTitle(plan: AeProgressPlan, now: number): string {
++  const later = plan.onYou - now;
++  return `Your move · ${now} now${later > 0 ? `, ${later} later` : ""}`;
++}
++
++/** The machine finish; "unknown" when a reachable step has no measured time. */
++export function aeMachineFinishText(
++  view: AeProgressView,
+   locale?: string,
+   nowMs?: number,
+-): string {
+-  const name = `Ask ${index + 1}`;
+-  if (at === null) return name;
+-  return `${name} · ${index > 0 ? "added " : ""}${aeClock(at, locale, nowMs)}`;
++): string | null {
++  const at = view.plan?.machineFinishAt ?? null;
++  if (at !== null) return aeAboutClock(at, locale, nowMs);
++  return view.finishUnknown ? "unknown" : null;
+ }
+ 
+-export function aeUnplacedText(at: number | null, locale?: string, nowMs?: number): string {
+-  const when = at === null ? "" : ` at ${aeClock(at, locale, nowMs)}`;
+-  return `New message${when}, not placed yet`;
++/** "~45 min more": the most any one answer starts now; null when none starts anything measured. */
++export function aeAnswerStarts(view: AeProgressView, nowMs: number): string | null {
++  const most = Math.max(
++    0,
++    ...aeProgressSteps(view)
++      .filter((step) => isOpen(step) && aeOnYou(step) && (step.unlocksAt ?? 0) > 0)
++      .map((step) => (step.unlocksAt! * 1000 - nowMs) / 60_000),
++  );
++  return most > 0 ? `~${Math.max(1, Math.round(most))} min more` : null;
++}
++
++/** An agent's role, the word before the first colon of its description; else "Helper". */
++export function aeOwnerRole(owner: string): string {
++  const description = owner.startsWith("agent:") ? owner.slice("agent:".length) : "";
++  const colon = description.indexOf(":");
++  const role = colon > 0 ? description.slice(0, colon).trim() : "";
++  return role && !/\s/.test(role) ? role : "Helper";
++}
++
++export interface AeAskLine {
++  open: boolean;
++  done: number;
++  total: number;
++  segments: AeProgressSegment[];
++  /** What runs: "Reviewer on fix check 3", "PR #344 checks", "waits on you". */
++  doing: string;
++  running: boolean;
++}
++
++function whoRuns(step: AeProgressCheckpoint): string {
++  const owner = aeProgressOwner(step.owner);
++  if (owner.kind === "pr") return `PR #${owner.number} checks`;
++  if (owner.kind === "agent") return `${aeOwnerRole(step.owner)} on ${step.name}`;
++  if (owner.kind === "session") return `${step.ownerLabel ?? "Child chat"} on ${step.name}`;
++  return step.name;
++}
++
++/** One ask's line: its count, its mini bar and what runs in it. */
++export function aeAskLine(ask: AeProgressAsk, steps: AeProgressCheckpoint[]): AeAskLine {
++  const counted = ask.checkpoints.filter(isCounted);
++  const open = counted.filter(isOpen);
++  const running = open.filter((step) => step.state === "running" && !aeOnYou(step));
++  const waits = ask.waitsOnYou || open.some((s) => aeOnYou(s) && aeReachable(s, steps));
++  const first = running[0];
++  const doing = first
++    ? `${whoRuns(first)}${running.length > 1 ? ` +${running.length - 1}` : ""}`
++    : waits
++      ? "waits on you"
++      : open[0]
++        ? `next: ${open[0].name}`
++        : "";
++  return {
++    open: open.length > 0,
++    done: counted.length - open.length,
++    total: counted.length,
++    segments: sortSegments(counted.map(bucket)),
++    doing,
++    running: !!first,
++  };
++}
++
++/** The ask row's right side: "on you" when the user can act now, else its machine finish. */
++export function aeAskFinish(
++  ask: AeProgressAsk,
++  line: AeAskLine,
++  locale?: string,
++  nowMs?: number,
++): { text: string; yours: boolean } | null {
++  if (ask.waitsOnYou || (line.doing === "waits on you" && !line.running)) {
++    return { text: "on you", yours: true };
++  }
++  return ask.finishAt === null
++    ? null
++    : { text: `~${aeClock(ask.finishAt, locale, nowMs)}`, yours: false };
++}
++
++// ---------------------------------------------------------------------------
++// Since the user last looked: the answer of `POST .../progress/seen`.
++
++export interface AeProgressSince {
++  done: { name: string; askTitle: string; endedAt: number | null }[];
++  doneCount: number;
++  asksAdded: { title: string; at: number | null }[];
++  movedMin: number;
++}
++
++export interface AeProgressSeen {
++  /** The previous look the answer was built from. */
++  seenAt: number | null;
++  /** Null on a first look. */
++  since: AeProgressSince | null;
++}
++
++export function parseAeProgressSeen(raw: unknown): AeProgressSeen | null {
++  if (!isObject(raw)) return null;
++  const since = isObject(raw.since) ? raw.since : null;
++  const done = objects(since?.done).map((step) => ({
++    name: text(step.name),
++    askTitle: text(step.ask_title),
++    endedAt: num(step.ended_at),
++  }));
++  return {
++    seenAt: num(raw.seen_at),
++    since: since && {
++      done,
++      doneCount: Math.max(done.length, num(since.done_count) ?? 0),
++      asksAdded: objects(since.asks_added).map((ask) => ({
++        title: text(ask.title),
++        at: num(ask.at),
++      })),
++      movedMin: Math.max(0, num(since.moved_min) ?? 0),
++    },
++  };
++}
++
++export type AeSinceLine =
++  | { kind: "done"; text: string }
++  | { kind: "more"; text: string }
++  | { kind: "asks"; text: string }
++  | { kind: "moved"; text: string };
++
++/** The band's lines, four at most: done steps (two at most, then "+N more"), asks added, finish moved. */
++export function aeSinceLines(since: AeProgressSince | null): AeSinceLine[] {
++  if (!since) return [];
++  const tail: AeSinceLine[] = [];
++  const added = since.asksAdded.length;
++  if (added > 0) {
++    const titles = since.asksAdded
++      .map((ask) => ask.title)
++      .filter(Boolean)
++      .join(", ");
++    tail.push({
++      kind: "asks",
++      text: `${added} ${added === 1 ? "ask" : "asks"}${titles ? `: ${titles}` : ""}`,
++    });
++  }
++  const moved = Math.round(since.movedMin);
++  if (moved > 0) tail.push({ kind: "moved", text: `Finish moved +${moved} min` });
++  const room = 4 - tail.length;
++  const named = since.done.filter((step) => step.name);
++  const extra = since.doneCount > Math.min(2, room, named.length);
++  const shown = named.slice(0, extra ? Math.min(2, room - 1) : Math.min(2, room));
++  const more = since.doneCount - shown.length;
++  return [
++    ...shown.map((step): AeSinceLine => ({ kind: "done", text: step.name })),
++    ...(more > 0
++      ? [
++          {
++            kind: "more",
++            text: `+${more} more ${shown.length > 0 ? "done" : "steps done"}`,
++          } as const,
++        ]
++      : []),
++    ...tail,
++  ];
++}
++
++/** "Moved since 9:51 PM" and "+38 min (2 asks)"; null when the finish did not move. */
++export function aeMovedSince(
++  seen: AeProgressSeen | null,
++  locale?: string,
++  nowMs?: number,
++): { label: string; by: string } | null {
++  const moved = Math.round(seen?.since?.movedMin ?? 0);
++  if (!seen?.since || moved <= 0) return null;
++  const asks = seen.since.asksAdded.length;
++  return {
++    label:
++      seen.seenAt === null
++        ? "Moved since you looked"
++        : `Moved since ${aeClock(seen.seenAt, locale, nowMs)}`,
++    by: `+${moved} min${asks > 0 ? ` (${asks} ${asks === 1 ? "ask" : "asks"})` : ""}`,
++  };
+ }

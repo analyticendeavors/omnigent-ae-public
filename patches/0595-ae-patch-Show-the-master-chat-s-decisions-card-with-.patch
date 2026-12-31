@@ -1,0 +1,659 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:58:47 -0800
+Subject: [PATCH] [ae-patch] Show the master chat's decisions card with its
+ buttons and rename Urgent notes to Live card
+
+---
+ .../components/blocks/AeBriefCard.test.tsx    | 155 ++++++++++++
+ web/src/components/blocks/AeBriefCard.tsx     | 230 ++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |   7 +
+ web/src/lib/aeBriefCard.ts                    | 152 ++++++++++++
+ web/src/lib/aeRoles.ts                        |   2 +-
+ web/src/lib/aeSettingHints.ts                 |   4 +-
+ .../pages/settings/AeMasterChatSettings.tsx   |   2 +-
+ 7 files changed, 548 insertions(+), 4 deletions(-)
+ create mode 100644 web/src/components/blocks/AeBriefCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeBriefCard.tsx
+ create mode 100644 web/src/lib/aeBriefCard.ts
+
+diff --git a/web/src/components/blocks/AeBriefCard.test.tsx b/web/src/components/blocks/AeBriefCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1688bb1e58a82b16c5d692b80b483e30b979d084
+--- /dev/null
++++ b/web/src/components/blocks/AeBriefCard.test.tsx
+@@ -0,0 +1,155 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetchPr: vi.fn(), merge: vi.fn() }));
++vi.mock("@/lib/aePrs", async (orig) => ({
++  ...(await orig<typeof import("@/lib/aePrs")>()),
++  fetchAePrCard: mocks.fetchPr,
++  mergeAePr: mocks.merge,
++}));
++
++import { aeBriefAnsweredLine, aeBriefCardOf } from "@/lib/aeBriefCard";
++import { AeAnsweredBrief, AeBriefCard } from "./AeBriefCard";
++
++const A = "a".repeat(32);
++const B = "b".repeat(32);
++const PR = "https://github.com/o/r/pull/733";
++const schema = (over: Record<string, unknown> = {}) => ({
++  type: "object",
++  properties: { choice: { type: "string", enum: ["Done", "Answer 2"] } },
++  "x-ae-card": {
++    v: 1,
++    kind: "brief",
++    total: 2,
++    more: 0,
++    rows: [
++      {
++        key: "r1",
++        n: 1,
++        kind: "merge",
++        why: "has a green pull request to merge",
++        age: "7h",
++        session: { id: A, title: "<b>Fabric</b> Apps" },
++        pr: { url: PR, repo: "o/r", number: 733 },
++      },
++      {
++        key: "r2",
++        n: 2,
++        kind: "answer",
++        why: "waits on a pop-up or an approval",
++        age: "3h",
++        session: { id: B, title: "UI Popup" },
++        value: "Answer 2",
++      },
++    ],
++    handled: { count: 1, lines: ["Old one: merged, ready to close"] },
++    watching: "Watching: 4 working (limit 4) · deploy v1 running",
++    done: { value: "Done", label: "Done" },
++    ...over,
++  },
++});
++const card = () => aeBriefCardOf(schema())!;
++
++function show(onChoose = vi.fn()) {
++  const qc = new QueryClient();
++  render(
++    <QueryClientProvider client={qc}>
++      <MemoryRouter>
++        <AeBriefCard card={card()} onChoose={onChoose} />
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++  return onChoose;
++}
++
++beforeEach(() => {
++  mocks.fetchPr.mockReset();
++  mocks.merge.mockReset();
++});
++afterEach(cleanup);
++
++describe("aeBriefCardOf", () => {
++  it("accepts the server's shape and refuses anything off it", () => {
++    expect(card().rows.map((r) => r.kind)).toEqual(["merge", "answer"]);
++    const bad = (patch: (c: Record<string, any>) => void) => {
++      const s = schema();
++      patch(s["x-ae-card"] as Record<string, any>);
++      return aeBriefCardOf(s);
++    };
++    expect(bad((c) => (c.rows[0].pr.url = "https://evil.test/o/r/pull/733"))).toBeNull();
++    expect(bad((c) => (c.rows[0].pr.repo = "x/y"))).toBeNull();
++    expect(bad((c) => (c.rows[1].value = "Answer 9"))).toBeNull();
++    expect(bad((c) => (c.rows[0].session.id = "../x"))).toBeNull();
++    expect(bad((c) => (c.extra = 1))).toBeNull();
++    expect(aeBriefCardOf({ ...schema(), properties: { choice: { type: "string", enum: ["Done"] } } })).toBeNull();
++  });
++});
++
++describe("AeBriefCard", () => {
++  it("shows Needs you first with each button, titles as text, handled and watching folded", () => {
++    const { container } = render(
++      <QueryClientProvider client={new QueryClient()}>
++        <MemoryRouter>
++          <AeBriefCard card={card()} onChoose={vi.fn()} />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    expect(screen.getByText("Needs you · 2")).toBeTruthy();
++    expect(container.querySelector("b")).toBeNull();
++    expect(screen.getByRole("button", { name: "Merge" })).toBeTruthy();
++    expect(screen.getByRole("button", { name: "Answer" })).toBeTruthy();
++    expect(screen.getByTestId("ae-brief-handled").textContent).toContain("I handled 1");
++    expect(screen.getByTestId("ae-brief-watching").textContent).toContain("Watching:");
++  });
++
++  it("Answer sends its value once", () => {
++    const onChoose = show();
++    const answer = screen.getByRole("button", { name: "Answer" });
++    fireEvent.click(answer);
++    fireEvent.click(answer);
++    expect(onChoose).toHaveBeenCalledTimes(1);
++    expect(onChoose).toHaveBeenCalledWith({ choice: "Answer 2" });
++  });
++
++  it("Merge reads the pull request fresh and merges at its head sha", async () => {
++    mocks.fetchPr.mockResolvedValue({
++      repo: "o/r",
++      number: 733,
++      head_sha: "abc",
++      state: "open",
++      ci: { state: "passing" },
++      mergeable: { state: "clean" },
++      merge: { allowed: true, default_method: "squash", reason: null },
++    });
++    mocks.merge.mockResolvedValue({ merged: true });
++    show();
++    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
++    await waitFor(() => expect(mocks.merge).toHaveBeenCalledTimes(1));
++    expect(mocks.fetchPr).toHaveBeenCalledWith("o/r", 733, true);
++    expect(mocks.merge.mock.calls[0][0].head_sha).toBe("abc");
++    expect(await screen.findByText("Merged")).toBeTruthy();
++  });
++
++  it("Merge stops and says why when the pull request is not ready", async () => {
++    mocks.fetchPr.mockResolvedValue({
++      state: "open",
++      ci: { state: "failing" },
++      mergeable: { state: "clean" },
++      merge: { allowed: false, default_method: "squash", reason: "Checks are failing." },
++    });
++    show();
++    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
++    expect((await screen.findByRole("alert")).textContent).toBe("Checks are failing.");
++    expect(mocks.merge).not.toHaveBeenCalled();
++  });
++
++  it("the answered line names what was picked", () => {
++    expect(aeBriefAnsweredLine(card(), { action: "accept", content: { choice: "Answer 2" } }).text).toBe(
++      "You chose to answer UI Popup",
++    );
++    render(<AeAnsweredBrief card={card()} response={{ action: "cancel" }} />);
++    expect(screen.getByTestId("ae-brief-answered").textContent).toContain("Dismissed");
++  });
++});
+diff --git a/web/src/components/blocks/AeBriefCard.tsx b/web/src/components/blocks/AeBriefCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c77d7dfa814a916487460ea8766bdae5e19512ba
+--- /dev/null
++++ b/web/src/components/blocks/AeBriefCard.tsx
+@@ -0,0 +1,230 @@
++// The master chat's decisions card (omnigent-ae, 2026-12-03). "Needs you" rows first, each with
++// its button, then folded "I handled" and "Watching" rows. Drawn from the parsed card data
++// (`@/lib/aeBriefCard`); every word is a plain text node. Merge fetches the pull request fresh,
++// stops unless it reads ready, and merges pinned to the head SHA it just read, through the same
++// route as the pull request card, so the server's merge gate still decides.
++
++import { CheckIcon, ChevronRightIcon, ClockIcon, InfoIcon, ListChecksIcon } from "lucide-react";
++import { useState } from "react";
++import { Button } from "@/components/ui/button";
++import { aeBriefAnsweredLine, type AeBriefCardData, type AeBriefRow } from "@/lib/aeBriefCard";
++import { AE_CARD_FIELD } from "@/lib/aeMasterCard";
++import { AePrError, aeReadyToMerge, fetchAePrCard, mergeAePr } from "@/lib/aePrs";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { cn } from "@/lib/utils";
++
++const WRAP = "[overflow-wrap:anywhere]";
++const LINK = "font-medium text-foreground underline underline-offset-4 decoration-muted-foreground";
++const DOT = { merge: "bg-success", answer: "bg-warning", open: "bg-warning" } as const;
++
++type MergeState = { phase: "idle" | "busy" | "merged" } | { phase: "refused"; why: string };
++
++function Decision({
++  row,
++  onAnswer,
++  disabled,
++}: {
++  row: AeBriefRow;
++  onAnswer: (value: string) => void;
++  disabled: boolean;
++}) {
++  const search = sessionNavigationSearch(useLocation().search);
++  const [merge, setMerge] = useState<MergeState>({ phase: "idle" });
++  const open = { pathname: `/c/${row.session.id}`, search };
++  const name = (
++    <Link to={open} componentId="brief_card.open_session" className={cn(WRAP, LINK)}>
++      {row.session.title}
++    </Link>
++  );
++  const doMerge = async () => {
++    if (!row.pr || merge.phase === "busy" || merge.phase === "merged") return;
++    setMerge({ phase: "busy" });
++    try {
++      const pr = await fetchAePrCard(row.pr.repo, row.pr.number, true);
++      const method = pr.merge.default_method;
++      if (!aeReadyToMerge(pr) || !method) {
++        setMerge({ phase: "refused", why: pr.merge.reason ?? "It is not ready to merge now." });
++        return;
++      }
++      await mergeAePr(pr, method, row.session.id);
++      setMerge({ phase: "merged" });
++    } catch (error) {
++      setMerge({
++        phase: "refused",
++        why: error instanceof AePrError ? error.message : "The merge did not go through.",
++      });
++    }
++  };
++  let button: React.ReactNode;
++  if (row.kind === "merge") {
++    button =
++      merge.phase === "merged" ? (
++        <span className="flex items-center gap-1 text-sm text-success">
++          <CheckIcon className="size-4" aria-hidden="true" />
++          Merged
++        </span>
++      ) : (
++        <Button size="sm" disabled={disabled || merge.phase === "busy"} onClick={() => void doMerge()}>
++          Merge
++        </Button>
++      );
++  } else if (row.kind === "answer") {
++    button = (
++      <Button
++        size="sm"
++        variant="outline"
++        disabled={disabled}
++        onClick={() => row.value && onAnswer(row.value)}
++      >
++        Answer
++      </Button>
++    );
++  } else {
++    button = (
++      <Button asChild size="sm" variant="outline">
++        <Link to={open} componentId="brief_card.open_button">
++          Open
++        </Link>
++      </Button>
++    );
++  }
++  return (
++    <li
++      data-testid={`ae-brief-row-${row.kind}`}
++      className="flex min-w-0 flex-col gap-1 rounded-md border bg-muted/30 px-2.5 py-2"
++    >
++      <div className="flex min-w-0 items-start gap-2 text-sm">
++        <span aria-hidden="true" className={cn("mt-1.5 size-2 shrink-0 rounded-full", DOT[row.kind])} />
++        <span className={cn(WRAP, "min-w-0 flex-1")}>
++          {row.kind === "merge" && row.pr ? (
++            <>
++              {"Merge "}
++              <a
++                href={row.pr.url}
++                target="_blank"
++                rel="noopener noreferrer"
++                className={LINK}
++              >{`#${row.pr.number}`}</a>
++              {" in "}
++              {name}
++            </>
++          ) : (
++            <>
++              {name} {row.why}
++            </>
++          )}
++        </span>
++        <span className="shrink-0 text-xs text-muted-foreground">{row.age}</span>
++        {button}
++      </div>
++      {merge.phase === "refused" && (
++        <span role="alert" className={cn(WRAP, "pl-4 text-xs text-destructive")}>
++          {merge.why}
++        </span>
++      )}
++    </li>
++  );
++}
++
++function Fold({ testId, summary, children }: { testId: string; summary: string; children?: React.ReactNode }) {
++  return (
++    <details data-testid={testId} className="group min-w-0 rounded-md border bg-muted/20 text-sm">
++      <summary className="flex min-w-0 cursor-pointer list-none items-start gap-1.5 px-2.5 py-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
++        <ChevronRightIcon className="mt-0.5 size-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
++        <span className={cn(WRAP, "min-w-0")}>{summary}</span>
++      </summary>
++      {children}
++    </details>
++  );
++}
++
++export function AeBriefCard({
++  card,
++  onChoose,
++  className,
++}: {
++  card: AeBriefCardData;
++  onChoose: (content: Record<string, string>) => void;
++  className?: string;
++}) {
++  // One tap only: a double tap must not post the pick twice.
++  const [sent, setSent] = useState(false);
++  const pick = (value: string) => {
++    if (sent) return;
++    setSent(true);
++    onChoose({ [AE_CARD_FIELD]: value });
++  };
++  return (
++    <div
++      role="group"
++      aria-label="What needs you"
++      data-testid="ae-brief-card"
++      className={cn(
++        "flex min-w-0 flex-col gap-2 overflow-hidden rounded-lg border bg-card px-4 py-3.5 text-card-foreground",
++        className,
++      )}
++    >
++      <div className="flex min-w-0 items-center gap-2">
++        <ListChecksIcon className="size-4 shrink-0 text-yellow-600 dark:text-yellow-400" aria-hidden="true" />
++        <span className="font-semibold">{`Needs you · ${card.total}`}</span>
++      </div>
++      {card.rows.length > 0 && (
++        <ul className="flex min-w-0 flex-col gap-1.5">
++          {card.rows.map((row) => (
++            <Decision key={row.key} row={row} onAnswer={pick} disabled={sent} />
++          ))}
++        </ul>
++      )}
++      {card.more > 0 && (
++        <span className="text-xs text-muted-foreground">{`${card.more} more, ask me for the rest`}</span>
++      )}
++      {card.handled.count > 0 && (
++        <Fold testId="ae-brief-handled" summary={`I handled ${card.handled.count}`}>
++          <ul className="flex flex-col gap-0.5 px-2.5 pb-2 pl-8 text-xs text-muted-foreground">
++            {card.handled.lines.map((line, i) => (
++              <li key={i} className={WRAP}>
++                {line}
++              </li>
++            ))}
++          </ul>
++        </Fold>
++      )}
++      <Fold testId="ae-brief-watching" summary={card.watching} />
++      <div className="flex justify-end">
++        <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={sent} onClick={() => pick(card.done.value)}>
++          {card.done.label}
++        </Button>
++      </div>
++    </div>
++  );
++}
++
++/** An answered decisions card, folded to one line. */
++export function AeAnsweredBrief({
++  card,
++  response,
++  className,
++}: {
++  card: AeBriefCardData;
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null };
++  className?: string;
++}) {
++  const { text, kind } = aeBriefAnsweredLine(card, response);
++  const Icon = kind === "pick" ? CheckIcon : kind === "expired" ? ClockIcon : InfoIcon;
++  return (
++    <div
++      data-testid="ae-brief-answered"
++      data-state="responded"
++      data-kind={kind}
++      className={cn(
++        "flex min-w-0 flex-wrap items-center gap-x-1.5 rounded-lg border border-muted px-4 py-2 text-sm text-muted-foreground",
++        className,
++      )}
++    >
++      <Icon className="size-4 shrink-0" aria-hidden="true" />
++      <span className={cn(WRAP, "min-w-0 font-medium text-foreground")}>What needs you</span>
++      <span className={cn(WRAP, "min-w-0")}>· {text}</span>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index cb0bf9383d3448bd9fb6d747fc68f3bd0c49106a..2efbb68947f54aa3eea98059bb4d846ee7a090fc 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -61,6 +61,7 @@ import {
+   useAeMasterCard,
+   useAeQueueCard,
+ } from "@/lib/aeMasterCard";
++import { useAeBriefCard } from "@/lib/aeBriefCard";
+ import { parseAeSlotsFull } from "@/lib/aeSlotsFull";
+ import {
+   type AskUserQuestionPayload,
+@@ -90,6 +91,7 @@ import { AeReadFirst } from "./AeReadFirst";
+ import { AeAnsweredFinished, AeFinishedListCard } from "./AeFinishedListCard";
+ import { AeAnsweredFixes, AeFixListCard } from "./AeFixListCard";
+ import { useAeFixCard } from "@/lib/aeFixCard";
++import { AeAnsweredBrief, AeBriefCard } from "./AeBriefCard";
+ import { AeAnsweredQueue, AeQueueCard } from "./AeQueueCard";
+ import { AeAnsweredAsk, AeAnsweredQuestion, AeAskCard, AeQuestionCard } from "./AeQuestionCard";
+ import { AeSlotsFullBody } from "./AeSlotsFullBody";
+@@ -398,6 +400,7 @@ export function ApprovalCard({
+   const aeFixes = useAeFixCard(requestedSchema, conversationId, requester != null);
+   const aeAsk = useAeAskCard(requestedSchema, conversationId, requester != null, toolName);
+   const aeQueue = useAeQueueCard(requestedSchema, conversationId, requester != null);
++  const aeBrief = useAeBriefCard(requestedSchema, conversationId, requester != null);
+   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+   // A pending card taller than the chat view opens at its top (AE).
+   const cardRef = useRef<HTMLSpanElement>(null);
+@@ -593,6 +596,8 @@ export function ApprovalCard({
+     if (aeCard)
+       return <AeAnsweredQuestion card={aeCard} response={response} className={className} />;
+     if (aeAsk) return <AeAnsweredAsk card={aeAsk} response={response} className={className} />;
++    if (aeBrief)
++      return <AeAnsweredBrief card={aeBrief} response={response} className={className} />;
+     if (aeQueue)
+       return <AeAnsweredQueue card={aeQueue} response={response} className={className} />;
+     if (aeFinished)
+@@ -896,6 +901,8 @@ export function ApprovalCard({
+         revealRef={cardRef}
+       />
+     );
++  if (aeBrief)
++    return <AeBriefCard card={aeBrief} onChoose={submitSchemaAnswers} className={className} />;
+   if (aeQueue)
+     return <AeQueueCard card={aeQueue} onChoose={submitSchemaAnswers} className={className} />;
+   if (aeFinished)
+diff --git a/web/src/lib/aeBriefCard.ts b/web/src/lib/aeBriefCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..58ab0cb0c6622d2c471e26052b11302282be49e0
+--- /dev/null
++++ b/web/src/lib/aeBriefCard.ts
+@@ -0,0 +1,152 @@
++// The master chat's decisions card (omnigent-ae, 2026-12-03): "Needs you" rows with their
++// buttons, then folded "I handled" and "Watching" rows. The server builds the whole pop-up from
++// its snapshot (`ae_omni_policies.brief_card`), so titles and links are never model-written;
++// this parser still draws it only when every part is exactly the server's shape. Pull request
++// links must be github.com pull request addresses (`parseAePrUrl`). `null` means "draw today's
++// plain card". The card claims no server check: Merge is the owner's click on the pull request
++// merge route, where the server's merge gate decides.
++
++import { parseAePrUrl } from "@/lib/aePrs";
++import {
++  AE_CARD_FIELD,
++  AE_CARD_KEY,
++  exact,
++  isObj,
++  parseFooter,
++  text,
++  useAeMasterChatIdIfCached,
++  whole,
++} from "@/lib/aeMasterCard";
++
++export const AE_BRIEF_MAX_ROWS = 8;
++const SESSION_ID = /^[0-9a-f]{32}$/;
++const KINDS: readonly string[] = ["merge", "answer", "open"];
++
++export interface AeBriefRow {
++  key: string;
++  n: number;
++  kind: "merge" | "answer" | "open";
++  why: string;
++  age: string;
++  session: { id: string; title: string };
++  pr: { url: string; repo: string; number: number } | null;
++  /** The pop-up value Answer sends; null on the other kinds. */
++  value: string | null;
++}
++
++export interface AeBriefCardData {
++  total: number;
++  more: number;
++  rows: AeBriefRow[];
++  handled: { count: number; lines: string[] };
++  watching: string;
++  done: { value: string; label: string };
++}
++
++function parseRow(raw: unknown, index: number): AeBriefRow | null {
++  const r = exact(raw, ["key", "n", "kind", "why", "age", "session"], ["pr", "value"]);
++  if (!r) return null;
++  const n = whole(r.n);
++  const why = text(r.why, 80);
++  const age = text(r.age, 40);
++  if (n !== index + 1 || r.key !== `r${n}` || !why || !age) return null;
++  if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) return null;
++  const s = exact(r.session, ["id", "title"]);
++  const id = s && text(s.id, 64);
++  const title = s && text(s.title, 80);
++  if (!id || !title || !SESSION_ID.test(id)) return null;
++  let pr: AeBriefRow["pr"] = null;
++  if (r.kind === "merge") {
++    const p = exact(r.pr, ["url", "repo", "number"]);
++    const url = p && text(p.url, 200);
++    const ref = url ? parseAePrUrl(url) : null;
++    if (!p || !url || !ref || ref.repo !== String(p.repo).toLowerCase() || ref.number !== p.number)
++      return null;
++    pr = { url, repo: ref.repo, number: ref.number };
++  } else if ("pr" in r) return null;
++  let value: string | null = null;
++  if (r.kind === "answer") {
++    value = text(r.value, 40);
++    if (value !== `Answer ${n}`) return null;
++  } else if ("value" in r) return null;
++  return { key: `r${n}`, n, kind: r.kind as AeBriefRow["kind"], why, age, session: { id, title }, pr, value };
++}
++
++/** The decisions card in a pop-up's `requestedSchema`, or null unless every rule holds. */
++export function aeBriefCardOf(
++  requestedSchema: Record<string, unknown> | null | undefined,
++): AeBriefCardData | null {
++  if (!requestedSchema || !(AE_CARD_KEY in requestedSchema)) return null;
++  const card = exact(requestedSchema[AE_CARD_KEY], [
++    "v",
++    "kind",
++    "total",
++    "rows",
++    "more",
++    "handled",
++    "watching",
++    "done",
++  ]);
++  if (!card || card.v !== 1 || card.kind !== "brief") return null;
++  const total = whole(card.total);
++  const more = whole(card.more);
++  if (total === null || more === null || more < 0 || !Array.isArray(card.rows)) return null;
++  if (card.rows.length > AE_BRIEF_MAX_ROWS || card.rows.length + more !== total) return null;
++  const rows: AeBriefRow[] = [];
++  for (const [i, raw] of card.rows.entries()) {
++    const row = parseRow(raw, i);
++    if (!row) return null;
++    rows.push(row);
++  }
++  const h = exact(card.handled, ["count", "lines"]);
++  const handledCount = h && whole(h.count);
++  if (!h || handledCount === null || handledCount < 0 || !Array.isArray(h.lines)) return null;
++  const lines: string[] = [];
++  for (const line of h.lines) {
++    const t = text(line, 100);
++    if (!t) return null;
++    lines.push(t);
++  }
++  if (lines.length > handledCount) return null;
++  const watching = text(card.watching, 300);
++  const done = parseFooter(card.done);
++  if (!watching || !done) return null;
++  const answers = rows.filter((r) => r.value !== null).map((r) => r.value);
++  const props = requestedSchema.properties;
++  const choice = isObj(props) ? props[AE_CARD_FIELD] : null;
++  const offered = isObj(choice) && choice.type === "string" ? choice.enum : null;
++  const expected = [done.value, ...answers];
++  if (!Array.isArray(offered) || offered.length !== expected.length) return null;
++  if (!expected.every((value, i) => offered[i] === value)) return null;
++  return { total, more, rows, handled: { count: handledCount, lines }, watching, done };
++}
++
++/** The answered card in one line, from what the pop-up recorded. */
++export function aeBriefAnsweredLine(
++  card: AeBriefCardData,
++  response: { action: string; reason?: string; content?: Record<string, unknown> | null },
++): { text: string; kind: "pick" | "dismissed" | "expired" | "elsewhere" } {
++  if (response.action === "decline" || response.action === "cancel")
++    return { text: "Dismissed", kind: "dismissed" };
++  if (response.action === "auto_resolved")
++    return response.reason === "unanswered"
++      ? { text: "Expired, not answered", kind: "expired" }
++      : { text: "Closed elsewhere", kind: "elsewhere" };
++  const picked = response.content?.[AE_CARD_FIELD];
++  const row = card.rows.find((r) => r.value !== null && r.value === picked);
++  if (row) return { text: `You chose to answer ${row.session.title}`, kind: "pick" };
++  return picked === card.done.value
++    ? { text: "Done", kind: "pick" }
++    : { text: "Closed elsewhere", kind: "elsewhere" };
++}
++
++/** The decisions card to draw for this pop-up, under the same master chat rules as the others. */
++export function useAeBriefCard(
++  requestedSchema: Record<string, unknown> | null | undefined,
++  conversationId: string | null | undefined,
++  mirrored: boolean,
++): AeBriefCardData | null {
++  const masterId = useAeMasterChatIdIfCached();
++  if (mirrored || !conversationId || conversationId !== masterId) return null;
++  return aeBriefCardOf(requestedSchema);
++}
+diff --git a/web/src/lib/aeRoles.ts b/web/src/lib/aeRoles.ts
+index 97210ccccd555dbd5c32cadd1a21842471d8625b..fa874787e2a28bfc16cfbaed2e10832a601a7767 100644
+--- a/web/src/lib/aeRoles.ts
++++ b/web/src/lib/aeRoles.ts
+@@ -210,7 +210,7 @@ export interface AeRolesDoc {
+   lead_handoff_tokens?: number | null;
+   /** The master chat's morning brief: "HH:MM" on a quarter hour, or "off"; absent reads as 08:00. */
+   master_brief_at?: string;
+-  /** Urgent notes in the master chat; absent reads as on. */
++  /** Live card in the master chat (the old Urgent notes switch); absent reads as on. */
+   master_alerts?: boolean;
+   /** Cards one go_through call shows: 1 is one per call; absent reads as all of them. */
+   master_cards_per_call?: 1 | null;
+diff --git a/web/src/lib/aeSettingHints.ts b/web/src/lib/aeSettingHints.ts
+index 7ba874e73a24d9734972a4eaa668a1bdf74bb0bb..0f9f0040c53ed08ca2a4f50be19b894a68be0059 100644
+--- a/web/src/lib/aeSettingHints.ts
++++ b/web/src/lib/aeSettingHints.ts
+@@ -236,8 +236,8 @@ export const AE_SETTING_HINTS = {
+     source: "tooltip",
+   },
+   "master.alerts": {
+-    label: "Urgent notes",
+-    hint: "The master chat writes when a session failed and stayed stopped 10 minutes, or a deploy will restart working sessions. Default: on.",
++    label: "Live card",
++    hint: "A status card at the top of the master chat shows working, stopped and deploy state, so stopped sessions post no note. Default: on.",
+     source: "tooltip",
+   },
+   "master.cards_per_call": {
+diff --git a/web/src/pages/settings/AeMasterChatSettings.tsx b/web/src/pages/settings/AeMasterChatSettings.tsx
+index c3e29645800eb3462cea8cb2c6e5ec017d9680ae..039460236b069330a133ab7142b8d17c0d2635ac 100644
+--- a/web/src/pages/settings/AeMasterChatSettings.tsx
++++ b/web/src/pages/settings/AeMasterChatSettings.tsx
+@@ -1,5 +1,5 @@
+ // Settings > General > Master chat (omnigent-ae, 2026-11-28): the morning brief time and the
+-// urgent notes switch, saved with the user's roles (`master_brief_at` and `master_alerts`, top
++// live card switch, saved with the user's roles (`master_brief_at` and `master_alerts`, top
+ // level). Absent reads as 08:00 and on. The morning brief's "Change time" link opens this card
+ // through the hash `#master-chat`: the card scrolls into view and the time select takes focus.
+ 

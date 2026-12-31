@@ -1,0 +1,632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:06:31 -0800
+Subject: [PATCH] [ae-patch] Keep the progress track through a failed read, fit
+ it into narrow rows, and name the day of a time that is not today.
+
+---
+ .../components/aeProgress/AeProgressMarks.tsx |  4 +-
+ .../components/aeProgress/AeProgressSheet.tsx | 14 +++-
+ .../aeProgress/AeProgressTrack.stories.tsx    |  5 ++
+ .../aeProgress/AeProgressTrack.test.tsx       | 37 +++++++--
+ .../components/aeProgress/AeProgressTrack.tsx | 83 ++++++++++++-------
+ .../components/aeProgress/aeProgressSample.ts | 29 ++++++-
+ web/src/hooks/useAeProgress.test.tsx          | 39 +++++++--
+ web/src/hooks/useAeProgress.ts                | 20 +++--
+ web/src/lib/aeProgress.test.ts                | 38 ++++++---
+ web/src/lib/aeProgress.ts                     | 57 ++++++++-----
+ 10 files changed, 235 insertions(+), 91 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeProgressMarks.tsx b/web/src/components/aeProgress/AeProgressMarks.tsx
+index 935b3c5804d6ae7c2c266efd3a5f8f230877fa00..c5b14cf59bb6054c06c8c09b50aec20e56f6ead8 100644
+--- a/web/src/components/aeProgress/AeProgressMarks.tsx
++++ b/web/src/components/aeProgress/AeProgressMarks.tsx
+@@ -60,12 +60,14 @@ const SEGMENT: Record<AeProgressState, string> = {
+ export function AeProgressBar({
+   segments,
+   className,
++  testId = "ae-progress-bar",
+ }: {
+   segments: AeProgressState[];
+   className?: string;
++  testId?: string;
+ }) {
+   return (
+-    <span aria-hidden="true" data-testid="ae-progress-bar" className={cn("flex gap-px", className)}>
++    <span aria-hidden="true" data-testid={testId} className={cn("flex gap-px", className)}>
+       {segments.map((state, index) => (
+         <span
+           // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 6113e702e304a087187916578410237d90d4595f..18358aef0751f07c93ed58bc7975d272ec2a0c05 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -235,9 +235,9 @@ function AskGroup({
+         </span>
+       </h3>
+       <ul>
+-        {ask.checkpoints.map((step) => (
++        {ask.checkpoints.map((step, position) => (
+           <StepRow
+-            key={step.id || step.name}
++            key={step.id || `step-${position}`}
+             step={step}
+             time={aeStepTime(step, view, nowMs)}
+             line={ownerLine(step, aeStartsAfter(step, steps), nowMs)}
+@@ -254,7 +254,7 @@ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+     <ul aria-label="Messages not placed yet" className="mt-2 flex flex-col gap-1.5">
+       {messages.map((message, index) => (
+         <li
+-          key={message.id || index}
++          key={message.id || `unplaced-${index}`}
+           data-stale={message.stale}
+           className={cn(
+             "grid grid-cols-[18px_minmax(0,1fr)] items-center gap-x-2 rounded-lg border border-dashed px-2 py-1.5",
+@@ -315,7 +315,13 @@ function SheetBody({ view }: { view: AeProgressView }) {
+           <AeProgressBar segments={aeProgressSegments(view)} className="mt-2 gap-[3px]" />
+           {moved && <p className="mt-2 text-xs text-warning">{moved}</p>}
+           {view.asks.map((ask, index) => (
+-            <AskGroup key={ask.id || index} ask={ask} index={index} view={view} nowMs={nowMs} />
++            <AskGroup
++              key={ask.id || `ask-${index}`}
++              ask={ask}
++              index={index}
++              view={view}
++              nowMs={nowMs}
++            />
+           ))}
+         </>
+       ) : (
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index fcc94c780b3602d3e50b803b196b9364f410aa4e..09ec8998d05ed3e501ed2f80e5b94572e99b5cab 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -8,6 +8,8 @@ import {
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_SAMPLE,
+   AE_PROGRESS_SAMPLE_NOW_MS,
++  AE_PROGRESS_TOMORROW_SAMPLE,
++  AE_PROGRESS_TWELVE_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+ } from "./aeProgressSample";
+ 
+@@ -61,3 +63,6 @@ export const UnknownTrack: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE
+ export const UnknownSheet: Story = { args: { answer: AE_PROGRESS_UNKNOWN_SAMPLE, open: true } };
+ export const NoRecordTrack: Story = { args: { answer: AE_PROGRESS_NO_RECORD_SAMPLE } };
+ export const NoRecordSheet: Story = { args: { answer: AE_PROGRESS_NO_RECORD_SAMPLE, open: true } };
++export const TwelveStepsTrack: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE } };
++export const TwelveStepsSheet: Story = { args: { answer: AE_PROGRESS_TWELVE_SAMPLE, open: true } };
++export const TomorrowTrack: Story = { args: { answer: AE_PROGRESS_TOMORROW_SAMPLE } };
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 2f316a89512e33e82c753a5609d6301c39127ccd..544e880f2ec237722536336a633bd1d32ceb3460 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -11,6 +11,7 @@ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_SAMPLE,
++  AE_PROGRESS_SAMPLE_NOW_MS,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+ } from "./aeProgressSample";
+ 
+@@ -38,8 +39,15 @@ async function openSheet() {
+ }
+ const rowOf = (name: string) => within(screen.getByText(name).closest("li")!);
+ 
+-beforeEach(() => fetched.mockReset());
+-afterEach(cleanup);
++beforeEach(() => {
++  fetched.mockReset();
++  // The sample's clock is today, so no time on the page carries a weekday.
++  vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_SAMPLE_NOW_MS);
++});
++afterEach(() => {
++  cleanup();
++  vi.restoreAllMocks();
++});
+ 
+ describe("progress track", () => {
+   it("shows the dots, the count, the running step and the finish", async () => {
+@@ -57,6 +65,25 @@ describe("progress track", () => {
+     expect(row).toHaveAttribute("aria-expanded", "false");
+   });
+ 
++  it.each([
++    [12, "ae-progress-dots", "ae-progress-bar"],
++    [13, "ae-progress-bar", "ae-progress-dots"],
++  ])("draws %i counted steps as %s", async (count, drawn, absent) => {
++    const ask = AE_PROGRESS_SAMPLE.asks[0]!;
++    const checkpoints = Array.from({ length: count }, (_, i) => ({
++      ...ask.checkpoints[0]!,
++      id: `m${i}`,
++    }));
++    setup({
++      ...AE_PROGRESS_SAMPLE,
++      counts: { done: count, running: 0, total: count },
++      asks: [{ ...ask, checkpoints }],
++    });
++    await track();
++    expect(screen.getByTestId(drawn)).toBeInTheDocument();
++    expect(screen.queryByTestId(absent)).toBeNull();
++  });
++
+   it("draws a bar past twelve steps, and warns when the chat needs the user", async () => {
+     const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+     const many = Array.from({ length: 13 }, (_, i) => ({ ...ask.checkpoints[0], id: `m${i}` }));
+@@ -85,15 +112,13 @@ describe("progress track", () => {
+   it("says there is no plan yet without a record", async () => {
+     setup(AE_PROGRESS_NO_RECORD_SAMPLE);
+     const row = await track();
+-    expect(row).toHaveTextContent("No plan yet");
+-    expect(row).toHaveTextContent("2 of 15");
+-    expect(row).toHaveTextContent("Builder chat");
++    expect(row).toHaveTextContent("No plan yet · 2 of 15· Now: Builder chat");
+     expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
+     expect(screen.queryByTestId("ae-progress-dots")).toBeNull();
+     const sheet = await openSheet();
+     expect(within(sheet).getByRole("heading", { name: "No plan yet" })).toBeInTheDocument();
+     expect(sheet).toHaveTextContent("plus 12 more");
+-    expect(within(sheet).getByRole("link", { name: "Pull request #699" })).toHaveAttribute(
++    expect(within(sheet).getByRole("link", { name: "Pull request #12" })).toHaveAttribute(
+       "target",
+       "_blank",
+     );
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index a413d54ba46fd94c94b69b151c0e59dcb0d187e5..832226256221813f0400c334205dbfe33c42077a 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -21,51 +21,72 @@ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+ import { AeProgressSheet } from "./AeProgressSheet";
+ 
++// The dots cannot shrink, so a row too narrow for them draws the bar instead.
++// The bar can shrink to nothing: the count, finish and caret never clip.
++const NARROW = {
++  few: { dots: "@max-[340px]:hidden", bar: "@max-[340px]:flex" },
++  many: { dots: "@max-[380px]:hidden", bar: "@max-[380px]:flex" },
++};
++
+ function Dots({ segments }: { segments: AeProgressState[] }) {
+   if (segments.length === 0) return null;
+   if (segments.length > AE_PROGRESS_MAX_DOTS) {
+-    return <AeProgressBar segments={segments} className="w-35 min-w-12 shrink" />;
++    return <AeProgressBar segments={segments} className="w-35 min-w-0 shrink overflow-hidden" />;
+   }
++  const narrow = NARROW[segments.length > 8 ? "many" : "few"];
+   return (
+-    <span
+-      aria-hidden="true"
+-      data-testid="ae-progress-dots"
+-      className="flex w-35 min-w-min shrink items-center"
+-    >
+-      {segments.map((state, index) => (
+-        // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
+-        <Fragment key={index}>
+-          {index > 0 && (
+-            <span
+-              className={cn("h-0.5 min-w-0 flex-1", state === "done" ? "bg-success" : "bg-border")}
++    <>
++      <span
++        aria-hidden="true"
++        data-testid="ae-progress-dots"
++        className={cn("flex w-35 min-w-0 shrink items-center overflow-hidden", narrow.dots)}
++      >
++        {segments.map((state, index) => (
++          // oxlint-disable-next-line react/no-array-index-key -- positional, never reordered in place
++          <Fragment key={index}>
++            {index > 0 && (
++              <span
++                className={cn(
++                  "h-0.5 min-w-0 flex-1",
++                  state === "done" ? "bg-success" : "bg-border",
++                )}
++              />
++            )}
++            <AeProgressMark
++              state={state}
++              bare
++              className={segments.length > 8 ? "size-2.5" : "size-[13px]"}
+             />
+-          )}
+-          <AeProgressMark
+-            state={state}
+-            bare
+-            className={segments.length > 8 ? "size-2.5" : "size-[13px]"}
+-          />
+-        </Fragment>
+-      ))}
+-    </span>
++          </Fragment>
++        ))}
++      </span>
++      <AeProgressBar
++        segments={segments}
++        testId="ae-progress-narrow-bar"
++        className={cn("hidden w-35 min-w-0 shrink overflow-hidden", narrow.bar)}
++      />
++    </>
+   );
+ }
+ 
+ function TrackRow({ view }: { view: AeProgressView }) {
+   const { now, more } = aeTrackSummary(view);
+   const finish = aeFinishText(view);
+-  const running = now === null ? null : `${view.hasRecord ? "Now: " : ""}${now}`;
+   return (
+     <>
+       {view.hasRecord && <Dots segments={aeProgressSegments(view)} />}
+-      {!view.hasRecord && <span className="shrink-0 font-semibold">No plan yet</span>}
+-      <span className={cn("shrink-0", view.hasRecord ? "font-semibold" : "text-muted-foreground")}>
+-        {aeCountText(view)}
+-      </span>
+-      <span className={cn("flex min-w-0 flex-1 text-muted-foreground", view.hasRecord && "-ml-2")}>
+-        {running !== null && (
+-          <span data-testid="ae-progress-now" className="flex min-w-0 @max-[420px]:hidden">
+-            <span className="min-w-0 truncate">· {running}</span>
++      {/* The words share one box, so both forms space their "·" alike. */}
++      <span className="flex grow items-center gap-1 text-muted-foreground">
++        {view.hasRecord ? (
++          <span className="shrink-0 font-semibold text-foreground">{aeCountText(view)}</span>
++        ) : (
++          <span className="shrink-0">
++            <span className="font-semibold text-foreground">No plan yet</span> · {aeCountText(view)}
++          </span>
++        )}
++        {now !== null && (
++          <span data-testid="ae-progress-now" className="flex w-0 min-w-0 grow @max-[420px]:hidden">
++            <span className="min-w-0 truncate">· Now: {now}</span>
+             {more > 0 && <span className="shrink-0 pl-1">· +{more} more</span>}
+           </span>
+         )}
+@@ -102,7 +123,7 @@ function Track({ sessionId, defaultOpen }: { sessionId: string; defaultOpen: boo
+             type="button"
+             data-testid="ae-progress-track"
+             aria-label={aeTrackLabel(view)}
+-            className="flex h-[34px] w-full items-center gap-3 overflow-hidden @max-[420px]:gap-2 rounded-[10px] border border-border bg-card px-3 text-left text-sm whitespace-nowrap text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
++            className="flex h-[34px] w-full items-center gap-3 overflow-hidden @max-[420px]:gap-2 @max-[300px]:gap-1.5 @max-[300px]:px-2 rounded-[10px] border border-border bg-card px-3 text-left text-sm whitespace-nowrap text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+           >
+             <TrackRow view={view} />
+             <ChevronUpIcon
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index 21224c4da92f809f414b9443f46511d66db0fcc7..687b8332b9e2b4a80aa19a918d74538b695cdc05 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -147,8 +147,8 @@ export const AE_PROGRESS_NO_RECORD_SAMPLE = {
+     {
+       name: "Pull request checks",
+       state: "next",
+-      owner: "pr:analyticendeavors/omnigent-ae#699",
+-      owner_label: "Pull request #699",
++      owner: "pr:example/orders-app#12",
++      owner_label: "Pull request #12",
+       started_at: null,
+       ended_at: null,
+       count: null,
+@@ -157,3 +157,28 @@ export const AE_PROGRESS_NO_RECORD_SAMPLE = {
+   hidden: 12,
+   unplaced: [],
+ };
++
++/** Twelve counted steps and a long finish: the most dots the track has to hold. */
++export const AE_PROGRESS_TWELVE_SAMPLE = {
++  ...AE_PROGRESS_SAMPLE,
++  counts: { done: 10, running: 1, total: 12 },
++  finish_at: at(12, 30),
++  moved: null,
++  unplaced: [],
++  asks: [
++    {
++      ...AE_PROGRESS_SAMPLE.asks[0]!,
++      checkpoints: Array.from({ length: 12 }, (_, i) =>
++        step(`t${i}`, "a1", `Step ${i + 1}`, i < 10 ? "done" : i === 10 ? "running" : "next", {
++          remaining_min: i === 10 ? 0.4 : i === 11 ? 0.2 : null,
++        }),
++      ),
++    },
++  ],
++};
++
++/** The same, finishing after midnight, so the finish carries its weekday. */
++export const AE_PROGRESS_TOMORROW_SAMPLE = {
++  ...AE_PROGRESS_TWELVE_SAMPLE,
++  finish_at: at(36, 30),
++};
+diff --git a/web/src/hooks/useAeProgress.test.tsx b/web/src/hooks/useAeProgress.test.tsx
+index 6efc63c83f5991131ce405e6978ee0ffa2ec1044..0ef71ce8cfe2c027fd40bac36c98ef7ba7d6e388 100644
+--- a/web/src/hooks/useAeProgress.test.tsx
++++ b/web/src/hooks/useAeProgress.test.tsx
+@@ -36,15 +36,44 @@ describe("useAeProgress", () => {
+     expect(fetched).toHaveBeenCalledWith(`/v1/ae/sessions/${CONV}/progress`);
+   });
+ 
++  it.each([401, 403, 404])("takes a %i as no view", async (status) => {
++    fetched.mockImplementation(async () => new Response("{}", { status }));
++    const { result } = renderHook(() => useAeProgress(CONV), { wrapper });
++    await waitFor(() => expect(result.current.isSuccess).toBe(true));
++    expect(result.current.data).toBeNull();
++  });
++
+   it.each([
+-    ["a 404", async () => new Response("{}", { status: 404 })],
++    ["a 500", async () => new Response("{}", { status: 500 })],
+     ["a network error", async () => Promise.reject(new TypeError("offline"))],
+     ["a body that is not JSON", async () => new Response("<html>")],
+-  ])("takes %s as no view", async (_what, answer) => {
+-    fetched.mockImplementation(answer);
++    ["a body that is not a view", async () => Response.json(null)],
++  ])("keeps the last good view through %s", async (_what, failure) => {
++    fetched.mockImplementation(async () => Response.json(AE_PROGRESS_SAMPLE));
+     const { result } = renderHook(() => useAeProgress(CONV), { wrapper });
+-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+-    expect(result.current.data).toBeNull();
++    await waitFor(() => expect(result.current.data?.counts.total).toBe(7));
++    fetched.mockImplementation(failure);
++    // The refetch's own answer: the rendered result skips fields it never read.
++    const after = await act(() => result.current.refetch());
++    expect(after.isError).toBe(true);
++    expect(after.data?.counts.total).toBe(7);
++  });
++
++  it.each([
++    ["stops the timer after a 404", 404, 1],
++    ["keeps the timer after a good read", 200, 3],
++  ])("%s", async (_what, status, reads) => {
++    vi.useFakeTimers();
++    try {
++      // A finished chat polls once a minute.
++      const idle = { ...AE_PROGRESS_SAMPLE, counts: { done: 7, running: 0, total: 7 } };
++      fetched.mockImplementation(async () => Response.json(idle, { status }));
++      renderHook(() => useAeProgress(CONV), { wrapper });
++      await act(() => vi.advanceTimersByTimeAsync(125_000));
++      expect(fetched).toHaveBeenCalledTimes(reads);
++    } finally {
++      vi.useRealTimers();
++    }
+   });
+ 
+   it("reads nothing without a session or while off", () => {
+diff --git a/web/src/hooks/useAeProgress.ts b/web/src/hooks/useAeProgress.ts
+index b000565b6b54353e6edbab3a0672caff16da382d..6e544111efc50ae98a8f616d2ef7fe4b6125c004 100644
+--- a/web/src/hooks/useAeProgress.ts
++++ b/web/src/hooks/useAeProgress.ts
+@@ -14,16 +14,16 @@ const INVALIDATE_THROTTLE_MS = 2_000;
+ 
+ export const aeProgressQueryKey = (sessionId: string | null) => ["ae-progress", sessionId] as const;
+ 
+-/** Null is "no view": not the owner, a server without the route, or no network. */
++/** The answers that mean "no view here": not the owner, or a server without the route. */
++const NO_VIEW_STATUSES = [401, 403, 404];
++
++/** Throws on any other failure, so react-query keeps the last good view. */
+ async function fetchAeProgress(sessionId: string): Promise<AeProgressView | null> {
+-  try {
+-    const res = await authenticatedFetch(
+-      `/v1/ae/sessions/${encodeURIComponent(sessionId)}/progress`,
+-    );
+-    return res.ok ? parseAeProgress(await res.json()) : null;
+-  } catch {
+-    return null;
+-  }
++  const res = await authenticatedFetch(`/v1/ae/sessions/${encodeURIComponent(sessionId)}/progress`);
++  if (NO_VIEW_STATUSES.includes(res.status)) return null;
++  const view = res.ok ? parseAeProgress(await res.json()) : null;
++  if (!view) throw new Error(`Could not read this chat's progress (HTTP ${res.status}).`);
++  return view;
+ }
+ 
+ export function useAeProgress(sessionId: string | null, enabled = true) {
+@@ -39,6 +39,8 @@ export function useAeProgress(sessionId: string | null, enabled = true) {
+     retry: false,
+     // react-query holds the timer while the tab is hidden.
+     refetchInterval: (q) => {
++      // "No view" stops the timer; a change in the open chat still asks again.
++      if (q.state.data === null) return false;
+       const working =
+         status === null
+           ? (q.state.data?.counts.running ?? 0) > 0
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index 56df33934ab45b10e554b1ab10e3c95a286f3670..837f5c40c07f70c4ae37abc44fbf962ce9618e57 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -78,9 +78,9 @@ describe("parseAeProgress", () => {
+ 
+ describe("progress words", () => {
+   it("tells clock times in the viewer's locale", () => {
+-    expect(plain(aeAboutClock(epoch(14, 30), "en-US"))).toBe("about 2:30 PM");
+-    expect(aeShortClock(epoch(13, 12), "en-US")).toBe("1:12");
+-    expect(aeAboutClock(epoch(14, 30), "de-DE")).toBe("about 14:30");
++    expect(plain(aeAboutClock(epoch(14, 30), "en-US", NOW))).toBe("about 2:30 PM");
++    expect(aeShortClock(epoch(13, 12), "en-US", NOW)).toBe("1:12");
++    expect(aeAboutClock(epoch(14, 30), "de-DE", NOW)).toBe("about 14:30");
+   });
+ 
+   it("tells each row's time", () => {
+@@ -106,13 +106,27 @@ describe("progress words", () => {
+     expect(aeStepTime(byId("c4", unknown), unknown, NOW)).toBe("time unknown");
+     expect(aeStepTime(byId("c6", unknown), unknown, NOW)).toBe("4 min in");
+     expect(aeStepTime(byId("c5", unknown), unknown, NOW)).toBe("needs you");
+-    expect(aeStepTime({ ...byId("c4"), remainingMin: 0 }, full, NOW)).toBe("time unknown");
+-    expect(aeStepTime({ ...byId("c3"), remainingMin: 0.2 }, full, NOW)).toBe("9 min in");
+     expect(aeTrackLabel(unknown)).toBe("Progress: 2 of 7 done, finish unknown. Open the timeline");
+   });
+ 
++  it("reads a figure under a minute as 1, and only a missing one as unknown", () => {
++    for (const remainingMin of [0.2, 0.7, 0]) {
++      expect(aeStepTime({ ...byId("c3"), remainingMin }, full, NOW)).toBe("about 1 min left");
++      expect(aeStepTime({ ...byId("c4"), remainingMin }, full, NOW)).toBe("about 1 min");
++    }
++    expect(aeStepTime({ ...byId("c4"), remainingMin: null }, full, NOW)).toBe("time unknown");
++    expect(aeStepTime({ ...byId("c4"), remainingMin: undefined }, full, NOW)).toBe("time unknown");
++  });
++
++  it("names the weekday of a time that is not today", () => {
++    const afterMidnight = { ...full, finishAt: epoch(25, 0) };
++    expect(plain(aeFinishText(afterMidnight, "en-US", NOW))).toBe("about 1:00 AM Tue");
++    const yesterday = { ...byId("c1"), endedAt: epoch(-1, 12) };
++    expect(aeStepTime(yesterday, full, NOW, "en-US")).toBe("done 11:12 Sun");
++  });
++
+   it("tells the finish, or nothing", () => {
+-    expect(plain(aeFinishText(full, "en-US"))).toBe("about 2:30 PM");
++    expect(plain(aeFinishText(full, "en-US", NOW))).toBe("about 2:30 PM");
+     expect(aeFinishText({ ...full, waitsOnUser: true })).toBe("needs you");
+     expect(aeFinishText(bare)).toBeNull();
+   });
+@@ -120,18 +134,18 @@ describe("progress words", () => {
+   it("summarises the track", () => {
+     expect(aeTrackSummary(full)).toEqual({ now: "Button and menu built", more: 1 });
+     expect(aeTrackSummary(bare)).toEqual({ now: "Builder chat", more: 0 });
+-    expect(plain(aeTrackLabel(full, "en-US"))).toBe(
++    expect(plain(aeTrackLabel(full, "en-US", NOW))).toBe(
+       "Progress: 2 of 7 done, about 2:30 PM. Open the timeline",
+     );
+     expect(aeTrackLabel(bare)).toBe("Progress: no plan yet, 2 of 15 done. Open the timeline");
+   });
+ 
+   it("says how far the finish moved", () => {
+-    expect(plain(aeMovedText(full, "en-US"))).toBe(
++    expect(plain(aeMovedText(full, "en-US", NOW))).toBe(
+       "Finish moved from 2:15 PM to 2:30 PM: 2 asks added",
+     );
+     const moved = { ...full.moved!, asks: 1 };
+-    expect(aeMovedText({ ...full, moved }, "en-US")).toMatch(/: 1 ask added$/);
++    expect(aeMovedText({ ...full, moved }, "en-US", NOW)).toMatch(/: 1 ask added$/);
+     expect(aeMovedText({ ...full, moved: { ...moved, before: moved.after } })).toBeNull();
+     expect(aeMovedText(bare)).toBeNull();
+   });
+@@ -156,10 +170,10 @@ describe("progress words", () => {
+   });
+ 
+   it("heads asks, unplaced messages and waiting steps", () => {
+-    expect(plain(aeAskHeading(0, epoch(13, 5), "en-US"))).toBe("Ask 1 · 1:05 PM");
+-    expect(plain(aeAskHeading(1, epoch(13, 40), "en-US"))).toBe("Ask 2 · added 1:40 PM");
++    expect(plain(aeAskHeading(0, epoch(13, 5), "en-US", NOW))).toBe("Ask 1 · 1:05 PM");
++    expect(plain(aeAskHeading(1, epoch(13, 40), "en-US", NOW))).toBe("Ask 2 · added 1:40 PM");
+     expect(aeAskHeading(2, null)).toBe("Ask 3");
+-    expect(plain(aeUnplacedText(epoch(13, 40), "en-US"))).toBe(
++    expect(plain(aeUnplacedText(epoch(13, 40), "en-US", NOW))).toBe(
+       "New message at 1:40 PM, not placed yet",
+     );
+     expect(aeStartsAfter(byId("c7"), steps)).toBe("starts when Button and menu built is done");
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 45a7d710f9d5993f0ca17f6ba82f1f8b01467fe2..a05cf014f0e5d7a86b3b5a09e60a6abf9e1cdc5b 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -169,27 +169,36 @@ function clockFormat(locale?: string): Intl.DateTimeFormat {
+   return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" });
+ }
+ 
+-export function aeClock(epochS: number, locale?: string): string {
+-  return clockFormat(locale).format(epochS * 1000);
++/** A time on another local day than today is followed by its short weekday. */
++function onItsDay(clock: string, epochS: number, nowMs: number, locale?: string): string {
++  const when = new Date(epochS * 1000);
++  if (when.toDateString() === new Date(nowMs).toDateString()) return clock;
++  return `${clock} ${new Intl.DateTimeFormat(locale, { weekday: "short" }).format(when)}`;
++}
++
++export function aeClock(epochS: number, locale?: string, nowMs = Date.now()): string {
++  return onItsDay(clockFormat(locale).format(epochS * 1000), epochS, nowMs, locale);
+ }
+ 
+ /** The clock without its AM/PM, for a time already past ("done 1:12"). */
+-export function aeShortClock(epochS: number, locale?: string): string {
+-  return clockFormat(locale)
++export function aeShortClock(epochS: number, locale?: string, nowMs = Date.now()): string {
++  const clock = clockFormat(locale)
+     .formatToParts(epochS * 1000)
+     .filter((part) => part.type !== "dayPeriod")
+     .map((part) => part.value)
+     .join("")
+     .trim();
++  return onItsDay(clock, epochS, nowMs, locale);
+ }
+ 
+-export const aeAboutClock = (epochS: number, locale?: string) => `about ${aeClock(epochS, locale)}`;
++export const aeAboutClock = (epochS: number, locale?: string, nowMs?: number) =>
++  `about ${aeClock(epochS, locale, nowMs)}`;
+ 
+ /** The one finish the track and the sheet header tell; null when there is none to tell. */
+-export function aeFinishText(view: AeProgressView, locale?: string): string | null {
++export function aeFinishText(view: AeProgressView, locale?: string, nowMs?: number): string | null {
+   if (view.waitsOnUser) return "needs you";
+   if (view.finishUnknown) return "finish unknown";
+-  return view.finishAt === null ? null : aeAboutClock(view.finishAt, locale);
++  return view.finishAt === null ? null : aeAboutClock(view.finishAt, locale, nowMs);
+ }
+ 
+ const minutesIn = (startedAt: number, nowMs: number) =>
+@@ -209,19 +218,20 @@ export function aeStepTime(
+   nowMs: number,
+   locale?: string,
+ ): string {
+-  // Under a minute reads as no figure: the page never prints "about 0 min".
+-  const rounded = Math.round(step.remainingMin ?? 0);
+-  const left = rounded >= 1 ? rounded : null;
++  // Only a missing figure is unknown; a small one reads as 1, never "about 0 min".
++  const figure = step.remainingMin ?? null;
++  const left = figure === null ? null : Math.max(1, Math.round(figure));
+   switch (step.state) {
+     case "done":
+-      return step.endedAt === null ? "done" : `done ${aeShortClock(step.endedAt, locale)}`;
++      return step.endedAt === null ? "done" : `done ${aeShortClock(step.endedAt, locale, nowMs)}`;
+     case "running":
+       if (step.over) return "running over";
+       if (left !== null) return `about ${left} min left`;
++      // With no figure, how long it has run is the intended wording, not "unknown".
+       return step.startedAt === null ? "running" : minutesIn(step.startedAt, nowMs);
+     case "needs_you":
+       if (view.waitsOnUser) return "clock stops here";
+-      return view.finishAt === null ? "needs you" : aeAboutClock(view.finishAt, locale);
++      return view.finishAt === null ? "needs you" : aeAboutClock(view.finishAt, locale, nowMs);
+     case "next":
+       return left === null ? "time unknown" : `about ${left} min`;
+     default:
+@@ -281,33 +291,38 @@ export function aeTrackSummary(view: AeProgressView): { now: string | null; more
+   return { now: running[0]?.name ?? null, more: running[0] ? more : 0 };
+ }
+ 
+-export function aeTrackLabel(view: AeProgressView, locale?: string): string {
++export function aeTrackLabel(view: AeProgressView, locale?: string, nowMs?: number): string {
+   const count = `${aeCountText(view)} done`;
+-  const finish = aeFinishText(view, locale);
++  const finish = aeFinishText(view, locale, nowMs);
+   const told = view.hasRecord
+     ? [count, finish].filter(Boolean).join(", ")
+     : `no plan yet, ${count}`;
+   return `Progress: ${told}. Open the timeline`;
+ }
+ 
+-export function aeMovedText(view: AeProgressView, locale?: string): string | null {
++export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: number): string | null {
+   if (!view.moved) return null;
+   const { before, after, asks } = view.moved;
+-  const from = aeClock(before, locale);
+-  const to = aeClock(after, locale);
++  const from = aeClock(before, locale, nowMs);
++  const to = aeClock(after, locale, nowMs);
+   if (from === to) return null;
+   const why = asks > 0 ? `: ${asks} ${asks === 1 ? "ask" : "asks"} added` : "";
+   return `Finish moved from ${from} to ${to}${why}`;
+ }
+ 
+ /** "Ask 1 · 1:05 PM"; every later one reads "Ask 2 · added 1:40 PM". */
+-export function aeAskHeading(index: number, at: number | null, locale?: string): string {
++export function aeAskHeading(
++  index: number,
++  at: number | null,
++  locale?: string,
++  nowMs?: number,
++): string {
+   const name = `Ask ${index + 1}`;
+   if (at === null) return name;
+-  return `${name} · ${index > 0 ? "added " : ""}${aeClock(at, locale)}`;
++  return `${name} · ${index > 0 ? "added " : ""}${aeClock(at, locale, nowMs)}`;
+ }
+ 
+-export function aeUnplacedText(at: number | null, locale?: string): string {
+-  const when = at === null ? "" : ` at ${aeClock(at, locale)}`;
++export function aeUnplacedText(at: number | null, locale?: string, nowMs?: number): string {
++  const when = at === null ? "" : ` at ${aeClock(at, locale, nowMs)}`;
+   return `New message${when}, not placed yet`;
+ }

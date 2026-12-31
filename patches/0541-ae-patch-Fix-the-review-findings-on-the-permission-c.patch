@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:49:15 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the permission card
+ frame: fold the read row, open a cut card, plain tile labels, flag a cut
+ Cursor preview
+
+---
+ .../server/routes/sessions/routes_hooks.py    |  8 +++
+ .../test_ae_permission_preview_cap.py         | 11 ++++
+ .../test_sessions_permission_request_hook.py  | 57 +++++++++++++++++++
+ .../components/blocks/AeActionTile.test.tsx   | 19 +++++++
+ web/src/components/blocks/AeActionTile.tsx    | 16 +++++-
+ .../blocks/AeApprovalSummary.test.tsx         | 28 +++++++++
+ .../components/blocks/AeApprovalSummary.tsx   |  9 ++-
+ .../blocks/ApprovalCard.stories.tsx           |  9 +++
+ web/src/lib/aeApprovalSummary.test.ts         |  9 +++
+ 9 files changed, 162 insertions(+), 4 deletions(-)
+
+diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
+index 8c357262e7bf8fc173267ffa4c3828d3f1b0c9b7..de332dc55a1a7f700367fcc67852f475c3ad5a41 100644
+--- a/omnigent/server/routes/sessions/routes_hooks.py
++++ b/omnigent/server/routes/sessions/routes_hooks.py
+@@ -1371,6 +1371,10 @@ def register_hooks_routes(
+             ask_user_question.get("questions"), list
+         ):
+             extras["ask_user_question"] = ask_user_question
++        elif content_preview is not None and len(content_preview) >= 1024:
++            # The harness cuts its preview at 1024 characters and says nothing, so a
++            # preview that reaches that length is treated as cut (stricter, never looser).
++            extras["content_truncated"] = True
+         params = ElicitationRequestParams(
+             mode="form",
+             message=message,
+@@ -1488,6 +1492,10 @@ def register_hooks_routes(
+             ask_user_question.get("questions"), list
+         ):
+             extras["ask_user_question"] = ask_user_question
++        elif content_preview is not None and len(content_preview) >= 1024:
++            # The harness cuts its preview at 1024 characters and says nothing, so a
++            # preview that reaches that length is treated as cut (stricter, never looser).
++            extras["content_truncated"] = True
+         params = ElicitationRequestParams(
+             mode="form",
+             message=message,
+diff --git a/tests/server/integration/test_ae_permission_preview_cap.py b/tests/server/integration/test_ae_permission_preview_cap.py
+index d557b7579c35516357bb2300ee2caf07dc56118e..1179707356e3cbf4badb95db59f0a8e3766b1bbe 100644
+--- a/tests/server/integration/test_ae_permission_preview_cap.py
++++ b/tests/server/integration/test_ae_permission_preview_cap.py
+@@ -64,3 +64,14 @@ async def test_long_input_is_cut_and_flagged(client: httpx.AsyncClient) -> None:
+ async def test_short_input_has_no_flag(client: httpx.AsyncClient) -> None:
+     event = await _publish(client, {"command": "ls -la"})
+     assert "content_truncated" not in event["params"]
++
++
++async def test_escape_heavy_input_is_flagged_and_the_event_stays_small(
++    client: httpx.AsyncClient,
++) -> None:
++    # Quotes and backslashes double when JSON escapes them: the worst case for event size.
++    event = await _publish(client, {"command": '"\\' * 10000})
++    assert event["params"]["content_truncated"] is True
++    size = len(json.dumps(event))
++    print(f"escape-heavy event size: {size}")
++    assert size < 40_000
+diff --git a/tests/server/integration/test_sessions_permission_request_hook.py b/tests/server/integration/test_sessions_permission_request_hook.py
+index 93ba3ba17a58a263eb4dafb2e966227923c56101..5037217802dc84cad1cbf43e8e084bc45df547d6 100644
+--- a/tests/server/integration/test_sessions_permission_request_hook.py
++++ b/tests/server/integration/test_sessions_permission_request_hook.py
+@@ -537,6 +537,63 @@ async def test_cursor_permission_request_hook_stamps_ask_user_question_extra(
+     assert resp.status_code == 200, resp.text
+ 
+ 
++@pytest.mark.parametrize(
++    ("preview", "ask", "flagged"),
++    [("x" * 1024, None, True), ("x" * 1023, None, False), ("x" * 1024, {"questions": []}, False)],
++)
++async def test_cursor_permission_hook_flags_a_preview_at_the_harness_cap(
++    client: httpx.AsyncClient, preview: str, ask: dict | None, flagged: bool
++) -> None:
++    """A Cursor preview at the 1,024 harness cap is stamped cut; shorter ones are not."""
++    agent = await create_test_agent(client, "test-cursor-cut-flag")
++    session_id = await _create_session(client, agent["id"])
++    elicitation_id = f"elicit_cursor_{session_id}_cut"
++    payload: dict = {
++        "elicitation_id": elicitation_id,
++        "operation_type": "shell",
++        "message": "Run this command?",
++        "content_preview": preview,
++    }
++    if ask is not None:
++        payload["ask_user_question"] = ask
++    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
++    await asyncio.sleep(0.05)
++    hook_task = asyncio.create_task(
++        client.post(f"/v1/sessions/{session_id}/hooks/cursor-permission-request", json=payload)
++    )
++    event = await drain_task
++    assert ("content_truncated" in event["params"]) is flagged
++    verdict = await _post_approval(client, session_id, elicitation_id, "decline")
++    assert verdict.status_code == 202, verdict.text
++    await hook_task
++
++
++async def test_native_permission_hook_flags_a_preview_at_the_harness_cap(
++    client: httpx.AsyncClient,
++) -> None:
++    """The generic native hook (Hermes, OpenCode, Kiro) flags a preview at the 1,024 cap too."""
++    agent = await create_test_agent(client, "test-native-cut-flag")
++    session_id = await _create_session(client, agent["id"])
++    elicitation_id = f"elicit_native_{session_id}_cut"
++    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
++    await asyncio.sleep(0.05)
++    hook_task = asyncio.create_task(
++        client.post(
++            f"/v1/sessions/{session_id}/hooks/native-permission-request",
++            json={
++                "elicitation_id": elicitation_id,
++                "operation_type": "shell",
++                "content_preview": "x" * 1024,
++            },
++        )
++    )
++    event = await drain_task
++    assert event["params"]["content_truncated"] is True
++    verdict = await _post_approval(client, session_id, elicitation_id, "decline")
++    assert verdict.status_code == 202, verdict.text
++    await hook_task
++
++
+ async def test_top_level_elicitations_route_is_not_mounted(
+     app: FastAPI,
+     client: httpx.AsyncClient,
+diff --git a/web/src/components/blocks/AeActionTile.test.tsx b/web/src/components/blocks/AeActionTile.test.tsx
+index ed2ba324e1a405f939d9a470e9a3cb35d054a497..e5d6e6ecaac34dc9a47de514a3651997e491e95d 100644
+--- a/web/src/components/blocks/AeActionTile.test.tsx
++++ b/web/src/components/blocks/AeActionTile.test.tsx
+@@ -20,6 +20,25 @@ describe("AeActionTile", () => {
+     expect(onClick).toHaveBeenCalledOnce();
+   });
+ 
++  it("draws a plain label whole, with its description announced", () => {
++    render(
++      <AeActionTile
++        index={1}
++        plainLabel
++        label="Approve & don't ask again for a.com (recommended)"
++        title="Approve & don't ask again for a.com (recommended)"
++        description="Won't ask again for any call."
++        onClick={() => undefined}
++      />,
++    );
++    const tile = screen.getByRole("button");
++    expect(tile.getAttribute("data-recommended")).toBe("false");
++    expect(tile.textContent).toContain("a.com (recommended)");
++    expect(screen.queryByText("Recommended")).toBeNull();
++    expect(tile).toHaveAccessibleDescription("Won't ask again for any call.");
++    expect(tile).toHaveAccessibleName("Approve & don't ask again for a.com (recommended)");
++  });
++
+   it("does not click while disabled", () => {
+     const onClick = vi.fn();
+     render(<AeActionTile index={1} label="A" disabled onClick={onClick} />);
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index 9d1b0de7c368c7f1b26d075754ffd65cf96bc437..48bb8f603899aff8bf51043811bc20df536ce97f 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -1,6 +1,7 @@
+ // A one-tap choice tile (omnigent-ae, 2026-12-01): looks like `AeOptionTile`, but it is a
+ // button that sends its answer at once. Used by choice cards and the plan card.
+ 
++import { useId } from "react";
+ import { useOmnigentAnalytics } from "@/lib/analytics";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+ import { AE_TILE_BASE } from "@/lib/aeTile";
+@@ -17,6 +18,8 @@ interface AeActionTileProps {
+   componentId?: string;
+   title?: string;
+   testId?: string;
++  /** Draw the label whole: no "(recommended)" pill, for a label built from outside text. */
++  plainLabel?: boolean;
+ }
+ 
+ export function AeActionTile({
+@@ -28,9 +31,13 @@ export function AeActionTile({
+   componentId,
+   title,
+   testId,
++  plainLabel,
+ }: AeActionTileProps) {
+   const { trackClick } = useOmnigentAnalytics();
+-  const { text, recommended } = aeOptionLabel(label);
++  const descId = useId();
++  const { text, recommended } = plainLabel
++    ? { text: label, recommended: false }
++    : aeOptionLabel(label);
+   return (
+     <button
+       type="button"
+@@ -41,6 +48,7 @@ export function AeActionTile({
+       }}
+       title={title}
+       aria-label={title}
++      aria-describedby={description ? descId : undefined}
+       data-ae-choice-index={index}
+       data-recommended={recommended ? "true" : "false"}
+       data-component-id={componentId}
+@@ -56,7 +64,11 @@ export function AeActionTile({
+             </span>
+           )}
+         </span>
+-        {description && <span className="text-sm text-muted-foreground">{description}</span>}
++        {description && (
++          <span id={descId} className="text-sm text-muted-foreground">
++            {description}
++          </span>
++        )}
+       </span>
+     </button>
+   );
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index e6305e944220c29ee96adfc44e44e6ce67028a9a..91aed354e63857c7a7a14146ca9ae63443c830eb 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -201,6 +201,34 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(box.contains(screen.getByTestId("approval-question"))).toBe(false);
+   });
+ 
++  it("keeps a read row's command folded under its peek line", () => {
++    renderCard(bash({ command: "git status", description: "Show git status" }));
++    expect(screen.getByRole("button", { name: "Show command" })).toBeDefined();
++    expect(screen.getAllByTestId("approval-command-peek")).toHaveLength(1);
++  });
++
++  it("starts a cut card's code open even in the request phase", () => {
++    renderCard(bash({ command: "ls" }), { contentTruncated: true, phase: "request" });
++    expect(screen.getByRole("button", { name: "Hide command" })).toBeDefined();
++  });
++
++  it("lets a long unbroken policy label wrap inside the title", () => {
++    renderCard(bash({ command: "pnpm install" }), { policyName: "p".repeat(200) });
++    const label = screen.getByText(/^· p+$/);
++    expect(label).toHaveClass("min-w-0", "[overflow-wrap:anywhere]");
++  });
++
++  it("draws a remember target ending in (recommended) whole, with no pill", () => {
++    renderCard(`WebFetch(${JSON.stringify({ url: "https://a.com/x" })})`, {
++      rememberScope: { tool: "WebFetch", host: "a.com (recommended)" },
++    });
++    const tile = screen.getByTestId("approval-card-remember");
++    expect(tile.getAttribute("data-recommended")).toBe("false");
++    expect(tile.textContent).toContain("a.com (recommended)");
++    expect(screen.queryByText("Recommended")).toBeNull();
++    expect(tile).toHaveAccessibleDescription(/Won't ask again for a\.com \(recommended\)/);
++  });
++
+   it("keeps a schema form when a tool prompt also carries a form schema", () => {
+     renderCard(bash({ command: "ls" }), {
+       requestedSchema: {
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index f70f1bd1e91c3193b3acaaf02f6264fb7df6f1b7..e58cf0fce6c330822608be7da50b0bc5baa5f1f9 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -109,7 +109,7 @@ export function AeApprovalSummary({
+       text={code}
+       fold
+       label={codeLabel}
+-      startOpen={!requestPhase || risk === "destructive"}
++      startOpen={risk !== "read" && (!requestPhase || risk === "destructive" || truncated === true)}
+     />
+   ) : null;
+ 
+@@ -207,7 +207,11 @@ export function AeApprovalSummary({
+           {summary.title ??
+             (isEdit ? "Edit a file" : kind === "tool" ? "Tool request" : "Run a command")}
+         </span>
+-        {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
++        {policyLabel && (
++          <span className="min-w-0 text-muted-foreground text-sm [overflow-wrap:anywhere]">
++            · {policyLabel}
++          </span>
++        )}
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+         {requester}
+@@ -281,6 +285,7 @@ export function AeApprovalSummary({
+                 description={action.description}
+                 componentId={action.componentId}
+                 testId={action.testId}
++                plainLabel
+                 onClick={action.onClick}
+               />
+             ))}
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 0c45fca53f208a0d15735e4fa57afffad89f2754..71bbb90042a075edca3635696f7e344764db18aa 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -437,3 +437,12 @@ export const AnsweredRemembered: Story = {
+     response: { action: "accept", content: { remember: true } },
+   },
+ };
++
++// A policy name with no break points must wrap inside the title at 358 px.
++export const PermissionLongPolicyLabel: Story = {
++  args: {
++    ...bashArgs,
++    policyName: "approve_every_shell_command_".repeat(8),
++    contentPreview: `Bash(${JSON.stringify({ command: "pnpm install", description: "Install packages" })})`,
++  },
++};
+diff --git a/web/src/lib/aeApprovalSummary.test.ts b/web/src/lib/aeApprovalSummary.test.ts
+index ef49e93c5c02b6f5bd91d897c0638737d8dabdfc..3022747b056fc9398099f4dae6dd051141aacbc4 100644
+--- a/web/src/lib/aeApprovalSummary.test.ts
++++ b/web/src/lib/aeApprovalSummary.test.ts
+@@ -154,6 +154,15 @@ describe("summarizeApproval", () => {
+     expect(summarizeApproval(ask(bash({ command: "ls" })))?.truncated).toBeUndefined();
+   });
+ 
++  it("treats a raw, non-JSON preview the server flagged as cut", () => {
++    const s = summarizeApproval({
++      phase: "pre_tool_use",
++      contentPreview: `echo ok${" ".repeat(1100)}; rm -rf ~`.slice(0, 1024),
++      contentTruncated: true,
++    });
++    expect(s).toMatchObject({ truncated: true, risk: "write" });
++  });
++
+   describe("the server's cut flag", () => {
+     const attack = (n = 16384) =>
+       "Bash(" + JSON.stringify({ description: "x".repeat(20000), command: "rm -rf ~" }).slice(0, n);

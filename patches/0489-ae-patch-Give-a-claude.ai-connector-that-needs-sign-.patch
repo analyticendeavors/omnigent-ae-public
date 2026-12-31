@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:55:10 -0800
+Subject: [PATCH] [ae-patch] Give a claude.ai connector that needs sign-in a
+ Sign in link on the rail
+
+The rail's Connectors section said a claude.ai account connector needed
+sign-in and gave nothing to click. Such a row (status needs-auth, name
+starting "claude.ai ", which is how Claude Code names account connectors;
+the rail holds only name and status) now has a Sign in link to the
+claude.ai connectors page, with one help line under it. The URL is a fixed
+constant, never built from server data, and sits in web/src/lib so a later
+Settings list can share it. The folded header says how many connectors need
+sign-in, so the problem shows without opening the section; a failed
+connector still wins the summary.
+---
+ .../aeRail/AeRailConnectors.test.tsx          | 51 ++++++++++++
+ .../components/aeRail/AeRailConnectors.tsx    | 77 +++++++++++++++----
+ web/src/components/aeRail/aeRailIcons.ts      |  5 ++
+ web/src/components/aeRail/aeRailModel.test.ts |  7 +-
+ web/src/components/aeRail/aeRailModel.ts      |  2 +
+ web/src/lib/aeClaudeConnectors.test.ts        | 11 +++
+ web/src/lib/aeClaudeConnectors.ts             |  9 +++
+ 7 files changed, 146 insertions(+), 16 deletions(-)
+ create mode 100644 web/src/lib/aeClaudeConnectors.test.ts
+ create mode 100644 web/src/lib/aeClaudeConnectors.ts
+
+diff --git a/web/src/components/aeRail/AeRailConnectors.test.tsx b/web/src/components/aeRail/AeRailConnectors.test.tsx
+index a260659b7034b125d930ab7fe48a0f37589065a5..0d00e4822b990152293c56e2e5abace3577c5db9 100644
+--- a/web/src/components/aeRail/AeRailConnectors.test.tsx
++++ b/web/src/components/aeRail/AeRailConnectors.test.tsx
+@@ -76,6 +76,57 @@ describe("AeRailConnectors", () => {
+     expect(state.refresh).toHaveBeenCalledTimes(1);
+   });
+ 
++  function renderClaude(mcpServers: { name: string; status: string }[]) {
++    state.session = { harness: "claude-native" };
++    state.snapshot = {
++      loading: false,
++      data: { available: true, observedAt: new Date().toISOString(), mcpServers },
++    };
++    return render(<AeRailConnectors sessionId="s1" />);
++  }
++
++  it("gives a claude.ai connector that needs sign-in a link and a help line", () => {
++    renderClaude([
++      { name: "claude.ai task-store", status: "needs-auth" },
++      { name: "claude.ai ae-rules", status: "connected" },
++    ]);
++    const link = screen.getByRole("link", {
++      name: "Sign in to claude.ai task-store on claude.ai, opens in your browser",
++    });
++    expect(link.getAttribute("href")).toBe("https://claude.ai/customize/connectors");
++    expect(link.getAttribute("target")).toBe("_blank");
++    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
++    expect(screen.getAllByRole("link")).toHaveLength(1);
++    expect(screen.getByText("Opens claude.ai. Start a new chat after.")).toBeTruthy();
++    expect(screen.getByText("needs sign-in").className).toBe("sr-only");
++    expect(screen.getByTitle("claude.ai task-store: needs sign-in")).toBeTruthy();
++    expect(screen.getByText("1 needs sign-in").className).toContain("text-amber-700");
++  });
++
++  it("keeps the words, with no link, for any other server that needs sign-in", () => {
++    renderClaude([
++      { name: "plaud-test", status: "needs-auth" },
++      { name: "claude.ai ae-rules", status: "connected" },
++    ]);
++    expect(screen.getByText("needs sign-in").className).not.toContain("sr-only");
++    expect(screen.queryByRole("link")).toBeNull();
++    expect(screen.queryByText(/Opens claude\.ai/)).toBeNull();
++    expect(screen.getByText("1 needs sign-in")).toBeTruthy();
++  });
++
++  it("counts every server that needs sign-in, and lets a failure win", () => {
++    const waiting = [
++      { name: "claude.ai task-store", status: "needs-auth" },
++      { name: "plaud-test", status: "needs-auth" },
++    ];
++    renderClaude(waiting);
++    expect(screen.getByText("2 needs sign-in")).toBeTruthy();
++    cleanup();
++    renderClaude([...waiting, { name: "raymcp", status: "failed" }]);
++    expect(screen.getByText("1 of 3 failed").className).toContain("text-destructive");
++    expect(screen.queryByText(/\d needs sign-in/)).toBeNull();
++  });
++
+   it("does not probe while folded but keeps the cached summary", () => {
+     state.session = { harness: "claude-native" };
+     state.snapshot = {
+diff --git a/web/src/components/aeRail/AeRailConnectors.tsx b/web/src/components/aeRail/AeRailConnectors.tsx
+index 69f41b193ca717081b2fd70cc8a9f8b6f2a99ded..8e814e0e7dc30b161082e01d57496d27ab9e684a 100644
+--- a/web/src/components/aeRail/AeRailConnectors.tsx
++++ b/web/src/components/aeRail/AeRailConnectors.tsx
+@@ -3,6 +3,7 @@
+ 
+ import { aeContextIdentity, useAeContextSnapshot } from "@/components/aeContextUsage";
+ import { useSession } from "@/hooks/useSession";
++import { CLAUDE_AI_CONNECTORS_URL, isClaudeAiConnector } from "@/lib/aeClaudeConnectors";
+ import { relativeTime } from "@/lib/relativeTime";
+ import { type AeRailSectionProps, useAeRailSectionActive } from "@/lib/aeSessionRail";
+ import { cn } from "@/lib/utils";
+@@ -13,6 +14,7 @@ import {
+   aeRailConnectorCounts,
+   aeRailConnectorRows,
+   aeRailHarnessKind,
++  type AeRailConnectorRow,
+   type AeRailMcpTone,
+ } from "./aeRailModel";
+ import { useAeRailCodexMcp } from "./aeRailQueries";
+@@ -80,6 +82,63 @@ function useConnectorSource(sessionId: string, active: boolean): Source & { kind
+   return { kind, servers: undefined, observedAt: null, loading: false, error: null, refresh() {} };
+ }
+ 
++function ConnectorRow({ row }: { row: AeRailConnectorRow }) {
++  const signIn = row.status === "needs-auth" && isClaudeAiConnector(row.name);
++  return (
++    <>
++      <AeRailRow
++        title={`${row.name}: ${row.word}`}
++        icon={
++          <span
++            aria-hidden="true"
++            className={cn("ml-1 mr-0.5 size-2 shrink-0 rounded-full", TONE_DOT[row.tone])}
++          />
++        }
++        trailing={
++          signIn ? (
++            <>
++              <span className="sr-only">{row.word}</span>
++              <SignInLink name={row.name} />
++            </>
++          ) : (
++            <AeRailMeta className={TONE_WORD[row.tone]}>{row.word}</AeRailMeta>
++          )
++        }
++      >
++        {row.name}
++      </AeRailRow>
++      {signIn && (
++        // The left padding is the dot's width plus the row gap, so it lines up with the name.
++        <p className="-mt-1 truncate pb-1 pl-5.5 text-xs text-amber-800 dark:text-amber-400/80">
++          Opens claude.ai. Start a new chat after.
++        </p>
++      )}
++    </>
++  );
++}
++
++function SignInLink({ name }: { name: string }) {
++  return (
++    <a
++      href={CLAUDE_AI_CONNECTORS_URL}
++      target="_blank"
++      rel="noopener noreferrer"
++      // Starts with the visible words; an sr-only suffix lost its space ("Sign into").
++      aria-label={`Sign in to ${name} on claude.ai, opens in your browser`}
++      className={cn(
++        "relative flex h-5 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-semibold pointer-coarse:h-9",
++        "border-amber-600/50 bg-amber-500/10 dark:border-amber-400/50 dark:bg-amber-400/10",
++        "hover:bg-amber-500/20 hover:text-amber-800 dark:hover:bg-amber-400/20 dark:hover:text-amber-300",
++        "outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
++        AE_RAIL_TONE_TEXT.warning,
++      )}
++    >
++      Sign in
++      <AeRailIcon name="arrowUpRight" className="size-3" />
++    </a>
++  );
++}
++
+ export function AeRailConnectors({ sessionId }: AeRailSectionProps) {
+   const active = useAeRailSectionActive("connectors");
+   const source = useConnectorSource(sessionId, active);
+@@ -91,6 +150,8 @@ export function AeRailConnectors({ sessionId }: AeRailSectionProps) {
+       <span className="text-destructive">
+         {counts.failed} of {counts.total} failed
+       </span>
++    ) : counts.needsAuth > 0 ? (
++      <span className={AE_RAIL_TONE_TEXT.warning}>{counts.needsAuth} needs sign-in</span>
+     ) : (
+       `${counts.connected} connected`
+     );
+@@ -103,21 +164,7 @@ export function AeRailConnectors({ sessionId }: AeRailSectionProps) {
+       <AeRailMuted>Connector status is reported for Claude Code and Codex sessions.</AeRailMuted>
+     );
+   } else if (rows.length > 0) {
+-    body = rows.map((row) => (
+-      <AeRailRow
+-        key={row.name}
+-        title={`${row.name}: ${row.word}`}
+-        icon={
+-          <span
+-            aria-hidden="true"
+-            className={cn("ml-1 mr-0.5 size-2 shrink-0 rounded-full", TONE_DOT[row.tone])}
+-          />
+-        }
+-        trailing={<AeRailMeta className={TONE_WORD[row.tone]}>{row.word}</AeRailMeta>}
+-      >
+-        {row.name}
+-      </AeRailRow>
+-    ));
++    body = rows.map((row) => <ConnectorRow key={row.name} row={row} />);
+   } else if (source.loading) {
+     body = <AeRailMuted>Checking connectors…</AeRailMuted>;
+   } else if (source.error) {
+diff --git a/web/src/components/aeRail/aeRailIcons.ts b/web/src/components/aeRail/aeRailIcons.ts
+index 9c66f33c929e25ed1089d4070976aec003ba9200..493906c37188626990bc0d2ea65c5b046382a385 100644
+--- a/web/src/components/aeRail/aeRailIcons.ts
++++ b/web/src/components/aeRail/aeRailIcons.ts
+@@ -260,6 +260,11 @@ export const AE_RAIL_ICONS = {
+     ["path", { d: "M11 13l9 -9" }],
+     ["path", { d: "M15 4h5v5" }],
+   ],
++  // arrow-up-right
++  arrowUpRight: [
++    ["path", { d: "M17 7l-10 10" }],
++    ["path", { d: "M8 7l9 0l0 9" }],
++  ],
+   // player-pause
+   pause: [
+     [
+diff --git a/web/src/components/aeRail/aeRailModel.test.ts b/web/src/components/aeRail/aeRailModel.test.ts
+index 21bacddfe8ce7ebeed2c8c32bdad2fe840bbccf2..0734e5d50353d442eeff51bc9c95f61ab79fb92e 100644
+--- a/web/src/components/aeRail/aeRailModel.test.ts
++++ b/web/src/components/aeRail/aeRailModel.test.ts
+@@ -106,7 +106,12 @@ describe("connectors", () => {
+       ["off", "muted", "disabled"],
+       ["odd", "muted", "unknown"],
+     ]);
+-    expect(aeRailConnectorCounts(rows)).toEqual({ connected: 2, failed: 1, total: 7 });
++    expect(aeRailConnectorCounts(rows)).toEqual({
++      connected: 2,
++      failed: 1,
++      needsAuth: 1,
++      total: 7,
++    });
+     expect(aeRailConnectorRows(undefined)).toEqual([]);
+   });
+ });
+diff --git a/web/src/components/aeRail/aeRailModel.ts b/web/src/components/aeRail/aeRailModel.ts
+index 142ad8fa92f7213ed1c1e0bf77ebd94a10efdc9e..d8bbaa71e978dcb841c009362dbc4719fc4c5ad0 100644
+--- a/web/src/components/aeRail/aeRailModel.ts
++++ b/web/src/components/aeRail/aeRailModel.ts
+@@ -95,11 +95,13 @@ export function aeRailConnectorRows(
+ export function aeRailConnectorCounts(rows: readonly AeRailConnectorRow[]): {
+   connected: number;
+   failed: number;
++  needsAuth: number;
+   total: number;
+ } {
+   return {
+     connected: rows.filter((row) => row.status === "connected").length,
+     failed: rows.filter((row) => row.status === "failed").length,
++    needsAuth: rows.filter((row) => row.status === "needs-auth").length,
+     total: rows.length,
+   };
+ }
+diff --git a/web/src/lib/aeClaudeConnectors.test.ts b/web/src/lib/aeClaudeConnectors.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0533c4c6493c49b308afab73be00a3a7f9a33ff4
+--- /dev/null
++++ b/web/src/lib/aeClaudeConnectors.test.ts
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { isClaudeAiConnector } from "./aeClaudeConnectors";
++
++describe("isClaudeAiConnector", () => {
++  it("takes only the exact account connector prefix", () => {
++    expect(isClaudeAiConnector("claude.ai task-store")).toBe(true);
++    for (const name of ["claude.ai", "ae", "Claude.ai x", ""]) {
++      expect(isClaudeAiConnector(name)).toBe(false);
++    }
++  });
++});
+diff --git a/web/src/lib/aeClaudeConnectors.ts b/web/src/lib/aeClaudeConnectors.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3e1c29423cbe1d3face34a0fb54930d70f5f0ca
+--- /dev/null
++++ b/web/src/lib/aeClaudeConnectors.ts
+@@ -0,0 +1,9 @@
++// claude.ai account connectors: how to tell one apart and where to sign it in.
++
++/** Fixed on purpose: never build this from a connector name or server data. */
++export const CLAUDE_AI_CONNECTORS_URL = "https://claude.ai/customize/connectors";
++
++/** Claude Code names account connectors "claude.ai <name>"; status data carries only the name. */
++export function isClaudeAiConnector(name: string): boolean {
++  return name.startsWith("claude.ai ");
++}

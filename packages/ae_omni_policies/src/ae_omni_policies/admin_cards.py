@@ -65,7 +65,9 @@ RETRY_S = 30.0
 """A damaged state file is read again at most this often (or sooner when its mtime changes)."""
 
 Kind = Literal["text", "list", "number", "date", "bool", "url", "secret"]
-Group = Literal["ship", "box", "cloud", "money"]
+Group = Literal["ship", "social", "box", "cloud", "money"]
+"""The board's areas, in tab order. 2026-12-11: "social" holds the livestream schedule and the
+Social card (Social tab plan PR 4), between Ship and Box."""
 
 
 @dataclass(frozen=True)
@@ -166,7 +168,7 @@ CATALOG: tuple[Card, ...] = (
         "Git repos",
         "ship",
         "Pull requests, security alerts and old branches across your repositories.",
-        sources=("git", "git-mine"),
+        sources=("git", "git-mine", "issues", "community"),
         secret_keys=("AE_GITHUB_TOKEN", "AE_CARD_SECRETS_KEY"),
         fields=(
             Field_(
@@ -206,6 +208,39 @@ CATALOG: tuple[Card, ...] = (
                 editable=True,
             ),
             Field_(
+                "Issue people",
+                "AE_GIT_ISSUE_PEOPLE",
+                "list",
+                "Who GitHub issues are for, as github-login=Name=omnigent-login, comma "
+                "separated. The first also owns unassigned bot issues.",
+                editable=True,
+            ),
+            Field_(
+                "Shorts hosts",
+                "AE_SHORTS_HOSTS",
+                "list",
+                "Host keys a Shorts review may tick (after host: in its box), comma separated. "
+                "Any other host keeps Open issue.",
+                editable=True,
+            ),
+            Field_(
+                "Shorts channels",
+                "AE_SHORTS_CHANNELS",
+                "list",
+                "Channel codes a Shorts review may name on its first line, comma separated. "
+                "Any other channel keeps Open issue.",
+                editable=True,
+            ),
+            Field_(
+                "Shorts per run",
+                "AE_SHORTS_MAX_APPROVED",
+                "number",
+                "Most approved clips one Shorts publish run takes, as its watcher allows. "
+                "More keeps Open issue. Default 6.",
+                editable=True,
+                default="6",
+            ),
+            Field_(
                 "Token for one account",
                 "AE_GIT_TOKEN_",
                 "secret",
@@ -228,9 +263,94 @@ CATALOG: tuple[Card, ...] = (
         ),
     ),
     Card(
+        "livestreams",
+        "Livestreams",
+        "social",
+        "The livestream schedule: guests, what is still open and the ticks.",
+        private=True,
+        # 2026-12-11: in the Social area, first, as on the board (Social tab plan PR 4).
+        sources=("streams",),
+        secret_keys=("AE_GUEST_GIST_TOKEN", "AE_GUEST_GIST_ID"),
+        fields=(
+            Field_(
+                "Gist token",
+                "AE_GUEST_GIST_TOKEN",
+                "secret",
+                "A GitHub token with Gists read and write only, for the guest pipeline's gist.",
+                env_only=True,
+            ),
+            Field_(
+                "Gist id",
+                "AE_GUEST_GIST_ID",
+                "secret",
+                "The id of the guest pipeline's gist. Treat it like a password.",
+                env_only=True,
+            ),
+            Field_(
+                "Schedule site",
+                "AE_STREAMS_SITE_URL",
+                "url",
+                "The https address of the co-host's schedule page. Empty hides Copy link.",
+                env_only=True,
+            ),
+            # The streams site itself (2026-12-11, PR 5): its own host and its own member list.
+            Field_(
+                "Schedule site host",
+                "AE_STREAMS_HOST",
+                "text",
+                "The schedule page's host; unset turns the page off. Entra redirect:"
+                " https://<host>/ae-streams/auth/callback",
+                env_only=True,
+            ),
+            Field_(
+                "Schedule site members",
+                "AE_STREAMS_MEMBERS",
+                "list",
+                "Comma-separated login=oid pairs; oid is the Object ID in Entra admin center,"
+                " Users, the person. An entry without one lets nobody in.",
+                env_only=True,
+            ),
+        ),
+    ),
+    Card(
+        "shorts_related",
+        "Shorts: Related video",
+        "social",
+        "Which Shorts still need their full episode set as Related video in YouTube Studio.",
+        # 2026-12-10: after Livestreams, as on the Social tab, and private like it: only a
+        # server that names it has the job behind it.
+        private=True,
+        sources=("studio",),
+        fields=(
+            Field_(
+                "Shorts file",
+                "AE_SHORTS_RELATED_FILE",
+                "text",
+                "The file the host's hourly job writes. Unset: the /run/ae-crosspost mount.",
+                env_only=True,
+            ),
+            Field_(
+                "Ticks file",
+                "AE_SHORTS_RELATED_STORE",
+                "text",
+                "Where the linked ticks and episode corrections are kept on the server.",
+                env_only=True,
+                default="/data/ae-shorts-related.json",
+            ),
+            Field_(
+                "Backlog cutoff",
+                "AE_SHORTS_RELATED_CUTOFF",
+                "date",
+                "Episodes public before this date go to the Backlog and never reach Needs you.",
+                env_only=True,
+                default="2026-12-10",
+            ),
+        ),
+    ),
+    Card(
         "social",
         "Social",
-        "ship",
+        "social",
         "A plan for what to post on LinkedIn and YouTube, and when.",
         private=True,
         sources=("social",),
@@ -374,88 +494,6 @@ CATALOG: tuple[Card, ...] = (
         ),
     ),
     Card(
-        "credit",
-        "Databricks credit",
-        "cloud",
-        "Credit used against a trial or commit amount.",
-        sources=("databricks",),
-        secret_keys=("AE_DATABRICKS_CLIENT_ID", "AE_DATABRICKS_CLIENT_SECRET"),
-        fields=(
-            Field_(
-                "Credit amount",
-                "AE_DATABRICKS_CREDIT_USD",
-                "number",
-                "The credit in dollars. Without it, and both dates, the card shows no credit.",
-                editable=True,
-            ),
-            Field_(
-                "Credit cadence",
-                "AE_DATABRICKS_CREDIT_CADENCE",
-                "text",
-                "monthly or once. Default once.",
-                editable=True,
-                default="once",
-            ),
-            Field_(
-                "Credit start",
-                "AE_DATABRICKS_CREDIT_START",
-                "date",
-                "The first day the credit counts, as YYYY-MM-DD.",
-                editable=True,
-            ),
-            Field_(
-                "Credit end",
-                "AE_DATABRICKS_CREDIT_END",
-                "date",
-                "The last day the credit counts, as YYYY-MM-DD.",
-                editable=True,
-            ),
-            *_DATABRICKS,
-        ),
-    ),
-    Card(
-        "azure",
-        "Azure spend",
-        "cloud",
-        "Spend by subscription, with cost targets and alarms.",
-        sources=("cost",),
-        secret_keys=(
-            "AE_AZURE_COST_TENANT_ID",
-            "AE_AZURE_COST_CLIENT_ID",
-            "AE_AZURE_COST_CLIENT_SECRET",
-        ),
-        fields=(
-            Field_(
-                "Subscriptions",
-                "AE_AZURE_COST_SUBSCRIPTIONS",
-                "list",
-                "Subscriptions to read, comma separated, each as id=name (the name is optional).",
-                editable=True,
-            ),
-            Field_(
-                "Tenant",
-                "AE_AZURE_COST_TENANT_ID",
-                "text",
-                "The directory the service principal belongs to. Set in the environment only.",
-                env_only=True,
-            ),
-            Field_(
-                "Client id",
-                "AE_AZURE_COST_CLIENT_ID",
-                "secret",
-                "The id of a service principal that can read cost.",
-                env_only=True,
-            ),
-            Field_(
-                "Client secret",
-                "AE_AZURE_COST_CLIENT_SECRET",
-                "secret",
-                "The secret of that service principal. It never leaves the server.",
-                env_only=True,
-            ),
-        ),
-    ),
-    Card(
         "vault",
         "Key Vault",
         "cloud",
@@ -545,6 +583,88 @@ CATALOG: tuple[Card, ...] = (
                 "Set to 0 to stop counting what each family of chats costs.",
                 default="on",
             ),
+        ),
+    ),
+    Card(
+        "azure",
+        "Azure spend",
+        "money",
+        "Spend by subscription, with cost targets and alarms.",
+        sources=("cost",),
+        secret_keys=(
+            "AE_AZURE_COST_TENANT_ID",
+            "AE_AZURE_COST_CLIENT_ID",
+            "AE_AZURE_COST_CLIENT_SECRET",
+        ),
+        fields=(
+            Field_(
+                "Subscriptions",
+                "AE_AZURE_COST_SUBSCRIPTIONS",
+                "list",
+                "Subscriptions to read, comma separated, each as id=name (the name is optional).",
+                editable=True,
+            ),
+            Field_(
+                "Tenant",
+                "AE_AZURE_COST_TENANT_ID",
+                "text",
+                "The directory the service principal belongs to. Set in the environment only.",
+                env_only=True,
+            ),
+            Field_(
+                "Client id",
+                "AE_AZURE_COST_CLIENT_ID",
+                "secret",
+                "The id of a service principal that can read cost.",
+                env_only=True,
+            ),
+            Field_(
+                "Client secret",
+                "AE_AZURE_COST_CLIENT_SECRET",
+                "secret",
+                "The secret of that service principal. It never leaves the server.",
+                env_only=True,
+            ),
+        ),
+    ),
+    Card(
+        "credit",
+        "Databricks credit",
+        "money",
+        "Credit used against a trial or commit amount.",
+        sources=("databricks",),
+        secret_keys=("AE_DATABRICKS_CLIENT_ID", "AE_DATABRICKS_CLIENT_SECRET"),
+        fields=(
+            Field_(
+                "Credit amount",
+                "AE_DATABRICKS_CREDIT_USD",
+                "number",
+                "The credit in dollars. Without it, and both dates, the card shows no credit.",
+                editable=True,
+            ),
+            Field_(
+                "Credit cadence",
+                "AE_DATABRICKS_CREDIT_CADENCE",
+                "text",
+                "monthly or once. Default once.",
+                editable=True,
+                default="once",
+            ),
+            Field_(
+                "Credit start",
+                "AE_DATABRICKS_CREDIT_START",
+                "date",
+                "The first day the credit counts, as YYYY-MM-DD.",
+                editable=True,
+            ),
+            Field_(
+                "Credit end",
+                "AE_DATABRICKS_CREDIT_END",
+                "date",
+                "The last day the credit counts, as YYYY-MM-DD.",
+                editable=True,
+            ),
+            *_DATABRICKS,
         ),
     ),
 )
@@ -903,17 +1023,24 @@ def is_on(
     return card.default_on
 
 
+# 2026-12-19: Needs you sources owned by a private card that has no switch on the board, only the
+# PRIVATE_ENV opt-in (the Shorts review of PR 982, whose routes answer off until it is listed). A
+# server that does not list the card has the source off, the same way a switched-off card does.
+OPT_IN_SOURCES: dict[str, str] = {"shorts": "shorts_review"}
+
+
 def off_sources(environ: Mapping[str, str] | None = None) -> set[str]:
     """The Needs you sources whose every owning card is off. ``secrets`` is never in it."""
     owners: dict[str, list[str]] = {}
     for card in CATALOG:
         for source in card.sources:
             owners.setdefault(source, []).append(card.id)
+    listed = private_enabled(environ)
     return {
         source
         for source, ids in owners.items()
         if not any(is_on(card_id, environ) for card_id in ids)
-    }
+    } | {source for source, card_id in OPT_IN_SOURCES.items() if card_id not in listed}
 
 
 def all_off(*card_ids: str, environ: Mapping[str, str] | None = None) -> bool:
@@ -1071,6 +1198,14 @@ def _field_row(item: Field_, env: Mapping[str, str], typed: Mapping[str, Any]) -
     if item.typed:
         row["key_configured"] = card_secrets.key_configured()
         row["owners"] = token_owners(env)
+        if item.env == "AE_GIT_TOKEN_":
+            from ae_omni_policies import git_center, github_app
+
+            row["app"] = github_app.status(
+                [o["owner"] for o in row["owners"]],
+                api_url=git_center.Settings(env).api_url,
+                environ=None if env is os.environ else env,
+            )
     entry = typed.get(item.env) if item.editable else None
     if entry is not None:
         row["saved_by"] = entry.get("by") or None

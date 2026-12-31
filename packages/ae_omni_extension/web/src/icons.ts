@@ -15,24 +15,29 @@ import {
   CalendarClock,
   ChevronDown,
   CircleDashed,
+  CircleDot,
   CircleX,
   CircleCheck,
   CircleParking,
   CirclePause,
   CirclePlay,
+  Clipboard,
   ClipboardList,
   Clock,
   createElement,
-  ExternalLink,
   Flame,
   FolderGit2,
   Funnel,
   UserPlus,
+  Users,
   LayoutDashboard,
   MessageCircleQuestion,
   Play,
+  Plus,
   Power,
   Search,
+  Send,
+  SlidersHorizontal,
   Sparkles,
   Split,
   type IconNode,
@@ -105,8 +110,14 @@ export function clockIcon(): SVGElement {
   return decorative(Clock, "icon-clock", 16);
 }
 
-export function linksIcon(): SVGElement {
-  return decorative(ExternalLink, "icon-links", 16);
+/** The Shorts tracker's Paste result (2026-12-10, shorts/view.ts). */
+export function clipboardIcon(): SVGElement {
+  return decorative(Clipboard, "icon-clipboard", 16);
+}
+
+/** A digest or a report in Needs you (needsCards.ts, 2026-12-22). */
+export function digestIcon(): SVGElement {
+  return decorative(ClipboardList, "icon-digest", 16);
 }
 
 /** Decorative: the text next to it carries the meaning. */
@@ -199,18 +210,6 @@ const TABLER_EXTERNAL_LINK: IconNode = [
 
 export function externalLinkIcon(): SVGElement {
   return decorative(TABLER_EXTERNAL_LINK, "icon-external", 16);
-}
-
-// Tabler's `arrow-right` outline icon, @tabler/icons 3.46.0: the area tab button on a Needs you
-// area line (2026-11-17), drawn after its label.
-const TABLER_ARROW_RIGHT: IconNode = [
-  ["path", { d: "M5 12l14 0" }],
-  ["path", { d: "M13 18l6 -6" }],
-  ["path", { d: "M13 6l6 6" }],
-];
-
-export function arrowRightIcon(): SVGElement {
-  return decorative(TABLER_ARROW_RIGHT, "icon-arrow-right", 16);
 }
 
 // Tabler's `copy` outline icon, @tabler/icons 3.46.0: the Copy link button is
@@ -351,15 +350,6 @@ export function toneIcon(tone: ChipTone): SVGElement {
 // icons, @tabler/icons 3.46.0 (player-play, player-stop, refresh).
 const TABLER_PLAYER_PLAY: IconNode = [["path", { d: "M7 4v16l13 -8l-13 -8" }]];
 
-const TABLER_PLAYER_STOP: IconNode = [
-  [
-    "path",
-    {
-      d: "M5 7a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -10",
-    },
-  ],
-];
-
 const TABLER_REFRESH: IconNode = [
   ["path", { d: "M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" }],
   ["path", { d: "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" }],
@@ -367,10 +357,6 @@ const TABLER_REFRESH: IconNode = [
 
 export function startIcon(): SVGElement {
   return decorative(TABLER_PLAYER_PLAY, "icon-start", 16);
-}
-
-export function stopIcon(): SVGElement {
-  return decorative(TABLER_PLAYER_STOP, "icon-stop", 16);
 }
 
 export function refreshIcon(): SVGElement {
@@ -486,12 +472,12 @@ export function databaseIcon(): SVGElement {
   return decorative(TABLER_DATABASE, "icon-database", 14);
 }
 
-export function keyIcon(): SVGElement {
-  return decorative(TABLER_KEY, "icon-key", 14);
+export function keyIcon(size = 14): SVGElement {
+  return decorative(TABLER_KEY, "icon-key", size);
 }
 
-export function serverIcon(): SVGElement {
-  return decorative(TABLER_SERVER, "icon-server", 14);
+export function serverIcon(size = 14): SVGElement {
+  return decorative(TABLER_SERVER, "icon-server", size);
 }
 
 export function rocketIcon(): SVGElement {
@@ -500,6 +486,39 @@ export function rocketIcon(): SVGElement {
 
 export function shieldCheckIcon(): SVGElement {
   return decorative(TABLER_SHIELD_CHECK, "icon-shield", 16);
+}
+
+// The Home security band (2026-12-23, homeSecurity.ts): the internet, the firewall and the house.
+const GUARD: IconNode = [
+  ["path", { d: "M12 3 5 6v5c0 4.6 3 8.3 7 10 4-1.7 7-5.4 7-10V6z" }],
+  ["path", { d: "m9 12 2 2 4-4" }],
+];
+const GLOBE: IconNode = [
+  ["circle", { cx: "12", cy: "12", r: "9" }],
+  ["path", { d: "M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" }],
+];
+const HOUSE: IconNode = [["path", { d: "m4 11 8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z" }]];
+
+export function guardIcon(size = 16): SVGElement {
+  return decorative(GUARD, "icon-guard", size);
+}
+
+export function globeIcon(size = 30): SVGElement {
+  return decorative(GLOBE, "icon-globe", size);
+}
+
+export function houseIcon(size = 30): SVGElement {
+  return decorative(HOUSE, "icon-house", size);
+}
+
+const TABLER_SHIELD_ALERT: IconNode = [
+  ["path", { d: "M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3" }],
+  ["path", { d: "M12 8v4M12 16h.01" }],
+];
+
+/** A security alert (a Dependabot row's square, 2026-12-22). */
+export function shieldAlertIcon(): SVGElement {
+  return decorative(TABLER_SHIELD_ALERT, "icon-shield-alert", 18);
 }
 
 const TABLER_CLOUD: IconNode = [
@@ -556,8 +575,31 @@ export function lockIcon(size = 14): SVGElement {
   return decorative(TABLER_LOCK, "icon-lock", size);
 }
 
-export function pencilIcon(): SVGElement {
-  return decorative(TABLER_PENCIL, "icon-pencil", 14);
+// The Shorts tracker (2026-12-17): a full video's wide frame and a Short's tall one, so the two read apart.
+const WIDE_VIDEO: IconNode = [
+  ["rect", { x: "2", y: "5", width: "20", height: "14", rx: "3" }],
+  ["path", { d: "M10 9.2v5.6l5 -2.8z", fill: "currentColor" }],
+];
+const TALL_VIDEO: IconNode = [
+  ["rect", { x: "6.5", y: "2", width: "11", height: "20", rx: "3" }],
+  ["path", { d: "M10.5 9.4v5.2l4.2 -2.6z", fill: "currentColor" }],
+];
+
+export function wideVideoIcon(size = 15): SVGElement {
+  return decorative(WIDE_VIDEO, "icon-video-wide", size);
+}
+
+export function tallVideoIcon(size = 15): SVGElement {
+  return decorative(TALL_VIDEO, "icon-video-tall", size);
+}
+
+/** The box writes it: a four-pointed star. */
+export function sparkIcon(size = 16): SVGElement {
+  return decorative([["path", { d: "M12 3l2 6l6 2l-6 2l-2 6l-2 -6l-6 -2l6 -2z" }]], "icon-spark", size);
+}
+
+export function pencilIcon(size = 14): SVGElement {
+  return decorative(TABLER_PENCIL, "icon-pencil", size);
 }
 
 // The Decision model card (2026-11-07, decision.ts): Tabler scale for its badge and tile.
@@ -648,8 +690,8 @@ export function alertTriangleIcon(): SVGElement {
   return decorative(TABLER_ALERT_TRIANGLE, "icon-alert", 15);
 }
 
-export function circleCheckIcon(): SVGElement {
-  return decorative(TABLER_CIRCLE_CHECK, "icon-circle-check", 15);
+export function circleCheckIcon(size = 15): SVGElement {
+  return decorative(TABLER_CIRCLE_CHECK, "icon-circle-check", size);
 }
 
 export function queuedClockIcon(): SVGElement {
@@ -708,6 +750,16 @@ const TABLER_LIST_CHECK: IconNode = [
 
 export function listCheckIcon(size = 16): SVGElement {
   return decorative(TABLER_LIST_CHECK, "icon-list-check", size);
+}
+
+/** Normal rules instead of the model, in the Decision model band (2026-12-23). */
+export function pauseCircleIcon(size = 16): SVGElement {
+  return decorative(CirclePause, "icon-pause-circle", size);
+}
+
+/** The Preset advisor's box in the Decision model band (2026-12-23). */
+export function slidersIcon(size = 16): SVGElement {
+  return decorative(SlidersHorizontal, "icon-sliders", size);
 }
 
 export function messageIcon(size = 16): SVGElement {
@@ -816,6 +868,13 @@ export function youtubeIcon(size = 15): SVGElement {
   return decorative(TABLER_BRAND_YOUTUBE, "icon-youtube", size);
 }
 
+// The Activity tab's badge (2026-12-23, activityLine.ts): Tabler `activity`.
+const TABLER_ACTIVITY: IconNode = [["path", { d: "M3 12h4l3 8l4 -16l3 8h4" }]];
+
+export function pulseIcon(size = 16): SVGElement {
+  return decorative(TABLER_ACTIVITY, "icon-pulse", size);
+}
+
 export function flameIcon(size = 14): SVGElement {
   return decorative(TABLER_FLAME, "icon-flame", size);
 }
@@ -854,6 +913,19 @@ export function settingsIcon(size = 16): SVGElement {
 
 export function chevronLeftIcon(size = 16): SVGElement {
   return decorative(TABLER_CHEVRON_LEFT, "icon-chevron-left", size);
+}
+
+/** The idea box: grow it, fold it (2026-12-22, social/ideaBox.ts). */
+export function chevronDownIcon(size = 16): SVGElement {
+  return decorative(TABLER_CHEVRON_DOWN, "icon-chevron-down", size);
+}
+
+export function chevronUpIcon(size = 16): SVGElement {
+  return decorative([["path", { d: "M6 15l6 -6l6 6" }]], "icon-chevron-up", size);
+}
+
+export function minusIcon(size = 16): SVGElement {
+  return decorative([["path", { d: "M5 12h14" }]], "icon-minus", size);
 }
 
 export function chevronRightIcon(size = 16): SVGElement {
@@ -932,4 +1004,61 @@ export function photoIcon(): SVGElement {
 
 export function skipIcon(): SVGElement {
   return decorative(TABLER_SKIP, "icon-skip", 16);
+}
+
+/** Delete on an open post (2026-12-22): Tabler `trash`. */
+export function trashIcon(size = 16): SVGElement {
+  return decorative([["path", { d: "M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12M9 7v-3h6v3" }]], "icon-trash", size);
+}
+
+/** The Social view's New post button (2026-12-04). */
+export function plusIcon(size = 16): SVGElement {
+  return decorative(Plus, "icon-plus", size);
+}
+
+/** The DBX Tracker button (2026-12-05). */
+export function sendIcon(): SVGElement {
+  return decorative(Send, "icon-send", 16);
+}
+
+/** The collaborators icon on the "Before you post" strip (2026-11-29). */
+export function usersIcon(): SVGElement {
+  return decorative(Users, "icon-users", 16);
+}
+
+/** A GitHub issues heading in the Overview's grouped Urgent now (2026-12-10). */
+export function issueIcon(size = 15): SVGElement {
+  return decorative(CircleDot, "icon-issue", size);
+}
+
+// Take it on (2026-12-11): an inbox, for filing a community request in the Parking Lot.
+const LUCIDE_INBOX: IconNode = [
+  ["polyline", { points: "22 12 16 12 14 15 10 15 8 12 2 12" }],
+  ["path", { d: "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" }],
+];
+
+/** The Take it on button on a community row (2026-12-11). */
+export function inboxIcon(size = 16): SVGElement {
+  return decorative(LUCIDE_INBOX, "icon-inbox", size);
+}
+
+/** The Dismissed bar's icon under Needs you (2026-12-15). */
+export function archiveIcon(size = 16): SVGElement {
+  return decorative(Archive, "icon-archive", size);
+}
+
+// The Social tab's place and calendar icons (2026-12-21), drawn as the approved picture has them.
+const SOCIAL_ICONS = {
+  posts: "M4 6h16v14h-16zM16 3v5M8 3v5M4 11h16",
+  streams: "M15 10l5 -3v10l-5 -3zM3 6h12v12h-12z",
+  shorts: "M7 3h10v18h-10zM11 10l3 2l-3 2z",
+  comments: "M4 5h16v11h-9l-5 4v-4h-2z",
+  stats: "M4 20h16M6 16v-5M12 16v-11M18 16v-8",
+  linkedin: "M4 4h16v16h-16zM8 11v5M8 8v.01M12 16v-5M16 16v-3a2 2 0 0 0 -4 0",
+  youtube: "M3 6h18v12h-18zM10 9l5 3l-5 3z",
+  draft: "M12 3l1.8 5.2l5.2 1.8l-5.2 1.8l-1.8 5.2l-1.8 -5.2l-5.2 -1.8l5.2 -1.8zM19 16v4M17 18h4",
+} as const;
+
+export function socialIcon(name: keyof typeof SOCIAL_ICONS, size = 19): SVGElement {
+  return decorative([["path", { d: SOCIAL_ICONS[name] }]], `icon-social-${name}`, size);
 }

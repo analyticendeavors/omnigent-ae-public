@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:28:08 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the default login
+ connectors read
+
+The two reads now share one time limit, so a slow second read can no longer push the answer past the server's wait. An answer read with the host's own value is kept for 30 seconds, so signing in to the default login shows up on the next look. Tests cover both.
+---
+ omnigent/host/ae_claude_connectors.py   | 22 ++++++---
+ tests/host/test_ae_claude_connectors.py | 62 +++++++++++++++++++++++++
+ 2 files changed, 77 insertions(+), 7 deletions(-)
+
+diff --git a/omnigent/host/ae_claude_connectors.py b/omnigent/host/ae_claude_connectors.py
+index 5510788951c59189127aa4abdf14396cd4922dcc..139125962323634d0cd0179971514b5f1412d957 100644
+--- a/omnigent/host/ae_claude_connectors.py
++++ b/omnigent/host/ae_claude_connectors.py
+@@ -131,7 +131,9 @@ def _signed_out(account: object) -> bool:
+     return account.get("tokenSource") == "none" and account.get("apiKeySource") in (None, "none")
+ 
+ 
+-async def _ask_claude(binary: str, env: dict[str, str]) -> tuple[bool, list[Any]]:
++async def _ask_claude(
++    binary: str, env: dict[str, str], *, timeout: float | None = None
++) -> tuple[bool, list[Any]]:
+     """Return ``(signed_in, server rows)`` from one throwaway ``claude``."""
+     process = await asyncio.create_subprocess_exec(
+         binary,
+@@ -182,7 +184,7 @@ async def _ask_claude(binary: str, env: dict[str, str]) -> tuple[bool, list[Any]
+         # The deadline also covers a server that never leaves "pending": what
+         # was last listed is reported, with that server as failed.
+         try:
+-            async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
++            async with asyncio.timeout(PROBE_TIMEOUT_SECONDS if timeout is None else timeout):
+                 account = (await request("initialize")).get("account")
+                 if _signed_out(account):
+                     return False, []
+@@ -264,12 +266,15 @@ class HostClaudeConnectors:
+         self._flight: tuple[str, asyncio.Task[ClaudeConnectorsResult]] | None = None
+         self._cache: dict[str, tuple[float, ClaudeConnectorsResult]] = {}
+ 
+-    def _cached(self, name: str, max_age: float) -> ClaudeConnectorsResult | None:
++    def _cached(
++        self, name: str, max_age: float, *, fallback: bool = False
++    ) -> ClaudeConnectorsResult | None:
+         entry = self._cache.get(name)
+         if entry is None:
+             return None
+-        if entry[1]["state"] != "ok":
+-            # Bad news is soon out of date: someone is probably fixing it.
++        if entry[1]["state"] != "ok" or (fallback and entry[1]["account"]["kind"] == "token"):
++            # Bad news, or an answer read with the host's own value, is soon out
++            # of date: someone is probably signing in to the default login.
+             max_age = min(max_age, REFRESH_FLOOR_SECONDS)
+         if time.monotonic() - entry[0] >= max_age:
+             return None
+@@ -281,7 +286,7 @@ class HostClaudeConnectors:
+         name = snapshot.name
+         max_age = REFRESH_FLOOR_SECONDS if refresh else PROBE_CACHE_SECONDS
+         while True:
+-            if cached := self._cached(name, max_age):
++            if cached := self._cached(name, max_age, fallback=snapshot.fallback):
+                 return cached
+             if self._flight is None or self._flight[1].done():
+                 reading = asyncio.create_task(self._read_and_cache(snapshot))
+@@ -310,9 +315,12 @@ class HostClaudeConnectors:
+                 raise FileNotFoundError("claude is not installed")
+             # No account chosen: read as a chat does, with the default login first.
+             ambient = not snapshot.fallback
++            started = time.monotonic()
+             signed_in, servers = await _ask_claude(binary, _child_env(env, ambient_token=ambient))
+             if not signed_in and snapshot.fallback:
+-                signed_in, servers = await _ask_claude(binary, _child_env(env))
++                # Both reads share one limit, so the caller's wait is not passed.
++                left = max(PROBE_TIMEOUT_SECONDS - (time.monotonic() - started), 1.0)
++                signed_in, servers = await _ask_claude(binary, _child_env(env), timeout=left)
+                 if signed_in:
+                     account = {**account, "kind": "token"}
+             if not signed_in:
+diff --git a/tests/host/test_ae_claude_connectors.py b/tests/host/test_ae_claude_connectors.py
+index 3592f7ec24000f3243279deefab2a0e5f8069374..f9bb84e29800fb0bb48e3ac5b4685306c5ffc6e8 100644
+--- a/tests/host/test_ae_claude_connectors.py
++++ b/tests/host/test_ae_claude_connectors.py
+@@ -218,6 +218,68 @@ async def test_signed_out(fake: _Fake, account: object) -> None:
+     fake.set(account=account)
+     result = await HostClaudeConnectors().probe()
+     assert (result["state"], result["connectors"]) == ("not_signed_in", [])
++    assert len(fake.runs()) == 1
++
++
++async def test_a_failed_first_read_is_not_followed_by_a_second(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", _TOKEN)
++    monkeypatch.setattr(probe_module, "PROBE_TIMEOUT_SECONDS", 1.0)
++    fake.fallback = True
++    fake.set(hang=True)
++    with pytest.raises(TimeoutError):
++        await HostClaudeConnectors().probe()
++    assert len(fake.runs()) == 1
++
++
++async def test_the_second_read_gets_only_the_time_left(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    fake.fallback = True
++    timeouts: list[float] = []
++
++    async def ask(binary: str, env: dict[str, str], *, timeout: float = 25.0) -> tuple[bool, list]:
++        timeouts.append(timeout)
++        await asyncio.sleep(0.2)
++        return False, []
++
++    monkeypatch.setattr(probe_module, "_ask_claude", ask)
++    await HostClaudeConnectors().probe()
++    assert len(timeouts) == 2
++    assert 1.0 <= timeouts[1] < timeouts[0]
++
++
++async def test_a_fallback_answer_goes_stale_sooner(
++    fake: _Fake, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    now = [1000.0]
++    monkeypatch.setattr(probe_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", _TOKEN)
++    fake.fallback = True
++    asked: list[bool] = []
++    signed_in_without_token = [False]
++
++    async def ask(binary: str, env: dict[str, str], *, timeout: float = 25.0) -> tuple[bool, list]:
++        has_token = "CLAUDE_CODE_OAUTH_TOKEN" in env
++        asked.append(has_token)
++        return has_token or signed_in_without_token[0], _SERVERS
++
++    monkeypatch.setattr(probe_module, "_ask_claude", ask)
++    host = HostClaudeConnectors()
++    await host.probe()
++    assert asked == [False, True]
++    now[0] += 29
++    await host.probe()
++    assert len(asked) == 2
++    now[0] += 2
++    signed_in_without_token[0] = True
++    result = await host.probe()
++    assert len(asked) == 3 and result["account"]["kind"] == "cli_login"
++    # A default-login answer is still served from the cache.
++    now[0] += 60
++    await host.probe()
++    assert len(asked) == 3
+ 
+ 
+ async def test_unavailable_account_starts_nothing(

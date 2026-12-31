@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:00:28 -0800
+Subject: [PATCH] [ae-patch] Give the queued line its own row at the top of the
+ tray so the track keeps its width, open Show in place, and keep the line in
+ the bar only for a chat with no track (round 4 W4 layout)
+
+---
+ web/src/components/AeActionDock.test.tsx      | 74 +++++++++++++++----
+ web/src/components/AeActionDock.tsx           |  5 +-
+ .../components/aeProgress/AeQueuedAnswers.tsx | 70 ++++++++++++------
+ 3 files changed, 110 insertions(+), 39 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 0ded6b666de2465b42e48d153250d759c8a58342..a703826c91a93e165e32d8b0226841e4762cd3c7 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2097,18 +2097,67 @@ describe("the dock with this chat's open questions", () => {
+     ).toHaveTextContent("1 paused");
+   });
+ 
++  describe("W4: the queued line has its own row (vote 2B)", () => {
++    const QUEUED = {
++      ...ask({ id: "card_done" }),
++      queue_id: "q1",
++      queued_line: "$20 a month",
++      queued_at: 1,
++      queued_act: "answer",
++    } as AeWaitingItem;
++    function withQueued(view: { qc: QueryClient }) {
++      act(() => {
++        view.qc.setQueryData(AE_WAITING_QUERY_KEY, (list: object | undefined) => ({
++          ...list,
++          queued: [QUEUED],
++        }));
++      });
++    }
++
++    it("sits at the top of the tray, never in the bar beside the track", async () => {
++      const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [OWNERS], [], { s1: 1 });
++      withQueued(view);
++      const track = await screen.findByTestId("ae-progress-track");
++      expect(screen.queryByTestId("ae-queued-answers")).toBeNull();
++      pressQuietly(track);
++      const tray = screen.getByTestId("ae-dock-tray");
++      const line = within(tray).getByTestId("ae-queued-answers");
++      expect(tray.firstElementChild).toBe(line);
++      expect(within(line).getByTestId("ae-queued-line").textContent).toBe(
++        "1 answered · sends when the chat is free",
++      );
++      // Show opens the list in place, inside the tray, not as a popover past its edge.
++      fireEvent.click(within(line).getByTestId("ae-queued-show"));
++      expect(within(line).getByTestId("ae-queued-list").className).not.toMatch(/\babsolute\b/);
++    });
++
++    it("sits in the bar when the chat has no track to open a tray", async () => {
++      const view = renderWithQuestions(null, [], [], {});
++      withQueued(view);
++      const line = await screen.findByTestId("ae-queued-answers");
++      expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++      expect(line.textContent).toContain("1 answered");
++    });
++  });
++
+   describe("W9: the tray closes after the owner's last card", () => {
+-    // The answer posts, the cache moves and the list rereads: room for a loaded full run.
+-    const WAIT = { timeout: 5_000 };
+     // With a progress record the track and its tray stay after the cards go: the case that broke.
+-    /** Answer posts succeed; the list read hands back whatever `left` holds then. */
+-    function answerable(view: { qc: QueryClient }, left: () => AeWaitingItem[]) {
++    /** Answer posts succeed; list reads give `before` until one does, then `after`. */
++    function answerable(
++      view: { qc: QueryClient },
++      before: AeWaitingItem[],
++      after: AeWaitingItem[],
++    ) {
++      let answered = false;
+       const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
+       vi.mocked(authenticatedFetch).mockImplementation((input, init) => {
+         const path = String(input);
+-        if (/\/v1\/ae\/cards\/[^/]+\/answer$/.test(path)) return json({ ok: true, queue_id: "q1" });
++        if (/\/v1\/ae\/cards\/[^/]+\/answer$/.test(path)) {
++          answered = true;
++          return json({ ok: true, queue_id: "q1" });
++        }
+         if (path.startsWith("/v1/ae/cards/waiting")) {
+-          const items = left();
++          const items = answered ? after : before;
+           return json({
+             items,
+             queued: [],
+@@ -2125,11 +2174,11 @@ describe("the dock with this chat's open questions", () => {
+ 
+     it("closes when the last of one card is answered", async () => {
+       const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [ask()], [], { s1: 1 });
+-      answerable(view, () => []);
++      answerable(view, [ask()], []);
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+       const tray = within(screen.getByTestId("ae-dock-tray"));
+       fireEvent.click(tray.getByRole("button", { name: /Keep \$5/ }));
+-      await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull(), WAIT);
++      await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
+     });
+ 
+     it("stays open on the next card when one of three is answered", async () => {
+@@ -2139,13 +2188,12 @@ describe("the dock with this chat's open questions", () => {
+         ask({ id: "card_third", text: "Which picture source first?", choices: ["Pexels", "Unsplash"] }),
+       ];
+       const view = renderWithQuestions(AE_PROGRESS_SAMPLE, three, [], { s1: 3 });
+-      answerable(view, () => three.slice(1));
++      answerable(view, three, three.slice(1));
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+       const tray = within(screen.getByTestId("ae-dock-tray"));
+       fireEvent.click(tray.getByRole("button", { name: /Keep \$5/ }));
+-      await vi.waitFor(
+-        () => expect(screen.queryByText(/What monthly picture budget/)).toBeNull(),
+-        WAIT,
++      await vi.waitFor(() =>
++        expect(screen.queryByText(/What monthly picture budget/)).toBeNull(),
+       );
+       expect(screen.getByTestId("ae-dock-tray")).toBeTruthy();
+       expect(screen.getByText(/Which picture source first/)).toBeTruthy();
+@@ -2165,7 +2213,7 @@ describe("the dock with this chat's open questions", () => {
+           degraded: [],
+         });
+       });
+-      await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull(), WAIT);
++      await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
+     });
+ 
+     it("leaves a timeline opened with no cards open when the list is read again", async () => {
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 4320061219d0b8d6b4f17f9eb9800f15f75a3cc4..e768029f165190904a5c00b125524822922ddbb8 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -1063,7 +1063,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+       ? `${listOpen}|${summary.lead.key}|${summary.badges.map((b) => b.label).join("|")}`
+       : "",
+   );
+-  if (!summary && !sheet) return null;
++  if (!summary && !sheet && ownQueued.length === 0) return null;
+   const toggle = (
+     next: "timeline" | "list" | null,
+     opener: HTMLElement | null = null,
+@@ -1144,7 +1144,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+         />
+       )}
+-      <AeQueuedAnswers queued={ownQueued} />
++      {!pane && <AeQueuedAnswers queued={ownQueued} inBar />}
+       {!pane && othersWaiting > 0 && (
+         <AeYourMovePill
+           ref={trackRef}
+@@ -1255,6 +1255,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           data-testid="ae-dock-tray"
+           data-ae-tray={timelineOpen ? "timeline" : "dock"}
+         >
++          {pane && <AeQueuedAnswers queued={ownQueued} />}
+           <div
+             ref={scrollerRef}
+             className={
+diff --git a/web/src/components/aeProgress/AeQueuedAnswers.tsx b/web/src/components/aeProgress/AeQueuedAnswers.tsx
+index d39e815590d1de1751edfa9d702b647567a54697..3dba235670cde80fe5092af0af3547da628a174e 100644
+--- a/web/src/components/aeProgress/AeQueuedAnswers.tsx
++++ b/web/src/components/aeProgress/AeQueuedAnswers.tsx
+@@ -24,36 +24,58 @@ function undo(ids: readonly string[]) {
+   );
+ }
+ 
+-export function AeQueuedAnswers({ queued }: { queued: readonly AeWaitingItem[] }) {
++export function AeQueuedAnswers({
++  queued,
++  inBar = false,
++}: {
++  queued: readonly AeWaitingItem[];
++  /** A chat with no track has no tray: the line sits in the bar and its list opens above it. */
++  inBar?: boolean;
++}) {
+   const [shown, setShown] = useState(false);
+   if (queued.length === 0) return null;
+   const ids = queued.flatMap((one) => (one.queue_id ? [one.queue_id] : []));
+   return (
+-    <div className="relative flex min-w-0 items-center gap-2" data-testid="ae-queued-answers">
+-      <span className="min-w-0 truncate text-muted-foreground" data-testid="ae-queued-line">
+-        {aeQueuedLine(queued.length)}
+-      </span>
+-      <button
+-        type="button"
+-        className={LINK}
+-        aria-expanded={shown}
+-        onClick={() => setShown((was) => !was)}
+-        data-testid="ae-queued-show"
+-      >
+-        {shown ? "Hide" : "Show"}
+-      </button>
+-      <button
+-        type="button"
+-        className={LINK}
+-        disabled={ids.length === 0}
+-        onClick={() => undo(ids)}
+-        data-testid="ae-queued-undo-all"
+-      >
+-        Undo
+-      </button>
++    // Its own full-width row at the top of the tray (vote 2B); Show opens the list in place below.
++    <div
++      className={
++        inBar ? "relative min-w-0 shrink" : "mt-1 mb-1.5 rounded-lg bg-muted/70 px-2.5 py-1.5"
++      }
++      data-testid="ae-queued-answers"
++    >
++      <div className="flex min-w-0 items-center gap-3">
++        <span
++          className="min-w-0 flex-1 truncate text-muted-foreground"
++          data-testid="ae-queued-line"
++        >
++          {aeQueuedLine(queued.length)}
++        </span>
++        <button
++          type="button"
++          className={LINK}
++          aria-expanded={shown}
++          onClick={() => setShown((was) => !was)}
++          data-testid="ae-queued-show"
++        >
++          {shown ? "Hide" : "Show"}
++        </button>
++        <button
++          type="button"
++          className={LINK}
++          disabled={ids.length === 0}
++          onClick={() => undo(ids)}
++          data-testid="ae-queued-undo-all"
++        >
++          Undo
++        </button>
++      </div>
+       {shown && (
+         <ul
+-          className="absolute right-0 bottom-full z-20 mb-1 w-[min(360px,90vw)] rounded-xl border border-amber-500/40 bg-popover p-2 shadow-lg"
++          className={
++            inBar
++              ? "absolute bottom-full left-0 z-20 mb-1 w-[min(360px,calc(100vw-2rem))] rounded-xl border border-amber-500/40 bg-popover p-2 shadow-lg"
++              : "mt-1 border-t border-border/60 pt-1"
++          }
+           data-testid="ae-queued-list"
+         >
+           <li className="px-1 pb-1 text-[11.5px] text-muted-foreground">

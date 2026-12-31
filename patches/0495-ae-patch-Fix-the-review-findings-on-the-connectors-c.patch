@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:35:25 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the connectors card
+
+An account change now reads the list again, and drops a first read that began on the old account. An answer that is not ok goes stale after 30 seconds, and coming back to the window reads bad news afresh. A refresh that finds all connected folds the card, a retry says it is checking, rows with one name no longer share a key, the last column has a hidden heading and the show and hide controls are underlined.
+---
+ web/src/hooks/useAeClaudeConnectors.test.tsx  | 116 ++++++++++++++++++
+ web/src/hooks/useAeClaudeConnectors.ts        |  40 +++++-
+ web/src/hooks/useHosts.ts                     |   3 +
+ .../settings/AeClaudeConnectorsCard.test.tsx  |  66 +++++++++-
+ .../pages/settings/AeClaudeConnectorsCard.tsx |  21 +++-
+ 5 files changed, 232 insertions(+), 14 deletions(-)
+
+diff --git a/web/src/hooks/useAeClaudeConnectors.test.tsx b/web/src/hooks/useAeClaudeConnectors.test.tsx
+index ba1f2a657bc69cf22234f84c74ef1992eec7172b..c25b38f77a43fd48260bc663d07470026d2c3e1b 100644
+--- a/web/src/hooks/useAeClaudeConnectors.test.tsx
++++ b/web/src/hooks/useAeClaudeConnectors.test.tsx
+@@ -4,10 +4,12 @@ import type { ReactNode } from "react";
+ import { afterEach, expect, it, vi } from "vitest";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { useAeClaudeConnectors } from "./useAeClaudeConnectors";
++import { useInvalidateDetectedCredentials, useStoreCredential } from "./useHosts";
+ 
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ afterEach(() => {
+   cleanup();
++  vi.useRealTimers();
+   vi.clearAllMocks();
+ });
+ 
+@@ -54,3 +56,117 @@ it("reports the status of a failed read and does not retry", async () => {
+   expect(result.current.error).toMatchObject({ status: 504 });
+   expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+ });
++
++function mountWithAccounts() {
++  const client = new QueryClient();
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={client}>{children}</QueryClientProvider>
++  );
++  return renderHook(
++    () => ({
++      list: useAeClaudeConnectors("one", { enabled: true }),
++      store: useStoreCredential("one"),
++      otherHost: useStoreCredential("two"),
++      poolChanged: useInvalidateDetectedCredentials(),
++    }),
++    { wrapper },
++  );
++}
++
++const reads = () => urls().filter((url) => String(url).includes("claude-connectors")).length;
++const pick = {
++  harness: "claude-native",
++  kind: "claude-oauth-select",
++  account_name: "example",
++} as const;
++
++it("reads again after an account change on this host or in the shared pool", async () => {
++  vi.mocked(authenticatedFetch).mockImplementation(async () =>
++    Response.json({ state: "ok", connectors: [], configured_harnesses: {} }),
++  );
++  const { result } = mountWithAccounts();
++  await waitFor(() => expect(result.current.list.data).toBeDefined());
++  await act(async () => void (await result.current.otherHost.mutateAsync(pick)));
++  expect(reads()).toBe(1);
++  await act(async () => void (await result.current.store.mutateAsync(pick)));
++  await waitFor(() => expect(reads()).toBe(2));
++  await waitFor(() => expect(result.current.list.isFetching).toBe(false));
++  act(() => result.current.poolChanged());
++  await waitFor(() => expect(reads()).toBe(3));
++});
++
++it("drops a first read still under way when the account changes", async () => {
++  vi.mocked(authenticatedFetch).mockReturnValueOnce(new Promise(() => {}));
++  vi.mocked(authenticatedFetch).mockImplementation(async () =>
++    Response.json({ state: "ok", connectors: [], configured_harnesses: {} }),
++  );
++  const { result } = mountWithAccounts();
++  await act(async () => void (await result.current.store.mutateAsync(pick)));
++  await waitFor(() => expect(result.current.list.data).toBeDefined());
++  expect(reads()).toBe(2);
++});
++
++const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
++const focus = () => act(() => void window.dispatchEvent(new Event("focus")));
++const body = (state: string, ...statuses: string[]) => ({
++  state,
++  connectors: statuses.map((status) => ({ name: "example", source: "this_machine", status })),
++});
++
++it.each([
++  ["not_signed_in", 2],
++  ["account_unavailable", 2],
++  ["ok", 1],
++])("keeps a %s answer only as long as it deserves", async (state, expected) => {
++  vi.useFakeTimers();
++  vi.mocked(authenticatedFetch).mockImplementation(async () => Response.json(body(state)));
++  const { result, rerender } = mount(true);
++  await tick(10);
++  expect(result.current.data?.state).toBe(state);
++  const remount = async () => {
++    rerender({ on: false });
++    rerender({ on: true });
++    await tick(10);
++  };
++  await tick(29_000);
++  await remount();
++  expect(urls()).toHaveLength(1);
++  await tick(2_000);
++  await remount();
++  expect(urls()).toHaveLength(expected);
++});
++
++it.each([
++  ["a row needing sign-in", body("ok", "connected", "needs_sign_in")],
++  ["a failed row", body("ok", "failed")],
++  ["a state that is not ok", body("not_signed_in")],
++])("reads afresh on focus, once, for %s older than 30 s", async (_what, answer) => {
++  vi.useFakeTimers();
++  vi.mocked(authenticatedFetch).mockImplementation(async () => Response.json(answer));
++  mount(true);
++  await tick(10);
++  await tick(29_000);
++  focus();
++  await tick(10);
++  expect(urls()).toHaveLength(1);
++  await tick(2_000);
++  focus();
++  await tick(10);
++  // The new answer is fresh, so coming back again asks nothing.
++  focus();
++  await tick(10);
++  expect(urls().slice(1)).toEqual(["/v1/hosts/host%20id/claude-connectors?refresh=true"]);
++});
++
++it("leaves an all-connected answer alone on focus", async () => {
++  vi.useFakeTimers();
++  vi.mocked(authenticatedFetch).mockImplementation(async () =>
++    Response.json(body("ok", "connected")),
++  );
++  mount(true);
++  await tick(10);
++  await tick(10 * 60_000);
++  focus();
++  await tick(10);
++  expect(urls()).toHaveLength(1);
++});
+diff --git a/web/src/hooks/useAeClaudeConnectors.ts b/web/src/hooks/useAeClaudeConnectors.ts
+index 325dfba72c46b67a95465666f5a6c3695d77c7aa..eb3fc18265da5084a1724cc2d0d03322d77390e5 100644
+--- a/web/src/hooks/useAeClaudeConnectors.ts
++++ b/web/src/hooks/useAeClaudeConnectors.ts
+@@ -1,5 +1,5 @@
+-import { useRef } from "react";
+-import { useQuery } from "@tanstack/react-query";
++import { useEffect, useRef } from "react";
++import { useQuery, type QueryClient } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+ import { ApiError } from "@/lib/sessionsApi";
+ 
+@@ -18,12 +18,29 @@ export interface AeClaudeConnectors {
+   truncated: boolean;
+ }
+ 
++const FRESH_MS = 5 * 60_000;
++/** Bad news is soon out of date: someone is probably fixing it. */
++const BAD_NEWS_MS = 30_000;
++
++/** One host's query, or without an id every host's. */
++export const aeClaudeConnectorsKey = (hostId?: string) =>
++  hostId === undefined ? ["ae-claude-connectors"] : ["ae-claude-connectors", hostId];
++
++/** After an account change: the list belongs to the host's active account. */
++export function aeInvalidateClaudeConnectors(queryClient: QueryClient, hostId?: string) {
++  const queryKey = aeClaudeConnectorsKey(hostId);
++  // A first read still under way began on the old account, so it is dropped, not joined.
++  void queryClient
++    .cancelQueries({ queryKey })
++    .then(() => queryClient.invalidateQueries({ queryKey }));
++}
++
+ /** The connectors Claude chats on one host can reach. A read starts Claude there. */
+ export function useAeClaudeConnectors(hostId: string, { enabled }: { enabled: boolean }) {
+   // Set by refresh() and spent by the next read: only that one skips the host's cache.
+   const force = useRef(false);
+   const query = useQuery({
+-    queryKey: ["ae-claude-connectors", hostId],
++    queryKey: aeClaudeConnectorsKey(hostId),
+     queryFn: async ({ signal }): Promise<AeClaudeConnectors> => {
+       const suffix = force.current ? "?refresh=true" : "";
+       force.current = false;
+@@ -36,7 +53,7 @@ export function useAeClaudeConnectors(hostId: string, { enabled }: { enabled: bo
+       return (await response.json()) as AeClaudeConnectors;
+     },
+     enabled,
+-    staleTime: 5 * 60_000,
++    staleTime: ({ state }) => (state.data && state.data.state !== "ok" ? BAD_NEWS_MS : FRESH_MS),
+     retry: false,
+     refetchOnWindowFocus: false,
+   });
+@@ -45,5 +62,20 @@ export function useAeClaudeConnectors(hostId: string, { enabled }: { enabled: bo
+     force.current = true;
+     void query.refetch();
+   };
++  // Someone coming back may have just signed in, so bad news is read again.
++  const onFocus = useRef(() => {});
++  onFocus.current = () => {
++    const { data, dataUpdatedAt, error } = query;
++    // An old server has nothing newer to say.
++    if (!data || (error instanceof ApiError && error.status === 501)) return;
++    const attention =
++      data.state !== "ok" || data.connectors.some((row) => row.status !== "connected");
++    if (attention && Date.now() - dataUpdatedAt > BAD_NEWS_MS) refresh();
++  };
++  useEffect(() => {
++    const listener = () => onFocus.current();
++    window.addEventListener("focus", listener);
++    return () => window.removeEventListener("focus", listener);
++  }, []);
+   return { ...query, refresh };
+ }
+diff --git a/web/src/hooks/useHosts.ts b/web/src/hooks/useHosts.ts
+index 9587db50f424470821d22dd5d74ff549c35aa528..7094824ca5de109abf5fcee85791c827c59761c3 100644
+--- a/web/src/hooks/useHosts.ts
++++ b/web/src/hooks/useHosts.ts
+@@ -6,6 +6,7 @@ import {
+   type QueryClient,
+ } from "@tanstack/react-query";
+ import { useEffect, useLayoutEffect, useRef } from "react";
++import { aeInvalidateClaudeConnectors } from "@/hooks/useAeClaudeConnectors";
+ import { authenticatedFetch } from "@/lib/identity";
+ import {
+   aeFetchSharedClaudeAccounts,
+@@ -352,6 +353,7 @@ export function useStoreCredential(hostId: string) {
+       );
+       // A written/adopted credential changes what's adoptable — refetch it.
+       void queryClient.invalidateQueries({ queryKey: ["detected-credentials", hostId] });
++      aeInvalidateClaudeConnectors(queryClient, hostId);
+     },
+   });
+ }
+@@ -365,6 +367,7 @@ export function useInvalidateDetectedCredentials(): () => void {
+   const queryClient = useQueryClient();
+   return () => {
+     void queryClient.invalidateQueries({ queryKey: ["detected-credentials"] });
++    aeInvalidateClaudeConnectors(queryClient);
+   };
+ }
+ 
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+index 7dff250b77583c12e4782598c117c43ce96ffd47..16c02075c3741df6109021e957d1931e6072580c 100644
+--- a/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.test.tsx
+@@ -39,9 +39,9 @@ const reply = (over: Partial<AeClaudeConnectors> = {}) =>
+ const fail = (status: number) =>
+   vi.mocked(authenticatedFetch).mockImplementation(async () => new Response(null, { status }));
+ 
+-function mount(host: Host = HOST) {
++function mount(host: Host = HOST, client = new QueryClient()) {
+   return render(
+-    <QueryClientProvider client={new QueryClient()}>
++    <QueryClientProvider client={client}>
+       <AeClaudeConnectorsCard host={host} />
+     </QueryClientProvider>,
+   );
+@@ -92,8 +92,11 @@ describe("connectors card", () => {
+ 
+   it.each([403, 404])("hides the card on a %i", async (status) => {
+     fail(status);
+-    const { container } = mount();
+-    await waitFor(() => expect(container.textContent).toBe(""));
++    const client = new QueryClient();
++    const { container } = mount(HOST, client);
++    // The card is on screen while loading, so wait for the read to settle first.
++    await waitFor(() => expect(client.getQueryCache().getAll()[0]?.state.status).toBe("error"));
++    expect(container.textContent).toBe("");
+   });
+ 
+   it.each([
+@@ -148,6 +151,7 @@ describe("connectors card", () => {
+       "Connector",
+       "Comes from",
+       "Status",
++      "Action",
+     ]);
+   });
+ 
+@@ -209,6 +213,60 @@ describe("connectors card", () => {
+     expect(screen.queryByRole("table")).toBeNull();
+   });
+ 
++  it("marks the refresh button busy and spins it while a read runs", async () => {
++    vi.mocked(authenticatedFetch).mockReturnValue(new Promise(() => {}));
++    mount();
++    expect(refreshButton()!.getAttribute("aria-disabled")).toBe("true");
++    expect(refreshButton()!.querySelector("svg")!.classList).toContain("animate-spin");
++    cleanup();
++    reply({ connectors: [row("example-server", "failed")] });
++    mount();
++    await screen.findByRole("table");
++    expect(refreshButton()!.getAttribute("aria-disabled")).toBe("false");
++    expect(refreshButton()!.querySelector("svg")!.classList).not.toContain("animate-spin");
++  });
++
++  it.each([502, 504])("says it is checking while retrying after a %i", async (status) => {
++    fail(status);
++    mount();
++    await screen.findByText("Claude did not answer in time.");
++    vi.mocked(authenticatedFetch).mockReturnValue(new Promise(() => {}));
++    fireEvent.click(refreshButton()!);
++    await waitFor(() =>
++      expect(screen.getByRole("status").textContent).toBe("Checking connectors…"),
++    );
++  });
++
++  it("folds again when a refresh finds everything connected", async () => {
++    const six = ["a", "b", "c", "d", "e", "f"].map((name) => row(name));
++    reply({ connectors: [...six, row("g", "failed")] });
++    mount();
++    fireEvent.click(await screen.findByRole("button", { name: "Show 2 more" }));
++    expect(names()).toHaveLength(7);
++    reply({ connectors: six });
++    fireEvent.click(refreshButton()!);
++    const showAll = await screen.findByRole("button", { name: "Show all" });
++    expect(screen.queryByRole("table")).toBeNull();
++    // "Show N more" is collapsed too when attention comes back.
++    reply({ connectors: [...six, row("g", "failed")] });
++    await new Promise((done) => {
++      setTimeout(done, 5);
++    });
++    fireEvent.click(refreshButton()!);
++    await screen.findByRole("button", { name: "Show 2 more" });
++    expect(showAll.isConnected).toBe(false);
++  });
++
++  it("draws two rows that share a source and a name", async () => {
++    const log = vi.spyOn(console, "error");
++    reply({ connectors: [row("twin", "failed"), row("twin", "failed")] });
++    mount();
++    await screen.findByRole("table");
++    expect(names()).toEqual(["twin", "twin"]);
++    expect(log).not.toHaveBeenCalled();
++    log.mockRestore();
++  });
++
+   it("asks for a fresh read from the refresh button and keeps rows if it fails", async () => {
+     reply({ connectors: [row("example-server")] });
+     mount();
+diff --git a/web/src/pages/settings/AeClaudeConnectorsCard.tsx b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+index 064d2bf06d782e735493e02e83b4f48972319adb..281282a6d1c28e23c2fba6b788b342f0fe1bb9da 100644
+--- a/web/src/pages/settings/AeClaudeConnectorsCard.tsx
++++ b/web/src/pages/settings/AeClaudeConnectorsCard.tsx
+@@ -50,6 +50,7 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+     enabled: ask,
+   });
+   const [expanded, setExpanded] = useState(false);
++  const [seenAt, setSeenAt] = useState(dataUpdatedAt);
+   const tick = useNow();
+ 
+   const status = error instanceof ApiError ? error.status : undefined;
+@@ -72,6 +73,11 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+     attention === 0 &&
+     listed.account_connectors_readable &&
+     !listed.truncated;
++  // Each new answer with nothing to report starts folded again.
++  if (foldable && dataUpdatedAt !== seenAt) {
++    setSeenAt(dataUpdatedAt);
++    setExpanded(false);
++  }
+   const folded = foldable && !expanded;
+   const firstCount = Math.max(attention, FIRST_ROWS);
+   const shown = expanded ? rows : rows.slice(0, firstCount);
+@@ -81,7 +87,7 @@ export function AeClaudeConnectorsCard({ host }: { host: Host }) {
+   let message: string | null = null;
+   if (!online) message = `Reconnect ${host.name} to check connectors.`;
+   else if (!installed) message = `Install Claude Code on ${host.name} first.`;
+-  else if (isFetching && !answer) message = "Checking connectors…";
++  else if (isFetching && rows.length === 0) message = "Checking connectors…";
+   else if (status === 501) message = `Update OmniGent on ${host.name} to list connectors.`;
+   else if (status === 502 || status === 504) message = "Claude did not answer in time.";
+   else if (error) message = "Could not check connectors.";
+@@ -175,7 +181,7 @@ function ToggleButton({
+       type="button"
+       aria-expanded={expanded}
+       onClick={onClick}
+-      className="cursor-pointer rounded-sm text-xs text-primary underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-9"
++      className="cursor-pointer rounded-sm text-xs underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:h-9"
+     >
+       {children}
+     </button>
+@@ -199,13 +205,16 @@ function ConnectorTable({ rows }: { rows: AeClaudeConnector[] }) {
+             <th scope="col" className={head}>
+               Status
+             </th>
+-            {/* The link's column has no visible heading. */}
+-            <td />
++            <th scope="col">
++              <span className="sr-only">Action</span>
++            </th>
+           </tr>
+         </thead>
+         <tbody>
+-          {rows.map((row) => (
+-            <tr key={`${row.source}:${row.name}`} className="border-b last:border-b-0">
++          {rows.map((row, index) => (
++            // Two servers can share a source and a name; rows hold no state of their own.
++            // oxlint-disable-next-line react/no-array-index-key
++            <tr key={`${row.source}:${row.name}:${index}`} className="border-b last:border-b-0">
+               <th scope="row" className={cn(cell, "text-left font-normal")}>
+                 <span className="flex items-center gap-2">
+                   <span

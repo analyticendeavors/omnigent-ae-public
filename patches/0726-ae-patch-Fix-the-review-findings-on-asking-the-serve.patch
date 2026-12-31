@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:07:14 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on asking the server which
+ repo gets deploy state
+
+A deploy state of unknown ended the receipt at merged even on the release repo, where it also means GitHub failed or no token. The server now says release false only for a repo that never gets a deploy state, and the receipt and the deploy badge act on that. A missing flag (older server) keeps the pending look.
+---
+ web/src/components/AePrCards.test.tsx        |  6 ++-
+ web/src/components/AePrDeployStatus.test.tsx | 41 ++++++++++++++++----
+ web/src/components/AePrDeployStatus.tsx      |  5 ++-
+ web/src/lib/aePrDeploy.ts                    |  2 +
+ web/src/lib/aePrReceipt.test.ts              | 14 +++++--
+ web/src/lib/aePrReceipt.ts                   |  5 ++-
+ 6 files changed, 58 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/AePrCards.test.tsx b/web/src/components/AePrCards.test.tsx
+index 554a11c382162b121b1c223b0d58f6d18a9f7a6a..8bba0472a197bb9ce17629eccbfdfc9e195243a2 100644
+--- a/web/src/components/AePrCards.test.tsx
++++ b/web/src/components/AePrCards.test.tsx
+@@ -1195,7 +1195,7 @@ describe("the inline receipt (2026-10-21)", () => {
+     const other = "analyticendeavors/agents-and-automation";
+     serve((path) =>
+       path.endsWith("/deploy")
+-        ? json({ state: "unknown", error: "not the release repository" })
++        ? json({ state: "unknown", release: false, error: "not the release repository" })
+         : json({ ...card(9, { state: "merged", merged_at: MERGED_AT }), repo: other }),
+     );
+     renderReceipt(other, 9);
+@@ -1205,6 +1205,10 @@ describe("the inline receipt (2026-10-21)", () => {
+     expect(screen.getByTestId("ae-pr-receipt-word").textContent).toBe(
+       `merged ${aeReceiptClock(MERGED_AT)}`,
+     );
++    const asked = vi
++      .mocked(authenticatedFetch)
++      .mock.calls.filter(([path]) => String(path).endsWith("/deploy"));
++    expect(asked).toHaveLength(1);
+   });
+ 
+   it("colors the icon and the word alike, and dims a closed title", async () => {
+diff --git a/web/src/components/AePrDeployStatus.test.tsx b/web/src/components/AePrDeployStatus.test.tsx
+index ce988e7a17da20d653c73f98e0c329ab0d348d22..5677a11c21ded00602c6e8d28778cedc49fa44a2 100644
+--- a/web/src/components/AePrDeployStatus.test.tsx
++++ b/web/src/components/AePrDeployStatus.test.tsx
+@@ -1,5 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, render, screen } from "@testing-library/react";
++import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+@@ -10,18 +10,31 @@ import { AePrDeployStatus } from "./AePrDeployStatus";
+ 
+ const merged = { state: "merged" } as AePrCard;
+ 
+-function renderStatus(repo: string, state: string) {
+-  vi.mocked(authenticatedFetch).mockResolvedValue(
+-    new Response(JSON.stringify({ state, running: "ae-v0.18.0.32", mid_turn: 0 })),
++const RELEASE = "analyticendeavors/omnigent-ae";
++
++// The server's answer per repo: the release repo gets `state`, any other `unknown` with release false.
++function renderFold(prs: { repo: string; number: number }[], state: string) {
++  vi.mocked(authenticatedFetch).mockImplementation(async (input) =>
++    String(input).includes(`/${RELEASE}/`)
++      ? new Response(
++          JSON.stringify({ state, release: true, running: "ae-v0.18.0.32", mid_turn: 0 }),
++        )
++      : new Response(
++          JSON.stringify({ state: "unknown", release: false, running: null, mid_turn: 0 }),
++        ),
+   );
+   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   return render(
+     <QueryClientProvider client={qc}>
+-      <AePrDeployStatus prs={[{ repo, number: 179, card: merged }]} />
++      <AePrDeployStatus prs={prs.map((pr) => ({ ...pr, card: merged }))} />
+     </QueryClientProvider>,
+   );
+ }
+ 
++function renderStatus(repo: string, state: string) {
++  return renderFold([{ repo, number: 179 }], state);
++}
++
+ beforeEach(() => vi.mocked(authenticatedFetch).mockReset());
+ afterEach(cleanup);
+ 
+@@ -40,9 +53,23 @@ describe("AePrDeployStatus", () => {
+     );
+   });
+ 
+-  it("shows nothing for another repo, and never asks", () => {
++  it("shows nothing for another repo, which the server answers unknown", async () => {
+     const { container } = renderStatus("o/other", "waiting");
++    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
++    await act(async () => {});
+     expect(container.textContent).toBe("");
+-    expect(authenticatedFetch).not.toHaveBeenCalled();
++  });
++
++  it("still says live when a merged pull request of another repo sits in the same fold", async () => {
++    renderFold(
++      [
++        { repo: RELEASE, number: 179 },
++        { repo: "o/other", number: 5 },
++      ],
++      "live",
++    );
++    expect((await screen.findByTestId("ae-pr-deploy-status")).textContent).toBe(
++      "live in ae-v0.18.0.32",
++    );
+   });
+ });
+diff --git a/web/src/components/AePrDeployStatus.tsx b/web/src/components/AePrDeployStatus.tsx
+index d6d57b6f151609238140cbd13417d99c8adb24b2..a92c67cd6ef04a5a6fc8c607e56fd3fffc8bc8d5 100644
+--- a/web/src/components/AePrDeployStatus.tsx
++++ b/web/src/components/AePrDeployStatus.tsx
+@@ -21,7 +21,10 @@ export function AePrDeployStatus({
+   const results = useQueries({
+     queries: merged.map((pr) => aePrDeployQuery(pr.repo, pr.number)),
+   });
+-  const states = results.map((result) => result.data);
++  // A repo with no deploy state (`release: false`) takes no part in the badge.
++  const states = results.flatMap((result) =>
++    result.data && result.data.release !== false ? [result.data] : [],
++  );
+   const waiting = states.some((data) => data?.state === "waiting");
+   const live = states.length > 0 && states.every((data) => data?.state === "live");
+   if (!waiting && !live) return null;
+diff --git a/web/src/lib/aePrDeploy.ts b/web/src/lib/aePrDeploy.ts
+index 71244e0c3ba28a1708d8c16bbc60404ec58faba3..28f4e8799479b2802a3b60f5d11b464acd10669a 100644
+--- a/web/src/lib/aePrDeploy.ts
++++ b/web/src/lib/aePrDeploy.ts
+@@ -17,6 +17,8 @@ export interface AePrDeploy {
+   hold_by: string | null;
+   merged_at: string | null;
+   error: string | null;
++  /** `false`: this repo is not the release repo, so no deploy state ever. Absent on an older server. */
++  release?: boolean;
+ }
+ 
+ /** The Admin Center, where the deploy hold is set and lifted. */
+diff --git a/web/src/lib/aePrReceipt.test.ts b/web/src/lib/aePrReceipt.test.ts
+index 6bd027b7c033a2fcb49d97c6a01b0651e3002bd4..a562d0138a161fac49c75fd1dacfbb178c790ea0 100644
+--- a/web/src/lib/aePrReceipt.test.ts
++++ b/web/src/lib/aePrReceipt.test.ts
+@@ -26,9 +26,10 @@ function card(overrides: Partial<AePrCard> = {}): AePrCard {
+   };
+ }
+ 
+-function deploy(state: AePrDeploy["state"]): AePrDeploy {
++function deploy(state: AePrDeploy["state"], release?: boolean): AePrDeploy {
+   return {
+     state,
++    ...(release === undefined ? {} : { release }),
+     running: "ae-v0.18.0.59",
+     latest: "ae-v0.18.0.59",
+     mid_turn: 0,
+@@ -205,8 +206,11 @@ describe("aePrReceipt", () => {
+       });
+       // Not read yet: still waiting as far as the receipt knows.
+       expect(aePrReceipt(merged).tone).toBe("purple");
+-      // `unknown` (not the release repo, or GitHub off): the merge is the end of the story.
+-      expect(aePrReceipt(merged, { deploy: deploy("unknown") }).tone).toBe("done");
++      // `unknown` on the release repo (GitHub off, no token, an older server without the
++      // flag): still pending, and it turns waiting once GitHub answers.
++      expect(aePrReceipt(merged, { deploy: deploy("unknown") }).tone).toBe("purple");
++      expect(aePrReceipt(merged, { deploy: deploy("unknown", true) }).tone).toBe("purple");
++      expect(aePrReceipt(merged, { deploy: deploy("waiting", true) }).tone).toBe("purple");
+     });
+ 
+     it("says live, solid and quiet, naming no release", () => {
+@@ -235,7 +239,9 @@ describe("aePrReceipt", () => {
+ 
+   it("ends at merged, solid and quiet, outside the release repo", () => {
+     const other = card({ repo: "analyticendeavors/agents-and-automation", state: "merged" });
+-    expect(aePrReceipt({ ...other, merged_at: MERGED_AT }, { deploy: deploy("unknown") })).toEqual({
++    expect(
++      aePrReceipt({ ...other, merged_at: MERGED_AT }, { deploy: deploy("unknown", false) }),
++    ).toEqual({
+       word: `merged ${clock}`,
+       tone: "done",
+       icon: "filled",
+diff --git a/web/src/lib/aePrReceipt.ts b/web/src/lib/aePrReceipt.ts
+index 63e5833525adde064dd8fc7868927e50f9f551ba..e59b0c8bff14d6687cb0996a7cccea9f3e5205d4 100644
+--- a/web/src/lib/aePrReceipt.ts
++++ b/web/src/lib/aePrReceipt.ts
+@@ -78,8 +78,9 @@ export function aePrReceipt(
+   if (mergedHere || card.state === "merged") {
+     const clock = aeReceiptClock(card.merged_at ?? deploy?.merged_at);
+     const merged = clock ? `merged ${clock}` : "merged";
+-    // The server answers `unknown` for a repo that is not the release repo: the merge is the end of the story.
+-    if (deploy?.state === "unknown") return receipt(merged, "done", "filled");
++    // The server says `release: false` for a repo that never gets a deploy state: the merge is the end of the story.
++    if (deploy?.state === "unknown" && deploy.release === false)
++      return receipt(merged, "done", "filled");
+     if (deploy?.state === "live") return receipt("live", "done", "filled");
+     return receipt(merged, "purple");
+   }

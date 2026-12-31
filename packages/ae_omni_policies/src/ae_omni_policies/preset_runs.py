@@ -7,8 +7,10 @@ only writes it.
 top-level session that is not a family child (no ``ae.orch`` parent). The first sweep that
 sees such a lead at ``ae.status`` ``review`` or ``reference``, or archived after being seen
 working, writes one line. A lead that goes back to working and ends again writes a NEW line;
-a reader keeps the last line per session. An end is marked written in the state file only after
-its line is in the log, so a failure retries on the next sweep; every line carries a ``run_key``
+each line's cost, tokens and ``wall_s`` are the session's totals so far, so a reader subtracts
+what the session's earlier lines already counted (``preset_stats.read_log_runs``). An end is
+marked written in the state file only after its line is in the log, so a failure retries on the
+next sweep; every line carries a ``run_key``
 (lead id and the end's update time) and ``rev`` (0, then one more for each amendment), and a
 line whose ``run_key`` is already in the last 64 KB of the log is not appended again (a crash
 between the append and the state save, or a lost state file). A session first seen already ended
@@ -55,8 +57,14 @@ only, never a path or message text.
   (below) is the lead's own statement and is more exact when it was passed.
 - ``review.rounds``: one entry per ``report_review`` call that was counted (a repeated
   ``call_id`` adds none): ``round`` (1, 2, ...), ``reviewers``, ``personas`` (the persona ids
-  the lead passed in the optional ``personas`` argument, else null), ``findings_returned`` and
-  ``findings_fixed``; at most :data:`MAX_ROUNDS`. The summed fields beside it are unchanged. An
+  the lead passed in the optional ``personas`` argument, else null), ``findings_returned``,
+  ``findings_fixed``, ``pr`` and ``head_sha`` (null when not passed), ``reviewer_mismatch``
+  (reviewers' fixes add up to more than the round's) and ``reviewer_detail``
+  (``[]`` when the lead passed no ``reviewers`` list; else one ``{kind, model, effort, persona,
+  tokens, cost_usd, tokens_source, findings, findings_fixed, session_id, cum_tokens,
+  cum_cost_usd}`` per reviewer, 2026-12-11; tokens and cost are the change since the same
+  session's earlier round, the ``cum_`` fields the session's running total); at
+  most :data:`MAX_ROUNDS`. The summed fields beside it are unchanged. An
   older line has no ``rounds``; a run with no report has ``[]``. ``rounds`` is null when the
   run's earlier calls were counted before this field existed (a stored report or an amended
   line with totals but no ``rounds`` key): the history is missing, so null is kept on later
@@ -356,44 +364,99 @@ def insights_enabled(user: str | None) -> bool:
 # State
 
 
+#: See :func:`file_signature`.
+Signature = tuple[int, int, int, int]
+
+
+def file_signature(path: Path) -> Signature | None:
+    """What tells one saved version of *path* from the next (``None``: it cannot be stat'ed).
+    The change time also moves on a restore that keeps the old times and on a new file mode.
+    Take it before the read, so a write in between is seen by the next call."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return found.st_mtime_ns, found.st_ctime_ns, found.st_size, found.st_ino
+
+
+def copied(value: Any) -> Any:
+    """A private deep copy of parsed JSON, for what a reader hands out of a snapshot."""
+    return json.loads(json.dumps(value))
+
+
 class StateFile:
     """``{"live": {lead: {"kids": [...]}}, "ended": {lead: {...}}, "hung": {child: lead},
     "reports": {lead: {...}}}``.
 
     Memory only when *path* is None. :meth:`locked` holds a blocking ``flock`` (and a thread lock)
     around a read-modify-write, so the sweep and the review report route never lose each other's
-    changes.
+    changes. :meth:`snapshot` answers readers without either.
     """
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self._memory: dict[str, Any] = {}
         self._disk_behind = False  # a write failed: the file is older than memory
+        self.read_failed = False  # the last read fell back to memory (read it inside locked())
         self._thread = threading.RLock()
+        self._from_file = False  # the last locked() read came from the file
+        #: The last snapshot and, for :meth:`locked`, the last sorted dump, each with the file
+        #: signature it was read at. One tuple each, replaced whole: no lock is needed.
+        self._held: tuple[Signature, dict[str, Any]] | None = None
+        self._sorted: tuple[Signature, str] | None = None
 
     @staticmethod
     def _empty() -> dict[str, Any]:
         return {"live": {}, "ended": {}, "hung": {}, "reports": {}}
 
-    def _read(self) -> dict[str, Any]:
-        raw: Any = self._memory
+    def _clean(self, data: dict[str, Any]) -> dict[str, Any]:
+        """A subclass's repair of what was read."""
+        return data
+
+    def _parse(self) -> tuple[dict[str, Any], bool, bool]:
+        """``(state, the read failed, it came from the file)``, a fresh copy every time."""
+        raw: Any = None
+        failed = from_file = False
         if self.path is not None and not self._disk_behind:
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
+                from_file = True
             except FileNotFoundError:
-                raw = self._memory
+                pass
             except (OSError, ValueError) as exc:
                 _logger.warning("preset runs: unreadable state file %s (%r)", self.path, exc)
-                raw = self._memory
+                failed = True
+        if not from_file:
+            raw = copied(self._memory)
         data = self._empty()
         if isinstance(raw, dict):
             for key in data:
                 if isinstance(raw.get(key), dict):
                     data[key] = raw[key]
+        return self._clean(data), failed, from_file
+
+    def _read(self) -> dict[str, Any]:
+        data, self.read_failed, self._from_file = self._parse()
         return data
 
+    def snapshot(self) -> tuple[dict[str, Any], bool]:
+        """``(state, the read failed)`` for reading only, without the lock; parsed again only
+        when the file's signature changed. The state is shared by every caller: never change it,
+        and hand out only copies (:func:`copied`) of what a caller could change."""
+        signature = None
+        if self.path is not None and not self._disk_behind:
+            signature = file_signature(self.path)
+            held = self._held
+            if signature is not None and held is not None and held[0] == signature:
+                return held[1], False
+        data, failed, from_file = self._parse()
+        if signature is not None and from_file:
+            self._held = (signature, data)
+        return data, failed
+
     def _write(self, data: dict[str, Any]) -> None:
-        self._memory = json.loads(json.dumps(data))
+        self._memory = copied(data)
+        self._held = self._sorted = None
         if self.path is None:
             return
         tmp: str | None = None
@@ -416,6 +479,11 @@ class StateFile:
     def checkpoint(self, data: dict[str, Any]) -> None:
         """Save *data* now (inside :meth:`locked`), so a later failure cannot lose it."""
         self._write(data)
+
+    def wrote(self, data: dict[str, Any]) -> bool:
+        """:meth:`checkpoint`, then whether no write failed (memory only: always true)."""
+        self.checkpoint(data)
+        return not self._disk_behind
 
     @contextlib.contextmanager
     def locked(self, wait_s: float | None = None) -> Iterator[dict[str, Any]]:
@@ -456,8 +524,16 @@ class StateFile:
                         handle.close()
                     handle = None
             try:
+                signature = None if self.path is None else file_signature(self.path)
                 data = self._read()
-                before = json.dumps(data, sort_keys=True)
+                held = self._sorted
+                if signature is None or not self._from_file:
+                    before = json.dumps(data, sort_keys=True)
+                elif held is not None and held[0] == signature:
+                    before = held[1]
+                else:
+                    before = json.dumps(data, sort_keys=True)
+                    self._sorted = (signature, before)
                 try:
                     yield data
                 finally:
@@ -576,12 +652,99 @@ def _rounds(holder: Mapping[str, Any] | None, *, counted: bool) -> list[dict[str
     return []
 
 
+def session_tokens(usage: Mapping[str, Any]) -> float | None:
+    """A session's tokens from its ``by_model`` usage: input plus output, else ``total_tokens``.
+
+    Input plus output first because a native Claude session folds cache reads into
+    ``total_tokens`` (see ``preset_stats._bucket_tokens``); ``None`` when nothing is recorded."""
+    by_model = usage.get("by_model")
+    total = 0.0
+    for bucket in by_model.values() if isinstance(by_model, dict) else ():
+        if not isinstance(bucket, dict):
+            continue
+        parts = [_number(bucket.get("input_tokens")), _number(bucket.get("output_tokens"))]
+        if all(p is None for p in parts):
+            total += _number(bucket.get("total_tokens")) or 0.0
+        else:
+            total += sum(p or 0.0 for p in parts)
+    return total or None
+
+
+def reviewer_entry(item: Mapping[str, Any], conv: Any | None) -> dict[str, Any]:
+    """One reviewer of a ``report_review`` round, for ``review.rounds[].reviewer_detail``.
+
+    *item* is the caller's ``{kind, findings, findings_fixed, session_id | description}``;
+    *conv* is the already-checked reviewer child it names, else ``None``. A session reviewer
+    takes model, effort, tokens and cost from the session's own usage. Those are cumulative for
+    the session, so the entry keeps ``session_id``, ``cum_tokens`` and ``cum_cost_usd`` and
+    :func:`_add_round` turns ``tokens`` and ``cost_usd`` into the change since the same session's
+    last round. A native subagent has none of them on the server (its tool result never reaches
+    a policy with a tool-use id, 2026-12-11), so its tokens are ``None`` with ``tokens_source``
+    ``unknown``, whatever the caller named. ``findings_fixed`` is clamped to ``findings``."""
+
+    def count(key: str) -> int:
+        value = item.get(key)
+        return (
+            value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+        )
+
+    kind = item.get("kind") if item.get("kind") in ("claude", "codex", "native") else "claude"
+    if kind == "native":
+        conv = None
+    text = str(item.get("description") or "")[:200]
+    usage = _usage(conv) if conv is not None else {}
+    tokens = session_tokens(usage) if conv is not None else None
+    cost = _number(usage.get("total_cost_usd"))
+    findings = count("findings")
+    return {
+        "kind": kind,
+        "session_id": getattr(conv, "id", None) if conv is not None else None,
+        "model": _model_of(conv) if conv is not None else None,
+        "effort": (getattr(conv, "reasoning_effort", None) or None) if conv is not None else None,
+        "persona": reviewer_persona("codex" if kind == "codex" else "session", "reviewer", text),
+        "tokens": tokens,
+        "cost_usd": cost,
+        "cum_tokens": tokens,
+        "cum_cost_usd": cost,
+        "tokens_source": "session" if tokens is not None else "unknown",
+        "findings": findings,
+        "findings_fixed": min(count("findings_fixed"), findings),
+    }
+
+
+def _round_deltas(
+    rounds: list[dict[str, Any]], reviewers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """*reviewers* with ``tokens`` and ``cost_usd`` as the change since the same session's last
+    entry in *rounds* (a reused child's usage is cumulative, so round 2 would hold round 1)."""
+    last: dict[str, dict[str, Any]] = {}
+    for r in rounds:
+        for d in r.get("reviewer_detail") or []:
+            if isinstance(d, dict) and d.get("session_id"):
+                last[d["session_id"]] = d
+    out = []
+    for d in reviewers:
+        prev = last.get(d.get("session_id") or "")
+        if prev is not None:
+            d = dict(d)
+            for key, cum in (("tokens", "cum_tokens"), ("cost_usd", "cum_cost_usd")):
+                now, before = _number(d.get(cum)), _number(prev.get(cum))
+                if now is not None:
+                    # A total below the last snapshot means a reset or restart: all of it is new.
+                    d[key] = now if before is None or now < before else now - before
+        out.append(d)
+    return out
+
+
 def _add_round(
     rounds: list[dict[str, Any]] | None,
     reviewers_run: int,
     findings_returned: int,
     findings_fixed: int,
     personas: object,
+    pr: str | None = None,
+    head_sha: str | None = None,
+    reviewers: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]] | None:
     """*rounds* with one more entry (numbered by how many calls came before); capped.
 
@@ -594,6 +757,12 @@ def _add_round(
         "personas": _clean_personas(personas),
         "findings_returned": findings_returned,
         "findings_fixed": findings_fixed,
+        "pr": pr,
+        "head_sha": head_sha,
+        "reviewer_detail": _round_deltas(rounds, reviewers or []),
+        # Reviewers claim more fixes than the round: their split is not trusted per kind.
+        "reviewer_mismatch": sum(d.get("findings_fixed") or 0 for d in reviewers or [])
+        > findings_fixed,
     }
     return [*rounds, entry][:MAX_ROUNDS]
 
@@ -607,6 +776,9 @@ def record_review(
     *,
     call_id: str | None = None,
     personas: list[str] | None = None,
+    pr: str | None = None,
+    head_sha: str | None = None,
+    reviewers: list[dict[str, Any]] | None = None,
     insights_on: bool = True,
     now: float | None = None,
     lead_now: tuple[str | None, float] | None = None,
@@ -629,6 +801,9 @@ def record_review(
 
     *personas* (2026-11-06) names the reviewer personas the round ran; it only labels the round
     in ``review.rounds`` and is dropped unless every kept entry is a short slug.
+
+    *pr*, *head_sha* and *reviewers* (2026-12-11, :func:`reviewer_entry` dicts) go into the
+    round, so tokens and fixed findings can be compared per reviewer kind.
     """
     if not insights_on:
         return {
@@ -678,6 +853,9 @@ def record_review(
                     findings_returned,
                     findings_fixed,
                     personas,
+                    pr,
+                    head_sha,
+                    reviewers,
                 ),
             }
             amended = line | {"review": review, "rev": _sum(line.get("rev"), 1)}
@@ -711,6 +889,9 @@ def record_review(
             findings_returned,
             findings_fixed,
             personas,
+            pr,
+            head_sha,
+            reviewers,
         )
         report["calls"] += 1
         report["at"] = stamp

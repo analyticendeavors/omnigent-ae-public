@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:04:57 -0800
+Subject: [PATCH] [ae-patch] Keep a tall pending card's top in view when the
+ chat view resizes just after it opens
+
+---
+ web/src/hooks/useAeRevealTop.ts | 53 ++++++++++++++++++++-------------
+ web/src/lib/aeRevealTop.test.ts | 20 ++++++++++++-
+ web/src/lib/aeRevealTop.ts      | 20 +++++++++++++
+ 3 files changed, 72 insertions(+), 21 deletions(-)
+
+diff --git a/web/src/hooks/useAeRevealTop.ts b/web/src/hooks/useAeRevealTop.ts
+index 3e5b7d98840261db8eab0a99797d4549991aab3e..7530794efde7fce1990f523eb324aae80e7b1a71 100644
+--- a/web/src/hooks/useAeRevealTop.ts
++++ b/web/src/hooks/useAeRevealTop.ts
+@@ -5,7 +5,7 @@
+ 
+ import { useContext, useLayoutEffect, type RefObject } from "react";
+ import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+-import { aeShouldRevealTop } from "@/lib/aeRevealTop";
++import { aeShouldHoldTop, aeShouldRevealTop } from "@/lib/aeRevealTop";
+ 
+ const HOLD_MS = 400;
+ /** Watching for a tall card ends this long after mount, so a later tap that grows it cannot move the chat. */
+@@ -38,8 +38,8 @@ export function useAeRevealTop(
+     // `ref` marks a node inside the card; the card is its parent.
+     const card = ref.current?.parentElement;
+     if (!pending || !lock || !card || revealed.has(elicitationId)) return;
+-    const scroller = scrollParent(card);
+-    if (!scroller) return;
++    let scroller: HTMLElement | null = null;
++    let held = false;
+     let userScrolled = false;
+     let frame = 0;
+     const stop = () => {
+@@ -47,46 +47,59 @@ export function useAeRevealTop(
+       window.clearTimeout(watchTimer);
+       observer?.disconnect();
+       for (const type of HAND_EVENTS) {
+-        scroller.removeEventListener(type, onHand);
++        scroller?.removeEventListener(type, onHand);
+         card.removeEventListener(type, onHand);
+       }
+     };
++    const onHand = () => {
++      userScrolled = true;
++      stop();
++    };
++    // The scroller can be missing at mount (the chat and the card render together), so look again on every attempt.
++    const findScroller = () => {
++      scroller = scrollParent(card);
++      if (!scroller) return false;
++      for (const type of HAND_EVENTS) scroller.addEventListener(type, onHand, { passive: true });
++      for (const el of [scroller, scroller.firstElementChild]) if (el) observer?.observe(el);
++      return true;
++    };
+     const attempt = () => {
+-      const reveal = aeShouldRevealTop({
+-        atBottom: lock.state.isAtBottom,
++      if (!scroller && !findScroller()) return;
++      if (!scroller) return;
++      const size = {
+         cardHeight: card.getBoundingClientRect().height,
+         spaceBelow: spaceBelow(card, scroller),
+         viewHeight: scroller.clientHeight,
+-        done: revealed.has(elicitationId),
+         userScrolled,
+-      });
+-      if (!reveal) return;
++      };
++      const topOffset = card.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
++      const go = held
++        ? aeShouldHoldTop({ ...size, topOffset })
++        : aeShouldRevealTop({ ...size, atBottom: lock.state.isAtBottom, done: false });
++      if (!go) return;
++      held = true;
+       revealed.add(elicitationId);
+-      stop();
+       // Same recipe as the "Worked for" fold: release the bottom lock and hold scroll anchoring.
++      // Repeated on every re-apply: a scroll that ends near the bottom makes the library follow it again.
+       lock.stopScroll();
+       lock.state.isAtBottom = false;
+       lock.state.escapedFromLock = true;
+       scroller.style.overflowAnchor = "none";
+       window.setTimeout(() => {
+-        scroller.style.overflowAnchor = "";
++        if (scroller) scroller.style.overflowAnchor = "";
+       }, HOLD_MS);
+       card.scrollIntoView?.({ block: "start" });
+     };
+-    const onHand = () => {
+-      userScrolled = true;
+-      stop();
+-    };
+-    for (const type of HAND_EVENTS) {
+-      scroller.addEventListener(type, onHand, { passive: true });
+-      card.addEventListener(type, onHand, { passive: true });
+-    }
++    for (const type of HAND_EVENTS) card.addEventListener(type, onHand, { passive: true });
+     const watchTimer = window.setTimeout(stop, WATCH_MS);
+     const observer =
+       typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => attempt());
+     observer?.observe(card);
+     attempt();
+-    frame = requestAnimationFrame(attempt);
++    frame = requestAnimationFrame(function again() {
++      attempt();
++      frame = requestAnimationFrame(again);
++    });
+     return stop;
+   }, [ref, pending, elicitationId, lock]);
+ }
+diff --git a/web/src/lib/aeRevealTop.test.ts b/web/src/lib/aeRevealTop.test.ts
+index c14d42744fc50e84185834489c54896062f2f365..ca46d50e5e5be8eadc33a1ec2a8e7c19b98bf064 100644
+--- a/web/src/lib/aeRevealTop.test.ts
++++ b/web/src/lib/aeRevealTop.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeShouldRevealTop } from "./aeRevealTop";
++import { aeShouldHoldTop, aeShouldRevealTop } from "./aeRevealTop";
+ 
+ const base = { atBottom: true, cardHeight: 900, viewHeight: 600, done: false, userScrolled: false };
+ 
+@@ -33,3 +33,21 @@ describe("aeShouldRevealTop", () => {
+     expect(aeShouldRevealTop({ ...base, viewHeight: 0 })).toBe(false);
+   });
+ });
++
++describe("aeShouldHoldTop", () => {
++  const held = { cardHeight: 600, viewHeight: 580, userScrolled: false, topOffset: -40 };
++  it("scrolls back when the card top drifted off the view top", () => {
++    expect(aeShouldHoldTop(held)).toBe(true);
++    expect(aeShouldHoldTop({ ...held, topOffset: 30 })).toBe(true);
++  });
++  it("leaves a card whose top is in place", () => {
++    expect(aeShouldHoldTop({ ...held, topOffset: 0 })).toBe(false);
++  });
++  it("leaves a card that now fits, with the space under it", () => {
++    expect(aeShouldHoldTop({ ...held, viewHeight: 700 })).toBe(false);
++    expect(aeShouldHoldTop({ ...held, viewHeight: 640, spaceBelow: 40 })).toBe(false);
++  });
++  it("leaves a view the person scrolled by hand", () => {
++    expect(aeShouldHoldTop({ ...held, userScrolled: true })).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aeRevealTop.ts b/web/src/lib/aeRevealTop.ts
+index 72fa3590d3241d706056ba540db4c69c896c2d16..94b1cd3b3a428ad4f46d1ad38cebe2b0b83bc84c 100644
+--- a/web/src/lib/aeRevealTop.ts
++++ b/web/src/lib/aeRevealTop.ts
+@@ -25,3 +25,23 @@ export function aeShouldRevealTop(args: {
+     args.cardHeight + (args.spaceBelow ?? 0) > args.viewHeight
+   );
+ }
++
++/**
++ * After the reveal, within the watch window: the chat view or the content resized and the bottom
++ * pin may have moved the card, so scroll back to its top while it is still taller than the view.
++ */
++export function aeShouldHoldTop(args: {
++  cardHeight: number;
++  spaceBelow?: number;
++  viewHeight: number;
++  userScrolled: boolean;
++  /** The card's top minus the scroller's top. */
++  topOffset: number;
++}): boolean {
++  return (
++    !args.userScrolled &&
++    args.viewHeight > 0 &&
++    args.cardHeight + (args.spaceBelow ?? 0) > args.viewHeight &&
++    Math.abs(args.topOffset) > 1
++  );
++}

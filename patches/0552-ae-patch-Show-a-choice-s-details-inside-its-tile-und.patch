@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:43:11 -0800
+Subject: [PATCH] [ae-patch] Show a choice's details inside its tile under a
+ Details button, and open them when a single-select choice is picked
+
+---
+ web/src/components/blocks/AeOptionDetails.tsx | 34 ++++++++
+ .../components/blocks/AeOptionTile.test.tsx   | 79 ++++++++++++++++-
+ web/src/components/blocks/AeOptionTile.tsx    | 87 ++++++++++++++-----
+ .../blocks/AskUserQuestionForm.stories.tsx    | 70 +++++++++++++++
+ .../blocks/AskUserQuestionForm.test.tsx       | 57 ++++++++++++
+ .../components/blocks/AskUserQuestionForm.tsx | 25 +++---
+ web/src/lib/aeReadFirst.test.ts               | 24 ++++-
+ web/src/lib/aeReadFirst.ts                    | 22 +++++
+ 8 files changed, 361 insertions(+), 37 deletions(-)
+ create mode 100644 web/src/components/blocks/AeOptionDetails.tsx
+
+diff --git a/web/src/components/blocks/AeOptionDetails.tsx b/web/src/components/blocks/AeOptionDetails.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..841cf62350544400021b108e2e9decfa9efe043b
+--- /dev/null
++++ b/web/src/components/blocks/AeOptionDetails.tsx
+@@ -0,0 +1,34 @@
++// The details of one choice, drawn as markdown inside its tile (omnigent-ae, 2026-12-02). It is
++// the question reading's table look (AeReadFirst.css) with no toolbar, and it is its own `askq`
++// container, so a table lays out by the tile's width rather than the card's.
++
++import "./AeReadFirst.css";
++import { useLayoutEffect, useRef } from "react";
++import { aeLabelReadingTables } from "@/lib/aeReadingLayout";
++import { FilePathAwareMessageResponse } from "./ChatMarkdown";
++
++const NO_TABLE_TOOLBAR = { table: false } as const;
++
++export function AeOptionDetails({ id, details }: { id: string; details: string }) {
++  const box = useRef<HTMLDivElement>(null);
++  useLayoutEffect(() => {
++    const el = box.current;
++    if (!el) return;
++    aeLabelReadingTables(el);
++    const observer = new MutationObserver(() => aeLabelReadingTables(el));
++    observer.observe(el, { childList: true, subtree: true });
++    return () => observer.disconnect();
++  }, [details]);
++  return (
++    <div
++      ref={box}
++      id={id}
++      data-testid="ask-user-question-option-details"
++      className="@container/askq ae-read-first w-full min-w-0 cursor-auto border-t px-3 py-2.5 text-sm text-foreground [overflow-wrap:anywhere]"
++    >
++      <FilePathAwareMessageResponse controls={NO_TABLE_TOOLBAR}>
++        {details}
++      </FilePathAwareMessageResponse>
++    </div>
++  );
++}
+diff --git a/web/src/components/blocks/AeOptionTile.test.tsx b/web/src/components/blocks/AeOptionTile.test.tsx
+index 944fc3ea606a538fbebb826afb4cf8a50b812b56..58bb80bbc773566b13aca75f20784ddea8468096 100644
+--- a/web/src/components/blocks/AeOptionTile.test.tsx
++++ b/web/src/components/blocks/AeOptionTile.test.tsx
+@@ -1,5 +1,6 @@
+-import { cleanup, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it } from "vitest";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { AeOptionTile, aeTileGridClass } from "./AeOptionTile";
+ 
+ afterEach(cleanup);
+@@ -7,7 +8,7 @@ afterEach(cleanup);
+ describe("AeOptionTile", () => {
+   it("does not draw an unchecked recommended choice as selected", () => {
+     render(<AeOptionTile type="radio" id="a" label="All five (Recommended)" />);
+-    const tile = screen.getByText("All five").closest("label")!;
++    const tile = screen.getByText("All five").closest("[data-recommended]")!;
+     expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(false);
+     expect(screen.getByText("Recommended")).toBeDefined();
+     // The selected look is only ever conditional on a checked input.
+@@ -18,6 +19,71 @@ describe("AeOptionTile", () => {
+   });
+ });
+ 
++describe("AeOptionTile details", () => {
++  const DETAILS = "| a | b |\n|---|---|\n| 1 | 2 |\n\n[the log](https://example.com/log)";
++  const tile = (extra: Partial<Parameters<typeof AeOptionTile>[0]> = {}) => {
++    const onChange = vi.fn();
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <AeOptionTile
++          type="radio"
++          id="a"
++          label="Rename"
++          description="Rename it."
++          details={DETAILS}
++          onChange={onChange}
++          {...extra}
++        />
++      </QueryClientProvider>,
++    );
++    return onChange;
++  };
++
++  it("has no button for a summary alone", () => {
++    tile({ details: undefined });
++    expect(screen.queryByRole("button")).toBeNull();
++    expect(screen.getByText("Rename it.")).toBeDefined();
++  });
++
++  it("opens and closes the details without picking the choice", () => {
++    const onChange = tile();
++    const button = screen.getByRole("button", { name: "Details for Rename" });
++    expect(button.getAttribute("aria-expanded")).toBe("false");
++    expect(button.closest("label")).toBeNull();
++    fireEvent.click(button);
++    expect(button.getAttribute("aria-expanded")).toBe("true");
++    const panel = screen.getByTestId("ask-user-question-option-details");
++    expect(button.getAttribute("aria-controls")).toBe(panel.id);
++    expect(panel.closest("label")).toBeNull();
++    expect(panel.querySelector("table")).not.toBeNull();
++    fireEvent.click(panel.querySelector("a")!);
++    fireEvent.click(panel);
++    expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(false);
++    expect(onChange).not.toHaveBeenCalled();
++    fireEvent.click(button);
++    expect(screen.queryByTestId("ask-user-question-option-details")).toBeNull();
++  });
++
++  it("opens the details when the choice is picked, only when asked to", () => {
++    tile({ openOnPick: true });
++    fireEvent.click(screen.getByRole("radio"));
++    expect(screen.queryByTestId("ask-user-question-option-details")).not.toBeNull();
++  });
++
++  it("leaves the details shut on a pick that is not asked to open them", () => {
++    tile({ type: "checkbox" });
++    fireEvent.click(screen.getByRole("checkbox"));
++    expect(screen.queryByTestId("ask-user-question-option-details")).toBeNull();
++  });
++
++  it("keeps details the person opened when the choice is picked", () => {
++    tile({ openOnPick: true });
++    fireEvent.click(screen.getByRole("button"));
++    fireEvent.click(screen.getByRole("radio"));
++    expect(screen.queryByTestId("ask-user-question-option-details")).not.toBeNull();
++  });
++});
++
+ const TWO = "@md/askq:grid-cols-2";
+ const THREE = "@xl/askq:grid-cols-3";
+ 
+@@ -33,3 +99,10 @@ describe("aeTileGridClass", () => {
+     expect(aeTileGridClass(count)).toBe(["grid grid-cols-1 gap-2", ...columns].join(" "));
+   });
+ });
++
++describe("aeTileGridClass details", () => {
++  it("lets tiles keep their own height only when a choice has details", () => {
++    expect(aeTileGridClass(2, { details: true })).toContain("items-start");
++    expect(aeTileGridClass(2, { details: false })).not.toContain("items-start");
++  });
++});
+diff --git a/web/src/components/blocks/AeOptionTile.tsx b/web/src/components/blocks/AeOptionTile.tsx
+index de0d6dc3531ea2b93a1e091c8d207598a27161ce..949084ae41f6a506b9af4980c974544dba590b5c 100644
+--- a/web/src/components/blocks/AeOptionTile.tsx
++++ b/web/src/components/blocks/AeOptionTile.tsx
+@@ -1,15 +1,21 @@
+-// One choice of a question pop-up as a tile (omnigent-ae, 2026-11-30). The tile is the
+-// native input's own <label>, so keyboard and screen reader behaviour are the input's.
++// One choice of a question pop-up as a tile (omnigent-ae, 2026-11-30). The name and summary line
++// are the native input's own <label>, so keyboard and screen reader behaviour are the input's.
++// 2026-12-02: a choice with details gets a "Details" button beside that label and a panel below
++// it. Both sit outside the label (a button inside a label is invalid), so neither selects.
+ 
+-import type { InputHTMLAttributes } from "react";
++import { ChevronDownIcon } from "lucide-react";
++import { type InputHTMLAttributes, useState } from "react";
+ import { aeOptionLabel } from "@/lib/aeReadFirst";
+-import { AE_TILE_BASE, AE_TILE_CHECKED } from "@/lib/aeTile";
++import { AE_TILE_CHECKED } from "@/lib/aeTile";
+ import { cn } from "@/lib/utils";
++import { AeOptionDetails } from "./AeOptionDetails";
+ 
+ /** Columns follow the card's width: 3 or 6 choices go three across when wide; 2, 4 or more two. */
+-export function aeTileGridClass(count: number): string {
++export function aeTileGridClass(count: number, opts?: { details?: boolean }): string {
+   return cn(
+     "grid grid-cols-1 gap-2",
++    // An opened tile must not stretch its neighbour.
++    opts?.details && "items-start",
+     (count === 2 || count >= 4) && "@md/askq:grid-cols-2",
+     (count === 3 || count === 6) && "@xl/askq:grid-cols-3",
+   );
+@@ -18,30 +24,69 @@ export function aeTileGridClass(count: number): string {
+ interface AeOptionTileProps extends InputHTMLAttributes<HTMLInputElement> {
+   id: string;
+   label: string;
++  /** The one summary line. */
+   description?: string;
++  /** Markdown under the "Details" button; no button without it. */
++  details?: string;
++  /** Picking the choice opens its details (a single-select question). */
++  openOnPick?: boolean;
+ }
+ 
+-export function AeOptionTile({ label, description, ...input }: AeOptionTileProps) {
++export function AeOptionTile({
++  label,
++  description,
++  details,
++  openOnPick = false,
++  ...input
++}: AeOptionTileProps) {
+   const { text, recommended } = aeOptionLabel(label);
++  const [open, setOpen] = useState(false);
++  const panelId = `${input.id}__details`;
+   return (
+-    <label
+-      htmlFor={input.id}
++    <div
+       data-recommended={recommended ? "true" : "false"}
+       // Only a checked tile looks selected; a recommended one is told apart by its tag.
+-      className={`${AE_TILE_BASE} ${AE_TILE_CHECKED}`}
++      className={`flex min-h-11 min-w-0 flex-wrap items-start rounded-lg border bg-muted/40 text-ui text-foreground hover:bg-muted ${AE_TILE_CHECKED}`}
+     >
+-      <input {...input} className="mt-1 shrink-0" />
+-      <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
+-        <span className="flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
+-          <span className="min-w-0 font-medium">{text}</span>
+-          {recommended && (
+-            <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
+-              Recommended
+-            </span>
+-          )}
++      <label
++        htmlFor={input.id}
++        className="flex min-w-0 flex-1 basis-0 cursor-pointer items-start gap-2 px-3 py-2.5"
++      >
++        <input
++          {...input}
++          onChange={(event) => {
++            input.onChange?.(event);
++            if (openOnPick && details && event.target.checked) setOpen(true);
++          }}
++          className="mt-1 shrink-0"
++        />
++        <span className="flex min-w-0 flex-col items-start [overflow-wrap:anywhere]">
++          <span className="flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
++            <span className="min-w-0 font-medium">{text}</span>
++            {recommended && (
++              <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
++                Recommended
++              </span>
++            )}
++          </span>
++          {description && <span className="text-sm text-muted-foreground">{description}</span>}
+         </span>
+-        {description && <span className="text-sm text-muted-foreground">{description}</span>}
+-      </span>
+-    </label>
++      </label>
++      {details && (
++        <button
++          type="button"
++          aria-expanded={open}
++          aria-controls={panelId}
++          aria-label={`Details for ${text}`}
++          data-testid="ask-user-question-option-details-toggle"
++          onClick={() => setOpen((was) => !was)}
++          className="flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
++        >
++          Details
++          <ChevronDownIcon className={cn("size-4 transition-transform", open && "rotate-180")} />
++        </button>
++      )}
++      {details && open && <AeOptionDetails id={panelId} details={details} />}
++    </div>
+   );
+ }
+diff --git a/web/src/components/blocks/AskUserQuestionForm.stories.tsx b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+index ee7dc7b033abd05282b99b9b58f77d7c6786f5df..17929db33d4c6b50c5cb50c279c2d1475e348e9d 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.stories.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+@@ -155,6 +155,76 @@ export const NoReading = reading("Which library should the chart use?", "", [
+   "None",
+ ]);
+ 
++const FIX_DETAILS = [
++  "Rename `region` to `area` in the loader and its tests.",
++  "",
++  "| File | Change |",
++  "|---|---|",
++  "| `load_sales.py` | read `area` instead of `region` |",
++  "| `test_load_sales.py` | one fixture column renamed |",
++  "",
++  "```python",
++  'frame = frame.rename(columns={"region": "area"})  # a long line that has to scroll inside the tile, not widen it',
++  "```",
++].join("\n");
++
++export const DetailsInChoices: Story = {
++  args: {
++    questions: [
++      {
++        id: "fix",
++        question: "How should the failing import be fixed?",
++        header: "Fix",
++        multiSelect: false,
++        options: [
++          { label: "Rename the column (Recommended)", description: FIX_DETAILS },
++          {
++            label: "Skip the sheet",
++            description:
++              "Drop the second sheet from the load.\n\nThe totals will miss that sheet until it is fixed. [The run log](https://example.com/runs/1) shows which rows.",
++          },
++          { label: "Stop the load", description: "Leave last night's data in place." },
++        ],
++      },
++    ],
++  },
++  play: async ({ canvasElement }) => {
++    await userEvent.click(
++      requiredElement(canvasElement, "#fix-Rename\\ the\\ column\\ \\(Recommended\\)"),
++    );
++  },
++};
++
++export const DetailsMultiSelect: Story = {
++  args: {
++    questions: [
++      {
++        id: "extras",
++        question: "Which extras should ship with it?",
++        header: "Extras",
++        multiSelect: true,
++        options: [
++          { label: "Tests", description: "Cover the new path.\n\n- one unit test\n- one fixture" },
++          {
++            label: "Docs",
++            description: "Update the guide.\n\nOne paragraph and a changelog line.",
++          },
++          { label: "Nothing", description: "Ship the code alone." },
++        ],
++      },
++    ],
++  },
++};
++
++export const OwnerExampleOldStyle = reading(
++  "Which of the two should be applied?",
++  [
++    "**Option A.** Rename the column in the loader.",
++    "**Option B.** Skip the second sheet until it is fixed.",
++  ].join("\n\n"),
++  ["Option A (Recommended)", "Option B"],
++);
++
+ export const ExplainMoreFooter: Story = {
+   args: { ...NoReading.args, onExplainMore: () => undefined },
+ };
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index 5cef354131c0a009ce7cb52d72bf23e0126e06c5..5d3c7d78e99cce340db09d9e96b3cf71136e994d 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -191,3 +191,60 @@ describe("AskUserQuestionForm explain more", () => {
+     expect(onReject).not.toHaveBeenCalled();
+   });
+ });
++
++describe("AskUserQuestionForm details inside choices", () => {
++  const WITH_DETAILS = (multiSelect: boolean): ClaudeQuestion[] => [
++    {
++      question: "Which fix?",
++      multiSelect,
++      options: [
++        { label: "Rename", description: "Rename the column.\n\n| a | b |\n|---|---|\n| 1 | 2 |" },
++        { label: "Skip", description: "Skip the sheet." },
++      ],
++    },
++    { question: "Next one?", multiSelect: false, options: [{ label: "A" }, { label: "B" }] },
++  ];
++  const panels = () => screen.queryAllByTestId("ask-user-question-option-details");
++
++  it("shows the summary and a Details button only on the choice that has details", () => {
++    draw(WITH_DETAILS(false));
++    expect(screen.getByText("Rename the column.")).toBeDefined();
++    expect(screen.queryByText(/Skip the sheet/)).not.toBeNull();
++    expect(screen.getAllByRole("button", { name: /^Details for/ })).toHaveLength(1);
++    expect(panels()).toHaveLength(0);
++  });
++
++  it("opens a picked choice's details in a single-select question, and Details never picks", () => {
++    draw(WITH_DETAILS(false));
++    fireEvent.click(screen.getByRole("button", { name: "Details for Rename" }));
++    expect(panels()).toHaveLength(1);
++    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Rename/ }).checked).toBe(false);
++    fireEvent.click(screen.getByRole("button", { name: "Details for Rename" }));
++    fireEvent.click(screen.getByRole("radio", { name: /Rename/ }));
++    expect(panels()).toHaveLength(1);
++  });
++
++  it("does not open details on a pick in a multi-select question", () => {
++    draw(WITH_DETAILS(true));
++    fireEvent.click(screen.getByRole("checkbox", { name: /Rename/ }));
++    expect(panels()).toHaveLength(0);
++    fireEvent.click(screen.getByRole("button", { name: "Details for Rename" }));
++    expect(panels()).toHaveLength(1);
++    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /Rename/ }).checked).toBe(true);
++  });
++
++  it("starts the tiles shut again after Next and Prev", () => {
++    draw(WITH_DETAILS(false));
++    fireEvent.click(screen.getByRole("radio", { name: /Rename/ }));
++    expect(panels()).toHaveLength(1);
++    fireEvent.click(screen.getByTestId("ask-user-question-next"));
++    fireEvent.click(screen.getByTestId("ask-user-question-prev"));
++    expect(panels()).toHaveLength(0);
++  });
++
++  it("keeps a description with no line break whole, with no button", () => {
++    draw();
++    expect(screen.getByText("1 and 2.")).toBeDefined();
++    expect(screen.queryByRole("button", { name: /^Details/ })).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 913f6175d3c1d69059dd29043d2721db342dcd4b..0907d697a87f04e9a6f85b7b92780c60562cf988 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -35,7 +35,7 @@ import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-reac
+ import { type ChangeEvent, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+-import { aeSplitReading } from "@/lib/aeReadFirst";
++import { aeSplitDescription, aeSplitReading } from "@/lib/aeReadFirst";
+ import { AeOptionTile, aeTileGridClass } from "./AeOptionTile";
+ import { AeReadFirst } from "./AeReadFirst";
+ 
+@@ -229,6 +229,9 @@ export function AskUserQuestionForm({
+     (opt) => selectedLabels.includes(opt.label) && opt.preview,
+   );
+ 
++  const split = current.options.map((opt) => aeSplitDescription(opt.description ?? ""));
++  const hasDetails = split.some((part) => part.details);
++
+   const customRowId = `${currentKey}__custom`;
+   const customRowChecked = customSelected[currentKey] ?? false;
+   const customRowValue = customInputs[currentKey] ?? "";
+@@ -251,13 +254,7 @@ export function AskUserQuestionForm({
+       className="@container/askq flex min-w-0 flex-col gap-2 text-foreground"
+       data-testid="ask-user-question-form"
+     >
+-      {reading && (
+-        <AeReadFirst
+-          key={`reading:${currentKey}`}
+-          reading={reading}
+-          question
+-        />
+-      )}
++      {reading && <AeReadFirst key={`reading:${currentKey}`} reading={reading} question />}
+       <div className="flex items-center gap-2 text-sm text-muted-foreground">
+         <span data-testid="ask-user-question-progress">
+           Question {currentIndex + 1} of {questions.length}:
+@@ -278,8 +275,9 @@ export function AskUserQuestionForm({
+           {shown.question}
+         </legend>
+         <div className="flex flex-col gap-2">
+-          <div className={aeTileGridClass(current.options.length)}>
+-            {current.options.map((opt) => {
++          <div className={aeTileGridClass(current.options.length, { details: hasDetails })}>
++            {current.options.map((opt, at) => {
++              const { summary, details } = split[at]!;
+               const inputId = `${currentKey}-${opt.label}`;
+               if (current.multiSelect) {
+                 const sel = selections[currentKey];
+@@ -291,7 +289,8 @@ export function AskUserQuestionForm({
+                     checked={Array.isArray(sel) && sel.includes(opt.label)}
+                     onChange={() => handleMultiToggle(currentKey, opt.label)}
+                     label={opt.label}
+-                    description={opt.description}
++                    description={summary}
++                    details={details}
+                   />
+                 );
+               }
+@@ -304,7 +303,9 @@ export function AskUserQuestionForm({
+                   checked={selections[currentKey] === opt.label && !customSelected[currentKey]}
+                   onChange={() => handleSingleSelect(currentKey, opt.label)}
+                   label={opt.label}
+-                  description={opt.description}
++                  description={summary}
++                  details={details}
++                  openOnPick
+                 />
+               );
+             })}
+diff --git a/web/src/lib/aeReadFirst.test.ts b/web/src/lib/aeReadFirst.test.ts
+index 4d1c3ab7f6f548ad7816d41ee4eba9552206876a..18d8315c07ea6608149494c77f10eb6c7870462f 100644
+--- a/web/src/lib/aeReadFirst.test.ts
++++ b/web/src/lib/aeReadFirst.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { aeOptionLabel, aeSplitReading } from "./aeReadFirst";
++import { aeOptionLabel, aeSplitDescription, aeSplitReading } from "./aeReadFirst";
+ 
+ // The same table as `ae_omni_policies/tests/test_question_shape.py`. `null` = input unchanged.
+ const TABLE: [string, string, string | null][] = [
+@@ -54,3 +54,25 @@ describe("aeOptionLabel", () => {
+     }
+   });
+ });
++
++// The same table as `test_question_shape.py`: [input, summary, details].
++const DESCRIPTIONS: [string, string, string][] = [
++  ["Rename the column.", "Rename the column.", ""],
++  ["", "", ""],
++  ["Summary\nDetails here", "Summary", "Details here"],
++  ["Summary\n\nDetails\n\n- a\n- b\n\n", "Summary", "Details\n\n- a\n- b"],
++  ["Summary\n", "Summary", ""],
++  ["Summary\n \t\n", "Summary", ""],
++  ["\n\nSummary\nDetails", "Summary", "Details"],
++  ["Summary  \r\n\r\nDetails", "Summary", "Details"],
++  ["  Summary \n  indented code", "Summary", "  indented code"],
++  ["\n \n", "", ""],
++  ["S\u00a0x\nD", "S\u00a0x", "D"],
++  ["\u001c\nD", "\u001c", "D"],
++];
++
++describe("aeSplitDescription", () => {
++  it.each(DESCRIPTIONS)("splits %j", (input, summary, details) => {
++    expect(aeSplitDescription(input)).toEqual({ summary, details });
++  });
++});
+diff --git a/web/src/lib/aeReadFirst.ts b/web/src/lib/aeReadFirst.ts
+index fba147b6b74350f7fab20e5702bed576bf35fe9e..f90bfd1c3bf5665af67abc6b59abfed8b2b8933a 100644
+--- a/web/src/lib/aeReadFirst.ts
++++ b/web/src/lib/aeReadFirst.ts
+@@ -40,3 +40,25 @@ export function aeOptionLabel(label: string): { text: string; recommended: boole
+   const text = label.replace(RECOMMENDED, "");
+   return text && text !== label ? { text, recommended: true } : { text: label, recommended: false };
+ }
++
++export interface AeSplitDescription {
++  /** The text before the first line break: the one line a tile shows. */
++  summary: string;
++  /** Markdown after it, blank lines trimmed; empty when there is none. */
++  details: string;
++}
++
++/**
++ * A choice's description as a summary line and details (2026-12-02). A description with no line
++ * break, or nothing after it, is a summary alone. `split_description` in
++ * `ae_omni_policies/question_shape.py` follows the same rule.
++ */
++export function aeSplitDescription(text: string): AeSplitDescription {
++  const lines = text.replace(/\r\n/g, "\n").split("\n");
++  if (lines.length === 1) return { summary: text, details: "" };
++  while (lines.length > 0 && BLANK.test(lines[0]!)) lines.shift();
++  const summary = (lines.shift() ?? "").replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "");
++  while (lines.length > 0 && BLANK.test(lines[0]!)) lines.shift();
++  while (lines.length > 0 && BLANK.test(lines[lines.length - 1]!)) lines.pop();
++  return { summary, details: lines.join("\n") };
++}

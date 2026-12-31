@@ -63,7 +63,7 @@ patches-rebase base="origin/main":
 # publishing workflow against the repo's standards and actionlint. shellcheck
 # and actionlint skip with a warning when absent; CI installs both.
 #
-# The policies and deploy suites run under pytest-xdist (`-n auto`, 2026-11-09):
+# The policies and deploy suites run under pytest-xdist (2026-11-09):
 # serially they were the whole critical path of CI (policies 510 s, deploy 79 s,
 # about 46 s and 18 s on the 32-core box). The extension suite is 4 tests and
 # stays serial; starting the workers would cost more than it saves.
@@ -73,15 +73,17 @@ patches-rebase base="origin/main":
 # suite loads upstream's tests/conftest.py, whose override gives each worker its
 # own folder; tests/deploy does not load it and has no visual snapshots.
 #
-# GitHub-hosted runners run both suites serially (`-n 0`). The fallback rerun of
-# the merge of https://github.com/analyticendeavors/omnigent-ae/pull/526 on
-# 2026-11-09 took 731 s for the policies suite on ubuntu-latest with xdist,
-# against 370 to 491 s serially on the same runner type two days earlier; the
-# deploy suite took 160 s against 111 to 153 s. On the box the policies suite
-# pinned to 4 cores took 110 s with xdist against 372 s serially, so the slowdown
-# belongs to the hosted runner, not to the worker count. Root cause not pinned down.
-# RUNNER_ENVIRONMENT is set by GitHub Actions; it is unset locally and on the box.
-xdist_workers := if env_var_or_default("RUNNER_ENVIRONMENT", "") == "github-hosted" { "0" } else { "auto" }
+# Workers by runner (2026-12-24). RUNNER_ENVIRONMENT is set by GitHub Actions
+# (`self-hosted`, which the box runners report, or `github-hosted`) and unset locally.
+# - Box: 8. `auto` started 16 (the physical cores), and one policies suite then held
+#   6.7 GB, against 5.3 GB with 12 and 4.1 GB with 8. Five runners share 32 GB, and
+#   the kernel killed test processes at 7 moments from 2026-12-22 to 24.
+# - GitHub: 2. Timed once on 2026-12-24 (run 51644990158): the policies suite took 37 m 55 s
+#   and the whole step 42 m, all passed, against 45 to 51 m for that suite serially on
+#   2026-12-21 to 24 and a 55-minute step limit. xdist was slower there with `auto` on
+#   2026-11-09, likely because `auto` gave one worker on that 2-core machine; not confirmed.
+# - Anywhere else: `auto`.
+xdist_workers := if env_var_or_default("RUNNER_ENVIRONMENT", "") == "self-hosted" { "8" } else if env_var_or_default("RUNNER_ENVIRONMENT", "") == "github-hosted" { "2" } else { "auto" }
 
 # The AE packages' suites, on upstream's venv and fixtures, then the deploy checks.
 test:
@@ -89,13 +91,44 @@ test:
     cd upstream && uv run --no-sync pytest ../packages/ae_omni_extension/tests -q -p no:cacheprovider
     cd upstream && uv run --no-sync pytest ../tests/deploy -q -p no:cacheprovider -p no:playwright_visual_snapshot -n {{xdist_workers}} ${DEPLOY_MARKER:+-m "$DEPLOY_MARKER"}
 
+# Access broker (2026-12-24): the small Azure Function that runs listed jobs for a box with no
+# rights of its own. Its own venv and hashed lock, apart from upstream's. Compile commands:
+#   cd packages/ae_access_broker && uv pip compile --python-platform x86_64-manylinux_2_28 \
+#     --generate-hashes --python-version 3.12 --only-binary :all: requirements.in -o requirements.lock
+#   then the same with `-c requirements.lock requirements-runtime.in -o requirements-runtime.lock`
+# pip-audit is advisory: it prints advisories and never fails the recipe.
+#
+# Install the access broker's locked environment and run its tests (nothing deploys it).
+access-broker-test:
+    cd packages/ae_access_broker && uv venv --python 3.12 --clear .venv
+    cd packages/ae_access_broker && uv pip install --python .venv/bin/python --require-hashes --only-binary :all: -r requirements.lock
+    cd packages/ae_access_broker && .venv/bin/python -m pytest -q -p no:cacheprovider
+    -cd packages/ae_access_broker && .venv/bin/pip-audit --disable-pip -r requirements.lock --require-hashes || echo "pip-audit reported advisories or could not run (advisory only)"
+
 # ruff.toml at the repo root carries the same rule set for tests/ and the
 # scripts named here; each package keeps its own [tool.ruff].
 #
 # Ruff over the AE packages, tests/ and the Python scripts with upstream's ruff.
 lint:
-    cd upstream && uv run --no-sync ruff check ../packages ../tests ../scripts/ae-health.py ../scripts/docs-coverage.py ../scripts/leak-scan.py
-    cd upstream && uv run --no-sync ruff format --check ../packages ../tests ../scripts/ae-health.py ../scripts/docs-coverage.py ../scripts/leak-scan.py
+    cd upstream && uv run --no-sync ruff check ../packages ../tests ../scripts/ae-health.py ../scripts/docs-coverage.py ../scripts/leak-scan.py ../scripts/changelog.py
+    cd upstream && uv run --no-sync ruff format --check ../packages ../tests ../scripts/ae-health.py ../scripts/docs-coverage.py ../scripts/leak-scan.py ../scripts/changelog.py
+
+# Changelog fragments (2026-12-15, docs/changelog.d/README.md). `just changelog` prints the
+# unfolded entries newest first; `just changelog-check` runs CI's check on every commit of this
+# branch since it left origin/main; `just changelog-fold` is the once-per-public-release
+# fold PR's one command: it moves every fragment into docs/CHANGELOG.md and deletes the files.
+#
+# Unfolded changelog entries, newest first.
+changelog:
+    python3 scripts/changelog.py show
+
+# The pull request check from ci.yml, run over this branch's commits since origin/main.
+changelog-check:
+    python3 scripts/changelog.py check --base "$(git merge-base origin/main HEAD)" --head HEAD --branch "$(git branch --show-current)"
+
+# Fold every fragment into docs/CHANGELOG.md under a dated section (`just changelog-fold 2026-12-20`).
+changelog-fold date=`date +%F`:
+    python3 scripts/changelog.py fold --date {{date}}
 
 # Added 2026-10-28 (docs/LEAK-SCAN.md). `just leak-scan tree --ref HEAD` scans the committed
 # tree; `just leak-scan diff --base origin/main --head HEAD` scans what a PR would add.
@@ -219,16 +252,19 @@ triage-fixtures skills:
 # Lint, type-check and the vitest suites the patch series adds or touches (the list is the web-test recipe) in upstream's web workspace.
 web-check: web-lint web-test
 
+# tsc needs a little over 2 GB, which is Node's default limit on GitHub's small runners, where
+# a failed box job is rerun: there it ran out of memory (2026-12-16). The box defaults to 4 GB.
+#
 # Upstream's lint and type-check over the whole web workspace.
 web-lint:
     cd upstream && pnpm install --frozen-lockfile --filter web
     cd upstream && pnpm --filter web run lint
-    cd upstream && pnpm --filter web run type-check
+    cd upstream && NODE_OPTIONS=--max-old-space-size=4096 pnpm --filter web run type-check
 
 # The vitest suites in the web-check list; `shard` is vitest's `--shard` (index/count).
 web-test shard="1/1":
     cd upstream && pnpm install --frozen-lockfile --filter web
-    cd upstream && pnpm --filter web exec vitest run --testTimeout=15000 --shard={{shard}} src/lib/aeLabels src/lib/aeSlotLimit src/lib/aeAppBadge src/lib/aeBadgeScope src/pages/settings/AeBadgeScopeSetting src/components/AeStatusIcon src/components/AeSlotsPill src/components/AeSessionChip src/shell/ChatHeader src/shell/HeaderConversationMenu src/shell/aePinFamily src/shell/AePinFamilyChoice src/lib/aePinnedOrder src/shell/Sidebar src/shell/AeStatusMenu src/extensions/ExtensionPrimaryNavigation src/lib/aeAttention src/components/AeAttentionBadge src/extensions/services src/extensions/rpc/validation.aeShare src/extensions/sdkSessions src/lib/aeSplitLayout src/pages/AeSplitPage src/components/AePlanLimits src/components/AeContextCategories src/components/aeContextUsage src/components/aeSessionContext src/components/AeTeamControl src/lib/aeTeam src/lib/aeTeamPresets src/store/chatStore.test src/lib/sessionsApi.test src/lib/aeRunCommand src/lib/aeTerminalInput src/components/AeRunCodeButton src/components/AePrCards src/components/AeInlinePrCards src/lib/aePrReceipt src/lib/aeReviewOffer src/shell/PullRequestPanel src/shell/ForkSessionDialog src/shell/AeForkClaudeAccount src/shell/ClaudeAccounts src/shell/AeClaudeAccountSubmenu src/lib/aeSharedClaudeAccounts src/lib/aeClaudeAccount src/shell/AeSwitchFamilyDialog src/shell/AeSessionClaudeAccountGroup src/components/blocks/BlockRenderer src/components/blocks/ApprovalCard src/components/blocks/AeApprovalPreview src/components/blocks/AeClampedMessage src/pages/ApprovePage src/lib/aeSlotsFull src/components/blocks/AeSlotsFullBody src/lib/aeTablerIcon src/components/AeTablerIconPicker src/components/ProjectIconPicker src/shell/ProjectRowIcon src/components/AeTerminalPaste src/lib/aeContextTone src/components/composer/ComposerContextRing src/pages/InboxPage src/lib/aeExternalUrls src/pages/ChatPage.composer src/pages/ChatPage.mention src/pages/ChatPage.statusLine src/components/AeFastMode src/lib/aeFastMode src/components/KeyboardShortcut src/shell/aeAgentsPaneModel src/shell/aeAgentsGraphLayout src/shell/AeAgentsSections src/shell/SubagentsPanel src/shell/SubagentsGraphView src/lib/aeSessionRail src/shell/AeSessionRail src/components/aeRail src/lib/aeRailTriage src/lib/aeRailScheduled src/lib/aeRailSentFiles src/lib/aeSessionActivity src/hooks/aeSessionActivityHooks src/components/AeSessionActivity src/components/AeSessionHoverStatus src/components/AePrLinkHoverCard src/lib/aeEffortDefault src/lib/aeSessionPeek src/lib/aeSuggestion src/store/aeSuggestion src/components/composer/ChatComposer.aeSuggestion src/components/composer/ChatComposer.test src/lib/aeComposerTight src/lib/aeSpeechText src/lib/aeSpeakReplies src/hooks/useAeSpeakReplies src/components/AeSpeakRepliesButton src/lib/aeCloudVoice src/lib/aeAudioDevices src/lib/aeVoiceMode src/lib/aeVoiceEcho src/hooks/useVoiceDictationHotkey src/hooks/useAeVoiceMode src/lib/aeVoiceSnips src/hooks/useAeVoiceSnips src/lib/aeMicLevel src/lib/aeVoicePlayback src/lib/aeVoiceLog src/components/AeVoicePanel src/components/AeVoiceStartButton src/hooks/useAeVoiceTyping src/hooks/useAeVoiceStart src/components/ComposerMicButton src/store/aeLastEventAt src/components/SessionStateBadge src/pages/settings/AeChatSettingsSection src/shell/settingsNav src/pages/SettingsPage.test src/shell/AppShell.aeSessionRail src/lib/aeActiveTurn src/components/chat/Transcript.activeTurn src/lib/aePolicyEdit src/components/AePolicyEditButton src/pages/PoliciesPage src/hooks/useDefaultPolicies src/lib/aeTokenDefrag src/components/AeTokenDefrag src/lib/aeSessionOrder src/lib/aeTriage src/lib/aeFamily src/lib/sidebarViewPreferences src/hooks/useAeSidebarOrder src/shell/aeSidebarStore src/pages/settings/AeSessionListSetting src/lib/aeClaudeModels src/hooks/useAeModelWatch src/shell/NewChatDialog.test src/hooks/useHosts src/hooks/useAePickedClaudeAccount src/hooks/useAeSwitchClaudeAccount src/lib/aeActionDock src/components/AeActionDock src/lib/aeCompactPlan src/lib/aeQueuePersist src/lib/aeLimitGate src/lib/aeRoles src/pages/settings/AeRolesSettingsSection src/lib/aeStartOn src/lib/aeSessionRoles src/hooks/useAeSessionPreset src/hooks/useIdleNotifications src/lib/aeLeadModel src/lib/aeReviewers src/pages/settings/AeReviewerRows src/hooks/useAeReviewerAgents src/pages/settings/AePresetInsightsBlock src/lib/aeSettingHints src/components/AeHint src/lib/aeCodexModels src/lib/aeModelFold src/pages/settings/AeFoldPicker src/lib/aeModelUpdates src/pages/settings/AeModelUpdates src/components/AeModelChangeBand src/lib/aeLeadRowSlots src/lib/aeSpendDisplay src/pages/settings/AeSpendDisplaySetting src/lib/aeModelChange src/lib/aeSessionLinks src/components/blocks/ChatMarkdown src/components/blocks/AeSessionLink src/components/blocks/AeChatFileActions src/lib/aePasteRepair src/hooks/useComposerAttachments src/lib/aeFamilyPrompts src/lib/aeChoiceButtons src/pages/settings/AeChildPromptSettings src/lib/aeBuildCheck src/components/AeReloadNotice src/hooks/useBrowserAgentRelay src/lib/aeBrowserTypedAction
+    cd upstream && pnpm --filter web exec vitest run --testTimeout=15000 --shard={{shard}} src/lib/aeLabels src/lib/aeSlotLimit src/lib/aeHeldMessages src/store/aeHeldBubbles src/lib/aeAppBadge src/lib/aeBadgeScope src/pages/settings/AeBadgeScopeSetting src/components/AeStatusIcon src/components/AeSlotsPill src/components/AeSessionChip src/shell/ChatHeader src/shell/HeaderConversationMenu src/shell/aePinFamily src/shell/AePinFamilyChoice src/lib/aePinnedOrder src/shell/Sidebar src/shell/AeStatusMenu src/extensions/ExtensionPrimaryNavigation src/lib/aeAttention src/components/AeAttentionBadge src/extensions/services src/extensions/rpc/validation.aeShare src/extensions/sdkSessions src/lib/aeSplitLayout src/lib/aeReadingFold src/pages/AeSplitPage src/components/AePlanLimits src/components/AeContextCategories src/components/aeContextUsage src/components/aeSessionContext src/components/AeTeamControl src/lib/aeTeam src/lib/aeTeamPresets src/store/chatStore.test src/lib/sessionsApi.test src/lib/aeRunCommand src/lib/aeTerminalInput src/components/AeRunCodeButton src/components/AePrCards src/components/AeInlinePrCards src/lib/aePrReceipt src/lib/aeReviewOffer src/shell/PullRequestPanel src/shell/ForkSessionDialog src/shell/AeForkClaudeAccount src/shell/ClaudeAccounts src/shell/AeClaudeAccountSubmenu src/lib/aeSharedClaudeAccounts src/lib/aeClaudeAccount src/shell/AeSwitchFamilyDialog src/shell/AeSessionClaudeAccountGroup src/components/blocks/BlockRenderer src/components/blocks/ApprovalCard src/components/blocks/AeApprovalPreview src/components/blocks/AeClampedMessage src/pages/ApprovePage src/lib/aeSlotsFull src/components/blocks/AeSlotsFullBody src/lib/aeTablerIcon src/components/AeTablerIconPicker src/components/ProjectIconPicker src/shell/ProjectRowIcon src/components/AeTerminalPaste src/lib/aeContextTone src/components/composer/ComposerContextRing src/pages/InboxPage src/lib/aeExternalUrls src/pages/ChatPage.composer src/pages/ChatPage.mention src/pages/ChatPage.statusLine src/components/AeFastMode src/lib/aeFastMode src/components/KeyboardShortcut src/shell/aeAgentsPaneModel src/shell/aeAgentsGraphLayout src/shell/AeAgentsSections src/shell/SubagentsPanel src/shell/SubagentsGraphView src/lib/aeSessionRail src/shell/AeSessionRail src/components/aeRail src/lib/aeRailTriage src/lib/aeRailScheduled src/lib/aeRailSentFiles src/lib/aeSessionActivity src/hooks/aeSessionActivityHooks src/components/AeSessionActivity src/components/AeSessionHoverStatus src/components/AePrLinkHoverCard src/lib/aeEffortDefault src/lib/aeSessionPeek src/lib/aeSuggestion src/store/aeSuggestion src/components/composer/ChatComposer.aeSuggestion src/components/composer/ChatComposer.test src/components/composer/AeGitModeChip src/lib/aeGitMode src/lib/aeComposerTight src/lib/aeSpeechText src/lib/aeSpeakReplies src/hooks/useAeSpeakReplies src/components/AeSpeakRepliesButton src/lib/aeCloudVoice src/lib/aeAudioDevices src/lib/aeVoiceMode src/lib/aeVoiceEcho src/hooks/useVoiceDictationHotkey src/hooks/useAeVoiceMode src/lib/aeVoiceSnips src/hooks/useAeVoiceSnips src/lib/aeMicLevel src/lib/aeVoicePlayback src/lib/aeVoiceLog src/components/AeVoicePanel src/components/AeVoiceStartButton src/hooks/useAeVoiceTyping src/hooks/useAeVoiceStart src/components/ComposerMicButton src/store/aeLastEventAt src/components/SessionStateBadge src/pages/settings/AeChatSettingsSection src/shell/settingsNav src/pages/SettingsPage.test src/shell/AppShell.aeSessionRail src/lib/aeActiveTurn src/components/chat/Transcript.activeTurn src/components/chat/Transcript.noSpacer src/components/chat/Transcript.secret src/components/aeSecret src/lib/aeSecretRequest src/components/chat/Transcript.access src/components/aeAccess src/pages/ChatPage.historyLoad src/lib/aePolicyEdit src/components/AePolicyEditButton src/pages/PoliciesPage src/hooks/useDefaultPolicies src/lib/aeTokenDefrag src/components/AeTokenDefrag src/lib/aeSessionOrder src/lib/aeTriage src/lib/aeFamily src/lib/sidebarViewPreferences src/hooks/useAeSidebarOrder src/shell/aeSidebarStore src/pages/settings/AeSessionListSetting src/lib/aeClaudeConnectors src/lib/aeBoxSignIn src/components/aeConnectors src/hooks/useAeClaudeConnectors src/pages/settings/AeClaudeConnectorsCard src/pages/settings/SettingsAiAccountsSection src/lib/aeClaudeModels src/hooks/useAeModelWatch src/shell/NewChatDialog.test src/hooks/useHosts src/hooks/useAePickedClaudeAccount src/hooks/useAeSwitchClaudeAccount src/lib/aeActionDock src/components/AeActionDock src/lib/aeCompactPlan src/lib/aeQueuePersist src/lib/aeLimitGate src/lib/aeRoles src/pages/settings/AeRolesSettingsSection src/lib/aeStartOn src/lib/aeSessionRoles src/hooks/useAeSessionPreset src/hooks/useIdleNotifications src/lib/aeLeadModel src/lib/aeReviewers src/pages/settings/AeReviewerRows src/hooks/useAeReviewerAgents src/pages/settings/AePresetInsightsBlock src/lib/aeSettingHints src/components/AeHint src/lib/aeCodexModels src/lib/aeModelFold src/pages/settings/AeFoldPicker src/lib/aeModelUpdates src/pages/settings/AeModelUpdates src/components/AeModelChangeBand src/lib/aeLeadRowSlots src/lib/aeSpendDisplay src/pages/settings/AeSpendDisplaySetting src/lib/aeModelChange src/lib/aeSessionLinks src/components/blocks/ChatMarkdown src/components/blocks/AeChatWorkspaceImage src/components/ai-elements/aeChatImages src/lib/aeChatImageCache src/components/blocks/AeSessionLink src/components/blocks/AeChatFileActions src/lib/aePasteRepair src/hooks/useComposerAttachments src/lib/aeFamilyPrompts src/lib/aeChoiceButtons src/lib/aeTypedAnswer src/components/blocks/AeChoiceButtons src/lib/aeMasterCard src/lib/aeSafeReading src/lib/aeAskCard src/components/blocks/AeQuestionCard src/components/blocks/AeAskCard src/lib/aeFixCard src/components/blocks/AeFixListCard src/lib/aeFinishedCard src/components/blocks/AeFinishedListCard src/lib/aeQueueCard src/lib/aeServerNote src/components/blocks/AeServerNoteCard src/components/blocks/AeQueueCard src/pages/settings/AeChildPromptSettings src/lib/aeBuildCheck src/components/AeReloadNotice src/hooks/useBrowserAgentRelay src/components/BrowserPane/BrowserPane.test src/hooks/useBrowserTabs src/lib/aeBrowserRevealAgentTab src/lib/aeBrowserTypedAction src/lib/aeProgress src/hooks/useAeProgress src/components/aeProgress src/lib/aeWaitingCards src/lib/aeWaitingPoll src/lib/aeWaitingRefresher src/lib/aeWaitingRefused src/lib/aeOneList src/lib/aePromptItem src/lib/aeStoppedDismiss src/lib/aeStoppedRow src/lib/aeStoppedSent src/lib/aeComposerAnswer src/lib/aeWaitingRound3 src/lib/aeQueuedActions src/pages/QueuedMessagesStrip src/hooks/SessionUpdatesProvider.aeCards src/hooks/useAeClosedCards src/hooks/useSessionState src/lib/aeRailChildChats src/canvas/SessionCard src/lib/aeChoiceCard src/lib/aeRevealTop src/hooks/useAeRevealTop src/hooks/useAeArmed src/components/blocks/AeActionTile src/components/blocks/AeAnsweredLine src/lib/aeReadFirst src/lib/aeJumpPill src/lib/aeJumpToCard src/lib/aeWaitingHold src/lib/aeRowsSeen src/hooks/useAeStepIntoView src/components/blocks/AeReadFirst src/lib/aeExplainMore src/components/blocks/AskUserQuestionForm src/components/chat/CodexQuestionCard src/components/blocks/AeOptionTile src/components/blocks/AeApprovalSummary src/lib/aeApprovalSummary src/lib/aePermissionActions src/components/blocks/AePermissionClicks src/lib/aeApprovalToast src/hooks/useAeAiSummary src/hooks/useApproveHotkey src/lib/sse src/components/AeDockChildPrompt src/lib/blockStream src/lib/renderItems src/lib/aeCardKeys src/hooks/useAeCardKeys src/components/blocks/AeCardKeys.cards
 
 # The page's bundle is committed (upstream's asset resolver reads it from the
 # installed package, and the image needs no Node), so the build must be
@@ -238,13 +274,17 @@ web-test shard="1/1":
 # The page's vitest suite (web/test, jsdom: the lot's Resume flow and card
 # toggle) runs before the build, so CI's web job covers it (2026-09-24).
 #
+# The streams site's page (2026-12-11) is a second build into streams/; the check covers both folders, and an
+# untracked built file fails it too.
+#
 # Type-check and test the Parking Lot page, rebuild its bundle, fail if the committed dist drifted.
 ext-build:
     cd packages/ae_omni_extension/web && pnpm install --frozen-lockfile
     cd packages/ae_omni_extension/web && pnpm run type-check
     cd packages/ae_omni_extension/web && pnpm run test
     cd packages/ae_omni_extension/web && pnpm run build
-    git diff --exit-code -- packages/ae_omni_extension/src/ae_omni_extension/dist
+    git diff --exit-code -- packages/ae_omni_extension/src/ae_omni_extension/dist packages/ae_omni_extension/src/ae_omni_extension/streams
+    test -z "$(git status --porcelain -- packages/ae_omni_extension/src/ae_omni_extension/dist packages/ae_omni_extension/src/ae_omni_extension/streams)"
 
 # upstream's own diagnostic for the installed extension: manifest accepted,
 # bundle resolved from the package (`setup` installs it editable).
@@ -267,7 +307,7 @@ ext-doctor:
 # six; the inner files alone finish well inside the first 90 seconds. New
 # tests/inner files go on the second line.
 upstream-smoke:
-    cd upstream && uv run --no-sync pytest tests/policies tests/extensions tests/server/test_item_observers.py tests/server/test_ae_turn_edges.py tests/server/test_ae_prompt_running.py tests/server/test_elicitation_observers.py tests/server/scheduled/test_retention.py tests/server/scheduled/test_task_project.py tests/server/test_host_connect_observers.py tests/server/test_identity_migration.py tests/server/test_identity_migration_extra.py tests/server/integration/test_ae_team.py tests/runner/test_ae_fast_mode.py tests/runner/test_ae_context_usage.py tests/runner/test_ae_launch_effort.py tests/server/routes/test_ae_context_usage_routes.py tests/server/routes/test_ae_mcp_status_routes.py tests/server/routes/test_ae_session_activity.py tests/server/routes/test_ae_fast_mode_routes.py tests/server/test_openapi_drift.py tests/server/routes/test_ae_fork_claude_account.py tests/onboarding/test_ae_shared_claude_accounts.py tests/onboarding/test_claude_accounts.py tests/server/test_ae_child_model.py tests/harnesses/claude_native/forwarder/test_ae_subagent_model.py tests/harnesses/claude_native/test_framework_context_gate.py tests/harnesses/claude_native/forwarder/test_status.py tests/server/routes/test_ae_default_policy_params.py tests/server/routes/test_default_policies.py tests/server/integration/test_default_policy_routes.py tests/stores/test_ae_update_default_factory_params.py tests/harnesses/claude_native/test_ae_launch_account.py tests/runner/test_app_claude_native_launch_args.py tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py tests/harnesses/codex_native/forwarder/test_ae_prompt_suggest.py tests/server/integration/test_ae_session_suggestion.py tests/runner/test_ae_gh_auth_cache.py -q -m "not databricks"
+    cd upstream && uv run --no-sync pytest tests/policies tests/extensions tests/server/test_item_observers.py tests/server/test_ae_turn_edges.py tests/server/test_ae_prompt_running.py tests/server/test_elicitation_observers.py tests/server/scheduled/test_retention.py tests/server/scheduled/test_task_project.py tests/server/test_host_connect_observers.py tests/server/test_identity_migration.py tests/server/test_identity_migration_extra.py tests/server/integration/test_ae_team.py tests/runner/test_ae_fast_mode.py tests/runner/test_ae_context_usage.py tests/runner/test_ae_launch_effort.py tests/server/routes/test_ae_context_usage_routes.py tests/server/routes/test_ae_mcp_status_routes.py tests/server/routes/test_ae_session_activity.py tests/server/routes/test_ae_fast_mode_routes.py tests/server/test_openapi_drift.py tests/server/routes/test_ae_fork_claude_account.py tests/onboarding/test_ae_shared_claude_accounts.py tests/onboarding/test_claude_accounts.py tests/server/test_ae_child_model.py tests/harnesses/claude_native/forwarder/test_ae_subagent_model.py tests/harnesses/claude_native/test_framework_context_gate.py tests/harnesses/claude_native/forwarder/test_status.py tests/server/routes/test_ae_default_policy_params.py tests/server/routes/test_default_policies.py tests/server/integration/test_default_policy_routes.py tests/stores/test_ae_update_default_factory_params.py tests/harnesses/claude_native/test_ae_launch_account.py tests/runner/test_app_claude_native_launch_args.py tests/harnesses/claude_native/forwarder/test_ae_prompt_suggest.py tests/harnesses/codex_native/forwarder/test_ae_prompt_suggest.py tests/server/integration/test_ae_session_suggestion.py tests/runner/test_ae_gh_auth_cache.py tests/server/integration/test_ae_permission_preview_cap.py tests/server/integration/test_sessions_permission_request_hook.py tests/server/test_antigravity_elicitation.py tests/server/integration/test_sessions_ae_explain_more.py -q -m "not databricks"
     cd upstream && uv run --no-sync pytest tests/inner/test_ae_team.py tests/inner/test_ae_notice_golden.py tests/inner/test_native_attachments.py tests/inner/test_codex_native_executor.py -q -m "not databricks"
 
 # OMNIGENT_EXTENSION_DEV_BUNDLES points the server at the extension's package

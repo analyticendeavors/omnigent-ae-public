@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:48:05 -0800
+Subject: [PATCH] [ae-patch] Fix the one-tap review findings: reset after a
+ failed Codex send, one submit path, a clean tile name
+
+---
+ web/src/components/blocks/AeActionTile.tsx    |  5 +-
+ web/src/components/blocks/AeOptionTile.tsx    |  6 +-
+ .../blocks/AskUserQuestionForm.test.tsx       | 68 +++++++++++++++++++
+ .../components/blocks/AskUserQuestionForm.tsx | 52 +++++++++-----
+ .../chat/CodexQuestionCard.test.tsx           | 38 +++++++++--
+ web/src/components/chat/CodexQuestionCard.tsx | 13 +++-
+ web/src/hooks/useAeArmed.test.tsx             | 13 +++-
+ 7 files changed, 167 insertions(+), 28 deletions(-)
+
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index aa6d7aa46461ab74f29fbbc03fdf2b7b4f3b0212..cabe2bac098a833885e9627b22273121a1921d33 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -22,6 +22,8 @@ interface AeActionTileProps {
+   plainLabel?: boolean;
+   /** The tapped tile after its answer went: keeps focus (aria-disabled, not disabled) and a checked look. */
+   pressed?: boolean;
++  /** The button's accessible name when the visible text would also read out the summary. */
++  ariaLabel?: string;
+ }
+ 
+ export function AeActionTile({
+@@ -35,6 +37,7 @@ export function AeActionTile({
+   testId,
+   plainLabel,
+   pressed,
++  ariaLabel,
+ }: AeActionTileProps) {
+   const { trackClick } = useOmnigentAnalytics();
+   const descId = useId();
+@@ -52,7 +55,7 @@ export function AeActionTile({
+         onClick();
+       }}
+       title={title}
+-      aria-label={title}
++      aria-label={ariaLabel ?? title}
+       aria-describedby={description ? descId : undefined}
+       data-ae-choice-index={index}
+       data-recommended={recommended ? "true" : "false"}
+diff --git a/web/src/components/blocks/AeOptionTile.tsx b/web/src/components/blocks/AeOptionTile.tsx
+index 1f2292df2732d3b29b8b35827a81b1b71cb2ae10..9c4af341d563a54fdaec5395987359f9e6d21342 100644
+--- a/web/src/components/blocks/AeOptionTile.tsx
++++ b/web/src/components/blocks/AeOptionTile.tsx
+@@ -33,6 +33,8 @@ interface AeOptionTileProps extends InputHTMLAttributes<HTMLInputElement> {
+   openOnPick?: boolean;
+   /** A "Send this answer" button inside the tile while it is checked (a one-question form). */
+   onSend?: () => void;
++  /** The answer already went: the Send button looks off and keeps focus (aria-disabled). */
++  sendDisabled?: boolean;
+ }
+ 
+ export function AeOptionTile({
+@@ -41,6 +43,7 @@ export function AeOptionTile({
+   details,
+   openOnPick = false,
+   onSend,
++  sendDisabled,
+   ...input
+ }: AeOptionTileProps) {
+   const { text, recommended } = aeOptionLabel(label);
+@@ -110,9 +113,10 @@ export function AeOptionTile({
+           <Button
+             type="button"
+             onClick={onSend}
++            aria-disabled={sendDisabled || undefined}
+             aria-label={`Send this answer: ${text}`}
+             data-testid="ask-user-question-send"
+-            className="min-h-11 w-full"
++            className="min-h-11 w-full aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+             componentId="question.send"
+           >
+             <CheckIcon className="mr-1 size-4" />
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index 1506ddb788b32147d481a835024c35d9f676b2c1..34f9fe54851a904e6451350142c200a1d719f928 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -420,6 +420,74 @@ describe("AskUserQuestionForm one tap", () => {
+     expect(screen.queryByTestId("ask-user-question-prev")).toBeNull();
+   });
+ 
++  it("mode A: the tile's name is the choice label alone and the summary is its description", () => {
++    draw(ONE);
++    armed();
++    const tile = screen.getByRole("button", { name: "Rename (Recommended)" });
++    expect(tile.getAttribute("aria-label")).toBe("Rename (Recommended)");
++    const described = tile.getAttribute("aria-describedby")!;
++    expect(document.getElementById(described)?.textContent).toBe("Rename the column.");
++  });
++
++  it("a choice with a preview and no details is mode B: radios, no one-tap button", () => {
++    const onSubmit = draw([
++      {
++        id: "fix",
++        question: "Which layout?",
++        multiSelect: false,
++        options: [
++          { label: "Two-pane", description: "Side by side", preview: "[a] | [b]" },
++          { label: "Single", description: "One pane" },
++        ],
++      },
++    ]);
++    armed();
++    expect(screen.getAllByRole("radio")).toHaveLength(3);
++    fireEvent.click(screen.getByRole("radio", { name: /Two-pane/ }));
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(screen.getByTestId("ask-user-question-previews")).toBeDefined();
++    expect(screen.getByTestId("ask-user-question-send")).toBeDefined();
++  });
++
++  it("mode B: a height change after the pick drops a Send at 200 ms and sends at 350 ms", () => {
++    const onSubmit = draw(DETAILED);
++    armed();
++    fireEvent.click(screen.getByRole("radio", { name: /Rename/ }));
++    act(() => resize(100));
++    act(() => resize(300));
++    act(() => void vi.advanceTimersByTime(200));
++    fireEvent.click(screen.getByTestId("ask-user-question-send"));
++    expect(onSubmit).not.toHaveBeenCalled();
++    act(() => void vi.advanceTimersByTime(150));
++    fireEvent.click(screen.getByTestId("ask-user-question-send"));
++    expect(onSubmit).toHaveBeenCalledTimes(1);
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Rename" });
++  });
++
++  it("mode B: once sent, the radios are disabled and the Send button is aria-disabled", () => {
++    draw(DETAILED);
++    armed();
++    fireEvent.click(screen.getByRole("radio", { name: /Rename/ }));
++    fireEvent.click(screen.getByTestId("ask-user-question-send"));
++    expect(screen.getByRole<HTMLInputElement>("radio", { name: /Skip/ }).disabled).toBe(true);
++    expect(screen.getByTestId("ask-user-question-send").getAttribute("aria-disabled")).toBe("true");
++  });
++
++  it("a resetSignal change after a send makes the tiles and Cancel live again", () => {
++    const onSubmit = vi.fn();
++    const props = { questions: ONE, onSubmit, onReject: vi.fn() };
++    const view = render(<AskUserQuestionForm {...props} resetSignal={0} />);
++    armed();
++    fireEvent.click(screen.getByRole("button", { name: /Skip/ }));
++    expect(screen.getByRole<HTMLButtonElement>("button", { name: /cancel/i }).disabled).toBe(true);
++    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Rename/ }).disabled).toBe(true);
++    view.rerender(<AskUserQuestionForm {...props} resetSignal={1} />);
++    expect(screen.getByRole<HTMLButtonElement>("button", { name: /cancel/i }).disabled).toBe(false);
++    fireEvent.click(screen.getByRole("button", { name: /Rename/ }));
++    expect(onSubmit).toHaveBeenCalledTimes(2);
++    expect(onSubmit).toHaveBeenLastCalledWith({ fix: "Rename (Recommended)" });
++  });
++
+   it("keeps radios, checkboxes, Submit and Prev for several questions and for multi-select", () => {
+     draw();
+     const types = () =>
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 5faeb9d264ddec2d65714fbd86c7ed3cff25fecc..a24b90ea8d951f53070a5cf2431fc1149dbb0a87 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -32,7 +32,7 @@
+ // passed to ``onSubmit``.
+ 
+ import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+-import { type ChangeEvent, useRef, useState } from "react";
++import { type ChangeEvent, useEffect, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+ import { aeSplitDescription, aeSplitReading } from "@/lib/aeReadFirst";
+@@ -53,6 +53,11 @@ interface AskUserQuestionFormProps {
+   onReject: () => void;
+   /** Draws "Explain more" beside Cancel; only a prompt that can carry feedback passes it. */
+   onExplainMore?: () => void;
++  /**
++   * A host that keeps this form mounted after a failed send changes this number: the sent guard
++   * clears, so the tiles and Cancel answer again. A remount (a `key`) would wipe typed text.
++   */
++  resetSignal?: number;
+ }
+ 
+ /**
+@@ -96,15 +101,21 @@ export function AskUserQuestionForm({
+   onSubmit,
+   onReject,
+   onExplainMore,
++  resetSignal,
+ }: AskUserQuestionFormProps) {
+   // Currently-visible question (carousel index).
+   const [currentIndex, setCurrentIndex] = useState(0);
+   // One tap (2026-12-02): the form root, the mis-tap guard and the label already sent. The guard
+-  // resets when the form remounts, which is what a failed send does (the card goes back to pending).
++  // resets when the form remounts (ApprovalCard: a failed send puts the card back to pending) or
++  // when the host that keeps the form mounted (the Codex card) changes `resetSignal`.
+   const rootRef = useRef<HTMLDivElement>(null);
+   const isArmed = useAeArmed(rootRef);
+   const sentRef = useRef(false);
+   const [sentLabel, setSentLabel] = useState<string | null>(null);
++  useEffect(() => {
++    sentRef.current = false;
++    setSentLabel(null);
++  }, [resetSignal]);
+ 
+   // Per-question option selection. Single-select stores a string;
+   // multi-select stores a deduped array.
+@@ -195,30 +206,36 @@ export function AskUserQuestionForm({
+     );
+   });
+ 
+-  const handleSubmit = () => {
++  // ``pick`` is a one-tap choice label: it stands in for the selection state, which a state
++  // update may not have committed yet, and the answer is then sent once.
++  const handleSubmit = (pick?: string) => {
+     if (sentRef.current) return;
+     const finalAnswers: AskUserQuestionAnswers = {};
+     for (const q of questions) {
+       const key = questionKey(q);
+-      const answer = answerForQuestion(
+-        q,
+-        selections[key] ?? "",
+-        customSelected[key] ?? false,
+-        customInputs[key] ?? "",
+-      );
++      const answer =
++        pick === undefined
++          ? answerForQuestion(
++              q,
++              selections[key] ?? "",
++              customSelected[key] ?? false,
++              customInputs[key] ?? "",
++            )
++          : answerForQuestion(q, pick, false, "");
+       if (answer === null) return; // unreachable while ``allAnswered`` gates the button
+       finalAnswers[key] = answer;
+     }
++    if (pick !== undefined) {
++      sentRef.current = true;
++      setSentLabel(pick);
++    }
+     onSubmit(finalAnswers);
+   };
+ 
+-  // A single-select, single-question tap or Send: the same answer map Submit builds, sent once.
++  // A single-select, single-question tap or Send, once the mis-tap guard is open.
+   const sendOne = (label: string) => {
+-    if (sentRef.current || !isArmed()) return;
+-    const key = questionKey(questions[0]!);
+-    sentRef.current = true;
+-    setSentLabel(label);
+-    onSubmit({ [key]: label });
++    if (!isArmed()) return;
++    handleSubmit(label);
+   };
+ 
+   const current = questions[currentIndex];
+@@ -326,6 +343,7 @@ export function AskUserQuestionForm({
+                     label={opt.label}
+                     description={summary}
+                     index={at + 1}
++                    ariaLabel={opt.label}
+                     pressed={sentLabel === opt.label}
+                     disabled={sent && sentLabel !== opt.label}
+                     onClick={() => sendOne(opt.label)}
+@@ -345,7 +363,9 @@ export function AskUserQuestionForm({
+                   description={summary}
+                   details={details}
+                   openOnPick
++                  disabled={sent}
+                   onSend={oneQuestion ? () => sendOne(opt.label) : undefined}
++                  sendDisabled={sent}
+                 />
+               );
+             })}
+@@ -434,7 +454,7 @@ export function AskUserQuestionForm({
+         {isLast && (!oneQuestion || customRowChecked) && (
+           <Button
+             size="sm"
+-            onClick={handleSubmit}
++            onClick={() => handleSubmit()}
+             disabled={!allAnswered}
+             data-testid="ask-user-question-submit"
+             className="grow @md/askq:grow-0"
+diff --git a/web/src/components/chat/CodexQuestionCard.test.tsx b/web/src/components/chat/CodexQuestionCard.test.tsx
+index f939b47f164c07a19ca38108cd6227a510f1d91a..5dd3987af63ed1c07fd346bfd8be9fe3ccd5b359 100644
+--- a/web/src/components/chat/CodexQuestionCard.test.tsx
++++ b/web/src/components/chat/CodexQuestionCard.test.tsx
+@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { CodexQuestionCard } from "./CodexQuestionCard";
+ 
+ const send = vi.fn();
++// One question, one tap: the form ignores taps for 500 ms after it mounts (the mis-tap guard).
++const armed = () => new Promise<void>((resolve) => setTimeout(resolve, 600));
+ vi.mock("@/store/chatStore", () => ({
+   useChatStore: { getState: () => ({ conversationId: "conv_1", boundAgentId: "codex", send }) },
+ }));
+@@ -27,7 +29,7 @@ describe("CodexQuestionCard", () => {
+     expect(screen.queryByRole("dialog")).toBeNull();
+     expect(screen.getByTestId("ask-user-question-form")).toBeTruthy();
+     expect(screen.getByText("Which path?")).toBeTruthy();
+-    expect(screen.getByRole("radio", { name: "B" })).toBeTruthy();
++    expect(screen.getByRole("button", { name: "B" })).toBeTruthy();
+   });
+ 
+   it("sends one normal user answer and stays answered after reload", async () => {
+@@ -38,8 +40,8 @@ describe("CodexQuestionCard", () => {
+       questions: [{ title: "Which path?", options: ["A", "B"] }],
+     };
+     const view = render(<CodexQuestionCard {...props} />);
+-    fireEvent.click(screen.getByRole("radio", { name: "B" }));
+-    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
++    await armed();
++    fireEvent.click(screen.getByRole("button", { name: "B" }));
+     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+     expect(send.mock.calls[0][0]).toBe("Answer to Codex questions:\nWhich path?: B");
+     expect(send.mock.calls[0][3]).toMatchObject({
+@@ -119,10 +121,34 @@ describe("CodexQuestionCard", () => {
+         questions={[{ title: "Which path?", options: ["A", "B"] }]}
+       />,
+     );
+-    fireEvent.click(screen.getByRole("radio", { name: "A" }));
+-    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
++    await armed();
++    fireEvent.click(screen.getByRole("button", { name: "A" }));
+     await waitFor(() => expect(screen.getByText("Sending...")).toBeTruthy());
+-    expect(screen.getByTestId("ask-user-question-submit")).toBeDisabled();
++    expect(screen.getByRole("button", { name: "B" })).toBeDisabled();
+     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+   });
++
++  it("answers again after a failed one-tap send, and keeps typed Other text", async () => {
++    send.mockImplementationOnce(async (_text, _agent, _files, opts) => opts.onError("Offline"));
++    send.mockResolvedValue(undefined);
++    render(
++      <CodexQuestionCard
++        conversationId="conv_1"
++        itemId="item_7"
++        questions={[{ title: "Which path?", options: ["A", "B"] }]}
++      />,
++    );
++    await armed();
++    fireEvent.change(screen.getByTestId("ask-user-question-custom-input"), {
++      target: { value: "Half typed" },
++    });
++    fireEvent.click(screen.getByRole("button", { name: "A" }));
++    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Offline"));
++    expect(
++      (screen.getByTestId("ask-user-question-custom-input") as HTMLTextAreaElement).value,
++    ).toBe("Half typed");
++    fireEvent.click(screen.getByRole("button", { name: "B" }));
++    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
++    expect(send.mock.calls[1][0]).toBe("Answer to Codex questions:\nWhich path?: B");
++  });
+ });
+diff --git a/web/src/components/chat/CodexQuestionCard.tsx b/web/src/components/chat/CodexQuestionCard.tsx
+index 4b3b3c8a4c2f2dda75acb68ba0b13ce60f5aab53..17ba9eaf3f4372663620cffff6815cefedc8c465 100644
+--- a/web/src/components/chat/CodexQuestionCard.tsx
++++ b/web/src/components/chat/CodexQuestionCard.tsx
+@@ -22,6 +22,12 @@ export function CodexQuestionCard({
+   const formQuestions = useMemo(() => aeCodexAsClaudeQuestions(questions), [questions]);
+   const [pending, setPending] = useState(false);
+   const [error, setError] = useState("");
++  // Bumped on every failed send: the form stays mounted here, so it needs the signal to answer again.
++  const [resetSignal, setResetSignal] = useState(0);
++  const fail = (message: string) => {
++    setError(message);
++    setResetSignal((n) => n + 1);
++  };
+   const [sent, setSent] = useState(() => localStorage.getItem(`${storageKey}:sent`) === "1");
+   const [dismissed, setDismissed] = useState(
+     () => localStorage.getItem(`${storageKey}:dismissed`) === "1",
+@@ -50,7 +56,7 @@ export function CodexQuestionCard({
+     if (submitting.current) return;
+     const chat = useChatStore.getState();
+     if (chat.conversationId !== conversationId || !chat.boundAgentId) {
+-      setError("Open this session to answer the question.");
++      fail("Open this session to answer the question.");
+       return;
+     }
+     submitting.current = true;
+@@ -74,7 +80,7 @@ export function CodexQuestionCard({
+         pinnedConversationId: conversationId,
+         onError: (message) => {
+           failed = true;
+-          setError(message);
++          fail(message);
+         },
+       });
+       if (!failed) {
+@@ -82,7 +88,7 @@ export function CodexQuestionCard({
+         setSent(true);
+       }
+     } catch (cause) {
+-      setError(cause instanceof Error ? cause.message : "Could not send answer.");
++      fail(cause instanceof Error ? cause.message : "Could not send answer.");
+     } finally {
+       submitting.current = false;
+       setPending(false);
+@@ -99,6 +105,7 @@ export function CodexQuestionCard({
+       <fieldset disabled={pending} className="contents">
+         <AskUserQuestionForm
+           questions={formQuestions}
++          resetSignal={resetSignal}
+           onSubmit={(answers) => void submit(answers)}
+           onReject={() => {
+             if (pending) return;
+diff --git a/web/src/hooks/useAeArmed.test.tsx b/web/src/hooks/useAeArmed.test.tsx
+index 21908f3e874da54705b64f52f7f2c71341861bce..470a50c666a5841cd1ee074006a958420180b199 100644
+--- a/web/src/hooks/useAeArmed.test.tsx
++++ b/web/src/hooks/useAeArmed.test.tsx
+@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { useAeArmed } from "./useAeArmed";
+ 
+ let report: (height: number) => void;
++let disconnected = 0;
+ 
+ beforeEach(() => {
++  disconnected = 0;
+   vi.useFakeTimers();
+   vi.stubGlobal(
+     "ResizeObserver",
+@@ -15,7 +17,9 @@ beforeEach(() => {
+           cb([{ contentRect: { height } } as ResizeObserverEntry], this as ResizeObserver);
+       }
+       observe() {}
+-      disconnect() {}
++      disconnect() {
++        disconnected += 1;
++      }
+       unobserve() {}
+     },
+   );
+@@ -61,4 +65,11 @@ describe("useAeArmed", () => {
+     act(() => void vi.advanceTimersByTime(1));
+     expect(probe.armed()).toBe(true);
+   });
++
++  it("disconnects its observer on unmount", () => {
++    setup();
++    expect(disconnected).toBe(0);
++    cleanup();
++    expect(disconnected).toBe(1);
++  });
+ });

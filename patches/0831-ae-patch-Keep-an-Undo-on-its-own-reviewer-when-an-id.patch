@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:38:56 -0800
+Subject: [PATCH] [ae-patch] Keep an Undo on its own reviewer when an identical
+ one is beside it, and give none to an already-saved row
+
+Follow-up to the Update-saves-at-once patches. An untouched reviewer row (the same
+object as before) is matched to its own slot by identity only, so an edit to an updated
+reviewer, its Undo or its removal no longer hands the Undo record to an identical
+neighbour. A save answers which rows were already saved (an Update all that returns a
+draft row to the saved model), and those rows get no Undo, since that Undo would save the
+older model.
+---
+ web/src/hooks/useAeModelUpdates.test.ts       |  2 +-
+ web/src/hooks/useAeModelUpdates.ts            | 35 ++++++++++++-------
+ .../pages/settings/AeModelUpdates.test.tsx    | 31 +++++++++++++++-
+ .../settings/AeRolesSettingsSection.test.tsx  | 19 ++++++++++
+ .../pages/settings/AeRolesSettingsSection.tsx |  4 +--
+ 5 files changed, 74 insertions(+), 17 deletions(-)
+
+diff --git a/web/src/hooks/useAeModelUpdates.test.ts b/web/src/hooks/useAeModelUpdates.test.ts
+index 9c531f7a4dac1a9c4857b8ceaee1424e93a18595..dcc919cbdd2efbf4524f1ac48beb71f6cc3bf841 100644
+--- a/web/src/hooks/useAeModelUpdates.test.ts
++++ b/web/src/hooks/useAeModelUpdates.test.ts
+@@ -25,7 +25,7 @@ function setup() {
+   let table = OLD;
+   const save: AeSaveRows = async (changes) => {
+     table = changes.reduce((t, c) => aeWithRow(t, c.key, c.to), table);
+-    return "saved";
++    return { how: "saved", already: [] };
+   };
+   const hook = renderHook(
+     ({ id, roles, ids }: Props) => useAeModelUpdates(id, roles, CLAUDE, [], save, ids),
+diff --git a/web/src/hooks/useAeModelUpdates.ts b/web/src/hooks/useAeModelUpdates.ts
+index 79defcaf50b2b3d39337b82c7e4e2d9b7b35ae6b..9148cb72552a97eb8925639e440594e47d11493b 100644
+--- a/web/src/hooks/useAeModelUpdates.ts
++++ b/web/src/hooks/useAeModelUpdates.ts
+@@ -51,13 +51,17 @@ export interface AeRowChange {
+   to: AeRowValue;
+ }
+ 
+-/** Saves the changes with a toast line. "saved" once the saved preset has them; "draft" when a
+- * row on screen differs from the saved one (an unsaved edit of its own), so only the draft took
+- * them; false when nothing changed. */
+-export type AeSaveRows = (
+-  changes: AeRowChange[],
+-  message: string,
+-) => Promise<"saved" | "draft" | false>;
++/** What a save did: `how` is "saved" once the saved preset has the changes, or "draft" when a row
++ * on screen differs from the saved one (an unsaved edit of its own), so only the draft took them.
++ * `already` names the rows whose new value is what is saved already: they get no Undo, since an
++ * Undo there would save the older model the user never saved. */
++export interface AeSaveResult {
++  how: "saved" | "draft";
++  already: readonly string[];
++}
++
++/** Saves the changes with a toast line; false when nothing changed or the save was refused. */
++export type AeSaveRows = (changes: AeRowChange[], message: string) => Promise<AeSaveResult | false>;
+ 
+ /** A row's content, to match a slot across the draft and the saved table. */
+ const rowText = (row: unknown) => JSON.stringify(row);
+@@ -131,11 +135,15 @@ export function useAeModelUpdates(
+       const free = (i: number) => i >= 0 && i < now.length && !taken.has(i);
+       const find = (from: number) => {
+         const row = was[from];
++        // A row that was already in the list (the same object) is untouched and belongs to its
++        // own slot, so it is matched by identity only; content and place go to new rows (an edit,
++        // or the copies Discard or a save brings back).
++        const fresh = (i: number) => free(i) && !was.includes(now[i]);
+         const tries = [
+           () => now.findIndex((r, i) => free(i) && r === row),
+-          () => (free(from) && rowText(now[from]) === rowText(row) ? from : -1),
+-          () => now.findIndex((r, i) => free(i) && rowText(r) === rowText(row)),
+-          () => (now.length === was.length && free(from) ? from : -1),
++          () => (fresh(from) && rowText(now[from]) === rowText(row) ? from : -1),
++          () => now.findIndex((r, i) => fresh(i) && rowText(r) === rowText(row)),
++          () => (now.length === was.length && fresh(from) ? from : -1),
+         ];
+         for (const attempt of tries) {
+           const at = attempt();
+@@ -215,9 +223,10 @@ export function useAeModelUpdates(
+         : `${entries.length} models updated.`,
+     );
+     if (!result) return;
+-    setMine(id, (mine) => ({ ...mine, ...Object.fromEntries(entries.map((e) => [e.key, e])) }));
++    const kept = entries.filter((e) => !result.already.includes(e.key));
++    setMine(id, (mine) => ({ ...mine, ...Object.fromEntries(kept.map((e) => [e.key, e])) }));
+     setFocusKey(entries[0].key);
+-    const how = result === "saved" ? "and saved" : "but not saved yet";
++    const how = result.how === "saved" ? "and saved" : "but not saved yet";
+     setAnnouncement(
+       entries.length === 1
+         ? `${entries[0].name} updated to ${entries[0].toLabel} ${how}`
+@@ -248,7 +257,7 @@ export function useAeModelUpdates(
+       Object.fromEntries(Object.entries(mine).filter(([k]) => !gone.includes(k))),
+     );
+     setFocusKey(entries[0].key);
+-    const how = result === "saved" ? "and saved" : "but not saved yet";
++    const how = result.how === "saved" ? "and saved" : "but not saved yet";
+     setAnnouncement(
+       entries.length === 1
+         ? `${entries[0].name} restored to ${entries[0].fromLabel} ${how}`
+diff --git a/web/src/pages/settings/AeModelUpdates.test.tsx b/web/src/pages/settings/AeModelUpdates.test.tsx
+index 354563ca7bf0cfee6e555cf2a1b2f0475b7c13a1..df5fdd0742d170a90a3404519b9648a391bc3057 100644
+--- a/web/src/pages/settings/AeModelUpdates.test.tsx
++++ b/web/src/pages/settings/AeModelUpdates.test.tsx
+@@ -127,7 +127,7 @@ function Editor({ roles = ROLES }: { roles?: AeRoleTable }) {
+           ...d,
+           roles: changes.reduce((t, c) => aeWithRow(t, c.key, c.to), d.roles),
+         }));
+-        return "saved";
++        return { how: "saved", already: [] };
+       }}
+       onMakeDefault={() => {}}
+       onEdit={() => {}}
+@@ -357,6 +357,35 @@ describe("the update nudge in the preset editor", () => {
+     });
+   });
+ 
++  describe("with two reviewers that match after an update", () => {
++    const PAIR = {
++      ...ROLES,
++      reviewer: {
++        mode: "multi",
++        reviewers: [
++          { mode: "fixed", model: "claude-sonnet-5-6", effort: "medium" },
++          { mode: "fixed", model: "claude-sonnet-5-5", effort: "medium" },
++        ],
++      },
++    } as AeRoleTable;
++
++    it("keeps the Undo on the updated reviewer when its effort is changed", async () => {
++      render(<Editor roles={PAIR} />);
++      await press(screen.getByRole("button", { name: "Update Reviewer 2 to Sonnet 5.6" }));
++      const effort = screen.getByRole("radiogroup", { name: "Reviewer 2 effort" });
++      fireEvent.click(within(effort).getByRole("radio", { name: "High" }));
++      expect(screen.getByTestId("ae-model-updated-reviewer:1")).toHaveTextContent("Was Sonnet 5.5");
++      expect(screen.queryByTestId("ae-model-updated-reviewer:0")).not.toBeInTheDocument();
++    });
++
++    it("gives the untouched twin no Undo when the updated reviewer is removed", async () => {
++      render(<Editor roles={PAIR} />);
++      await press(screen.getByRole("button", { name: "Update Reviewer 2 to Sonnet 5.6" }));
++      fireEvent.click(screen.getByRole("button", { name: "Remove Reviewer 2" }));
++      expect(screen.queryByText(/^Was /)).not.toBeInTheDocument();
++    });
++  });
++
+   describe("with three reviewers", () => {
+     const THREE = {
+       ...ROLES,
+diff --git a/web/src/pages/settings/AeRolesSettingsSection.test.tsx b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+index a468656393556dcb1c9b4671e671e46268ccb6d8..8457578261c3ffef4d95e64c84875cd5c2d9b8a1 100644
+--- a/web/src/pages/settings/AeRolesSettingsSection.test.tsx
++++ b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+@@ -769,6 +769,25 @@ describe("AeRolesSettingsSection", () => {
+       expect(screen.queryByRole("button", { name: "Undo the update of Builder" })).toBeNull();
+     });
+ 
++    it("gives no Undo to a row Update all returns to what is saved", async () => {
++      const onNew = {
++        ...BALANCED,
++        roles: { ...BALANCED.roles, builder: fixed(SONNET_NEW, "medium") },
++      };
++      serve(stateOf({ revision: 4, presets: [SAVE_TOKENS, onNew, YOLO] }));
++      renderSection();
++      await screen.findByRole("heading", { name: "Balanced" });
++      fireEvent.click(modelTrigger("Builder"));
++      const tree = within(screen.getByRole("tree"));
++      const older = tree.queryAllByRole("treeitem", { name: /^Older models, collapsed/ });
++      if (older[0]) fireEvent.click(older[0]);
++      fireEvent.click(tree.getByRole("treeitem", { name: /^Sonnet( 5\.5)?$/ }));
++      fireEvent.click(editor().getByTestId("ae-model-update-all"));
++      await screen.findByRole("button", { name: "Undo the update of Reviewer" });
++      expect(puts()).toHaveLength(0);
++      expect(screen.queryByRole("button", { name: "Undo the update of Builder" })).toBeNull();
++    });
++
+     it("changes only the draft when Update all meets one row with unsaved edits", async () => {
+       serve(stateOf({ revision: 4 }));
+       renderSection();
+diff --git a/web/src/pages/settings/AeRolesSettingsSection.tsx b/web/src/pages/settings/AeRolesSettingsSection.tsx
+index 5cd56429633a8c39d804c01b9a07e67b0b33123c..e8e0597300524e88ed8534c8ed71b6b941498751 100644
+--- a/web/src/pages/settings/AeRolesSettingsSection.tsx
++++ b/web/src/pages/settings/AeRolesSettingsSection.tsx
+@@ -214,7 +214,7 @@ export function AeRolesSettingsSection() {
+           ? `${message} Not saved yet, because that row also has unsaved edits; press Save to keep it.`
+           : `${message} Not saved yet, because some of those rows also have unsaved edits; press Save to keep them.`,
+       );
+-      return "draft";
++      return { how: "draft", already: changes.filter((c) => same(c.key, c.to)).map((c) => c.key) };
+     }
+     const roles = onto(target.roles);
+     const ok = await commit(aeReplacePreset(state, { ...target, roles }), message);
+@@ -229,7 +229,7 @@ export function AeRolesSettingsSection() {
+       }
+       return { ...all, [target.id]: next };
+     });
+-    return "saved";
++    return { how: "saved", already: [] };
+   };
+ 
+   const submitForm = async (details: AePresetDetails) => {

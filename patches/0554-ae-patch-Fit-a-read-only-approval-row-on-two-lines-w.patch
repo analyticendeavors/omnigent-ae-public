@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:43:22 -0800
+Subject: [PATCH] [ae-patch] Fit a read-only approval row on two lines with the
+ AI summary, own line, Details and More options on one quiet meta line.
+
+---
+ .../components/blocks/AeApprovalPreview.tsx   |  10 ++
+ .../blocks/AeApprovalSummary.test.tsx         |  32 +++-
+ .../components/blocks/AeApprovalSummary.tsx   | 163 ++++++++++++------
+ 3 files changed, 156 insertions(+), 49 deletions(-)
+
+diff --git a/web/src/components/blocks/AeApprovalPreview.tsx b/web/src/components/blocks/AeApprovalPreview.tsx
+index ec41fd137fe7daa798c1be30fec3ddf94a32f21f..2971076654c0894defb82ac1dcc619ba3519cc9b 100644
+--- a/web/src/components/blocks/AeApprovalPreview.tsx
++++ b/web/src/components/blocks/AeApprovalPreview.tsx
+@@ -25,15 +25,25 @@ export function AeApprovalPreview({
+   fold,
+   label = "details",
+   startOpen = false,
++  controlled,
+ }: {
+   text: string;
+   fold: boolean;
+   label?: string;
+   startOpen?: boolean;
++  /** The caller draws the toggle (the read row's meta line) and owns the open state. */
++  controlled?: { open: boolean; id: string };
+ }) {
+   const [open, setOpen] = useState(startOpen);
+   const regionId = useId();
+   if (!fold) return <pre className={PREVIEW_CLASS}>{text}</pre>;
++  if (controlled) {
++    return (
++      <pre id={controlled.id} hidden={!controlled.open} className={PREVIEW_CLASS}>
++        {text}
++      </pre>
++    );
++  }
+   return (
+     <div className="flex flex-col gap-1">
+       <button
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index 8927239677e3b3bf1ff3c4ddef309fa0a7346bb8..4bf5d598397b7b1dbb10d6dc24d3725017d7066c 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -1,6 +1,7 @@
+ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import { describe, expect, it, vi } from "vitest";
+ import { ApprovalCard } from "./ApprovalCard";
++import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { useChatStore } from "@/store/chatStore";
+ 
+ const bash = (obj: Record<string, unknown>) => `Bash(${JSON.stringify(obj)})`;
+@@ -205,10 +206,39 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+ 
+   it("keeps a read row's command folded under its peek line", () => {
+     renderCard(bash({ command: "git status", description: "Show git status" }));
+-    expect(screen.getByRole("button", { name: "Show command" })).toBeDefined();
++    expect(screen.getByRole("button", { name: /^Details/ })).toBeDefined();
+     expect(screen.getAllByTestId("approval-command-peek")).toHaveLength(1);
+   });
+ 
++  it("opens Details and More options each on their own, and neither approves", () => {
++    const submit = renderCard(bash({ command: "git status" }), { rememberScope: { tool: "Bash" } });
++    const details = screen.getByTestId("ae-approval-details-toggle");
++    const more = screen.getByTestId("ae-approval-more-toggle");
++    const meta = screen.getByTestId("approval-meta-line");
++    expect(meta.contains(details) && meta.contains(more)).toBe(true);
++    expect(details.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    fireEvent.click(details);
++    expect(details.getAttribute("aria-expanded")).toBe("true");
++    expect(more.getAttribute("aria-expanded")).toBe("false");
++    fireEvent.click(more);
++    expect(more.getAttribute("aria-expanded")).toBe("true");
++    expect(details.getAttribute("aria-expanded")).toBe("true");
++    expect(submit).not.toHaveBeenCalled();
++  });
++
++  it("draws no meta line when a read row has no code and no extras", () => {
++    render(
++      <AeApprovalSummary
++        summary={{ risk: "read", kind: "tool", text: "Read a file", source: "derived" }}
++        onApprove={vi.fn()}
++        onReject={vi.fn()}
++        actions={[]}
++      />,
++    );
++    expect(screen.queryByTestId("approval-meta-line")).toBeNull();
++    expect(screen.getByTestId("approval-summary-text").textContent).toBe("Read a file");
++  });
++
+   it.each(["request", "pre_tool_use"])("starts a cut card's code open in the %s phase", (phase) => {
+     renderCard(bash({ command: "ls" }), { contentTruncated: true, phase });
+     expect(screen.getByRole("button", { name: "Hide command" })).toBeDefined();
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index fb23876b52f867d4b8a2ffaee6fea3606a4a3e05..851584cc72ef4f3bc7d1b519d3348ac4619a72bf 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -7,7 +7,14 @@
+ // a destructive command and a cut-off preview start open. 2026-12-01: write and destructive cards take the read-first frame: tags,
+ // then one capped Read first box, the question, tiles that fill the width and one quiet Reject.
+ 
+-import { useId, useState, type ReactNode, type RefObject } from "react";
++import {
++  Fragment,
++  useId,
++  useState,
++  type ReactElement,
++  type ReactNode,
++  type RefObject,
++} from "react";
+ import { CheckIcon, XIcon } from "lucide-react";
+ import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+@@ -66,6 +73,8 @@ export function AeApprovalSummary({
+   const { risk, kind, text, cwd, code, danger, truncated } = summary;
+   const [moreOpen, setMoreOpen] = useState(false);
+   const moreId = useId();
++  const [detailsOpen, setDetailsOpen] = useState(false);
++  const detailsId = useId();
+   // Haiku's plain-English rewrite of a line no agent wrote. It leads; the derived line stays
+   // visible under it, so a line steered by crafted arguments is never the only description.
+   const aiText = useAeAiSummary(summary);
+@@ -111,6 +120,54 @@ export function AeApprovalSummary({
+   ) : null;
+ 
+   if (risk === "read") {
++    const toggleClass =
++      "-mx-1 flex items-center gap-0.5 rounded-md px-1 hover:bg-muted hover:text-foreground";
++    const chevron = (open: boolean) => (
++      <AeTablerSvg
++        node={AE_ICON_CHEVRON_RIGHT}
++        className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
++      />
++    );
++    const metaParts: ReactElement[] = [];
++    if (aiText) metaParts.push(<span key="ai">AI summary</span>);
++    if (aiText)
++      metaParts.push(
++        <span key="own" data-testid="approval-summary-text">
++          {text}
++        </span>,
++      );
++    if (code) {
++      metaParts.push(
++        <button
++          key="details"
++          type="button"
++          onClick={() => setDetailsOpen((was) => !was)}
++          aria-expanded={detailsOpen}
++          aria-controls={detailsId}
++          data-testid="ae-approval-details-toggle"
++          className={toggleClass}
++        >
++          Details
++          {chevron(detailsOpen)}
++        </button>,
++      );
++    }
++    if (hasMore) {
++      metaParts.push(
++        <button
++          key="more"
++          type="button"
++          onClick={() => setMoreOpen((was) => !was)}
++          aria-expanded={moreOpen}
++          aria-controls={moreId}
++          data-testid="ae-approval-more-toggle"
++          className={toggleClass}
++        >
++          More options
++          {chevron(moreOpen)}
++        </button>,
++      );
++    }
+     return (
+       <Alert
+         data-testid="approval-card"
+@@ -120,58 +177,68 @@ export function AeApprovalSummary({
+       >
+         {requester}
+         <div className="flex flex-wrap items-center gap-2">
+-          <span aria-hidden className="size-2 shrink-0 rounded-full bg-success" />
+-          <span className="flex min-w-0 flex-1 flex-col">
+-            {aiLine}
+-            <span
+-              className={cn("text-ui", aiText && "text-sm text-muted-foreground")}
+-              data-testid="approval-summary-text"
+-            >
+-              {text}
++          <div className="flex min-w-0 flex-1 basis-60 gap-2">
++            <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full bg-success" />
++            <span className="flex min-w-0 flex-1 flex-col">
++              {aiText ? (
++                <span className="text-base text-foreground" data-testid="approval-ai-summary">
++                  <span data-testid="approval-ai-text">{scrub(aiText)}</span>
++                </span>
++              ) : (
++                <span className="text-ui" data-testid="approval-summary-text">
++                  {text}
++                </span>
++              )}
++              {metaParts.length > 0 && (
++                <span
++                  className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground"
++                  data-testid="approval-meta-line"
++                >
++                  {metaParts.map((part, i) => (
++                    <Fragment key={part.key}>
++                      {i > 0 && <span aria-hidden>·</span>}
++                      {part}
++                    </Fragment>
++                  ))}
++                </span>
++              )}
+             </span>
+-          </span>
+-          <Button
+-            size="sm"
+-            onClick={onApprove}
+-            aria-label={`Approve: ${text}`}
+-            componentId="approval.approve"
+-          >
+-            <CheckIcon className="mr-1 size-3.5" />
+-            Approve
+-          </Button>
+-          <Button
+-            size="sm"
+-            variant="outline"
+-            onClick={onReject}
+-            aria-label={`Reject: ${text}`}
+-            componentId="approval.reject"
+-          >
+-            <XIcon className="mr-1 size-3.5" />
+-            Reject
+-          </Button>
++          </div>
++          <div className="flex max-[480px]:w-full max-[480px]:[&>button]:flex-1 gap-2">
++            <Button
++              size="sm"
++              onClick={onApprove}
++              aria-label={`Approve: ${text}`}
++              componentId="approval.approve"
++            >
++              <CheckIcon className="mr-1 size-3.5" />
++              Approve
++            </Button>
++            <Button
++              size="sm"
++              variant="outline"
++              onClick={onReject}
++              aria-label={`Reject: ${text}`}
++              componentId="approval.reject"
++            >
++              <XIcon className="mr-1 size-3.5" />
++              Reject
++            </Button>
++          </div>
+         </div>
+         {peekLine}
+         {agentLine}
+-        {codeBlock}
++        {code && (
++          <AeApprovalPreview
++            text={code}
++            fold
++            label={codeLabel}
++            controlled={{ open: detailsOpen, id: detailsId }}
++          />
++        )}
+         {hasMore && (
+-          <div className="flex flex-col gap-1">
+-            <button
+-              type="button"
+-              onClick={() => setMoreOpen((was) => !was)}
+-              aria-expanded={moreOpen}
+-              aria-controls={moreId}
+-              data-testid="ae-approval-more-toggle"
+-              className="-mx-1 flex w-fit items-center gap-1 rounded-md px-1 text-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+-            >
+-              <AeTablerSvg
+-                node={AE_ICON_CHEVRON_RIGHT}
+-                className={cn("size-3.5 shrink-0 transition-transform", moreOpen && "rotate-90")}
+-              />
+-              More options
+-            </button>
+-            <div id={moreId} hidden={!moreOpen} className="flex flex-wrap gap-2">
+-              {extras}
+-            </div>
++          <div id={moreId} hidden={!moreOpen} className="flex flex-wrap gap-2">
++            {extras}
+           </div>
+         )}
+       </Alert>

@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:40:43 -0800
+Subject: [PATCH] [ae-patch] Give a stopped chat's row Open chat and Dismiss,
+ which clears it on the server for every tab (round 4 W5)
+
+---
+ .../aeProgress/AeWaitingInbox.test.tsx        | 25 ++++++++++
+ .../components/aeProgress/AeWaitingInbox.tsx  | 40 ++++++++++++++-
+ web/src/lib/aeStoppedDismiss.test.ts          | 50 +++++++++++++++++++
+ web/src/lib/aeStoppedDismiss.ts               | 46 +++++++++++++++++
+ 4 files changed, 160 insertions(+), 1 deletion(-)
+ create mode 100644 web/src/lib/aeStoppedDismiss.test.ts
+ create mode 100644 web/src/lib/aeStoppedDismiss.ts
+
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index b338b7fa4c4075aa7b0d2776443e7032b7594d82..2f4c4b5f022fa4abd5ac480e63fafa15e8fd4b5a 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -571,3 +571,28 @@ describe("the grouped inbox across the 720 px switch", () => {
+     }
+   });
+ });
++
++describe("W5: a stopped chat's row (vote 4A)", () => {
++  const STOPPED = item({
++    id: "stopped:conv_s",
++    kind: "stopped",
++    text: "Stopped: needs a new Krisp sign-in code",
++    choices: [],
++    session_id: "conv_s",
++    session_title: "Krisp notes",
++    session_stopped: true,
++  });
++
++  it("offers Open chat and Dismiss, and Dismiss clears it on the server", async () => {
++    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
++    renderInbox([STOPPED]);
++    const line = screen.getByTestId("ae-progress-move");
++    expect(within(line).getByTestId("ae-row-open-chat")).toHaveTextContent("Open chat");
++    fireEvent.click(within(line).getByTestId("ae-row-dismiss-stopped"));
++    await vi.waitFor(() =>
++      expect(fetchMock.mock.calls.some(([path]) => path === "/v1/ae/stopped/dismiss")).toBe(true),
++    );
++    const call = fetchMock.mock.calls.find(([path]) => path === "/v1/ae/stopped/dismiss")!;
++    expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({ session_id: "conv_s" });
++  });
++});
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 9916ccb7c717cdb2f79839b52765db6fdba0b43c..19c75e06d8929886c17c0664ad73c44114f0bd45 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -19,6 +19,7 @@ import {
+ import { useQueryClient } from "@tanstack/react-query";
+ import { showToast } from "@/components/ui/toast";
+ import { aeCanAllow, aeResolvePrompt } from "@/lib/aePromptItem";
++import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import {
+@@ -121,7 +122,8 @@ function KindButtons({
+   // The chat whose pane draws the list: a row of its own needs no Open chat.
+   const here = useContext(HereChat);
+   const isStep = aeIsStepId(item.id);
+-  if (item.kind === "merge" || item.kind === "stopped") return null;
++  if (item.kind === "merge") return null;
++  if (item.kind === "stopped") return <StoppedActions item={item} here={here} />;
+   if (item.kind === "prompt" || item.kind === "stuck") {
+     return <PromptActions item={item} here={here} />;
+   }
+@@ -717,6 +719,42 @@ function RowExplain({ item }: { item: AeWaitingItem }) {
+ }
+ 
+ /** Jump: a chat link in the app, a pull request in a new tab. */
++/** A stopped chat's Open chat and Dismiss (vote 4A); Dismiss clears it on the server. */
++function StoppedActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const sessionId = item.session_id;
++  if (!sessionId) return null;
++  return (
++    <span className="contents">
++      {sessionId !== here && (
++        <button
++          type="button"
++          className={OTHER_BTN}
++          onClick={() => navigate(`/c/${encodeURIComponent(sessionId)}`)}
++          data-testid="ae-row-open-chat"
++        >
++          Open chat ›
++        </button>
++      )}
++      <button
++        type="button"
++        className={OTHER_BTN}
++        onClick={() =>
++          aeDismissStopped(queryClient, sessionId).catch((error: unknown) =>
++            showToast(
++              `Could not dismiss it: ${error instanceof Error ? error.message : "try again"}.`,
++            ),
++          )
++        }
++        data-testid="ae-row-dismiss-stopped"
++      >
++        Dismiss
++      </button>
++    </span>
++  );
++}
++
+ /** A pop-up's Allow and Deny, answered in the chat that owns it; Open chat for the rest. */
+ function PromptActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
+   const navigate = useNavigate();
+diff --git a/web/src/lib/aeStoppedDismiss.test.ts b/web/src/lib/aeStoppedDismiss.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5fc6d22c64f3aa7950c7a8103bfb7d0bcc26a98
+--- /dev/null
++++ b/web/src/lib/aeStoppedDismiss.test.ts
+@@ -0,0 +1,50 @@
++// W5 (vote 4A): Dismiss on a stopped chat's row clears it on the server, in every tab.
++import { QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { aeDismissStopped, aeWithoutStopped } from "@/lib/aeStoppedDismiss";
++
++const row = (id: string, kind: string, session: string) =>
++  ({ id, kind, session_id: session, text: id, choices: [], pictures: [], asked_at: 0, url: "" }) as unknown as AeWaitingItem;
++
++const LIST = {
++  items: [row("stopped:c1", "stopped", "c1"), row("card_1", "vote", "c2")],
++  queued: [],
++  counts: { stopped: 1, vote: 1 },
++  counts_by_session: { c1: 1, c2: 1 },
++  total: 2,
++  degraded: [],
++} as unknown as AeWaitingList;
++
++beforeEach(() => fetchMock.mockReset());
++
++describe("W5: Dismiss on a stopped chat", () => {
++  it("drops the stopped row and its count, and leaves the rest", () => {
++    const next = aeWithoutStopped(LIST, "c1");
++    expect(next.items.map((i) => i.id)).toEqual(["card_1"]);
++    expect(next.counts_by_session.c1).toBe(0);
++    expect(next.total).toBe(1);
++    expect(aeWithoutStopped(LIST, "c9")).toBe(LIST);
++  });
++
++  it("posts the chat's id to the stopped dismiss route", async () => {
++    fetchMock.mockResolvedValue({ ok: true, status: 200 });
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, LIST);
++    await aeDismissStopped(qc, "c1");
++    expect(fetchMock.mock.calls[0][0]).toBe("/v1/ae/stopped/dismiss");
++    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ session_id: "c1" });
++  });
++
++  it("says why when the chat is no longer stopped", async () => {
++    fetchMock.mockResolvedValue({ ok: false, status: 409 });
++    const qc = new QueryClient();
++    qc.setQueryData(AE_WAITING_QUERY_KEY, LIST);
++    await expect(aeDismissStopped(qc, "c1")).rejects.toThrow("that chat is not stopped any more");
++  });
++});
+diff --git a/web/src/lib/aeStoppedDismiss.ts b/web/src/lib/aeStoppedDismiss.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5158ed8ea310ea72c441782ceeecd94b0aa94c51
+--- /dev/null
++++ b/web/src/lib/aeStoppedDismiss.ts
+@@ -0,0 +1,46 @@
++// Dismiss on a stopped chat's row (round 4 W5, vote 4A): the server keeps the dismissal for this
++// failure, so the row leaves the list, the brief and the alerts in every tab, and a chat that
++// stops again shows again.
++
++import type { QueryClient } from "@tanstack/react-query";
++import type { AeWaitingList } from "@/lib/aeWaitingCards";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
++import { authenticatedFetch } from "@/lib/identity";
++
++/** The list without *sessionId*'s stopped row, its count less one. */
++export function aeWithoutStopped(list: AeWaitingList, sessionId: string): AeWaitingList {
++  const gone = list.items.filter((one) => one.kind === "stopped" && one.session_id === sessionId);
++  if (gone.length === 0) return list;
++  const bySession = { ...list.counts_by_session };
++  if (bySession[sessionId]) bySession[sessionId] = Math.max(0, bySession[sessionId] - gone.length);
++  const counts: Record<string, number> = { ...list.counts };
++  if (counts.stopped) counts.stopped = Math.max(0, counts.stopped - gone.length);
++  return {
++    ...list,
++    items: list.items.filter((one) => !gone.includes(one)),
++    counts,
++    counts_by_session: bySession,
++    total: Math.max(0, list.total - gone.length),
++  };
++}
++
++/** Clear a stopped chat from the list; a refused clear puts it back and throws the reason. */
++export async function aeDismissStopped(queryClient: QueryClient, sessionId: string): Promise<void> {
++  queryClient.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
++    list ? aeWithoutStopped(list, sessionId) : list,
++  );
++  try {
++    const res = await authenticatedFetch("/v1/ae/stopped/dismiss", {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ session_id: sessionId }),
++    });
++    if (!res.ok) {
++      throw new Error(
++        res.status === 409 ? "that chat is not stopped any more" : `the server answered ${res.status}`,
++      );
++    }
++  } finally {
++    void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++  }
++}

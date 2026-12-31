@@ -1,0 +1,1075 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:42:31 -0800
+Subject: [PATCH] [ae-patch] Show a merge with the owner's yes at its head as
+ merging when green, not on the owner
+
+A merge wait whose Merge for me yes is in at the pull request's head merges on its own
+once its checks pass, yet the timeline listed it under Your move, counted it on the owner
+and drew it amber. The timeline now counts it in a green merging bucket (header and bar),
+says when its checks pass under Machine work done, and shows a row per such pull request
+with Take it back. The waiting list's merging items never reach Your move, the by-chat
+list or the per-chat count. Take it back shares the merge-wait card's call (double press
+guard, lost answer handling) through useAeMergeYesCall.
+---
+ .../aeProgress/AeMergeForMe.test.tsx          |  51 ++++++
+ .../components/aeProgress/AeMergeForMe.tsx    | 164 +++++++++++++-----
+ .../components/aeProgress/AeProgressMarks.tsx |   1 +
+ .../components/aeProgress/AeProgressSheet.tsx |  45 ++++-
+ .../aeProgress/AeProgressTrack.stories.tsx    |  34 +++-
+ .../aeProgress/AeProgressTrack.test.tsx       |  85 +++++++++
+ .../components/aeProgress/aeProgressSample.ts | 109 ++++++++++++
+ web/src/lib/aeMergeForMe.ts                   |  19 ++
+ web/src/lib/aeProgress.test.ts                |  23 ++-
+ web/src/lib/aeProgress.ts                     |  42 +++--
+ web/src/lib/aeWaitingCards.test.ts            |  33 +++-
+ web/src/lib/aeWaitingCards.ts                 |   4 +-
+ web/src/lib/aeWaitingInbox.ts                 |  22 ++-
+ 13 files changed, 566 insertions(+), 66 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeMergeForMe.test.tsx b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+index f8bb303f03d7089b1f56ec30dba6dd58cd84757e..a17631958e154e280f3621a64d790539c2e007b5 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.test.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+@@ -37,6 +37,8 @@ import {
+   aeMergeFacts,
+   aeMergeForMeState,
+   aeMergePr,
++  aeMergingText,
++  aeMergingWhen,
+   aeNoteYes,
+   aeResetSeenYes,
+ } from "@/lib/aeMergeForMe";
+@@ -44,6 +46,7 @@ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { aeCanClear, aeItemMarker } from "@/lib/aeWaitingActions";
+ import { aeWaitingIsCard } from "@/lib/aeWaitingCards";
+ import { useChatStore } from "@/store/chatStore";
++import { AeMergingRow } from "./AeMergeForMe";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+ const HEAD = "4f2a9c1d0123456789abcdef0123456789abcdef";
+@@ -305,3 +308,51 @@ describe("Merge for me on the waiting list", () => {
+     expect(screen.getByTestId("ae-row-done")).toBeInTheDocument();
+   });
+ });
++
++describe("a merge that merges on its own", () => {
++  const armed = { ...PR, checks_passed: 1, checks_total: 4, yes: { at: 1, head: HEAD } };
++
++  it("says what merges, its checks and when the yes came in", () => {
++    const pr = aeMergePr(armed)!;
++    expect(aeMergingText(pr, "10:14 AM")).toEqual({
++      title: "#378 merges on its own",
++      detail: "checks 1 of 4 · your yes 10:14 AM",
++    });
++    expect(aeMergingWhen([pr])).toBe("when 4 checks pass");
++    expect(aeMergingWhen([aeMergePr({ ...armed, checks_total: 1 })!])).toBe("when 1 check passes");
++    expect(aeMergingWhen([pr, pr])).toBe("when checks pass");
++    expect(aeMergingWhen([aeMergePr({ ...armed, checks_total: null })!])).toBe("when checks pass");
++  });
++
++  function renderRow() {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    render(
++      <QueryClientProvider client={client}>
++        <AeMergingRow pr={aeMergePr(armed)!} sessionId="conv_a" nowMs={0} />
++      </QueryClientProvider>,
++    );
++    return within(screen.getByTestId("ae-merging-row")).getByTestId("ae-merging-take-back");
++  }
++
++  it("Take it back sends one DELETE with the cookie, however often it is pressed", async () => {
++    const button = renderRow();
++    expect(button).toHaveAccessibleName("Take it back: your yes to merge acme/widgets#378");
++    fireEvent.click(button);
++    fireEvent.click(button);
++    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
++    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
++    expect(url).toBe("/v1/ae/prs/acme/widgets/378/yes");
++    expect(init.method).toBe("DELETE");
++    expect(init.credentials).toBe("same-origin");
++  });
++
++  it("shows a failed take back under the row and keeps the button", async () => {
++    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
++    const button = renderRow();
++    fireEvent.click(button);
++    const error = await screen.findByTestId("ae-merge-error");
++    expect(screen.getByTestId("ae-merging-row")).toContainElement(error);
++    expect(error).not.toHaveAttribute("data-unsure");
++    await waitFor(() => expect(button).toBeEnabled());
++  });
++});
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 290541898b2487c36f3cf4a0ec179668d43e7f74..ea971ff03e0080aed2bc5cb6ab1219d5bf821d2e 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -18,12 +18,16 @@ import {
+   aeMergeForMeAria,
+   aeMergeForMeBlocked,
+   aeMergeForMeState,
++  aeMergeRef,
++  aeMergingText,
+   aeNoteUnsureYes,
+   aeNoteYes,
+   sayAeMergeYes,
+   takeBackAeMergeYes,
+ } from "@/lib/aeMergeForMe";
++import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+ import { aeClock } from "@/lib/aeProgress";
++import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+ 
+@@ -65,6 +69,120 @@ export function AeMergeFacts({ pr }: { pr: AeMergePr }) {
+   );
+ }
+ 
++/**
++ * One call on the owner's yes at a time: a double click sends one request, a lost answer is
++ * noted so Take it back stays offered, and the waiting list and the chat's timeline are read
++ * again after it, whatever the outcome.
++ */
++export function useAeMergeYesCall(pr: AeMergePr, sessionId: string | null) {
++  const client = useQueryClient();
++  const [busy, setBusy] = useState(false);
++  // Set before the first await, so a double click sends one request.
++  const inFlight = useRef(false);
++  const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
++  const run = (work: () => Promise<void>) => {
++    if (inFlight.current) return;
++    inFlight.current = true;
++    setBusy(true);
++    setFailure(null);
++    work()
++      .catch((error: unknown) => {
++        const unsure = error instanceof AeMergeYesError && error.unsure;
++        if (unsure) aeNoteUnsureYes(pr.url);
++        setFailure({ text: error instanceof Error ? error.message : String(error), unsure });
++      })
++      .finally(() => {
++        inFlight.current = false;
++        setBusy(false);
++        void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
++        if (sessionId) void client.invalidateQueries({ queryKey: aeProgressQueryKey(sessionId) });
++      });
++  };
++  // DELETE, then forget the yes this tab saw, so the card offers Merge for me again. The
++  // cached list drops its merging mark too: on a phone no poller may be mounted to refetch it.
++  const takeBack = (after?: () => void) =>
++    run(async () => {
++      await takeBackAeMergeYes(pr);
++      aeNoteYes(pr.url, null);
++      client.setQueryData<AeWaitingList>(
++        AE_WAITING_QUERY_KEY,
++        (list) => list && { ...list, items: list.items.map((item) => aeWithoutYes(item, pr.url)) },
++      );
++      after?.();
++    });
++  return { busy, failure, run, takeBack };
++}
++
++/** The item as the server lists it once its yes is gone: no merging mark, no yes. */
++function aeWithoutYes(item: AeWaitingList["items"][number], url: string) {
++  const pr = item.pr as Record<string, unknown> | null | undefined;
++  if (!pr || pr.url !== url) return item;
++  const { merging: _merging, ...rest } = item;
++  return { ...rest, pr: { ...pr, yes: null } };
++}
++
++/** A failed or unsure call on the yes, under its button. */
++function AeMergeYesFailure({ failure }: { failure: { text: string; unsure: boolean } | null }) {
++  if (!failure) return null;
++  return (
++    <p
++      role="alert"
++      className={cn(
++        "mt-1 mb-0 text-[12.5px]",
++        failure.unsure
++          ? "font-semibold text-amber-700 dark:text-[#e8a23a]"
++          : "text-red-600 dark:text-red-400",
++      )}
++      data-testid="ae-merge-error"
++      data-unsure={failure.unsure || undefined}
++    >
++      {failure.text}
++    </p>
++  );
++}
++
++/**
++ * The timeline's line for a merge wait whose yes is in at the head: it merges on its own once
++ * its checks pass, so it is not on the owner. Take it back sends the card's own DELETE; the step
++ * then lists in Your move again with Merge for me.
++ */
++export function AeMergingRow({
++  pr,
++  sessionId,
++  nowMs,
++}: {
++  pr: AeMergePr;
++  sessionId: string | null;
++  nowMs: number;
++}) {
++  const { busy, failure, takeBack } = useAeMergeYesCall(pr, sessionId);
++  const text = aeMergingText(pr, pr.yes ? aeClock(pr.yes.at, undefined, nowMs) : null);
++  return (
++    <div data-testid="ae-merging-row">
++      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-foreground">
++        <span aria-hidden className="size-2 shrink-0 rounded-full bg-emerald-500" />
++        <span className="min-w-0 flex-1">
++          <b className="font-semibold text-foreground dark:text-[#f1f1f3]" title={aeMergeRef(pr)}>
++            {text.title}
++          </b>
++          {` · ${text.detail}`}
++        </span>
++        <button
++          type="button"
++          className="shrink-0 cursor-pointer font-semibold text-link hover:underline disabled:cursor-default disabled:opacity-60 max-md:min-h-11"
++          disabled={busy}
++          aria-label={`${AE_MERGE_FOR_ME_TAKE_BACK}: your yes to merge ${aeMergeRef(pr)}`}
++          onClick={() => takeBack()}
++          data-testid="ae-merging-take-back"
++        >
++          {AE_MERGE_FOR_ME_TAKE_BACK}
++        </button>
++      </div>
++      <AeMergeYesFailure failure={failure} />
++    </div>
++  );
++}
++
+ /**
+  * A merge wait's actions: Merge for me beside Done and Paste results, or, once the yes is in,
+  * the green box with Take it back. The press sends exactly the head the facts line shows.
+@@ -85,10 +203,7 @@ export function AeMergeForMe({
+   jump: ReactNode;
+ }) {
+   const client = useQueryClient();
+-  const [busy, setBusy] = useState(false);
+-  // Set before the first await, so a double click sends one request.
+-  const inFlight = useRef(false);
+-  const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
++  const { busy, failure, run, takeBack: takeBackYes } = useAeMergeYesCall(pr, sessionId);
+   const [cooling, setCooling] = useState(false);
+   // The yes this tab's press stored, shown at once; the waiting list's own read replaces it once
+   // a refresh lands after the press (a failed refresh leaves it showing).
+@@ -112,24 +227,6 @@ export function AeMergeForMe({
+     if (yesHead) aeNoteYes(pr.url, yesHead);
+   }, [pr.url, yesHead]);
+ 
+-  const refresh = () => void client.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-  const run = (work: () => Promise<void>) => {
+-    if (inFlight.current) return;
+-    inFlight.current = true;
+-    setBusy(true);
+-    setFailure(null);
+-    work()
+-      .catch((error: unknown) => {
+-        const unsure = error instanceof AeMergeYesError && error.unsure;
+-        if (unsure) aeNoteUnsureYes(pr.url);
+-        setFailure({ text: error instanceof Error ? error.message : String(error), unsure });
+-      })
+-      .finally(() => {
+-        inFlight.current = false;
+-        setBusy(false);
+-        refresh();
+-      });
+-  };
+   const shownHead = pr.head;
+   const press = () => {
+     if (!shownHead || !sessionId) return;
+@@ -139,12 +236,7 @@ export function AeMergeForMe({
+       setPosted({ yes, atMs: Date.now() });
+     });
+   };
+-  const takeBack = () =>
+-    run(async () => {
+-      await takeBackAeMergeYes(pr);
+-      aeNoteYes(pr.url, null);
+-      setPosted(null);
+-    });
++  const takeBack = () => takeBackYes(() => setPosted(null));
+ 
+   const blocked = aeMergeForMeBlocked(pr) ?? (sessionId ? null : "This step names no chat.");
+   const shownYes = pr.yes ?? local;
+@@ -231,21 +323,7 @@ export function AeMergeForMe({
+           {blocked ?? AE_MERGE_FOR_ME_HELP}
+         </p>
+       )}
+-      {failure && (
+-        <p
+-          role="alert"
+-          className={cn(
+-            "mt-1 mb-0 text-[12.5px]",
+-            failure.unsure
+-              ? "font-semibold text-amber-700 dark:text-[#e8a23a]"
+-              : "text-red-600 dark:text-red-400",
+-          )}
+-          data-testid="ae-merge-error"
+-          data-unsure={failure.unsure || undefined}
+-        >
+-          {failure.text}
+-        </p>
+-      )}
++      <AeMergeYesFailure failure={failure} />
+     </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeProgressMarks.tsx b/web/src/components/aeProgress/AeProgressMarks.tsx
+index dc37b4cd72ab07b13b468bc4c5a847a48b6912e3..f0fd1caefd039bad90c4f09eb9808894c9afe48b 100644
+--- a/web/src/components/aeProgress/AeProgressMarks.tsx
++++ b/web/src/components/aeProgress/AeProgressMarks.tsx
+@@ -61,6 +61,7 @@ export function AeProgressMark({
+ const SEGMENT: Record<AeProgressSegment, string> = {
+   done: "bg-success",
+   running: "bg-brand-accent",
++  merging: "bg-emerald-500",
+   you: "bg-warning",
+   waiting: "bg-muted-foreground/25",
+ };
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 3856bb219d5cd44bd31f98a741c9fa6cf55f84e1..115463c28843621701a44336b98c8ceeaf48c328 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -55,8 +55,14 @@ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { Link } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { AeProgressBar, AeProgressMark } from "./AeProgressMarks";
+-import { aeInboxItems } from "@/lib/aeWaitingInbox";
++import {
++  type AeMergingRow as AeMergingFacts,
++  aeInboxItems,
++  aeMergingRows,
++} from "@/lib/aeWaitingInbox";
++import { aeMergingWhen } from "@/lib/aeMergeForMe";
+ import type { AeDockQuestion } from "@/lib/aeActionDock";
++import { AeMergingRow } from "./AeMergeForMe";
+ import { AeQuestionCards } from "./AeQuestionCards";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+@@ -324,9 +330,10 @@ function SinceBand({ seen, nowMs }: { seen: AeProgressSeen | null; nowMs: number
+ function PlanHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+   const plan = view.plan!;
+   const done = aeDoneToday(view, nowMs).length;
+-  const { running, onYou, waiting } = aeBucketCounts(plan);
++  const { running, merging, onYou, waiting } = aeBucketCounts(plan);
+   const parts: ReactNode[] = [];
+   if (running > 0) parts.push(<span className="text-brand-accent">{running} running</span>);
++  if (merging > 0) parts.push(<span className="text-success">{merging} merging when green</span>);
+   if (onYou > 0) parts.push(<span className={AE_PROGRESS_WARN_TEXT}>{onYou} on you</span>);
+   if (waiting > 0) parts.push(`${waiting} waiting to start`);
+   return (
+@@ -384,15 +391,22 @@ function OldHeader({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+ 
+ const LINE = "flex items-baseline justify-between gap-2.5";
+ 
+-/** When the machine work is done, what then waits on the user, and how far it moved. */
++/**
++ * When the machine work is done, the merges that wait only on their checks, what then waits on
++ * the user, and how far it moved.
++ */
+ function MachineFinish({
+   view,
+   seen,
+   nowMs,
++  sessionId,
++  merging,
+ }: {
+   view: AeProgressView;
+   seen: AeProgressSeen | null;
+   nowMs: number;
++  sessionId: string | null;
++  merging: readonly AeMergingFacts[];
+ }) {
+   const plan = view.plan!;
+   const finish = aeMachineFinishText(view, undefined, nowMs);
+@@ -405,7 +419,9 @@ function MachineFinish({
+         : null;
+   const starts = aeAnswerStarts(view, nowMs);
+   const moved = aeMovedSince(seen, undefined, nowMs);
+-  if (finish === null && plan.onYouAfter === 0 && moved === null) return null;
++  if (finish === null && plan.onYouAfter === 0 && moved === null && merging.length === 0) {
++    return null;
++  }
+   return (
+     <section
+       aria-label="Machine finish"
+@@ -413,15 +429,24 @@ function MachineFinish({
+       className="mt-2.5 px-1.5 py-1"
+     >
+       <div className={LINE}>
+-        <span>{finish === null ? "Machine work is done" : "Machine work done"}</span>
+-        {finish !== null && (
++        <span>
++          {finish === null && merging.length === 0 ? "Machine work is done" : "Machine work done"}
++        </span>
++        {finish !== null ? (
+           <span
+             className={cn("whitespace-nowrap", finish !== "unknown" && "text-[15px] font-semibold")}
+           >
+             {finish}
+           </span>
++        ) : (
++          merging.length > 0 && (
++            <span className="whitespace-nowrap">{aeMergingWhen(merging.map((m) => m.pr))}</span>
++          )
+         )}
+       </div>
++      {merging.map(({ item, pr }) => (
++        <AeMergingRow key={item.id} pr={pr} sessionId={sessionId} nowMs={nowMs} />
++      ))}
+       {unknown !== null && unknown !== "Finish unknown" && (
+         <p className="text-[12.5px] text-muted-foreground">{unknown}</p>
+       )}
+@@ -719,7 +744,13 @@ export function AeProgressSheet({
+       {view.plan ? (
+         <>
+           <PlanHeader view={view} nowMs={nowMs} />
+-          <MachineFinish view={view} seen={seen} nowMs={nowMs} />
++          <MachineFinish
++            view={view}
++            seen={seen}
++            nowMs={nowMs}
++            sessionId={sessionId ?? null}
++            merging={aeMergingRows(waiting, sessionId)}
++          />
+           {inboxBox}
+         </>
+       ) : (
+diff --git a/web/src/components/aeProgress/AeProgressTrack.stories.tsx b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+index 6b3e45da83a8c9fed1d9c01fcd2853a3a9535509..7d207f24d8bdf79f48dd89f775a18602e4f5308c 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.stories.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.stories.tsx
+@@ -8,12 +8,15 @@ import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+ import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
+ import { parseAeProgress } from "@/lib/aeProgress";
+ import type { AePrCard } from "@/lib/aePrs";
++import { AE_WAITING_QUERY_KEY, type AeWaitingItem } from "@/lib/aeWaitingCards";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeProgressTrack } from "./AeProgressTrack";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_LEFT_SAMPLE,
+   AE_PROGRESS_LONG_ASK_SAMPLE,
++  AE_PROGRESS_MERGING_NOW_MS,
++  AE_PROGRESS_MERGING_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -26,6 +29,7 @@ import {
+   AE_PROGRESS_SEEN_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+   AE_PROGRESS_WAIT_AHEAD_SAMPLE,
++  aeMergingItemSample,
+ } from "./aeProgressSample";
+ 
+ const SESSION = "conv_progress_story";
+@@ -76,10 +80,19 @@ interface FrameProps {
+   seen?: object;
+   /** The story's clock. */
+   nowMs?: number;
++  /** The waiting list the sidebar polls; the dock only follows its cache. */
++  waiting?: AeWaitingItem[];
+ }
+ 
+ /** The workspace bar as the chat mounts it, answered from samples at its 1:55 PM. */
+-function Frame({ answer, prs, open, seen, nowMs = AE_PROGRESS_SAMPLE_NOW_MS }: FrameProps) {
++function Frame({
++  answer,
++  prs,
++  open,
++  seen,
++  nowMs = AE_PROGRESS_SAMPLE_NOW_MS,
++  waiting,
++}: FrameProps) {
+   const [real] = useState(() => {
+     const saved = { fetch: window.fetch, now: Date.now };
+     Date.now = () => nowMs;
+@@ -128,6 +141,14 @@ function Frame({ answer, prs, open, seen, nowMs = AE_PROGRESS_SAMPLE_NOW_MS }: F
+       available: true,
+       prs: prs.map((one) => ({ url: one.url })),
+     });
++    if (waiting) {
++      made.setQueryData(AE_WAITING_QUERY_KEY, {
++        items: waiting,
++        counts: {},
++        total: 0,
++        degraded: [],
++      });
++    }
+     return made;
+   });
+   // The trays start shut in the app, so an open story clicks its opener once it is there.
+@@ -248,3 +269,14 @@ export const PlanLeft: Story = {
+   args: { ...PLAN, answer: AE_PROGRESS_LEFT_SAMPLE, prs: [draft(594)] },
+ };
+ export const PlanLeftOpen: Story = { args: { ...PlanLeft.args, open: "timeline" } };
++
++/** A merge with the owner's yes at its head: it merges on its own once its 4 checks pass. */
++export const MergingOpen: Story = {
++  args: {
++    answer: AE_PROGRESS_MERGING_SAMPLE,
++    nowMs: AE_PROGRESS_MERGING_NOW_MS,
++    prs: [],
++    waiting: [aeMergingItemSample(SESSION) as AeWaitingItem],
++    open: "timeline",
++  },
++};
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index e586d9e9c696018d53d4086d0ea52ba443e9d2fc..7b3cbdbd034268139bb2612cddfbcef9b0cad4ec 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -16,6 +16,9 @@ import { parseAeProgress } from "@/lib/aeProgress";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_LONG_ASK_SAMPLE,
++  AE_PROGRESS_MERGE_ON_YOU_SAMPLE,
++  AE_PROGRESS_MERGING_NOW_MS,
++  AE_PROGRESS_MERGING_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS,
+@@ -26,6 +29,7 @@ import {
+   AE_PROGRESS_SEEN_SAMPLE,
+   AE_PROGRESS_UNKNOWN_SAMPLE,
+   AE_PROGRESS_WAIT_AHEAD_SAMPLE,
++  aeMergingItemSample,
+ } from "./aeProgressSample";
+ 
+ const fetched = vi.mocked(authenticatedFetch);
+@@ -1112,3 +1116,84 @@ describe("AeProgressTrack paused pill", () => {
+     expect(screen.getByTestId("ae-progress-paused").className).not.toContain("@max-[215px]:hidden");
+   });
+ });
++
++describe("a merge wait with the owner's yes at its head", () => {
++  const SID = "conv_progress_track";
++  const merging = () => aeMergingItemSample(SID) as AeWaitingItem;
++  beforeEach(() => {
++    vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_MERGING_NOW_MS);
++  });
++
++  it("counts as merging when green, not on the owner, and leaves Your move", async () => {
++    setup(AE_PROGRESS_MERGING_SAMPLE, null, [merging()]);
++    const sheet = await openSheet();
++    expect(within(sheet).getByRole("heading", { level: 3, name: "3 left" })).toBeInTheDocument();
++    expect(sheet).toHaveTextContent("1 merging when green · 2 waiting to start");
++    expect(within(sheet).getByText("1 merging when green")).toHaveClass("text-success");
++    expect(sheet).not.toHaveTextContent("on you");
++    const [, header] = screen.getAllByTestId("ae-progress-bar");
++    const segments = [...header!.children].map((one) => one.getAttribute("data-segment"));
++    expect(segments).toEqual(["merging", "waiting", "waiting"]);
++    expect(header!.children[0]).toHaveClass("bg-emerald-500");
++    const block = screen.getByTestId("ae-progress-machine");
++    expect(block).toHaveTextContent(/^Machine work done\s*when 4 checks pass/);
++    expect(block).not.toHaveTextContent("Then");
++    const row = within(block).getByTestId("ae-merging-row");
++    expect(row).toHaveTextContent("#625 merges on its own · checks 1 of 4 · your yes 10:14 AM");
++    expect(within(row).getByRole("button", { name: /^Take it back/ })).toHaveClass(
++      "text-link",
++      "max-md:min-h-11",
++    );
++    expect(screen.queryByText(/Your move/)).toBeNull();
++    expect(screen.queryByTestId("ae-merge-for-me-button")).toBeNull();
++    expect(screen.queryByTestId("ae-progress-on-you")).toBeNull();
++  });
++
++  it("Take it back sends one DELETE, and the step is back in Your move with Merge for me", async () => {
++    const { client } = setup(AE_PROGRESS_MERGING_SAMPLE, null, [merging()]);
++    await openSheet();
++    const deletes: string[] = [];
++    let taken = false;
++    fetched.mockImplementation(async (input, init) => {
++      const url = String(input);
++      if (init?.method === "DELETE") {
++        deletes.push(url);
++        taken = true;
++        return Response.json({});
++      }
++      if (url.endsWith("/progress/seen")) return new Response("{}", { status: 404 });
++      if (url.includes("/progress")) {
++        return Response.json(taken ? AE_PROGRESS_MERGE_ON_YOU_SAMPLE : AE_PROGRESS_MERGING_SAMPLE);
++      }
++      if (url.includes("/cards/waiting")) {
++        const items = [aeMergingItemSample(SID, !taken)];
++        return Response.json({ items, counts: {}, total: taken ? 1 : 0, degraded: [] });
++      }
++      return new Response("{}", { status: 404 });
++    });
++    const button = within(screen.getByTestId("ae-merging-row")).getByRole("button", {
++      name: /^Take it back/,
++    });
++    fireEvent.click(button);
++    fireEvent.click(button);
++    await waitFor(() => expect(screen.queryByTestId("ae-merging-row")).toBeNull());
++    expect(deletes).toEqual(["/v1/ae/prs/example/policies/625/yes"]);
++    expect(await screen.findByText("Your move · 1")).toBeInTheDocument();
++    expect(screen.getByTestId("ae-merge-for-me-button")).toBeInTheDocument();
++    // The progress route answers again: the header and the pill count it on the owner.
++    expect(await screen.findAllByText("1 on you")).toHaveLength(2);
++    const list = client.getQueryData<{ items: AeWaitingItem[] }>(AE_WAITING_QUERY_KEY);
++    expect(list!.items[0]).not.toHaveProperty("merging");
++  });
++
++  it("a yes a new push voided counts on the owner as before", async () => {
++    setup(AE_PROGRESS_MERGE_ON_YOU_SAMPLE, null, [
++      aeMergingItemSample(SID, false) as AeWaitingItem,
++    ]);
++    const sheet = await openSheet();
++    expect(sheet).toHaveTextContent("1 on you · 2 waiting to start");
++    expect(screen.queryByTestId("ae-merging-row")).toBeNull();
++    expect(screen.getByText("Your move · 1")).toBeInTheDocument();
++    expect(screen.getByTestId("ae-merge-for-me-button")).toBeInTheDocument();
++  });
++});
+diff --git a/web/src/components/aeProgress/aeProgressSample.ts b/web/src/components/aeProgress/aeProgressSample.ts
+index e94a58e81fd43d3cec23cfccb9346f37eb325a13..6fb49b4c66a907cc90b04f4d867bf732ebc121c8 100644
+--- a/web/src/components/aeProgress/aeProgressSample.ts
++++ b/web/src/components/aeProgress/aeProgressSample.ts
+@@ -538,3 +538,112 @@ export const AE_PROGRESS_LEFT_SAMPLE = {
+     checkpoints: ask.checkpoints.filter((one) => one.id !== "s21"),
+   })),
+ };
++
++// ---------------------------------------------------------------------------
++// A merge that merges on its own: the owner's Merge for me yes is in at the head (10:14 AM)
++// and 1 of 4 checks passed. 3 left: the merge wait, merging when green, and 2 steps waiting
++// to start; 17 done today. The clock is 10:30 AM on 2026-12-14, viewer's zone.
++
++const dec14 = (hour: number, minute: number) => pm(hour, minute, 14);
++
++export const AE_PROGRESS_MERGING_NOW_MS = dec14(10, 30) * 1000;
++const MERGE_HEAD = `e7d2667${"0".repeat(33)}`;
++
++export const AE_PROGRESS_MERGING_SAMPLE = {
++  has_record: true,
++  counts: {
++    done: 17,
++    running: 0,
++    total: 20,
++    left: 3,
++    on_you: 0,
++    on_you_now: 0,
++    waiting: 2,
++    merging: 1,
++  },
++  finish_at: null,
++  machine_finish_at: null,
++  machine_unknown: 0,
++  on_you_after: 0,
++  finish_unknown: false,
++  unknown_step: null,
++  waits_on_user: false,
++  moved: null,
++  asks: [
++    {
++      id: "p1",
++      title: "Policy cleanup",
++      message_id: null,
++      at: dec14(8, 0),
++      added_min: null,
++      finish_at: null,
++      waits_on_you: false,
++      checkpoints: [
++        ...Array.from({ length: 17 }, (_, i) =>
++          done(`d${i}`, "p1", `Policy step ${i + 1}`, dec14(8, 10 + i * 3)),
++        ),
++        plan("m", "p1", "Merge policy PR 625", "next", {
++          kind: "wait",
++          owner: "pr:example/policies#625",
++          owner_label: "PR example/policies#625",
++          unasked: true,
++          merging: true,
++        }),
++        plan("n1", "p1", "Deploy the policy", "next", { after: ["m"] }),
++        plan("n2", "p1", "Check the deploy", "next", { after: ["n1"] }),
++      ],
++    },
++  ],
++  rows: [],
++  unplaced: [],
++  finished: [],
++};
++
++/** The same chat once the yes is gone (taken back, or a new push): the merge is on the owner. */
++export const AE_PROGRESS_MERGE_ON_YOU_SAMPLE = {
++  ...AE_PROGRESS_MERGING_SAMPLE,
++  counts: { ...AE_PROGRESS_MERGING_SAMPLE.counts, on_you: 1, on_you_now: 1, merging: 0 },
++  on_you_after: 0,
++  waits_on_user: true,
++  asks: AE_PROGRESS_MERGING_SAMPLE.asks.map((ask) => ({
++    ...ask,
++    waits_on_you: true,
++    checkpoints: ask.checkpoints.map((one) =>
++      one.id === "m"
++        ? { ...one, unasked: undefined, merging: undefined, waiting_since: dec14(10, 2) }
++        : one,
++    ),
++  })),
++};
++
++/** The waiting list's item for that merge wait, in chat `sessionId`; `yes` false once it is gone. */
++export function aeMergingItemSample(sessionId: string, yes = true) {
++  return {
++    id: `prstep:${sessionId}:m`,
++    step_id: "m",
++    kind: "task",
++    text: "Merge policy PR 625",
++    choices: [],
++    pictures: [],
++    session_id: sessionId,
++    session_title: "Policy cleanup",
++    asked_at: dec14(10, 2),
++    url: `/c/${sessionId}`,
++    pr: {
++      url: "https://github.com/example/policies/pull/625",
++      repo: "example/policies",
++      number: 625,
++      title: "Tidy the policies",
++      head: MERGE_HEAD,
++      state: "open",
++      draft: false,
++      checks_passed: 1,
++      checks_total: 4,
++      review_recorded: false,
++      needs_look: null,
++      yes: yes ? { at: dec14(10, 14), head: MERGE_HEAD, covers_look: false } : null,
++      look_approved: false,
++    },
++    ...(yes ? { merging: true } : {}),
++  };
++}
+diff --git a/web/src/lib/aeMergeForMe.ts b/web/src/lib/aeMergeForMe.ts
+index 7073955c435f37fa92956bb1b0e549563f5346c5..4c03a48892b3d1cc1bff3f005eb3faa8fc341d9a 100644
+--- a/web/src/lib/aeMergeForMe.ts
++++ b/web/src/lib/aeMergeForMe.ts
+@@ -196,6 +196,25 @@ export function aeArmedText(pr: AeMergePr, clock: string): { title: string; body
+   };
+ }
+ 
++/**
++ * The timeline's row for a merge that waits only on its checks: "#625 merges on its own", then
++ * "checks 1 of 4 · your yes 10:14 AM" (`clock` is the yes's time, null when none is read).
++ */
++export function aeMergingText(
++  pr: AeMergePr,
++  clock: string | null,
++): { title: string; detail: string } {
++  const parts = [aeMergeFacts(pr).checks, ...(clock ? [`your yes ${clock}`] : [])];
++  return { title: `#${pr.number} merges on its own`, detail: parts.join(" · ") };
++}
++
++/** The machine finish's right side while merges wait only on checks: "when 4 checks pass". */
++export function aeMergingWhen(prs: readonly Pick<AeMergePr, "checksTotal">[]): string {
++  const total = prs.length === 1 ? prs[0].checksTotal : null;
++  if (!total) return "when checks pass";
++  return `when ${total} ${total === 1 ? "check passes" : "checks pass"}`;
++}
++
+ /** The button's accessible name: what exactly the press says yes to. */
+ export const aeMergeForMeAria = (pr: AeMergePr) =>
+   `${AE_MERGE_FOR_ME_LABEL}: ${aeMergeRef(pr)} at commit ${pr.head ? aeShortSha(pr.head) : "unknown"}`;
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index b65fe5c90bc653035116b86a3dfb7270bc2a7c25..2ae350f29ceacf21b4b54a007f34ead168e9a678 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, it } from "vitest";
+ import {
++  AE_PROGRESS_MERGING_SAMPLE,
+   AE_PROGRESS_NO_RECORD_SAMPLE,
+   AE_PROGRESS_PLAN_NOW_MS as EVENING,
+   AE_PROGRESS_PLAN_SAMPLE,
+@@ -292,6 +293,7 @@ describe("the plan from a newer server", () => {
+       left: 15,
+       onYou: 2,
+       waiting: 8,
++      merging: 0,
+       machineFinishAt: AE_PROGRESS_PLAN_SAMPLE.machine_finish_at,
+       machineUnknown: 0,
+       onYouAfter: 4,
+@@ -300,7 +302,7 @@ describe("the plan from a newer server", () => {
+       overdue: 0,
+       idle: 0,
+     });
+-    expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, onYou: 2, waiting: 8 });
++    expect(aeBucketCounts(view.plan!)).toEqual({ running: 5, merging: 0, onYou: 2, waiting: 8 });
+     // An older server counted later waits in on_you: only on_you_now is on the user.
+     const counts = { ...AE_PROGRESS_PLAN_SAMPLE.counts, on_you: 4, waiting: 6 };
+     const old = {
+@@ -583,3 +585,22 @@ describe("a step with no question behind it", () => {
+     expect(aeStepTime(quiet!, EVENING)).toBe("waiting");
+   });
+ });
++
++describe("a merge wait with the owner's yes at its head", () => {
++  const view = parseAeProgress(AE_PROGRESS_MERGING_SAMPLE)!;
++  const merge = aeProgressSteps(view).find((one) => one.id === "m")!;
++
++  it("is its own bucket, merging when green, never on the owner", () => {
++    expect(view.plan).toMatchObject({ left: 3, onYou: 0, waiting: 2, merging: 1 });
++    expect(aeBucketCounts(view.plan!)).toEqual({ running: 0, merging: 1, onYou: 0, waiting: 2 });
++    expect(merge.merging).toBe(true);
++    expect(aeOnYou(merge)).toBe(false);
++    expect(aeLeftSegments(view)).toEqual(["merging", "waiting", "waiting"]);
++  });
++
++  it("reads 0 merging from a server that does not send the count", () => {
++    const { merging: _merging, ...counts } = AE_PROGRESS_MERGING_SAMPLE.counts;
++    const old = parseAeProgress({ ...AE_PROGRESS_MERGING_SAMPLE, counts })!;
++    expect(old.plan!.merging).toBe(0);
++  });
++});
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index ad33101df2a40c23de14604d45de9cc09fd6377b..e4c0e9a04f6f4b94d92ab5d468656e074f181c3e 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -31,6 +31,8 @@ export interface AeProgressRow {
+   count: [number, number] | null;
+   /** Held for the user with no question behind it (the server's mark): it only waits. */
+   unasked?: boolean;
++  /** A merge wait whose one-time Merge for me yes is in at the head: it merges on its own. */
++  merging?: boolean;
+ }
+ 
+ export interface AeProgressCheckpoint extends AeProgressRow {
+@@ -78,6 +80,8 @@ export interface AeProgressPlan {
+   /** The user's steps they can act on now; one still behind open work counts as waiting. */
+   onYou: number;
+   waiting: number;
++  /** Merge waits the owner said yes to at the head: they merge when checks are green. */
++  merging?: number;
+   /** When the measured open machine work not behind a wait on the user is done. */
+   machineFinishAt: number | null;
+   /** Reachable machine steps with no measured time, which the finish leaves out; null when old. */
+@@ -145,6 +149,7 @@ function parseRow(raw: Json): AeProgressRow {
+     endedAt: num(raw.ended_at),
+     count: at != null && of != null ? [at, of] : null,
+     ...(raw.unasked === true ? { unasked: true } : {}),
++    ...(raw.merging === true ? { merging: true } : {}),
+   };
+ }
+ 
+@@ -172,6 +177,7 @@ function parsePlan(counts: Json, raw: Json): AeProgressPlan | null {
+     left,
+     onYou,
+     waiting: (num(counts.waiting) ?? 0) + sent - onYou,
++    merging: num(counts.merging) ?? 0,
+     machineFinishAt: num(raw.machine_finish_at),
+     machineUnknown,
+     // An older server's on_you counted every open user step, the nearest forecast it sends.
+@@ -485,17 +491,19 @@ export function aeUnplacedText(at: number | null, locale?: string, nowMs?: numbe
+ // ---------------------------------------------------------------------------
+ // The plan: buckets, the machine finish, the user's moves and what finished.
+ 
+-/** A bar segment, sorted: done, running, on the user, waiting to start. */
+-export type AeProgressSegment = "done" | "running" | "you" | "waiting";
++/** A bar segment, sorted: done, running, merging when green, on the user, waiting to start. */
++export type AeProgressSegment = "done" | "running" | "merging" | "you" | "waiting";
+ 
+-const SEGMENT_ORDER: AeProgressSegment[] = ["done", "running", "you", "waiting"];
++const SEGMENT_ORDER: AeProgressSegment[] = ["done", "running", "merging", "you", "waiting"];
+ 
+ /**
+  * A step the user ends: theirs, marked as theirs, or a wait on a pull request's merge. One
+- * the server marks `unasked` has no question behind it, so there is nothing to end yet.
++ * the server marks `unasked` has no question behind it, so there is nothing to end yet; one
++ * marked `merging` has the owner's yes and merges on its own.
+  */
+ export const aeOnYou = (step: AeProgressRow) =>
+   !step.unasked &&
++  !step.merging &&
+   (step.owner === "user" ||
+     step.state === "needs_you" ||
+     (step.kind === "wait" && step.owner.startsWith("pr:")));
+@@ -504,6 +512,7 @@ const isOpen = (step: AeProgressRow) => isCounted(step) && step.state !== "done"
+ 
+ function bucket(step: AeProgressRow): AeProgressSegment {
+   if (step.state === "done") return "done";
++  if (step.merging) return "merging";
+   if (aeOnYou(step)) return "you";
+   return step.state === "running" ? "running" : "waiting";
+ }
+@@ -575,12 +584,13 @@ export function aeFinishedAsks(view: AeProgressView, done: AeDoneStep[]): number
+ export function aeProgressSegments(view: AeProgressView, nowMs: number): AeProgressSegment[] {
+   const { plan } = view;
+   if (!plan) return sortSegments(aeProgressSteps(view).filter(isCounted).map(bucket));
+-  const running = plan.left - plan.onYou - plan.waiting;
++  const { running, merging, onYou, waiting } = aeBucketCounts(plan);
+   return [
+     ...repeat("done", aeDoneToday(view, nowMs).length),
+     ...repeat("running", running),
+-    ...repeat("you", plan.onYou),
+-    ...repeat("waiting", plan.waiting),
++    ...repeat("merging", merging),
++    ...repeat("you", onYou),
++    ...repeat("waiting", waiting),
+   ];
+ }
+ 
+@@ -598,8 +608,13 @@ export function aeLeftSegments(view: AeProgressView): AeProgressSegment[] {
+       open.map((s) => (aeOnYou(s) && !aeReachable(s, steps) ? "waiting" : bucket(s))),
+     );
+   }
+-  const { running, onYou, waiting } = aeBucketCounts(plan);
+-  return [...repeat("running", running), ...repeat("you", onYou), ...repeat("waiting", waiting)];
++  const { running, merging, onYou, waiting } = aeBucketCounts(plan);
++  return [
++    ...repeat("running", running),
++    ...repeat("merging", merging),
++    ...repeat("you", onYou),
++    ...repeat("waiting", waiting),
++  ];
+ }
+ 
+ /** Most segments each bar draws, so a long chat's blocks stay at least about 1 px wide. */
+@@ -642,10 +657,15 @@ export function aeLeftText(left: number): string {
+   return left === 0 ? "All done" : `${left} left`;
+ }
+ 
+-/** "5 running", "4 on you", "6 waiting to start": the header's second line. */
++/**
++ * "5 running", "1 merging when green", "4 on you", "6 waiting to start": the header's
++ * second line.
++ */
+ export function aeBucketCounts(plan: AeProgressPlan) {
++  const merging = plan.merging ?? 0;
+   return {
+-    running: Math.max(0, plan.left - plan.onYou - plan.waiting),
++    running: Math.max(0, plan.left - plan.onYou - plan.waiting - merging),
++    merging,
+     onYou: plan.onYou,
+     waiting: plan.waiting,
+   };
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 3ea5dd4ad3e620d7006a9766cff488a62982b67c..ce5c91ad6e887a74117adf0b011f0a31d6bd2e53 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -7,6 +7,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ import {
+   type AeWaitingItem,
+   aeChatQuestions,
++  aeCountsBySession,
+   aeMovesWithoutCard,
+   aeOnYouCount,
+   aeStepMessageUrl,
+@@ -35,7 +36,7 @@ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+ 
+ import { AE_PROGRESS_PLAN_SAMPLE } from "@/components/aeProgress/aeProgressSample";
+ import { aeProgressSteps, parseAeProgress } from "@/lib/aeProgress";
+-import { aeInboxItems } from "@/lib/aeWaitingInbox";
++import { aeInboxItems, aeMergingRows } from "@/lib/aeWaitingInbox";
+ 
+ beforeEach(() => fetchMock.mockReset());
+ 
+@@ -268,3 +269,33 @@ describe("a wait on a pull request's merge", () => {
+     expect(aeOnYouCount({ counts_by_session: { s1: 2 } }, "s1")).toBe(2);
+   });
+ });
++
++describe("a merge wait that merges on its own", () => {
++  const pr = {
++    url: "https://github.com/o/r/pull/625",
++    repo: "o/r",
++    number: 625,
++    head: "a".repeat(40),
++    state: "open",
++    checks_passed: 1,
++    checks_total: 4,
++  };
++  const merging = item({ id: "prstep:s1:m", kind: "task", pr, merging: true });
++  const other = item({ id: "prstep:s2:m", kind: "task", pr, merging: true, session_id: "s2" });
++  const plain = item({ id: "prstep:s1:n", kind: "task", pr });
++
++  it("is no item on the owner, here or in another chat's list", () => {
++    expect(aeInboxItems([merging, other, plain], null, "s1").map((i) => i.id)).toEqual([
++      "prstep:s1:n",
++    ]);
++    expect(aeCountsBySession({ items: [merging, other, plain] })).toEqual({ s1: 1 });
++  });
++
++  it("is a merging row in its own chat only", () => {
++    const rows = aeMergingRows([merging, other, plain], "s1");
++    expect(rows.map((row) => [row.item.id, row.pr.number, row.pr.checksTotal])).toEqual([
++      ["prstep:s1:m", 625, 4],
++    ]);
++    expect(aeMergingRows([merging], null)).toEqual([]);
++  });
++});
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index d0cff8d4ece28af4f147cce44778d9e080bb9dfe..408b4c55f229b3a8b731b5b6e003184b8ff4b57d 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -79,6 +79,8 @@ export interface AeWaitingItem {
+   merge_pr?: unknown;
+   /** A merge wait's pull request facts as the server read them (`prstep:` items); else null. */
+   pr?: unknown;
++  /** A merge wait whose Merge for me yes is in at the head: listed, never counted or on the owner. */
++  merging?: boolean;
+   /** The chat this item's family hangs from (its lead, or itself). */
+   family_root?: string | null;
+   /** "open", or "queued" in the list's `queued` array: the owner acted, the chat has not heard. */
+@@ -312,7 +314,7 @@ export function aeCountsBySession(
+   if (list.counts_by_session) return list.counts_by_session;
+   const out: Record<string, number> = {};
+   for (const item of list.items ?? []) {
+-    if (item.session_id) out[item.session_id] = (out[item.session_id] ?? 0) + 1;
++    if (item.session_id && !item.merging) out[item.session_id] = (out[item.session_id] ?? 0) + 1;
+   }
+   return out;
+ }
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 056307a6113179827cbeefc35e76fd52c47adff4..c141d6647f48d439294af118a29c135940420b1f 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -4,6 +4,7 @@
+ // come from its progress record. What the user does to a row is queued as the chat's line.
+ 
+ import type { AeProgressCheckpoint, AeProgressView } from "@/lib/aeProgress";
++import { type AeMergePr, aeMergePr } from "@/lib/aeMergeForMe";
+ import {
+   AE_CARD_ANSWER_MAX,
+   type AeWaitingItem,
+@@ -55,7 +56,7 @@ export function aeStepAsItem(
+ /**
+  * What the inbox lists: every waiting item but this chat's and its family's question cards
+  * (drawn in full above), this chat's merges (the dock has its own line for them) and its steps
+- * that wait on a merge, plus this chat's steps on the user that the list has not read yet and
++ * that wait on a merge, any chat's merge wait whose yes is in (it merges on its own), plus this chat's steps on the user that the list has not read yet and
+  * the owner has not acted on (`queued`, the list's queued part); a queued card still covers its
+  * step, so an answered question whose answer waits in the queue leaves no Done row.
+  */
+@@ -74,6 +75,7 @@ export function aeInboxItems(
+     (item) =>
+       !own.has(item.id) &&
+       !merging.has(item.id) &&
++      !item.merging &&
+       !(sessionId && item.session_id === sessionId && item.id.startsWith("merge:")) &&
+       // This chat's own pop-up already shows as its card in the chat and the paused band.
+       !(sessionId && item.session_id === sessionId && item.kind === "prompt"),
+@@ -86,6 +88,24 @@ export function aeInboxItems(
+   return [...listed, ...steps];
+ }
+ 
++/** A merge wait of this chat that merges on its own, with its pull request's facts. */
++export interface AeMergingRow {
++  item: AeWaitingItem;
++  pr: AeMergePr;
++}
++
++/** This chat's merge waits whose yes is in at the head: the timeline's merging rows. */
++export function aeMergingRows(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++): AeMergingRow[] {
++  if (!items || !sessionId) return [];
++  return items.flatMap((item) => {
++    const pr = item.merging && item.session_id === sessionId ? aeMergePr(item.pr) : null;
++    return pr ? [{ item, pr }] : [];
++  });
++}
++
+ /**
+  * The rows the track's "N on you" adds to the cards: this chat's and its family's. With a plan the
+  * server's count already holds this chat's own plan steps, so those are left out; its conflict

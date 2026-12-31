@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:24:52 -0800
+Subject: [PATCH] [ae-patch] Keep the tray inside the window, name the progress
+ button's action, wrap long approval buttons, and stop the progress display
+ saying needs you
+
+---
+ web/src/components/AeActionDock.test.tsx      | 56 +++++++++++++++++++
+ web/src/components/AeActionDock.tsx           | 13 +++++
+ .../components/aeProgress/AeProgressMarks.tsx |  5 +-
+ .../components/aeProgress/AeProgressSheet.tsx | 23 ++------
+ .../aeProgress/AeProgressTrack.test.tsx       | 43 +++++++++-----
+ .../components/aeProgress/AeProgressTrack.tsx | 13 +----
+ .../blocks/ApprovalCard.stories.tsx           | 10 ++++
+ .../components/blocks/ApprovalCard.test.tsx   | 25 +++++++++
+ web/src/components/blocks/ApprovalCard.tsx    |  8 +++
+ web/src/lib/aeActionDock.test.ts              |  2 +-
+ web/src/lib/aeActionDock.ts                   |  5 +-
+ web/src/lib/aeProgress.test.ts                | 48 +++++++++-------
+ web/src/lib/aeProgress.ts                     | 18 +++---
+ 13 files changed, 191 insertions(+), 78 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 982904214464520ca68858b4342fafc96ede0040..277adae2fd6db0617edfdc7c8b335c6671f2603c 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1342,6 +1342,7 @@ describe("the dock with the chat's progress", () => {
+     renderDock([], [question]);
+     const button = await screen.findByTestId("ae-progress-track");
+     fireEvent.click(button);
++    expect(button).toHaveAccessibleName(/\. Close the timeline$/);
+     const caret = screen.getByTestId("ae-dock-caret");
+     expect(caret).toHaveAttribute("aria-controls", screen.getByTestId("ae-dock-tray").id);
+     fireEvent.click(button);
+@@ -1350,6 +1351,61 @@ describe("the dock with the chat's progress", () => {
+     expect(caret).not.toHaveAttribute("aria-controls");
+   });
+ 
++  it("the open tray's cap follows the bar and the message box as they change size", async () => {
++    const observers: { fire: () => void; targets: Element[]; disconnected: boolean }[] = [];
++    class StubObserver {
++      targets: Element[] = [];
++      disconnected = false;
++      fire: () => void;
++      constructor(fire: () => void) {
++        this.fire = fire;
++        observers.push(this);
++      }
++      observe(target: Element) {
++        this.targets.push(target);
++      }
++      unobserve() {}
++      disconnect() {
++        this.disconnected = true;
++      }
++    }
++    vi.stubGlobal("ResizeObserver", StubObserver);
++    // jsdom lays nothing out: the bar stands in as the offset parent, and every
++    // box ends where the bar's top is said to be.
++    const bar = document.createElement("div");
++    const composer = document.createElement("div");
++    composer.setAttribute("data-composer-card", "");
++    document.body.append(bar, composer);
++    const parent = vi
++      .spyOn(HTMLElement.prototype, "offsetParent", "get")
++      .mockImplementation(() => bar);
++    let barTop = 300;
++    const rect = vi
++      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
++      .mockImplementation(() => ({ top: 0, bottom: barTop }) as DOMRect);
++    try {
++      serveWithProgress({});
++      renderDock([], [question]);
++      const button = await screen.findByTestId("ae-progress-track");
++      fireEvent.click(button);
++      const scroll = screen.getByTestId("ae-dock-scroll");
++      expect(scroll.style.maxHeight).toBe("292px");
++      const cap = observers.find((one) => one.targets.includes(bar))!;
++      expect(cap.targets).toEqual([bar, composer]);
++      barTop = 200;
++      act(() => cap.fire());
++      expect(scroll.style.maxHeight).toBe("192px");
++      fireEvent.click(button);
++      expect(cap.disconnected).toBe(true);
++    } finally {
++      parent.mockRestore();
++      rect.mockRestore();
++      bar.remove();
++      composer.remove();
++      vi.unstubAllGlobals();
++    }
++  });
++
+   it("names the tray's sections with headings above the timeline's own", async () => {
+     serveWithProgress({});
+     renderDock([], [question]);
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index f605bc20695d53e15ab6cc6492ec20f1cb2afcd3..b9b19a76569c4e2c3aa2dfa3f7e4ce3839ad42b9 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -708,7 +708,20 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, capp
+     };
+     measure();
+     window.addEventListener("resize", measure);
++    // The bar moves up when it gains its second row or the message box grows.
++    let observer: ResizeObserver | undefined;
++    if (typeof ResizeObserver !== "undefined") {
++      observer = new ResizeObserver(measure);
++      const bar = tray.offsetParent;
++      // The composer card is the bar's neighbour, so look from their shared parents.
++      let composer: Element | null = null;
++      for (let up = bar?.parentElement; up && !composer; up = up.parentElement) {
++        composer = up.querySelector("[data-composer-card]");
++      }
++      for (const el of [bar, composer]) if (el) observer.observe(el);
++    }
+     return () => {
++      observer?.disconnect();
+       window.removeEventListener("resize", measure);
+       scroller.style.maxHeight = "";
+     };
+diff --git a/web/src/components/aeProgress/AeProgressMarks.tsx b/web/src/components/aeProgress/AeProgressMarks.tsx
+index c5b14cf59bb6054c06c8c09b50aec20e56f6ead8..45083c6590f54f14346d369045af78a48f05f460 100644
+--- a/web/src/components/aeProgress/AeProgressMarks.tsx
++++ b/web/src/components/aeProgress/AeProgressMarks.tsx
+@@ -7,14 +7,13 @@ const MARK: Record<AeProgressState, string> = {
+   next: "border-muted-foreground/40",
+   running: "border-brand-accent",
+   done: "border-success bg-success text-background",
+-  needs_you: "border-warning bg-warning text-black",
++  needs_you: "border-muted-foreground/40",
+   dropped: "border-muted-foreground/40 text-muted-foreground",
+   parked: "border-muted-foreground/40 text-muted-foreground",
+ };
+ 
+ const GLYPH: Partial<Record<AeProgressState, string>> = {
+   done: "✓",
+-  needs_you: "!",
+   parked: "–",
+   dropped: "–",
+ };
+@@ -52,7 +51,7 @@ const SEGMENT: Record<AeProgressState, string> = {
+   next: "bg-border",
+   running: "bg-brand-accent",
+   done: "bg-success",
+-  needs_you: "bg-warning",
++  needs_you: "bg-border",
+   dropped: "bg-border",
+   parked: "bg-border",
+ };
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index d0ecaffae6674e2a89f212a4f913b0f96a80cf2d..7d0aa958b6e3f1c4669549a9a50419050fe516a6 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -9,7 +9,6 @@ import {
+   aeCountText,
+   AE_PROGRESS_WARN_TEXT,
+   aeFinishText,
+-  aeNeedsYou,
+   aeMovedText,
+   aeProgressOwner,
+   aeProgressSegments,
+@@ -96,7 +95,7 @@ function ownerLine(
+ const SUB_TIME: Partial<Record<AeProgressRow["state"], string>> = {
+   done: "done",
+   running: "running",
+-  needs_you: "needs you",
++  needs_you: "your step",
+ };
+ 
+ /** A child chat's own steps, read only while its row is folded open. */
+@@ -181,14 +180,7 @@ function StepRow({
+           </button>
+         )}
+       </span>
+-      <span
+-        className={cn(
+-          "text-xs whitespace-nowrap",
+-          step.state === "needs_you" ? AE_PROGRESS_WARN_TEXT : "text-muted-foreground",
+-        )}
+-      >
+-        {time}
+-      </span>
++      <span className="text-xs whitespace-nowrap text-muted-foreground">{time}</span>
+       {line}
+       {unfolded && owner.kind === "session" && <ChildSteps id={childId} sessionId={owner.id} />}
+     </li>
+@@ -235,7 +227,7 @@ function AskGroup({
+           <StepRow
+             key={step.id || `step-${position}`}
+             step={step}
+-            time={aeStepTime(step, view, nowMs)}
++            time={aeStepTime(step, nowMs)}
+             line={ownerLine(step, aeStartsAfter(step, steps), nowMs)}
+           />
+         ))}
+@@ -298,14 +290,7 @@ export function AeProgressSheet({ view, nowMs }: { view: AeProgressView; nowMs:
+           {`${aeCountText(view)} done${running > 0 ? ` · ${running} running` : ""}`}
+         </h3>
+         {finish !== null && (
+-          <span
+-            className={cn(
+-              "text-xs whitespace-nowrap",
+-              aeNeedsYou(view, nowMs) ? AE_PROGRESS_WARN_TEXT : "text-muted-foreground",
+-            )}
+-          >
+-            {finish}
+-          </span>
++          <span className="text-xs whitespace-nowrap text-muted-foreground">{finish}</span>
+         )}
+       </div>
+       {unknown !== null && <p className="mt-1 text-xs text-muted-foreground">{unknown}</p>}
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 4f8fea119349c7c195a541a5de966dce3da809f3..5a173865390403da19862c868bfcf1efcda0db88 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -7,6 +7,7 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { AeActionDock } from "@/components/AeActionDock";
++import { AeProgressBar, AeProgressMark } from "@/components/aeProgress/AeProgressMarks";
+ import {
+   AE_PROGRESS_CHILD_SAMPLE,
+   AE_PROGRESS_NEEDS_YOU_SAMPLE,
+@@ -87,7 +88,7 @@ describe("progress track", () => {
+     expect(screen.queryByTestId(absent)).toBeNull();
+   });
+ 
+-  it("draws a bar past twelve steps, and warns when the chat needs the user", async () => {
++  it("draws a bar past twelve steps, with no finish once a wait is reached", async () => {
+     const ask = AE_PROGRESS_SAMPLE.asks[0]!;
+     const many = Array.from({ length: 13 }, (_, i) => ({ ...ask.checkpoints[0], id: `m${i}` }));
+     const asks = [{ ...ask, checkpoints: many }];
+@@ -95,11 +96,7 @@ describe("progress track", () => {
+     await track();
+     expect(screen.queryByTestId("ae-progress-dots")).toBeNull();
+     expect(screen.getByTestId("ae-progress-bar").children).toHaveLength(13);
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveTextContent("needs you");
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveClass(
+-      "text-amber-700",
+-      "dark:text-amber-400",
+-    );
++    expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
+   });
+ 
+   it("keeps the clock time while the wait on the user is ahead", async () => {
+@@ -117,18 +114,19 @@ describe("progress track", () => {
+     expect(rowOf("Your Merge click").getByText("clock stops here")).toBeInTheDocument();
+   });
+ 
+-  it("says it needs you once the wait is reached, in readable amber", async () => {
++  it("never says it needs the user once the wait is reached", async () => {
+     setup(AE_PROGRESS_NEEDS_YOU_SAMPLE);
+     const row = await track();
+     const amber = ["text-amber-700", "dark:text-amber-400"] as const;
+-    expect(screen.getByTestId("ae-progress-finish")).toHaveClass(...amber);
+-    expect(row).toHaveAccessibleName(/, needs you\. Open the timeline$/);
+-    expect(row.textContent).toContain("+1 more needs you");
++    expect(screen.queryByTestId("ae-progress-finish")).toBeNull();
++    expect(row).toHaveAccessibleName("Progress: 2 of 7 done. Open the timeline");
++    expect(row.textContent).not.toMatch(/needs you/i);
+     const sheet = await openSheet();
+-    const header = within(sheet).getByRole("heading", { level: 3 }).nextElementSibling;
+-    expect(header).toHaveTextContent("needs you");
+-    expect(header).toHaveClass(...amber);
+-    expect(rowOf("Your Merge click").getByText("clock stops here")).toHaveClass(...amber);
++    expect(sheet.textContent).not.toMatch(/needs you|clock stops here/i);
++    expect(within(sheet).getByRole("heading", { level: 3 }).nextElementSibling).toBeNull();
++    const yours = rowOf("Your Merge click").getByText("your step");
++    expect(yours).toHaveClass("text-muted-foreground");
++    expect(yours).not.toHaveClass(...amber);
+     expect(within(sheet).getByText("+10 min")).toHaveClass(...amber);
+     expect(within(sheet).getByText(/^Finish moved from/)).toHaveClass(...amber);
+     const stale = within(sheet).getByText(/^New message at/, {
+@@ -137,6 +135,21 @@ describe("progress track", () => {
+     expect(stale).toHaveClass(...amber);
+   });
+ 
++  it("draws the user's own step exactly like a next step", () => {
++    const { container } = render(
++      <>
++        <AeProgressMark state="next" />
++        <AeProgressMark state="needs_you" />
++        <AeProgressBar segments={["next", "needs_you"]} />
++      </>,
++    );
++    const [next, yours] = container.querySelectorAll("[data-state-mark]");
++    expect(yours!.className).toBe(next!.className);
++    expect(yours!.innerHTML).toBe(next!.innerHTML);
++    const [nextBar, yourBar] = container.querySelectorAll("[data-segment]");
++    expect(yourBar!.className).toBe(nextBar!.className);
++  });
++
+   it("says the finish is unknown, on the track and in the sheet", async () => {
+     setup(AE_PROGRESS_UNKNOWN_SAMPLE);
+     await track();
+@@ -178,7 +191,7 @@ describe("progress sheet", () => {
+     expect(groups[0]).not.toHaveTextContent("min");
+     expect(groups[1]).toHaveTextContent(/Ask 2 · added .*\+10 min/);
+     expect(groups[2]).toHaveTextContent("+5 min");
+-    expect(within(sheet).getByRole("img", { name: "Needs you" })).toBeInTheDocument();
++    expect(within(sheet).getByRole("img", { name: "Your step" })).toBeInTheDocument();
+   });
+ 
+   it("writes each owner's small line", async () => {
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index b01cf52fd693adaeec1b6e7bbbd1486f94fad1d7..1e0c067970e22b6ffb5526527027523113e673c8 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -4,10 +4,8 @@
+ import { Fragment, forwardRef, useEffect, useState } from "react";
+ import {
+   AE_PROGRESS_MAX_DOTS,
+-  AE_PROGRESS_WARN_TEXT,
+   aeCountText,
+   aeFinishText,
+-  aeNeedsYou,
+   aeProgressSegments,
+   aeTrackLabel,
+   aeTrackSummary,
+@@ -102,14 +100,7 @@ function TrackRow({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
+       {finish !== null && (
+         <span
+           data-testid="ae-progress-finish"
+-          className={cn(
+-            "shrink-0",
+-            aeNeedsYou(view, nowMs)
+-              ? cn("font-semibold", AE_PROGRESS_WARN_TEXT)
+-              : view.finishUnknown
+-                ? "text-muted-foreground"
+-                : "font-semibold",
+-          )}
++          className={cn("shrink-0", view.finishUnknown ? "text-muted-foreground" : "font-semibold")}
+         >
+           {/* A space for the read-out text, as before the dots. */} {finish}
+         </span>
+@@ -146,7 +137,7 @@ export const AeProgressTrack = forwardRef<
+       ref={ref}
+       type="button"
+       data-testid="ae-progress-track"
+-      aria-label={aeTrackLabel(view, undefined, nowMs)}
++      aria-label={aeTrackLabel(view, undefined, nowMs, open)}
+       aria-expanded={open}
+       aria-controls={controls}
+       onClick={onClick}
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 4006cde91cf391affb2f43bdb72c97320bf634ba..e734773a600da76963f64b81b2bf56c284172901 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -57,6 +57,16 @@ export const RememberWebDomain: Story = {
+   },
+ };
+ 
++export const RememberLongToolName: Story = {
++  args: {
++    message: "Claude wants to set the session's status.",
++    phase: "pre_tool_use",
++    policyName: "claude_native_permission",
++    contentPreview: 'mcp__ae__omni_set_status({"status":"working"})',
++    rememberScope: { tool: "mcp__ae__omni_set_status" },
++  },
++};
++
+ export const CodexCommand: Story = {
+   args: {
+     message: "Codex wants to run the focused frontend checks.",
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 76faf750d4394355acc5cac997437b25c5acbd5a..9bc4a238ba1bf058392309383a4e4c4b6318562e 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -509,6 +509,31 @@ describe("ApprovalCard — approve & don't ask again (persistent allow rule)", (
+     );
+   });
+ 
++  it("lets a long remember target wrap inside the card", () => {
++    render(
++      <ApprovalCard
++        elicitationId="elic_long"
++        message="Claude wants to call **Bash**"
++        phase="pre_tool_use"
++        policyName="claude_native_permission"
++        contentPreview="Bash({})"
++        requestedSchema={{}}
++        status="pending"
++        response={null}
++        rememberScope={{ tool: "mcp__ae__omni_set_status" }}
++      />,
++    );
++    // jsdom cannot measure width, so this pins the classes that do the wrapping.
++    expect(screen.getByTestId("approval-card-remember")).toHaveClass(
++      "h-auto",
++      "min-h-7",
++      "max-w-full",
++      "shrink",
++      "whitespace-normal",
++      "wrap-anywhere",
++    );
++  });
++
+   it("submits {action: 'accept', content: {remember: true}} on click", () => {
+     // The server reads ``content.remember`` to emit the ``addRules``
+     // permission update; it re-derives the scope itself, so the client
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 4b2cecc09d685d2cf497f2f759513b2a34c84918..eaa2fc75a2ecaf0ff6d85545571f1ede94060992 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -260,6 +260,10 @@ interface ApprovalCardProps {
+ 
+ const EMPTY_CODEX_PERSIST_MODES: CodexPersistMode[] = [];
+ 
++/** A long label wraps inside its button row; a one-line one keeps the sm button's 28px. */
++const WRAPPING_BUTTON =
++  "h-auto min-h-7 max-w-full shrink py-[3px] text-left leading-5 wrap-anywhere whitespace-normal [&>svg]:mt-0.5 [&>svg]:self-start";
++
+ export function ApprovalCard({
+   elicitationId,
+   message,
+@@ -467,6 +471,7 @@ export function ApprovalCard({
+         <Button
+           size="sm"
+           variant="outline"
++          className={WRAPPING_BUTTON}
+           onClick={() => submitCodexPersist("always")}
+           componentId="approval.approve_always"
+         >
+@@ -478,6 +483,7 @@ export function ApprovalCard({
+         <Button
+           size="sm"
+           variant="outline"
++          className={WRAPPING_BUTTON}
+           onClick={submitAutoMode}
+           title="Approve this request and let Claude review future tool permissions automatically for this session"
+           componentId="approval.approve_auto_mode"
+@@ -490,6 +496,7 @@ export function ApprovalCard({
+         <Button
+           size="sm"
+           variant="outline"
++          className={WRAPPING_BUTTON}
+           onClick={submitAllowAllEdits}
+           componentId="approval.approve_allow_edits"
+         >
+@@ -501,6 +508,7 @@ export function ApprovalCard({
+         <Button
+           size="sm"
+           variant="outline"
++          className={WRAPPING_BUTTON}
+           onClick={submitRemember}
+           title={rememberTitle}
+           data-testid="approval-card-remember"
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 7f76dab71f386772000fe5b93b7c60e804a20e12..2cee873458bff2e924a1d81199d7293da038ebe2 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -449,7 +449,7 @@ describe("aeTrayMaxHeight", () => {
+   it.each([
+     ["a tall window: 60% of the viewport", 900, 760, 540],
+     ["a tall message box: the room above the bar", 900, 300, 287],
+-    ["no room at all", 400, 10, 0],
++    ["no room at all: the floor", 400, 10, 96],
+   ])("%s", (_name, viewport, barTop, cap) => {
+     expect(aeTrayMaxHeight(viewport, barTop, 5)).toBe(cap);
+   });
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index f302457ec2fcec625e45f5cf26a9f0f9e04cc2d0..87406cf43ec4d0890b60fe2834397256db96eeb0 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -467,13 +467,16 @@ export function aeWaitingText(item: AeDockWaiting): string {
+   return item.receipt.word;
+ }
+ 
++/** The least the tray scrolls in: with no room above the bar it still shows something. */
++const AE_TRAY_MIN_HEIGHT = 96;
++
+ /**
+  * The tray's scroll height in px: at most 60% of the viewport, and no more than
+  * fits above the bar with a gap at the top. Null while the bar is unmeasured.
+  */
+ export function aeTrayMaxHeight(viewport: number, barTop: number, chrome: number): number | null {
+   if (barTop <= 0) return null;
+-  return Math.max(0, Math.floor(Math.min(viewport * 0.6, barTop - 8 - chrome)));
++  return Math.max(AE_TRAY_MIN_HEIGHT, Math.floor(Math.min(viewport * 0.6, barTop - 8 - chrome)));
+ }
+ 
+ /** The dock's header and accessible name: "3 waiting". */
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index b7cb2b28271909c622f8265deb85d7ef5eeed0d6..246c6fa09a0b8566ec0e0086121b24958faaef4c 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -87,16 +87,15 @@ describe("progress words", () => {
+   });
+ 
+   it("tells each row's time", () => {
+-    const time = (id: string) => plain(aeStepTime(byId(id), full, NOW, "en-US"));
++    const time = (id: string) => plain(aeStepTime(byId(id), NOW, "en-US"));
+     expect(time("c1")).toBe("done 1:12");
+     expect(time("c3")).toBe("about 7 min left");
+     expect(time("c4")).toBe("about 17 min");
+-    expect(time("c5")).toBe("about 2:30 PM");
++    expect(time("c5")).toBe("your step");
+     const running = byId("c3");
+-    expect(aeStepTime({ ...running, over: true }, full, NOW)).toBe("running over");
+-    expect(aeStepTime({ ...running, remainingMin: null }, full, NOW)).toBe("9 min in");
+-    expect(aeStepTime({ ...running, state: "parked" }, full, NOW)).toBe("parked");
+-    expect(aeStepTime(byId("c5"), { ...full, waitsOnUser: true }, NOW)).toBe("clock stops here");
++    expect(aeStepTime({ ...running, over: true }, NOW)).toBe("running over");
++    expect(aeStepTime({ ...running, remainingMin: null }, NOW)).toBe("9 min in");
++    expect(aeStepTime({ ...running, state: "parked" }, NOW)).toBe("parked");
+   });
+ 
+   it("says unknown where nothing is measured", () => {
+@@ -106,26 +105,26 @@ describe("progress words", () => {
+     );
+     expect(aeUnknownFinishText({ ...unknown, unknownStep: "gone" })).toBe("Finish unknown");
+     expect(aeUnknownFinishText(full)).toBeNull();
+-    expect(aeStepTime(byId("c4", unknown), unknown, NOW)).toBe("time unknown");
+-    expect(aeStepTime(byId("c6", unknown), unknown, NOW)).toBe("4 min in");
+-    expect(aeStepTime(byId("c5", unknown), unknown, NOW)).toBe("needs you");
++    expect(aeStepTime(byId("c4", unknown), NOW)).toBe("time unknown");
++    expect(aeStepTime(byId("c6", unknown), NOW)).toBe("4 min in");
++    expect(aeStepTime(byId("c5", unknown), NOW)).toBe("your step");
+     expect(aeTrackLabel(unknown)).toBe("Progress: 2 of 7 done, finish unknown. Open the timeline");
+   });
+ 
+   it("reads a figure under a minute as 1, and only a missing one as unknown", () => {
+     for (const remainingMin of [0.2, 0.7, 0]) {
+-      expect(aeStepTime({ ...byId("c3"), remainingMin }, full, NOW)).toBe("about 1 min left");
+-      expect(aeStepTime({ ...byId("c4"), remainingMin }, full, NOW)).toBe("about 1 min");
++      expect(aeStepTime({ ...byId("c3"), remainingMin }, NOW)).toBe("about 1 min left");
++      expect(aeStepTime({ ...byId("c4"), remainingMin }, NOW)).toBe("about 1 min");
+     }
+-    expect(aeStepTime({ ...byId("c4"), remainingMin: null }, full, NOW)).toBe("time unknown");
+-    expect(aeStepTime({ ...byId("c4"), remainingMin: undefined }, full, NOW)).toBe("time unknown");
++    expect(aeStepTime({ ...byId("c4"), remainingMin: null }, NOW)).toBe("time unknown");
++    expect(aeStepTime({ ...byId("c4"), remainingMin: undefined }, NOW)).toBe("time unknown");
+   });
+ 
+   it("names the weekday of a time that is not today", () => {
+     const afterMidnight = { ...full, finishAt: epoch(25, 0) };
+     expect(plain(aeFinishText(afterMidnight, "en-US", NOW))).toBe("about 1:00 AM Tue");
+     const yesterday = { ...byId("c1"), endedAt: epoch(-1, 12) };
+-    expect(aeStepTime(yesterday, full, NOW, "en-US")).toBe("done 11:12 Sun");
++    expect(aeStepTime(yesterday, NOW, "en-US")).toBe("done 11:12 Sun");
+   });
+ 
+   it("tells the finish, or nothing", () => {
+@@ -136,14 +135,15 @@ describe("progress words", () => {
+   it.each([
+     ["still ahead", epoch(14, 30), "about 2:30 PM"],
+     ["31 seconds ahead", NOW / 1000 + 31, "about 1:55 PM"],
+-    ["30 seconds ahead", NOW / 1000 + 30, "needs you"],
+-    ["past", epoch(13, 0), "needs you"],
+-    ["with no time", null, "needs you"],
++    ["30 seconds ahead", NOW / 1000 + 30, null],
++    ["past", epoch(13, 0), null],
++    ["with no time", null, null],
+   ])("tells the finish of a wait on the user %s", (_what, finishAt, told) => {
+     const view = { ...full, waitsOnUser: true, finishAt };
+-    expect(plain(aeFinishText(view, "en-US", NOW))).toBe(told);
++    const finish = aeFinishText(view, "en-US", NOW);
++    expect(finish === null ? null : plain(finish)).toBe(told);
+     expect(plain(aeTrackLabel(view, "en-US", NOW))).toBe(
+-      `Progress: 2 of 7 done, ${told}. Open the timeline`,
++      `Progress: ${["2 of 7 done", told].filter(Boolean).join(", ")}. Open the timeline`,
+     );
+   });
+ 
+@@ -154,8 +154,8 @@ describe("progress words", () => {
+     ["build", "user", "time unknown"],
+   ])("times a next %s step of %s as %s", (kind, owner, told) => {
+     const row = { ...byId("c4"), remainingMin: null, kind, owner };
+-    expect(aeStepTime(row, full, NOW)).toBe(told);
+-    expect(aeStepTime({ ...row, remainingMin: 5 }, full, NOW)).toBe("about 5 min");
++    expect(aeStepTime(row, NOW)).toBe(told);
++    expect(aeStepTime({ ...row, remainingMin: 5 }, NOW)).toBe("about 5 min");
+   });
+ 
+   it("summarises the track", () => {
+@@ -165,6 +165,12 @@ describe("progress words", () => {
+     );
+   });
+ 
++  it("names the close while the tray is open", () => {
++    expect(aeTrackLabel(unknown, undefined, NOW, true)).toBe(
++      "Progress: 2 of 7 done, finish unknown. Close the timeline",
++    );
++  });
++
+   it("says how far the finish moved", () => {
+     expect(plain(aeMovedText(full, "en-US", NOW))).toBe(
+       "Finish moved from 2:15 PM to 2:30 PM: 2 asks added",
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 941789024d8c961f93c2d99ee65325edbfe38a6e..7a12649c3c0cb0ba2be874607e23d1c1107ae824 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -8,7 +8,7 @@ export const AE_PROGRESS_STATE_LABEL: Record<AeProgressState, string> = {
+   next: "Next",
+   running: "Running",
+   done: "Done",
+-  needs_you: "Needs you",
++  needs_you: "Your step",
+   dropped: "Dropped",
+   parked: "Parked",
+ };
+@@ -209,7 +209,8 @@ export const aeNeedsYou = (view: AeProgressView, nowMs = Date.now()) =>
+ 
+ /** The one finish the track and the sheet header tell; null when there is none to tell. */
+ export function aeFinishText(view: AeProgressView, locale?: string, nowMs?: number): string | null {
+-  if (aeNeedsYou(view, nowMs)) return "needs you";
++  // A wait on the user is a plan entry, not a request: only the dock's own items ask.
++  if (aeNeedsYou(view, nowMs)) return null;
+   if (view.finishUnknown) return "finish unknown";
+   return view.finishAt === null ? null : aeAboutClock(view.finishAt, locale, nowMs);
+ }
+@@ -227,7 +228,6 @@ export function aeUnknownFinishText(view: AeProgressView, nowMs?: number): strin
+ /** The time text on the right of a row. */
+ export function aeStepTime(
+   step: AeProgressRow & { remainingMin?: number | null; over?: boolean },
+-  view: AeProgressView,
+   nowMs: number,
+   locale?: string,
+ ): string {
+@@ -243,8 +243,7 @@ export function aeStepTime(
+       // With no figure, how long it has run is the intended wording, not "unknown".
+       return step.startedAt === null ? "running" : minutesIn(step.startedAt, nowMs);
+     case "needs_you":
+-      if (view.waitsOnUser) return "clock stops here";
+-      return view.finishAt === null ? "needs you" : aeAboutClock(view.finishAt, locale, nowMs);
++      return "your step";
+     case "next":
+       if (left !== null) return `about ${left} min`;
+       // A wait on the user or a pull request has no length: the finish stops there.
+@@ -308,10 +307,15 @@ export function aeTrackSummary(view: AeProgressView): { now: string | null; more
+   return { now: running[0]?.name ?? null, more: running[0] ? more : 0 };
+ }
+ 
+-export function aeTrackLabel(view: AeProgressView, locale?: string, nowMs?: number): string {
++export function aeTrackLabel(
++  view: AeProgressView,
++  locale?: string,
++  nowMs?: number,
++  open = false,
++): string {
+   const count = `${aeCountText(view)} done`;
+   const finish = aeFinishText(view, locale, nowMs);
+-  return `Progress: ${[count, finish].filter(Boolean).join(", ")}. Open the timeline`;
++  return `Progress: ${[count, finish].filter(Boolean).join(", ")}. ${open ? "Close" : "Open"} the timeline`;
+ }
+ 
+ export function aeMovedText(view: AeProgressView, locale?: string, nowMs?: number): string | null {

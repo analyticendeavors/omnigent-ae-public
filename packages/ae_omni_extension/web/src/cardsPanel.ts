@@ -1,595 +1,748 @@
-// The Cards panel (2026-11-07, card setup; the approved mockup A): a drawer from the right,
-// 440 px wide on a wide page and full screen under 640 px, listing every card under its group
-// with a state chip, a "Hide for me" eye and the on/off switch. Tapping a row unfolds its Setup:
-// each field's label, hint, whether the server's environment sets it, and the variable name to
-// set (never a value). The switch is the admin's: it turns the card on or off for everyone on
-// the server. The eye is the viewer's own: it hides the card for them only (cardPrefs.ts).
+// The Services tab (2026-12-23, vote services-r1: a band for each area, one switch with the rest inside the row,
+// Setup in two halves, one list on a phone). Until then it was the Cards panel of 2026-11-07 drawn as a page: six
+// columns, an eye in every row, any number of open rows and Setup as one long column; its drawer had had no caller
+// since 2026-11-14 and is gone.
 //
-// adminShell.ts opens it as the Services tab (the drawer is kept for tests and older callers); `notSetUp` is the hook for
-// the "Needs setup" chip (board.ts cardNotSetUp).
+// One band per area (tiles.ts DOMAINS): its name and how many cards are on at the left, one row per card beside it.
+// A row says what the card does now, carries a tag when it needs setup, is hidden for this viewer or holds unsaved
+// typing, and has the switch, which is the admin's and turns the card on or off for everyone on this server. A row
+// opens below itself, one at a time, with "Hide for me only" (the viewer's own, cardPrefs.ts), what Off does, and
+// Setup (cardSetup.ts). After a card is turned off a line on top says so with an Undo.
+//
+// The rows live as long as the page: every read and every tile only changes the words that changed, so nothing a
+// person is on (an open row, the focus, typing, a tip) goes away by itself.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
-import { describeError, isAdminOnly } from "./api";
+import { describeError, isAdminOnly, saidNo } from "./api";
+import { timeWords } from "./board";
 import { setCardHidden } from "./cardPrefs";
-import {
-  type CardField,
-  type CardRow,
-  type CardsAnswer,
-  cardHidden,
-  getCards,
-  setCards,
-} from "./cardState";
-import { conflictAnswer, fetchCards, setCardSettings, setCardState } from "./cardsApi";
+import { createCardSetup, type CardSetup, dayOf, missingWords, setText, syncChildren } from "./cardSetup";
+import { askCards, type CardRow, cardHidden, cardsAt, getCards, goodCards, onCardState, setCards } from "./cardState";
+import { conflictAnswer, fetchCards, setCardState } from "./cardsApi";
 import { el } from "./dom";
-import { createGitSetup } from "./gitSetup";
-import { chevronIcon, closeIcon, copyIcon, eyeIcon, eyeOffIcon, infoIcon, settingsIcon } from "./icons";
-import { closeOpenHint, hasOpenHint, hint } from "./hint";
-import { copyText } from "./lot";
-import { DOMAINS } from "./tiles";
+import { createGitSetup, type GitSetup } from "./gitSetup";
+import { closeOpenHint, hasOpenHint } from "./hint";
+import {
+  alertTriangleIcon,
+  boltIcon,
+  calendarEventIcon,
+  chartBarIcon,
+  chevronDownIcon,
+  circleCheckIcon,
+  cloudIcon,
+  coinIcon,
+  databaseIcon,
+  eyeIcon,
+  gaugeIcon,
+  gitBranchIcon,
+  houseIcon,
+  keyIcon,
+  rocketIcon,
+  scaleIcon,
+  sendIcon,
+  serverIcon,
+  settingsIcon,
+  sharedIcon,
+  tallVideoIcon,
+  wideVideoIcon,
+} from "./icons";
+import { withTimeout } from "./requestTimeout";
+import { DOMAINS, type DomainId, onTiles, registerRefresh } from "./tiles";
 import "./cardsPanel.css";
 
-export const DOCS_PATH = "docs/features/admin-center.md";
-// The public mirror: the private repo's link is dead for anyone outside it.
-const DOCS_URL = `https://github.com/analyticendeavors/omnigent-ae-public/blob/main/${DOCS_PATH}`;
-export const INTRO =
-  "The switch turns a card on or off for everyone on this server. The eye hides it for you only.";
+export { DOCS_PATH } from "./cardSetup";
+export const INTRO = "The switch turns a card on or off for everyone. Open a card to hide it for you only, or to set it up.";
+export const FROZEN = "The server cannot read its saved card file, so switches and saving are paused. The cards show their defaults.";
+
+/** While it is not known whether a card is on, the page reads again after these pauses, then once a minute (ms). */
+export const CHECK_AFTER_MS = [5_000, 15_000, 30_000, 60_000];
 
 export interface CardsPanelOptions {
-  /** Open with this card's row scrolled into view and its Setup unfolded. */
+  /** The element the list is drawn in (the Admin Center's Services tab). */
+  into: HTMLElement;
+  /** Open with this card's row open and scrolled into view. */
   focus?: string;
-  /** True when the board shows the card as not set up on this server (the "Needs setup" chip). */
+  /** True when the board shows the card as not set up on this server (the "Needs setup" tag). */
   notSetUp?: (id: string) => boolean;
-  /** The control that opened the panel; focus returns here on close (default: the active element). */
-  opener?: HTMLElement | null;
-  /** What a card is doing now, in a few words (the page mode's "Doing" column); the card's description otherwise. */
+  /** What a card is doing now, in a few words; "" when nothing was read yet. */
   doing?: (id: string) => string;
-  /**
-   * Draw the same list as a page inside this element (the Admin Center's Services tab, 2026-11-14)
-   * instead of a drawer: no scrim, no Close button, no focus trap and no Escape handling.
-   */
-  into?: HTMLElement;
 }
 
 export interface OpenCardsPanel {
   close: () => void;
   node: HTMLElement;
-  /** Unfold a card's Setup and scroll to it (the gear on a card, in page mode). */
+  /** Open a card's row with its Setup and scroll to it (the gear on a card). */
   show: (id: string) => void;
+  /** The tab is showing again: read the cards again. */
+  enter: () => void;
+  /** Another tab opened: the "off for everyone" line goes. */
+  leave: () => void;
 }
 
-/** Cards whose server routes keep answering when they are off (admin-center.md: scripts and sessions depend on them). */
-const ROUTES_STAY = new Set(["deploys", "accounts", "presets", "decision", "box"]);
+/**
+ * What Off does beyond hiding the card, checked against the server on 2026-12-23: [before, after]. The server's
+ * routes for Deploys, Accounts, Spend, Decision model and Box health keep answering, because scripts and sessions
+ * depend on them. The cost targets loop reads Azure and Fabric by itself, the box reads the vault and the uploads by
+ * itself, and Compute and Databricks credit share one Databricks read. Only Git and Home security simply stop.
+ */
+const SCRIPTS: [string, string] = ["; scripts and chats that use it keep working", "Scripts and chats that use it keep working."];
+const READS_STOP: [string, string] = [" and stops its background reads", "Its background reads have stopped."];
+const OFF_DOES: Record<string, [string, string]> = {
+  deploys: SCRIPTS,
+  accounts: SCRIPTS,
+  presets: SCRIPTS,
+  decision: SCRIPTS,
+  box: SCRIPTS,
+  livestreams: [" and turns off the co-host's schedule page too", "The co-host's schedule page is off too."],
+  shorts_related: ["; the hourly job on the box keeps running", "The hourly job on the box keeps running."],
+  social: [" and pauses its drafts and comments; new uploads are still read", "Its drafts and comments wait; new uploads are still read."],
+  compute: ["; Fabric is still read while cost targets run, and Databricks while Databricks credit is on", "Fabric is still read while cost targets run, and Databricks while Databricks credit is on."],
+  credit: ["; Databricks is still read while Compute is on", "Databricks is still read while Compute is on."],
+  vault: ["; the box still reads the vault every day", "The box still reads the vault every day."],
+  azure: ["; Azure is still read for cost targets", "Azure is still read for cost targets."],
+};
+const offDoes = (id: string): [string, string] => OFF_DOES[id] ?? READS_STOP;
 
-const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]";
+const CARD_ICONS: Record<string, () => SVGElement> = {
+  deploys: rocketIcon,
+  git: () => gitBranchIcon(18),
+  livestreams: () => wideVideoIcon(18),
+  shorts_related: () => tallVideoIcon(18),
+  social: () => calendarEventIcon(18),
+  box: () => serverIcon(18),
+  "home-security": () => houseIcon(18),
+  compute: () => boltIcon(18),
+  vault: () => keyIcon(18),
+  decision: () => scaleIcon(18),
+  accounts: () => sharedIcon(18),
+  presets: () => chartBarIcon(18),
+  azure: cloudIcon,
+  credit: coinIcon,
+};
+const AREA_ICONS: Record<DomainId, () => SVGElement> = {
+  ship: () => gitBranchIcon(17),
+  social: sendIcon,
+  box: () => gaugeIcon(17),
+  cloud: databaseIcon,
+  money: coinIcon,
+};
 
-function turnedOffLine(row: CardRow): string | null {
-  if (row.on || !row.changed_by) return null;
-  const when = row.changed_at ? new Date(row.changed_at) : null;
-  const day =
-    when && !Number.isNaN(when.getTime())
-      ? when.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
-      : null;
-  return day ? `Turned off by ${row.changed_by} on ${day}` : `Turned off by ${row.changed_by}`;
+/** "Both on", "All 3 on", "2 of 3 on". */
+export function onWords(on: number, all: number): string {
+  if (on < all) return all === 1 ? "Off" : `${on} of ${all} on`;
+  return all === 1 ? "On" : all === 2 ? "Both on" : `All ${all} on`;
 }
 
-export function openCardsPanel(
-  context: ExtensionContext,
-  options: CardsPanelOptions = {},
-): OpenCardsPanel {
-  const page = options.into !== undefined;
-  const opener = options.opener ?? (document.activeElement as HTMLElement | null);
-  const unfolded = new Set<string>(options.focus ? [options.focus] : []);
+/** What Off does for this card, in one sentence. */
+export function offWords(row: CardRow): string {
+  const [before, after] = offDoes(row.id);
+  return row.on ? `Turning it off for everyone hides the card${before}.` : `It is off for everyone. ${after}`;
+}
+
+function turnedOff(row: CardRow): string {
+  const day = dayOf(row.changed_at);
+  const who = row.changed_by ? ` by ${row.changed_by.split("@")[0] || row.changed_by}` : " for everyone";
+  return `Turned off${who}${day ? ` on ${day}` : ""}`;
+}
+
+interface RowView {
+  node: HTMLElement;
+  head: HTMLButtonElement;
+  toggle: HTMLButtonElement;
+  setup: CardSetup;
+  update: (row: CardRow, open: boolean) => void;
+  /** Open the phone's Setup part too. */
+  openSetup: () => void;
+}
+
+/**
+ * What went wrong with a card's switch. It says something about the card, so it goes when a newer answer (its
+ * request began after *from*) shows another state than *on*. *on* null: whether the card is on is not known, so any
+ * newer answer ends it.
+ */
+interface Notice {
+  words: string;
+  from: number;
+  on: boolean | null;
+}
+
+export function openCardsPanel(context: ExtensionContext, options: CardsPanelOptions): OpenCardsPanel {
+  let openId: string | null = null;
+  /** A card to scroll to once its row exists. */
+  let wanted: string | null = options.focus ?? null;
   let busy = false;
+  /** The card whose switch waits for the server. */
+  let flipping: string | null = null;
   let closed = false;
-  // Typed but not yet saved, by card id then variable name (2026-11-07). A checkbox holds "1"/"0".
-  const drafts = new Map<string, Map<string, string>>();
-  // The server's refusal text, by card id then variable name; "" is the card as a whole.
-  const problems = new Map<string, Map<string, string>>();
+  /** The newest read that failed, by when it began (askCards). */
+  let failed: { from: number; words: string } | null = null;
+  /** Up by one each time the tab is left: a switch that answers after that draws no line. */
+  let visit = 0;
+  /** The card the line on top is about, with what went wrong with its Undo. */
+  let off: { id: string; name: string; problem?: { lead: string; rest: string } } | null = null;
+  const notices = new Map<string, Notice>();
+  /** The next read while a state is not known: one timer, none while another tab shows. */
+  let check: ReturnType<typeof setTimeout> | null = null;
+  let checks = 0;
+  let away = false;
+  /** The card whose switch was just pressed: its row stays where it is on the screen. */
+  let pressed: string | null = null;
+  const rows = new Map<string, RowView>();
+  const bands = new Map<DomainId, { node: HTMLElement; count: HTMLElement; list: HTMLElement }>();
 
-  const closeButton = el("button", {
-    type: "button",
-    class: "btn btn-quiet",
-    "aria-label": "Close the Cards panel",
-    title: "Close",
-  });
-  closeButton.appendChild(closeIcon());
-  const note = el("p", { class: "ae-cards-note", role: "status", "aria-live": "polite", hidden: true });
-  const list = el("div", { class: "ae-cards-list" });
-  const title = el("h3", { id: "ae-cards-title" }, settingsIcon(16), page ? "Services" : "Cards");
-  const drawer = el(
-    page ? "div" : "aside",
-    page
-      ? { class: "ae-cards-drawer ae-cards-page", role: "region", "aria-labelledby": "ae-cards-title" }
-      : { class: "ae-cards-drawer", role: "dialog", "aria-modal": "true", "aria-labelledby": "ae-cards-title" },
-    el("div", { class: "ae-cards-top" }, title, page ? null : closeButton),
-    el(
-      "div",
-      { class: "ae-cards-body" },
-      el("p", { class: "ae-cards-intro" }, infoIcon(14), INTRO),
-      note,
-      list,
-    ),
-  );
-  const scrim = page ? drawer : el("div", { class: "ae-cards-scrim" }, drawer);
-  // The Git entry's tokens (gitSetup.ts). One object for the panel's life: render() rebuilds every
-  // row, and a token typed there must survive that, so its node is moved into each new Git row.
-  const gitSetup = createGitSetup(context, {
-    say: (text) => say(text),
-    refreshCards: async () => {
-      setCards(await fetchCards(context));
-      if (!closed) render();
-    },
-  });
+  const note = el("p", { class: "ae-cards-note", role: "status", hidden: true });
+  const offText = el("span", { class: "cs-off-text", role: "status" });
+  const undo = el("button", { type: "button", class: "btn cs-undo", hidden: true }, "Undo");
+  const offIcon = el("span", { class: "cs-off-icon", "aria-hidden": "true" }, circleCheckIcon(18));
+  const offLine = el("div", { class: "cs-off" }, offIcon, offText, undo);
+  const list = el("div", { class: "cs-list" });
+  const node = el("div", { class: "ae-cards-page", role: "region", "aria-label": "Services" }, offLine, note, el("p", { class: "ae-cards-intro" }, INTRO), list);
+  undo.addEventListener("click", () => void undoOff());
 
-  function say(text: string | null): void {
-    note.textContent = text ?? "";
-    note.hidden = !text;
-  }
+  let git: GitSetup | null = null;
 
-  function chipFor(row: CardRow): { text: string; key: string } {
-    if (cardHidden(row.id)) return { text: "Hidden for you", key: "hidden" };
-    if (!row.on) return { text: "Off", key: "off" };
-    if (options.notSetUp?.(row.id)) return { text: "Needs setup", key: "setup" };
-    return { text: "On", key: "on" };
-  }
+  // ── the one write at a time ────────────────────────────────────────────────
 
-  const originalOf = (field: CardField): string =>
-    field.kind === "bool" ? (field.value === "1" ? "1" : "0") : (field.value ?? "");
-
-  function draftOf(row: CardRow, field: CardField): string {
-    return drafts.get(row.id)?.get(field.env) ?? originalOf(field);
-  }
-
-  function changedEnvs(row: CardRow): string[] {
-    return row.fields
-      .filter((field) => field.editable && field.source !== "env")
-      .filter((field) => draftOf(row, field) !== originalOf(field))
-      .map((field) => field.env);
-  }
-
-  function refreshSave(row: CardRow): void {
-    const button = list.querySelector<HTMLButtonElement>(`[data-card="${row.id}"] .ae-card-save`);
-    if (button) button.disabled = busy || !getCards()?.state_ok || changedEnvs(row).length === 0;
-  }
-
-  function dayOf(iso: string | null | undefined): string | null {
-    const when = iso ? new Date(iso) : null;
-    return when && !Number.isNaN(when.getTime())
-      ? when.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
-      : null;
-  }
-
-  function statusText(field: CardField): string {
-    const source = field.source ?? (field.status === "set" ? "env" : "missing");
-    if (source === "env") {
-      if (typeof field.count === "number") {
-        const unit = field.unit ?? "item";
-        return `Set for ${field.count} ${unit}${field.count === 1 ? "" : "s"}`;
-      }
-      return field.editable
-        ? "Set in the server's environment. Change it there."
-        : "Set in the server's environment";
-    }
-    if (source === "saved") return "Saved in this panel";
-    if (source === "default" && field.default != null) return `Default: ${field.default}`;
-    return "Not set";
-  }
-
-  function inputFor(row: CardRow, field: CardField, frozen: boolean): HTMLElement {
-    const id = `ae-card-in-${row.id}-${field.env}`;
-    const common = {
-      id,
-      "data-env": field.env,
-      "aria-label": field.label,
-      placeholder: field.kind === "bool" ? undefined : (field.default ?? ""),
-      disabled: frozen || busy,
-    };
-    const value = draftOf(row, field);
-    let input: HTMLInputElement | HTMLTextAreaElement;
-    if (field.kind === "list") {
-      input = el("textarea", { ...common, rows: "2", class: "ae-card-input" }) as HTMLTextAreaElement;
-      input.value = value;
-    } else if (field.kind === "bool") {
-      input = el("input", { ...common, type: "checkbox", class: "ae-card-check" }) as HTMLInputElement;
-      (input as HTMLInputElement).checked = value === "1";
-    } else {
-      const type = field.kind === "number" ? "number" : field.kind === "date" ? "date" : "text";
-      input = el("input", {
-        ...common,
-        type,
-        ...(type === "number" ? { step: "any", inputmode: "decimal" } : {}),
-        class: "ae-card-input",
-      }) as HTMLInputElement;
-      input.value = value;
-    }
-    input.addEventListener(field.kind === "bool" ? "change" : "input", () => {
-      const next =
-        field.kind === "bool" ? ((input as HTMLInputElement).checked ? "1" : "0") : input.value;
-      const mine = drafts.get(row.id) ?? new Map<string, string>();
-      mine.set(field.env, next);
-      drafts.set(row.id, mine);
-      problems.get(row.id)?.delete(field.env);
-      list
-        .querySelector(`[data-card="${row.id}"] [data-error-for="${field.env}"]`)
-        ?.setAttribute("hidden", "");
-      refreshSave(row);
-    });
-    return input;
-  }
-
-  function fieldBlock(row: CardRow, index: number, frozen: boolean): HTMLElement {
-    const field = row.fields[index];
-    const copy = el("button", {
-      type: "button",
-      class: "ae-card-copy",
-      "aria-label": `Copy the variable name ${field.env}`,
-      title: "Copy the variable name",
-    });
-    copy.appendChild(copyIcon());
-    copy.addEventListener("click", () => {
-      void copyText(field.env).then((ok) => say(ok ? `Copied ${field.env}.` : "Copy is not available here."));
-    });
-    const source = field.source ?? (field.status === "set" ? "env" : "missing");
-    const typable = field.editable === true && source !== "env";
-    const error = problems.get(row.id)?.get(field.env);
-    const savedDay = dayOf(field.saved_at);
-    const clear =
-      typable && field.value != null
-        ? el("button", { type: "button", class: "ae-card-clear", title: "Remove the saved value" }, "Clear")
-        : null;
-    clear?.addEventListener("click", () => void saveSettings(row, { [field.env]: null }));
-    return el(
-      "div",
-      { class: "ae-card-field", "data-field": field.env },
-      el("div", { class: "ae-card-field-label" }, field.label, hint(field.hint, field.label)),
-      typable ? inputFor(row, field, frozen) : null,
-      el(
-        "div",
-        { class: "ae-card-field-status", "data-status": field.status },
-        statusText(field),
-        field.value != null && typable && field.saved_by
-          ? ` Saved by ${field.saved_by}${savedDay ? ` on ${savedDay}` : ""}.`
-          : "",
-        clear ? " " : null,
-        clear,
-      ),
-      field.host && !typable
-        ? el("div", { class: "ae-card-field-status" }, "Set on the host, in config/host.env")
-        : null,
-      el(
-        "div",
-        { class: "ae-card-error", role: "alert", "data-error-for": field.env, hidden: !error },
-        error ?? "",
-      ),
-      typable ? null : el("div", { class: "ae-card-env" }, el("code", {}, field.env), copy),
-    );
-  }
-
-  async function saveSettings(row: CardRow, only?: Record<string, string | null>): Promise<void> {
-    const answer = getCards();
-    if (!answer || busy) return;
-    const values: Record<string, string | null> =
-      only ??
-      Object.fromEntries(
-        changedEnvs(row).map((env) => {
-          const field = row.fields.find((item) => item.env === env)!;
-          const draft = draftOf(row, field);
-          return [env, field.kind !== "bool" && draft.trim() === "" ? null : draft];
-        }),
-      );
-    if (!Object.keys(values).length) return;
+  const begin = (): boolean => {
+    if (busy) return false;
     busy = true;
-    problems.delete(row.id);
-    render();
-    try {
-      setCards(await setCardSettings(context, { id: row.id, values, revision: answer.revision }));
-      const mine = drafts.get(row.id);
-      for (const env of Object.keys(values)) mine?.delete(env);
-      say("Saved.");
-    } catch (error) {
-      const current = conflictAnswer(error);
-      if (current) {
-        setCards(current);
-        say("This changed elsewhere. The list now shows what is saved; your typing is kept.");
-      } else {
-        const message = describeError(error);
-        const env = Object.keys(values).find((name) => message.startsWith(name));
-        problems.set(row.id, new Map([[env ?? "", message]]));
-        say(env ? null : message);
-      }
-    } finally {
-      busy = false;
-      render();
-    }
+    draw();
+    return true;
+  };
+  const end = (): void => {
+    busy = false;
+    if (!closed) draw();
+  };
+
+  // ── a row ──────────────────────────────────────────────────────────────────
+
+  function toggleRow(id: string): void {
+    const before = openId;
+    openId = openId === id ? null : id;
+    if (before && before !== openId) rows.get(before)?.setup.say("");
+    closeOpenHint();
+    draw();
+    const head = rows.get(id)?.head;
+    head?.focus({ preventScroll: true });
+    // A row above that folded moved this one up, maybe out of sight.
+    head?.scrollIntoView?.({ block: "nearest" });
+    if (head) uncover(head);
   }
 
-  function saveRow(row: CardRow, frozen: boolean): HTMLElement {
-    const save = el(
+  function makeRow(id: string): RowView {
+    const setupId = `ae-card-setup-${id}`;
+    const nameNode = el("span", { class: "cs-name" });
+    const doing = el("span", { class: "cs-doing", id: `ae-card-doing-${id}` });
+    const tags = el("span", { class: "cs-tags", id: `ae-card-tags-${id}` });
+    const head = el("button", { type: "button", class: "ae-card-row-head", "aria-controls": setupId, "aria-describedby": `${doing.id} ${tags.id}` }, nameNode);
+    const toggle = el(
       "button",
-      {
-        type: "button",
-        class: "btn ae-card-save",
-        title: frozen
-          ? "Saving is paused until the server's card file is fixed"
-          : `Save the changed settings for ${row.name}`,
-        disabled: frozen || busy || changedEnvs(row).length === 0,
-      },
-      "Save",
-    );
-    save.addEventListener("click", () => void saveSettings(row));
-    const general = problems.get(row.id)?.get("");
-    return el(
-      "div",
-      { class: "ae-card-save-row" },
-      save,
-      general ? el("span", { class: "ae-card-error", role: "alert" }, general) : null,
-    );
-  }
-
-  /** What the card is doing, or why it is not: its Doing cell on the Services page. */
-  function doingText(row: CardRow): string {
-    if (!row.on) return turnedOffLine(row) ?? "Turned off for everyone";
-    if (options.notSetUp?.(row.id)) {
-      const missing = row.fields.filter((field) => field.status === "missing").map((field) => field.env);
-      const names = missing.slice(0, 2).join(", ");
-      return missing.length ? `Not set up. Needs ${names}${missing.length > 2 ? ` and ${missing.length - 2} more` : ""}.` : "Not set up on this server.";
-    }
-    return options.doing?.(row.id) || row.description;
-  }
-
-  function rowNode(answer: CardsAnswer, row: CardRow): HTMLElement {
-    const open = unfolded.has(row.id);
-    const chip = chipFor(row);
-    const setupId = `ae-card-setup-${row.id}`;
-    const chipNode = el("span", { class: "ae-card-chip", "data-chip": chip.key }, chip.text);
-    // The page lays a card out as one row of cells; its Setup button is the fold's control. The drawer
-    // keeps the name, the chip and the description in one button.
-    const head = page
-      ? el(
-          "button",
-          { type: "button", class: "btn btn-quiet ae-card-row-head ae-card-setup-btn", "aria-expanded": String(open), "aria-controls": setupId },
-          el("span", {}, "Setup"),
-          chevronIcon(),
-        )
-      : el(
-          "button",
-          { type: "button", class: "ae-card-row-head", "aria-expanded": String(open), "aria-controls": setupId },
-          el("span", { class: "ae-card-row-name" }, row.name, chipNode),
-          el("span", { class: "ae-card-row-desc" }, row.description),
-        );
-    head.title = `Show how ${row.name} is set up`;
-    head.addEventListener("click", () => {
-      if (unfolded.has(row.id)) unfolded.delete(row.id);
-      else unfolded.add(row.id);
-      render();
-      list.querySelector<HTMLElement>(`[data-card="${row.id}"] .ae-card-row-head`)?.focus();
-    });
-
-    const hiddenNow = cardHidden(row.id);
-    const eye = el("button", {
-      type: "button",
-      class: "ae-card-eye",
-      "aria-pressed": String(hiddenNow),
-      "aria-label": hiddenNow ? `Show ${row.name} for me again` : `Hide ${row.name} for me`,
-      title: hiddenNow ? "Show this card for me again" : "Hide this card for me only",
-    });
-    eye.appendChild(hiddenNow ? eyeOffIcon(16) : eyeIcon(16));
-    eye.addEventListener("click", () => {
-      setCardHidden(context, row.id, !cardHidden(row.id));
-      render();
-      list.querySelector<HTMLElement>(`[data-card="${row.id}"] .ae-card-eye`)?.focus();
-    });
-
-    const frozen = !answer.state_ok;
-    if (row.id === "git") {
-      gitSetup.update(row, frozen);
-      if (open) gitSetup.load();
-    }
-    const toggle = el("button", {
-      type: "button",
-      class: "ae-card-switch",
-      role: "switch",
-      "aria-checked": String(row.on),
-      "aria-label": `${row.name}: ${row.on ? "on" : "off"} for everyone`,
-      title: frozen
-        ? "The saved card state cannot be read, so switching is paused until the server's file is fixed"
-        : `Turn ${row.name} ${row.on ? "off" : "on"} for everyone on this server`,
-      disabled: frozen || busy,
-    });
-    toggle.append(
+      { type: "button", class: "ae-card-switch", role: "switch", "aria-describedby": tags.id },
       el("span", { class: "ae-card-switch-track", "aria-hidden": "true" }, el("span", { class: "ae-card-switch-knob" })),
-      el("span", { class: "ae-card-switch-word", "aria-hidden": "true" }, row.on ? "On" : "Off"),
     );
-    toggle.addEventListener("click", () => void flip(row));
-
-    const off = turnedOffLine(row);
-    const docs = el("button", { type: "button", class: "btn btn-quiet ae-card-docs", title: "Open the Admin Center guide" }, "Read the guide");
-    docs.addEventListener("click", () => {
-      Promise.resolve(context.navigation?.openExternal?.(DOCS_URL)).catch(() => say(`Open ${DOCS_PATH} in the repository.`));
-    });
-    const setup = el(
+    const message = el("p", { class: "ae-card-error cs-row-msg", role: "alert", hidden: true });
+    const about = el("p", { class: "cs-about" });
+    const eye = el("button", { type: "button", class: "btn cs-eye" });
+    const setupButton = el("button", { type: "button", class: "btn cs-setup-btn", "aria-expanded": "false", "aria-controls": `cs-setup-${id}` }, settingsIcon(16), "Setup");
+    const hiddenNote = el("span", { class: "ae-card-field-status cs-hidden-note" });
+    const offMeans = el("p", { class: "ae-card-field-status cs-offmeans" });
+    if (id === "git") {
+      git = createGitSetup(context, {
+        say: (text) => setup.say(text ?? ""),
+        refreshCards: async () => {
+          const from = askCards();
+          setCards(await fetchCards(context), from);
+        },
+      });
+    }
+    const setup: CardSetup = createCardSetup(context, id, { begin, end, onEdit: () => draw(), extra: id === "git" ? git!.node : undefined });
+    setup.node.id = `cs-setup-${id}`;
+    // At the end of a long card on a phone the row it belongs to is far above (cardsPanel.css shows it only there).
+    const closeButton = el("button", { type: "button", class: "btn btn-quiet cs-close" }, "Close");
+    const panel = el(
       "div",
-      { class: "ae-card-setup", id: setupId, hidden: !open },
-      el("h4", {}, "Setup"),
-      frozen && row.fields.some((field) => field.editable)
-        ? el(
-            "p",
-            { class: "ae-card-field-status" },
-            "Saving is paused: the server cannot read its saved card file.",
-          )
-        : null,
-      // The Git card's token-per-account field is replaced by gitSetup's rows.
-      ...row.fields.map((_f, index) =>
-        row.id === "git" && row.fields[index].env === "AE_GIT_TOKEN_" ? null : fieldBlock(row, index, frozen),
-      ),
-      row.id === "git" ? gitSetup.node : null,
-      row.fields.some((field) => field.editable && field.source !== "env") ? saveRow(row, frozen) : null,
-      row.fields.length ? null : el("p", { class: "ae-card-field-status" }, "Nothing to set up."),
-      el("div", {}, docs, " ", el("code", {}, DOCS_PATH)),
+      { class: "ae-card-setup", id: setupId, role: "group", hidden: true },
+      about,
+      el("div", { class: "cs-acts" }, eye, setupButton, hiddenNote),
+      offMeans,
+      setup.node,
+      closeButton,
     );
-    return el(
-      "article",
-      { class: "ae-card-row", "data-card": row.id, "data-focus": options.focus === row.id ? "" : undefined },
-      page
-        ? el(
-            "div",
-            { class: "ae-card-row-top ae-card-cells" },
-            el("span", { class: "ae-card-name" }, row.name),
-            chipNode,
-            el("span", { class: "ae-card-doing" }, doingText(row)),
-            el("span", { class: "ae-card-offmeans" }, ROUTES_STAY.has(row.id) ? "Hides it here. Its server routes keep answering." : "Hides it here and stops its background reads."),
-            eye,
-            toggle,
-            head,
-          )
-        : el("div", { class: "ae-card-row-top" }, head, eye, toggle),
-      off && !page ? el("p", { class: "ae-card-off-by" }, off) : null,
-      setup,
-    );
+    const icon = el("span", { class: "cs-icon", "aria-hidden": "true" }, (CARD_ICONS[id] ?? (() => settingsIcon(18)))());
+    const line = el("div", { class: "cs-line" }, icon, head, doing, tags, toggle, el("span", { class: "cs-chev", "aria-hidden": "true" }, chevronDownIcon(16)));
+    const article = el("article", { class: "cs-row", "data-card": id }, line, message, panel);
+
+    const now = (): CardRow | undefined => getCards()?.cards.find((row) => row.id === id);
+    head.addEventListener("click", () => toggleRow(id));
+    closeButton.addEventListener("click", () => toggleRow(id));
+    toggle.addEventListener("click", () => {
+      // Safari does not focus a pressed button; the focus belongs here while the change runs.
+      if (document.activeElement !== toggle) toggle.focus({ preventScroll: true });
+      const row = now();
+      if (row) void flip(id, !row.on);
+    });
+    eye.addEventListener("click", () => setCardHidden(context, id, !cardHidden(id)));
+    const openSetup = (open = true): void => {
+      panel.toggleAttribute("data-setup-open", open);
+      setupButton.setAttribute("aria-expanded", String(open));
+    };
+    setupButton.addEventListener("click", () => openSetup(!panel.hasAttribute("data-setup-open")));
+    // On a phone Setup sits behind its button; a window made narrower must not hide the field a person is in.
+    setup.node.addEventListener("focusin", () => openSetup());
+
+    let wasHidden: boolean | null = null;
+    let wasOpen = false;
+    const update = (row: CardRow, open: boolean): void => {
+      const frozen = !getCards()?.state_ok;
+      const hiddenNow = cardHidden(id);
+      const needs = row.on && options.notSetUp?.(id) === true;
+      const unknown = notKnown(id);
+      const said = unknown ? "Not known whether it is on or off" : !row.on ? turnedOff(row) : needs ? missingWords(row) : options.doing ? options.doing(id) || "Not read yet" : row.description;
+      setText(nameNode, row.name);
+      setText(doing, said);
+      article.toggleAttribute("data-open", open);
+      article.toggleAttribute("data-off", !row.on && !unknown);
+      head.setAttribute("aria-expanded", String(open));
+      // The row's button lies over the words, so their tooltip is the button's (they can be cut on a narrow page).
+      const who = !row.on && !unknown && row.changed_by ? `${said} (${row.changed_by})` : said;
+      if (head.title !== who) head.title = who;
+
+      article.toggleAttribute("data-unknown", unknown);
+      const problem = notices.get(id)?.words ?? "";
+      setText(message, problem);
+      message.hidden = !problem;
+
+      const wantedTags = [
+        unknown ? ["unknown", "Not known"] : null,
+        needs ? ["setup", "Needs setup"] : null,
+        hiddenNow ? ["hidden", "Hidden for you"] : null,
+        setup.unsaved() ? ["unsaved", `${setup.unsaved()} not saved`] : null,
+      ].filter((tag): tag is [string, string] => tag !== null);
+      const sig = JSON.stringify(wantedTags);
+      if (tags.dataset.sig !== sig) {
+        tags.dataset.sig = sig;
+        tags.replaceChildren(...wantedTags.map(([key, text]) => el("span", { class: "ae-card-chip", "data-chip": key }, text)));
+        article.toggleAttribute("data-tagged", wantedTags.length > 0);
+      }
+
+      toggle.setAttribute("aria-checked", String(row.on));
+      // A switch has no third state for a screen reader, so its name says it.
+      toggle.setAttribute("aria-label", `${row.name} for everyone${unknown ? ", not known whether on or off" : ""}`);
+      const why = frozen
+        ? "The saved card state cannot be read, so switching is paused until the server's file is fixed"
+        : unknown
+          ? `Not known whether ${row.name} is on or off. The page checks again by itself`
+          : `Turn ${row.name} ${row.on ? "off" : "on"} for everyone on this server`;
+      if (toggle.title !== why) toggle.title = why;
+      const had = document.activeElement === toggle;
+      toggle.disabled = frozen;
+      if (frozen && had) head.focus({ preventScroll: true });
+      // Not "disabled" while a change runs: that would drop the focus. flip() ignores the press.
+      if (busy) toggle.setAttribute("aria-disabled", "true");
+      else toggle.removeAttribute("aria-disabled");
+      if (flipping === id) toggle.setAttribute("aria-busy", "true");
+      else toggle.removeAttribute("aria-busy");
+
+      panel.hidden = !open;
+      panel.setAttribute("aria-label", `More about ${row.name}`);
+      closeButton.setAttribute("aria-label", `Close ${row.name}`);
+      setText(about, row.description);
+      if (wasHidden !== hiddenNow) {
+        wasHidden = hiddenNow;
+        eye.replaceChildren(eyeIcon(16), hiddenNow ? "Show it to me again" : "Hide for me only");
+        eye.title = hiddenNow ? "Put the card back on your own page" : "Take the card off your own page; its items stay in Needs you";
+      }
+      eye.setAttribute("aria-label", hiddenNow ? `Show it to me again: ${row.name}` : `Hide for me only: ${row.name}`);
+      setupButton.setAttribute("aria-label", `Setup: ${row.name}`);
+      setText(hiddenNote, !hiddenNow ? "" : unknown ? "Hidden for you." : row.on ? "Hidden for you only. Everyone else still sees it." : "Hidden for you. It is off for everyone too.");
+      setText(offMeans, unknown ? "It is not known yet whether it is on or off for everyone." : offWords(row));
+      if (id === "git") {
+        git!.update(row, frozen);
+        // On opening only: a failed read is tried again when the row opens or on Refresh, not at every redraw.
+        if (open && !wasOpen) git!.load();
+      }
+      wasOpen = open;
+      setup.update(row, { frozen, notSetUp: options.notSetUp?.(id) === true });
+    };
+    return { node: article, head, toggle, setup, update, openSetup };
   }
 
-  function render(): void {
-    const answer = getCards();
-    if (!answer) return;
-    list.replaceChildren();
-    if (page) {
-      list.appendChild(
+  // ── the page ───────────────────────────────────────────────────────────────
+
+  function band(id: DomainId, label: string): { node: HTMLElement; count: HTMLElement; list: HTMLElement } {
+    const held = bands.get(id);
+    if (held) return held;
+    const count = el("span", { class: "band-st cs-count" });
+    const rowsNode = el("div", { class: "cs-rows" });
+    const made = {
+      count,
+      list: rowsNode,
+      node: el(
+        "section",
+        { class: "band cs-band", "data-area": id, "aria-labelledby": `cs-area-${id}` },
         el(
-          "div",
-          { class: "ae-cards-cols", "aria-hidden": "true" },
-          ...["Card", "State", "Doing", "What Off means", "Hide", "Everyone", ""].map((label) => el("span", {}, label)),
+          "header",
+          { class: "admin-card-top" },
+          el("h3", { class: "admin-card-h", id: `cs-area-${id}` }, el("span", { class: "admin-badge", "aria-hidden": "true" }, AREA_ICONS[id]()), label),
+          count,
         ),
-      );
+        rowsNode,
+      ),
+    };
+    bands.set(id, made);
+    return made;
+  }
+
+  function drawNote(): void {
+    const answer = getCards();
+    const at = cardsAt();
+    if (failed && failed.from < goodCards()) failed = null;
+    const parts = [
+      failed && answer ? `Could not refresh the cards: ${failed.words} The list shows what was saved at ${timeWords(at)}.` : "",
+      answer && !answer.state_ok ? FROZEN : "",
+    ].filter(Boolean);
+    setText(note, parts.join(" "));
+    note.hidden = !parts.length;
+    // Old or unreadable: the switches keep their place but lose the green (cardsPanel.css).
+    node.toggleAttribute("data-stale", parts.length > 0);
+  }
+
+  /** Drop what a newer answer has made untrue. */
+  function settle(): void {
+    for (const [id, notice] of notices) {
+      if (goodCards() <= notice.from || (notice.on !== null && notice.on === stateOf(id))) continue;
+      notices.delete(id);
+      if (notice.on === null && off?.id === id) off.problem = undefined;
     }
+    // While Undo runs its own answer decides. The line is gone with its button: the switch shows the same thing.
+    if (!off || busy || stateOf(off.id) !== true) return;
+    const { id } = off;
+    off = null;
+    if (document.activeElement === undo) rows.get(id)?.toggle.focus({ preventScroll: true });
+  }
+
+  function drawOff(): void {
+    offLine.toggleAttribute("data-on", off !== null);
+    undo.hidden = off === null;
+    if (!off) {
+      setText(offText, "");
+      return;
+    }
+    // A check mark only for what worked: an Undo that failed, or is not known, gets the warning sign.
+    const failedUndo = off.problem !== undefined;
+    if (offLine.hasAttribute("data-problem") !== failedUndo) {
+      offLine.toggleAttribute("data-problem", failedUndo);
+      offIcon.replaceChildren(failedUndo ? alertTriangleIcon() : circleCheckIcon(18));
+    }
+    const { lead, rest } = off.problem ?? { lead: `${off.name} is off for everyone.`, rest: offDoes(off.id)[1] };
+    if (offText.textContent !== `${lead} ${rest}`.trim()) offText.replaceChildren(el("b", {}, lead), ...(rest ? [` ${rest}`] : []));
+    undo.title = `Turn ${off.name} on again for everyone`;
+    undo.setAttribute("aria-label", `Undo: turn ${off.name} on again`);
+    if (busy) undo.setAttribute("aria-disabled", "true");
+    else undo.removeAttribute("aria-disabled");
+  }
+
+  /** Bring *node* out from under the line on top, which stays in sight while the page scrolls. */
+  function uncover(item: HTMLElement): void {
+    if (!off || offLine.contains(item)) return;
+    const at = (item.closest<HTMLElement>(".cs-line") ?? item).getBoundingClientRect();
+    const covered = offLine.getBoundingClientRect().bottom - at.top;
+    // Only what lies under it: what is out of sight above is the browser's to bring in.
+    if (covered > 0 && at.bottom >= 0) window.scrollBy(0, -(covered + 6));
+  }
+
+  /**
+   * Before a redraw: remember where what the reader looks at stands. The function it returns scrolls the page by as
+   * much as that moved. It is the row that was pressed, else the control with the focus, else the first line in sight,
+   * so what comes, goes or wraps above it does not shift it. At its very top the page stays there and new lines come
+   * in on top (only a pressed row is held there too), and a tab that is being left leaves the scroll alone.
+   */
+  function hold(): () => void {
+    const nothing = (): void => {};
+    if (away || (!pressed && window.scrollY < 1)) return nothing;
+    const box = (item: Element): DOMRect => item.getBoundingClientRect();
+    const inSight = (item: Element | null | undefined): boolean => !!item && box(item).height > 0 && box(item).bottom > 0 && box(item).top < window.innerHeight;
+    const row = pressed ? rows.get(pressed)?.node : null;
+    // The line on top covers what is under it.
+    const edge = Math.max(0, box(offLine).bottom);
+    const active = list.contains(document.activeElement) ? document.activeElement : null;
+    const focused = active && box(active).bottom > edge ? active : null;
+    const lines = ".cs-line, .cs-row[data-open] :is(.cs-about, .cs-acts, .cs-offmeans, .ae-card-field, .cs-srv)";
+    const mark = [row, focused].find(inSight) ?? [...list.querySelectorAll(lines)].find((item) => box(item).top >= edge && inSight(item)) ?? list;
+    // A redraw can replace or hide the line itself; then its row counts.
+    const marks = [mark, mark.closest(".cs-row") ?? list].map((item) => ({ item, before: box(item).top }));
+    return () => {
+      const held = marks.find(({ item }) => item.isConnected && box(item).height > 0);
+      const moved = held ? box(held.item).top - held.before : 0;
+      if (Math.abs(moved) >= 1) window.scrollBy(0, moved);
+    };
+  }
+
+  /** Draw what changed, with what the reader looks at in its place on the screen (hold). */
+  function draw(): void {
+    if (closed) return;
+    const settleScroll = hold();
+    drawAll();
+    settleScroll();
+    if (pressed && rows.has(pressed)) uncover(rows.get(pressed)!.head);
+    watch();
+    if (!wanted || !rows.has(wanted)) return;
+    const view = rows.get(wanted)!;
+    openId = wanted;
+    wanted = null;
+    view.openSetup();
+    draw();
+    view.head.focus({ preventScroll: true });
+    view.head.scrollIntoView?.({ block: "center" });
+  }
+
+  function drawAll(): void {
+    const answer = getCards();
+    settle();
+    drawNote();
+    drawOff();
+    if (!answer) return;
+    const shown: Node[] = [];
     for (const domain of DOMAINS) {
-      const rows = domain.cards
+      const here = domain.cards
         .map((id) => answer.cards.find((row) => row.id === id))
         .filter((row): row is CardRow => row !== undefined);
-      if (!rows.length) continue;
-      list.appendChild(el("h4", { class: "ae-cards-group" }, domain.label));
-      for (const row of rows) list.appendChild(rowNode(answer, row));
+      if (!here.length) continue;
+      const area = band(domain.id, domain.label);
+      const unknown = here.filter((row) => notKnown(row.id)).length;
+      const on = here.filter((row) => row.on && !notKnown(row.id)).length;
+      setText(area.count, unknown ? `${on} of ${here.length} on, ${unknown} not known` : onWords(on, here.length));
+      syncChildren(
+        area.list,
+        here.map((row) => {
+          let view = rows.get(row.id);
+          if (!view) rows.set(row.id, (view = makeRow(row.id)));
+          view.update(row, openId === row.id);
+          return view.node;
+        }),
+      );
+      shown.push(area.node);
     }
+    syncChildren(list, shown);
   }
 
-  async function flip(row: CardRow): Promise<void> {
+  // ── not known ──────────────────────────────────────────────────────────────
+
+  /** Whether neither a switch nor a read since has said if the card is on. */
+  function notKnown(id: string): boolean {
+    const notice = notices.get(id);
+    return notice?.on === null && goodCards() <= notice.from;
+  }
+
+  const unknownWords = (id: string, why = ""): string =>
+    `It is not known whether ${nameOf(id)} is on or off now${why ? `: ${why.replace(/[.\s]+$/, "")}` : ""}. The page checks again by itself.`;
+
+  function stopChecks(): void {
+    if (check !== null) clearTimeout(check);
+    check = null;
+    checks = 0;
+  }
+
+  /** Read again by itself while a switch or a Save is not known, until a read says it, the tab is left or the page closes. */
+  function watch(): void {
+    const open = [...notices.keys()].some(notKnown) || [...rows.values()].some((view) => view.setup.waiting());
+    if (closed || away || !open) {
+      stopChecks();
+      return;
+    }
+    if (check !== null) return;
+    const wait = CHECK_AFTER_MS[Math.min(checks, CHECK_AFTER_MS.length - 1)];
+    checks += 1;
+    const timer = setTimeout(() => {
+      // A window in the background does not read; the next check does.
+      void (document.visibilityState === "visible" ? read() : Promise.resolve()).then(() => {
+        if (check !== timer) return;
+        check = null;
+        watch();
+      });
+    }, wait);
+    check = timer;
+  }
+
+  // ── the switch ─────────────────────────────────────────────────────────────
+
+  /**
+   * Turn a card on or off with the revision held now. "done" when the server holds what was asked, "changed" on a
+   * 409 (the list shows what is saved now), "unknown" when neither the switch nor the check after it was answered,
+   * else the words for what went wrong ("failed" is a refusal, or the check after it says the old state).
+   */
+  async function send(id: string, on: boolean): Promise<{ state: "done" | "changed" } | { state: "failed" | "unknown"; words: string }> {
     const answer = getCards();
-    if (!answer || busy) return;
-    busy = true;
-    render();
+    if (!answer) return { state: "failed", words: "The cards were not read yet." };
+    const from = askCards();
     try {
-      setCards(await setCardState(context, { id: row.id, on: !row.on, revision: answer.revision }));
-      say(null);
+      setCards(await withTimeout(setCardState(context, { id, on, revision: answer.revision })), from);
+      return { state: "done" };
     } catch (error) {
       const current = conflictAnswer(error);
       if (current) {
-        setCards(current);
-        say("This changed elsewhere. The list now shows what is saved.");
-      } else {
-        say(describeError(error));
+        setCards(current, from);
+        return { state: "changed" };
       }
-    } finally {
-      busy = false;
-      render();
+      if (saidNo(error)) return { state: "failed", words: describeError(error) };
+      // No clear answer: the change may have landed, so ask what the server holds.
+      const again = askCards();
+      try {
+        setCards(await withTimeout(fetchCards(context)), again);
+      } catch {
+        return { state: "unknown", words: unknownWords(id, describeError(error)) };
+      }
+      return stateOf(id) === on ? { state: "done" } : { state: "failed", words: `${describeError(error)} ${nameOf(id)} is still ${on ? "off" : "on"}.` };
+    }
+  }
+  const rowOf = (id: string): CardRow | undefined => getCards()?.cards.find((row) => row.id === id);
+  const warn = (id: string, words: string, on: boolean | null): void => {
+    // The pauses start again with each new "not known".
+    if (on === null) stopChecks();
+    notices.set(id, { words, from: askCards(), on });
+  };
+  const stateOf = (id: string): boolean | undefined => rowOf(id)?.on;
+  const nameOf = (id: string): string => rowOf(id)?.name ?? id;
+
+  async function flip(id: string, on: boolean): Promise<void> {
+    if (busy || closed || !getCards()?.state_ok) return;
+    const at = visit;
+    off = null;
+    // A state that is not known stays so until it is read, whatever else is pressed.
+    for (const [key, notice] of notices) if (notice.on !== null) notices.delete(key);
+    flipping = pressed = id;
+    begin();
+    const result = await send(id, on);
+    flipping = null;
+    if (closed) return;
+    const now = stateOf(id) === true;
+    if (result.state === "unknown") warn(id, result.words, null);
+    // Refused, and nothing was read since: still not known.
+    else if (result.state === "failed" && notKnown(id)) notices.get(id)!.words = `${result.words} ${unknownWords(id)}`;
+    // Left meanwhile (at !== visit): the switch alone shows how it ended.
+    else if (at === visit && result.state === "changed") warn(id, `This changed elsewhere, so nothing was switched. ${nameOf(id)} is ${now ? "on" : "off"}; the list shows what is saved now.`, now);
+    else if (at === visit && result.state === "failed") warn(id, result.words, now);
+    else if (at === visit && now !== on) warn(id, `This changed elsewhere meanwhile: ${nameOf(id)} is ${now ? "on" : "off"}.`, now);
+    else if (at === visit && !on) off = { id, name: nameOf(id) };
+    end();
+    pressed = null;
+  }
+
+  async function undoOff(): Promise<void> {
+    if (busy || !off || !getCards()?.state_ok) return;
+    const { id, name } = off;
+    const at = visit;
+    if (!notKnown(id)) notices.delete(id);
+    flipping = id;
+    begin();
+    const result = await send(id, true);
+    flipping = null;
+    if (closed) return;
+    // Said once: on the line while it is there, else in the row. The switch shows "Not known" either way.
+    if (result.state === "unknown") warn(id, at === visit && off ? "" : result.words, null);
+    // The line went with its tab: what this one did shows in the row.
+    if (at === visit && off) {
+      const on = stateOf(id) === true;
+      if (result.state === "unknown") off.problem = { lead: result.words, rest: "" };
+      else if (result.state === "failed" && notKnown(id)) off.problem = { lead: unknownWords(id), rest: result.words };
+      else if (result.state === "failed") off.problem = { lead: `${name} was not turned on again.`, rest: result.words };
+      else if (result.state === "changed" && on) warn(id, `This changed elsewhere: ${name} is on already. The list shows what is saved now.`, true);
+      else if (!on) off.problem = { lead: `${name} is still off.`, rest: "The cards changed elsewhere, and the list shows what is saved now. Undo tries again." };
+    }
+    // A card that is on takes the line away, and the focus from Undo to its switch (settle).
+    end();
+  }
+
+  // ── reading ────────────────────────────────────────────────────────────────
+
+  async function read(): Promise<void> {
+    const from = askCards();
+    if (openId === "git") git?.load();
+    try {
+      const answer = await withTimeout(fetchCards(context));
+      if (closed) return;
+      setCards(answer, from);
+      draw();
+      // A card this server does not have is not waited for.
+      wanted = null;
+    } catch (error) {
+      if (closed) return;
+      const words = describeError(error);
+      // The newest failure is the one that counts; drawNote drops it when a newer request was answered.
+      if (from > (failed?.from ?? 0)) failed = { from, words: /[.!?]$/.test(words) ? words : `${words}.` };
+      if (getCards()) draw();
+      else
+        list.replaceChildren(
+          el(
+            "p",
+            { class: "ae-cards-note", role: "alert" },
+            isAdminOnly(error) ? "Only an OmniGent admin can open the card settings." : `Could not read the cards: ${words}`,
+          ),
+        );
     }
   }
 
   const onKey = (event: KeyboardEvent): void => {
-    if (event.key === "Escape") {
-      // An open hint takes this Escape first; the next one closes the panel.
-      if (hasOpenHint()) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      close();
-    } else if (event.key === "Tab") {
-      const items = [...drawer.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-        (item) => !item.hasAttribute("disabled") && item.getAttribute("tabindex") !== "-1" && !item.closest("[hidden]"),
-      );
-      if (!items.length) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !drawer.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (active === last || !drawer.contains(active))) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
+    if (event.key !== "Escape" || event.defaultPrevented || !openId || node.closest("[hidden]")) return;
+    // An open tip or dialog takes this Escape first.
+    if (hasOpenHint() || document.querySelector(".ae-dialog")) return;
+    if (event.target !== document.body && !node.contains(event.target as Node)) return;
+    event.preventDefault();
+    toggleRow(openId);
   };
 
   function close(): void {
     if (closed) return;
     closed = true;
-    gitSetup.dispose();
+    stopChecks();
+    git?.dispose();
     closeOpenHint();
-    document.removeEventListener("keydown", onKey, true);
-    scrim.remove();
-    if (page) return;
-    // The opener can be gone (hiding its card removes the gear): 
-    // Services tab, then the board, so focus never drops to the page body.
-    if (opener?.isConnected) opener.focus();
-    else {
-      const fallback =
-        document.querySelector<HTMLElement>("#as-tab-services") ??
-        document.querySelector<HTMLElement>(".admin-board");
-      if (fallback) {
-        if (!fallback.matches("button")) fallback.tabIndex = -1;
-        fallback.focus({ preventScroll: true });
-      }
-    }
+    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onInput, true);
+    document.removeEventListener("pointerdown", onInput, true);
+    for (const stop of stops) stop();
+    node.remove();
   }
 
-  if (page) {
-    options.into!.replaceChildren(drawer);
-  } else {
-    document.addEventListener("keydown", onKey, true);
-    scrim.addEventListener("click", (event) => {
-      if (event.target === scrim) close();
-    });
-    closeButton.addEventListener("click", close);
-    document.body.appendChild(scrim);
-    closeButton.focus();
-  }
+  // Whether the last input was a key. ":focus-visible" alone does not tell: it matches a text box that was clicked too.
+  let byKey = true;
+  const onInput = (event: Event): void => void (byKey = event.type === "keydown");
 
-  const settle = (): void => {
-    render();
-    if (options.focus) {
-      const row = list.querySelector<HTMLElement>(`[data-card="${options.focus}"]`);
-      row?.scrollIntoView?.({ block: "center" });
-    }
+  options.into.replaceChildren(node);
+  document.addEventListener("keydown", onKey);
+  document.addEventListener("keydown", onInput, true);
+  document.addEventListener("pointerdown", onInput, true);
+  // Keys only: moving the page under a mouse between its press and its release would lose the click.
+  node.addEventListener("focusin", (event) => {
+    const item = event.target as HTMLElement;
+    if (off && byKey && item.matches(":focus-visible")) setTimeout(() => (document.activeElement === item && !closed ? uncover(item) : undefined), 0);
+  });
+  const stops = [onCardState(draw), onTiles(draw)];
+  registerRefresh("cards", () => (closed ? undefined : read()));
+  if (getCards()) draw();
+  else list.append(el("p", { class: "ae-card-field-status" }, "Reading the cards..."));
+  void read();
+
+  return {
+    close,
+    node,
+    show: (id) => {
+      wanted = id;
+      draw();
+    },
+    enter: () => {
+      away = false;
+      void read();
+      watch();
+    },
+    leave: () => {
+      away = true;
+      visit += 1;
+      off = null;
+      // What went wrong with a press is over with the visit; a state that is not known stays so until it is read.
+      for (const [id, notice] of notices) if (notice.on !== null) notices.delete(id);
+      for (const view of rows.values()) view.setup.leave();
+      draw();
+    },
   };
-  // Always read again on open; the cached rows stay on screen until the answer lands.
-  const cached = getCards() !== null;
-  if (cached) settle();
-  else list.appendChild(el("p", { class: "ae-card-field-status" }, "Reading the cards..."));
-  fetchCards(context)
-    .then((answer) => {
-      if (closed) return;
-      setCards(answer);
-      settle();
-    })
-    .catch((error: unknown) => {
-      if (closed) return;
-      if (cached) {
-        say(`Could not refresh the cards: ${describeError(error)}`);
-        return;
-      }
-      list.replaceChildren(
-        el(
-          "p",
-          { class: "ae-cards-note" },
-          isAdminOnly(error)
-            ? "Only an OmniGent admin can open the card settings."
-            : `Could not read the cards: ${describeError(error)}`,
-        ),
-      );
-    });
-  const show = (id: string): void => {
-    unfolded.add(id);
-    render();
-    list.querySelector<HTMLElement>(`[data-card="${id}"]`)?.scrollIntoView?.({ block: "center" });
-  };
-  return { close, node: scrim, show };
 }

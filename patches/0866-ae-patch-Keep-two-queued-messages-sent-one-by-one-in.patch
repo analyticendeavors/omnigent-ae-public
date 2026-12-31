@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:29:43 -0800
+Subject: [PATCH] [ae-patch] Keep two queued messages sent one by one in order
+
+A second Send now while the first had no answer yet was stored ahead of it,
+so a reload brought the two back reversed.
+---
+ web/src/lib/aeQueuePersist.test.ts | 19 +++++++++++++++----
+ web/src/lib/aeQueueSending.ts      |  4 +++-
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/web/src/lib/aeQueuePersist.test.ts b/web/src/lib/aeQueuePersist.test.ts
+index a03070151886fd0258f71cce22cfe0e556b7d151..5d0d659cce7e6325364372a28ca1c1331f360dc3 100644
+--- a/web/src/lib/aeQueuePersist.test.ts
++++ b/web/src/lib/aeQueuePersist.test.ts
+@@ -462,17 +462,17 @@ describe("restore", () => {
+ });
+ 
+ describe("a note being sent", () => {
+-  /** A send that hangs until `end` runs. */
++  /** Sends that hang until the returned call ends them all. */
+   function hangingSend() {
+-    let end = () => {};
++    const ends: (() => void)[] = [];
+     send.mockImplementation(
+       () =>
+         new Promise<void>((resolve) => {
+-          end = resolve;
++          ends.push(resolve);
+         }),
+     );
+     return () => {
+-      end();
++      ends.forEach((end) => end());
+       return tick();
+     };
+   }
+@@ -498,6 +498,17 @@ describe("a note being sent", () => {
+     expect(stored()).toEqual([]);
+   });
+ 
++  it("keeps the order of two lines sent one by one, before either is answered", async () => {
++    const end = hangingSend();
++    await install();
++    setChat({ sessionStatus: "idle", queuedMessages: [line(1), line(2), line(3)] });
++    useChatStore.getState().steerMessage("q_1");
++    useChatStore.getState().steerMessage("q_2");
++    expect(stored().map((e) => e.text)).toEqual(["note 1", "note 2", "note 3"]);
++    await end();
++    expect(stored().map((e) => e.text)).toEqual(["note 3"]);
++  });
++
+   it("comes back after a reload as a Retry that says it may have arrived", async () => {
+     seed([entry("a", { sending: true }), entry("b")]);
+     await install();
+diff --git a/web/src/lib/aeQueueSending.ts b/web/src/lib/aeQueueSending.ts
+index 66b6e7e1405a48e586b47a29ef4887063b3d41f1..8ced9e59555ea74f9878460f5f16458955460580 100644
+--- a/web/src/lib/aeQueueSending.ts
++++ b/web/src/lib/aeQueueSending.ts
+@@ -43,7 +43,9 @@ export function aeQueueSendStarts(
+   queue: readonly QueuedMessage[],
+ ): () => void {
+   const place = queue.findIndex((m) => m.queueId === message.queueId);
+-  sending.set(message, new Set(queue.slice(0, Math.max(place, 0)).map((m) => m.queueId)));
++  // A line already on its way left the queue, and still comes first.
++  const ahead = [...sending.keys(), ...queue.slice(0, Math.max(place, 0))];
++  sending.set(message, new Set(ahead.map((m) => m.queueId)));
+   return () => {
+     if (sending.delete(message)) onChange?.();
+   };

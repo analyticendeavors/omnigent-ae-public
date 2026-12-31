@@ -1,0 +1,1190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:37:04 -0800
+Subject: [PATCH] [ae-patch] Show handoff chats' open questions in the opener's
+ dock
+
+A chat that opened a handoff chat had no sign that the handoff chat was
+waiting on the user. Its dock now shows those questions in a band of their own,
+"Handed off", under this chat's waits. Each question is the same card its own
+chat shows, in neutral grey and named for that chat, and is answered in place.
+A pop-up shows as a row that opens its chat, since what it would run shows only
+there. The strip carries a grey "N handed off" pill.
+
+The questions stay out of this chat's own count and finish line. The tray stays
+open while the band has a question or a typed reply, and an answer given in the
+band shows the usual answered line with Undo. The master chat has no band: it
+already lists every chat's waits.
+
+The rules live in web/src/lib/aeFamilyHandedOff.ts, the band and the pill in
+web/src/components/aeProgress/. The read behind the family's waits is split into
+useAeRelatedIds, so both lists share one read per chat.
+---
+ web/src/components/AeActionDock.test.tsx      | 146 ++++++++++++++++++
+ web/src/components/AeActionDock.tsx           |  33 +++-
+ .../aeProgress/AeHandedOffBand.test.tsx       | 129 ++++++++++++++++
+ .../components/aeProgress/AeHandedOffBand.tsx | 112 ++++++++++++++
+ .../components/aeProgress/AeHandedOffPill.tsx |  39 +++++
+ .../components/aeProgress/AeProgressSheet.tsx |  28 ++--
+ .../aeProgress/AeProgressTrack.test.tsx       |  49 ++++++
+ .../components/aeProgress/AeProgressTrack.tsx |  28 +++-
+ .../components/aeProgress/AeQuestionCards.tsx |  20 ++-
+ web/src/lib/aeButtonLook.ts                   |   3 +
+ web/src/lib/aeFamilyHandedOff.test.tsx        | 144 +++++++++++++++++
+ web/src/lib/aeFamilyHandedOff.ts              |  72 +++++++++
+ web/src/lib/aeFamilyWaiting.ts                |  23 ++-
+ 13 files changed, 790 insertions(+), 36 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeHandedOffBand.test.tsx
+ create mode 100644 web/src/components/aeProgress/AeHandedOffBand.tsx
+ create mode 100644 web/src/components/aeProgress/AeHandedOffPill.tsx
+ create mode 100644 web/src/lib/aeFamilyHandedOff.test.tsx
+ create mode 100644 web/src/lib/aeFamilyHandedOff.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 631c4741e8bbc4db17579e086fbdc89626d926dd..ab9437709990506594445cb9fe4e46c5892eca80 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2290,6 +2290,152 @@ describe("the dock with this chat's open questions", () => {
+     });
+   });
+ 
++  describe("a handoff chat's questions (the Handed off band)", () => {
++    const HANDED = ask({
++      id: "card_lights",
++      text: "When should the fix go live?",
++      choices: ["Go live tonight", "Wait for the weekend test"],
++      session_id: "h1",
++      session_title: "Bedroom ceiling lights",
++      url: "/c/h1?message=resp_9",
++    });
++    const LABELS = { h1: { "ae.opened_by": "s1" } } as Record<string, Record<string, string>>;
++    const list = (over: Partial<AeWaitingList>) => ({
++      items: [],
++      counts: {},
++      counts_by_session: {},
++      total: 0,
++      degraded: [],
++      ...over,
++    });
++
++    /** The dock with the sidebar's rows holding this chat and the chats `LABELS` names. */
++    function renderHanded(
++      progress: object | null,
++      items: AeWaitingItem[],
++      bySession: Record<string, number>,
++    ) {
++      const view = renderWithQuestions(progress, items, [], bySession);
++      const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++      vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++        String(input).includes("/v1/sessions?")
++          ? json({
++              data: ["s1", "h1"].map((id) => ({ id, labels: LABELS[id] ?? {}, updated_at: 1 })),
++              has_more: false,
++              last_id: null,
++            })
++          : routes(input, init),
++      );
++      return view;
++    }
++
++    it("makes a track and a tray by itself, with no record and nothing on this chat", async () => {
++      renderHanded(null, [HANDED], { h1: 1 });
++      const track = await screen.findByTestId("ae-progress-track");
++      expect(within(track).getByTestId("ae-progress-handed-off")).toHaveTextContent("1 handed off");
++      expect(within(track).queryByTestId("ae-progress-on-you")).toBeNull();
++      expect(track).toHaveAccessibleName("1 handed off. Open the questions");
++      pressQuietly(track);
++      const band = within(screen.getByTestId("ae-dock-tray")).getByTestId("ae-handed-off");
++      expect(within(band).getByTestId("ae-q-from")).toHaveTextContent("Bedroom ceiling lights");
++      expect(screen.queryByTestId("ae-questions")).toBeNull();
++      expect(screen.queryByTestId("ae-timeline-fold")).toBeNull();
++      expectNoSubmitButtons();
++    });
++
++    it("leaves this chat's count, finish and own list as they are", async () => {
++      const plain = renderWithQuestions(AE_PROGRESS_PLAN_SAMPLE, [ask()], [], { s1: 1 });
++      const before = await screen.findByTestId("ae-progress-finish");
++      const finish = before.textContent;
++      plain.unmount();
++      renderHanded(AE_PROGRESS_PLAN_SAMPLE, [ask(), HANDED], { s1: 1, h1: 1 });
++      const pill = await screen.findByTestId("ae-progress-handed-off");
++      expect(pill).toHaveTextContent("1 handed off");
++      expect(screen.getByTestId("ae-progress-on-you")).toHaveTextContent("1 on you");
++      expect(screen.getByTestId("ae-progress-finish").textContent).toBe(finish);
++      pressQuietly(screen.getByTestId("ae-progress-track"));
++      const own = within(screen.getByTestId("ae-questions")).getAllByTestId("ae-q-card");
++      expect(own.map((one) => one.dataset.item)).toEqual(["card_budget"]);
++    });
++
++    it("comes after the folded timeline, and before it once unfolded", async () => {
++      renderHanded(AE_PROGRESS_SAMPLE, [HANDED], { h1: 1 });
++      await screen.findByTestId("ae-progress-handed-off");
++      pressQuietly(screen.getByTestId("ae-progress-track"));
++      const fold = screen.getByTestId("ae-timeline-fold");
++      const band = screen.getByTestId("ae-handed-off");
++      expect(fold).toHaveAttribute("aria-expanded", "false");
++      expect(fold.compareDocumentPosition(band) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++      expect(screen.queryAllByTestId("ae-progress-ask")).toHaveLength(0);
++      pressQuietly(fold);
++      const steps = screen.getAllByTestId("ae-progress-ask");
++      expect(
++        band.compareDocumentPosition(steps[0]!) & Node.DOCUMENT_POSITION_FOLLOWING,
++      ).toBeTruthy();
++    });
++
++    it("keeps the tray open on the band when this chat's own last question goes", async () => {
++      const view = renderHanded(AE_PROGRESS_SAMPLE, [ask(), HANDED], { s1: 1, h1: 1 });
++      await screen.findByTestId("ae-progress-handed-off");
++      pressQuietly(screen.getByTestId("ae-progress-track"));
++      act(() => {
++        view.qc.setQueryData(
++          AE_WAITING_QUERY_KEY,
++          list({ items: [HANDED], counts_by_session: { h1: 1 }, total: 1 }),
++        );
++      });
++      await waitFor(() => expect(screen.queryByTestId("ae-questions")).toBeNull());
++      expect(screen.getByTestId("ae-handed-off")).toBeTruthy();
++      // The band's last question answered: nothing is left to answer, so the tray closes.
++      act(() => {
++        view.qc.setQueryData(AE_WAITING_QUERY_KEY, list({}));
++      });
++      await waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
++    });
++
++    it("keeps the tray open under a typed reply when the card is answered elsewhere", async () => {
++      const view = renderHanded(null, [HANDED], { h1: 1 });
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      fireEvent.change(screen.getByTestId("ae-q-reply"), { target: { value: "after dinner" } });
++      act(() => {
++        view.qc.setQueryData(AE_WAITING_QUERY_KEY, list({}));
++      });
++      await waitFor(() =>
++        expect(screen.getByTestId("ae-q-note")).toHaveTextContent("Answered elsewhere"),
++      );
++      expect(screen.getByTestId("ae-q-reply")).toHaveValue("after dinner");
++      pressQuietly(screen.getByTestId("ae-q-dismiss"));
++      await waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
++    });
++
++    it("shows the answered line with Undo for an answer the band sent", async () => {
++      const view = renderHanded(AE_PROGRESS_SAMPLE, [HANDED], { h1: 1 });
++      await screen.findByTestId("ae-progress-handed-off");
++      act(() => {
++        view.qc.setQueryData(
++          AE_WAITING_QUERY_KEY,
++          list({ queued: [{ ...HANDED, queue_id: "q9", queued_line: "Go live tonight" }] }),
++        );
++      });
++      const line = await screen.findByTestId("ae-queued-answers");
++      expect(within(line).getByTestId("ae-queued-undo-all")).toBeEnabled();
++      expect(screen.queryByTestId("ae-progress-handed-off")).toBeNull();
++    });
++
++    it("shows no band in the master chat", async () => {
++      const view = renderHanded(null, [HANDED], { h1: 1 });
++      await screen.findByTestId("ae-progress-handed-off");
++      act(() => {
++        view.qc.setQueryData(AE_MASTER_CHAT_QUERY_KEY, {
++          sessionId: "s1",
++          waiting: 1,
++          unseen: false,
++        });
++      });
++      await waitFor(() => expect(screen.queryByTestId("ae-progress-handed-off")).toBeNull());
++    });
++  });
++
+   describe("W9: the tray closes after the owner's last card", () => {
+     // With a progress record the track and its tray stay after the cards go: the case that broke.
+     /** Answer posts succeed; list reads give `before` until one does, then `after`. */
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 342ae0c55f45ed5cac4c594774d492dbda87d6a1..b95783a09fc4bab07ce78073172cdea9084e9b4b 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -26,6 +26,7 @@ import {
+ import { ConfirmMerge, MERGED_TEXT } from "@/components/AePrCards";
+ import { AeDockChildPrompt } from "@/components/AeDockChildPrompt";
+ import { AeQueuedAnswers } from "@/components/aeProgress/AeQueuedAnswers";
++import { AeHandedOffBand } from "@/components/aeProgress/AeHandedOffBand";
+ import { AeProgressSheet } from "@/components/aeProgress/AeProgressSheet";
+ import { AeProgressTrack, useAeProgressNow } from "@/components/aeProgress/AeProgressTrack";
+ import { AeYourMovePill } from "@/components/aeProgress/AeYourMovePill";
+@@ -106,6 +107,7 @@ import {
+ } from "@/lib/aeWaitingCards";
+ import { aeActInFlight } from "@/lib/aeServerQueue";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
++import { aeHandedOffHoldKey, aeHandedOffItems, useAeOpenedChatIds } from "@/lib/aeFamilyHandedOff";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+ import { aeConflictItemFor, aeInboxItems, aeOwnRowsOnYou } from "@/lib/aeWaitingInbox";
+ import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+@@ -933,6 +935,12 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
++  // The questions of the handoff chats it opened: a band and a grey pill of their own, never in
++  // this chat's counts. The master chat already lists every chat's.
++  const opened = useAeOpenedChatIds(isMaster ? null : sessionId, waiting);
++  const handed = aeHandedOffItems(waiting, sessionId, opened);
++  const handedHold = useAeCardHold(sessionId && aeHandedOffHoldKey(sessionId));
++  const showHanded = handed.count > 0 || handedHold !== null;
+   const inbox = aeInboxItems(waiting, progress, sessionId, family, waitingList?.queued);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+   // This chat's own and its family's rows make a pane too, and count (aeOwnRowsOnYou: with a plan
+@@ -943,7 +951,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     master: isMaster,
+   });
+   // A chat paused on a pop-up gets the track and tray with no cards: its band and paused pill.
+-  const pane = hasCards || rowsOnYou > 0 || popups.length > 0;
++  const pane = hasCards || rowsOnYou > 0 || popups.length > 0 || showHanded;
+   // The server's one count for this chat and its family: every surface shows the same number.
+   // Its pop-ups show as paused, the rest as on you: two parts of that one count.
+   const { paused, onYou } = aeOnYouParts(
+@@ -958,10 +966,14 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const firstOwn = aeWaitingOrder(waiting ?? []).find(
+     (i) => !i.merging && !i.fixing && aeWaitingIsOwn(i, sessionId, family),
+   );
+-  // The owner's acts the server holds for this chat and its helpers until they are free.
++  // The owner's acts the server holds for this chat, its helpers and the handoff chats it opened
++  // (answered in the band) until they are free.
+   const ownQueued = useMemo(
+-    () => (waitingList?.queued ?? []).filter((i) => aeWaitingIsOwn(i, sessionId, family)),
+-    [waitingList, sessionId, family],
++    () =>
++      (waitingList?.queued ?? []).filter(
++        (i) => aeWaitingIsOwn(i, sessionId, family) || aeWaitingIsOwn(i, sessionId, opened),
++      ),
++    [waitingList, sessionId, family, opened],
+   );
+   const firstWait = firstOwn
+     ? aeWaitWord(firstOwn.id.startsWith("prstep:") ? "merge" : firstOwn.kind)
+@@ -1066,14 +1078,15 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // included; one opened with none stays, and so does one the dock carries to another chat.
+   const ownRows = isMaster ? 0 : inbox.filter((i) => aeWaitingIsOwn(i, sessionId, family)).length;
+   const sending = ownQueued.filter((i) => aeActInFlight(i.id)).length;
+-  const openOwn = questions.length + ownRows + popups.length + sending;
++  const openOwn = questions.length + ownRows + popups.length + sending + handed.count;
+   const openOwnBefore = useRef({ sessionId, count: openOwn });
+   useEffect(() => {
+     const before = openOwnBefore.current;
+     openOwnBefore.current = { sessionId, count: openOwn };
+     if (before.sessionId !== sessionId) return;
+-    if (before.count > 0 && openOwn === 0 && hold === null) setOpenTray(null);
+-  }, [sessionId, openOwn, hold]);
++    if (before.count > 0 && openOwn === 0 && hold === null && handedHold === null)
++      setOpenTray(null);
++  }, [sessionId, openOwn, hold, handedHold]);
+   // A timeline left open must not come back by itself with a later record or question.
+   useEffect(() => {
+     if (!sheet) setOpenTray((was) => (was === "timeline" ? null : was));
+@@ -1163,6 +1176,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           onYou={onYou}
+           paused={paused}
+           wait={firstWait}
++          handed={handed.count}
+           open={timelineOpen}
+           controls={timelineOpen ? trayId : undefined}
+           onClick={() => toggle(timelineOpen ? null : "timeline", trackRef.current)}
+@@ -1355,6 +1369,11 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+                   sessionId={sessionId}
+                   questions={questions}
+                   popups={popups}
++                  handedOff={
++                    showHanded && sessionId ? (
++                      <AeHandedOffBand sessionId={sessionId} handed={handed} />
++                    ) : undefined
++                  }
+                   heading={<h2 className={cn(TRAY_HEADING, "pt-1")}>Timeline</h2>}
+                 />
+               </div>
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.test.tsx b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7eddff10c4b454a022f170b3077b13330e7eab4
+--- /dev/null
++++ b/web/src/components/aeProgress/AeHandedOffBand.test.tsx
+@@ -0,0 +1,129 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++const navigateMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/routing", async (original) => ({
++  ...(await original<object>()),
++  useNavigate: () => navigateMock,
++}));
++
++import { aeHandedOffHoldKey, type AeHandedOff } from "@/lib/aeFamilyHandedOff";
++import { aeResetActionsInFlight } from "@/lib/aeQueuedActions";
++import { aeCardHoldOf, type AeWaitingItem } from "@/lib/aeWaitingCards";
++import { AeHandedOffBand } from "./AeHandedOffBand";
++
++const item = (over: Partial<AeWaitingItem> = {}): AeWaitingItem => ({
++  id: "card_lights",
++  kind: "decide",
++  text: "When should the fix go live?",
++  choices: ["Go live tonight", "Wait for the weekend test"],
++  pictures: [],
++  session_id: "h1",
++  session_title: "Bedroom ceiling lights",
++  asked_at: 200,
++  url: "/c/h1?message=resp_9",
++  ...over,
++});
++const OLDER = item({
++  id: "card_door",
++  text: "Which door sensor?",
++  choices: ["Front", "Back"],
++  session_id: "h2",
++  session_title: "Door sensors",
++  asked_at: 100,
++  url: "/c/h2?message=resp_2",
++});
++const POPUP = item({ id: "prompt:el_1", kind: "prompt", text: "wants to call Bash", choices: [] });
++const handedOf = (cards: AeWaitingItem[], prompts: AeWaitingItem[] = []): AeHandedOff => ({
++  cards,
++  prompts,
++  count: cards.length + prompts.length,
++});
++
++function show(handed: AeHandedOff) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  const tree = (now: AeHandedOff) => (
++    <QueryClientProvider client={client}>
++      <AeHandedOffBand sessionId="me" handed={now} />
++    </QueryClientProvider>
++  );
++  const view = render(tree(handed));
++  return { ...view, client, poll: (now: AeHandedOff) => view.rerender(tree(now)) };
++}
++const cardOf = (id: string) =>
++  within(screen.getAllByTestId("ae-q-card").find((one) => one.dataset.item === id)!);
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async () => Response.json({ ok: true, queue_id: "q1" }));
++  navigateMock.mockReset();
++  aeResetActionsInFlight();
++});
++afterEach(cleanup);
++
++describe("AeHandedOffBand", () => {
++  it("heads with the count of cards and pop-ups, each named for its chat", () => {
++    show(handedOf([item(), OLDER], [POPUP]));
++    const band = screen.getByRole("region", { name: "Questions from chats this chat opened" });
++    expect(within(band).getByRole("heading")).toHaveTextContent("Handed off · 3 questions");
++    expect(screen.getAllByTestId("ae-q-from").map((one) => one.textContent)).toEqual([
++      "Bedroom ceiling lights",
++      "Door sensors",
++    ]);
++  });
++
++  it("draws its cards and pop-up rows in grey, never amber", () => {
++    show(handedOf([item()], [POPUP]));
++    for (const box of [
++      screen.getByTestId("ae-q-card"),
++      screen.getByTestId("ae-handed-off-prompt"),
++    ]) {
++      expect(box.className).toContain("border-foreground/30");
++      expect(box.className).not.toMatch(/amber|e8a23a/);
++    }
++    expect(screen.getByTestId("ae-q-answer-row").className).not.toMatch(/232_162_58/);
++    expect(screen.getByRole("heading").className).toContain("text-muted-foreground");
++  });
++
++  it("answers a card in place by its own id", async () => {
++    show(handedOf([item(), OLDER]));
++    fireEvent.click(cardOf("card_door").getByRole("button", { name: "Back" }));
++    await waitFor(() =>
++      expect(fetchMock.mock.calls.map(([path]) => String(path))).toContain(
++        "/v1/ae/cards/card_door/answer",
++      ),
++    );
++    expect(navigateMock).not.toHaveBeenCalled();
++  });
++
++  it("gives a pop-up only a way to its chat", () => {
++    show(handedOf([], [POPUP]));
++    const row = within(screen.getByTestId("ae-handed-off-prompt"));
++    expect(row.getByText("Bedroom ceiling lights")).toBeInTheDocument();
++    expect(row.getByText("wants to call Bash")).toBeInTheDocument();
++    expect(row.getAllByRole("button")).toHaveLength(1);
++    fireEvent.click(row.getByRole("button", { name: /Open chat/ }));
++    expect(navigateMock).toHaveBeenCalledWith("/c/h1");
++  });
++
++  it("keeps each card's typed reply across polls, and holds it for the dock", () => {
++    const { client, poll } = show(handedOf([item(), OLDER]));
++    const hold = () => aeCardHoldOf(client, aeHandedOffHoldKey("me"))?.item.id ?? null;
++    expect(hold()).toBeNull();
++    fireEvent.change(cardOf("card_door").getByTestId("ae-q-reply"), { target: { value: "side" } });
++    expect(hold()).toBe("card_door");
++    // The chat's own hold is another one.
++    expect(aeCardHoldOf(client, "me")).toBeNull();
++    // Answered elsewhere under the reply: it stays, read only, until Dismiss.
++    poll(handedOf([item()]));
++    expect(cardOf("card_door").getByTestId("ae-q-reply")).toHaveValue("side");
++    expect(cardOf("card_door").getByTestId("ae-q-note")).toHaveTextContent("Answered elsewhere");
++    expect(cardOf("card_lights").getByTestId("ae-q-reply")).toHaveValue("");
++    fireEvent.click(cardOf("card_door").getByTestId("ae-q-dismiss"));
++    expect(screen.getAllByTestId("ae-q-card")).toHaveLength(1);
++    expect(hold()).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeHandedOffBand.tsx b/web/src/components/aeProgress/AeHandedOffBand.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0a71b3f04a1240bf0bcd1065aa87c157ec6b6b5
+--- /dev/null
++++ b/web/src/components/aeProgress/AeHandedOffBand.tsx
+@@ -0,0 +1,112 @@
++// The tray's "Handed off" band: the open questions of the handoff chats this chat opened, each
++// answered in place as its own chat's card, in neutral grey. A pop-up shows as a row that opens
++// its chat, where the card says what it would run.
++
++import { useQueryClient } from "@tanstack/react-query";
++import { useEffect, useState } from "react";
++import { QuestionCard } from "@/components/aeProgress/AeQuestionCards";
++import { AE_BTN, AE_BTN_OTHER, AE_NEUTRAL_CARD } from "@/lib/aeButtonLook";
++import { type AeHandedOff, aeHandedOffHoldKey, aeHandedOffLabel } from "@/lib/aeFamilyHandedOff";
++import { type AeWaitingItem, aeSetCardHold } from "@/lib/aeWaitingCards";
++import { useNavigate } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++
++/** A reply being written, with the card it is for: kept if the card is answered elsewhere. */
++interface Draft {
++  item: AeWaitingItem;
++  text: string;
++  files: File[];
++}
++
++const chatName = (item: AeWaitingItem) => item.session_title?.trim() || "A handoff chat";
++
++export function AeHandedOffBand({ sessionId, handed }: { sessionId: string; handed: AeHandedOff }) {
++  // A typed reply belongs to one chat's band.
++  return <Band key={sessionId} sessionId={sessionId} handed={handed} />;
++}
++
++function Band({ sessionId, handed }: { sessionId: string; handed: AeHandedOff }) {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
++  const live = new Set(handed.cards.map((card) => card.id));
++  const gone = Object.values(drafts).flatMap(({ item }) => (live.has(item.id) ? [] : [item]));
++  const cards = [...handed.cards, ...gone].sort((a, b) => b.asked_at - a.asked_at);
++  const count = cards.length + handed.prompts.length;
++
++  // The dock keeps the tray open while a reply is typed, and drops the hold with the band.
++  const held = cards.find((card) => drafts[card.id]) ?? null;
++  useEffect(() => {
++    aeSetCardHold(queryClient, aeHandedOffHoldKey(sessionId), held ? { item: held } : null);
++  }, [queryClient, sessionId, held]);
++  useEffect(
++    () => () => aeSetCardHold(queryClient, aeHandedOffHoldKey(sessionId), null),
++    [queryClient, sessionId],
++  );
++
++  const edit = (item: AeWaitingItem, change: Partial<Omit<Draft, "item">>) =>
++    setDrafts((was) => {
++      const draft = { ...(was[item.id] ?? { text: "", files: [] }), ...change, item };
++      if (draft.text || draft.files.length > 0) return { ...was, [item.id]: draft };
++      if (!(item.id in was)) return was;
++      const { [item.id]: _dropped, ...others } = was;
++      return others;
++    });
++
++  if (count === 0) return null;
++  return (
++    <section
++      aria-label="Questions from chats this chat opened"
++      className="mt-2.5 mb-2.5 border-t border-border/60 pt-2 first:mt-0.5 first:border-t-0 first:pt-0"
++      data-testid="ae-handed-off"
++    >
++      <h3 className="mb-0.5 text-[11px] font-normal tracking-[0.08em] text-muted-foreground uppercase">
++        {aeHandedOffLabel(count)}
++      </h3>
++      {cards.map((item) => (
++        <QuestionCard
++          key={item.id}
++          item={item}
++          neutral
++          gone={!live.has(item.id)}
++          from={chatName(item)}
++          reply={drafts[item.id]?.text ?? ""}
++          onReply={(text) => edit(item, { text })}
++          attached={drafts[item.id]?.files}
++          onAttached={(files) => edit(item, { files })}
++          onDismiss={() => edit(item, { text: "", files: [] })}
++          onJump={() => navigate(item.url)}
++        />
++      ))}
++      {handed.prompts.map((item) => (
++        <div
++          key={item.id}
++          className={cn(
++            "mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border px-3 py-2.5",
++            AE_NEUTRAL_CARD,
++          )}
++          data-testid="ae-handed-off-prompt"
++          data-item={item.id}
++        >
++          <div className="min-w-0 flex-[1_1_240px]">
++            <span className="block truncate text-xs text-muted-foreground" title={chatName(item)}>
++              {chatName(item)}
++            </span>
++            <span className="text-[13.5px] leading-snug wrap-anywhere text-foreground">
++              {item.text}
++            </span>
++          </div>
++          <button
++            type="button"
++            className={cn(AE_BTN, AE_BTN_OTHER, "ml-auto shrink-0 whitespace-nowrap")}
++            title="Answer this pop-up in its own chat"
++            onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
++            data-testid="ae-handed-off-open"
++          >
++            Open chat ›
++          </button>
++        </div>
++      ))}
++    </section>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeHandedOffPill.tsx b/web/src/components/aeProgress/AeHandedOffPill.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c58742e4cd16ef78706501d2989c347c16d87f2
+--- /dev/null
++++ b/web/src/components/aeProgress/AeHandedOffPill.tsx
+@@ -0,0 +1,39 @@
++// The track's grey "N handed off" pill: questions in the handoff chats this chat opened. Never
++// amber: they are not this chat's to count.
++
++import { AE_HANDED_OFF_TITLE } from "@/lib/aeFamilyHandedOff";
++import { cn } from "@/lib/utils";
++
++// Beside other pills it is the first to go: with blocks (48 px), "8 left", one pill (76 px) and
++// this one (100 px) the row needs about 290 px, and about 380 px with two. Alone it stays, so a
++// phone's 131 to 155 px track still names it.
++const GONE = ["@max-[110px]:hidden", "@max-[290px]:hidden", "@max-[380px]:hidden"] as const;
++const GONE_NO_RECORD = ["", "@max-[190px]:hidden", "@max-[275px]:hidden"] as const;
++
++export function AeHandedOffPill({
++  count,
++  beside,
++  record,
++}: {
++  count: number;
++  /** How many other pills the track shows. */
++  beside: 0 | 1 | 2;
++  /** The track shows a progress record: its blocks and "N left" sit before the pills. */
++  record: boolean;
++}) {
++  if (count === 0) return null;
++  return (
++    <span
++      data-testid="ae-progress-handed-off"
++      title={AE_HANDED_OFF_TITLE}
++      className={cn(
++        "min-w-0 shrink truncate rounded-full border border-foreground/30 px-2 text-[13px] leading-[18px] font-semibold text-foreground/75",
++        // Above the progress line of a narrow track, as the other pills.
++        record && "@max-[200px]:leading-[14px]",
++        (record ? GONE : GONE_NO_RECORD)[beside],
++      )}
++    >
++      {count} handed off
++    </span>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index f98c8d0d41bee68d8e4df3c7cb0f7b13dfe1ba86..259aff1cd9c94b12e0dd869c747811c0783e7f3f 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -705,7 +705,8 @@ function FoldedSummary({ view, nowMs }: { view: AeProgressView; nowMs: number })
+  * the steps), then a view that has a record (`aeProgressShows`); with no record, the questions
+  * alone. While the list shows, the timeline folds to one line under it (Show opens it).
+  * A chat lists its own waits and those of the family chats it started; the master chat lists
+- * every chat's.
++ * every chat's. `handedOff`, the band of its handoff chats' questions, comes after its own waits
++ * and folds the timeline as they do.
+  */
+ export function AeProgressSheet({
+   view,
+@@ -714,6 +715,7 @@ export function AeProgressSheet({
+   heading,
+   questions = NO_QUESTIONS,
+   popups,
++  handedOff,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+@@ -725,6 +727,8 @@ export function AeProgressSheet({
+   questions?: readonly AeWaitingItem[];
+   /** This chat's pop-ups, for the paused band above the cards. */
+   popups?: readonly AeDockQuestion[];
++  /** The handoff chats' questions (`AeHandedOffBand`), when any is open. */
++  handedOff?: ReactNode;
+ }) {
+   const [unfolded, setUnfolded] = useState(false);
+   const foldId = useId();
+@@ -750,12 +754,13 @@ export function AeProgressSheet({
+   const inboxBox = others.length > 0 && (
+     <AeWaitingInbox items={others} sessionId={sessionId} nowMs={nowMs} byChat={isMaster} />
+   );
+-  const folded = list && view !== null && !unfolded;
++  const folds = view !== null && (list || Boolean(handedOff));
++  const folded = folds && !unfolded;
+   const fixing = aeFixingRows(waiting, sessionId, family, isMaster);
+   const timeline = view && (
+     <>
+       {view.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+-      {!list && heading}
++      {!folds && heading}
+       {view.plan ? (
+         <>
+           <PlanHeader view={view} nowMs={nowMs} />
+@@ -802,9 +807,9 @@ export function AeProgressSheet({
+           popups={popups}
+         />
+       )}
+-      {list && view && (
++      {folds && (
+         // The tray's heading, as a fold: one line under the list, Show opens the timeline.
+-        <h2 className="mt-2 border-t border-border/60 pt-2">
++        <h2 className={list ? "mt-2 border-t border-border/60 pt-2" : "mt-0.5 pt-0.5"}>
+           <button
+             type="button"
+             aria-expanded={!folded}
+@@ -823,16 +828,9 @@ export function AeProgressSheet({
+           </button>
+         </h2>
+       )}
+-      {folded ? (
+-        inboxBox
+-      ) : list && view ? (
+-        <div id={foldId}>{timeline}</div>
+-      ) : (
+-        <>
+-          {timeline}
+-          {!view && inboxBox}
+-        </>
+-      )}
++      {(folded || !view) && inboxBox}
++      {handedOff}
++      {!folded && (folds ? <div id={foldId}>{timeline}</div> : timeline)}
+     </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index c9c5b06313341206ab963bac9eee6ccf7dc6de5b..e18458418540dfe7d6e1c8c43135263cd7bbcef0 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -1,5 +1,6 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import type { ComponentProps } from "react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -154,6 +155,54 @@ describe("progress track", () => {
+     expect(screen.getByTestId("ae-progress-on-you").className).toContain("@max-[110px]:hidden");
+   });
+ 
++  describe("the grey handed off pill", () => {
++    const show = (over: Partial<ComponentProps<typeof AeProgressTrack>>) =>
++      render(
++        <AeProgressTrack
++          view={parseAeProgress(AE_PROGRESS_SAMPLE)}
++          nowMs={AE_PROGRESS_SAMPLE_NOW_MS}
++          onYou={0}
++          open={false}
++          onClick={() => {}}
++          {...over}
++        />,
++      );
++    const pill = () => screen.getByTestId("ae-progress-handed-off");
++
++    it("sits after what is left in grey, with a title, and shows only with a count", () => {
++      show({ handed: 1 });
++      expect(pill()).toHaveTextContent("1 handed off");
++      expect(pill()).toHaveAttribute("title", expect.stringContaining("Answer them here"));
++      expect(pill().className).not.toMatch(/warning|amber/);
++      expect(screen.getByRole("button")).toHaveAccessibleName(/^1 handed off\. Progress: 5 left/);
++      cleanup();
++      show({});
++      expect(screen.queryByTestId("ae-progress-handed-off")).toBeNull();
++      expect(screen.getByRole("button")).toHaveAccessibleName(/^Progress: 5 left/);
++    });
++
++    it("goes first on a narrow track, and stays on a phone's when it is the only pill", () => {
++      show({ handed: 1 });
++      expect(pill()).toHaveClass("@max-[110px]:hidden");
++      cleanup();
++      show({ handed: 1, onYou: 2 });
++      expect(pill()).toHaveClass("@max-[290px]:hidden");
++      cleanup();
++      show({ handed: 1, onYou: 2, paused: 1 });
++      expect(pill()).toHaveClass("@max-[380px]:hidden");
++    });
++
++    it("names no zero wait when it is alone with no record", () => {
++      show({ view: null, handed: 2 });
++      expect(screen.getByRole("button")).toHaveAccessibleName("2 handed off. Open the questions");
++      cleanup();
++      show({ view: null, handed: 2, onYou: 1 });
++      expect(screen.getByRole("button")).toHaveAccessibleName(
++        "2 handed off. Waiting on you: 1. Open your questions",
++      );
++    });
++  });
++
+   it("caps a long chat's blocks, line and sheet header, keeping every kind", async () => {
+     vi.spyOn(Date, "now").mockReturnValue(AE_PROGRESS_PLAN_NOW_MS);
+     const counts = { ...AE_PROGRESS_PLAN_SAMPLE.counts, left: 120, waiting: 113 };
+diff --git a/web/src/components/aeProgress/AeProgressTrack.tsx b/web/src/components/aeProgress/AeProgressTrack.tsx
+index b7c06cf639c9b83c267daa20a3041c25b552cc2a..83b9b82930357296df05aedc43f026b07d15117c 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.tsx
+@@ -17,7 +17,9 @@ import {
+   aeTrackWaitLine,
+   type AeProgressView,
+ } from "@/lib/aeProgress";
++import { aeHandedOffTrackLabel } from "@/lib/aeFamilyHandedOff";
+ import { cn } from "@/lib/utils";
++import { AeHandedOffPill } from "./AeHandedOffPill";
+ import { AeProgressBar } from "./AeProgressMarks";
+ 
+ // Each tier is the track button's own width (measured 2026-12-09: 309 px at a
+@@ -158,17 +160,22 @@ function TrackRow({
+   onYou,
+   paused,
+   wait,
++  handed,
+ }: {
+   view: AeProgressView | null;
+   nowMs: number;
+   onYou: number;
+   paused: number;
+   wait?: string | null;
++  handed: number;
+ }) {
++  const beside = paused > 0 && onYou > 0 ? 2 : paused > 0 || onYou > 0 ? 1 : 0;
++  const handedPill = <AeHandedOffPill count={handed} beside={beside} record={view !== null} />;
+   if (!view) {
+     return (
+       <span className="flex h-full min-w-0 items-center gap-2 whitespace-nowrap">
+         <Pills paused={paused} onYou={onYou} />
++        {handedPill}
+       </span>
+     );
+   }
+@@ -199,6 +206,7 @@ function TrackRow({
+           {aeLeftText(aeLeft(view))}
+         </span>
+         <Pills paused={paused} onYou={onYou} className={PILL_GONE} lined={segments.length > 0} />
++        {handedPill}
+         {finish !== null && (
+           <span
+             data-testid="ae-progress-finish"
+@@ -245,13 +253,15 @@ export const AeProgressTrack = forwardRef<
+     paused?: number;
+     /** What the first wait on the owner is ("vote", "merge"), for the line with no finish. */
+     wait?: string | null;
++    /** Open questions in the handoff chats this chat opened: the grey pill's count. */
++    handed?: number;
+     open: boolean;
+     /** The tray's id, while it is open. */
+     controls?: string;
+     onClick: () => void;
+   }
+ >(function AeProgressTrack(
+-  { view, nowMs, onYou, paused = 0, wait = null, open, controls, onClick },
++  { view, nowMs, onYou, paused = 0, wait = null, handed = 0, open, controls, onClick },
+   ref,
+ ) {
+   return (
+@@ -261,13 +271,25 @@ export const AeProgressTrack = forwardRef<
+       ref={ref}
+       type="button"
+       data-testid="ae-progress-track"
+-      aria-label={aeTrackLabel(view, undefined, nowMs, open, onYou, paused)}
++      aria-label={aeHandedOffTrackLabel(
++        aeTrackLabel(view, undefined, nowMs, open, onYou, paused),
++        handed,
++        view === null && onYou === 0 && paused === 0,
++        open,
++      )}
+       aria-expanded={open}
+       aria-controls={controls}
+       onClick={onClick}
+       className="@container relative order-first flex h-6 min-w-0 flex-1 cursor-pointer rounded-md text-left text-sm text-foreground outline-hidden hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+     >
+-      <TrackRow view={view} nowMs={nowMs} onYou={onYou} paused={paused} wait={wait} />
++      <TrackRow
++        view={view}
++        nowMs={nowMs}
++        onYou={onYou}
++        paused={paused}
++        wait={wait}
++        handed={handed}
++      />
+     </button>
+   );
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 47b3c8c3075b4e2ca79f0b9cbba20a230cbd7686..8cb648b18de7334b64dafa3165a24334fbd112d0 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -43,6 +43,7 @@ import {
+   AE_BTN_OTHER,
+   AE_EXPLAIN,
+   AE_EXPLAIN_Q,
++  AE_NEUTRAL_CARD,
+   AE_TILE,
+   AE_TILE_MAIN,
+ } from "@/lib/aeButtonLook";
+@@ -96,8 +97,13 @@ const PASTE =
+ // opaque band in the card's own colour: --muted is translucent in both themes, so it sits over
+ // the page colour as an inset layer, with the card's amber tint over that. Tiles scrolling under
+ // the band stay hidden behind it.
++const PINNED_ROW =
++  "max-md:sticky max-md:bottom-0 max-md:z-[1] max-md:-mx-3 max-md:-mb-2.5 max-md:px-3 max-md:pb-2.5 max-md:rounded-b-xl max-md:bg-background";
+ const PINNED =
+-  "max-md:sticky max-md:bottom-0 max-md:z-[1] max-md:-mx-3 max-md:-mb-2.5 max-md:px-3 max-md:pb-2.5 max-md:rounded-b-xl max-md:bg-background max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_85%,transparent)] dark:max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_70%,transparent)]";
++  "max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_85%,transparent)] dark:max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_70%,transparent)]";
++// The same band in a neutral card's colour.
++const PINNED_NEUTRAL =
++  "max-md:shadow-[inset_0_0_0_999px_color-mix(in_oklch,var(--foreground)_3%,transparent),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_85%,transparent)] dark:max-md:shadow-[inset_0_0_0_999px_color-mix(in_oklch,var(--foreground)_3%,transparent),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_70%,transparent)]";
+ const EXPLAIN = AE_EXPLAIN;
+ /** The choice a `task` card offers when its asker gave none. */
+ const TASK_DONE = "Done";
+@@ -330,10 +336,13 @@ export function QuestionCard({
+   onDismiss,
+   onJump,
+   from = null,
++  neutral = false,
+ }: {
+   item: AeWaitingItem;
+   /** The family chat that asked, by name; null for this chat's own. */
+   from?: string | null;
++  /** A handoff chat's question: grey, since it is not one of this chat's own waits. */
++  neutral?: boolean;
+   /** Answered elsewhere: shown read-only under the reply typed for it. */
+   gone?: boolean;
+   /** Focus the reply field on mount (the card was opened from a row's Answer). */
+@@ -539,7 +548,12 @@ export function QuestionCard({
+   );
+   return (
+     <article
+-      className="@container/card mt-1.5 rounded-xl border border-amber-500/60 bg-amber-500/[0.07] px-3 py-2.5 dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]"
++      className={cn(
++        "@container/card mt-1.5 rounded-xl border px-3 py-2.5",
++        neutral
++          ? AE_NEUTRAL_CARD
++          : "border-amber-500/60 bg-amber-500/[0.07] dark:border-[#e8a23a]/60 dark:bg-[#e8a23a]/[0.07]",
++      )}
+       aria-label={`Question: ${item.text}`}
+       data-testid="ae-q-card"
+       data-item={item.id}
+@@ -715,7 +729,7 @@ export function QuestionCard({
+           unless the pane is too short for it (keyboard up, landscape): then it scrolls along. */}
+       <div
+         ref={answerRow}
+-        className={pinFits ? PINNED : undefined}
++        className={pinFits ? cn(PINNED_ROW, neutral ? PINNED_NEUTRAL : PINNED) : undefined}
+         data-pinned={pinFits ? "" : undefined}
+         data-testid="ae-q-answer-row"
+       >
+diff --git a/web/src/lib/aeButtonLook.ts b/web/src/lib/aeButtonLook.ts
+index 446768679ced003adab0064edcbc850ff96387c4..d675e3e21aa4d0ba6767d4b8c2acd90ad1888f15 100644
+--- a/web/src/lib/aeButtonLook.ts
++++ b/web/src/lib/aeButtonLook.ts
+@@ -40,3 +40,6 @@ export const AE_EXPLAIN_Q =
+ 
+ /** A conflict's red words: the PR row, the merge card and the waiting item. */
+ export const AE_CONFLICT_TEXT = "text-red-600 dark:text-red-400";
++
++/** A card that waits on the user in another chat's name: grey edge and ground, never amber. */
++export const AE_NEUTRAL_CARD = "border-foreground/30 bg-foreground/[0.03]";
+diff --git a/web/src/lib/aeFamilyHandedOff.test.tsx b/web/src/lib/aeFamilyHandedOff.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..5187905b2be909f18cfb02f49ef17778304d1f22
+--- /dev/null
++++ b/web/src/lib/aeFamilyHandedOff.test.tsx
+@@ -0,0 +1,144 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, renderHook, waitFor } from "@testing-library/react";
++import { createElement, type ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", async (original) => ({
++  ...(await original<object>()),
++  authenticatedFetch: vi.fn(),
++}));
++
++import type { Conversation } from "@/hooks/useConversations";
++import {
++  aeHandedOffItems,
++  aeHandedOffLabel,
++  aeHandedOffTrackLabel,
++  aeOpenedChatsOf,
++  useAeOpenedChatIds,
++} from "@/lib/aeFamilyHandedOff";
++import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import { authenticatedFetch } from "@/lib/identity";
++
++const fetched = vi.mocked(authenticatedFetch);
++const BY_ME = { "ae.opened_by": "me" };
++const row = (id: string, labels: Record<string, string> = {}, over: Partial<Conversation> = {}) =>
++  ({ id, labels, updated_at: 1, ...over }) as Conversation;
++const item = (id: string, kind: string, session_id: string, asked_at = 1) =>
++  ({ id, kind, session_id, asked_at, choices: [], text: id }) as unknown as AeWaitingItem;
++
++describe("aeOpenedChatsOf", () => {
++  const opened = (rows: Conversation[]) => aeOpenedChatsOf(rows, "me").map((one) => one.id);
++
++  it("names the open handoff chats this chat opened, and no other chat", () => {
++    expect(
++      opened([
++        row("me", BY_ME),
++        row("handoff", BY_ME),
++        row("elsewhere", { "ae.opened_by": "other" }),
++        row("plain"),
++        row("archived", BY_ME, { archived: true }),
++        row("helper", { ...BY_ME, "ae.orch": "me" }),
++        row("fork", { ...BY_ME, "omnigent.fork.source_id": "me" }),
++      ]),
++    ).toEqual(["handoff"]);
++  });
++
++  it("leaves out another owner's chat, and everything once this chat is archived", () => {
++    const theirs = row("handoff", BY_ME, { owner: "b" });
++    expect(opened([row("me", {}, { owner: "a" }), theirs])).toEqual([]);
++    expect(opened([row("me", {}, { archived: true }), row("handoff", BY_ME)])).toEqual([]);
++  });
++
++  it("works when no list holds this chat's own row", () => {
++    expect(opened([row("handoff", BY_ME)])).toEqual(["handoff"]);
++  });
++});
++
++describe("aeHandedOffItems", () => {
++  const opened = new Set(["handoff"]);
++
++  it("takes question cards, newest first, and pop-ups; nothing else a chat can wait on", () => {
++    const out = ["merge", "conflict", "stopped", "step", "stuck", "secret", "rabbit", "start"];
++    const handed = aeHandedOffItems(
++      [
++        ...["decide", "vote", "run", "task", "look"].map((kind, index) =>
++          item(`card_${kind}`, kind, "handoff", index + 1),
++        ),
++        ...out.map((kind) => item(`${kind}:handoff`, kind, "handoff")),
++        item("prompt:el_1", "prompt", "handoff"),
++      ],
++      "me",
++      opened,
++    );
++    expect(handed.cards.map((one) => one.kind)).toEqual(["look", "task", "run", "vote", "decide"]);
++    expect(handed.prompts.map((one) => one.id)).toEqual(["prompt:el_1"]);
++    expect(handed.count).toBe(6);
++  });
++
++  it("leaves out this chat's own questions and those of a handoff chat's helper", () => {
++    const items = [item("card_own", "decide", "me"), item("card_helper", "decide", "helper")];
++    expect(aeHandedOffItems(items, "me", opened).count).toBe(0);
++    expect(aeHandedOffItems(undefined, "me", opened).count).toBe(0);
++  });
++});
++
++describe("the band's words", () => {
++  it("counts in the heading", () => {
++    expect(aeHandedOffLabel(1)).toBe("Handed off · 1 question");
++    expect(aeHandedOffLabel(3)).toBe("Handed off · 3 questions");
++  });
++
++  it("names the handed off questions first in the track's label", () => {
++    const label = "Progress: 5 left. Open the timeline";
++    expect(aeHandedOffTrackLabel(label, 0, false, false)).toBe(label);
++    expect(aeHandedOffTrackLabel(label, 2, false, false)).toBe(`2 handed off. ${label}`);
++    expect(aeHandedOffTrackLabel("unused", 1, true, false)).toBe(
++      "1 handed off. Open the questions",
++    );
++    expect(aeHandedOffTrackLabel("unused", 1, true, true)).toBe(
++      "1 handed off. Close the questions",
++    );
++  });
++});
++
++describe("useAeOpenedChatIds", () => {
++  let reads: string[] = [];
++
++  beforeEach(() => {
++    reads = [];
++    fetched.mockReset();
++    fetched.mockImplementation(async (input) => {
++      const one = /\/v1\/sessions\/([^/?]+)\?/.exec(String(input))?.[1];
++      if (one) {
++        reads.push(one);
++        return Response.json({ id: one, labels: BY_ME, archived: one === "shut", items: [] });
++      }
++      return Response.json({ data: [row("me"), row("handoff", BY_ME)], has_more: false });
++    });
++  });
++  afterEach(cleanup);
++
++  function run(sessionId: string | null, items: AeWaitingItem[]) {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    const wrapper = ({ children }: { children: ReactNode }) =>
++      createElement(QueryClientProvider, { client }, children);
++    return renderHook(({ waiting }) => useAeOpenedChatIds(sessionId, waiting), {
++      wrapper,
++      initialProps: { waiting: items },
++    });
++  }
++
++  it("reads a waiting chat no list holds once, and leaves out one that is archived", async () => {
++    const waiting = ["handoff", "older", "shut"].map((id) => item(`card_${id}`, "decide", id));
++    const { result, rerender } = run("me", waiting);
++    await waitFor(() => expect([...result.current]).toEqual(["handoff", "older"]));
++    rerender({ waiting: [...waiting] });
++    await waitFor(() => expect(reads.sort()).toEqual(["older", "shut"]));
++  });
++
++  it("names none without a chat, as for the master chat", () => {
++    const { result } = run(null, [item("card_1", "decide", "handoff")]);
++    expect(result.current.size).toBe(0);
++    expect(fetched).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/lib/aeFamilyHandedOff.ts b/web/src/lib/aeFamilyHandedOff.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..82b1563b445bf9771616f6722105240df89d9368
+--- /dev/null
++++ b/web/src/lib/aeFamilyHandedOff.ts
+@@ -0,0 +1,72 @@
++// The open questions of the handoff chats a chat opened (omnigent-ae, 2026-12-21): the dock's
++// "Handed off" band and its grey pill. A handoff chat is its own work, so its questions never
++// join the opener's own list or its count; they are shown apart and answered in place.
++
++import type { Conversation } from "@/hooks/useConversations";
++import { aeFamilyParent, aeOpenerOf } from "@/lib/aeFamily";
++import { useAeRelatedIds } from "@/lib/aeFamilyWaiting";
++import { type AeWaitingItem, aeChatQuestions } from "@/lib/aeWaitingCards";
++
++export const AE_HANDED_OFF_TITLE = "Open questions in chats this chat opened. Answer them here.";
++
++/**
++ * The open handoff chats `sessionId` opened. A helper or a fork belongs to its own family, and an
++ * archived chat or another owner's is left out. A chat whose own row no list holds still counts.
++ */
++export function aeOpenedChatsOf(rows: readonly Conversation[], sessionId: string): Conversation[] {
++  const own = rows.find((row) => row.id === sessionId) ?? ({ id: sessionId } as Conversation);
++  const byId = new Map([[sessionId, own]]);
++  return rows.filter(
++    (row) =>
++      row.archived !== true &&
++      aeFamilyParent(row.labels) === null &&
++      aeOpenerOf(row, byId) === sessionId,
++  );
++}
++
++/** The ids of the handoff chats `sessionId` opened; empty without one (the master chat). */
++export function useAeOpenedChatIds(
++  sessionId: string | null | undefined,
++  items: readonly AeWaitingItem[] | undefined,
++): ReadonlySet<string> {
++  return useAeRelatedIds(sessionId, items, aeOpenedChatsOf);
++}
++
++export interface AeHandedOff {
++  /** Question cards, newest first, answered in the band. */
++  cards: AeWaitingItem[];
++  /** Pop-ups: what one would run shows only in its own chat, so each is a way there. */
++  prompts: AeWaitingItem[];
++  count: number;
++}
++
++/** What waits in the handoff chats: their question cards and pop-ups, never a step or a merge. */
++export function aeHandedOffItems(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++  opened: ReadonlySet<string>,
++): AeHandedOff {
++  const theirs = (items ?? []).filter((item) => item.session_id && opened.has(item.session_id));
++  const cards = aeChatQuestions(theirs, sessionId, opened);
++  const prompts = theirs.filter((item) => item.kind === "prompt");
++  return { cards, prompts, count: cards.length + prompts.length };
++}
++
++/** The band's heading: "Handed off · 1 question". */
++export function aeHandedOffLabel(count: number): string {
++  return `Handed off · ${count} ${count === 1 ? "question" : "questions"}`;
++}
++
++/** The track's spoken label with the grey pill; `alone`: nothing else is on the track. */
++export function aeHandedOffTrackLabel(
++  label: string,
++  handed: number,
++  alone: boolean,
++  open: boolean,
++): string {
++  if (handed === 0) return label;
++  return `${handed} handed off. ${alone ? `${open ? "Close" : "Open"} the questions` : label}`;
++}
++
++/** The card hold of the band's typed reply, apart from the chat's own (`useAeCardHold`). */
++export const aeHandedOffHoldKey = (sessionId: string) => `handed:${sessionId}`;
+diff --git a/web/src/lib/aeFamilyWaiting.ts b/web/src/lib/aeFamilyWaiting.ts
+index 90d4628cb54dc114918547df527b0775485624d7..4e6d9b88714d631ee213af88acb4bf8b9d0f1c22 100644
+--- a/web/src/lib/aeFamilyWaiting.ts
++++ b/web/src/lib/aeFamilyWaiting.ts
+@@ -31,26 +31,35 @@ function cachedRows(queryClient: ReturnType<typeof useQueryClient>): Conversatio
+   return [...listedRows(queryClient), ...one];
+ }
+ 
+-/** One chat's id and labels; null for one that is gone or not the user's to read. */
++/** One chat's id, labels and archived flag; null for one that is gone or not the user's to read. */
+ async function readOne(id: string): Promise<Conversation | null> {
+   try {
+-    const { labels } = await getSessionSlim(id);
+-    return { id, labels: labels ?? {} } as Conversation;
++    const { labels, archived } = await getSessionSlim(id);
++    return { id, labels: labels ?? {}, archived } as Conversation;
+   } catch (error) {
+     if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return null;
+     throw error;
+   }
+ }
+ 
++/** The ids of the chats `sessionId` started (`useAeRelatedIds`). */
++export function useAeFamilyChildIds(
++  sessionId: string | null | undefined,
++  items: readonly AeWaitingItem[] | undefined,
++): ReadonlySet<string> {
++  return useAeRelatedIds(sessionId, items, aeChildChatsOf);
++}
++
+ /**
+- * The ids of the chats `sessionId` started. The sidebar keeps its own lists current; the
++ * The ids of the chats `pick` relates to `sessionId`. The sidebar keeps its own lists current; the
+  * rail's list is read here too (the rail may be closed, and a phone has none). A waiting chat
+  * no list page holds (an older one, or one started a moment ago) is read on its own, once.
+  * Empty without a `sessionId`, which is how the master chat opts out.
+  */
+-export function useAeFamilyChildIds(
++export function useAeRelatedIds(
+   sessionId: string | null | undefined,
+   items: readonly AeWaitingItem[] | undefined,
++  pick: (rows: readonly Conversation[], sessionId: string) => readonly Conversation[],
+ ): ReadonlySet<string> {
+   const queryClient = useQueryClient();
+   const others = sessionId
+@@ -85,9 +94,7 @@ export function useAeFamilyChildIds(
+   // A string, so the snapshot compares by value.
+   const ids = useSyncExternalStore(subscribe, () =>
+     sessionId
+-      ? [...new Set(aeChildChatsOf(cachedRows(queryClient), sessionId).map((row) => row.id))]
+-          .sort()
+-          .join(",")
++      ? [...new Set(pick(cachedRows(queryClient), sessionId).map((row) => row.id))].sort().join(",")
+       : "",
+   );
+   return ids ? new Set(ids.split(",")) : AE_NO_FAMILY;

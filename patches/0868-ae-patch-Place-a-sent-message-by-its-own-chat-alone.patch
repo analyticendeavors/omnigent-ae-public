@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:18:01 -0800
+Subject: [PATCH] [ae-patch] Place a sent message by its own chat alone
+
+The place of a line on its way was looked up among every chat's lines, so
+another chat's line that moved or came back could pull it behind a line
+waiting in its own chat. It now goes in front of the first line of its chat
+that was not ahead of it.
+---
+ web/src/lib/aeQueueSending.test.ts | 77 ++++++++++++++++++++++++++++++
+ web/src/lib/aeQueueSending.ts      |  8 ++--
+ 2 files changed, 82 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/lib/aeQueueSending.test.ts
+
+diff --git a/web/src/lib/aeQueueSending.test.ts b/web/src/lib/aeQueueSending.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..973cdb27d8aa6eafdd2606e4266a6cd81b93292b
+--- /dev/null
++++ b/web/src/lib/aeQueueSending.test.ts
+@@ -0,0 +1,77 @@
++import { afterEach, describe, expect, it } from "vitest";
++import { aeQueueSendStarts, aeQueueWithSending } from "@/lib/aeQueueSending";
++import type { QueuedMessage } from "@/store/chatStore";
++
++const line = (id: string): QueuedMessage => ({
++  queueId: id,
++  text: id,
++  conversationId: `conv_${id[0]}`,
++});
++const lines = (ids: string): QueuedMessage[] => ids.split(" ").filter(Boolean).map(line);
++
++let ends: (() => void)[] = [];
++/** Send `id` out of `queue`; its answer stays out. Returns the queue without it. */
++function sendOut(queue: QueuedMessage[], id: string): QueuedMessage[] {
++  ends.push(
++    aeQueueSendStarts(
++      queue.find((m) => m.queueId === id)!,
++      queue,
++    ),
++  );
++  return queue.filter((m) => m.queueId !== id);
++}
++/** What a reload would bring back for chat `a`, in order. */
++const chatA = (queue: QueuedMessage[]): string =>
++  aeQueueWithSending(queue)
++    .map((l) => l.message.queueId)
++    .filter((id) => id.startsWith("a"))
++    .join(" ");
++
++afterEach(() => {
++  for (const end of ends) end();
++  ends = [];
++});
++
++/** Every ordered pick of any size out of `ids`. */
++const picks = (ids: string[]): string[][] => [
++  [],
++  ...ids.flatMap((id) => picks(ids.filter((other) => other !== id)).map((rest) => [id, ...rest])),
++];
++
++describe("aeQueueWithSending", () => {
++  it("keeps a chat's order for every order of sends, with another chat's lines between", () => {
++    const start = "b1 a1 a2 b2 a3";
++    const all = picks(start.split(" "));
++    expect(all).toHaveLength(326);
++    for (const sends of all) {
++      let queue = lines(start);
++      for (const id of sends) queue = sendOut(queue, id);
++      const label = `sent ${sends.join(", ")}`;
++      expect(chatA(queue), label).toBe("a1 a2 a3");
++      expect(aeQueueWithSending(queue), label).toHaveLength(5);
++      // A line typed since then comes last.
++      expect(chatA([...queue, line("a4")]), label).toBe("a1 a2 a3 a4");
++      // The other chat's lines coming back anywhere, or moving, change nothing here.
++      const own = queue.filter((m) => m.conversationId === "conv_a");
++      for (let at = 0; at <= own.length; at += 1) {
++        const mixed = [...own.slice(0, at), ...lines("b2 b1"), ...own.slice(at)];
++        expect(chatA(mixed), label).toBe("a1 a2 a3");
++      }
++      for (const end of ends.splice(0)) end();
++    }
++  });
++
++  it("lets no line that was behind a sent one overtake it when an earlier line moves down", () => {
++    const queue = sendOut(lines("a1 a2 a3 a4"), "a3");
++    expect(queue.map((m) => m.queueId)).toEqual(["a1", "a2", "a4"]);
++    expect(chatA(lines("a1 a4 a2"))).toBe("a1 a3 a4 a2");
++  });
++
++  it("lists a line once when its failed send put it back in the queue", () => {
++    sendOut(lines("a1 a2"), "a1");
++    expect(aeQueueWithSending(lines("a1 a2")).map((l) => [l.message.queueId, l.sending])).toEqual([
++      ["a1", false],
++      ["a2", false],
++    ]);
++  });
++});
+diff --git a/web/src/lib/aeQueueSending.ts b/web/src/lib/aeQueueSending.ts
+index 34ceeb0751fd34e13226fd349431031871a1bd6a..5438f5bebd7f5d90bfb84905efa43b911b25c207 100644
+--- a/web/src/lib/aeQueueSending.ts
++++ b/web/src/lib/aeQueueSending.ts
+@@ -22,9 +22,11 @@ export function aeQueueWithSending(
+   const all = queue.map((message) => ({ message, sending: false }));
+   for (const [message, ahead] of sending) {
+     if (all.some((line) => line.message.queueId === message.queueId)) continue;
+-    let at = all.length;
+-    while (at > 0 && !ahead.has(all[at - 1]!.message.queueId)) at -= 1;
+-    all.splice(at, 0, { message, sending: true });
++    // In front of the first line of its chat that was not ahead of it, so none of those overtakes it.
++    const next = all.findIndex(
++      ({ message: m }) => m.conversationId === message.conversationId && !ahead.has(m.queueId),
++    );
++    all.splice(next === -1 ? all.length : next, 0, { message, sending: true });
+   }
+   return all;
+ }

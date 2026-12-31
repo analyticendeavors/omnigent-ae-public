@@ -16,7 +16,7 @@ SCRIPT = ROOT / "scripts" / "docs-coverage.py"
 
 
 def _patch(subject: str) -> str:
-    return f"From 0 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/1] [ae-patch] {subject}\n\n---\n"
+    return f"From 0 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] [ae-patch] {subject}\n\n---\n"
 
 
 class Repo:

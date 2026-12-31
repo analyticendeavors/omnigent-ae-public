@@ -14,28 +14,31 @@
 // leaves the board and the footer names "Decision model" (board.ts). The switch hint is a
 // tooltip in every state (hint.ts) and also a visible line only when Off.
 //
+// 2026-12-23 (the Cloud tab as three bands, the owner's vote): the card is a band (board.ts bandCard) and its rows
+// are a picture of the path: who asks, the model with today's calls, what comes out. Why: "is it answering for me
+// right now?" took reading four rows. The lines are green only while an answer goes through; yellow and broken
+// while it is paused or out of calls for today; grey when it is off, set up wrong or not freshly read. The shadow
+// results moved to the band's hint.
+//
 // Polling: every 60 s and on focus; a scheduled read is skipped while the tab is hidden.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { type DecisionReason, type DecisionStatus, describeError, fetchDecision } from "./api";
+import { type BandTone, type BandWords, notRefreshed, setBandState } from "./board";
+import { say } from "./computeTiles";
 import { dayText } from "./databricks";
-import { el, replaceChildren } from "./dom";
-import { hint } from "./hint";
+import { el } from "./dom";
+import { closeOpenHint, hint } from "./hint";
+import { circleCheckIcon, messageIcon, pauseCircleIcon, scaleIcon, slidersIcon } from "./icons";
 import { type Health, registerRefresh, setTile, staleTile, type Tile } from "./tiles";
 
 export const POLL_MS = 60_000;
 export const SWITCH_LINE = "Switch: AE_DECISION_ENABLED in server.env. Per point: AE_DECISION_POINTS.";
-export const SWITCH_HINT =
-  "AE_DECISION_ENABLED turns the judge on or off. AE_DECISION_POINTS sets each point to off, shadow or live.";
-
 const POINT_LABELS: Record<string, string> = {
   step_down: "Lead step-down",
   review_stop: "Review loop stop",
-  agent_ask: "Agent questions (ask_judge)",
-  advisor: "Preset advisor (Lead picks)",
-};
-
-const POINT_HINTS: Record<string, string> = {
+  agent_ask: "Agent questions",
+  advisor: "Preset advisor",
 };
 
 /** A point's plain label; a point the card does not know shows its raw name. */
@@ -141,115 +144,157 @@ export function decisionTile(data: DecisionStatus | null, error: unknown): Tile 
     note: kind === "off" ? "" : calls,
     health,
     title: stateLine(data) ?? undefined,
+    ...(data.error ? { also: "part of it not read" } : {}),
   };
 }
 
 // ── the card ────────────────────────────────────────────────────────────────
 
-/** The state pill for the card header; activateDecision fills it. */
-export function decisionPill(): HTMLElement {
-  return el("span", { class: "admin-pill decision-pill", hidden: true });
+/** The band's hint, in its header; activateDecision fills it. */
+export function decisionHint(): HTMLElement {
+  return el("span", { class: "decision-hint" });
 }
 
 /** The card's body; activateDecision fills it. */
 export function decisionSection(): HTMLElement {
-  return el(
-    "div",
-    { class: "admin-block admin-decision" },
-    el("div", { class: "decision-body", "aria-live": "polite" }),
-  );
+  return el("div", { class: "admin-block admin-decision" }, el("div", { class: "decision-body" }));
 }
 
-function row(label: string, ...value: Array<Node | string>): HTMLElement {
-  return el(
-    "div",
-    { class: "decision-row" },
-    el("span", { class: "decision-k" }, label),
-    el("span", { class: "decision-v" }, ...value),
-  );
+/** What it does, what it would have done, and the two switches (hint.ts HINT_MAX). */
+export function hintText(data: DecisionStatus): string {
+  const shadow = data.shadow?.would_act_7d ?? 0;
+  const times = `${shadow.toLocaleString("en-US")} ${shadow === 1 ? "time" : "times"}`;
+  return `Answers routine questions so you see fewer. Watch only: would act ${times} in 7 days. Switches: AE_DECISION_ENABLED, AE_DECISION_POINTS.`;
 }
 
-const small = (text: string) => el("small", {}, text);
-
-function pointRows(data: DecisionStatus): HTMLElement {
-  return el(
-    "div",
-    { class: "decision-row decision-points" },
-    ...(data.points ?? []).map((point) =>
-      el(
-        "div",
-        { class: "decision-pt", "data-point": point.name },
-        el("span", { class: "decision-pt-name" }, pointLabel(point.name)),
-        ...(POINT_HINTS[point.name] ? [hint(POINT_HINTS[point.name], pointLabel(point.name))] : []),
-        el("span", { class: `decision-chip decision-chip-${point.mode}` }, point.mode),
-      ),
-    ),
-  );
-}
-
-/** The pill's text and class for a state. */
-export function pillOf(kind: StateKind): { text: string; cls: string } | null {
-  switch (kind) {
-    case "on":
-      return { text: "On", cls: "admin-pill-ok" };
+/** The band's state in words. */
+export function stateWords(data: DecisionStatus | null, error: unknown): BandWords {
+  if (!data) return error ? { text: "Could not be read", short: "Not read", tone: "warn" } : { text: "Reading...", tone: "idle" };
+  switch (stateOf(data)) {
+    case "unset":
+      return { text: "Not set up", tone: "idle" };
     case "off":
-      return { text: "Off", cls: "admin-pill-off" };
+      return { text: "Off", tone: "idle" };
     case "setup":
-      return { text: "Check setup", cls: "admin-pill-warn" };
+      return { text: "Check setup", tone: "warn" };
     case "paused":
-      return { text: "Error", cls: "admin-pill-warn" };
+      return { text: "Paused after errors", short: "Paused", tone: "warn" };
     default:
-      return null;
+      return data.error ? { text: "On, partly read", tone: "warn" } : { text: "On", tone: "ok" };
   }
 }
 
-/** Draw the card from a good answer, or from a failed read. */
+export interface Path {
+  points: Array<{ name: string; label: string; mode: string }>;
+  /** The lines and the model: green, yellow and broken, or grey. */
+  tone: BandTone;
+  calls: string;
+  out: { name: string; words: string; tone: BandTone };
+}
+
+/** Who asks, the model, what comes out. *fresh* is false once the reads have failed for a while. */
+export function pathOf(data: DecisionStatus, fresh = true): Path {
+  const kind = stateOf(data);
+  const points = (data.points ?? []).map(({ name, mode }) => ({ name, label: pointLabel(name), mode }));
+  const count = (n: number | undefined) => (n ?? 0).toLocaleString("en-US");
+  const base = { points, calls: `${count(data.calls_today)} of ${count(data.daily_cap)} today` };
+  const rules = (words: string, tone: BandTone): Path => ({ ...base, tone, out: { name: "Normal rules", words, tone } });
+  if (kind === "paused") {
+    const until = Date.parse(data.paused_until ?? "");
+    const when = Number.isNaN(until) ? "for a few minutes" : `until ${clockTime(until)}`;
+    return rules(`after errors, ${when}`, fresh ? "warn" : "idle");
+  }
+  if (kind !== "on") return rules(kind === "setup" ? "until it is set up" : "while it is off", "idle");
+  if (!points.some((point) => point.mode === "live")) return rules("no point is live", "idle");
+  const tone = fresh && !data.error ? "ok" : "idle";
+  return { ...base, tone, out: { name: "Answered", words: "without a card for you", tone } };
+}
+
+const POINT_ICONS: Record<string, () => SVGElement> = { agent_ask: () => messageIcon(18), advisor: () => slidersIcon(18) };
+
+function pathNode(data: DecisionStatus, path: Path): HTMLElement {
+  const model = modelText(data.model);
+  const retires = retiresText(data.retires);
+  const node = (icon: SVGElement, name: string, words: string, tone: BandTone, title = `${name}, ${words}`) =>
+    el(
+      "li",
+      { class: "hs-node", "data-tone": tone, title },
+      icon,
+      el("b", {}, name),
+      el("span", { class: "hs-words" }, words),
+    );
+  const line = () => el("li", { class: "hs-line", "data-tone": path.tone, "aria-hidden": "true" });
+  return el(
+    "ul",
+    { class: "hs-path decision-path", "aria-label": "The way of a question" },
+    el(
+      "li",
+      { class: "decision-asks" },
+      el(
+        "ul",
+        { "aria-label": "Who asks" },
+        ...(path.points.length ? path.points : [{ name: "", label: "No points listed", mode: "live" }]).map(({ name, label, mode }) =>
+          el(
+            "li",
+            { class: "decision-pt", "data-point": name, "data-mode": mode },
+            POINT_ICONS[name]?.() ?? null,
+            el("span", { class: "decision-pt-name" }, label),
+            mode === "live" ? null : el("span", { class: "decision-pt-mode" }, mode),
+          ),
+        ),
+      ),
+    ),
+    line(),
+    node(scaleIcon(32), model, path.calls, path.tone, [`${model}, ${path.calls}`, retires].filter(Boolean).join(", ")),
+    line(),
+    node(path.out.tone === "ok" ? circleCheckIcon(30) : pauseCircleIcon(30), path.out.name, path.out.words, path.out.tone),
+  );
+}
+
+/** Draw the band from a good answer, or from a failed read. *at* is when *data* was read. */
 export function renderDecision(
-  body: HTMLElement,
-  pill: HTMLElement | null,
+  card: HTMLElement,
   data: DecisionStatus | null,
   error: unknown,
   now = Date.now(),
+  at = now,
 ): void {
-  if (pill) {
-    const state = data ? pillOf(stateOf(data)) : null;
-    pill.hidden = !state && !(error && !data);
-    pill.className = `admin-pill decision-pill ${state ? state.cls : "admin-pill-warn"}`;
-    pill.textContent = state ? state.text : error ? "Unknown" : "";
+  const body = card.querySelector<HTMLElement>(".decision-body")!;
+  const about = card.querySelector<HTMLElement>(".decision-hint");
+  const old = data ? notRefreshed(at, error, POLL_MS, now) : null;
+  setBandState(card.querySelector<HTMLElement>(".band-st"), old ?? stateWords(data, error));
+  const text = data ? hintText(data) : null;
+  const button = about?.querySelector<HTMLElement>(".ae-hint-btn");
+  if (text && button) {
+    // In place: an open hint stays open and keeps the focus.
+    if (button.dataset.hint !== text) {
+      button.dataset.hint = text;
+      about!.querySelector(".ae-hint-tip")!.textContent = text;
+    }
+  } else if (about) {
+    // An open hint listens on the document; close it before its button goes.
+    if (button?.getAttribute("aria-expanded") === "true") closeOpenHint();
+    say(about, text, () => [text ? hint(text, "Decision model") : null]);
   }
   if (!data) {
-    replaceChildren(body, [
-      el(
-        "p",
-        { class: error ? "decision-note" : "meta" },
-        error ? `Could not read the Decision model: ${describeError(error)}` : "Reading...",
-      ),
-    ]);
+    const words = error ? `Could not read the Decision model: ${describeError(error)}` : "Reading...";
+    say(body, words, () => [el("p", { class: error ? "decision-note" : "meta" }, words)]);
     return;
   }
   const kind = stateOf(data);
-  const muted = kind === "off";
-  const lines = stateLines(data, now);
-  const retires = retiresText(data.retires);
-  const shadow = data.shadow?.would_act_7d ?? 0;
-  replaceChildren(body, [
-    ...lines.map((line) => el("p", { class: "decision-note", role: "status" }, line)),
-    error ? el("p", { class: "decision-note" }, `Showing the last answer: ${describeError(error)}`) : null,
-    data.error ? el("p", { class: "meta" }, `Part of the status could not be read (${data.error}).`) : null,
-    el(
-      "div",
-      { class: `decision-rows${muted ? " is-muted" : ""}` },
-      row("Model", modelText(data.model), retires ? " " : "", retires ? small(retires) : ""),
-      row("Calls today", String(data.calls_today ?? 0), " ", small(`of ${data.daily_cap ?? 0}`)),
-      pointRows(data),
-      row("Shadow results", small(`${shadow} would-act ${shadow === 1 ? "call" : "calls"} in 7 days`)),
-    ),
-    el(
-      "div",
-      { class: "decision-foot" },
-      muted ? el("p", { class: "meta decision-switch" }, SWITCH_LINE) : el("span"),
-      hint(SWITCH_HINT, "Decision model"),
-    ),
+  const path = pathOf(data, !old);
+  const notes = [
+    // The picture says a pause by itself; set up wrong, the pause is said under the reason.
+    ...(kind === "setup" ? stateLines(data, now) : []),
+    ...(error ? [`Showing the last answer: ${describeError(error)}`] : []),
+    ...(data.error ? [`Part of the status could not be read (${data.error}).`] : []),
+  ];
+  const off = kind === "off" || kind === "setup";
+  // A poll mostly brings the same answer: the page is left alone then.
+  say(body, [path, notes, off, data.model, data.retires], () => [
+    pathNode(data, path),
+    ...notes.map((note) => el("p", { class: "decision-note" }, note)),
+    off ? el("p", { class: "meta decision-switch" }, SWITCH_LINE) : null,
   ]);
 }
 
@@ -257,11 +302,11 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let onFocus: (() => void) | null = null;
 let generation = 0;
 
-/** Read and draw the card *root* (holding decisionSection and decisionPill) and keep it fresh. */
+/** Read and draw the band *root* (holding decisionSection and its state line) and keep it fresh. */
 export function activateDecision(context: ExtensionContext, root: HTMLElement): void {
-  const body = root.querySelector<HTMLElement>(".decision-body");
-  const pill = root.querySelector<HTMLElement>(".decision-pill");
-  if (!body) throw new Error("Decision model section is missing");
+  if (!root.querySelector(".decision-body")) throw new Error("Decision model section is missing");
+  // A change of state is said; the same words are never written twice (setBandState).
+  root.querySelector(".band-st")?.setAttribute("aria-live", "polite");
   const mine = ++generation;
   const live = () => generation === mine;
   if (onFocus) {
@@ -269,13 +314,14 @@ export function activateDecision(context: ExtensionContext, root: HTMLElement): 
     document.removeEventListener("visibilitychange", onFocus);
   }
   let data: DecisionStatus | null = null;
+  let at = 0;
   let error: unknown = null;
   let reading: Promise<void> | null = null;
   const draw = () => {
     if (!live()) return;
-    renderDecision(body, pill, data, error);
+    renderDecision(root, data, error, Date.now(), at);
     const tile = decisionTile(data, error);
-    setTile(error && data ? staleTile(tile, error) : tile, Date.now());
+    setTile(error && data ? staleTile(tile, error) : tile, at || undefined);
   };
   const refresh = (): Promise<void> => {
     if (reading) return reading;
@@ -283,6 +329,7 @@ export function activateDecision(context: ExtensionContext, root: HTMLElement): 
       .then(
         (next) => {
           data = next;
+          at = Date.now();
           error = null;
         },
         (failure: unknown) => {

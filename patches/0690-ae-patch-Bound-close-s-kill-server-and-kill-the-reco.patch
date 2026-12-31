@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:05:01 -0800
+Subject: [PATCH] [ae-patch] Bound close()'s kill-server and kill the recorded
+ pane scope even when it hangs or the probe is cancelled
+
+kill-server gets a 1.5 s bound and a timed-out tmux client is killed; the recorded scope is killed in a finally around kill-server, and the pre-close probe sits inside the teardown try, so neither a hung tmux nor a cancel skips the scope kill or the teardown.
+---
+ omnigent/inner/_pane_cgroup.py | 11 ++++++++++-
+ omnigent/inner/terminal.py     | 26 ++++++++++++++++++--------
+ tests/inner/test_terminal.py   | 34 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/omnigent/inner/_pane_cgroup.py b/omnigent/inner/_pane_cgroup.py
+index 2e751525ce1783b4c1680531936ad1044c1e1e33..2e4686a81ff0c91e3342e2fdcc0baddbaf915291 100644
+--- a/omnigent/inner/_pane_cgroup.py
++++ b/omnigent/inner/_pane_cgroup.py
+@@ -32,7 +32,7 @@ import signal
+ import stat
+ import subprocess
+ import time
+-from collections.abc import Callable, Iterable, Sequence
++from collections.abc import Awaitable, Callable, Iterable, Sequence
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+@@ -57,6 +57,9 @@ _ENTRY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+ CLOSE_GRACE_S = 0.5
+ # Bound for the one tmux probe close() or the busy check may make.
+ TMUX_PROBE_TIMEOUT_S = 1.0
++# Bound for close()'s kill-server, so a hung tmux cannot use up the close budget
++# before the recorded scope is killed.
++KILL_SERVER_TIMEOUT_S = 1.5
+ # Background work in a pane's scope keeps the pane from being idle-reaped for at
+ # most this long, so a leaked agent or language server cannot pin it forever.
+ BACKGROUND_BUSY_CAP_S = 6 * 60 * 60
+@@ -413,6 +416,12 @@ def sweep_records(tmp_root: Path, *, process_alive: Callable[[int], bool]) -> in
+     return settled
+ 
+ 
++async def bounded(awaitable: Awaitable[object], timeout_s: float) -> None:
++    """Await ``awaitable`` for at most ``timeout_s``; raises ``TimeoutError`` past it."""
++    async with asyncio.timeout(timeout_s):
++        await awaitable
++
++
+ async def run_blocking(fn: Callable[[], None]) -> None:
+     """Run ``fn`` off the event loop (callers' modules may stub their own asyncio)."""
+     await asyncio.to_thread(fn)
+diff --git a/omnigent/inner/terminal.py b/omnigent/inner/terminal.py
+index 6f433365d89cd6b26cb9229fa7c26ef74b2318fa..fdfb3e5ef457d8012537114a4f5ac1b1d60592ab 100644
+--- a/omnigent/inner/terminal.py
++++ b/omnigent/inner/terminal.py
+@@ -1897,14 +1897,18 @@ class TerminalInstance:
+         # What the pane started is resolved before kill-server ends the pane and
+         # killed after it whether or not tmux is still alive; teardown runs anyway.
+         tracker = self._pane_tracker
+-        targets = await tracker.prepare_close() if tracker is not None else None
+         try:
+-            if self.running or self.socket_path.exists():
+-                with contextlib.suppress(RuntimeError):
+-                    await self._tmux("kill-server")
+-            self.running = False
+-            if tracker is not None:
+-                await tracker.kill(targets)
++            targets = await tracker.prepare_close() if tracker is not None else None
++            try:
++                if self.running or self.socket_path.exists():
++                    with contextlib.suppress(RuntimeError, TimeoutError):
++                        await _pane_cgroup.bounded(
++                            self._tmux("kill-server"), _pane_cgroup.KILL_SERVER_TIMEOUT_S
++                        )
++            finally:
++                self.running = False
++                if tracker is not None:
++                    await tracker.kill(targets)
+         finally:
+             self.running = False
+             await self._close_teardown()
+@@ -2618,7 +2622,13 @@ class TerminalInstance:
+             )
+         except OSError as exc:
+             raise _tmux_process_start_error(cmd, exc) from exc
+-        _, stderr = await proc.communicate()
++        try:
++            _, stderr = await proc.communicate()
++        except asyncio.CancelledError:
++            # A timed-out caller must not leave a hung tmux client behind.
++            with contextlib.suppress(ProcessLookupError):
++                proc.kill()
++            raise
+         if proc.returncode != 0:
+             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
+ 
+diff --git a/tests/inner/test_terminal.py b/tests/inner/test_terminal.py
+index 1f760c1d4faef47f7f6c013c79f782aec74273b8..2acff08f690ee1467339ca233d64f6a4f7dceb88 100644
+--- a/tests/inner/test_terminal.py
++++ b/tests/inner/test_terminal.py
+@@ -3455,6 +3455,40 @@ async def test_close_tears_down_when_the_probe_times_out_or_the_kill_fails(
+     assert not instance.private_dir.exists()
+ 
+ 
++@pytest.mark.skipif(sys.platform != "linux", reason="pane scopes are cgroup v2, Linux only")
++async def test_close_kills_the_recorded_scope_when_kill_server_hangs(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A hung kill-server is cut off; the recorded scope is still killed and teardown runs."""
++    from omnigent.inner import _pane_cgroup
++
++    sleeper = subprocess.Popen(["sleep", "600"])
++    try:
++        instance, scope_dir = _scoped_instance(tmp_path, monkeypatch, sleeper.pid, [sleeper.pid])
++        monkeypatch.setattr(_pane_cgroup, "KILL_SERVER_TIMEOUT_S", 0.1)
++        hung: list[str] = []
++
++        async def _hang(*args: str) -> None:
++            hung.append(args[0])
++            await asyncio.sleep(600)
++
++        instance._tmux = _hang  # type: ignore[method-assign]
++        instance.running = True
++
++        async with asyncio.timeout(5):
++            await instance.close()
++
++        assert hung == ["kill-server"]
++        assert sleeper.wait(timeout=5) is not None
++        assert (scope_dir / "cgroup.kill").read_text() == "1"
++        assert not instance.running
++        assert not instance.private_dir.exists()
++    finally:
++        if sleeper.poll() is None:
++            sleeper.kill()
++        sleeper.wait()
++
++
+ @pytest.mark.skipif(sys.platform != "linux", reason="pane scopes are cgroup v2, Linux only")
+ def test_reap_orphaned_terminals_kills_the_recorded_pane_scope(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

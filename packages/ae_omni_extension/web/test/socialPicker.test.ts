@@ -3,9 +3,11 @@
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetSavers } from "../src/social/postSave";
 import type { SocialMadeVisual, SocialSlot, SocialView } from "../src/api";
-import { resetEditorStash } from "../src/socialEditor";
-import { SETTLE_MS, pickLabel } from "../src/socialPicker";
+import { CLOSING_LINE } from "../src/socialCollab";
+import { IMAGE_WAIT_MS } from "../src/social/postText";
+import { HINT_MOTION, HINT_MOTION_ON, MOTION_BROKEN, MOTION_FAILED, MOTION_REFRESHED, SETTLE_MS, pickLabel } from "../src/socialPicker";
 import { resetPosted } from "../src/socialPosted";
 import { resetShareProbe } from "../src/socialShare";
 import { closeSocialView, openSocialView } from "../src/socialView";
@@ -126,7 +128,7 @@ async function open(slot: SocialSlot, refuse = false) {
 }
 
 beforeEach(() => {
-  resetEditorStash();
+  resetSavers();
   resetTiles();
   resetPosted();
   resetVisuals();
@@ -156,7 +158,7 @@ describe("pickLabel", () => {
 });
 
 describe("the picker", () => {
-  it("shows every candidate in rank order plus None, the first checked, as one radio group", async () => {
+  it("shows every candidate in rank order, the first checked, as one radio group", async () => {
     const { request } = await open(toolSlot());
     const group = q(".sv-pick-strip");
     expect(group?.getAttribute("role")).toBe("radiogroup");
@@ -167,10 +169,14 @@ describe("the picker", () => {
       "3 of 5: Diagram, Contrast while you build",
       "4 of 5: Diagram, 13 skins and tools",
       "5 of 5: Picture, Swatches",
-      "No picture",
     ]);
-    expect(tiles.map((t) => t.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false", "false", "false"]);
-    expect(tiles.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
+    expect(tiles.map((t) => [t.querySelector("b")?.textContent, t.querySelector(".st-pic-state")?.textContent]).slice(0, 2)).toEqual([
+      ["A real skin", "In the post"],
+      ["Re-skin and contrast", "Use this one"],
+    ]);
+    expect(q(".st-pic-bar b")?.textContent).toBe("5 pictures to pick from");
+    expect(tiles.map((t) => t.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false", "false"]);
+    expect(tiles.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1]);
     expect(q(".sv-pick-label")?.textContent).toBe("1 of 5 · Screenshot: A real skin · the drafter's pick");
     // The chosen picture is asked for by its id, the tiles as previews.
     expect(paths(request)).toContain("/v1/ae/social/visual/li-tool-2026w47/0?c=c1");
@@ -179,12 +185,26 @@ describe("the picker", () => {
     expect(q(".sv-ed-vis")).toBeNull(); // the old single-picture row is not drawn
   });
 
+  it("a choice whose picture did not load says so, and Retry fills the row again", async () => {
+    const s = stub(toolSlot());
+    const answer = s.request.getMockImplementation()!;
+    s.request.mockImplementation(async (call) => (call.path.includes("/social/visual/") ? { ok: false, status: 502, body: {} } : answer(call)) as never);
+    openSocialView(s.context, view([toolSlot()]), null, vi.fn(async () => undefined), "li-tool-2026w47");
+    await flush();
+    expect(all(".st-pic-frame").map((f) => f.textContent)).toEqual(Array(5).fill("Could not load"));
+    s.request.mockImplementation(answer);
+    q('[data-k="retry-picture"]')?.click();
+    await flush();
+    expect(all(".st-pic-frame img")).toHaveLength(5);
+    expect(q(".st-pic-lost")).toBeNull();
+  });
+
   it("a tap picks, saves at once and loads that picture", async () => {
     const { request } = await open(toolSlot());
     all(".sv-pick-tile")[2].click();
     await settle();
     const choice = request.mock.calls.find((c) => c[0].path === "/v1/ae/social/visual-choice");
-    expect(choice?.[0].body).toEqual({ id: "li-tool-2026w47", choice: "c3" });
+    expect(choice?.[0].body).toEqual({ id: "li-tool-2026w47", choice: "c3", sha: "3333333333333333" }); // the picture tapped, not only its place
     expect(all(".sv-pick-tile")[2].getAttribute("aria-checked")).toBe("true");
     expect(q(".sv-pick-label")?.textContent).toBe("3 of 5 · Diagram: Contrast while you build · your pick");
     expect(paths(request)).toContain("/v1/ae/social/visual/li-tool-2026w47/0?c=c3");
@@ -195,11 +215,11 @@ describe("the picker", () => {
     const first = all(".sv-pick-tile")[0];
     first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     await settle();
-    // Left from the first wraps to None.
-    expect(all(".sv-pick-tile")[5].getAttribute("aria-checked")).toBe("true");
-    expect(document.activeElement).toBe(all(".sv-pick-tile")[5]);
+    // Left from the first wraps to the last picture, never to None.
+    expect(all(".sv-pick-tile")[4].getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(all(".sv-pick-tile")[4]);
     const sent = request.mock.calls.filter((c) => c[0].path === "/v1/ae/social/visual-choice").map((c) => c[0].body);
-    expect(sent).toEqual([{ id: "li-tool-2026w47", choice: "none" }]);
+    expect(sent).toEqual([{ id: "li-tool-2026w47", choice: "c5", sha: "5555555555555555" }]);
   });
 
   it("Share takes the picture just picked", async () => {
@@ -207,7 +227,7 @@ describe("the picker", () => {
     const { share } = await open(toolSlot());
     all(".sv-pick-tile")[1].click();
     await settle();
-    const shareButton = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Share to LinkedIn");
+    const shareButton = q('[data-k="step-share"]') as HTMLButtonElement | null;
     expect(shareButton?.disabled).toBe(false);
     shareButton?.click();
     await flush();
@@ -218,12 +238,17 @@ describe("the picker", () => {
 
   it("None shares the text only and says so", async () => {
     media(true);
-    await open(toolSlot());
-    all(".sv-pick-tile")[5].click();
+    const { request } = await open(toolSlot());
+    expect(q('[data-k="pick-none"]')).toBeNull(); // it stands under Picture
+    q('[data-k="picture"]')!.click();
+    q('[data-k="pick-none"]')!.click();
     await settle();
+    expect(choices(request)).toEqual([{ id: "li-tool-2026w47", choice: "none" }]);
+    expect(q('[data-k="pick-none"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(all(".st-pic-state").map((s) => s.textContent)).toEqual(Array(5).fill("Use this one"));
     expect(q(".sv-pick-img")?.textContent).toBe("No picture");
     expect(q(".sv-pick-label")?.textContent).toBe("No picture: this post shares the text only.");
-    expect(q(".sv-ed-hint")?.textContent).toBe("Opens your phone's share sheet with the text");
+    expect(q('[data-step="share"] small')?.textContent).toBe("The text goes along");
   });
 
   it("a refused pick goes back and says why", async () => {
@@ -242,15 +267,14 @@ describe("the picker", () => {
     all(".sv-pick-tile")[2].click();
     all(".sv-pick-tile")[3].click();
     await flush();
-    const share = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("image") || b.textContent === "Share to LinkedIn");
-    expect(share?.textContent).toBe("Loading image...");
-    expect(share?.disabled).toBe(true);
+    const share = () => q('[data-k="step-share"]') as HTMLButtonElement;
+    expect(q('[data-step="share"] small')?.textContent).toBe("Loading the picture...");
+    expect(share().disabled).toBe(true);
     expect(choices(request)).toEqual([]);
     expect(paths(request)).not.toContain("/v1/ae/social/visual/li-tool-2026w47/0?c=c2");
     await settle();
-    expect(choices(request)).toEqual([{ id: "li-tool-2026w47", choice: "c4" }]);
-    expect(share?.textContent).toBe("Share to LinkedIn");
-    expect(share?.disabled).toBe(false);
+    expect(choices(request)).toEqual([{ id: "li-tool-2026w47", choice: "c4", sha: "4444444444444444" }]);
+    expect(share().disabled).toBe(false);
   });
 
   it("a saved pick reads the card again so its other views share it", async () => {
@@ -264,10 +288,199 @@ describe("the picker", () => {
     expect(changed).toHaveBeenCalledTimes(1);
   });
 
-  it("a post picked as none opens with None checked and no picture", async () => {
+  it("the comment step and the closing line follow the pick, and Add to post saves once and goes off", async () => {
+    const link = "https://analyticendeavors.com/diagram-tool?d=0123456789abcdef";
+    const visuals = MADE.map((m) => (m.id === "c3" ? { ...m, diagram_url: link } : m));
+    const { request } = await open(toolSlot({ visuals }));
+    const k = (key: string) => q(`[data-k="${key}"]`) as HTMLButtonElement;
+    expect([k("step-comment"), k("closing")]).toEqual([null, null]);
+    all(".sv-pick-tile")[2].click();
+    expect(q('[data-step="comment"] small')?.textContent).toBe("The diagram's link");
+    all(".sv-pick-tile")[1].click();
+    expect([k("step-comment"), k("closing")]).toEqual([null, null]);
+    all(".sv-pick-tile")[2].click();
+    await settle();
+    k("closing").click();
+    await flush();
+    const saves = request.mock.calls.filter((c) => c[0].path === "/v1/ae/social/draft");
+    expect(saves.map((c) => (c[0].body as { text: string }).text)).toEqual([`Skins tool is coming soon.\n\n${CLOSING_LINE}`]);
+    expect((q(".sv-ed-text") as HTMLTextAreaElement).value).toBe(`Skins tool is coming soon.\n\n${CLOSING_LINE}`);
+    expect(k("closing").disabled).toBe(true);
+  });
+
+  it("a post picked as none opens with nothing checked and no picture", async () => {
     const { visual: _drop, ...rest } = toolSlot();
     await open({ ...rest, visual_choice: "none", visual_choice_by: "reid", visual_note: "No picture: you picked none." });
-    expect(all(".sv-pick-tile")[5].getAttribute("aria-checked")).toBe("true");
+    expect(all('.sv-pick-tile[aria-checked="true"]')).toEqual([]);
+    expect(all(".sv-pick-tile").map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1]);
     expect(q(".sv-pick-img")?.textContent).toBe("No picture");
+  });
+});
+
+describe("Still or Motion", () => {
+  const moving = (fields: Partial<SocialSlot> = {}): SocialSlot => toolSlot({ ...fields, visuals: MADE.map((m) => (m.id === "c1" ? { ...m, motion: true } : m)) });
+  const MOTION_PATH = "/v1/ae/social/visual/li-tool-2026w47/0?c=c1&motion=1&sha=1111111111111111";
+  const modes = () => all(".sv-pick-mode") as HTMLButtonElement[];
+  const pressed = () => modes().map((b) => b.getAttribute("aria-pressed"));
+
+  it("shows no switch for a candidate without motion", async () => {
+    await open(toolSlot());
+    expect(q(".sv-pick-motion")?.hidden).toBe(true);
+  });
+
+  it("is two buttons in a named group with helper text, and loads nothing until asked", async () => {
+    const { request } = await open(moving());
+    const group = q(".sv-pick-modes");
+    expect(group?.getAttribute("role")).toBe("group");
+    expect(group?.getAttribute("aria-label")).toBe("Still picture or motion");
+    expect(modes().map((b) => [b.tagName, b.type, b.textContent])).toEqual([
+      ["BUTTON", "button", "Still"],
+      ["BUTTON", "button", "Motion"],
+    ]);
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(q(".sv-pick-motion-hint")?.textContent).toBe(HINT_MOTION);
+    expect(q(".sv-pick-get")?.hidden).toBe(true);
+    expect(paths(request)).not.toContain(MOTION_PATH);
+  });
+
+  it("plays the GIF in an img, offers the file, and revokes its URL on Still and on close", async () => {
+    const revoke = vi.fn();
+    URL.revokeObjectURL = revoke;
+    const { request } = await open(moving());
+    modes()[1].click();
+    expect(q(".sv-pick-img")?.textContent).toContain("Loading motion");
+    await flush();
+    expect(paths(request)).toContain(MOTION_PATH);
+    const img = q("img.sv-pick-img.is-motion");
+    expect(img).not.toBeNull();
+    expect(pressed()).toEqual(["false", "true"]);
+    expect(q(".sv-pick-get")?.hidden).toBe(false);
+    expect(q(".sv-pick-motion-hint")?.textContent).toContain(HINT_MOTION_ON);
+    const first = img?.getAttribute("src");
+    modes()[0].click();
+    await flush();
+    expect(revoke).toHaveBeenCalledWith(first);
+    expect(q("img.sv-pick-img.is-motion")).toBeNull();
+    modes()[1].click();
+    await flush();
+    const second = q("img.sv-pick-img.is-motion")?.getAttribute("src");
+    closeSocialView();
+    expect(revoke).toHaveBeenCalledWith(second);
+  });
+
+  it("goes back to Still and says so when the GIF cannot load", async () => {
+    const s = stub(moving());
+    const real = s.request.getMockImplementation()!;
+    s.request.mockImplementation(async (call) =>
+      call.path === MOTION_PATH ? { ok: false, status: 404, body: { error: { code: "not_found", message: "gone" } } } : real(call),
+    );
+    openSocialView(s.context, view([moving()]), null, vi.fn(async () => undefined), "li-tool-2026w47");
+    await flush();
+    modes()[1].click();
+    await flush();
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(q(".sv-pick-motion-note")?.textContent).toBe(MOTION_FAILED);
+  });
+
+  /** A stub whose GIF answers only when `release` is called. */
+  function held(fields: Partial<SocialSlot> = {}) {
+    const s = stub(moving(fields));
+    const real = s.request.getMockImplementation()!;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    s.request.mockImplementation(async (call) => {
+      if (call.path === MOTION_PATH) await gate;
+      return real(call);
+    });
+    return { ...s, release: () => release() };
+  }
+  const start = async (s: ReturnType<typeof held>) => {
+    openSocialView(s.context, view([moving()]), null, vi.fn(async () => undefined), "li-tool-2026w47");
+    await flush();
+  };
+  const share = () => q('[data-k="step-share"]') as HTMLButtonElement;
+  const motionCalls = (s: ReturnType<typeof held>) => paths(s.request).filter((p) => p === MOTION_PATH).length;
+
+  it("holds Share while the GIF loads, past an earlier wait's timer", async () => {
+    media(true);
+    const s = held();
+    await start(s);
+    modes()[1].click();
+    await vi.advanceTimersByTimeAsync(IMAGE_WAIT_MS + 1);
+    expect(share().disabled).toBe(true);
+    s.release();
+    await flush();
+    expect(share().disabled).toBe(false);
+  });
+
+  it("leaves Share settled when the editor is redrawn mid-download", async () => {
+    media(true);
+    const s = held({ dbx: { live: true, state: "none", link: "https://example.com/v" } });
+    await start(s);
+    modes()[1].click();
+    expect(share().disabled).toBe(true);
+    q(".dbx-btn")!.click(); // an action: the post is read and drawn again
+    await flush();
+    const settled = () => [share().textContent, share().disabled, pressed()];
+    expect(settled()).toEqual(["Share", false, ["true", "false"]]);
+    expect(q(".sv-pick-motion-note")?.textContent).toBe(MOTION_REFRESHED);
+    s.release();
+    await flush();
+    expect(settled()).toEqual(["Share", false, ["true", "false"]]);
+  });
+
+  it("shares one download between quick taps", async () => {
+    const s = held();
+    await start(s);
+    for (const i of [1, 0, 1]) modes()[i].click();
+    await flush();
+    expect(motionCalls(s)).toBe(1);
+    s.release();
+    await flush();
+    expect(q("img.sv-pick-img.is-motion")).not.toBeNull();
+    // Back on Still the GIF is let go, so Motion reads it again.
+    modes()[0].click();
+    modes()[1].click();
+    await flush();
+    expect(motionCalls(s)).toBe(2);
+  });
+
+  it("goes back to Still when the img cannot show the GIF", async () => {
+    media(true);
+    await open(moving());
+    modes()[1].click();
+    await flush();
+    q("img.sv-pick-img.is-motion")!.dispatchEvent(new Event("error"));
+    await flush();
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(q(".sv-pick-motion-note")?.textContent).toBe(MOTION_BROKEN);
+    expect(share().disabled).toBe(false);
+  });
+});
+
+describe("the picture's hint", () => {
+  it("copies in the step and downloads from the Picture panel without a share sheet, on a phone too", async () => {
+    window.matchMedia = ((query: string) => ({ matches: !query.includes("pointer: coarse"), media: query, addEventListener: () => undefined, removeEventListener: () => undefined })) as never;
+    await open(toolSlot());
+    expect(q(".sv-pick-hint")).toBeNull();
+    expect((q('[data-k="step-picture"]') as HTMLButtonElement).disabled).toBe(false);
+    q('[data-k="picture"]')!.click();
+    expect((q('[data-k="save-picture"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe("the focus", () => {
+  it("stays on the choice when the post is drawn again", async () => {
+    await open(toolSlot({ dbx: { live: true, state: "none", link: "https://example.com/v" } }));
+    const tile = all(".sv-pick-tile")[2] as HTMLButtonElement;
+    tile.focus();
+    tile.click();
+    await settle();
+    const now = all(".sv-pick-tile")[2];
+    expect(document.activeElement).toBe(now);
+    q(".dbx-btn")!.click(); // an action: the post is read and drawn again
+    await settle();
+    expect(all(".sv-pick-tile")[2]).not.toBe(now);
+    expect(document.activeElement).toBe(all(".sv-pick-tile")[2]);
   });
 });

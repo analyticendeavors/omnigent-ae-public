@@ -1,0 +1,1146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:07:27 -0800
+Subject: [PATCH] [ae-patch] Keep digit keys off permission cards, arm the
+ other cards, and give the keys one owner
+
+---
+ .../components/KeyboardShortcutsDialog.tsx    |  11 +-
+ web/src/components/blocks/AeActionTile.tsx    |   8 +-
+ .../components/blocks/AeApprovalSummary.tsx   |   3 +
+ .../blocks/AeCardKeys.cards.test.tsx          | 509 ++++++++++++++++++
+ .../components/blocks/AeCardKeys.stories.tsx  |  61 ++-
+ web/src/components/blocks/AeChoiceButtons.tsx |   4 +
+ web/src/components/blocks/AeQuestionCard.tsx  |  13 +-
+ .../components/blocks/ApprovalCard.test.tsx   |  17 +-
+ .../components/blocks/AskUserQuestionForm.tsx |   6 +
+ web/src/hooks/useAeCardKeys.test.tsx          |  28 +-
+ web/src/hooks/useAeCardKeys.ts                |  61 ++-
+ web/src/hooks/useApproveHotkey.test.tsx       |   3 +-
+ web/src/lib/aeCardKeys.test.ts                |  27 +-
+ web/src/lib/aeCardKeys.ts                     |  56 +-
+ web/src/lib/aeTile.ts                         |   3 +
+ 15 files changed, 747 insertions(+), 63 deletions(-)
+ create mode 100644 web/src/components/blocks/AeCardKeys.cards.test.tsx
+
+diff --git a/web/src/components/KeyboardShortcutsDialog.tsx b/web/src/components/KeyboardShortcutsDialog.tsx
+index fecef5601d2c8baf7d375bdeefcd3ae00365f791..6e140429fc32f7ce9e7e57853f294a5174e50ea3 100644
+--- a/web/src/components/KeyboardShortcutsDialog.tsx
++++ b/web/src/components/KeyboardShortcutsDialog.tsx
+@@ -91,9 +91,16 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
+         label: "Accept approval prompt (not a destructive or cut-off command)",
+         keys: [MOD_KEY, ENTER_KEY],
+       },
+-      { label: "Answer a question card: choice 1 to 4", keys: ["1…4"] },
++      {
++        label: "Answer a question card: choice 1 to 4 (one card in view, or focus inside it)",
++        keys: ["1…4"],
++      },
+       { label: "Send the answer on a question card", keys: [ENTER_KEY] },
+-      { label: "Cancel a question card", keys: ["Esc"] },
++      { label: "Cancel a question card (closes Details or Other first)", keys: ["Esc"] },
++      {
++        label: "Approval or plan card: 1 to 4 focus a button (focus inside the card); Esc rejects",
++        keys: ["1…4"],
++      },
+       { label: "Open model picker", keys: [CTRL_KEY, SHIFT_KEY, "M"] },
+       { label: "Switch roles preset (1–9)", keys: [ALT_KEY, "1…9"] },
+       { label: "Focus chat input", keys: [CTRL_KEY, SHIFT_KEY, "L"] },
+diff --git a/web/src/components/blocks/AeActionTile.tsx b/web/src/components/blocks/AeActionTile.tsx
+index 04c63c186f8a262c5ca865ff42090c71720f8314..1c05321c75c0299cff392d93aeea90cd494a7fe4 100644
+--- a/web/src/components/blocks/AeActionTile.tsx
++++ b/web/src/components/blocks/AeActionTile.tsx
+@@ -77,7 +77,7 @@ export function AeActionTile({
+       <span
+         className={cn(
+           "flex min-w-0 flex-col items-start [overflow-wrap:anywhere]",
+-          tagBelow && "flex-1 self-stretch",
++          (tagBelow || keyHint) && "flex-1 self-stretch",
+         )}
+       >
+         <span className="flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
+@@ -93,14 +93,14 @@ export function AeActionTile({
+             {description}
+           </span>
+         )}
+-        {tagBelow && (recommended || keyHint) && (
++        {(tagBelow ? recommended || keyHint : keyHint) && (
+           <span
+             className={cn(
+               "mt-auto min-h-8 items-center justify-between gap-2 pt-1 self-stretch",
+-              recommended ? "flex" : AE_KEY_CHIP_ROW_ONLY,
++              recommended && tagBelow ? "flex" : AE_KEY_CHIP_ROW_ONLY,
+             )}
+           >
+-            {recommended && (
++            {recommended && tagBelow && (
+               <span className="rounded-full border border-primary px-2 text-[11.5px] leading-[18px] whitespace-nowrap text-primary">
+                 Recommended
+               </span>
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index 41b28e0032a407c443c4bec92a96c5fa3d0e8bf2..33ff6f16c4d9011be1355938afaa8a4d2586b484 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -184,6 +184,7 @@ export function AeApprovalSummary({
+         data-risk="read"
+         className={cn("@container/read flex flex-col gap-1 py-2 px-4", className)}
+       >
++        <span ref={keysMarker} hidden />
+         {requester}
+         <div className="flex flex-wrap items-center gap-2" data-testid="approval-read-row">
+           <div className="flex min-w-0 flex-1 basis-60 gap-2">
+@@ -223,6 +224,7 @@ export function AeApprovalSummary({
+             <Button
+               size="sm"
+               onClick={onApprove}
++              data-ae-choice-index={1}
+               aria-label={`Approve: ${text}`}
+               componentId="approval.approve"
+             >
+@@ -233,6 +235,7 @@ export function AeApprovalSummary({
+               size="sm"
+               variant="outline"
+               onClick={onReject}
++              data-ae-choice-index={2}
+               aria-label={`Reject: ${text}`}
+               componentId="approval.reject"
+             >
+diff --git a/web/src/components/blocks/AeCardKeys.cards.test.tsx b/web/src/components/blocks/AeCardKeys.cards.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..42ea67d8c09a9377933e9eb983fa96f03666dd5c
+--- /dev/null
++++ b/web/src/components/blocks/AeCardKeys.cards.test.tsx
+@@ -0,0 +1,509 @@
++// The card keys against the real cards (omnigent-ae, 2026-12-02): what a key does on each card,
++// that a digit never approves a permission card, and where focus goes after an answer.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { type ReactNode, useState } from "react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { useAeCardKeys } from "@/hooks/useAeCardKeys";
++import { summarizeApproval } from "@/lib/aeApprovalSummary";
++import { aeAskCardOf, aeMasterCardOf } from "@/lib/aeMasterCard";
++import { askSchema, cardSchema } from "@/lib/aeMasterCardFixture";
++import { overlayIsOpen } from "@/lib/aeVoiceKeys";
++import { AeApprovalSummary } from "./AeApprovalSummary";
++import { AeAskCard, AeQuestionCard } from "./AeQuestionCard";
++import { AeChoiceButtons } from "./AeChoiceButtons";
++import { AskUserQuestionForm } from "./AskUserQuestionForm";
++import { ExitPlanModeReview } from "./ExitPlanModeReview";
++
++const client = new QueryClient();
++
++function Keys({ children }: { children: ReactNode }) {
++  useAeCardKeys();
++  return (
++    <QueryClientProvider client={client}>
++      <MemoryRouter>{children}</MemoryRouter>
++    </QueryClientProvider>
++  );
++}
++const main = (id: string, node: ReactNode) => <div data-ae-question={id}>{node}</div>;
++
++function press(key: string, target: Element = document.body) {
++  const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
++  act(() => {
++    target.dispatchEvent(ev);
++  });
++  return ev;
++}
++const armUp = () => act(() => void vi.advanceTimersByTime(700));
++
++beforeEach(() => {
++  vi.useFakeTimers({ toFake: ["Date"] });
++  // jsdom has no layout: every element counts as in view.
++  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
++    top: 10,
++    bottom: 50,
++    left: 0,
++    right: 100,
++    width: 100,
++    height: 40,
++    x: 0,
++    y: 10,
++    toJSON: () => ({}),
++  });
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++});
++
++const destructive = () =>
++  summarizeApproval({
++    phase: "tool_call",
++    contentPreview: 'Bash({"command":"rm -rf build"})',
++    message: "",
++    policyName: "p",
++    requestedSchema: {},
++  })!;
++const readOnly = () =>
++  summarizeApproval({
++    phase: "tool_call",
++    contentPreview: 'Bash({"command":"ls"})',
++    message: "",
++    policyName: "p",
++    requestedSchema: {},
++  })!;
++const write = () =>
++  summarizeApproval({
++    phase: "tool_call",
++    contentPreview: 'Write({"file_path":"/tmp/a.txt","content":"x"})',
++    message: "",
++    policyName: "p",
++    requestedSchema: {},
++  })!;
++
++function permission(summary = destructive(), approve = vi.fn(), reject = vi.fn()) {
++  return {
++    approve,
++    reject,
++    node: (
++      <AeApprovalSummary
++        summary={summary}
++        onApprove={approve}
++        onReject={reject}
++        actions={[
++          { key: "a", label: "Approve once", description: "", componentId: "x", onClick: approve },
++          { key: "r", label: "Not now", description: "", componentId: "y", onClick: reject },
++        ]}
++      />
++    ),
++  };
++}
++
++const QUESTION = [
++  {
++    id: "fix",
++    question: "Which fix?",
++    header: "Fix",
++    multiSelect: false,
++    options: [
++      { label: "Rename it", description: "Rename region to area." },
++      { label: "Skip it", description: "Drop the sheet." },
++    ],
++  },
++];
++const DETAILED = [
++  {
++    ...QUESTION[0]!,
++    options: [
++      { label: "Rename it", description: "Rename region.\n\n- **a.py**: read `area`" },
++      { label: "Skip it", description: "Drop the sheet." },
++    ],
++  },
++];
++
++describe("a digit never approves a permission card (real AeApprovalSummary)", () => {
++  it("with focus inside, a digit only focuses tile n; Enter on it is the native press", () => {
++    const p = permission();
++    render(<Keys>{main("p", p.node)}</Keys>);
++    const tile = screen.getByRole("button", { name: /Approve once/ });
++    const inside = screen.getByRole("button", { name: /Not now/ });
++    inside.focus();
++    press("1", inside);
++    expect(document.activeElement).toBe(tile);
++    expect(p.approve).not.toHaveBeenCalled();
++  });
++  it("from the page body no key reaches a permission card, Esc included", () => {
++    const p = permission();
++    render(<Keys>{main("p", p.node)}</Keys>);
++    armUp();
++    for (const k of ["1", "2", "Enter", "Escape"]) press(k);
++    expect(p.approve).not.toHaveBeenCalled();
++    expect(p.reject).not.toHaveBeenCalled();
++    expect(document.activeElement).toBe(document.body);
++  });
++  it("Esc with focus inside rejects", () => {
++    const p = permission();
++    render(<Keys>{main("p", p.node)}</Keys>);
++    const inside = screen.getByRole("button", { name: /Approve once/ });
++    inside.focus();
++    press("Escape", inside);
++    expect(p.reject).toHaveBeenCalledTimes(1);
++  });
++  it("older question card plus newer permission card: a page digit never focuses a permission tile", () => {
++    const p = permission();
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++        {main("p", p.node)}
++      </Keys>,
++    );
++    armUp();
++    press("2");
++    expect(onSubmit).toHaveBeenCalledWith({ fix: "Skip it" });
++    expect(p.approve).not.toHaveBeenCalled();
++    expect(screen.getByRole("button", { name: /Approve once/ })).not.toBe(document.activeElement);
++  });
++});
++
++describe("the read-only permission card has its own keys", () => {
++  it("with an older write card pending, focus inside the read card keys the read card", () => {
++    const older = permission(write());
++    const newer = permission(readOnly());
++    render(
++      <Keys>
++        {main("w", older.node)}
++        {main("r", newer.node)}
++      </Keys>,
++    );
++    const readApprove = screen.getByRole("button", { name: /^Approve: / });
++    readApprove.focus();
++    press("Escape", readApprove);
++    expect(newer.reject).toHaveBeenCalledTimes(1);
++    expect(older.reject).not.toHaveBeenCalled();
++    press("2", readApprove);
++    expect(newer.approve).not.toHaveBeenCalled();
++  });
++});
++
++describe("focus after an answer", () => {
++  function Host({ onGone }: { onGone?: () => void }) {
++    const [open, setOpen] = useState(true);
++    if (!open) return null;
++    return main(
++      "q",
++      <AskUserQuestionForm
++        questions={QUESTION}
++        onSubmit={() => {
++          onGone?.();
++          setOpen(false);
++        }}
++        onReject={vi.fn()}
++      />,
++    );
++  }
++  const composer = (
++    <div data-composer-card>
++      <textarea aria-label="composer" />
++    </div>
++  );
++
++  it("never lands on a permission tile: the composer gets it, and a following Enter approves nothing", async () => {
++    const p = permission();
++    render(
++      <Keys>
++        <Host />
++        {main("p", p.node)}
++        {composer}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("composer")));
++    press("Enter", document.activeElement!);
++    expect(p.approve).not.toHaveBeenCalled();
++  });
++
++  it("waits for a slow send: the card stays mounted past 150 ms, then focus goes to the composer", async () => {
++    let finish: () => void = () => undefined;
++    function Slow() {
++      const [open, setOpen] = useState(true);
++      finish = () => setOpen(false);
++      return open
++        ? main(
++            "q",
++            <AskUserQuestionForm
++              questions={QUESTION}
++              onSubmit={() => undefined}
++              onReject={vi.fn()}
++            />,
++          )
++        : null;
++    }
++    render(
++      <Keys>
++        <Slow />
++        {composer}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    await new Promise<void>((r) => {
++      setTimeout(r, 250);
++    });
++    expect(document.activeElement).toBe(document.body);
++    act(() => finish());
++    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("composer")));
++  });
++
++  it("leaves focus where the person put it", async () => {
++    render(
++      <Keys>
++        <Host onGone={() => screen.getByLabelText("other").focus()} />
++        <textarea aria-label="other" />
++        {composer}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    await act(async () => {
++      await new Promise<void>((r) => {
++        setTimeout(r, 30);
++      });
++    });
++    expect(document.activeElement).toBe(screen.getByLabelText("other"));
++  });
++});
++
++describe("relay, ask and choice cards wait for the mis-tap guard", () => {
++  const relay = () => {
++    const onChoose = vi.fn();
++    const card = aeMasterCardOf(cardSchema())!;
++    return { onChoose, node: <AeQuestionCard card={card} onChoose={onChoose} /> };
++  };
++  const ask = () => {
++    const onChoose = vi.fn();
++    const card = aeAskCardOf(askSchema(undefined, { walk: true, session: true }))!;
++    return { onChoose, node: <AeAskCard card={card} onChoose={onChoose} /> };
++  };
++  const choice = () => {
++    const onChoose = vi.fn();
++    return {
++      onChoose,
++      node: (
++        <AeChoiceButtons
++          field={{
++            name: "q",
++            title: "Which?",
++            description: "",
++            needsReject: true,
++            choices: [
++              { value: "a", label: "Alpha", fullLabel: "Alpha" },
++              { value: "b", label: "Beta", fullLabel: "Beta" },
++            ],
++          }}
++          onChoose={onChoose}
++          onReject={vi.fn()}
++        />
++      ),
++    };
++  };
++  it.each([
++    ["AeQuestionCard", relay],
++    ["AeAskCard", ask],
++    ["AeChoiceButtons", choice],
++  ])("%s: a digit at mount sends nothing, one after the window sends once", (_n, make) => {
++    const c = make();
++    render(<Keys>{main("c", c.node)}</Keys>);
++    press("1");
++    expect(c.onChoose).not.toHaveBeenCalled();
++    armUp();
++    press("1");
++    press("1");
++    expect(c.onChoose).toHaveBeenCalledTimes(1);
++  });
++  it("two question cards in view: a page-level digit does nothing", () => {
++    const a = choice();
++    const b = choice();
++    render(
++      <Keys>
++        {main("a", a.node)}
++        {main("b", b.node)}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    expect(a.onChoose).not.toHaveBeenCalled();
++    expect(b.onChoose).not.toHaveBeenCalled();
++    const inside = screen.getAllByRole("button", { name: "Alpha" })[0]!;
++    inside.focus();
++    press("2", inside);
++    expect(a.onChoose).toHaveBeenCalledWith({ q: "b" });
++  });
++  it("the ask card and the choice buttons show a hidden number chip and announce the key", () => {
++    const a = ask();
++    const c = choice();
++    render(
++      <Keys>
++        {main("a", a.node)}
++        {main("c", c.node)}
++      </Keys>,
++    );
++    const chips = document.querySelectorAll("kbd[aria-hidden='true']");
++    expect(chips.length).toBeGreaterThanOrEqual(3);
++    expect(screen.getByRole("button", { name: "Alpha" }).getAttribute("aria-keyshortcuts")).toBe(
++      "1",
++    );
++  });
++});
++
++describe("AskUserQuestionForm keys", () => {
++  it("details mode: a digit picks and opens details, Enter sends once, Esc closes details first", () => {
++    const onSubmit = vi.fn();
++    const onReject = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={DETAILED} onSubmit={onSubmit} onReject={onReject} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    expect(onSubmit).not.toHaveBeenCalled();
++    expect(screen.getByTestId("ask-user-question-send")).toBeDefined();
++    press("Escape");
++    expect(onReject).not.toHaveBeenCalled();
++    press("Escape");
++    expect(onReject).toHaveBeenCalledTimes(1);
++  });
++  it("details mode: Enter after a pick sends the pick", () => {
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={DETAILED} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    press("1");
++    press("Enter");
++    press("Enter");
++    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ fix: "Rename it" });
++  });
++  it("one tap: a digit sends once; Enter alone does nothing", () => {
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    press("Enter");
++    expect(onSubmit).not.toHaveBeenCalled();
++    press("2");
++    press("2");
++    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ fix: "Skip it" });
++  });
++  it("Other selected: the first Esc clears it and keeps the text, the second cancels", () => {
++    const onReject = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={vi.fn()} onReject={onReject} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    const text = screen.getByTestId("ask-user-question-custom-input") as HTMLTextAreaElement;
++    fireEvent.change(text, { value: "mine", target: { value: "mine" } });
++    const toggle = screen.getByTestId("ask-user-question-custom-toggle") as HTMLInputElement;
++    expect(toggle.checked).toBe(true);
++    toggle.focus();
++    press("Escape", toggle);
++    expect(toggle.checked).toBe(false);
++    expect(text.value).toBe("mine");
++    expect(onReject).not.toHaveBeenCalled();
++    press("Escape", toggle);
++    expect(onReject).toHaveBeenCalledTimes(1);
++  });
++  it("a digit typed inside the card's own text box reaches the box", () => {
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++      </Keys>,
++    );
++    armUp();
++    const text = screen.getByTestId("ask-user-question-custom-input");
++    text.focus();
++    const ev = press("1", text);
++    expect(ev.defaultPrevented).toBe(false);
++    expect(onSubmit).not.toHaveBeenCalled();
++  });
++  it("a real open dialog stops every key", () => {
++    const onSubmit = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "q",
++          <AskUserQuestionForm questions={QUESTION} onSubmit={onSubmit} onReject={vi.fn()} />,
++        )}
++        <div role="dialog" />
++      </Keys>,
++    );
++    expect(overlayIsOpen()).toBe(true);
++    armUp();
++    press("1");
++    expect(onSubmit).not.toHaveBeenCalled();
++  });
++});
++
++describe("ExitPlanModeReview keys", () => {
++  it("a digit focuses tile n and never accepts; Esc closes the feedback box", () => {
++    const onAccept = vi.fn();
++    const onAcceptAuto = vi.fn();
++    render(
++      <Keys>
++        {main(
++          "p",
++          <ExitPlanModeReview
++            plan="# Plan"
++            onAccept={onAccept}
++            onAcceptAuto={onAcceptAuto}
++            onReject={vi.fn()}
++          />,
++        )}
++      </Keys>,
++    );
++    const tile3 = screen.getByRole("button", { name: /Change the plan/ });
++    const tile1 = screen.getByRole("button", { name: /Yes, auto mode/ });
++    tile1.focus();
++    press("3", tile1);
++    expect(document.activeElement).toBe(tile3);
++    expect(onAccept).not.toHaveBeenCalled();
++    expect(onAcceptAuto).not.toHaveBeenCalled();
++    fireEvent.click(tile3);
++    expect(screen.getByTestId("exit-plan-mode-feedback")).toBeDefined();
++    const cancel = screen.getByRole("button", { name: "Cancel" });
++    cancel.focus();
++    press("Escape", cancel);
++    expect(screen.queryByTestId("exit-plan-mode-feedback")).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/AeCardKeys.stories.tsx b/web/src/components/blocks/AeCardKeys.stories.tsx
+index 60404433524d2c59cc60e5b30251b39a490c6bc0..4553ae4882cca40c056965010c9721790a0cba5f 100644
+--- a/web/src/components/blocks/AeCardKeys.stories.tsx
++++ b/web/src/components/blocks/AeCardKeys.stories.tsx
+@@ -1,13 +1,15 @@
+ import type { Meta, StoryObj } from "@storybook/react-vite";
+ import { useAeCardKeys } from "@/hooks/useAeCardKeys";
+ import { StoryQueryRouter } from "@/storybook/StoryProviders";
++import { summarizeApproval } from "@/lib/aeApprovalSummary";
++import { AeApprovalSummary } from "./AeApprovalSummary";
+ import { AskUserQuestionForm } from "./AskUserQuestionForm";
+ 
+ // Storybook has no app shell, so this frame binds the card keys the way AppShell does and
+-// records what the form sent on `window.__sent`, for the browser check.
++// records what the form sent on `window.sentAnswers`, for the browser check.
+ declare global {
+   interface Window {
+-    __sent?: string[];
++    sentAnswers?: string[];
+   }
+ }
+ 
+@@ -34,10 +36,10 @@ const meta = {
+   ],
+   args: {
+     onSubmit: (answers) => {
+-      (window.__sent ??= []).push(JSON.stringify(answers));
++      (window.sentAnswers ??= []).push(JSON.stringify(answers));
+     },
+     onReject: () => {
+-      (window.__sent ??= []).push("cancel");
++      (window.sentAnswers ??= []).push("cancel");
+     },
+   },
+ } satisfies Meta<typeof AskUserQuestionForm>;
+@@ -72,3 +74,54 @@ export const KeysOneTap: Story = { args: ask(false) };
+ 
+ /** Details: a number key picks, Enter sends. */
+ export const KeysWithDetails: Story = { args: ask(true) };
++
++const noop = () => undefined;
++
++/** A question card and a destructive permission card: a digit answers the question, never approves. */
++export const KeysQuestionAndDestructive: Story = {
++  args: ask(false),
++  render: (args) => {
++    const summary = summarizeApproval({
++      phase: "tool_call",
++      contentPreview: 'Bash({"command":"rm -rf build"})',
++      message: "",
++      policyName: "p",
++      requestedSchema: {},
++    })!;
++    return (
++      <>
++        <AskUserQuestionForm {...args} />
++        <div data-ae-question="story-permission" className="mt-3">
++          <AeApprovalSummary
++            summary={summary}
++            onApprove={() => (window.sentAnswers ??= []).push("approved")}
++            onReject={noop}
++            actions={[
++              {
++                key: "a",
++                label: "Approve once",
++                description: "",
++                componentId: "x",
++                onClick: () => (window.sentAnswers ??= []).push("approved"),
++              },
++              { key: "r", label: "Not now", description: "", componentId: "y", onClick: noop },
++            ]}
++          />
++        </div>
++      </>
++    );
++  },
++};
++
++/** Two question cards in view: page-level keys do nothing until focus is inside one card. */
++export const KeysTwoQuestionCards: Story = {
++  args: ask(false),
++  render: (args) => (
++    <>
++      <AskUserQuestionForm {...args} />
++      <div data-ae-question="story-second" className="mt-3">
++        <AskUserQuestionForm {...args} />
++      </div>
++    </>
++  ),
++};
+diff --git a/web/src/components/blocks/AeChoiceButtons.tsx b/web/src/components/blocks/AeChoiceButtons.tsx
+index b2737acf528df8d7b00ba4f64a06234e5e7bc330..bc7e688d1f00e3c9b3ed2df64f3718ef323b4a24 100644
+--- a/web/src/components/blocks/AeChoiceButtons.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.tsx
+@@ -4,6 +4,7 @@
+ // 2026-12-01: tiles that fill the width, and one quiet Dismiss when no choice declines.
+ 
+ import { useId, useRef, useState } from "react";
++import { useAeArmed } from "@/hooks/useAeArmed";
+ import { useAeCardKeyRegistration } from "@/hooks/useAeCardKeys";
+ import { Button } from "@/components/ui/button";
+ import { aeChoiceRepeatsMessage, type AeChoiceField } from "@/lib/aeChoiceButtons";
+@@ -32,9 +33,11 @@ export function AeChoiceButtons({
+     fn();
+   };
+   const rootRef = useRef<HTMLFieldSetElement>(null);
++  const isArmed = useAeArmed(rootRef);
+   useAeCardKeyRegistration({
+     kind: "choice",
+     root: () => rootRef.current,
++    armed: isArmed,
+     escape: () => {
+       if (sent || !field.needsReject) return false;
+       once(onReject)();
+@@ -69,6 +72,7 @@ export function AeChoiceButtons({
+             <AeActionTile
+               key={choice.value}
+               index={index + 1}
++              keyHint={index < 4 ? index + 1 : undefined}
+               label={choice.label}
+               title={choice.fullLabel}
+               disabled={sent}
+diff --git a/web/src/components/blocks/AeQuestionCard.tsx b/web/src/components/blocks/AeQuestionCard.tsx
+index 52d75bc1faf98e20b23301d15feffd5d30ffe00d..89633a213ed0d3d6bd81cef21ea4cfbb8c0a7482 100644
+--- a/web/src/components/blocks/AeQuestionCard.tsx
++++ b/web/src/components/blocks/AeQuestionCard.tsx
+@@ -13,6 +13,7 @@ import {
+   MessageCircleQuestionMark,
+ } from "lucide-react";
+ import { type RefObject, useId, useRef, useState } from "react";
++import { useAeArmed } from "@/hooks/useAeArmed";
+ import { useAeCardKeyRegistration } from "@/hooks/useAeCardKeys";
+ import { Button } from "@/components/ui/button";
+ import {
+@@ -28,6 +29,7 @@ import {
+ } from "@/lib/aeMasterCard";
+ import { Link, useLocation } from "@/lib/routing";
+ import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++import { AE_KEY_CHIP_MCARD } from "@/lib/aeTile";
+ import { cn } from "@/lib/utils";
+ import { AeClampedMessage } from "./AeClampedMessage";
+ import { AeReadFirst } from "./AeReadFirst";
+@@ -118,7 +120,8 @@ export function AeQuestionCard({
+   const [sent, setSent] = useState(false);
+   const ids = useId();
+   const rootRef = useRef<HTMLDivElement>(null);
+-  useAeCardKeyRegistration({ kind: "choice", root: () => rootRef.current });
++  const isArmed = useAeArmed(rootRef);
++  useAeCardKeyRegistration({ kind: "choice", root: () => rootRef.current, armed: isArmed });
+   const pick = (value: string) => () => {
+     if (sent) return;
+     setSent(true);
+@@ -345,7 +348,8 @@ export function AeAskCard({
+   const [sent, setSent] = useState(false);
+   const ids = useId();
+   const rootRef = useRef<HTMLDivElement>(null);
+-  useAeCardKeyRegistration({ kind: "choice", root: () => rootRef.current });
++  const isArmed = useAeArmed(rootRef);
++  useAeCardKeyRegistration({ kind: "choice", root: () => rootRef.current, armed: isArmed });
+   const pick = (value: string) => () => {
+     if (sent) return;
+     setSent(true);
+@@ -433,6 +437,11 @@ export function AeAskCard({
+                     {line}
+                   </span>
+                 )}
++                {i < 4 && (
++                  <kbd aria-hidden="true" className={cn(AE_KEY_CHIP_MCARD, "mt-auto self-end")}>
++                    {i + 1}
++                  </kbd>
++                )}
+               </button>
+             );
+           })}
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 8fd36728e8ce0a813a791b5a89a9d899fa4362e6..ebfc686040ef97d4333e684cfb247b476d037336 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -23,6 +23,13 @@ afterEach(() => {
+   cleanup();
+ });
+ 
++/** A button's visible label without the hidden number chip. */
++function labelOf(el: HTMLElement): string {
++  const copy = el.cloneNode(true) as HTMLElement;
++  copy.querySelectorAll("[aria-hidden='true']").forEach((n) => n.remove());
++  return copy.textContent ?? "";
++}
++
+ describe("ApprovalCard — binary approve/reject", () => {
+   it("renders Approve and Reject buttons when requestedSchema has no enum", () => {
+     // Policy-ASK and PermissionRequest cards arrive with an empty
+@@ -1972,9 +1979,9 @@ describe("ApprovalCard — AE single-choice form shows one button per choice", (
+     );
+ 
+     const continueBtn = screen.getByRole("button", { name: "Continue the operation" });
+-    expect(continueBtn.textContent).toBe("Continue the operation");
++    expect(labelOf(continueBtn)).toBe("Continue the operation");
+     expect(continueBtn.getAttribute("title")).toBe("Continue the operation");
+-    expect(screen.getByRole("button", { name: "Decline the operation" }).textContent).toBe(
++    expect(labelOf(screen.getByRole("button", { name: "Decline the operation" }))).toBe(
+       "Decline the operation",
+     );
+     expect(screen.queryByRole("combobox")).toBeNull();
+@@ -2102,7 +2109,7 @@ describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
+     const values = [long, "b", "c", "d", "e", "f"];
+     const { props } = choose(values, "T", "m");
+     render(<ApprovalCard {...props} status="pending" response={null} />);
+-    expect(screen.getByRole("button", { name: long }).textContent).toBe(long);
++    expect(labelOf(screen.getByRole("button", { name: long }))).toBe(long);
+     expect(screen.getByTestId("approval-card-choices").querySelectorAll("button")).toHaveLength(7);
+     expect(screen.queryByRole("combobox")).toBeNull();
+     expect(screen.getByRole("button", { name: "Dismiss" })).toBeDefined();
+@@ -2142,10 +2149,10 @@ describe("ApprovalCard — a single-choice card, patch A (2026-11-29)", () => {
+     });
+     render(<ApprovalCard {...props} status="pending" response={null} />);
+     // The name is the aria-label, which was whole even when the text was trimmed: read the text.
+-    expect(screen.getByRole("button", { name: "Keep the current index" }).textContent).toBe(
++    expect(labelOf(screen.getByRole("button", { name: "Keep the current index" }))).toBe(
+       "Keep the current index",
+     );
+-    expect(screen.getByRole("button", { name: "Rebuild the current index" }).textContent).toBe(
++    expect(labelOf(screen.getByRole("button", { name: "Rebuild the current index" }))).toBe(
+       "Rebuild the current index",
+     );
+   });
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index eea99f75cfc82ef1b33dc045fa6a32b6c7f16fd3..73313c5c459fee515091e343e3aa6606e42ca30f 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -287,6 +287,12 @@ export function AskUserQuestionForm({
+         return true;
+       }
+       if (sentRef.current) return false;
++      // Other selected: the first Esc clears that choice (the typed text stays), the next cancels.
++      const k = keyState ? questionKey(keyState) : "";
++      if (k && customSelected[k]) {
++        setCustomSelected((prev) => ({ ...prev, [k]: false }));
++        return true;
++      }
+       sentRef.current = true;
+       onReject();
+       return true;
+diff --git a/web/src/hooks/useAeCardKeys.test.tsx b/web/src/hooks/useAeCardKeys.test.tsx
+index 7e79bdef88cfd3b6b1b79c299deed063dd754c9b..08d283575ca221ccc58eaa65871a6856e4e800e1 100644
+--- a/web/src/hooks/useAeCardKeys.test.tsx
++++ b/web/src/hooks/useAeCardKeys.test.tsx
+@@ -53,6 +53,12 @@ vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+   toJSON: () => ({}),
+ });
+ 
++function pressOn(el: Element, key: string) {
++  act(() => {
++    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
++  });
++}
++
+ function press(key: string) {
+   act(() => {
+     document.body.dispatchEvent(
+@@ -62,17 +68,21 @@ function press(key: string) {
+ }
+ 
+ describe("useAeCardKeys on a permission card", () => {
+-  it("a digit only focuses tile n and never approves", () => {
+-    const { getAllByRole } = render(<App />);
+-    press("1");
+-    expect(document.activeElement).toBe(getAllByRole("button")[0]);
++  it("from the page body a permission card gets no key at all", () => {
++    render(<App />);
++    for (const k of ["1", "2", "Enter", "Escape"]) press(k);
+     expect(approve).not.toHaveBeenCalled();
+-    press("2");
+-    expect(document.activeElement).toBe(getAllByRole("button")[1]);
++    expect(reject).not.toHaveBeenCalled();
++    expect(document.activeElement).toBe(document.body);
+   });
+-  it("Esc rejects when the card owns the keys", () => {
+-    render(<App />);
+-    press("Escape");
++  it("with focus inside, a digit only focuses tile n and never approves; Esc rejects", () => {
++    const { getAllByRole } = render(<App />);
++    const [first, second] = getAllByRole("button") as [HTMLElement, HTMLElement];
++    first.focus();
++    pressOn(first, "2");
++    expect(document.activeElement).toBe(second);
++    expect(approve).not.toHaveBeenCalled();
++    pressOn(second, "Escape");
+     expect(reject).toHaveBeenCalledTimes(1);
+   });
+   it("a digit with focus in the composer reaches the composer", () => {
+diff --git a/web/src/hooks/useAeCardKeys.ts b/web/src/hooks/useAeCardKeys.ts
+index 23b60666f351f40f20c8f9fb98d045d4cc53ab09..fa139c933a35a541adcf412e2080cc50836711ea 100644
+--- a/web/src/hooks/useAeCardKeys.ts
++++ b/web/src/hooks/useAeCardKeys.ts
+@@ -4,6 +4,8 @@
+ import { useEffect, useRef } from "react";
+ import {
+   type AeCardKind,
++  type AeKeyEnv,
++  aeFocusAfterAnswer,
+   type AeRegisteredCard,
+   clickAeTile,
+   focusAeTile,
+@@ -20,36 +22,49 @@ function inViewport(el: HTMLElement): boolean {
+   return r.bottom > 0 && r.top < window.innerHeight;
+ }
+ 
+-/** After a key sent an answer: first tile of the next pending card, else the composer (no typing). */
++function keyEnv(): AeKeyEnv {
++  const chatId = useChatStore.getState().conversationId;
++  return {
++    active: document.activeElement,
++    doc: document,
++    overlayOpen: overlayIsOpen(),
++    dockOpen: document.querySelector("[data-ae-dock-open]") !== null,
++    voiceOn: chatId ? getVoiceSnapshot(chatId).on : false,
++    cards: registeredAeCards(),
++    inView: inViewport,
++  };
++}
++
++/**
++ * After a key sent an answer, once the answered card has left the page: focus the first tile of
++ * the one pending question or choice card in view, else the composer (nothing is typed). Does
++ * nothing if the person moved focus meanwhile, and gives up after a few seconds.
++ */
++export const FOCUS_HANDOFF_MAX_MS = 5000;
++
+ function moveFocusOn(root: HTMLElement | null): void {
+-  const check = (): void => {
+-    if (root?.isConnected) return;
+-    for (const card of registeredAeCards().reverse()) {
+-      const next = card.root();
+-      const tile = next?.querySelector<HTMLElement>("[data-ae-choice-index]");
+-      if (tile) {
+-        tile.focus();
+-        return;
+-      }
+-    }
+-    document.querySelector<HTMLElement>("[data-composer-card] textarea")?.focus();
++  if (!root) return;
++  const finish = (): void => {
++    aeFocusAfterAnswer(keyEnv())?.focus();
+   };
+-  window.setTimeout(check, 150);
++  if (!root.isConnected) {
++    finish();
++    return;
++  }
++  const watcher = new MutationObserver(() => {
++    if (root.isConnected) return;
++    watcher.disconnect();
++    window.clearTimeout(giveUp);
++    finish();
++  });
++  const giveUp = window.setTimeout(() => watcher.disconnect(), FOCUS_HANDOFF_MAX_MS);
++  watcher.observe(document.body, { childList: true, subtree: true });
+ }
+ 
+ export function useAeCardKeys(): void {
+   useEffect(() => {
+     const handler = (e: globalThis.KeyboardEvent): void => {
+-      const chatId = useChatStore.getState().conversationId;
+-      const decision = resolveAeCardKey(e, {
+-        active: document.activeElement,
+-        doc: document,
+-        overlayOpen: overlayIsOpen(),
+-        dockOpen: document.querySelector("[data-ae-dock-open]") !== null,
+-        voiceOn: chatId ? getVoiceSnapshot(chatId).on : false,
+-        cards: registeredAeCards(),
+-        inView: inViewport,
+-      });
++      const decision = resolveAeCardKey(e, keyEnv());
+       if (!decision) return;
+       const { card, intent } = decision;
+       const root = card.root();
+diff --git a/web/src/hooks/useApproveHotkey.test.tsx b/web/src/hooks/useApproveHotkey.test.tsx
+index 132e65cf5106abb06a822e0ccad98a4c8efba9b3..f8bed61c6a20854859191819f2ff6924c4390626 100644
+--- a/web/src/hooks/useApproveHotkey.test.tsx
++++ b/web/src/hooks/useApproveHotkey.test.tsx
+@@ -36,11 +36,12 @@ afterEach(() => {
+ });
+ 
+ describe("useApproveHotkey", () => {
+-  // A real preview: an empty one cannot be read, so the card treats it as cut off.
++  // A real block carries a phase and a preview; summarizeApproval reads both, and throws without a phase.
+   const pending = {
+     type: "elicitation",
+     elicitationId: "e1",
+     status: "pending",
++    phase: "tool_call",
+     contentPreview: 'Write({"file_path":"/tmp/a.txt","content":"x"})',
+   };
+ 
+diff --git a/web/src/lib/aeCardKeys.test.ts b/web/src/lib/aeCardKeys.test.ts
+index 54a202010f9259ce0aa8b1fdb04904244fe2ac31..ae456557096c4c0d32742e6070e10e579063fcf2 100644
+--- a/web/src/lib/aeCardKeys.test.ts
++++ b/web/src/lib/aeCardKeys.test.ts
+@@ -1,5 +1,11 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+-import { type AeKeyEnv, type AeRegisteredCard, aeKeyIntent, resolveAeCardKey } from "./aeCardKeys";
++import {
++  type AeKeyEnv,
++  type AeRegisteredCard,
++  aeFocusAfterAnswer,
++  aeKeyIntent,
++  resolveAeCardKey,
++} from "./aeCardKeys";
+ 
+ function key(k: string, extra: Partial<KeyboardEvent> = {}) {
+   return {
+@@ -140,13 +146,28 @@ describe("resolveAeCardKey: the ignore matrix", () => {
+     expect(resolveAeCardKey(key("Enter"), env([a.reg], { active: a.tile }))).toBeNull();
+     expect(resolveAeCardKey(key("2"), env([a.reg], { active: a.tile }))?.card).toBe(a.reg);
+   });
+-  it("two pending cards: the newest in view owns the page; one out of view is skipped", () => {
++  it("two question cards in view: the page owns nothing; with one out of view, the other owns it", () => {
+     const a = card("question");
+     const b = card("question");
+-    expect(resolveAeCardKey(key("1"), env([a.reg, b.reg]))?.card).toBe(b.reg);
++    expect(resolveAeCardKey(key("1"), env([a.reg, b.reg]))).toBeNull();
+     const inView = (el: HTMLElement) => el !== b.root;
+     expect(resolveAeCardKey(key("1"), env([a.reg, b.reg], { inView }))?.card).toBe(a.reg);
+   });
++  it("a permission or plan card never owns a page key, and does not count toward two cards", () => {
++    const p = card("permission");
++    const q = card("question");
++    expect(resolveAeCardKey(key("1"), env([p.reg]))).toBeNull();
++    expect(resolveAeCardKey(key("Escape"), env([p.reg]))).toBeNull();
++    expect(resolveAeCardKey(key("1"), env([q.reg, p.reg]))?.card).toBe(q.reg);
++    expect(resolveAeCardKey(key("1"), env([q.reg, p.reg], { active: p.tile }))?.card).toBe(p.reg);
++  });
++  it("focus after an answer: the one armed card in view, else the composer, never a permission tile", () => {
++    const q = card("question");
++    const p = card("permission");
++    expect(aeFocusAfterAnswer(env([p.reg]))).toBeNull();
++    expect(aeFocusAfterAnswer(env([q.reg, p.reg]))).toBe(q.tile);
++    expect(aeFocusAfterAnswer(env([q.reg], { active: q.tile }))).toBeNull();
++  });
+   it("focus inside the older card makes that card the owner", () => {
+     const a = card("question");
+     const b = card("question");
+diff --git a/web/src/lib/aeCardKeys.ts b/web/src/lib/aeCardKeys.ts
+index 038569f618df1ab09a27ad607b151d5ae7092c4c..f13aeec25fbf7395143b272732440bfda1ebe597 100644
+--- a/web/src/lib/aeCardKeys.ts
++++ b/web/src/lib/aeCardKeys.ts
+@@ -86,19 +86,55 @@ function isMainChatCard(root: HTMLElement): boolean {
+   return root.closest("[data-ae-question]") !== null;
+ }
+ 
+-/** The card that takes the keys: the one holding focus, else (focus on the page) the newest in view. */
+-export function aeKeyOwner(env: AeKeyEnv): AeRegisteredCard | null {
+-  const live = env.cards
++interface LiveCard {
++  card: AeRegisteredCard;
++  root: HTMLElement;
++}
++
++function liveCards(list: readonly AeRegisteredCard[]): LiveCard[] {
++  return list
+     .map((card) => ({ card, root: card.root() }))
+-    .filter((c): c is { card: AeRegisteredCard; root: HTMLElement } => c.root !== null);
++    .filter((c): c is LiveCard => c.root !== null);
++}
++
++/** A question or choice card: a digit there is a tap, never an approval. */
++function isActionable(card: AeRegisteredCard): boolean {
++  return card.kind === "question" || card.kind === "choice";
++}
++
++/** Pending question or choice cards of the main chat that are in view, in page order. */
++function pageCards(env: AeKeyEnv): LiveCard[] {
++  return liveCards(env.cards)
++    .filter((c) => isActionable(c.card) && isMainChatCard(c.root) && env.inView(c.root))
++    .sort((a, b) =>
++      a.root.compareDocumentPosition(b.root) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
++    );
++}
++
++/**
++ * The card that takes the keys: the one holding focus. With focus on the page, only when exactly
++ * one question or choice card of the main chat is in view; a permission or plan card never takes
++ * a key from the page, and two cards in view leave the page keys to nobody.
++ */
++export function aeKeyOwner(env: AeKeyEnv): AeRegisteredCard | null {
+   if (env.active && !onPage(env.active, env.doc)) {
+-    return live.find((c) => c.root.contains(env.active))?.card ?? null;
++    return liveCards(env.cards).find((c) => c.root.contains(env.active))?.card ?? null;
++  }
++  const page = pageCards(env);
++  return page.length === 1 ? page[0]!.card : null;
++}
++
++/** Where focus goes once the answered card has left: a first tile of the one card in view, else the composer. */
++export function aeFocusAfterAnswer(env: AeKeyEnv): HTMLElement | null {
++  if (!onPage(env.active, env.doc)) return null;
++  for (const { card, root } of pageCards(env)) {
++    if (!card.armed()) continue;
++    const tile = [...root.querySelectorAll<HTMLElement>("[data-ae-choice-index]")].find(
++      (t) => !(t as HTMLButtonElement).disabled && t.getAttribute("aria-disabled") !== "true",
++    );
++    if (tile) return tile;
+   }
+-  const main = live.filter((c) => isMainChatCard(c.root) && env.inView(c.root));
+-  main.sort((a, b) =>
+-    a.root.compareDocumentPosition(b.root) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
+-  );
+-  return main.length > 0 ? main[main.length - 1]!.card : null;
++  return env.doc.querySelector<HTMLElement>("[data-composer-card] textarea");
+ }
+ 
+ export interface AeKeyDecision {
+diff --git a/web/src/lib/aeTile.ts b/web/src/lib/aeTile.ts
+index dcf6f8ac68950022c01ddea27e547afa0fe5af46..d4d55358ae8e99edbe64fa8e9c088e91334dc11a 100644
+--- a/web/src/lib/aeTile.ts
++++ b/web/src/lib/aeTile.ts
+@@ -16,3 +16,6 @@ export const AE_KEY_CHIP =
+ 
+ /** A bottom row that holds only the chip shows on the same screens as the chip. */
+ export const AE_KEY_CHIP_ROW_ONLY = "hidden @md/askq:[@media(pointer:fine)]:flex";
++
++/** The same chip on the master chat's cards, whose width container is `mcard`. */
++export const AE_KEY_CHIP_MCARD = AE_KEY_CHIP.replace("@md/askq", "@md/mcard");

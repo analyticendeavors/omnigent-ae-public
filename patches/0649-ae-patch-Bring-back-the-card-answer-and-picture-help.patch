@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:21:38 -0800
+Subject: [PATCH] [ae-patch] Bring back the card answer and picture helpers and
+ list one chat's open questions newest first
+
+Restores the answer post (one per card, with the 409 and 404 notes), the picture read, the kind labels, the asked time and the step-to-item match that the strip removal dropped, for question cards answered inside the chat's own pane. The list hook follows the sidebar's poller instead of polling itself. Adds aeChatQuestions (one chat's decide, task and look cards, newest first) and aeQuestionParts (a card's bold question and its detail).
+---
+ web/src/lib/aeWaitingCards.test.ts | 108 +++++++++++++++++
+ web/src/lib/aeWaitingCards.ts      | 179 ++++++++++++++++++++++++++++-
+ 2 files changed, 283 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/lib/aeWaitingCards.test.ts b/web/src/lib/aeWaitingCards.test.ts
+index 85583d1499a79dc76a9971916530a84ee097d123..ed248b70898cb45fbdfc54c9e54cd4ffc11dc2bd 100644
+--- a/web/src/lib/aeWaitingCards.test.ts
++++ b/web/src/lib/aeWaitingCards.test.ts
+@@ -6,11 +6,18 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ 
+ import {
+   type AeWaitingItem,
++  aeCardAnswerPending,
++  aeChatQuestions,
+   aeNotifyText,
+   aeOpenCardCounts,
++  aeQuestionParts,
+   aeWaitingCardFor,
++  aeWaitingForStep,
+   aeWaitingIsCard,
+   aeWaitingOrder,
++  aeWaitingPictureName,
++  answerAeCard,
++  answerAeCardOnce,
+ } from "./aeWaitingCards";
+ 
+ const item = (over: Partial<AeWaitingItem>): AeWaitingItem => ({
+@@ -105,4 +112,105 @@ describe("aeWaitingCards", () => {
+     fetchMock.mockResolvedValue({ ok: false, status: 500, json: async () => ({}) });
+     expect(await aeWaitingCardFor(new QueryClient(), "s1")).toBeNull();
+   });
++
++  it("captions a picture with its file name", () => {
++    expect(aeWaitingPictureName("/home/u/out/happy.png")).toBe("Happy");
++  });
++
++  it("finds a step's card, or the step itself, in its own chat only", () => {
++    const items = [
++      item({ id: "card_x", session_id: "s1" }),
++      item({ id: "step:s1:t2", kind: "task", session_id: "s1" }),
++      item({ id: "step:s2:t3", kind: "task", session_id: "s2" }),
++    ];
++    expect(aeWaitingForStep(items, "s1", { id: "t1", cardId: "card_x" })?.id).toBe("card_x");
++    expect(aeWaitingForStep(items, "s1", { id: "t2" })?.id).toBe("step:s1:t2");
++    expect(aeWaitingForStep(items, "s1", { id: "t3" })).toBeNull();
++    expect(aeWaitingForStep(items, null, { id: "t2" })).toBeNull();
++  });
++
++  it("lists one chat's question cards newest first, without merges, stops or steps", () => {
++    const ids = aeChatQuestions(
++      [
++        item({ id: "old", asked_at: 100 }),
++        item({ id: "other-chat", session_id: "s2", asked_at: 900 }),
++        item({ id: "look", kind: "look", asked_at: 300 }),
++        item({ id: "merge:o/r#2", kind: "merge", asked_at: 800 }),
++        item({ id: "stopped:s1", kind: "stopped", asked_at: 700 }),
++        item({ id: "step:s1:t1", kind: "task", asked_at: 600 }),
++        item({ id: "task", kind: "task", asked_at: 200 }),
++      ],
++      "s1",
++    ).map((i) => i.id);
++    expect(ids).toEqual(["look", "task", "old"]);
++    expect(aeChatQuestions(undefined, "s1")).toEqual([]);
++    expect(aeChatQuestions([item({})], null)).toEqual([]);
++  });
++
++  it("splits a card's words after its first question", () => {
++    expect(aeQuestionParts("What budget? 247 events wait. Is $5 enough?")).toEqual({
++      question: "What budget?",
++      detail: "247 events wait. Is $5 enough?",
++    });
++    expect(aeQuestionParts("Add two lines")).toEqual({ question: "Add two lines", detail: "" });
++    expect(aeQuestionParts("Ship it?")).toEqual({ question: "Ship it?", detail: "" });
++  });
++
++  it("says Already answered only for a settled card; other 409s keep the server's words", async () => {
++    const refuse = (message: string) =>
++      fetchMock.mockResolvedValueOnce({
++        ok: false,
++        status: 409,
++        json: async () => ({ error: { code: "conflict", message } }),
++      });
++    refuse("that question was already answered or closed");
++    await expect(answerAeCard("card_1", "x")).rejects.toMatchObject({
++      status: 409,
++      message: "Already answered",
++      answered: true,
++    });
++    refuse(
++      "Wall deploy is archived, so it takes no new messages from you; nothing was posted. Tell the user, who can reopen it from its own page.",
++    );
++    await expect(answerAeCard("card_1", "x")).rejects.toMatchObject({
++      status: 409,
++      message: "Wall deploy is archived, so it takes no new messages from you; nothing was posted.",
++      answered: false,
++    });
++  });
++});
++
++describe("answerAeCardOnce", () => {
++  it("sends one post per card while the first is out, and allows a new one once it settles", async () => {
++    let finish!: (response: Response) => void;
++    fetchMock.mockReturnValueOnce(
++      new Promise<Response>((resolve) => {
++        finish = resolve;
++      }),
++    );
++    const first = answerAeCardOnce("card_g", "Ship all");
++    expect(first).not.toBeNull();
++    expect(answerAeCardOnce("card_g", "Ship all")).toBeNull();
++    expect(aeCardAnswerPending("card_g")).toBe(true);
++    // Another card is not held up by it.
++    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await answerAeCardOnce("card_other", "Yes");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    finish({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await first;
++    expect(aeCardAnswerPending("card_g")).toBe(false);
++
++    // After an error the card is free again too.
++    fetchMock.mockResolvedValueOnce({
++      ok: false,
++      status: 500,
++      json: async () => ({ error: { message: "boom" } }),
++    } as Response);
++    await expect(answerAeCardOnce("card_g", "Ship all")).rejects.toThrow("boom");
++    expect(aeCardAnswerPending("card_g")).toBe(false);
++    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) } as Response);
++    await answerAeCardOnce("card_g", "Ship all");
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
+ });
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index b0656f2b6507ee174d3c4c79ef2ccbed5f8e80d0..9a448676054504005d484db8bc6a20164e3385a7 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -1,10 +1,13 @@
+ // Everything that waits on the owner, one list (omnigent-ae, 2026-12-09): `GET /v1/ae/cards/waiting`
+ // answers question cards (`ask_later`), the progress steps on the owner, pull requests ready to
+ // merge and stopped chats. The sidebar marks a chat with an open question card from it, and a
+-// turn-end notification says the chat's card. A step, a merge or a stopped chat carries a
+-// prefixed id; only the rest are question cards.
++// turn-end notification says the chat's card, and a chat's own question cards are answered in
++// place through `POST /v1/ae/cards/{id}/answer`, which posts the answer into the asking chat. A
++// step, a merge or a stopped chat carries a prefixed id; only the rest are question cards.
+ 
+ import { type QueryClient, useQuery } from "@tanstack/react-query";
++import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
++import { acquireChatImage, type ChatImageResult } from "@/lib/aeChatImageCache";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export type AeWaitingKind = "decide" | "task" | "look" | "merge" | "stopped";
+@@ -41,7 +44,27 @@ export const AE_WAITING_QUERY_KEY = ["ae", "cards-waiting"] as const;
+ export const AE_WAITING_POLL_MS = 30_000;
+ /** A notification's body is cut here, like the approval toast's line. */
+ export const AE_WAITING_NOTIFY_CHARS = 120;
++/**
++ * Longest answer the server takes: `cards.ANSWER_MAX` in ae_omni_policies, checked by
++ * `answer_card` (the `CardAnswer.answer` field's own bound, 20000, is looser).
++ */
++export const AE_CARD_ANSWER_MAX = 2000;
++/** Largest picture drawn in a card, the chat's inline image bound. */
++const MAX_PICTURE_BYTES = 10 * 1024 * 1024;
+ 
++export const AE_WAITING_KIND_LABEL: Record<AeWaitingKind, string> = {
++  decide: "DECIDE",
++  task: "TASK",
++  look: "LOOK",
++  merge: "MERGE",
++  stopped: "STOPPED",
++};
++
++export function aeWaitingKindLabel(kind: string): string {
++  return AE_WAITING_KIND_LABEL[kind as AeWaitingKind] ?? kind.toUpperCase();
++}
++
++const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look"]);
+ const CARD_ORDER: Record<string, number> = { decide: 0, task: 1, look: 2 };
+ const PREFIXES = ["step:", "merge:", "stopped:"];
+ 
+@@ -65,6 +88,70 @@ export function aeWaitingOrder(items: readonly AeWaitingItem[]): AeWaitingItem[]
+   return [...cards, ...items.filter((item) => !aeWaitingIsCard(item))];
+ }
+ 
++const sameDay = (a: Date, b: Date) =>
++  a.getFullYear() === b.getFullYear() &&
++  a.getMonth() === b.getMonth() &&
++  a.getDate() === b.getDate();
++
++/** "8:51 AM" today, "Dec 7" before; empty when the time is unknown. */
++export function aeWaitingWhen(askedAt: number, nowMs = Date.now(), locale?: string): string {
++  if (!askedAt) return "";
++  const at = new Date(askedAt * 1000);
++  return sameDay(at, new Date(nowMs))
++    ? at.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" })
++    : at.toLocaleDateString(locale, { month: "short", day: "numeric" });
++}
++
++/** A picture's caption: its file name without the extension. */
++export function aeWaitingPictureName(path: string): string {
++  const base = path.split("/").pop() ?? path;
++  const name = base.replace(/\.[^.]+$/, "");
++  return name ? name.charAt(0).toUpperCase() + name.slice(1) : base;
++}
++
++/** The waiting item a timeline step names: its card, or the step itself. */
++export function aeWaitingForStep(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++  step: { id: string; cardId?: string | null },
++): AeWaitingItem | null {
++  if (!items || !sessionId) return null;
++  return (
++    items.find(
++      (item) =>
++        item.session_id === sessionId &&
++        ((step.cardId && item.id === step.cardId) || item.id === `step:${sessionId}:${step.id}`),
++    ) ?? null
++  );
++}
++
++/**
++ * One chat's open question cards (`decide`, `task`, `look`; never a step, a merge or a stopped
++ * chat), newest first: the newest is the card shown in full.
++ */
++export function aeChatQuestions(
++  items: readonly AeWaitingItem[] | undefined,
++  sessionId: string | null | undefined,
++): AeWaitingItem[] {
++  if (!items || !sessionId) return [];
++  return items
++    .filter(
++      (item) => item.session_id === sessionId && CARD_KINDS.has(item.kind) && aeWaitingIsCard(item),
++    )
++    .sort((a, b) => b.asked_at - a.asked_at);
++}
++
++/**
++ * A card's words as a bold question and a muted detail: the server stores one line, so the
++ * split is after the first "?" that more words follow; otherwise it is all question.
++ */
++export function aeQuestionParts(text: string): { question: string; detail: string } {
++  const at = text.indexOf("? ");
++  if (at < 0) return { question: text, detail: "" };
++  const detail = text.slice(at + 2).trim();
++  return detail ? { question: text.slice(0, at + 1), detail } : { question: text, detail: "" };
++}
++
+ async function readJson(res: Response): Promise<unknown> {
+   try {
+     return await res.json();
+@@ -86,8 +173,6 @@ export async function fetchAeWaiting(): Promise<AeWaitingList> {
+   };
+ }
+ 
+-const CARD_KINDS: ReadonlySet<string> = new Set(["decide", "task", "look"]);
+-
+ /** Open question cards by chat id: real cards of kind `decide`, `task` or `look`. */
+ export function aeOpenCardCounts(items: readonly AeWaitingItem[]): Map<string, number> {
+   const counts = new Map<string, number>();
+@@ -148,6 +233,11 @@ export function useAeOpenCards(sessionId: string): number {
+   );
+ }
+ 
++/** The whole list, following the sidebar's poller (this hook never reads the list itself). */
++export function useAeWaitingList() {
++  return useQuery(WAITING_CACHE);
++}
++
+ /**
+  * Rereads the waiting list when a chat that has an open card changes, so an answered or closed
+  * card's mark clears without waiting for the poll: at once, then at most once per `gapMs`. A
+@@ -188,6 +278,62 @@ export function aeWaitingRefresher(queryClient: QueryClient, gapMs = 5_000) {
+   };
+ }
+ 
++/** Why an answer did not post: 409 is "already answered", 404 "gone". */
++export class AeCardAnswerError extends Error {
++  readonly status: number;
++  /** True only when the card itself was already answered or closed. */
++  readonly answered: boolean;
++
++  constructor(status: number, message: string, answered = false) {
++    super(message);
++    this.status = status;
++    this.answered = answered;
++  }
++}
++
++// `answer_card` answers 409 for a settled card with these words, and for an archived or parked
++// chat with its own sentence (nothing posted), whose agent-facing tail is dropped here.
++const SETTLED_409 = "already answered or closed";
++const AGENT_TAIL = / Tell the user\b.*$/s;
++
++export async function answerAeCard(cardId: string, answer: string): Promise<void> {
++  const res = await authenticatedFetch(`/v1/ae/cards/${encodeURIComponent(cardId)}/answer`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ answer }),
++  });
++  if (res.ok) return;
++  const body = (await readJson(res)) as { error?: { message?: string }; detail?: unknown } | null;
++  const said = body?.error?.message ?? (typeof body?.detail === "string" ? body.detail : null);
++  if (res.status === 409 && (!said || said.includes(SETTLED_409))) {
++    throw new AeCardAnswerError(409, "Already answered", true);
++  }
++  throw new AeCardAnswerError(
++    res.status,
++    res.status === 404
++      ? "This question is gone"
++      : (said?.replace(AGENT_TAIL, "") ?? `Could not post the answer (${res.status}); try again.`),
++  );
++}
++
++// Answers in flight, by card id: one post per card however often its card view remounts.
++const answering = new Set<string>();
++
++/** True while an answer to this card is out. */
++export function aeCardAnswerPending(cardId: string): boolean {
++  return answering.has(cardId);
++}
++
++/**
++ * Post an answer unless one to the same card is already out; null when skipped. The guard is
++ * module wide, so closing and reopening the pane or switching cards cannot post twice.
++ */
++export function answerAeCardOnce(cardId: string, answer: string): Promise<void> | null {
++  if (answering.has(cardId)) return null;
++  answering.add(cardId);
++  return answerAeCard(cardId, answer).finally(() => answering.delete(cardId));
++}
++
+ /**
+  * The open question card of a chat whose turn just ended, for its notification: the first in
+  * card order, asked at or after `sinceMs` (when the chat last started running), so an
+@@ -221,3 +367,28 @@ export function aeNotifyText(text: string, max = AE_WAITING_NOTIFY_CHARS): strin
+   const clean = text.trim().replace(/\s+/g, " ");
+   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+ }
++
++function rasterType(path: string): string | null {
++  const ext = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
++  return ext ? `image/${ext === "jpg" ? "jpeg" : ext}` : null;
++}
++
++/**
++ * A card's picture through the bounded file read the chat's inline images use (never a
++ * download URL), shared with them through the image cache.
++ */
++export function aeAcquireWaitingPicture(picture: AeWaitingPicture): {
++  promise: Promise<ChatImageResult>;
++  release: () => void;
++} {
++  return acquireChatImage(picture.session_id, picture.path, async () => {
++    const data = await fetchFileContent(picture.session_id, picture.path);
++    if (data.truncated || data.bytes > MAX_PICTURE_BYTES) return { kind: "too-large" };
++    const type = rasterType(picture.path);
++    if (!type) return { kind: "failed" };
++    return {
++      kind: "ready",
++      src: URL.createObjectURL(fileContentToBlob({ ...data, content_type: type })),
++    };
++  });
++}

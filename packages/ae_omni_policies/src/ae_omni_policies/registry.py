@@ -21,8 +21,11 @@ POLICY_REGISTRY: list[dict[str, object]] = [
             "past the limit the prompt is held for approval (mode warn) or dropped (mode block) "
             "with the working sessions named. A message starting with 'ride unparked' runs "
             "one more anyway and marks the session ae.overflow=1. Sessions waiting on an answer "
-            "do not count. A family (a session and the sessions it started through "
-            "create_session) holds one slot between them."
+            "do not count, nor does a chat quiet for an hour (AE_SLOT_QUIET_MINUTES; 0 turns "
+            "that off). In warn mode a session already blocked, in review or parked is never "
+            "held again (AE_LIMIT_OPEN_CHATS=0 restores the count), and an answer to a question "
+            "card the session asked in the last 48 hours always passes. A family (a session and "
+            "the sessions it started through create_session) holds one slot between them."
         ),
         "params_schema": {
             "type": "object",
@@ -91,6 +94,16 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         ),
     },
     {
+        "handler": "ae_omni_policies.card_note.open_card_note",
+        "kind": "callable",
+        "name": "AE Open Card Note",
+        "description": (
+            "While a chat has open question cards, a message you type that carries no card marker "
+            "also tells the chat which cards are open, so it closes the one you answered. Always "
+            "allows; it closes nothing itself."
+        ),
+    },
+    {
         "handler": "ae_omni_policies.deploy_wrapup.wrapup_note",
         "kind": "callable",
         "name": "AE Deploy Wrap-up Call",
@@ -100,6 +113,52 @@ POLICY_REGISTRY: list[dict[str, object]] = [
             "HH:MM, finish the step, save notes and end the turn. Always allows; other "
             "harnesses are untouched."
         ),
+    },
+    {
+        "handler": "ae_omni_policies.spawn_watch.spawn_watch",
+        "kind": "factory",
+        "name": "AE Spawn Watch",
+        "description": (
+            "Warn only, never blocks. A native lead gets a note on the result of a helper start "
+            "when it started more than `per_hour` helpers in a rolling hour (once per hour), or "
+            "started a helper on Opus where its preset runs that role on a smaller model (once "
+            "per role per hour). Two more notes keep fix rounds on the helper that has the "
+            "context: a fresh fix start for a PR whose builder or reviewer this lead already "
+            "used in the last 6 hours, and a builder fix round past `fix_rounds` on one PR "
+            "(each once per PR per 24 hours; 0 turns both off). A note for a foreground helper "
+            "arrives with its result. Every start is logged without its text."
+        ),
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "per_hour": {
+                    "type": "integer",
+                    "description": (
+                        "Helper starts per lead in a rolling hour before the note. 15 by "
+                        "default; 0 turns this note off."
+                    ),
+                    "default": 15,
+                    "minimum": 0,
+                },
+                "opus_check": {
+                    "type": "boolean",
+                    "description": (
+                        "On (default): note an Opus helper where the lead's preset runs that "
+                        "role on a smaller model. Off: no model note."
+                    ),
+                    "default": True,
+                },
+                "fix_rounds": {
+                    "type": "integer",
+                    "description": (
+                        "Fix rounds per PR before the round cap note, and the switch for the "
+                        "fix round note. 2 by default; 0 turns both notes off."
+                    ),
+                    "default": 2,
+                    "minimum": 0,
+                },
+            },
+        },
     },
     {
         # Retired 2026-11-19. Hidden from the page, but registered so a stored row that still
@@ -146,17 +205,16 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "kind": "factory",
         "name": "AE Rabbit Hole",
         "description": (
-            "One ASK per session once it has run past `hours` since ae.started or `turns` "
-            "prompts, naming the elapsed time, the turn count and the title. Accept "
-            "acknowledges for the session; decline drops that prompt. The master chat is never "
-            "asked. hours: 0 disables it."
+            "One card per chat, at the end of a turn, once its own turns have run `hours` or it "
+            "has taken `turns` messages: keep going, park it, or hand off what is left. Never "
+            "holds a message. Helpers and the master chat are never asked. hours: 0 disables it."
         ),
         "params_schema": {
             "type": "object",
             "properties": {
                 "hours": {
                     "type": "number",
-                    "description": "Hours since the slot was claimed before the ask; 0 disables.",
+                    "description": "Hours the chat's own turns ran before the card; 0 disables.",
                     "default": 4,
                     "minimum": 0,
                 },
@@ -168,6 +226,18 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 },
             },
         },
+    },
+    {
+        "handler": "ae_omni_policies.popup_reading.popup_needs_reading",
+        "kind": "factory",
+        "name": "AE Pop-up Needs Reading",
+        "description": (
+            "Denies a Claude pop-up question (AskUserQuestion) when none of its questions "
+            "carries anything to read above its 'Question:' line, and tells the model how to "
+            "write it. Checks only the pop-up's own text. Off until added on Settings > "
+            "Global Policies."
+        ),
+        "params_schema": {"type": "object", "properties": {}},
     },
     {
         "handler": "ae_omni_policies.observer.observe",

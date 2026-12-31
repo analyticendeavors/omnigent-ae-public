@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:10:09 -0800
+Subject: [PATCH] [ae-patch] Offer Open chat, never Allow or Deny, on a
+ helper's tool pop-up in the waiting list: the row cannot show the command it
+ would approve, so approval stays on the ApprovalCard with its preview (review
+ round 1, S1)
+
+---
+ web/src/components/AeDockChildPrompt.test.tsx |  7 +++
+ .../aeProgress/AeWaitingInbox.test.tsx        | 25 +++++++++
+ .../components/aeProgress/AeWaitingInbox.tsx  | 55 ++++---------------
+ web/src/lib/aePromptItem.test.ts              | 36 +-----------
+ web/src/lib/aePromptItem.ts                   | 31 -----------
+ 5 files changed, 44 insertions(+), 110 deletions(-)
+ delete mode 100644 web/src/lib/aePromptItem.ts
+
+diff --git a/web/src/components/AeDockChildPrompt.test.tsx b/web/src/components/AeDockChildPrompt.test.tsx
+index fe2ee44539671cf24ef5b07678f36fac51ff2dbc..e9c1f6f02e28f1802526979b5b0880581b89bcf6 100644
+--- a/web/src/components/AeDockChildPrompt.test.tsx
++++ b/web/src/components/AeDockChildPrompt.test.tsx
+@@ -52,6 +52,13 @@ afterEach(() => {
+ });
+ 
+ describe("AeDockChildPrompt — a child's cut permission preview", () => {
++  // Review round 1, S1: the dock's Approve is drawn only beside the command it approves.
++  it("shows the command beside Approve once", () => {
++    renderDock(block({ contentTruncated: true }));
++    const approve = screen.getByRole("button", { name: "Approve once" });
++    expect(approve.closest('[data-testid="approval-card"]')).toHaveTextContent(/pnpm install/);
++  });
++
+   it("offers Approve once and Reject only when the server flagged a whole preview as cut", () => {
+     renderDock(block({ contentTruncated: true }));
+     expect(screen.getByRole("button", { name: "Approve once" })).toBeDefined();
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 2f4c4b5f022fa4abd5ac480e63fafa15e8fd4b5a..50f4f16c46d566951f7c641b8f493432fab0eb23 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -596,3 +596,28 @@ describe("W5: a stopped chat's row (vote 4A)", () => {
+     expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({ session_id: "conv_s" });
+   });
+ });
++
++// Review round 1, S1: the row draws only "Helper wants to call Bash", never the command, so an
++// Allow there approved a tool call unseen. Allow lives only where the ApprovalCard shows it.
++describe("S1: a helper's tool pop-up on the list", () => {
++  const BASH = item({
++    id: "prompt:el_1",
++    kind: "prompt",
++    text: "Helper wants to call **Bash**",
++    choices: [],
++    session_id: "child_1",
++    session_title: "Picture helper",
++    elicitation_id: "el_1",
++    is_question: false,
++  });
++
++  it("offers Open chat, and no Allow or Deny, since the row cannot show the command", () => {
++    renderInbox([BASH], "lead_1");
++    const line = screen.getByTestId("ae-progress-move");
++    expect(within(line).queryByTestId("ae-row-allow")).toBeNull();
++    expect(within(line).queryByTestId("ae-row-deny")).toBeNull();
++    expect(within(line).queryByRole("button", { name: /allow|approve/i })).toBeNull();
++    fireEvent.click(within(line).getByTestId("ae-row-open-chat"));
++    expect(navigateMock).toHaveBeenCalledWith("/c/child_1");
++  });
++});
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 19c75e06d8929886c17c0664ad73c44114f0bd45..90ced9b9772e798b3c6666fd52fdc666953ad567 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -18,7 +18,6 @@ import {
+ } from "react";
+ import { useQueryClient } from "@tanstack/react-query";
+ import { showToast } from "@/components/ui/toast";
+-import { aeCanAllow, aeResolvePrompt } from "@/lib/aePromptItem";
+ import { aeDismissStopped } from "@/lib/aeStoppedDismiss";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+@@ -755,52 +754,20 @@ function StoppedActions({ item, here }: { item: AeWaitingItem; here: string | nu
+   );
+ }
+ 
+-/** A pop-up's Allow and Deny, answered in the chat that owns it; Open chat for the rest. */
++/** A pop-up is answered where its ApprovalCard shows what it would run: its chat, or the dock's
++ * helper card. The row shows only "wants to call Bash", so it offers Open chat, never Allow. */
+ function PromptActions({ item, here }: { item: AeWaitingItem; here: string | null }) {
+   const navigate = useNavigate();
+-  const queryClient = useQueryClient();
+-  const [busy, setBusy] = useState(false);
+-  const press = (allow: boolean) => {
+-    setBusy(true);
+-    aeResolvePrompt(queryClient, item, allow)
+-      .catch(() => showToast("Could not answer the pop-up; open the chat and answer it there."))
+-      .finally(() => setBusy(false));
+-  };
++  if (!item.session_id || item.session_id === here) return null;
+   return (
+-    <span className="contents">
+-      {aeCanAllow(item) && (
+-        <>
+-          <button
+-            type="button"
+-            className={MAIN_BTN}
+-            disabled={busy}
+-            onClick={() => press(true)}
+-            data-testid="ae-row-allow"
+-          >
+-            Allow
+-          </button>
+-          <button
+-            type="button"
+-            className={OTHER_BTN}
+-            disabled={busy}
+-            onClick={() => press(false)}
+-            data-testid="ae-row-deny"
+-          >
+-            Deny
+-          </button>
+-        </>
+-      )}
+-      {item.session_id && item.session_id !== here && (
+-        <button
+-          type="button"
+-          className={OTHER_BTN}
+-          onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
+-          data-testid="ae-row-open-chat"
+-        >
+-          Open chat ›
+-        </button>
+-      )}
+-    </span>
++    <button
++      type="button"
++      className={OTHER_BTN}
++      onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
++      data-testid="ae-row-open-chat"
++    >
++      Open chat ›
++    </button>
+   );
+ }
+ 
+diff --git a/web/src/lib/aePromptItem.test.ts b/web/src/lib/aePromptItem.test.ts
+index 92555cd495d97afd73e4a89a54977d2dde44867a..26a2b16c52dd13627b0ed041c8d590fc625f3106 100644
+--- a/web/src/lib/aePromptItem.test.ts
++++ b/web/src/lib/aePromptItem.test.ts
+@@ -1,24 +1,8 @@
+ // W2: a pop-up and a stuck chat on the list are answered in their chat, never as a card.
+-import { QueryClient } from "@tanstack/react-query";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { describe, expect, it } from "vitest";
+ 
+-vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+-
+-import { authenticatedFetch } from "@/lib/identity";
+-import { aeCanAllow, aeResolvePrompt } from "@/lib/aePromptItem";
+ import { aeWaitingIsCard, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
+ 
+-const fetched = vi.mocked(authenticatedFetch);
+-afterEach(() => fetched.mockReset());
+-
+-const popup = {
+-  id: "prompt:el_1",
+-  kind: "prompt",
+-  session_id: "child_1",
+-  elicitation_id: "el_1",
+-  is_question: false,
+-};
+-
+ describe("W2: pop-ups and stuck chats from the list", () => {
+   it("never treats a pop-up or a stuck chat as a question card", () => {
+     expect(aeWaitingIsCard({ id: "prompt:el_1" })).toBe(false);
+@@ -26,24 +10,6 @@ describe("W2: pop-ups and stuck chats from the list", () => {
+     expect(aeWaitingKindLabel("prompt")).toBe("POP-UP");
+     expect(aeWaitingKindLabel("stuck")).toBe("STUCK");
+   });
+-
+-  it("allows a helper's tool pop-up through the helper's own resolve route", async () => {
+-    fetched.mockResolvedValue(Response.json({ queued: false }));
+-    const qc = new QueryClient();
+-    await aeResolvePrompt(qc, popup, true);
+-    expect(String(fetched.mock.calls[0][0])).toBe(
+-      "/v1/sessions/child_1/elicitations/el_1/resolve",
+-    );
+-    expect(JSON.parse(String((fetched.mock.calls[0][1] as RequestInit).body))).toEqual({
+-      action: "accept",
+-    });
+-  });
+-
+-  it("offers no Allow for a question pop-up or a stuck chat", () => {
+-    expect(aeCanAllow(popup)).toBe(true);
+-    expect(aeCanAllow({ ...popup, is_question: true })).toBe(false);
+-    expect(aeCanAllow({ id: "stuck:c1", kind: "stuck", session_id: "c1" })).toBe(false);
+-  });
+ });
+ 
+ describe("W2: the dock's list", () => {
+diff --git a/web/src/lib/aePromptItem.ts b/web/src/lib/aePromptItem.ts
+deleted file mode 100644
+index f96d776d535db8e96488d5053fb87534ff99d32d..0000000000000000000000000000000000000000
+--- a/web/src/lib/aePromptItem.ts
++++ /dev/null
+@@ -1,31 +0,0 @@
+-// A pop-up or a stuck chat on the waiting list (round 4 W2): the dock answers a pop-up through
+-// the chat's own resolve route, so a helper's pop-up is answered in the helper, not its lead.
+-
+-import type { QueryClient } from "@tanstack/react-query";
+-import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+-import { approve } from "@/lib/sessionsApi";
+-
+-/** The list item's fields a pop-up's buttons need. */
+-export interface AePromptItem {
+-  id: string;
+-  kind: string;
+-  session_id: string | null;
+-  elicitation_id?: string;
+-  is_question?: boolean;
+-}
+-
+-/** Whether Allow and Deny can answer it here: a tool approval, not a question that needs words. */
+-export function aeCanAllow(item: AePromptItem): boolean {
+-  return item.kind === "prompt" && Boolean(item.session_id && item.elicitation_id) && !item.is_question;
+-}
+-
+-/** Allow or Deny a pop-up in the chat that owns it, then read the list again. */
+-export async function aeResolvePrompt(
+-  queryClient: QueryClient,
+-  item: AePromptItem,
+-  allow: boolean,
+-): Promise<void> {
+-  if (!aeCanAllow(item)) throw new Error("This pop-up is answered in its chat.");
+-  await approve(item.session_id!, item.elicitation_id!, { action: allow ? "accept" : "decline" });
+-  await queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+-}

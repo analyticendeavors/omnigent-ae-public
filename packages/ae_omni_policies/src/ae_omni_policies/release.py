@@ -104,6 +104,15 @@ def is_mid_turn(row: Any, *, now: float | None = None) -> bool:
     return row.live_status in _MID_TURN and (row.runner_last_seen or 0) >= fresh
 
 
+def is_waiting_on_approval(row: Any, *, now: float | None = None) -> bool:
+    """Whether *row* holds a deploy that restarts only the server (added 2026-12-04): a turn
+    waiting on an approval and a runner seen lately, the rule ``wait_for_quiet`` in
+    ``deploy/auto-update.sh`` applies to a pass that leaves the host up. A running turn
+    survives a server-only restart; whether a pending approval card does is not known, so it
+    still holds the deploy."""
+    return row.live_status == "waiting" and is_mid_turn(row, now=now)
+
+
 def _mid_turn() -> int:
     return sum(1 for row in sessions.list_top_level() if is_mid_turn(row))
 
@@ -130,4 +139,11 @@ async def status(transport: Any = None) -> dict[str, Any]:
     }
 
 
-__all__ = ["is_mid_turn", "newest", "reset_cache", "status", "version_of"]
+__all__ = [
+    "is_mid_turn",
+    "is_waiting_on_approval",
+    "newest",
+    "reset_cache",
+    "status",
+    "version_of",
+]

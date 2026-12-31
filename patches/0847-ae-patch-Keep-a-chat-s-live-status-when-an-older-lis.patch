@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:25:08 -0800
+Subject: [PATCH] [ae-patch] Keep a chat's live status when an older list read
+ lands
+
+A chat list read that began before a live update put the old status icon back, and the server never sends the same update twice, so it stayed until a reload.
+---
+ web/src/hooks/SessionUpdatesProvider.tsx |   9 ++
+ web/src/lib/aeRowsSeen.test.ts           | 117 +++++++++++++++++++++++
+ web/src/lib/aeRowsSeen.ts                | 109 +++++++++++++++++++++
+ 3 files changed, 235 insertions(+)
+ create mode 100644 web/src/lib/aeRowsSeen.test.ts
+ create mode 100644 web/src/lib/aeRowsSeen.ts
+
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index bdb93e99055f50914b7463ee5c846f567f5050ed..7f74739f8a4b282ba25a56ccf5d5934b79f454f7 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -41,6 +41,7 @@ import {
+ import { isModalHostResolved, resolveModalHost } from "@/lib/sessionHost";
+ import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+ import { isTempConvId } from "@/lib/tempConversationId";
++import { aeRowsSeen } from "@/lib/aeRowsSeen";
+ import { aeDropRunning } from "@/lib/aeStoppedDismiss";
+ import { aeWaitingRefresher } from "@/lib/aeWaitingCards";
+ 
+@@ -364,6 +365,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+     const unsubscribeMutations = queryClient.getMutationCache().subscribe(refreshProjects);
+ 
+     const aeCards = aeWaitingRefresher(queryClient);
++    const aeRows = aeRowsSeen(queryClient, {
++      activeId: () => activeIdRef.current,
++      deleting: isSessionDeleting,
++      archiving: isSessionArchiving,
++    });
+     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame: SessionUpdatesFrame) => {
+       switch (frame.type) {
+         case "heartbeat":
+@@ -382,6 +388,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+           return;
+         case "removed":
+           for (const id of frame.ids) commentsFingerprintsRef.current.delete(id);
++          aeRows.forget(frame.ids);
+           queryClient.setQueryData<PinnedConversationsResult>(
+             PINNED_CONVERSATIONS_KEY,
+             (previous) =>
+@@ -399,6 +406,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+         case "snapshot":
+         case "changed": {
+           syncCommentsFingerprints(frame.items);
++          aeRows.note(frame.items);
+           // A chat that runs again leaves the list's stopped rows at once.
+           aeDropRunning(queryClient, frame.items);
+           // A running chat's cards show too, so any changed chat with a card rereads the list.
+@@ -462,6 +470,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+     pushWatched();
+     const cache = queryClient.getQueryCache();
+     const unsubscribeCache = cache.subscribe((event) => {
++      aeRows.onCacheEvent(event);
+       const key = event.query.queryKey;
+       // Recompute the watch-set when either the global list or a project
+       // folder's list changes (fetch, pagination, splice) so newly loaded
+diff --git a/web/src/lib/aeRowsSeen.test.ts b/web/src/lib/aeRowsSeen.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..471229563dba13464f7da4b57cebc599afb7b644
+--- /dev/null
++++ b/web/src/lib/aeRowsSeen.test.ts
+@@ -0,0 +1,117 @@
++// A chat list read from before a live update must not put a chat's old status back.
++import { QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it } from "vitest";
++import type { Conversation } from "@/hooks/useConversations";
++import { aeRowsSeen } from "@/lib/aeRowsSeen";
++import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
++
++const row = (status: string, over: Partial<Conversation> = {}) =>
++  ({
++    id: "c1",
++    object: "conversation",
++    title: "One",
++    created_at: 0,
++    updated_at: 0,
++    labels: { "ae.status": status },
++    ...over,
++  }) as Conversation;
++const pages = (one: Conversation): ConversationsInfiniteData =>
++  ({
++    pages: [{ data: [one], first_id: "c1", last_id: "c1", has_more: false }],
++    pageParams: [undefined],
++  }) as unknown as ConversationsInfiniteData;
++
++let qc: QueryClient;
++let clock: number;
++let rows: ReturnType<typeof aeRowsSeen>;
++const deleting = new Set<string>();
++const archiving = new Set<string>();
++
++beforeEach(() => {
++  clock = 1_000;
++  deleting.clear();
++  archiving.clear();
++  qc = new QueryClient();
++  rows = aeRowsSeen(qc, {
++    activeId: () => undefined,
++    deleting: (id) => deleting.has(id),
++    archiving: (id) => archiving.has(id),
++    now: () => clock,
++  });
++  qc.getQueryCache().subscribe((event) => rows.onCacheEvent(event));
++});
++
++/** Read *key* and let *during* happen while the read is on its way. */
++async function read(key: readonly unknown[], answer: unknown, during: () => void) {
++  await qc.fetchQuery({
++    queryKey: key,
++    queryFn: async () => {
++      clock += 10;
++      during();
++      clock += 10;
++      return answer;
++    },
++  });
++}
++const shown = (key: readonly unknown[]) =>
++  qc.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data.map((r) => r.labels["ae.status"]);
++
++describe("a chat list read overtaken by a live update", () => {
++  it.each([[["conversations", "", false]], [["project-sessions", "Site"]]])(
++    "keeps the live row in %j",
++    async (key) => {
++      await read(key, pages(row("blocked")), () => rows.note([row("working")]));
++      expect(shown(key)).toEqual(["working"]);
++    },
++  );
++
++  it("keeps the live row in the pinned list, and its pin", async () => {
++    const key = ["pinned-conversations"];
++    const pinned = row("blocked", {
++      pending_elicitations_count: 1,
++      labels: { "ae.status": "blocked", "omnigent.pinned": "7" },
++    });
++    await read(key, { conversations: [pinned], filterHonored: true }, () =>
++      rows.note([row("working", { pending_elicitations_count: 0 })]),
++    );
++    const [got] = qc.getQueryData<{ conversations: Conversation[] }>(key)!.conversations;
++    expect(got.labels).toEqual({ "ae.status": "working", "omnigent.pinned": "7" });
++    expect(got.pending_elicitations_count).toBe(0);
++  });
++
++  it("believes a read that began after the update", async () => {
++    const key = ["conversations", "", false];
++    rows.note([row("working")]);
++    clock += 10;
++    await read(key, pages(row("blocked")), () => {});
++    expect(shown(key)).toEqual(["blocked"]);
++  });
++
++  it("brings back no chat that is being deleted, archived or is gone", async () => {
++    const key = ["conversations", "", false];
++    archiving.add("c1");
++    await read(key, pages(row("blocked")), () => rows.note([row("working", { archived: false })]));
++    expect(shown(key)).toEqual([]);
++    archiving.clear();
++    deleting.add("c1");
++    await read(key, pages(row("blocked")), () => rows.note([row("working")]));
++    expect(shown(key)).toEqual(["blocked"]); // left to the list's own delete filter
++    deleting.clear();
++    await read(key, pages(row("blocked")), () => {
++      rows.note([row("working")]);
++      rows.forget(["c1"]);
++    });
++    expect(shown(key)).toEqual(["blocked"]);
++  });
++
++  it("asks for no read of its own", async () => {
++    const key = ["conversations", "", false];
++    let reads = 0;
++    await read(key, pages(row("blocked")), () => {
++      reads += 1;
++      rows.note([row("working", { updated_at: 99 })]);
++    });
++    expect(reads).toBe(1);
++    expect(qc.getQueryState(key)!.isInvalidated).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aeRowsSeen.ts b/web/src/lib/aeRowsSeen.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..53051d6e85d9a550ae10f6a818cf27d7256802e6
+--- /dev/null
++++ b/web/src/lib/aeRowsSeen.ts
+@@ -0,0 +1,109 @@
++// The live stream's word on a chat row beats a list read that began before it (omnigent-ae,
++// 2026-12-23). A read of the chat list takes seconds on a busy box. A live update could unblock a
++// chat while the read ran, then the read landed and put the old status back. The server had sent
++// that update already, so the row's icon stayed wrong until the window was reloaded.
++
++import type { QueryCacheNotifyEvent, QueryClient } from "@tanstack/react-query";
++import type { Conversation } from "@/hooks/useConversations";
++import {
++  type ConversationsInfiniteData,
++  type SessionListWireItem,
++  filtersFromConversationQueryKey,
++  mergeItemsIntoPages,
++  nullsToUndefined,
++  PINNED_LABEL_KEY,
++  PROJECT_FOLDER_FILTERS,
++} from "@/lib/sessionListCache";
++
++/** Longer than any list read takes: an older row can no longer correct one. */
++const KEEP_MS = 120_000;
++
++interface Hooks {
++  activeId: () => string | undefined;
++  /** A chat being deleted here: its row stays out. */
++  deleting: (id: string) => boolean;
++  /** A chat being archived here: a live row from before that must not bring it back. */
++  archiving: (id: string) => boolean;
++  now?: () => number;
++}
++
++/**
++ * Remembers what live frames said, and applies it again to a chat list whose read began earlier.
++ * It never asks for a refetch: on a busy box every read would then start the next one.
++ */
++export function aeRowsSeen(
++  queryClient: QueryClient,
++  { activeId, deleting, archiving, now = Date.now }: Hooks,
++) {
++  const seen = new Map<string, { item: SessionListWireItem; at: number }>();
++  const started = new Map<string, number>();
++
++  const since = (startedMs: number) => {
++    const rows = new Map<string, SessionListWireItem>();
++    for (const [id, { item, at }] of seen) {
++      if (at < startedMs || deleting(id)) continue;
++      rows.set(id, archiving(id) ? { ...item, archived: true } : item);
++    }
++    return rows;
++  };
++
++  const landed = (key: readonly unknown[], startedMs: number) => {
++    const rows = since(startedMs);
++    if (rows.size === 0) return;
++    if (key[0] === "pinned-conversations") {
++      queryClient.setQueryData<{ conversations: Conversation[] }>(key, (old) => {
++        if (!old?.conversations.some((row) => rows.has(row.id))) return old;
++        const conversations = old.conversations
++          .map((row) => {
++            const item = rows.get(row.id);
++            if (!item) return row;
++            // The pinned list itself is the word on what is pinned, and where.
++            const labels = {
++              ...(item.labels ?? row.labels),
++              [PINNED_LABEL_KEY]: row.labels[PINNED_LABEL_KEY],
++            };
++            return { ...row, ...item, labels };
++          })
++          .filter((row) => !row.archived);
++        return { ...old, conversations };
++      });
++      return;
++    }
++    const filters =
++      key[0] === "conversations" ? filtersFromConversationQueryKey(key) : PROJECT_FOLDER_FILTERS;
++    const data = queryClient.getQueryData<ConversationsInfiniteData>(key);
++    const next = mergeItemsIntoPages(data, rows, filters, activeId()).data;
++    if (next !== data) queryClient.setQueryData(key, next);
++  };
++
++  return {
++    /** A live frame's rows. */
++    note(items: readonly SessionListWireItem[]): void {
++      const at = now();
++      for (const [id, one] of seen) if (at - one.at > KEEP_MS) seen.delete(id);
++      for (const item of items) seen.set(item.id, { item: nullsToUndefined(item), at });
++    },
++    /** Chats the live stream says are gone. */
++    forget(ids: readonly string[]): void {
++      for (const id of ids) seen.delete(id);
++    },
++    /** Every query cache event: keeps when each list read began, and corrects it as it lands. */
++    onCacheEvent(event: QueryCacheNotifyEvent): void {
++      const { query } = event;
++      const key = query.queryKey;
++      const list =
++        (key[0] === "conversations" && key[4] !== "archived") ||
++        key[0] === "project-sessions" ||
++        key[0] === "pinned-conversations";
++      if (!list) return;
++      if (event.type === "removed") started.delete(query.queryHash);
++      if (event.type !== "updated") return;
++      if (event.action.type === "fetch") started.set(query.queryHash, now());
++      // `manual` is a cache write of this page, not a read.
++      if (event.action.type !== "success" || event.action.manual) return;
++      // A read from before this began to listen is older than every row seen.
++      landed(key, started.get(query.queryHash) ?? 0);
++      started.delete(query.queryHash);
++    },
++  };
++}

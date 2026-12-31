@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:10:11 -0800
+Subject: [PATCH] [ae-patch] Keep the answer to an access press when the list
+ fails
+
+---
+ web/src/components/aeAccess/AeAccess.css      |  1 +
+ .../components/aeAccess/AeAccessCard.test.tsx | 80 ++++++++++++++++++-
+ web/src/components/aeAccess/AeAccessCard.tsx  |  8 +-
+ web/src/lib/aeAccessRequest.ts                | 26 +++++-
+ 4 files changed, 106 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/components/aeAccess/AeAccess.css b/web/src/components/aeAccess/AeAccess.css
+index ad2aed5ca9a4e44ccbb03d6ca7fdb8d3fe68208f..9e8cb56c758867035230d989fcc83f609c0b2767 100644
+--- a/web/src/components/aeAccess/AeAccess.css
++++ b/web/src/components/aeAccess/AeAccess.css
+@@ -127,6 +127,7 @@
+   font-weight: 600;
+   line-height: 1.4;
+   overflow-wrap: anywhere;
++  text-wrap: balance;
+ }
+ .ae-access-name {
+   font:
+diff --git a/web/src/components/aeAccess/AeAccessCard.test.tsx b/web/src/components/aeAccess/AeAccessCard.test.tsx
+index 9de99985488bc47d21a0b0af8f83ac15a72637ec..f55a45ca9898e32b8f63f7ac621b1a5203f74f80 100644
+--- a/web/src/components/aeAccess/AeAccessCard.test.tsx
++++ b/web/src/components/aeAccess/AeAccessCard.test.tsx
+@@ -18,7 +18,7 @@ import {
+ let rows: Record<string, unknown>[];
+ let presses: { url: string; init: RequestInit }[];
+ let onPress: () => Response | Promise<Response>;
+-let onList: (() => Response) | null;
++let onList: (() => Response | Promise<Response>) | null;
+ 
+ beforeEach(() => {
+   vi.useFakeTimers({ shouldAdvanceTime: true, now: NOW * 1000 });
+@@ -29,7 +29,7 @@ beforeEach(() => {
+   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+     const url = String(input);
+     if (url.endsWith("/access-requests")) {
+-      return onList?.() ?? Response.json({ on: true, requests: rows });
++      return (await onList?.()) ?? Response.json({ on: true, requests: rows });
+     }
+     if (url.includes("/access-requests/")) {
+       presses.push({ url, init: init! });
+@@ -175,6 +175,61 @@ describe("a press", () => {
+     expect(screen.getByRole("alert")).toHaveTextContent("not sure your answer arrived");
+   });
+ 
++  const windowed = (state: string, over = {}) =>
++    aeAccessSample("restart", { state, window: aeAccessSampleWindow(), ...over });
++  const over = { ended_at: NOW };
++  it.each([
++    ["Store it once", aeAccessSample(), { state: "running" }, "Working on it"],
++    ["Store it once", aeAccessSample(), { state: "done", ...over }, "Key stored and reloaded"],
++    ["No", aeAccessSample(), { state: "declined", ...over }, "You said no."],
++    ["Allow restarts", aeAccessSample("restart"), windowed("active"), "Restart access is open"],
++    ["End now", windowed("active"), { state: "ended", ...over }, "Restart access ended."],
++  ])("%s keeps its good answer when the list then fails", async (name, before, after, text) => {
++    onPress = () => {
++      onList = () => new Response("bad gateway", { status: 502 });
++      return Response.json({ ...before, ...after });
++    };
++    const { container } = await open(before);
++    fireEvent.click(button(name));
++    await settle();
++    expect(container).toHaveTextContent(text);
++    expect(names()).toEqual(after.state === "active" ? ["End now"] : []);
++    expect(screen.queryByRole("alert")).toBeNull();
++    expect(presses).toHaveLength(1);
++  });
++
++  it("shows the good answer while the list is still being read", async () => {
++    onPress = () => {
++      onList = () => new Promise<Response>(() => {});
++      return Response.json(aeAccessSample("store_key", { state: "running" }));
++    };
++    await open();
++    // A read that is on its way during the press must not bring the old state back.
++    onList = () => new Promise<Response>(() => {});
++    await settle(5_100);
++    fireEvent.click(button("Store it once"));
++    await settle();
++    expect(card()).toHaveTextContent("Working on it");
++    expect(names()).toEqual([]);
++  });
++
++  it.each([
++    ["no JSON", () => new Response("<html>")],
++    ["a malformed row", () => Response.json({ state: "running" })],
++    ["another request's row", () => Response.json(aeAccessSample("store_key", { id: "other" }))],
++  ])("goes by the list when the answer is %s", async (_, answer) => {
++    onPress = () => {
++      rows = [aeAccessSample("store_key", { state: "running" })];
++      return answer();
++    };
++    await open();
++    fireEvent.click(button("Store it once"));
++    await settle();
++    expect(card()).toHaveTextContent("Working on it");
++    expect(card().dataset.aeAccess).toBe(ID);
++    expect(screen.queryByRole("alert")).toBeNull();
++  });
++
+   it("reads the row again on a 409 and lets the new state speak", async () => {
+     onPress = () => {
+       rows = [aeAccessSample("store_key", { state: "running" })];
+@@ -253,6 +308,27 @@ describe("an ended request", () => {
+     expect(names()).toEqual([]);
+   });
+ 
++  it.each([
++    ["declined", "You said no. Change one website setting: bookings a day"],
++    ["expired", "The request closed after a day without an answer. Bookings a day"],
++    ["failed", "It did not work, nothing was changed. Bookings a day"],
++    ["unknown", "Not sure it finished. Bookings a day. Check the app before asking again."],
++    ["partial", "Only part of it is done. Bookings a day."],
++  ])("names a setting once when %s", async (state, text) => {
++    await open(aeAccessSample("set_limit", { state, ended_at: NOW }));
++    const said = screen.getByTestId("ae-access-ended").textContent!.replace(/\s+/g, " ").trim();
++    expect(said).toBe(text);
++  });
++
++  it("names a declined setting that has no label", async () => {
++    await open(
++      aeAccessSample("set_limit", { state: "declined", ended_at: NOW, setting_label: "" }),
++    );
++    expect(screen.getByTestId("ae-access-ended")).toHaveTextContent(
++      /^You said no. Change one website setting: EXAMPLE_LIMIT$/,
++    );
++  });
++
+   it("leaves the chat after ten minutes", async () => {
+     await open(aeAccessSample("store_key", { state: "done", ended_at: NOW - 601 }));
+     expect(screen.queryByTestId("ae-access-ended")).toBeNull();
+diff --git a/web/src/components/aeAccess/AeAccessCard.tsx b/web/src/components/aeAccess/AeAccessCard.tsx
+index a860cbd4eb7855c862af06e992f7e0942c781129..d9231daf75376ae73cae66b1a1202f8944b167a7 100644
+--- a/web/src/components/aeAccess/AeAccessCard.tsx
++++ b/web/src/components/aeAccess/AeAccessCard.tsx
+@@ -214,12 +214,13 @@ export function AeAccessCard({
+     setBusy(true);
+     setFailure(null);
+     let failed: unknown = null;
++    let answered: AeAccessRequest | null = null;
+     try {
+-      await pressAeAccess(r.id, what);
++      answered = await pressAeAccess(r.id, what);
+     } catch (caught) {
+       failed = caught ?? true;
+     }
+-    const list = await reloadAeAccessRequests(queryClient, sessionId);
++    const list = await reloadAeAccessRequests(queryClient, sessionId, answered);
+     // A row that moved on tells its own story; the sentence is for one that still waits.
+     const moved = list !== null && list.find((row) => row.id === r.id)?.state !== r.state;
+     if (failed && !moved) {
+@@ -354,7 +355,8 @@ function endedWords(r: AeAccessRequest): [string, string] {
+         `${subject}. ${stepsText(r.steps)} Check the app before asking again.`,
+       ];
+     case "declined":
+-      return ["You said no.", `${titleOf(r)}: ${subject}`];
++      // The title of a setting with a label ends in that label already.
++      return ["You said no.", r.settingLabel ? titleOf(r) : `${titleOf(r)}: ${subject}`];
+     case "expired":
+       return ["The request closed after a day without an answer.", subject];
+     default: {
+diff --git a/web/src/lib/aeAccessRequest.ts b/web/src/lib/aeAccessRequest.ts
+index 3c5da8ed6a447995887438ee6a16bc453a3a2905..fcf129de5884d878f97b97a91825c783779b3593 100644
+--- a/web/src/lib/aeAccessRequest.ts
++++ b/web/src/lib/aeAccessRequest.ts
+@@ -203,15 +203,25 @@ export function useAeAccessRequests(sessionId: string): readonly AeAccessRequest
+   return data ?? NONE;
+ }
+ 
+-/** Read a chat's requests now; null when the read failed. */
++/**
++ * Read a chat's requests now; null when the read failed. `answered`, the row a press answered
++ * with, is shown at once and stays when the read fails.
++ */
+ export async function reloadAeAccessRequests(
+   queryClient: QueryClient,
+   sessionId: string,
++  answered: AeAccessRequest | null = null,
+ ): Promise<AeAccessRequest[] | null> {
+   void queryClient.invalidateQueries({ queryKey: AE_WAITING_QUERY_KEY });
+   const queryKey = aeAccessRequestsKey(sessionId);
+-  // A read that left before the press would bring the old state back.
++  // A read that left before the press would bring the old state back. Cancelling one also puts
++  // back what it started from, so the answered row goes in after.
+   await queryClient.cancelQueries({ queryKey });
++  if (answered) {
++    queryClient.setQueryData<AeAccessRequest[]>(queryKey, (list) =>
++      list?.map((row) => (row.id === answered.id ? answered : row)),
++    );
++  }
+   try {
+     return await queryClient.fetchQuery({
+       queryKey,
+@@ -228,8 +238,14 @@ export async function reloadAeAccessRequests(
+ 
+ export type AeAccessPress = "approve" | "decline" | "end";
+ 
+-/** Send one press. Throws an ApiError, or a TypeError when no answer came. */
+-export async function pressAeAccess(id: string, press: AeAccessPress): Promise<void> {
++/**
++ * Send one press. Answers the request's new row, or null when a good answer holds no valid row
++ * of this request. Throws an ApiError, or a TypeError when no answer came.
++ */
++export async function pressAeAccess(
++  id: string,
++  press: AeAccessPress,
++): Promise<AeAccessRequest | null> {
+   const res = await authenticatedFetch(
+     `/v1/ae/access-requests/${encodeURIComponent(id)}/${press}`,
+     {
+@@ -239,6 +255,8 @@ export async function pressAeAccess(id: string, press: AeAccessPress): Promise<v
+     },
+   );
+   if (!res.ok) throw await apiErrorFromResponse(res);
++  const row = aeAccessRequestOf(await res.json().catch(() => null));
++  return row?.id === id ? row : null;
+ }
+ 
+ // ── the way to the card ────────────────────────────────────────────────

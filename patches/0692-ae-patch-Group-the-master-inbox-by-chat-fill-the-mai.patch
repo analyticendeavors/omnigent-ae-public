@@ -1,0 +1,1619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:46:16 -0800
+Subject: [PATCH] [ae-patch] Group the master inbox by chat, fill the main
+ button, put Explain more beside the kind on a phone, show conflicts with Fix
+ conflicts, and add Undo for a replaced question
+
+The master chat's inbox lists one line per chat (what waits there, a red mark, a count) that
+opens its items below on a narrow pane and beside the list from 720 px. Every waiting-card
+button is either the filled main action or outlined at a 3:1 edge; the dock's merge confirm
+follows. A phone shows Explain more as a 28 px "?" beside the kind tag; a desktop keeps the
+words at the end of the choice row and Jump sits beside the reply box. Steps and tasks with no
+choices take one line that wraps from a 600 px card. A conflicting pull request is red on the
+dock row, the PR card, the merge mini card and its own CONFLICT item, with Fix conflicts that
+shows when it was last sent. The pinned answer row on a phone is opaque, so tiles scroll under
+it. A card that replaced an older one offers Undo while the server can restore it.
+---
+ web/src/components/AeActionDock.tsx           |  46 +-
+ web/src/components/AePrCards.tsx              |  36 +-
+ .../components/aeProgress/AeFixConflicts.tsx  |  68 +++
+ .../components/aeProgress/AeProgressSheet.tsx |   6 +-
+ .../aeProgress/AeProgressTrack.test.tsx       |  23 +-
+ .../aeProgress/AeQuestionCards.test.tsx       |  64 ++-
+ .../components/aeProgress/AeQuestionCards.tsx | 177 +++++--
+ .../aeProgress/AeWaitingInbox.test.tsx        |  40 +-
+ .../components/aeProgress/AeWaitingInbox.tsx  | 497 +++++++++++++++---
+ web/src/pages/ChatPage.tsx                    |   5 +
+ 10 files changed, 831 insertions(+), 131 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeFixConflicts.tsx
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index cfdd69652714edbd36f205fd169c12ffa062e639..8f7ec54285defa9c6c8ea9c60d889d161b36bb9b 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -12,6 +12,7 @@ import { QueryClientContext, useIsMutating, useQueryClient } from "@tanstack/rea
+ import {
+   type KeyboardEvent as ReactKeyboardEvent,
+   type MouseEvent,
++  type ReactElement,
+   type RefObject,
+   forwardRef,
+   useContext,
+@@ -95,16 +96,17 @@ import {
+   aeChatQuestions,
+   aeOnYouCount,
+   useAeCardHold,
+-  useAeWaitingList,
++  useAeWaitingShown,
+   aeWaitingIsOwn,
+ } from "@/lib/aeWaitingCards";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+-import { aeInboxItems } from "@/lib/aeWaitingInbox";
++import { aeConflictItemFor, aeInboxItems } from "@/lib/aeWaitingInbox";
++import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+ import { AeCompactButton } from "@/components/aeRail/AeCompactButton";
+ import { AE_ADMIN_CENTER_PATH } from "@/lib/aePrDeploy";
+ import type { AeReceiptTone } from "@/lib/aePrReceipt";
+-import { aeCiText } from "@/lib/aePrs";
++import { aeCiText, aePrConflicts } from "@/lib/aePrs";
+ import { aeSwitchSummary } from "@/lib/aeClaudeAccount";
+ import { aeSwitchOrAsk } from "@/lib/aeSwitchFamily";
+ import { aeJumpToQuestion } from "@/lib/aeJumpToCard";
+@@ -245,8 +247,10 @@ function ItemBody({
+       </span>
+     );
+   }
+-  const detail =
+-    item.kind === "deploy"
++  const conflicts = (item.kind === "draft" || item.kind === "waiting") && aePrConflicts(item.card);
++  const detail = conflicts
++    ? item.card.title
++    : item.kind === "deploy"
+       ? aeDeployText(item, now)
+       : item.kind === "waiting"
+         ? expanded
+@@ -272,6 +276,11 @@ function ItemBody({
+           #{item.number}
+         </a>
+       </AePrLinkHoverCard>
++      {conflicts && (
++        <span className={cn("shrink-0 whitespace-nowrap", RED)} data-testid="ae-dock-conflicts">
++          conflicts
++        </span>
++      )}
+       <span
+         className={cn(
+           "min-w-0 text-muted-foreground",
+@@ -531,8 +540,13 @@ function ItemActions({
+         </Button>
+       );
+     case "draft":
+-      return <MarkReadyButton item={item} />;
++      return aePrConflicts(item.card) ? (
++        <DockFix url={item.url} fallback={<MarkReadyButton item={item} />} />
++      ) : (
++        <MarkReadyButton item={item} />
++      );
+     case "waiting":
++      if (aePrConflicts(item.card)) return <DockFix url={item.url} fallback={null} />;
+       // The one thing a waiting pull request can take from here; the rest waits on checks or people.
+       return item.card.update_branch?.allowed ? <UpdateBranchButton item={item} /> : null;
+     case "deploy":
+@@ -602,6 +616,24 @@ function MarkReadyButton({ item }: { item: AeDockDraft }) {
+   );
+ }
+ 
++/**
++ * Fix conflicts on a pull request row, once the conflict is on the user: the waiting list names
++ * it after the chat had 10 minutes, and only for a branch a chat may push to (no fork, ours).
++ */
++function DockFix({ url, fallback }: { url: string; fallback: ReactElement | null }) {
++  const conflict = aeConflictItemFor(useAeWaitingShown(), url);
++  if (!conflict?.can_fix || !conflict.session_id) return fallback;
++  return (
++    <AeFixConflicts
++      sessionId={conflict.session_id}
++      prUrl={url}
++      sentAt={conflict.fix_sent_at}
++      nowMs={Date.now()}
++      small
++    />
++  );
++}
++
+ /** The card's Update branch: merges the base into the head, so no confirm step either. */
+ function UpdateBranchButton({ item }: { item: AeDockWaiting }) {
+   const update = useAeUpdateBranch(item.card);
+@@ -876,7 +908,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const progress = aeProgressShows(view) ? view : null;
+   // This chat's open questions, from the list the sidebar already polls: they open the tray
+   // first, and with no record they alone make the track and the tray.
+-  const waiting = useAeWaitingList().data?.items;
++  const waiting = useAeWaitingShown();
+   // Other chats' waits show only in the master chat; every other chat lists its own and those
+   // of the family chats it started.
+   const masterId = useAeMasterChatIdIfCached();
+diff --git a/web/src/components/AePrCards.tsx b/web/src/components/AePrCards.tsx
+index 93c819e7d921247542422321074a99ac3e45168c..af474207a81f51c1ad3e3b71587cfec7836ac76b 100644
+--- a/web/src/components/AePrCards.tsx
++++ b/web/src/components/AePrCards.tsx
+@@ -54,6 +54,10 @@
+ // onto the detail with no Merge; the dock owns every live action. The panel's
+ // card keeps its Merge.
+ 
++import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
++import { useAeWaitingShown } from "@/lib/aeWaitingCards";
++import { aeConflictItemFor } from "@/lib/aeWaitingInbox";
++import { AE_BTN_OTHER, AE_CONFLICT_TEXT } from "@/lib/aeButtonLook";
+ import {
+   useIsMutating,
+   useMutation,
+@@ -102,6 +106,7 @@ import {
+   fetchAePrCompliance,
+   mergeAePr,
+   parseAePrUrl,
++  aePrConflicts,
+ } from "@/lib/aePrs";
+ import {
+   type AePrReceipt,
+@@ -260,6 +265,31 @@ function Chips({ card }: { card: AePrCard }) {
+   );
+ }
+ 
++/**
++ * A pull request that conflicts with its base, in red; Fix conflicts once the server lists it as
++ * a waiting conflict its chat may be asked to fix (an idle chat, after a grace period).
++ */
++function ConflictLine({ card }: { card: AePrCard }) {
++  const item = aeConflictItemFor(useAeWaitingShown(), card.url);
++  return (
++    <div className={cn(ROW_PART, "text-sm")} data-testid="ae-pr-conflict">
++      <span className={cn("font-medium", AE_CONFLICT_TEXT)}>
++        Merge conflicts with {card.base_ref}
++      </span>
++      {item?.can_fix && item.session_id && (
++        <span className="ml-auto">
++          <AeFixConflicts
++            sessionId={item.session_id}
++            prUrl={card.url}
++            sentAt={item.fix_sent_at}
++            nowMs={Date.now()}
++          />
++        </span>
++      )}
++    </div>
++  );
++}
++
+ function MergedNote({
+   result,
+   sessionId,
+@@ -452,10 +482,11 @@ export function ConfirmMerge({
+         {/* Cancel stays compact; the confirm button takes the rest of a narrow
+             row, since its label carries the branch name. */}
+         <div className="flex min-w-0 flex-1 justify-end gap-2">
++          {/* 2A: Cancel outlined at a 3:1 edge, the merge filled. */}
+           <Button
+             type="button"
+             variant="outline"
+-            className={cn(TOUCH, "flex-none")}
++            className={cn(TOUCH, "flex-none", AE_BTN_OTHER)}
+             disabled={merge.isPending}
+             onClick={onCancel}
+           >
+@@ -463,7 +494,7 @@ export function ConfirmMerge({
+           </Button>
+           <Button
+             type="button"
+-            className={cn(TOUCH, "min-w-0 flex-1 @[30rem]/aepr:flex-none")}
++            className={cn(TOUCH, "min-w-0 flex-1 font-semibold @[30rem]/aepr:flex-none")}
+             disabled={merging || updateWaiting || !card.merge.allowed}
+             title={label}
+             onClick={() => merge.mutate()}
+@@ -840,6 +871,7 @@ export function AePrCardView({
+             ) : (
+               <>
+                 {aeReadyToMerge(card) ? <ReadyLine card={card} /> : <Chips card={card} />}
++                {aePrConflicts(card) && <ConflictLine card={card} />}
+                 {!confirming && (
+                   <div className={ROW_PART}>
+                     {!card.merge.allowed && card.merge.reason && (
+diff --git a/web/src/components/aeProgress/AeFixConflicts.tsx b/web/src/components/aeProgress/AeFixConflicts.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed3c27d3efc26b26df797ce74a4fa6e74fe8f47a
+--- /dev/null
++++ b/web/src/components/aeProgress/AeFixConflicts.tsx
+@@ -0,0 +1,68 @@
++// Fix conflicts (omnigent-ae, 2026-12-10): one tap asks the pull request's chat to merge its base
++// in. The server reads the pull request again and hands back the line; it goes through the
++// chat's queue. One head is asked about once per 5 minutes, so the button says when it was sent.
++
++import { useState } from "react";
++import { showToast } from "@/components/ui/toast";
++import { AE_BTN, AE_BTN_MAIN } from "@/lib/aeButtonLook";
++import { aeClock } from "@/lib/aeProgress";
++import { aeFixConflicts } from "@/lib/aeWaitingInbox";
++import { cn } from "@/lib/utils";
++
++/** The server's cooldown per head (pr_conflicts.COOLDOWN_S). */
++const COOLDOWN_MS = 5 * 60 * 1000;
++
++export function AeFixConflicts({
++  sessionId,
++  prUrl,
++  sentAt,
++  nowMs,
++  small = false,
++}: {
++  sessionId: string;
++  prUrl: string;
++  /** When the server last sent it for this head, epoch seconds. */
++  sentAt?: number | null;
++  nowMs: number;
++  /** The dock's one-line pull request row: a 24 px button (44 px on a phone). */
++  small?: boolean;
++}) {
++  const [busy, setBusy] = useState(false);
++  const [sentHere, setSentHere] = useState<number | null>(null);
++  const last = Math.max(sentHere ?? 0, sentAt ? sentAt * 1000 : 0);
++  const cooling = last > 0 && nowMs - last < COOLDOWN_MS;
++  const fix = async () => {
++    setBusy(true);
++    try {
++      await aeFixConflicts(sessionId, prUrl);
++      setSentHere(Date.now());
++    } catch (error) {
++      showToast(`Fix conflicts not sent: ${error instanceof Error ? error.message : "try again"}.`);
++    } finally {
++      setBusy(false);
++    }
++  };
++  const label = busy
++    ? "Fixing…"
++    : cooling
++      ? `last sent ${aeClock(last / 1000, undefined, nowMs)}`
++      : "Fix conflicts";
++  return (
++    <button
++      type="button"
++      className={cn(
++        AE_BTN,
++        AE_BTN_MAIN,
++        "shrink-0 whitespace-nowrap",
++        small && "h-6 px-2 py-0 text-xs max-md:h-auto",
++        (busy || cooling) && "opacity-60",
++      )}
++      disabled={busy || cooling}
++      aria-label={cooling ? `Fix conflicts, ${label}` : undefined}
++      onClick={() => void fix()}
++      data-testid="ae-fix-conflicts"
++    >
++      {label}
++    </button>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 433d62bc4a626ff694e2ef1f0863104510437e22..d6c13b3496aa43aa611c8fb21ea298da538dba44 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -47,7 +47,7 @@ import {
+   type AeWaitingItem,
+   aeWaitingIsOwn,
+   useAeCardHold,
+-  useAeWaitingList,
++  useAeWaitingShown,
+ } from "@/lib/aeWaitingCards";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+ import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
+@@ -691,7 +691,7 @@ export function AeProgressSheet({
+   const seen = useAeProgressSeen(view?.plan ? sessionId : null);
+   // A card the list dropped while held (a typed reply) keeps the section open.
+   const hold = useAeCardHold(sessionId);
+-  const waiting = useAeWaitingList().data?.items;
++  const waiting = useAeWaitingShown();
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+   const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
+@@ -706,7 +706,7 @@ export function AeProgressSheet({
+   const steps = inbox.filter(ownStep);
+   const others = inbox.filter((item) => !ownStep(item));
+   const inboxBox = others.length > 0 && (
+-    <AeWaitingInbox items={others} sessionId={sessionId} nowMs={nowMs} />
++    <AeWaitingInbox items={others} sessionId={sessionId} nowMs={nowMs} byChat={isMaster} />
+   );
+   const folded = list && view !== null && !unfolded;
+   const timeline = view && (
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index e9bbe23949cdc0fbf5f36024953c0489ed7c0f3a..5b3653e4a4d50fe4c44ee6640ddbe97a9c13a92d 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -471,8 +471,9 @@ describe("progress sheet from a newer server", () => {
+     expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 2$/);
+     const moves = strip.getAllByRole("listitem");
+     expect(moves.map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^TASKsince 8:59.*Vote on Follow, On-sale, Access/),
+-      expect.stringMatching(/^TASKsince 9:41.*Send the Find the Others reply/),
++      // One line that wraps (5A): tag, words, then the actions with the time.
++      expect.stringMatching(/^TASKVote on Follow, On-sale, Access.*since 8:59/),
++      expect.stringMatching(/^TASKSend the Find the Others reply.*since 9:41/),
+     ]);
+   });
+ 
+@@ -937,8 +938,17 @@ describe("questions first in the open pane", () => {
+     await screen.findByTestId("ae-progress-left");
+     const sheet = await openSheet();
+     const box = within(sheet).getByTestId("ae-progress-your-move");
++    // Grouped by chat (1B): a line per chat, the first open, the next opened by a tap.
++    const lines = within(box).getAllByTestId("ae-inbox-chat-line");
++    expect(lines.map((line) => line.textContent)).toEqual([
++      "Notes builder1 stoppedstopped on you1",
++      expect.stringMatching(/^Meet page1 answer1$/),
++    ]);
+     expect(within(box).getByText(/H1 notes builder/)).toBeTruthy();
++    expect(within(box).queryByText(/Meet page widget/)).toBeNull();
++    fireEvent.click(lines[1]!);
+     expect(within(box).getByText(/Meet page widget/)).toBeTruthy();
++    expect(within(box).queryByText(/H1 notes builder/)).toBeNull();
+   });
+ 
+   it("keeps every chat's waits under the master chat's own questions", async () => {
+@@ -990,7 +1000,14 @@ describe("questions first in the open pane", () => {
+ describe("AeProgressTrack paused pill", () => {
+   it("adds a filled pink pill for the chat's pop-ups before the on-you pill", () => {
+     render(
+-      <AeProgressTrack view={null} nowMs={0} onYou={2} paused={1} open={false} onClick={() => {}} />,
++      <AeProgressTrack
++        view={null}
++        nowMs={0}
++        onYou={2}
++        paused={1}
++        open={false}
++        onClick={() => {}}
++      />,
+     );
+     const pill = screen.getByTestId("ae-progress-paused");
+     expect(pill.textContent).toBe("1 paused");
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index 743769ec32003a13b3b14a45ccbe1ea2029d8434..51ebf30ae5b25f4640501d5298f4ccd37bc3dd36 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -348,19 +348,20 @@ describe("AeQuestionCards", () => {
+     expect(within(figure).getByText(`A${"a".repeat(79)}`).className).toContain("wrap-anywhere");
+   });
+ 
+-  it("marks only the recommended choice pink, with a badge", () => {
++  it("fills only the recommended choice, with a badge; the rest are outlined", () => {
+     renderCards([item({ recommended: 1 })]);
+     const choices = screen.getAllByTestId("ae-q-choice");
+-    expect(choices[1]!.className).toContain("border-brand-accent");
++    expect(choices[1]!.className).toContain("bg-primary");
+     expect(within(choices[1]!).getByTestId("ae-q-recommended")).toHaveTextContent("Recommended");
+-    expect(choices[0]!.className).not.toContain("border-brand-accent");
++    expect(choices[0]!.className).not.toContain("bg-primary");
++    expect(choices[0]!.className).toContain("border-foreground/60");
+     expect(screen.getAllByTestId("ae-q-recommended")).toHaveLength(1);
+   });
+ 
+   it("marks no choice pink when none is recommended, or the index is out of range", () => {
+     renderCards([item({ recommended: 7 })]);
+     for (const choice of screen.getAllByTestId("ae-q-choice")) {
+-      expect(choice.className).not.toContain("border-brand-accent");
++      expect(choice.className).not.toContain("bg-primary");
+     }
+     expect(screen.queryByTestId("ae-q-recommended")).toBeNull();
+   });
+@@ -708,3 +709,58 @@ describe("AeQuestionCards paused band", () => {
+     expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
+   });
+ });
++
++describe("AeQuestionCards round 3", () => {
++  it("puts Explain more as a small ? beside the kind on a phone and as words on a desktop", () => {
++    renderCards([item({})]);
++    const q = screen.getByTestId("ae-q-explain-q");
++    expect(q).toHaveAccessibleName("Explain more");
++    expect(q.className).toContain("md:hidden");
++    expect(screen.getByTestId("ae-q-explain").className).toContain("max-md:hidden");
++    // The words end the choice row; Jump sits beside the reply box.
++    expect(screen.getByTestId("ae-q-explain").parentElement).toBe(
++      screen.getAllByTestId("ae-q-choice")[0]!.parentElement,
++    );
++  });
++
++  it("offers Undo on a card that replaced an older one, and Undo asks the server to restore it", async () => {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    const now = Date.now() / 1000;
++    const { AE_WAITING_QUERY_KEY } = await import("@/lib/aeWaitingKey");
++    client.setQueryData(AE_WAITING_QUERY_KEY, {
++      items: [item({})],
++      counts: {},
++      total: 1,
++      degraded: [],
++      replaced: [
++        {
++          id: "card_old",
++          kind: "decide",
++          text: "Old budget question",
++          session_id: SID,
++          session_title: null,
++          replaced_by: "card_budget",
++          replaced_by_text: null,
++          replaced_at: now - 60,
++          undo_until: now + 540,
++        },
++      ],
++    });
++    fetchMock.mockImplementation(async () => ({
++      ok: true,
++      status: 200,
++      json: async () => ({
++        ok: true,
++        message: "The user restored your question Old [card card_old]",
++      }),
++    }));
++    renderCards([item({})], SID, client);
++    expect(screen.getByTestId("ae-q-replaced")).toHaveTextContent(
++      "Replaced an older question · Undo",
++    );
++    fireEvent.click(screen.getByTestId("ae-q-replaced-undo"));
++    await act(async () => {});
++    expect(fetchMock).toHaveBeenCalledWith("/v1/ae/cards/card_old/restore", expect.anything());
++    expect(texts()).toEqual(["The user restored your question Old [card card_old]"]);
++  });
++});
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index 6b9ee28908f478125b822bb5b957f6e92726cc2f..96922e42ef7666b0d8fb308ba62ef18f98e893f1 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -14,6 +14,7 @@ import {
+   aeWaitingKindLabel,
+   aeWaitingPictureName,
+   aeWaitingWhen,
++  useAeReplacedBy,
+ } from "@/lib/aeWaitingCards";
+ import { showToast } from "@/components/ui/toast";
+ import {
+@@ -33,9 +34,20 @@ import {
+   aeTileColumns,
+ } from "@/lib/aeChoiceLook";
+ import { useAePinRoom } from "@/lib/aePinRoom";
++import {
++  AE_BADGE_ON_FILL,
++  AE_BTN,
++  AE_BTN_MAIN,
++  AE_BTN_OTHER,
++  AE_EXPLAIN,
++  AE_EXPLAIN_Q,
++  AE_TILE,
++  AE_TILE_MAIN,
++} from "@/lib/aeButtonLook";
++import { aeAnswerFailed, useAeAnsweredHere } from "@/lib/aeAnsweredHere";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import { aeOrdinal, aeQueuedExplain, aeQueuedPosition } from "@/lib/aeWaitingActions";
+-import { aeAnswerItem, aeExplainItem } from "@/lib/aeWaitingInbox";
++import { aeAnswerItem, aeExplainItem, aeRestoreCard } from "@/lib/aeWaitingInbox";
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+ import { useChatStore } from "@/store/chatStore";
+ import { useNavigate } from "@/lib/routing";
+@@ -51,35 +63,29 @@ const CAPTION = "text-[11px] font-normal tracking-[0.08em] text-muted-foreground
+ // A phone gives Jump a 44 px square to tap, the words centred in it.
+ const JUMP =
+   "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:min-w-11 max-md:items-center max-md:justify-center";
+-// A choice wraps inside the card rather than running past a phone's edge.
+-const BTN =
+-  "inline-flex max-w-full cursor-pointer items-center rounded-lg border border-border bg-foreground/5 px-[11px] py-1 text-left text-[13px] font-semibold wrap-anywhere text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+-const PRIMARY =
+-  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
+-const TILE =
+-  "cursor-pointer rounded-lg border border-border bg-foreground/5 px-[11px] py-1.5 text-left text-foreground wrap-anywhere hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++// Buttons (2A): the main action filled, the rest outlined; a choice wraps inside the card.
++const BTN = cn(AE_BTN, AE_BTN_OTHER);
++const PRIMARY = AE_BTN_MAIN;
++const TILE = AE_TILE;
+ // A tile that holds a picture button and a choice button: the box alone, no hover of its own.
+ const TILE_BOX =
+-  "rounded-lg border border-border bg-foreground/5 px-[11px] py-1.5 text-left text-foreground dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3]";
+-// The recommended choice: a pink ring and a Recommended badge, the pop-ups' look; never a fill.
+-const RING = "border-brand-accent shadow-[0_0_0_1px_var(--brand-accent)] dark:border-brand-accent";
+-const BADGE =
+-  "ml-1.5 inline-block rounded-full border border-brand-accent/60 bg-brand-accent/[0.18] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-pink-700 dark:text-[#f9a8d4]";
++  "rounded-lg border border-foreground/60 bg-background px-[11px] py-1.5 text-left text-foreground dark:border-[#9097a3] dark:bg-[#1b1e24] dark:text-[#f1f1f3]";
++const TILE_BOX_MAIN =
++  "border-primary bg-primary text-primary-foreground dark:border-primary dark:bg-primary dark:text-primary-foreground [&_.ae-detail]:text-primary-foreground/80";
++const BADGE = AE_BADGE_ON_FILL;
+ // Phone-wide tap targets: 44 px tall below the md breakpoint.
+ const T44 = "max-md:min-h-11";
+ const INPUT =
+   "h-[30px] min-w-0 flex-1 rounded-lg border border-input bg-black/[0.04] px-2.5 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]";
+ const PASTE =
+   "w-full resize-y rounded-lg border border-input bg-black/[0.04] px-2.5 py-1.5 font-mono text-[12.5px] leading-snug text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]";
+-const QUIET =
+-  "bg-transparent font-medium text-muted-foreground dark:bg-transparent dark:text-[#c9ccd4]";
+-// On a phone the answer row sticks to the pane's bottom edge while its card is in view, over
+-// the card's own colour (the tray surface plus the card's amber tint).
+-// An opaque band in the card's own colour (tray surface plus the card's amber tint).
++// On a phone the answer row sticks to the pane's bottom edge while its card is in view, as an
++// opaque band in the card's own colour: --muted is translucent in both themes, so it sits over
++// the page colour as an inset layer, with the card's amber tint over that. Tiles scrolling under
++// the band stay hidden behind it.
+ const PINNED =
+-  "max-md:sticky max-md:bottom-0 max-md:z-[1] max-md:-mx-3 max-md:-mb-2.5 max-md:px-3 max-md:pb-2.5 max-md:rounded-b-xl max-md:bg-[color-mix(in_oklch,var(--muted)_70%,var(--background))] max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07)]";
+-const EXPLAIN =
+-  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[13px] font-medium text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:opacity-50 dark:border-[#4a4d57] dark:text-[#c9ccd4]";
++  "max-md:sticky max-md:bottom-0 max-md:z-[1] max-md:-mx-3 max-md:-mb-2.5 max-md:px-3 max-md:pb-2.5 max-md:rounded-b-xl max-md:bg-background max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_85%,transparent)] dark:max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07),inset_0_0_0_999px_color-mix(in_oklch,var(--muted)_70%,transparent)]";
++const EXPLAIN = AE_EXPLAIN;
+ /** The choice a `task` card offers when its asker gave none. */
+ const TASK_DONE = "Done";
+ 
+@@ -313,6 +319,8 @@ export function QuestionCard({
+ }) {
+   const queued = useChatStore((st) => st.queuedMessages);
+   useAeActionsInFlight();
++  useAeAnsweredHere();
++  const failed = aeAnswerFailed(item.id);
+   const openPage = useAeOpenPage();
+   const replyRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+   const answerRow = useRef<HTMLDivElement>(null);
+@@ -371,11 +379,35 @@ export function QuestionCard({
+       showToast(error instanceof Error ? error.message : "Could not ask the chat; try again.");
+     }
+   };
++  // Phone (3B): a small "?" beside the kind tag; desktop keeps the words.
++  const explainQ =
++    gone || done || isStep ? null : explained && !hasMore ? (
++      <span
++        role="status"
++        className={cn("inline-flex items-center gap-1 text-[12px] md:hidden", AMBER_TEXT)}
++        data-testid="ae-q-explain-status-q"
++      >
++        <span aria-hidden="true" className="inline-block size-[7px] rounded-full bg-current" />
++        Asked
++      </span>
++    ) : (
++      <button
++        type="button"
++        aria-label={hasMore && moreOpen ? "Show less" : "Explain more"}
++        title={hasMore && moreOpen ? "Show less" : "Explain more"}
++        aria-expanded={hasMore ? moreOpen : undefined}
++        className={cn(AE_EXPLAIN_Q, "md:hidden")}
++        onClick={hasMore ? () => setMoreOpen((was) => !was) : askChat}
++        data-testid="ae-q-explain-q"
++      >
++        ?
++      </button>
++    );
+   const explainControl =
+     gone || done || isStep ? null : hasMore ? (
+       <button
+         type="button"
+-        className={cn(EXPLAIN, T44)}
++        className={cn(EXPLAIN, "max-md:hidden")}
+         aria-expanded={moreOpen}
+         onClick={() => setMoreOpen((was) => !was)}
+         data-testid="ae-q-explain"
+@@ -386,7 +418,10 @@ export function QuestionCard({
+     ) : explained ? (
+       <span
+         role="status"
+-        className={cn("inline-flex items-center gap-1.5 px-1.5 text-[12.5px]", AMBER_TEXT)}
++        className={cn(
++          "inline-flex items-center gap-1.5 px-1.5 text-[12.5px] max-md:hidden",
++          AMBER_TEXT,
++        )}
+         data-testid="ae-q-explain-status"
+       >
+         <span aria-hidden="true" className="inline-block size-[7px] rounded-full bg-current" />
+@@ -395,7 +430,7 @@ export function QuestionCard({
+     ) : (
+       <button
+         type="button"
+-        className={cn(EXPLAIN, T44)}
++        className={cn(EXPLAIN, "max-md:hidden")}
+         onClick={askChat}
+         data-testid="ae-q-explain"
+       >
+@@ -403,6 +438,8 @@ export function QuestionCard({
+         Explain more
+       </button>
+     );
++  // The words sit at the end of a plain choice row; with tiles or no choices, by the reply box.
++  const inChoiceRow = !tiles && choices.length > 0 && !prompt;
+   const badge = (index: number) =>
+     index === recommended ? (
+       <span className={BADGE} data-testid="ae-q-recommended">
+@@ -412,7 +449,10 @@ export function QuestionCard({
+   const detailLine = (index: number) =>
+     details[index] ? (
+       <span
+-        className="mt-px block text-xs leading-[1.3] font-normal text-muted-foreground dark:text-[#b3b8c1]"
++        className={cn(
++          "ae-detail mt-px block text-xs leading-[1.3] font-normal",
++          index !== recommended && "text-muted-foreground dark:text-[#b3b8c1]",
++        )}
+         data-testid="ae-q-choice-detail"
+       >
+         {details[index]}
+@@ -439,7 +479,7 @@ export function QuestionCard({
+       {gone && (
+         <button
+           type="button"
+-          className={cn(BTN, T44, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
++          className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
+           onClick={onDismiss}
+           data-testid="ae-q-dismiss"
+         >
+@@ -460,6 +500,7 @@ export function QuestionCard({
+     >
+       <div className="flex items-center gap-2">
+         <KindTag kind={item.kind} />
++        {explainQ}
+         {from && (
+           <span
+             className="min-w-0 truncate text-xs text-muted-foreground"
+@@ -481,6 +522,16 @@ export function QuestionCard({
+       >
+         {words.question}
+       </p>
++      {!gone && !done && <ReplacedLine item={item} />}
++      {failed && !done && (
++        <p
++          role="alert"
++          className="mt-1 text-[12.5px] text-red-600 dark:text-red-400"
++          data-testid="ae-q-not-sent"
++        >
++          Your answer did not send; answer again or it waits in your queue to retry.
++        </p>
++      )}
+       {words.detail && (
+         <p className="mb-2 text-[13px] wrap-anywhere text-muted-foreground dark:text-[#b3b8c1]">
+           {words.detail}
+@@ -497,7 +548,7 @@ export function QuestionCard({
+         <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5">
+           <button
+             type="button"
+-            className={cn(BTN, T44)}
++            className={cn(AE_BTN, PRIMARY)}
+             onClick={() => openPage(item.session_id!, item.page!)}
+             data-testid="ae-q-open-page"
+           >
+@@ -508,7 +559,7 @@ export function QuestionCard({
+       {prompt && (
+         <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+           <AePromptBlock prompt={prompt} testId="ae-q-prompt" />
+-          <AeCopyPrompt prompt={prompt} className={cn(BTN, T44)} testId="ae-q-copy-prompt" />
++          <AeCopyPrompt prompt={prompt} className={cn(AE_BTN, PRIMARY)} testId="ae-q-copy-prompt" />
+         </div>
+       )}
+       {tiles ? (
+@@ -523,7 +574,11 @@ export function QuestionCard({
+             choicePictures ? (
+               <div
+                 key={choiceKeys[index]}
+-                className={cn(TILE_BOX, "flex flex-col gap-1.5", index === recommended && RING)}
++                className={cn(
++                  TILE_BOX,
++                  "flex flex-col gap-1.5",
++                  index === recommended && TILE_BOX_MAIN,
++                )}
+                 data-testid="ae-q-tile"
+               >
+                 <AePictureButton
+@@ -551,7 +606,7 @@ export function QuestionCard({
+                 key={choiceKeys[index]}
+                 type="button"
+                 disabled={busy}
+-                className={cn(TILE, T44, index === recommended && RING)}
++                className={cn(index === recommended ? AE_TILE_MAIN : TILE, "max-md:min-h-11")}
+                 onClick={() => send(choice)}
+                 data-testid="ae-q-choice"
+               >
+@@ -572,7 +627,7 @@ export function QuestionCard({
+                 key={choiceKeys[index]}
+                 type="button"
+                 disabled={busy}
+-                className={cn(BTN, T44, index === recommended && RING)}
++                className={cn(AE_BTN, index === recommended ? PRIMARY : AE_BTN_OTHER)}
+                 onClick={() => send(choice)}
+                 data-testid="ae-q-choice"
+               >
+@@ -580,6 +635,13 @@ export function QuestionCard({
+                 {badge(index)}
+               </button>
+             ))}
++            {/* Desktop (5A): Explain more at the end of the choice row. */}
++            {inChoiceRow && explainControl && (
++              <>
++                <span className="flex-1 max-md:hidden" />
++                {explainControl}
++              </>
++            )}
+           </div>
+         )
+       )}
+@@ -606,11 +668,11 @@ export function QuestionCard({
+               }}
+             />
+             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+-              {explainControl}
++              {!inChoiceRow && explainControl}
+               <span className="flex-1" />
+               <button
+                 type="button"
+-                className={cn(BTN, QUIET, T44)}
++                className={BTN}
+                 disabled={busy}
+                 onClick={() => send("Done")}
+                 data-testid="ae-q-nothing"
+@@ -619,7 +681,7 @@ export function QuestionCard({
+               </button>
+               <button
+                 type="button"
+-                className={cn(BTN, PRIMARY, T44)}
++                className={cn(AE_BTN, PRIMARY)}
+                 disabled={busy || !reply.trim()}
+                 onClick={() => send(reply)}
+                 data-testid="ae-q-send"
+@@ -646,10 +708,9 @@ export function QuestionCard({
+                 send(reply);
+               }}
+             />
+-            {explainControl}
+-            {/* On a desktop Jump takes its own line; on a phone it shares Explain more's. */}
+-            <span aria-hidden className="h-0 basis-full max-md:hidden" />
+-            <span className="flex flex-1 items-center justify-end gap-2">{tail}</span>
++            {!inChoiceRow && explainControl}
++            {/* Jump beside the reply box at every width (5A). */}
++            <span className="flex shrink-0 items-center justify-end gap-2">{tail}</span>
+           </div>
+         )}
+         {prompt && <div className="mt-1 flex items-center justify-end gap-2">{tail}</div>}
+@@ -692,6 +753,46 @@ export function QuestionCard({
+   );
+ }
+ 
++/**
++ * "Replaced an older question · Undo" on the newer card, for as long as the server keeps the
++ * older one restorable. Undo asks the server to put it back and tells the chat.
++ */
++function ReplacedLine({ item }: { item: AeWaitingItem }) {
++  // Read once a render; the line drops out on the next poll after the window closes.
++  const [nowMs] = useState(() => Date.now());
++  const rows = useAeReplacedBy(item.id, nowMs);
++  const [busy, setBusy] = useState(false);
++  const row = rows[0];
++  if (!row || !item.session_id) return null;
++  const undo = () => {
++    setBusy(true);
++    aeRestoreCard(row.id, item.session_id!).then(
++      () => setBusy(false),
++      (error: unknown) => {
++        setBusy(false);
++        showToast(
++          `Could not put the older question back: ${error instanceof Error ? error.message : "try again"}.`,
++        );
++      },
++    );
++  };
++  return (
++    <p className="mt-1 text-xs text-muted-foreground" data-testid="ae-q-replaced">
++      <span title={row.text}>Replaced an older question</span>
++      {" · "}
++      <button
++        type="button"
++        className="cursor-pointer text-link hover:underline focus-visible:underline focus-visible:outline-none disabled:opacity-50 max-md:min-h-11"
++        disabled={busy}
++        onClick={undo}
++        data-testid="ae-q-replaced-undo"
++      >
++        Undo
++      </button>
++    </p>
++  );
++}
++
+ /**
+  * One other open question or step: kind, words (two lines at most), time, its action and Jump.
+  * Answer and Open open it as the full card in place; a task or step with no choices takes Done
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 268f3dd92cdd5ded2c46cdb10106c43c0065fa16..f77be89b8518aa69a7f9f486f92374785350c51f 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -216,9 +216,9 @@ describe("the inbox", () => {
+   it("marks the recommended choice on a mini card", () => {
+     renderInbox([item({ recommended: 1 })]);
+     const choices = within(row("card_x")).getAllByTestId("ae-row-choice");
+-    expect(choices[1]!.className).toContain("border-brand-accent");
++    expect(choices[1]!.className).toContain("bg-primary");
+     expect(choices[1]).toHaveTextContent("HoldRecommended");
+-    expect(choices[0]!.className).not.toContain("border-brand-accent");
++    expect(choices[0]!.className).not.toContain("bg-primary");
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+@@ -443,3 +443,39 @@ describe("what the inbox lists", () => {
+     ]);
+   });
+ });
++
++describe("a conflict in the inbox", () => {
++  const CONFLICT = item({
++    id: "conflict:o/r#377",
++    kind: "conflict",
++    text: "PR #377 (o/r) conflicts with base: Widget",
++    choices: [],
++    url: "https://github.com/o/r/pull/377",
++    can_fix: true,
++  });
++
++  it("shows a red CONFLICT tag, Fix conflicts filled and Open chat outlined", async () => {
++    fetchMock.mockResolvedValue({
++      ok: true,
++      status: 200,
++      json: async () => ({ ok: true, message: "Merge main in. [fix]", sent_at: 1 }),
++    });
++    renderInbox([CONFLICT]);
++    const r = row("conflict:o/r#377");
++    expect(within(r).getByText("CONFLICT")).toBeTruthy();
++    const fix = within(r).getByTestId("ae-fix-conflicts");
++    expect(fix.className).toContain("bg-primary");
++    expect(within(r).getByTestId("ae-row-open-chat")).toHaveTextContent("Open chat ›");
++    expect(within(r).queryByTestId("ae-row-x")).toBeNull();
++    fireEvent.click(fix);
++    await act(async () => {});
++    expect(fetchMock).toHaveBeenCalledWith("/v1/ae/prs/fix-conflicts", expect.anything());
++    expect(queue().map((m) => m.text)).toEqual(["Merge main in. [fix]"]);
++    expect(within(r).getByTestId("ae-fix-conflicts")).toBeDisabled();
++  });
++
++  it("has no Fix conflicts for a pull request its chat may not fix", () => {
++    renderInbox([{ ...CONFLICT, can_fix: false }]);
++    expect(within(row("conflict:o/r#377")).queryByTestId("ae-fix-conflicts")).toBeNull();
++  });
++});
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 0124d9f678cc291316c806fb8420ca470b58e5d6..a10c4eff31efe6176738571ad9999742650a87f7 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -7,7 +7,7 @@
+ // when the line sends, so a line deleted from the queue leaves the row answerable.
+ 
+ import { AE_KIND_TONE, AE_KIND_TONE_AMBER } from "@/lib/aeWaitingKindTone";
+-import { useEffect, useId, useRef, useState } from "react";
++import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { aeClock } from "@/lib/aeProgress";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+@@ -22,11 +22,20 @@ import {
+   aeQueuedPosition,
+   aeStripFormatChars,
+ } from "@/lib/aeWaitingActions";
+-import { type AeWaitingItem, aeWaitingKindLabel } from "@/lib/aeWaitingCards";
++import {
++  type AeWaitingItem,
++  aeWaitingIsCard,
++  aeWaitingKindLabel,
++  useAeWaitingShown,
++} from "@/lib/aeWaitingCards";
++import { aeAnswerFailed, useAeAnsweredHere } from "@/lib/aeAnsweredHere";
+ import {
+   type AeInboxGroup,
+   aeAnswerItem,
++  aeChatSummary,
+   aeClearItem,
++  aeConflictItemFor,
++  aeExplainItem,
+   aeInboxGroups,
+   aeInboxTitle,
+ } from "@/lib/aeWaitingInbox";
+@@ -36,23 +45,28 @@ import { useAeOpenPage } from "@/components/aeProgress/useAeOpenPage";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
+ import { aeRecommendedIndex } from "@/lib/aeChoiceLook";
++import {
++  AE_BADGE_ON_FILL,
++  AE_BTN,
++  AE_CONFLICT_TEXT,
++  AE_BTN_MAIN,
++  AE_BTN_OTHER,
++  AE_EXPLAIN,
++  AE_EXPLAIN_Q,
++} from "@/lib/aeButtonLook";
++import { AeFixConflicts } from "@/components/aeProgress/AeFixConflicts";
+ 
+ const AMBER = "text-amber-700 dark:text-[#e8a23a]";
+ const SMALL_BTN =
+   "max-md:min-h-11 inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[7px] border border-border bg-foreground/5 px-[9px] py-px text-[12.5px] font-semibold text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+-const PRIMARY_BTN =
+-  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
+ const QUIET_BTN =
+   "bg-transparent font-medium text-muted-foreground dark:bg-transparent dark:text-[#c9ccd4]";
+ // A phone gives Jump a 44 px square to tap, the words centred in it.
+ const JUMP =
+   "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:min-w-11 max-md:items-center max-md:justify-center";
+-// A mini card's buttons: the question card's size, 44 px tall on a phone.
+-const ROW_BTN =
+-  "inline-flex max-w-full cursor-pointer items-center rounded-lg border border-border bg-foreground/5 px-[11px] py-1 text-left text-[13px] font-semibold wrap-anywhere text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 max-md:min-h-11 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+-const RING = "border-brand-accent shadow-[0_0_0_1px_var(--brand-accent)] dark:border-brand-accent";
+-const BADGE =
+-  "ml-1.5 inline-block rounded-full border border-brand-accent/60 bg-brand-accent/[0.18] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-pink-700 dark:text-[#f9a8d4]";
++// A mini card's buttons (2A): the main action filled, the rest outlined; 44 px tall on a phone.
++const MAIN_BTN = cn(AE_BTN, AE_BTN_MAIN);
++const OTHER_BTN = cn(AE_BTN, AE_BTN_OTHER);
+ 
+ export function AeKindTag({ kind, className }: { kind: string; className?: string }) {
+   return (
+@@ -71,16 +85,18 @@ export function AeKindTag({ kind, className }: { kind: string; className?: strin
+ 
+ export type Box = "vote" | "results" | null;
+ 
+-/** The buttons a row's kind takes, before its x and Jump. */
++/** The buttons a row's kind takes, before its x and Jump: the main action filled, the rest outlined. */
+ function KindButtons({
+   item,
+   promptOpen,
++  nowMs,
+   onAnswer,
+   onBox,
+   onPrompt,
+ }: {
+   item: AeWaitingItem;
+   promptOpen: boolean;
++  nowMs: number;
+   onAnswer: (text: string) => void;
+   onBox: (box: Box) => void;
+   onPrompt: (open: boolean) => void;
+@@ -89,13 +105,38 @@ function KindButtons({
+   const openPage = useAeOpenPage();
+   const isStep = item.id.startsWith("step:");
+   if (item.kind === "merge" || item.kind === "stopped") return null;
++  if (item.kind === "conflict") {
++    return (
++      <span className="contents">
++        {item.can_fix && item.session_id && item.url && (
++          <AeFixConflicts
++            sessionId={item.session_id}
++            prUrl={item.url}
++            sentAt={item.fix_sent_at}
++            nowMs={nowMs}
++          />
++        )}
++        {item.session_id && (
++          <button
++            type="button"
++            className={OTHER_BTN}
++            onClick={() => navigate(`/c/${encodeURIComponent(item.session_id!)}`)}
++            data-testid="ae-row-open-chat"
++          >
++            Open chat ›
++          </button>
++        )}
++      </span>
++    );
++  }
+   if (item.kind === "vote") {
++    const page = item.page && item.session_id;
+     return (
+       <span className="contents">
+-        {item.page && item.session_id && (
++        {page && (
+           <button
+             type="button"
+-            className={ROW_BTN}
++            className={MAIN_BTN}
+             onClick={() => openPage(item.session_id!, item.page!)}
+             data-testid="ae-row-open-page"
+           >
+@@ -104,7 +145,7 @@ function KindButtons({
+         )}
+         <button
+           type="button"
+-          className={ROW_BTN}
++          className={page ? OTHER_BTN : MAIN_BTN}
+           onClick={() => onBox("vote")}
+           data-testid="ae-row-paste-vote"
+         >
+@@ -114,30 +155,31 @@ function KindButtons({
+     );
+   }
+   if (item.kind === "run") {
++    const prompt = item.more?.trim();
+     return (
+       <span className="contents">
+-        {item.more?.trim() && (
++        {prompt && (
+           <>
++            <AeCopyPrompt
++              prompt={prompt}
++              className={MAIN_BTN}
++              onCopy={() => onPrompt(true)}
++              testId="ae-row-copy-prompt"
++            />
+             <button
+               type="button"
+-              className={cn(ROW_BTN, QUIET_BTN)}
++              className={OTHER_BTN}
+               aria-expanded={promptOpen}
+               onClick={() => onPrompt(!promptOpen)}
+               data-testid="ae-row-show-prompt"
+             >
+               {promptOpen ? "Hide prompt" : "Show prompt"}
+             </button>
+-            <AeCopyPrompt
+-              prompt={item.more.trim()}
+-              className={ROW_BTN}
+-              onCopy={() => onPrompt(true)}
+-              testId="ae-row-copy-prompt"
+-            />
+           </>
+         )}
+         <button
+           type="button"
+-          className={ROW_BTN}
++          className={prompt ? OTHER_BTN : MAIN_BTN}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -151,7 +193,7 @@ function KindButtons({
+       <span className="contents">
+         <button
+           type="button"
+-          className={ROW_BTN}
++          className={MAIN_BTN}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -159,7 +201,7 @@ function KindButtons({
+         </button>
+         <button
+           type="button"
+-          className={ROW_BTN}
++          className={OTHER_BTN}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -173,7 +215,7 @@ function KindButtons({
+       return (
+         <button
+           type="button"
+-          className={ROW_BTN}
++          className={MAIN_BTN}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -184,7 +226,7 @@ function KindButtons({
+     return (
+       <button
+         type="button"
+-        className={ROW_BTN}
++        className={MAIN_BTN}
+         onClick={() => navigate(item.url)}
+         data-testid="ae-row-open"
+       >
+@@ -192,7 +234,7 @@ function KindButtons({
+       </button>
+     );
+   }
+-  // Every choice, as on the chat's own card; only the asker's recommended one is pink.
++  // Every choice, as on the chat's own card; only the asker's recommended one is filled.
+   const recommended = aeRecommendedIndex(item, item.choices);
+   return (
+     <>
+@@ -201,13 +243,14 @@ function KindButtons({
+           // oxlint-disable-next-line no-array-index-key -- the card's own order, never reordered
+           key={index}
+           type="button"
+-          className={cn(ROW_BTN, index === recommended && RING)}
++          className={index === recommended ? MAIN_BTN : OTHER_BTN}
+           title={item.choice_details?.[index] || undefined}
+           onClick={() => onAnswer(choice)}
+           data-testid="ae-row-choice"
++          data-recommended={index === recommended ? "" : undefined}
+         >
+           {choice}
+-          {index === recommended && <span className={BADGE}>Recommended</span>}
++          {index === recommended && <span className={AE_BADGE_ON_FILL}>Recommended</span>}
+         </button>
+       ))}
+     </>
+@@ -262,7 +305,7 @@ export function AePasteBox({
+         )}
+         <button
+           type="button"
+-          className={cn(SMALL_BTN, PRIMARY_BTN)}
++          className={cn(SMALL_BTN, AE_BTN_MAIN)}
+           disabled={busy || !text.trim()}
+           onClick={() => onSend(text.trim())}
+           data-testid="ae-row-send"
+@@ -387,6 +430,7 @@ export function AeWaitingRow({
+   onClear: (reason: AeDismissReason) => void;
+ }) {
+   useAeActionsInFlight();
++  useAeAnsweredHere();
+   const [box, setBox] = useState<Box>(null);
+   const [asking, setAsking] = useState(false);
+   const [promptOpen, setPromptOpen] = useState(false);
+@@ -420,6 +464,87 @@ export function AeWaitingRow({
+   };
+   const when = item.asked_at ? aeClock(item.asked_at, undefined, nowMs) : "";
+   const prompt = item.kind === "run" ? item.more?.trim() : undefined;
++  const failed = aeAnswerFailed(item.id);
++  // A step or a task with nothing to choose: one line from a 600 px card, wrapping below (5A).
++  const oneLine =
++    !tick &&
++    !asking &&
++    !box &&
++    (isStep(item) || (item.kind === "task" && item.choices.length === 0));
++  const since = when && (
++    <span
++      className={cn(
++        "ml-auto shrink-0 text-xs whitespace-nowrap text-muted-foreground",
++        oneLine && "@min-[600px]/row:ml-1",
++      )}
++    >
++      {/* A phone's one-line row drops the word to keep x and Jump on the line. */}
++      {oneLine ? <span className="@max-[420px]/row:sr-only">since </span> : "since "}
++      {when}
++    </span>
++  );
++  const x = clearable && !asking && !tick && (
++    <button
++      ref={xRef}
++      type="button"
++      aria-label={`Clear: ${item.text}`}
++      className={cn(
++        "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none max-md:min-h-11",
++        // On a one-line row the 44 px tap width comes from a wider hit area, not the drawn box.
++        oneLine
++          ? "relative max-md:min-w-7 max-md:before:absolute max-md:before:inset-y-0 max-md:before:-inset-x-2 max-md:before:content-['']"
++          : "max-md:min-w-11",
++        !when && "ml-auto",
++      )}
++      onClick={() => {
++        setBox(null);
++        setAsking(true);
++      }}
++      data-testid="ae-row-x"
++    >
++      ×
++    </button>
++  );
++  const buttons = (
++    <KindButtons
++      item={item}
++      promptOpen={promptOpen}
++      nowMs={nowMs}
++      onAnswer={answer}
++      onBox={setBox}
++      onPrompt={setPromptOpen}
++    />
++  );
++  const failedLine = failed && (
++    <p className="mt-1 text-[12.5px] text-red-600 dark:text-red-400" data-testid="ae-row-not-sent">
++      Your answer did not send; it waits in your queue to retry.
++    </p>
++  );
++  if (oneLine) {
++    return (
++      <li className="py-1" data-testid="ae-progress-move" data-item={item.id} data-kind={item.kind}>
++        <article
++          aria-label={item.text}
++          className="@container/row flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-xl border border-amber-500/40 bg-black/[0.03] px-3 py-2 dark:border-[#e8a23a]/40 dark:bg-black/[0.12]"
++          data-one-line=""
++        >
++          <AeKindTag kind={item.kind} />
++          <p
++            className="m-0 min-w-0 flex-[1_1_calc(100%-60px)] text-sm leading-[1.35] font-semibold wrap-anywhere text-foreground @min-[600px]/row:flex-[1_1_160px] dark:text-[#f1f1f3]"
++            data-testid="ae-row-text"
++          >
++            {item.text}
++          </p>
++          <div className="flex flex-[1_1_100%] flex-wrap items-center gap-1.5 @min-[600px]/row:ml-auto @min-[600px]/row:flex-[0_0_auto]">
++            {buttons}
++            {since}
++            {x}
++            {item.url && <RowJump item={item} />}
++          </div>
++        </article>
++      </li>
++    );
++  }
+   return (
+     // A mini card: the chat's own question card in small, with every choice, x, time and Jump.
+     <li className="py-1" data-testid="ae-progress-move" data-item={item.id} data-kind={item.kind}>
+@@ -432,29 +557,9 @@ export function AeWaitingRow({
+       >
+         <div className="flex items-center gap-2">
+           <AeKindTag kind={item.kind} />
+-          {when && (
+-            <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground">
+-              since {when}
+-            </span>
+-          )}
+-          {clearable && !asking && !tick && (
+-            <button
+-              ref={xRef}
+-              type="button"
+-              aria-label={`Clear: ${item.text}`}
+-              className={cn(
+-                "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none max-md:min-h-11 max-md:min-w-11",
+-                !when && "ml-auto",
+-              )}
+-              onClick={() => {
+-                setBox(null);
+-                setAsking(true);
+-              }}
+-              data-testid="ae-row-x"
+-            >
+-              ×
+-            </button>
+-          )}
++          {!tick && !asking && <RowExplain item={item} />}
++          {since}
++          {x}
+         </div>
+         <p
+           className={cn(
+@@ -465,6 +570,8 @@ export function AeWaitingRow({
+         >
+           {item.text}
+         </p>
++        {failedLine}
++        {item.kind === "merge" && item.url && <MergeConflictLine url={item.url} />}
+         {tick ? (
+           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+             <span className={cn("text-[12.5px]", AMBER)} data-testid="ae-row-tick">
+@@ -477,15 +584,9 @@ export function AeWaitingRow({
+           <>
+             {!asking && (
+               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+-                <KindButtons
+-                  item={item}
+-                  promptOpen={promptOpen}
+-                  onAnswer={answer}
+-                  onBox={setBox}
+-                  onPrompt={setPromptOpen}
+-                />
++                {buttons}
+                 <span className="flex-1" />
+-                {item.url && <RowJump item={item} />}
++                {item.url && item.kind !== "conflict" && <RowJump item={item} />}
+               </div>
+             )}
+             {prompt && promptOpen && !asking && (
+@@ -515,6 +616,63 @@ export function AeWaitingRow({
+   );
+ }
+ 
++const isStep = (item: AeWaitingItem) => item.id.startsWith("step:");
++
++/** A merge waiting on the user whose pull request conflicts with its base: one red line. */
++function MergeConflictLine({ url }: { url: string }) {
++  if (!aeConflictItemFor(useAeWaitingShown(), url)) return null;
++  return (
++    <p className={cn("mt-0.5 text-[12.5px]", AE_CONFLICT_TEXT)} data-testid="ae-row-merge-conflict">
++      Merge conflicts with its base
++    </p>
++  );
++}
++
++/**
++ * Explain more on a mini card (3B): a small "?" beside the kind tag on a phone, the words on a
++ * desktop. Only a question card takes it; once asked, the chat answers in its own words.
++ */
++function RowExplain({ item }: { item: AeWaitingItem }) {
++  const [asked, setAsked] = useState(false);
++  if (!aeWaitingIsCard(item) || item.explain_asked || asked || !item.session_id) return null;
++  const ask = () => {
++    try {
++      aeExplainItem(item);
++      setAsked(true);
++    } catch (error) {
++      showToast(error instanceof Error ? error.message : "Could not queue it; try again.");
++    }
++  };
++  return (
++    <>
++      <button
++        type="button"
++        aria-label="Explain more"
++        title="Explain more"
++        className={cn(AE_EXPLAIN_Q, "md:hidden")}
++        onClick={ask}
++        data-testid="ae-row-explain-q"
++      >
++        ?
++      </button>
++      <button
++        type="button"
++        className={cn(AE_EXPLAIN, "py-0.5 text-[12.5px] max-md:hidden")}
++        onClick={ask}
++        data-testid="ae-row-explain"
++      >
++        <span
++          aria-hidden="true"
++          className="inline-flex size-[15px] items-center justify-center rounded-full border-[1.5px] border-current text-[10px] font-bold"
++        >
++          ?
++        </span>
++        Explain more
++      </button>
++    </>
++  );
++}
++
+ /** Jump: a chat link in the app, a pull request in a new tab. */
+ function RowJump({ item }: { item: AeWaitingItem }) {
+   const external = /^https?:/.test(item.url);
+@@ -561,12 +719,15 @@ export function AeWaitingInbox({
+   sessionId,
+   nowMs,
+   embedded = false,
++  byChat = false,
+ }: {
+   items: readonly AeWaitingItem[];
+   sessionId?: string | null;
+   nowMs: number;
+   /** Rows only, inside the Waiting on you list, which gives the heading. */
+   embedded?: boolean;
++  /** The master chat's inbox: a line per chat that opens its items (1B). */
++  byChat?: boolean;
+ }) {
+   const queued = useChatStore((s) => s.queuedMessages);
+   useAeActionsInFlight();
+@@ -675,16 +836,20 @@ export function AeWaitingInbox({
+           {aeInboxTitle(visible.length, groups.length)}
+         </h3>
+       )}
+-      {groups.map((group) => (
+-        <Group
+-          key={group.sessionId}
+-          group={group}
+-          heading={many}
+-          queued={queued}
+-          nowMs={nowMs}
+-          onClear={clear}
+-        />
+-      ))}
++      {byChat && !embedded ? (
++        <ByChat groups={groups} queued={queued} nowMs={nowMs} onClear={clear} />
++      ) : (
++        groups.map((group) => (
++          <Group
++            key={group.sessionId}
++            group={group}
++            heading={many}
++            queued={queued}
++            nowMs={nowMs}
++            onClear={clear}
++          />
++        ))
++      )}
+       {pending && (
+         <div
+           role="status"
+@@ -753,3 +918,191 @@ function Group({
+     </div>
+   );
+ }
++
++/** The inbox's width at which the chats list sits beside the open chat's items (1B). */
++const BY_CHAT_WIDE_PX = 720;
++
++/** Whether the element is at least `at` px wide; the ref is a callback, so a swapped element is watched. */
++function useWide(at: number): [boolean, (el: HTMLElement | null) => void] {
++  const [el, setEl] = useState<HTMLElement | null>(null);
++  const [wide, setWide] = useState(false);
++  useLayoutEffect(() => {
++    if (!el || typeof ResizeObserver === "undefined") return;
++    const check = () => setWide(el.clientWidth >= at);
++    check();
++    const watch = new ResizeObserver(check);
++    watch.observe(el);
++    return () => watch.disconnect();
++  }, [el, at]);
++  return [wide, setEl];
++}
++
++const CHEVRON_RIGHT = "M9 6l6 6l-6 6";
++const CHEVRON_DOWN = "M6 9l6 6l6 -6";
++
++/**
++ * The master chat's inbox, grouped by chat: a line per chat with what waits there and a count.
++ * Narrow, a line opens its items under it; from 720 px the lines sit left of the open chat's.
++ */
++function ByChat({
++  groups,
++  queued,
++  nowMs,
++  onClear,
++}: {
++  groups: readonly AeInboxGroup[];
++  queued: Parameters<typeof aeQueuedPosition>[1];
++  nowMs: number;
++  onClear: (item: AeWaitingItem, reason: AeDismissReason) => void;
++}) {
++  const [wide, ref] = useWide(BY_CHAT_WIDE_PX);
++  const detailId = useId();
++  // Undefined: nothing picked yet, so the first chat is open; null: every line folded.
++  const [picked, setPicked] = useState<string | null | undefined>(undefined);
++  const found = groups.find((g) => g.sessionId === picked);
++  const open = found ?? (picked === undefined || wide ? groups[0] : undefined);
++  const rows = (group: AeInboxGroup) =>
++    group.items.map((item) => (
++      <AeWaitingRow
++        key={item.id}
++        item={item}
++        queuedAt={aeQueuedPosition(item, queued)}
++        nowMs={nowMs}
++        onClear={(reason) => onClear(item, reason)}
++      />
++    ));
++  const line = (group: AeInboxGroup, index: number) => {
++    const isOpen = open?.sessionId === group.sessionId;
++    return (
++      <ChatLine
++        key={group.sessionId}
++        group={group}
++        first={index === 0}
++        open={isOpen}
++        wide={wide}
++        controls={isOpen ? detailId : undefined}
++        onClick={() => setPicked(isOpen && !wide ? null : group.sessionId)}
++      />
++    );
++  };
++  if (wide) {
++    return (
++      <div
++        ref={ref}
++        className="grid grid-cols-[300px_1fr] items-start gap-[14px]"
++        data-testid="ae-inbox-by-chat"
++        data-wide=""
++      >
++        <div>{groups.map(line)}</div>
++        {open && (
++          <div id={detailId} data-testid="ae-inbox-chat-detail">
++            <div className="flex items-baseline justify-between gap-2 pt-2">
++              <b className="min-w-0 truncate text-[13.5px] font-semibold">{open.title}</b>
++              {open.sessionId && (
++                <Link
++                  to={`/c/${encodeURIComponent(open.sessionId)}`}
++                  className="shrink-0 text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none max-md:inline-flex max-md:min-h-11 max-md:items-center"
++                  data-testid="ae-inbox-open-chat"
++                >
++                  Open chat ›
++                </Link>
++              )}
++            </div>
++            <ul>{rows(open)}</ul>
++          </div>
++        )}
++      </div>
++    );
++  }
++  return (
++    <div ref={ref} data-testid="ae-inbox-by-chat">
++      {groups.map((group, index) => (
++        <div
++          key={group.sessionId}
++          data-testid="ae-inbox-group"
++          data-stopped={group.stopped ? "" : undefined}
++        >
++          {line(group, index)}
++          {open?.sessionId === group.sessionId && (
++            <ul
++              id={detailId}
++              className="mb-1.5 ml-[9px] border-l-2 border-[#d4972a] pl-4"
++              data-testid="ae-inbox-chat-detail"
++            >
++              {rows(group)}
++            </ul>
++          )}
++        </div>
++      ))}
++    </div>
++  );
++}
++
++/** One chat's line: its dot, name, what waits there, a red mark, the count and a chevron. */
++function ChatLine({
++  group,
++  first,
++  open,
++  wide,
++  controls,
++  onClick,
++}: {
++  group: AeInboxGroup;
++  first: boolean;
++  open: boolean;
++  wide: boolean;
++  controls?: string;
++  onClick: () => void;
++}) {
++  const { line, mark } = aeChatSummary(group);
++  return (
++    <button
++      type="button"
++      aria-expanded={wide ? undefined : open}
++      aria-pressed={wide ? open : undefined}
++      aria-controls={controls}
++      className={cn(
++        "flex min-h-[52px] w-full cursor-pointer items-center gap-2.5 border-0 px-1.5 py-2 text-left focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none",
++        !first && "border-t border-foreground/10",
++        wide && open && "rounded-[10px] border border-foreground/[0.22] bg-background",
++      )}
++      onClick={onClick}
++      data-testid="ae-inbox-chat-line"
++      data-open={open ? "" : undefined}
++    >
++      <span
++        aria-hidden="true"
++        className={cn(
++          "mt-[5px] size-2 shrink-0 self-start rounded-full",
++          group.stopped ? "bg-red-500" : "bg-amber-500 dark:bg-[#e8a23a]",
++        )}
++      />
++      <span className="min-w-0 flex-1">
++        <b className="block text-[13.5px] leading-snug font-semibold wrap-anywhere">
++          {group.title}
++        </b>
++        <span className="text-xs text-muted-foreground">{line}</span>
++        {mark && (
++          <span className="ml-1.5 text-[11.5px] whitespace-nowrap text-red-600 dark:text-red-400">
++            {mark}
++          </span>
++        )}
++      </span>
++      <span
++        className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-foreground/30 bg-background px-1.5 text-[11.5px] font-bold"
++        aria-label={`${group.items.length} waiting`}
++      >
++        {group.items.length}
++      </span>
++      <svg
++        aria-hidden="true"
++        viewBox="0 0 24 24"
++        className="size-3.5 shrink-0 fill-none stroke-current stroke-2 text-muted-foreground"
++        strokeLinecap="round"
++        strokeLinejoin="round"
++      >
++        <path d={open && !wide ? CHEVRON_DOWN : CHEVRON_RIGHT} />
++      </svg>
++    </button>
++  );
++}
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 461b18c14ca0fc5ec82a6be4035575a996eaefe3..25f604a52ba48adaf069bec49a7cd18a2f5b0b67 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -1,3 +1,4 @@
++import { useAeComposerAnswer } from "@/lib/aeComposerAnswer";
+ import { aeParksThisTurn } from "@/lib/aeFamilyPrompts";
+ import { SelectionPopup } from "@/components/chat/SelectionPopup";
+ import { useLoadedConversations } from "@/hooks/useSidebarData";
+@@ -949,11 +950,14 @@ export function ChatPage() {
+       isOwner: isOwnerLevel(permissionLevel),
+     });
+ 
++  const aeComposerAnswer = useAeComposerAnswer(urlConvId);
+   const onSend = useCallback(
+     (text: string, files?: File[], replyDraft?: StoredReplyDraft) => {
+       if (!agentId) return;
+       // No server session yet (still creating) — nothing to POST to.
+       if (isTempConvId(urlConvId)) return;
++      // [ae] Text equal to one open card's choice answers that card.
++      if (!replyDraft && aeComposerAnswer(text, files)) return;
+       // An unbound coding clone (fork-source label) needs a directory before
+       // it can run: open the picker and stash this message to replay after
+       // the bind. Pin the prompt to THIS session so it replays here, never
+@@ -1013,6 +1017,7 @@ export function ChatPage() {
+       isUnreachable,
+       reconnect,
+       navigate,
++      aeComposerAnswer,
+     ],
+   );
+ 

@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:32:41 -0800
+Subject: [PATCH] [ae-patch] Warn for whichever GitHub counter runs out first
+ and name its biggest caller
+
+---
+ web/src/components/AeGithubLimitChip.test.tsx | 47 ++++++++++-
+ web/src/components/AeGithubLimitChip.tsx      | 12 +--
+ web/src/lib/aeGithubLimit.ts                  | 79 ++++++++++++++++---
+ 3 files changed, 123 insertions(+), 15 deletions(-)
+
+diff --git a/web/src/components/AeGithubLimitChip.test.tsx b/web/src/components/AeGithubLimitChip.test.tsx
+index fc75637a081ed1f7e544c57c7a2ea1a63de03c9f..52caf1c2becb440c956b29d8456fa2330be014c4 100644
+--- a/web/src/components/AeGithubLimitChip.test.tsx
++++ b/web/src/components/AeGithubLimitChip.test.tsx
+@@ -52,7 +52,9 @@ describe("AeGithubLimitChip", () => {
+     expect(chip).toHaveTextContent("50%");
+     fireEvent.click(chip);
+     expect(await screen.findByText(/At this pace it runs out about/)).toBeInTheDocument();
+-    expect(screen.getByText(/2,510 of 5,000 calls used this hour/)).toBeInTheDocument();
++    expect(
++      screen.getByText(/2,510 of 5,000 calls for other questions used this hour/),
++    ).toBeInTheDocument();
+   });
+ 
+   it.each([
+@@ -70,6 +72,37 @@ describe("AeGithubLimitChip", () => {
+     expect(screen.queryByTestId("ae-github-limit-chip")).toBeNull();
+   });
+ 
++  it("warns for the pull request counter alone, and names its biggest caller", async () => {
++    renderChip(
++      answer({
++        used: 100,
++        warn: false,
++        graphql: answer({ used: 4600 }),
++        callers: [
++          { label: "Server: merge watch", calls: 900, graphql: 0 },
++          { label: "Quarterly plan", calls: 1300, graphql: 1250 },
++          { label: "broken" },
++        ],
++      }),
++    );
++    fireEvent.click(await screen.findByRole("button", { name: /GitHub limit 92% used/ }));
++    expect(
++      await screen.findByText(
++        /4,600 of 5,000 calls for pull request questions used .* Quarterly plan, 1,250\./,
++      ),
++    ).toBeInTheDocument();
++  });
++
++  it("warns without numbers when GitHub only refused", async () => {
++    const none = { limit: null, used: null, resets_at: null, runs_out_at: null };
++    renderChip(answer({ warn: false, graphql: { ...none, remaining: 0, warn: true } }));
++    const chip = await screen.findByRole("button", { name: "GitHub limit used up; show details" });
++    expect(chip).toHaveTextContent("100%");
++    fireEvent.click(chip);
++    expect(await screen.findByText(/It refills within the hour/)).toBeInTheDocument();
++    expect(screen.getByText(/No calls for pull request questions are left/)).toBeInTheDocument();
++  });
++
+   it("says the limit is used up once it is empty", async () => {
+     renderChip(answer({ used: 5000, remaining: 0 }));
+     const chip = await screen.findByRole("button", {
+@@ -85,6 +118,18 @@ describe("the words", () => {
+     expect(state && aeGithubPercent(state)).toBe(99);
+   });
+ 
++  it("shows the counter that runs out first, an empty one before all", () => {
++    const later = answer({ used: 4000, runs_out_at: now() + 900 });
++    const sooner = answer({ used: 3000, runs_out_at: now() + 300 });
++    const empty = answer({ used: 5000 });
++    const shown = (rest: object, graphql: object) =>
++      parseAeGithubLimit({ ...rest, graphql, callers: "odd" })?.asks;
++    expect(shown(later, sooner)).toBe("pull request questions");
++    expect(shown(sooner, later)).toBe("other questions");
++    expect(shown(sooner, empty)).toBe("pull request questions");
++    expect(shown(answer({ resets_at: now() - 5 }), later)).toBe("pull request questions");
++  });
++
+   it("names only the refill when the pace lasts", () => {
+     const state = parseAeGithubLimit(answer({ runs_out_at: null }));
+     expect(state && aeGithubLimitText(state)).toMatch(/^It refills at /);
+diff --git a/web/src/components/AeGithubLimitChip.tsx b/web/src/components/AeGithubLimitChip.tsx
+index e4dd25adee3d028507a3b94ec6192404079075d0..c3140771306d724d7cf19a67a080df79b6618f85 100644
+--- a/web/src/components/AeGithubLimitChip.tsx
++++ b/web/src/components/AeGithubLimitChip.tsx
+@@ -14,7 +14,12 @@ import {
+   PopoverTitle,
+   PopoverTrigger,
+ } from "@/components/ui/popover";
+-import { aeGithubLimitText, aeGithubPercent, useAeGithubLimit } from "@/lib/aeGithubLimit";
++import {
++  aeGithubLimitNumbers,
++  aeGithubLimitText,
++  aeGithubPercent,
++  useAeGithubLimit,
++} from "@/lib/aeGithubLimit";
+ import { cn } from "@/lib/utils";
+ 
+ /** GitHub's cat as an outline; lucide dropped its brand icons. */
+@@ -66,10 +71,7 @@ export function AeGithubLimitChip() {
+           <PopoverTitle>{title}</PopoverTitle>
+           <PopoverDescription>{aeGithubLimitText(state)}</PopoverDescription>
+         </PopoverHeader>
+-        <p className="text-xs text-muted-foreground tabular-nums">
+-          {state.used.toLocaleString()} of {state.limit.toLocaleString()} calls used this hour,
+-          shared by every chat.
+-        </p>
++        <p className="text-xs text-muted-foreground tabular-nums">{aeGithubLimitNumbers(state)}</p>
+       </PopoverContent>
+     </Popover>
+   );
+diff --git a/web/src/lib/aeGithubLimit.ts b/web/src/lib/aeGithubLimit.ts
+index d36fc158e340fc5226b746f823bb121367ae0172..a2b1548fe134a57e4544d633edbb4ec199831121 100644
+--- a/web/src/lib/aeGithubLimit.ts
++++ b/web/src/lib/aeGithubLimit.ts
+@@ -2,6 +2,8 @@
+ // /v1/ae/github-limit`, which the server answers from memory. The limit is one
+ // count shared by every chat and the server, and when it is empty merges and
+ // checks stop until it refills. The server decides `warn`; this file words it.
++// GitHub counts pull request questions (GraphQL) apart from the others (REST),
++// so the one that runs out first is shown, with its biggest caller (2026-12-23).
+ 
+ import { useQuery } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+@@ -10,24 +12,68 @@ export const AE_GITHUB_LIMIT_QUERY_KEY = ["ae", "github-limit"] as const;
+ const POLL_MS = 60_000;
+ 
+ export interface AeGithubLimit {
++  /** `limit` and `used` are both 0 when GitHub only said that nothing is left. */
+   limit: number;
+   used: number;
+-  /** Unix seconds. */
+-  resetsAt: number;
++  /** Unix seconds; `null` when GitHub has not said. */
++  resetsAt: number | null;
+   /** Unix seconds; `null` when the present pace lasts to the refill. */
+   runsOutAt: number | null;
++  /** Which of GitHub's two counters this is. */
++  asks: "pull request questions" | "other questions";
++  /** Who used it most in the last hour. */
++  biggest: { label: string; calls: number } | null;
+ }
+ 
+-/** The answer while the server warns, else `null` (no warning, no count, or not readable). */
+-export function parseAeGithubLimit(answer: unknown): AeGithubLimit | null {
++/** One counter while the server warns about it, else `null`. */
++function parseCounter(answer: unknown, asks: AeGithubLimit["asks"]): AeGithubLimit | null {
+   const row = (answer ?? {}) as Record<string, unknown>;
+   const { limit, used, resets_at: resetsAt, runs_out_at: runsOutAt } = row;
+   if (row.warn !== true) return null;
++  const known = { asks, biggest: null };
++  if (row.remaining === 0 && typeof limit !== "number") {
++    return { ...known, limit: 0, used: 0, resetsAt: null, runsOutAt: null };
++  }
+   if (typeof limit !== "number" || typeof used !== "number" || typeof resetsAt !== "number") {
+     return null;
+   }
+-  if (!(limit > 0)) return null;
+-  return { limit, used, resetsAt, runsOutAt: typeof runsOutAt === "number" ? runsOutAt : null };
++  if (!(limit > 0) || resetsAt * 1000 <= Date.now()) return null;
++  return {
++    ...known,
++    limit,
++    used,
++    resetsAt,
++    runsOutAt: typeof runsOutAt === "number" ? runsOutAt : null,
++  };
++}
++
++/** Who used this counter most: a caller's `graphql` calls, or the rest of its `calls`. */
++function biggestCaller(callers: unknown, asks: AeGithubLimit["asks"]): AeGithubLimit["biggest"] {
++  let biggest: AeGithubLimit["biggest"] = null;
++  for (const row of Array.isArray(callers) ? callers : []) {
++    const { label, calls, graphql } = (row ?? {}) as Record<string, unknown>;
++    if (typeof label !== "string" || typeof calls !== "number" || typeof graphql !== "number") {
++      continue;
++    }
++    const used = asks === "pull request questions" ? graphql : calls - graphql;
++    if (used > (biggest?.calls ?? 0)) biggest = { label, calls: used };
++  }
++  return biggest;
++}
++
++/** The counter that runs out first while the server warns, else `null` (no warning, no count, or
++ * not readable). */
++export function parseAeGithubLimit(answer: unknown): AeGithubLimit | null {
++  const row = (answer ?? {}) as Record<string, unknown>;
++  const ends = (state: AeGithubLimit) =>
++    state.used >= state.limit ? 0 : (state.runsOutAt ?? Number.POSITIVE_INFINITY);
++  const [first] = [
++    parseCounter(row, "other questions"),
++    parseCounter(row.graphql, "pull request questions"),
++  ]
++    .filter((state) => state !== null)
++    .sort((a, b) => (ends(a) < ends(b) ? -1 : ends(a) > ends(b) ? 1 : 0));
++  return first ? { ...first, biggest: biggestCaller(row.callers, first.asks) } : null;
+ }
+ 
+ async function fetchAeGithubLimit(): Promise<AeGithubLimit | null> {
+@@ -43,14 +89,16 @@ export function useAeGithubLimit(): AeGithubLimit | null {
+     queryFn: fetchAeGithubLimit,
+     // At the refill the warning is over: ask then, not up to a minute later.
+     refetchInterval: ({ state }) => {
+-      const left = state.data ? state.data.resetsAt * 1000 - Date.now() : POLL_MS;
++      const refill = state.data?.resetsAt;
++      const left = refill ? refill * 1000 - Date.now() : POLL_MS;
+       return left > 0 ? Math.min(left + 1000, POLL_MS) : POLL_MS;
+     },
+     staleTime: POLL_MS / 2,
+     retry: false,
+   });
+   // A server that stopped answering must not leave an old warning on screen.
+-  if (isError || !data || data.resetsAt * 1000 <= Date.now()) return null;
++  if (isError || !data) return null;
++  if (data.resetsAt !== null && data.resetsAt * 1000 <= Date.now()) return null;
+   return data;
+ }
+ 
+@@ -68,8 +116,21 @@ function clock(seconds: number): string {
+ 
+ /** What the badge means, in one or two plain sentences. */
+ export function aeGithubLimitText(state: AeGithubLimit): string {
+-  const refill = `It refills at ${clock(state.resetsAt)}.`;
++  const refill =
++    state.resetsAt === null
++      ? "It refills within the hour."
++      : `It refills at ${clock(state.resetsAt)}.`;
+   if (state.used >= state.limit) return `Merges and checks wait until the refill. ${refill}`;
+   if (state.runsOutAt === null) return refill;
+   return `At this pace it runs out about ${clock(state.runsOutAt)}, and merges and checks stop. ${refill}`;
+ }
++
++/** Which counter it is, how much of it is gone, and who used it most. */
++export function aeGithubLimitNumbers({ limit, used, asks, biggest }: AeGithubLimit): string {
++  const count =
++    limit > 0
++      ? `${used.toLocaleString()} of ${limit.toLocaleString()} calls for ${asks} used this hour, shared by every chat.`
++      : `No calls for ${asks} are left this hour, for any chat.`;
++  if (!biggest) return count;
++  return `${count} Most in the last hour: ${biggest.label}, ${biggest.calls.toLocaleString()}.`;
++}

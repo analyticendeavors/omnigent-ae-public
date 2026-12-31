@@ -113,13 +113,21 @@ async def test_the_relay_posts_both_vaults_tags_entra_dates_and_the_host_key(
         transport=httpx.MockTransport(handler),
         out=out,
         extra_vaults=["web-vault"],
-        host_env=_host_file(tmp_path, f"CLAUDE_CODE_OAUTH_TOKEN={SENTINEL}"),
+        host_env=_host_file(
+            tmp_path,
+            f"CLAUDE_CODE_OAUTH_TOKEN={SENTINEL}\nAE_AZURE_OPENAI_BACKUP_KEY={SENTINEL}\n"
+            f"AE_AZURE_OPENAI_BACKUP_SC_KEY={SENTINEL}",
+        ),
     )
     assert code == 0, out.getvalue()
     body = json.loads(calls[0].content)
     assert SENTINEL not in calls[0].content.decode()
     assert SENTINEL[:3] not in json.dumps(body["secrets"])
-    assert body["host"] == {"CLAUDE_CODE_OAUTH_TOKEN": True}
+    assert body["host"] == {
+        "CLAUDE_CODE_OAUTH_TOKEN": True,
+        "AE_AZURE_OPENAI_BACKUP_KEY": True,
+        "AE_AZURE_OPENAI_BACKUP_SC_KEY": True,
+    }
     assert [v["vault"] for v in body["vaults"]] == ["web-vault"]
     cost = next(s for s in body["secrets"] if s["name"] == "azure-cost-client-secret")
     # The latest of the app's two end dates, joined through the tag (case does not matter).
@@ -163,11 +171,20 @@ async def test_a_part_that_cannot_be_read_is_left_out_and_the_run_fails(tmp_path
         ("SOMETHING_ELSE=1", False),
     ],
 )
+@pytest.mark.parametrize(
+    "key",
+    ["CLAUDE_CODE_OAUTH_TOKEN", "AE_AZURE_OPENAI_BACKUP_KEY", "AE_AZURE_OPENAI_BACKUP_SC_KEY"],
+)
 def test_the_host_key_check_keeps_a_yes_or_no_only(
-    tmp_path: Path, line: str, present: bool
+    tmp_path: Path, line: str, present: bool, key: str
 ) -> None:
-    got = secrets_relay.host_keys(_host_file(tmp_path, line))
-    assert got == {"CLAUDE_CODE_OAUTH_TOKEN": present}
+    got = secrets_relay.host_keys(
+        _host_file(tmp_path, line.replace("CLAUDE_CODE_OAUTH_TOKEN", key))
+    )
+    expected = dict.fromkeys(secrets_meta.HOST_VAULT_NAMES, False)
+    expected[key] = present
+    assert got == expected
+    assert SENTINEL not in json.dumps(got)
     assert secrets_relay.host_keys(tmp_path / "nope.env") is None
 
 

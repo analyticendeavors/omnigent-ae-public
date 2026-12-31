@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:56:56 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the browser pane
+ screenshot
+
+Capture a chat that is not on screen directly again, read the on-screen chat
+fresh after each wait, re-select the agent tab before the retry, stop when the
+relay unmounted, race each frame wait with a timer, retry a blank capture and
+keep the underlying error text when both attempts fail.
+---
+ .../useBrowserAgentRelay.snapshot.test.ts     |  12 ++-
+ web/src/hooks/useBrowserAgentRelay.test.tsx   |  19 ++--
+ web/src/hooks/useBrowserAgentRelay.ts         |  15 ++-
+ web/src/hooks/useBrowserTabs.test.tsx         |  11 +-
+ web/src/lib/aeBrowserRevealAgentTab.test.ts   | 101 ++++++++++++++----
+ web/src/lib/aeBrowserRevealAgentTab.ts        |  80 +++++++++-----
+ 6 files changed, 170 insertions(+), 68 deletions(-)
+
+diff --git a/web/src/hooks/useBrowserAgentRelay.snapshot.test.ts b/web/src/hooks/useBrowserAgentRelay.snapshot.test.ts
+index 49e09a4499e71fd76e2e87f54c5a2e1681d25d9d..f927b123104b0cf38e673a280874e691ec85961c 100644
+--- a/web/src/hooks/useBrowserAgentRelay.snapshot.test.ts
++++ b/web/src/hooks/useBrowserAgentRelay.snapshot.test.ts
+@@ -34,7 +34,7 @@ describe("SNAPSHOT_JS visibility walk", () => {
+     document.body.innerHTML = `<h1>hello</h1><div data-size="0x0" style="position:absolute">${DIALOG}</div>`;
+     const { tree } = snapshot();
+     expect(tree).toContain('heading "hello"');
+-    expect(tree).toContain('dialog');
++    expect(tree).toContain("dialog");
+     expect(tree).toContain('heading "Add link"');
+     expect(tree).toContain('radio "YouTube"');
+     expect(tree).toContain('textbox "Title"');
+@@ -81,8 +81,9 @@ describe("SNAPSHOT_JS visibility walk", () => {
+     document.body.innerHTML = `<iframe></iframe>`;
+     const frame = document.querySelector("iframe")!;
+     // The frame is another realm: give its Element.prototype the same size stub.
+-    (frame.contentWindow as unknown as Window & typeof globalThis).Element.prototype.getBoundingClientRect =
+-      Element.prototype.getBoundingClientRect;
++    (
++      frame.contentWindow as unknown as Window & typeof globalThis
++    ).Element.prototype.getBoundingClientRect = Element.prototype.getBoundingClientRect;
+     const doc = frame.contentDocument!;
+     doc.body.innerHTML = `<button>InFrame</button>`;
+     expect(snapshot().tree).toContain('button "InFrame"');
+@@ -91,8 +92,9 @@ describe("SNAPSHOT_JS visibility walk", () => {
+   it("skips the document of a visibility:hidden iframe", () => {
+     document.body.innerHTML = `<iframe style="visibility:hidden"></iframe><button>Shown</button>`;
+     const frame = document.querySelector("iframe")!;
+-    (frame.contentWindow as unknown as Window & typeof globalThis).Element.prototype.getBoundingClientRect =
+-      Element.prototype.getBoundingClientRect;
++    (
++      frame.contentWindow as unknown as Window & typeof globalThis
++    ).Element.prototype.getBoundingClientRect = Element.prototype.getBoundingClientRect;
+     frame.contentDocument!.body.innerHTML = `<button>InHiddenFrame</button>`;
+     const { tree } = snapshot();
+     expect(tree).toContain('button "Shown"');
+diff --git a/web/src/hooks/useBrowserAgentRelay.test.tsx b/web/src/hooks/useBrowserAgentRelay.test.tsx
+index 4f6c8decc976912c788fe30c5666f831188d14a5..bf489bfcebc786244aa6d8325f5cda10cebf9374 100644
+--- a/web/src/hooks/useBrowserAgentRelay.test.tsx
++++ b/web/src/hooks/useBrowserAgentRelay.test.tsx
+@@ -26,10 +26,7 @@ import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+ import type { BrowserActionRequestEvent } from "@/lib/events";
+ import { SNAPSHOT_JS, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+ import { AE_DESKTOP_WALK_NOTE } from "@/lib/aeBrowserTypedAction";
+-import {
+-  AE_AGENT_TAB_HIDDEN_ERROR,
+-  AE_OTHER_CHAT_ON_SCREEN_ERROR,
+-} from "@/lib/aeBrowserRevealAgentTab";
++import { AE_AGENT_TAB_HIDDEN_HINT } from "@/lib/aeBrowserRevealAgentTab";
+ import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+ const CONV = "conv_relay";
+@@ -229,7 +226,7 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
+     expect(resultUrl).toContain(`/v1/sessions/${BACKGROUND}/browser/action_result/`);
+   });
+ 
+-  it("AE: refuses the source session's screenshot with a clear error when another chat is on screen", async () => {
++  it("completes the source session's screenshot when the visible session changes mid-claim", async () => {
+     const bridge = installBridge();
+     let resolveClaim!: (response: Response) => void;
+     authenticatedFetch
+@@ -246,9 +243,12 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
+     hook.rerender({ id: "conv_visible_B" });
+     resolveClaim(WON);
+     await vi.waitFor(() =>
+-      expect(postedResult().result).toEqual({ ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR }),
++      expect(postedResult().result).toEqual({
++        ok: true,
++        data_url: "data:image/png;base64,AAA",
++      }),
+     );
+-    expect(bridge.browserScreenshot).not.toHaveBeenCalled();
++    expect(bridge.browserScreenshot).toHaveBeenCalledWith("conv_background_A");
+     expect(authenticatedFetch.mock.calls[0][0]).toContain(
+       "/v1/sessions/conv_background_A/browser/action_claim/",
+     );
+@@ -814,7 +814,10 @@ describe("useBrowserAgentRelay — action dispatch", () => {
+     });
+     installBridge({ browserScreenshot: vi.fn().mockRejectedValue(new Error("UnknownVizError")) });
+     await runAction(actionEvent("screenshot"));
+-    expect(postedResult().result).toEqual({ ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR });
++    const result = postedResult().result as { ok: boolean; error: string };
++    expect(result.ok).toBe(false);
++    expect(result.error).toContain("UnknownVizError");
++    expect(result.error).toContain(AE_AGENT_TAB_HIDDEN_HINT);
+     writeSessionWorkspaceState(CONV, { openBrowsers: [], selectedBrowserId: null });
+   });
+ 
+diff --git a/web/src/hooks/useBrowserAgentRelay.ts b/web/src/hooks/useBrowserAgentRelay.ts
+index a1db0a57c740bf0395fbbe7c4b1c8cb02e53794b..dfee2a339aef44e1053bc09ea97ad75b3d2f1115 100644
+--- a/web/src/hooks/useBrowserAgentRelay.ts
++++ b/web/src/hooks/useBrowserAgentRelay.ts
+@@ -9,7 +9,7 @@
+  *  desktop build that predates the `browser*` bridge is treated as unsupported,
+  *  so the relay never claims an action it couldn't fulfill. */
+ import { useEffect, useRef } from "react";
+-import { aeCaptureAgentTab } from "@/lib/aeBrowserRevealAgentTab";
++import { aeCaptureAgentTab, type AeCaptureView } from "@/lib/aeBrowserRevealAgentTab";
+ import { AGENT_BROWSER_TAB_ID } from "@/hooks/useBrowserTabs";
+ import {
+   AE_BLANK_CAPTURE_ERROR,
+@@ -276,7 +276,7 @@ async function dispatch(
+   sourceHostId: string | null,
+   rememberedArcaHostId: string | null,
+   sourceIsArcaHost: boolean,
+-  mountedConversationId?: string | null,
++  view: AeCaptureView,
+ ): Promise<ActionResult> {
+   try {
+     switch (action) {
+@@ -316,7 +316,7 @@ async function dispatch(
+         const r = await aeCaptureAgentTab(
+           () => shoot(conversationId),
+           conversationId,
+-          mountedConversationId,
++          view,
+           AGENT_BROWSER_TAB_ID,
+         );
+         if (!r?.ok || !r.dataUrl) return { ok: false, error: r?.error ?? "No browser open" };
+@@ -440,6 +440,13 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
+   const queryClient = useQueryClient();
+   const mountedRef = useRef(conversationId);
+   mountedRef.current = conversationId;
++  const aliveRef = useRef(true);
++  useEffect(() => {
++    aliveRef.current = true;
++    return () => {
++      aliveRef.current = false;
++    };
++  }, []);
+   useEffect(() => {
+     if (!relayEnabled) return;
+     if (!supportsBrowser()) return;
+@@ -500,7 +507,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
+             sourceHostId,
+             rememberedArcaHostId,
+             sourceIsArcaHost,
+-            mountedRef.current,
++            { mounted: () => mountedRef.current, alive: () => aliveRef.current },
+           );
+       await postResult(sourceConversationId, evt.actionId, claimToken, result);
+     };
+diff --git a/web/src/hooks/useBrowserTabs.test.tsx b/web/src/hooks/useBrowserTabs.test.tsx
+index 6c43cca978cc5d43d4e6831d76ef487839dc9583..162f4ba5062e70945b89ba16543bc5d5de1e94a7 100644
+--- a/web/src/hooks/useBrowserTabs.test.tsx
++++ b/web/src/hooks/useBrowserTabs.test.tsx
+@@ -163,14 +163,19 @@ describe("browser soft tabs", () => {
+     act(() => result.current.add());
+     const selected = result.current.selected;
+     await act(async () => {
+-      await aeCaptureAgentTab(async () => ({ ok: true }), "session-b", null, AGENT_BROWSER_TAB_ID);
++      await aeCaptureAgentTab(
++        async () => ({ ok: true, dataUrl: "data:image/png;base64,AA" }),
++        "session-b",
++        { mounted: () => "session-a", alive: () => true },
++        AGENT_BROWSER_TAB_ID,
++      );
+     });
+     expect(result.current.selected).toBe(selected);
+     await act(async () => {
+       await aeCaptureAgentTab(
+-        async () => ({ ok: true }),
+-        "session-a",
++        async () => ({ ok: true, dataUrl: "data:image/png;base64,AA" }),
+         "session-a",
++        { mounted: () => "session-a", alive: () => true },
+         AGENT_BROWSER_TAB_ID,
+       );
+     });
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.test.ts b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+index 30fbca9a869a9c6321a5dbf9c09687f6ad371a30..dc0fa061a6c5d71dab74c875e36a477ea48251f6 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.test.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.test.ts
+@@ -1,7 +1,7 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+-  AE_AGENT_TAB_HIDDEN_ERROR,
+-  AE_OTHER_CHAT_ON_SCREEN_ERROR,
++  AE_AGENT_TAB_HIDDEN_HINT,
++  AE_FRAME_WAIT_MS,
+   aeCaptureAgentTab,
+   onAgentTabRevealRequest,
+ } from "./aeBrowserRevealAgentTab";
+@@ -9,6 +9,10 @@ import { writeSessionWorkspaceState } from "./sessionWorkspaceState";
+ 
+ const AGENT = "agent-browser";
+ const ok = { ok: true, dataUrl: "data:image/png;base64,AAAA" };
++const blank = { ok: true, dataUrl: "data:image/png;base64," };
++const viewing = (id: string | null = "c1", alive = () => true) => ({ mounted: () => id, alive });
++const showOther = () =>
++  writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
+ 
+ describe("aeCaptureAgentTab", () => {
+   beforeEach(() => {
+@@ -22,49 +26,108 @@ describe("aeCaptureAgentTab", () => {
+     const reveal = vi.fn();
+     const off = onAgentTabRevealRequest(reveal);
+     const capture = vi.fn().mockResolvedValue(ok);
+-    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual(ok);
+     expect(reveal).not.toHaveBeenCalled();
+     off();
+   });
+ 
+   it("selects the agent tab first when the pane shows another tab", async () => {
+-    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
++    showOther();
+     const order: string[] = [];
+     const off = onAgentTabRevealRequest((id) => order.push(`reveal:${id}`));
+     const capture = vi.fn(async () => {
+       order.push("capture");
+       return ok;
+     });
+-    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual(ok);
+     expect(order).toEqual(["reveal:c1", "capture"]);
+     off();
+   });
+ 
+-  it("retries once, then names the hidden agent tab", async () => {
+-    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
+-    const capture = vi.fn().mockRejectedValue(new Error("UnknownVizError"));
+-    const r = await aeCaptureAgentTab(capture, "c1", "c1", AGENT);
+-    expect(capture).toHaveBeenCalledTimes(2);
+-    expect(r).toEqual({ ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR });
++  it("captures a chat that is not on screen directly, with no switch", async () => {
++    showOther();
++    const reveal = vi.fn();
++    const off = onAgentTabRevealRequest(reveal);
++    const capture = vi.fn().mockResolvedValue(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", viewing("c2"), AGENT)).toEqual(ok);
++    expect(reveal).not.toHaveBeenCalled();
++    off();
+   });
+ 
+-  it("returns a clear error for a chat that is not on screen, with no switch", async () => {
+-    writeSessionWorkspaceState("c1", { openBrowsers: [AGENT, "t2"], selectedBrowserId: "t2" });
++  it("skips the reveal when the user switched chats during the waits, then capture directly", async () => {
++    showOther();
++    let mounted = "c1";
+     const reveal = vi.fn();
+     const off = onAgentTabRevealRequest(reveal);
+-    const capture = vi.fn();
+-    const r = await aeCaptureAgentTab(capture, "c1", "c2", AGENT);
+-    expect(r).toEqual({ ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR });
+-    expect(capture).not.toHaveBeenCalled();
+-    expect(reveal).not.toHaveBeenCalled();
++    const capture = vi.fn().mockRejectedValueOnce(new Error("UnknownVizError"));
++    capture.mockResolvedValue(ok);
++    const p = aeCaptureAgentTab(
++      capture,
++      "c1",
++      { mounted: () => mounted, alive: () => true },
++      AGENT,
++    );
++    mounted = "c2";
++    expect(await p).toEqual(ok);
++    expect(reveal).toHaveBeenCalledTimes(1);
++    off();
++  });
++
++  it("re-selects the agent tab before the retry", async () => {
++    showOther();
++    const reveal = vi.fn();
++    const off = onAgentTabRevealRequest(reveal);
++    const capture = vi.fn().mockRejectedValueOnce(new Error("x")).mockResolvedValue(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual(ok);
++    expect(reveal).toHaveBeenCalledTimes(2);
+     off();
+   });
+ 
++  it("stops without capturing once the relay unmounted", async () => {
++    showOther();
++    const capture = vi.fn().mockResolvedValue(ok);
++    const r = await aeCaptureAgentTab(
++      capture,
++      "c1",
++      viewing("c1", () => false),
++      AGENT,
++    );
++    expect(r.ok).toBe(false);
++    expect(capture).not.toHaveBeenCalled();
++  });
++
++  it("still captures when animation frames never fire", async () => {
++    showOther();
++    vi.stubGlobal("requestAnimationFrame", () => 0);
++    const capture = vi.fn().mockResolvedValue(ok);
++    const started = Date.now();
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual(ok);
++    expect(Date.now() - started).toBeLessThan(AE_FRAME_WAIT_MS * 4);
++  });
++
++  it("retries once on a blank capture after a reveal", async () => {
++    showOther();
++    const capture = vi.fn().mockResolvedValueOnce(blank).mockResolvedValue(ok);
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual(ok);
++    expect(capture).toHaveBeenCalledTimes(2);
++  });
++
++  it("keeps the underlying error and adds the agent tab hint when both attempts fail", async () => {
++    showOther();
++    const capture = vi.fn().mockRejectedValue(new Error("UnknownVizError"));
++    const r = await aeCaptureAgentTab(capture, "c1", viewing(), AGENT);
++    expect(capture).toHaveBeenCalledTimes(2);
++    expect(r.ok).toBe(false);
++    expect(r.error).toContain("UnknownVizError");
++    expect(r.error).toContain(AE_AGENT_TAB_HIDDEN_HINT);
++  });
++
+   it("passes a plain failure through when no switch was needed", async () => {
+     const capture = vi.fn().mockResolvedValue({ ok: false, error: "No browser open" });
+-    expect(await aeCaptureAgentTab(capture, "c1", "c1", AGENT)).toEqual({
++    expect(await aeCaptureAgentTab(capture, "c1", viewing(), AGENT)).toEqual({
+       ok: false,
+       error: "No browser open",
+     });
++    expect(capture).toHaveBeenCalledTimes(1);
+   });
+ });
+diff --git a/web/src/lib/aeBrowserRevealAgentTab.ts b/web/src/lib/aeBrowserRevealAgentTab.ts
+index f78bfc95d4fadb403d7c45bea0c02b70dfb46d01..2bac78f9cd007fb5a41d0a5b9a9005a8bfd722db 100644
+--- a/web/src/lib/aeBrowserRevealAgentTab.ts
++++ b/web/src/lib/aeBrowserRevealAgentTab.ts
+@@ -8,17 +8,17 @@
+  * retry after `AE_REVEAL_RETRY_MS`) and then captures. Other actions and chats
+  * that are not on screen never switch tabs.
+  */
++import { AE_BLANK_CAPTURE_ERROR, aeIsBlankCapture } from "@/lib/aeBrowserTypedAction";
+ import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+ 
+ export const AE_REVEAL_RETRY_MS = 300;
+ 
+-export const AE_OTHER_CHAT_ON_SCREEN_ERROR =
+-  "Another chat is on screen, so this chat's agent tab cannot be captured. Ask the user to " +
+-  "switch to this chat, then call browser_screenshot again.";
+-
+-export const AE_AGENT_TAB_HIDDEN_ERROR =
++export const AE_AGENT_TAB_HIDDEN_HINT =
+   "The pane is showing another tab; the agent tab was not visible. Retry, or open the Agent tab.";
+ 
++/** Longest wait for one animation frame; frames do not fire in a minimised window. */
++export const AE_FRAME_WAIT_MS = 100;
++
+ const listeners = new Set<(conversationId: string) => void>();
+ 
+ /** `useBrowserTabs` subscribes: select the agent tab of this conversation. */
+@@ -33,14 +33,17 @@ export interface AeCaptureResult {
+   error?: string;
+ }
+ 
+-const nextFrame = () =>
+-  new Promise<void>((resolve) => {
+-    requestAnimationFrame(() => resolve());
+-  });
+ const sleep = (ms: number) =>
+   new Promise<void>((resolve) => {
+     setTimeout(resolve, ms);
+   });
++const nextFrame = () =>
++  Promise.race([
++    new Promise<void>((resolve) => {
++      requestAnimationFrame(() => resolve());
++    }),
++    sleep(AE_FRAME_WAIT_MS),
++  ]);
+ 
+ /** True when the pane of this chat has another browser tab selected. */
+ export function aePaneShowsOtherTab(conversationId: string, agentTabId: string): boolean {
+@@ -48,37 +51,56 @@ export function aePaneShowsOtherTab(conversationId: string, agentTabId: string):
+   return !!selected && selected !== agentTabId;
+ }
+ 
+-/** Capture the agent view, selecting the agent tab first when the pane shows
+- *  another one. `mountedConversationId` is the chat on screen. Never throws. */
++export interface AeCaptureView {
++  /** The chat on screen now, read fresh each time (null or undefined: unknown). */
++  mounted: () => string | null | undefined;
++  /** False once the relay has unmounted. */
++  alive: () => boolean;
++}
++
++const usable = (r: AeCaptureResult | undefined): boolean =>
++  !!r?.ok && !!r.dataUrl && !aeIsBlankCapture(r.dataUrl);
++
++/** Capture the agent view. When the chat is on screen and its pane shows another
++ *  tab, select the agent tab first, wait for it to paint, capture, and retry once
++ *  (re-selecting the tab if the user picked another). A chat that is not on screen
++ *  is captured directly, as before. Never throws. */
+ export async function aeCaptureAgentTab(
+   capture: () => Promise<AeCaptureResult>,
+   sourceConversationId: string,
+-  mountedConversationId: string | null | undefined,
++  view: AeCaptureView,
+   agentTabId: string,
+ ): Promise<AeCaptureResult> {
+-  if (mountedConversationId && mountedConversationId !== sourceConversationId) {
+-    return { ok: false, error: AE_OTHER_CHAT_ON_SCREEN_ERROR };
+-  }
+-  const revealed = aePaneShowsOtherTab(sourceConversationId, agentTabId);
++  const stopped: AeCaptureResult = { ok: false, error: "browser relay context changed" };
++  const viewed = () => {
++    const mounted = view.mounted();
++    return mounted == null || mounted === sourceConversationId;
++  };
++  const reveal = async (): Promise<boolean> => {
++    if (!viewed() || !aePaneShowsOtherTab(sourceConversationId, agentTabId)) return false;
++    for (const listener of listeners) listener(sourceConversationId);
++    await nextFrame();
++    await nextFrame();
++    return true;
++  };
+   const attempt = async (): Promise<AeCaptureResult> => {
+     try {
+       const r = await capture();
+-      if (r?.ok) return r;
+-      return { ok: false, error: r?.error ?? "No browser open" };
++      return r ?? { ok: false, error: "No browser open" };
+     } catch (e) {
+       return { ok: false, error: (e as Error).message };
+     }
+   };
+-  if (revealed) {
+-    for (const listener of listeners) listener(sourceConversationId);
+-    await nextFrame();
+-    await nextFrame();
+-  }
++  const revealed = await reveal();
++  if (!view.alive()) return stopped;
+   let result = await attempt();
+-  if (!result.ok && revealed) {
+-    await sleep(AE_REVEAL_RETRY_MS);
+-    result = await attempt();
+-  }
+-  if (!result.ok && revealed) return { ok: false, error: AE_AGENT_TAB_HIDDEN_ERROR };
+-  return result;
++  if (usable(result) || !revealed) return result;
++  await sleep(AE_REVEAL_RETRY_MS);
++  if (!view.alive()) return stopped;
++  await reveal();
++  if (!view.alive()) return stopped;
++  result = await attempt();
++  if (usable(result)) return result;
++  const why = result.ok ? AE_BLANK_CAPTURE_ERROR : (result.error ?? "No browser open");
++  return { ok: false, error: `Screenshot failed: ${why} ${AE_AGENT_TAB_HIDDEN_HINT}` };
+ }

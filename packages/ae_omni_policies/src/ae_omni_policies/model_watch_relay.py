@@ -20,6 +20,15 @@ One pass:
 4. Post the pass to ``POST /v1/ae/model-watch``, even when nothing was asked, so the Admin Center
    can tell the timer is alive.
 
+5. Azure OpenAI (2026-12-02): after the Claude pass, read the host's OmniGent config, list the
+   models on each Azure OpenAI resource its gateway providers use (``GET {base_url}models``
+   with the provider's key: the environment, else that one line of the host's env file
+   ``/secure/env/omnigent-host.env``, which this unit does not load whole), and report ids newer
+   than a deployed model of the same family (``azure`` in the report; the server files one
+   reminder per id). A resource
+   without a key, or one that fails, is noted and skipped; nothing else in the pass depends on
+   it. Ids already reported are kept in the state file and never sent again.
+
 ``--seed ID`` forces one id through as a candidate even when it is known (to prove the whole path
 with ``claude-fable-5-2``). ``--dry-run`` prints the report instead of posting.
 """
@@ -40,10 +49,15 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+import yaml
+from omnigent.config import load_global_config
+from omnigent.errors import OmnigentError
+from omnigent.onboarding.provider_config import load_providers
 
-from . import limits_relay, model_watch, newer_models, omni
+from . import limits_relay, model_watch, newer_models, omni, secrets_relay
 
 STATE_ENV = "AE_MODEL_WATCH_RELAY_STATE"
 CLAUDE_BIN_ENV = limits_relay.CLAUDE_BIN_ENV
@@ -60,6 +74,15 @@ SCAN = re.compile(rb"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,
 _OVERLAP = 64
 # A match this close to the chunk's end could still grow ("-5" then "-2", or "-2" then "0250514").
 _TAIL = 4
+AZURE_HOST_SUFFIX = ".openai.azure.com"
+AZURE_TIMEOUT_S = 20.0
+# The whole Azure pass, every resource together; past it the Claude report goes alone.
+AZURE_PASS_TIMEOUT_S = 60.0
+# Only a variable named like the Azure keys pull-secrets.sh writes is ever read or sent, so a
+# provider pointing at CLAUDE_CODE_OAUTH_TOKEN (or any other secret) can never leak it.
+AZURE_KEY_ENV_RE = re.compile(r"^AE_AZURE_[A-Z0-9_]+$")
+# Ids already sent to the server, kept so the same id is not reported every pass.
+MAX_AZURE_REPORTED = 200
 
 Version = model_watch.Version
 
@@ -128,6 +151,167 @@ def candidates(scanned: set[str], known: set[str]) -> list[str]:
         if family not in best or version > best[family][0]:
             best[family] = (version, model_id)
     return [best[family][1] for family in sorted(best)]
+
+
+# Azure OpenAI (2026-12-02)
+
+
+def newer_azure(listed: Sequence[str], deployed: str) -> list[str]:
+    """Undated ids in *listed* of *deployed*'s family with a strictly higher version, oldest
+    first.
+
+    Azure lists snapshots (``gpt-6.2-sol-2026-11-17``): the snapshot suffix is stripped and the
+    base id reported once. ``gpt-6.2-sol`` is newer than ``gpt-6.1-sol``; ``gpt-6-astra-mini``
+    is not ``astra``. An id that does not parse (a fine-tune), or a deployment that does not,
+    gives nothing.
+    """
+    base = model_watch.parse_azure_id(deployed)
+    if base is None:
+        return []
+    found: dict[str, Version] = {}
+    for listed_id in listed:
+        model_id = model_watch.azure_base_id(listed_id)
+        parsed = model_watch.parse_azure_id(model_id)
+        if parsed is not None and parsed[0] == base[0] and parsed[1] > base[1]:
+            found[model_id] = parsed[1]
+    return sorted(found, key=lambda i: (found[i], i))
+
+
+def azure_resources(config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Each Azure OpenAI resource the gateway providers use, by base URL.
+
+    ``{base_url: {"host": ..., "key_env": NAME or None, "models": [deployed ids]}}``.
+
+    :raises OmnigentError: When the providers block does not parse.
+    """
+    resources: dict[str, dict[str, Any]] = {}
+    for provider in load_providers(dict(config)).values():
+        family = provider.families.get("openai")
+        if provider.kind != "gateway" or family is None:
+            continue
+        url = urlsplit(family.base_url)
+        host = (url.hostname or "").lower()
+        if url.scheme != "https" or not host.endswith(AZURE_HOST_SUFFIX):
+            continue
+        base_url = family.base_url if family.base_url.endswith("/") else family.base_url + "/"
+        ref = family.api_key_ref or ""
+        key_env = ref[len("env:") :] if ref.startswith("env:") else None
+        slot = resources.setdefault(base_url, {"host": host, "key_env": None, "models": []})
+        slot["key_env"] = slot["key_env"] or key_env
+        model = family.default_model
+        if model and model not in slot["models"]:
+            slot["models"].append(model)
+    return resources
+
+
+def host_env_value(name: str, path: Path) -> str:
+    """*name*'s value in the host's env file (``deploy/pull-secrets.sh`` writes it), or ``""``.
+
+    Only that one line is kept; the rest of the file (the Claude login among it) is never held,
+    so the relay and its ``claude -p`` children see no other host secret. A name that is not
+    an ``AE_AZURE_*`` key is refused (``""``) without opening the file.
+    """
+    if not AZURE_KEY_ENV_RE.match(name):
+        return ""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                key, sep, rest = line.strip().removeprefix("export ").partition("=")
+                if sep and key.strip() == name:
+                    return rest.strip().strip("'\"").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return ""
+
+
+def host_config(out: Any) -> dict[str, Any]:
+    """The host's OmniGent config, or ``{}`` (noted) when it cannot be read."""
+    try:
+        config = load_global_config()
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        # The config can hold credentials: name the error type, never its text.
+        print(f"azure: could not read the OmniGent config ({type(exc).__name__})", file=out)
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+async def azure_pass(
+    config: Mapping[str, Any],
+    environ: Mapping[str, str],
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    out: Any = None,
+    host_env: Path | None = None,
+) -> list[dict[str, str]]:
+    """Newer Azure ids, one row per id: ``{"id", "host", "supersedes"}``. Never raises.
+
+    A key is only ever sent in the request header; nothing printed or returned carries one.
+    """
+    out = out or sys.stdout
+    try:
+        resources = azure_resources(config)
+    except (OmnigentError, ValueError, TypeError, AttributeError) as exc:
+        print(f"azure: providers did not parse ({type(exc).__name__}); skipped", file=out)
+        return []
+    found: dict[str, dict[str, str]] = {}
+    if not resources:
+        return []
+    async with httpx.AsyncClient(timeout=AZURE_TIMEOUT_S, transport=transport) as http:
+        for base_url, resource in sorted(resources.items()):
+            host = resource["host"]
+            name = resource["key_env"] or ""
+            if name and not AZURE_KEY_ENV_RE.match(name):
+                print(f"azure {host}: key variable {name} is not AE_AZURE_*; skipped", file=out)
+                continue
+            key = (environ.get(name) or "") if name else ""
+            if name and not key.strip() and host_env is not None:
+                key = host_env_value(name, host_env)
+            if not key.strip():
+                what = resource["key_env"] or "an env: key"
+                print(f"azure {host}: no key ({what} is not set); skipped", file=out)
+                continue
+            try:
+                response = await http.get(
+                    f"{base_url}models", headers={"Authorization": f"Bearer {key.strip()}"}
+                )
+                data = response.json() if response.status_code == 200 else None
+            except (httpx.HTTPError, ValueError) as exc:
+                print(f"azure {host}: models list failed ({type(exc).__name__})", file=out)
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                status = response.status_code
+                print(f"azure {host}: models list answered {status}; skipped", file=out)
+                continue
+            listed = [
+                m["id"]
+                for m in data["data"]
+                if isinstance(m, dict) and isinstance(m.get("id"), str)
+            ]
+            for deployed in resource["models"]:
+                for model_id in newer_azure(listed, deployed):
+                    found.setdefault(
+                        model_id, {"id": model_id, "host": host, "supersedes": deployed}
+                    )
+            print(f"azure {host}: {len(listed)} model(s) listed", file=out)
+    return list(found.values())
+
+
+def reportable(rows: Sequence[Mapping[str, str]], reported: Sequence[str]) -> list[dict[str, str]]:
+    """Rows the server will take, not reported before, capped at the server's limit.
+
+    Each row goes through the server's own model, so one odd id or host drops that row only,
+    never the whole report. Already reported ids are dropped before the cap.
+    """
+    keep: list[dict[str, str]] = []
+    for row in rows:
+        if row.get("id") in reported:
+            continue
+        try:
+            model_watch.AzurePost.model_validate(row)
+        except ValueError:
+            continue
+        keep.append(dict(row))
+    return keep[: model_watch.MAX_AZURE]
 
 
 # -- the local state
@@ -263,6 +447,14 @@ async def get_known(client: httpx.AsyncClient) -> tuple[set[str], list[str]]:
     return served, asked
 
 
+class PostRefused(limits_relay.RelayError):
+    """The server answered the POST with a non-2xx *status*."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 async def post(client: httpx.AsyncClient, report: dict[str, Any]) -> dict[str, Any]:
     """``POST /v1/ae/model-watch``.
 
@@ -274,13 +466,15 @@ async def post(client: httpx.AsyncClient, report: dict[str, Any]) -> dict[str, A
     except httpx.HTTPError as exc:
         raise limits_relay.RelayError(f"POST {path} failed: {exc}") from exc
     if response.status_code == 401:
-        raise limits_relay.RelayError(
+        raise PostRefused(
             f"POST {path} answered 401: the stored login expired; run `omnigent login "
-            f"{client.base_url}` as this user"
+            f"{client.base_url}` as this user",
+            401,
         )
     if response.status_code >= 300:
-        raise limits_relay.RelayError(
-            f"POST {path} answered {response.status_code}: {response.text[:200]}"
+        raise PostRefused(
+            f"POST {path} answered {response.status_code}: {response.text[:200]}",
+            response.status_code,
         )
     try:
         data = response.json()
@@ -310,8 +504,15 @@ async def run(
     prober: Any = None,
     now: datetime | None = None,
     out: Any = None,
+    azure_config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    azure_transport: httpx.AsyncBaseTransport | None = None,
+    host_env: Path | None = None,
 ) -> int:
-    """One pass; the exit status (0 posted or dry, 1 nothing could be done)."""
+    """One pass; the exit status (0 posted or dry, 1 nothing could be done).
+
+    *azure_config* is the host's OmniGent config; ``None`` skips the Azure check.
+    """
     out = out or sys.stdout
     now = now or datetime.now(UTC)
     ask = prober or probe
@@ -405,6 +606,28 @@ async def run(
             "scanned_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "probes": probes,
         }
+        reported: list[str] = [i for i in state.get("azure_reported") or [] if isinstance(i, str)]
+        azure: list[dict[str, str]] = []
+        if azure_config is not None:
+            try:
+                listed = await asyncio.wait_for(
+                    azure_pass(
+                        azure_config,
+                        os.environ if environ is None else environ,
+                        transport=azure_transport,
+                        out=out,
+                        host_env=host_env,
+                    ),
+                    timeout=AZURE_PASS_TIMEOUT_S,
+                )
+            except Exception as exc:  # noqa: BLE001 (the Claude report must still go)
+                print(f"azure: check skipped ({type(exc).__name__})", file=out)
+                listed = []
+            azure = reportable(listed, reported)
+        if azure:
+            # Left out when empty. A server that predates the field refuses a report carrying
+            # it; the post below then sends the Claude part again without it.
+            report["azure"] = azure
         if dry_run:
             print(json.dumps(report, indent=2), file=out)
             return 0
@@ -412,7 +635,15 @@ async def run(
             print(settings.problem, file=out)
             return 1
         try:
-            answer = await post(client, report)
+            try:
+                answer = await post(client, report)
+            except PostRefused as exc:
+                if "azure" not in report or not 400 <= exc.status < 500 or exc.status == 401:
+                    raise
+                print(f"{exc}; posting again without the Azure ids", file=out)
+                report.pop("azure")
+                azure = []
+                answer = await post(client, report)
         except limits_relay.RelayError as exc:
             print(str(exc), file=out)
             return 1
@@ -428,12 +659,17 @@ async def run(
         "tries": tries,
         "candidates": still,
         "probed": dict(list(probed.items())[-50:]),
+        "azure_reported": list(dict.fromkeys([*reported, *(a["id"] for a in azure)]))[
+            -MAX_AZURE_REPORTED:
+        ],
     }
     try:
         write_state(state_path, new_state)
     except OSError as exc:
         print(f"could not save {state_path}: {exc.strerror}", file=out)
     print(f"posted {len(probes)} probe(s); new: {answer.get('new', [])}", file=out)
+    if azure:
+        print(f"azure: reported {', '.join(a['id'] for a in azure)}", file=out)
     return 0
 
 
@@ -459,6 +695,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             state_path=state_file(),
             seed=args.seed,
             dry_run=args.dry_run,
+            azure_config=host_config(sys.stdout),
+            host_env=Path(
+                os.environ.get(secrets_relay.HOST_ENV_FILE_ENV) or secrets_relay.HOST_ENV_FILE
+            ),
         )
     )
 

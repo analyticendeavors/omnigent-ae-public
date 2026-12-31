@@ -1,0 +1,962 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:36:14 -0800
+Subject: [PATCH] [ae-patch] Let the server own what a returned message's
+ give-back took, and keep unsure lines there
+
+A page claims a returned message, reads its pictures, renews the claim and only then inserts. The note that an acknowledgement is owed lives in sessionStorage, with the draft. A line that may have arrived is drawn from the server's list until it is dismissed. The page keeps asking while a message waits or is being released. The answers for a saved and a repeated message send the chat's present status instead of idle.
+---
+ omnigent/server/ae_input_hold.py      |  30 ++-
+ web/src/components/AeHeldMessages.tsx | 212 ++++++++++++++-------
+ web/src/lib/aeHeldMessages.test.tsx   | 255 +++++++++++++++++++++-----
+ web/src/lib/aeHeldMessages.ts         | 215 +++++++++++++---------
+ 4 files changed, 506 insertions(+), 206 deletions(-)
+
+diff --git a/omnigent/server/ae_input_hold.py b/omnigent/server/ae_input_hold.py
+index 2307b1295e60f0af9efbe1b606a092efb5bcc95f..f4f25fd744b924ec4ee4c0845ab5e8c55ba22da7 100644
+--- a/omnigent/server/ae_input_hold.py
++++ b/omnigent/server/ae_input_hold.py
+@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
+ from typing import TYPE_CHECKING, Any
+ 
+ from omnigent.errors import ErrorCode, OmnigentError
++from omnigent.runtime import session_stream
+ 
+ if TYPE_CHECKING:
+     from fastapi import Request
+@@ -90,23 +91,32 @@ def route_answer(
+ ) -> dict[str, Any] | None:
+     """What ``POST /events`` answers for a hold verdict; ``None`` for a denial.
+ 
+-    ``held`` also ends the sender's optimistic "working" state with an ``idle`` edge, as the
+-    denial path does, unless a turn is really running.
++    ``held`` and ``duplicate`` start no turn, so both end the sender's optimistic "working" state:
++    the chat's present status goes out on its stream again. Pages alone hear it; nothing
++    happened, so the status cache and the turn edges stay as they are.
+ 
+     :raises OmnigentError: 409 for ``hold_refused``, which makes the client restore the words.
+     """
+     kind = verdict.get("verdict")
+-    if kind == "duplicate":
+-        return {"queued": True, "duplicate": True}
+     if kind == "hold_refused":
+         raise OmnigentError(str(verdict["reason"]), code=ErrorCode.CONFLICT)
+-    if kind != "held":
++    if kind not in ("held", "duplicate"):
+         return None
+-    from omnigent.server.routes._sessions.common import _session_status_cache
+-    from omnigent.server.routes._sessions.helpers import _publish_status
+-
+-    if _session_status_cache.get(session_id, live_status) not in ("running", "waiting"):
+-        _publish_status(session_id, "idle")
++    from omnigent.server.routes._sessions.common import (
++        _session_blocked_on_cache,
++        _session_status_cache,
++    )
++    from omnigent.server.schemas import SessionStatusEvent
++
++    event = SessionStatusEvent(
++        type="session.status",
++        conversation_id=session_id,
++        status=_session_status_cache.get(session_id, live_status) or "idle",
++        blocked_on=_session_blocked_on_cache.get(session_id),
++    )
++    session_stream.publish(session_id, event.model_dump(exclude_none=True))
++    if kind == "duplicate":
++        return {"queued": True, "duplicate": True}
+     return {
+         "queued": False,
+         "held": True,
+diff --git a/web/src/components/AeHeldMessages.tsx b/web/src/components/AeHeldMessages.tsx
+index 2728892700f9f0c4edd15a4e4f6871639bafb928..bd5feb026924fffb27585293a3aca52be6ba6abb 100644
+--- a/web/src/components/AeHeldMessages.tsx
++++ b/web/src/components/AeHeldMessages.tsx
+@@ -1,29 +1,30 @@
+ // Brings messages the session limit held back to the message box, and shows a line that may have
+ // arrived (omnigent-ae, 2026-12-17). See lib/aeHeldMessages.ts.
+ import { useEffect, useRef, useState } from "react";
++import { openSessionFile } from "@/components/aeRail/AeRailSentFiles";
++import { SessionImage } from "@/components/SessionImage";
+ import { Button } from "@/components/ui/button";
+ import { showToast } from "@/components/ui/toast";
+ import {
+   AE_HOLD_CARD_PREFIX,
+-  aeAckTaken,
++  type AeUnsureLine,
++  aeAckOwed,
+   aeDismissUnsure,
+   aeFetchHeld,
+   aeTakeHold,
+   aeUnsureLines,
+ } from "@/lib/aeHeldMessages";
++import { sessionFileContentPath } from "@/lib/aeRailSentFiles";
+ import { copyText } from "@/lib/clipboard";
+ import { useChatStore } from "@/store/chatStore";
+ 
+-const POLL_MS = 2_000;
+-// One line's release may run 300 s on the server before it comes back.
+-const POLL_FOR_MS = 330_000;
++const QUICK_MS = 2_000;
++const QUICK_LOOKS = 15;
++const SLOW_MS = 15_000;
+ // After a press, a device that is not in use lets the one that pressed take the words.
+ const YIELD_MS = 5_000;
+ 
+-const pause = (ms: number) =>
+-  new Promise<void>((resolve) => {
+-    setTimeout(resolve, ms);
+-  });
++const visible = () => document.visibilityState === "visible";
+ 
+ export function AeHeldMessages({
+   sessionId,
+@@ -32,7 +33,14 @@ export function AeHeldMessages({
+   sessionId: string;
+   onInsert: (text: string, files: File[]) => void;
+ }) {
+-  // Counts this chat's answered limit cards: each answer starts a look at the server.
++  // This chat's limit cards, open and answered: each change starts a look at the server.
++  const cards = useChatStore((s) =>
++    s.blocks.reduce(
++      (n, b) =>
++        b.type === "elicitation" && b.elicitationId.startsWith(AE_HOLD_CARD_PREFIX) ? n + 1 : n,
++      0,
++    ),
++  );
+   const answered = useChatStore((s) =>
+     s.blocks.reduce(
+       (n, b) =>
+@@ -44,86 +52,162 @@ export function AeHeldMessages({
+       0,
+     ),
+   );
+-  const [seen, setSeen] = useState(0);
+-  const [unsure, setUnsure] = useState(() => aeUnsureLines(sessionId));
++  const [unsure, setUnsure] = useState<AeUnsureLine[]>([]);
+   const insertRef = useRef(onInsert);
+   insertRef.current = onInsert;
+-  const answeredBefore = useRef(answered);
+-
+-  useEffect(() => {
+-    const onVisible = () => {
+-      if (document.visibilityState === "visible") setSeen((n) => n + 1);
+-    };
+-    document.addEventListener("visibilitychange", onVisible);
+-    return () => document.removeEventListener("visibilitychange", onVisible);
+-  }, []);
++  // A look that was under way during a dismissal still lists the line.
++  const dismissed = useRef(new Set<string>());
++  const before = useRef({ cards, answered });
++  const look = useRef<(pressed: boolean) => void>(() => {});
+ 
+   useEffect(() => {
+     const gone = new AbortController();
+-    const pressed = answered !== answeredBefore.current;
+-    answeredBefore.current = answered;
++    let pressed = false;
++    let looks = 0;
++    let called = false;
++    let wake = () => {};
++    const call = () => {
++      called = true;
++      wake();
++    };
++    look.current = (press) => {
++      pressed ||= press;
++      looks = 0;
++      call();
++    };
++    const pause = (ms: number) =>
++      new Promise<void>((resolve) => {
++        setTimeout(resolve, ms);
++      });
++    /** Until `ms` pass (null: no limit) or something happens. */
++    const rest = (ms: number | null) =>
++      new Promise<void>((resolve) => {
++        const timer = ms === null ? undefined : setTimeout(resolve, ms);
++        wake = () => {
++          clearTimeout(timer);
++          resolve();
++        };
++        if (called) wake();
++      });
+     const box = {
+       open: () => !gone.signal.aborted,
+       insert: (text: string, files: File[]) => insertRef.current(text, files),
+       say: (text: string) => showToast(text),
+     };
+-    const look = async () => {
+-      const until = Date.now() + POLL_FOR_MS;
+-      if (pressed && !document.hasFocus()) await pause(YIELD_MS);
++    /** One look; whether to look again without being called. */
++    const once = async () => {
++      try {
++        const holds = await aeFetchHeld(sessionId);
++        if (box.open()) {
++          setUnsure(aeUnsureLines(holds).filter((line) => !dismissed.current.has(line.id)));
++        }
++        for (const hold of holds) {
++          if (!box.open() || hold.state !== "returned") continue;
++          // One that fails is taken at a later look; it must not keep the others back.
++          // oxlint-disable-next-line no-await-in-loop -- the words go in the box in order
++          await aeTakeHold(hold, box).catch(() => {});
++        }
++        await aeAckOwed();
++        // A line that may have arrived waits for the person, not for this page.
++        return holds.some(
++          (hold) => hold.state !== "returned" || hold.lines.some((line) => !line.unsure),
++        );
++      } catch {
++        return true; // offline or a bad answer
++      }
++    };
++    const run = async () => {
+       /* oxlint-disable no-await-in-loop -- a poll: each round waits for the one before */
+-      while (box.open() && Date.now() < until) {
+-        let more = true;
+-        try {
+-          const holds = await aeFetchHeld(sessionId);
+-          for (const hold of holds) {
+-            if (box.open() && hold.state === "returned") await aeTakeHold(hold, box);
+-          }
+-          if (box.open()) setUnsure(aeUnsureLines(sessionId));
+-          await aeAckTaken();
+-          // Without a press, a message that waits for one is no reason to keep asking.
+-          more = holds.some((hold) => pressed || hold.state !== "held");
+-        } catch {
+-          // offline or a bad answer: ask again
++      while (box.open()) {
++        called = false;
++        let again = false;
++        if (visible()) {
++          if (pressed && !document.hasFocus()) await pause(YIELD_MS);
++          pressed = false;
++          if (!box.open()) return;
++          again = await once();
++          looks += 1;
+         }
+-        if (!more) return;
+-        await pause(POLL_MS);
++        await rest(again ? (looks < QUICK_LOOKS ? QUICK_MS : SLOW_MS) : null);
+       }
+       /* oxlint-enable no-await-in-loop */
+     };
+-    void look();
++    void run();
++    document.addEventListener("visibilitychange", call);
+     return () => {
++      document.removeEventListener("visibilitychange", call);
+       gone.abort();
++      wake();
+     };
+-  }, [sessionId, answered, seen]);
++  }, [sessionId]);
++
++  useEffect(() => {
++    const was = before.current;
++    before.current = { cards, answered };
++    if (cards !== was.cards || answered !== was.answered) look.current(answered !== was.answered);
++  }, [cards, answered]);
+ 
+   if (unsure.length === 0) return null;
+-  const drop = (id: string) => {
+-    aeDismissUnsure(id);
+-    setUnsure(aeUnsureLines(sessionId));
+-  };
++  const dismiss = (line: AeUnsureLine) =>
++    void aeDismissUnsure(line).then(
++      () => {
++        dismissed.current.add(line.id);
++        setUnsure((lines) => lines.filter((other) => other.id !== line.id));
++      },
++      () => showToast("Could not dismiss it. Try again."),
++    );
+   return (
+     <div role="status" className="mx-3 mb-2 flex flex-col gap-2">
+       {unsure.map((line) => (
+         <div key={line.id} className="rounded-lg border border-border bg-card px-3 py-2 text-ui">
+           <p className="font-medium">May have arrived. Check the chat.</p>
+-          <p className="line-clamp-3 whitespace-pre-wrap break-words text-muted-foreground">
+-            {line.text}
+-          </p>
+-          <div className="mt-1 flex gap-2">
+-            <Button
+-              type="button"
+-              size="sm"
+-              variant="outline"
+-              onClick={() =>
+-                void copyText(line.text).then(
+-                  () => showToast("Copied."),
+-                  () => showToast("Could not copy. Select the text instead."),
+-                )
+-              }
+-            >
+-              Copy
+-            </Button>
+-            <Button type="button" size="sm" variant="ghost" onClick={() => drop(line.id)}>
++          {line.text && (
++            <p className="line-clamp-3 whitespace-pre-wrap break-words text-muted-foreground">
++              {line.text}
++            </p>
++          )}
++          <div className="mt-1 flex flex-wrap items-center gap-2">
++            {line.files.map((file) =>
++              file.image ? (
++                <SessionImage
++                  key={file.id}
++                  path={sessionFileContentPath(sessionId, file.id)}
++                  alt={file.name}
++                  className="h-12 rounded-md object-contain"
++                />
++              ) : (
++                <Button
++                  key={file.id}
++                  type="button"
++                  size="sm"
++                  variant="outline"
++                  className="max-w-48"
++                  onClick={() =>
++                    void openSessionFile(sessionId, file.id, file.name).catch(() =>
++                      showToast(`Could not open ${file.name}.`),
++                    )
++                  }
++                >
++                  <span className="truncate">{file.name}</span>
++                </Button>
++              ),
++            )}
++            {line.text && (
++              <Button
++                type="button"
++                size="sm"
++                variant="outline"
++                onClick={() =>
++                  void copyText(line.text).then(
++                    () => showToast("Copied."),
++                    () => showToast("Could not copy. Select the text instead."),
++                  )
++                }
++              >
++                Copy
++              </Button>
++            )}
++            <Button type="button" size="sm" variant="ghost" onClick={() => dismiss(line)}>
+               Dismiss
+             </Button>
+           </div>
+diff --git a/web/src/lib/aeHeldMessages.test.tsx b/web/src/lib/aeHeldMessages.test.tsx
+index bda33455e2d0919c003bf560750faaa492f3a252..28ac0b0af92f86e4600f4e39811b30bea81531f1 100644
+--- a/web/src/lib/aeHeldMessages.test.tsx
++++ b/web/src/lib/aeHeldMessages.test.tsx
+@@ -8,6 +8,8 @@ const fetchMock = vi.hoisted(() => vi.fn());
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+ const copyMock = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+ vi.mock("@/lib/clipboard", () => ({ copyText: copyMock }));
++const toastMock = vi.hoisted(() => vi.fn());
++vi.mock("@/components/ui/toast", () => ({ showToast: toastMock }));
+ 
+ import { AeHeldMessages } from "@/components/AeHeldMessages";
+ import { aeComposerInsert } from "@/lib/aeComposerInsert";
+@@ -28,32 +30,73 @@ const line = (id: string, text: string, over: { unsure?: boolean; file?: string
+   },
+ });
+ 
+-/** A server with these holds; `failAcks` acknowledgements are lost. */
+-function serve(holds: AeHold[], failAcks = 0) {
++const LEASE_MS = 60_000;
++const json = (status: number, body: unknown) =>
++  Promise.resolve(new Response(JSON.stringify(body), { status }));
++
++/** The server's give-back routes over these holds. `lostAcks` acknowledgements never arrive. */
++function serve(holds: AeHold[], lostAcks = 0) {
+   const calls: string[] = [];
++  const claims = new Map<string, { id: string; at: number; before: boolean }>();
+   let left = holds;
+-  let lost = failAcks;
+-  fetchMock.mockImplementation((url: string) => {
++  let lost = lostAcks;
++  let made = 0;
++  const claim = (id: string, takeId?: string) => {
++    const found = left.find((h) => h.id === id);
++    if (!found) return json(404, {});
++    const lines = found.lines.filter((l) => !l.unsure);
++    const old = claims.get(id);
++    const busy = takeId ? old?.id !== takeId : old && Date.now() - old.at < LEASE_MS;
++    if (found.state !== "returned" || lines.length === 0 || busy) return json(409, {});
++    const mine =
++      takeId && old
++        ? { ...old, at: Date.now() }
++        : { id: `t${++made}`, at: Date.now(), before: !!old };
++    claims.set(id, mine);
++    return json(200, {
++      hold: { ...found, lines },
++      take_id: mine.id,
++      taken_before: mine.before,
++    });
++  };
++  const ack = (id: string, body: { line_ids?: string[]; take_id?: string }) => {
++    const found = left.find((h) => h.id === id);
++    if (!found) return json(200, { ok: true });
++    if (body.take_id && claims.get(id)?.id !== body.take_id) return json(409, {});
++    const lines = found.lines.filter((l) => body.line_ids && !body.line_ids.includes(l.id));
++    left = left.flatMap((h) => {
++      if (h !== found) return [h];
++      return lines.length > 0 ? [{ ...h, lines }] : [];
++    });
++    return json(200, { ok: true });
++  };
++  const server = {
++    calls,
++    claim,
++    ack,
++    left: () => left,
++    set: (next: AeHold[]) => (left = next),
++    /** What a picture's download waits for. */
++    download: (): Promise<unknown> => Promise.resolve(),
++  };
++  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+     calls.push(url);
+-    const json = (status: number, body: unknown) =>
+-      Promise.resolve(new Response(JSON.stringify(body), { status }));
+     if (url.includes("/content")) {
+-      return Promise.resolve(
+-        new Response("png", { status: 200, headers: { "Content-Type": "image/png" } }),
+-      );
++      return server
++        .download()
++        .then(() => new Response("png", { status: 200, headers: { "Content-Type": "image/png" } }));
+     }
+     if (url.startsWith("/v1/ae/held?")) return json(200, { held: left });
+     const [, id, what] = /held\/([^/]+)\/(take|ack)$/.exec(url) ?? [];
+-    const hold = left.find((h) => h.id === id);
+-    if (what === "take") return hold ? json(200, { hold }) : json(404, {});
++    const body = JSON.parse(String(init?.body ?? "{}"));
++    if (what === "take") return claim(id!, body.take_id);
+     if (lost > 0) {
+       lost -= 1;
+       return Promise.reject(new TypeError("offline"));
+     }
+-    left = left.filter((h) => h.id !== id);
+-    return json(200, { ok: true });
++    return ack(id!, body);
+   });
+-  return { calls, left: () => left };
++  return server;
+ }
+ 
+ const hold = (id: string, lines: AeHold["lines"], state: AeHold["state"] = "returned"): AeHold => ({
+@@ -85,14 +128,38 @@ function Box({ typed }: { typed: string }) {
+ 
+ const box = () => screen.getByLabelText("box") as HTMLTextAreaElement;
+ 
++/** The page is closed and another opens: a reload, or a new tab with its own sessionStorage. */
++function close(how: "reload" | "new tab") {
++  cleanup();
++  aeResetHeldMemory();
++  if (how === "new tab") sessionStorage.clear();
++}
++
++function show(state: "visible" | "hidden") {
++  Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
++  act(() => void document.dispatchEvent(new Event("visibilitychange")));
++}
++
++/** A download that outlasts the claim. */
++const slow = () =>
++  new Promise<void>((resolve) => {
++    setTimeout(resolve, 70_000);
++  });
++
++const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
++
+ beforeEach(() => {
+   vi.useFakeTimers({ shouldAdvanceTime: true });
+   localStorage.clear();
++  sessionStorage.clear();
+   aeResetHeldMemory();
++  fetchMock.mockReset();
++  toastMock.mockClear();
+   copyMock.mockClear();
+ });
+ afterEach(() => {
+   cleanup();
++  show("visible");
+   vi.useRealTimers();
+ });
+ 
+@@ -110,61 +177,159 @@ describe("16: a returned message comes back to the box", () => {
+ 
+   it("survives a lost acknowledgement, also across a reload", async () => {
+     const server = serve([hold("h1", [line("a", "only once")])], 1);
+-    const first = render(<Box typed="" />);
++    render(<Box typed="" />);
+     await waitFor(() => expect(box().value).toBe("only once"));
+     await waitFor(() => expect(server.calls.filter((c) => c.endsWith("/ack"))).toHaveLength(1));
+     expect(server.left()).toHaveLength(1);
+-    first.unmount();
+-    aeResetHeldMemory(); // the reload: only localStorage is left
++    close("reload");
+     render(<Box typed="only once" />);
+     await waitFor(() => expect(server.left()).toEqual([]));
+     expect(box().value).toBe("only once");
+-    expect(server.calls.filter((c) => c.endsWith("/take"))).toHaveLength(1);
+   });
+ 
+-  it("shows a line that may have arrived and never puts it in the box", async () => {
++  it("acknowledges under a new claim when the old one ran out", async () => {
++    const server = serve([hold("h1", [line("a", "only once")])], 1);
++    render(<Box typed="" />);
++    await waitFor(() => expect(box().value).toBe("only once"));
++    server.claim("h1", "t1");
++    await wait(0);
++    vi.setSystemTime(Date.now() + LEASE_MS + 1);
++    await server.claim("h1"); // another device claims it, and goes away
++    vi.setSystemTime(Date.now() + LEASE_MS + 1);
++    await wait(10_000);
++    expect(server.left()).toEqual([]);
++    expect(box().value).toBe("only once");
++  });
++
++  it("brings a picture back after a reload, and the words only once", async () => {
++    const server = serve([hold("h1", [line("a", "look", { file: "f1" })])], 1);
++    render(<Box typed="" />);
++    await waitFor(() => expect(server.calls.some((c) => c.endsWith("/ack"))).toBe(true));
++    close("reload");
++    render(<Box typed="look" />); // a draft keeps its words and drops its pictures
++    await waitFor(() => expect(server.left()).toEqual([]));
++    expect(box().value).toBe("look");
++    expect(screen.getByText("image/png")).toBeTruthy();
++  });
++
++  it("gives a second tab the words when the first closed before its acknowledgement", async () => {
++    const server = serve([hold("h1", [line("a", "keep me")])], 1);
++    render(<Box typed="" />);
++    await waitFor(() => expect(box().value).toBe("keep me"));
++    await waitFor(() => expect(server.calls.filter((c) => c.endsWith("/ack"))).toHaveLength(1));
++    close("new tab");
++    render(<Box typed="" />);
++    await wait(LEASE_MS + 15_000);
++    expect(box().value).toBe("keep me");
++    expect(server.left()).toEqual([]);
++    expect(toastMock).toHaveBeenLastCalledWith(
++      "Not started. Your words are back. They may already be in the box on another device or tab.",
++    );
++  });
++
++  it("inserts nothing when its claim ran out during a slow download", async () => {
++    const server = serve([hold("h1", [line("a", "once", { file: "f1" })])]);
++    server.download = slow;
++    render(<Box typed="" />);
++    await wait(65_000);
++    const other = await (await server.claim("h1")).json();
++    expect(other.taken_before).toBe(true);
++    await server.ack("h1", { line_ids: ["a"], take_id: other.take_id }); // it has the words
++    await wait(30_000);
++    expect(box().value).toBe("");
++    expect(screen.queryByText("image/png")).toBeNull();
++  });
++
++  it("inserts once when a slow download outlasts the claim and nobody else came", async () => {
++    const server = serve([hold("h1", [line("a", "once", { file: "f1" })])]);
++    server.download = slow;
++    render(<Box typed="" />);
++    await wait(65_000);
++    show("hidden"); // a change of focus must not start it over
++    show("visible");
++    await wait(30_000);
++    expect(box().value).toBe("once");
++    expect(server.left()).toEqual([]);
++    expect(server.calls.filter((c) => c.includes("/content"))).toHaveLength(1);
++  });
++
++  it("keeps a line that may have arrived, picture and all, until it is dismissed", async () => {
+     const server = serve([
+-      hold("h1", [line("a", "maybe there", { unsure: true }), line("b", "surely not")]),
++      hold("h1", [line("a", "maybe there", { unsure: true, file: "f9" }), line("b", "surely not")]),
+     ]);
+-    const first = render(<Box typed="" />);
++    render(<Box typed="" />);
+     await screen.findByText("May have arrived. Check the chat.");
+-    expect(box().value).toBe("surely not");
+-    await waitFor(() => expect(server.left()).toEqual([]));
+-    // The server's copy is gone now, so a reload still shows it.
+-    first.unmount();
+-    aeResetHeldMemory();
++    await waitFor(() => expect(box().value).toBe("surely not"));
++    await wait(5_000);
++    expect(server.left()[0]?.lines.map((l) => l.id)).toEqual(["a"]);
++    close("new tab"); // a reload and a second device see the same
++    localStorage.clear();
+     render(<Box typed="" />);
+     fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+     expect(copyMock).toHaveBeenCalledWith("maybe there");
++    const picture = screen.getByRole("img", { name: "Picture" });
++    expect(picture.getAttribute("src")).toContain("/v1/sessions/s1/resources/files/f9/content");
+     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
++    await waitFor(() => expect(server.left()).toEqual([]));
+     expect(screen.queryByText("May have arrived. Check the chat.")).toBeNull();
+     expect(box().value).toBe("");
+   });
+ 
+-  it("asks once where the server refuses", async () => {
+-    fetchMock.mockClear();
+-    fetchMock.mockImplementation(() => Promise.resolve(new Response("{}", { status: 404 })));
++  it("offers no empty copy, and keeps the line when a dismissal fails", async () => {
++    serve([hold("h1", [line("a", "", { unsure: true, file: "f9" })])], 1);
+     render(<Box typed="" />);
+-    await act(() => vi.advanceTimersByTimeAsync(10_000));
++    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
++    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Could not dismiss it. Try again."));
++    expect(screen.getByText("May have arrived. Check the chat.")).toBeTruthy();
++    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
++  });
++
++  it("keeps looking through a ten minute release and a change of focus", async () => {
++    const line1 = line("a", "back at last");
++    const server = serve([hold("h1", [line1], "releasing")]);
++    render(<Box typed="" />);
++    await wait(120_000);
++    show("hidden");
++    await wait(60_000);
++    show("visible");
++    await wait(600_000);
++    server.set([hold("h1", [line1])]);
++    await wait(16_000);
++    expect(box().value).toBe("back at last");
++    expect(server.calls.filter((c) => c.includes("?")).length).toBeLessThan(80);
++  });
++
++  it("does not ask while nobody looks at the page", async () => {
++    const server = serve([hold("h1", [line("a", "waits")], "held")]);
++    render(<Box typed="" />);
++    await wait(5_000);
++    show("hidden");
++    await wait(1_000);
++    const asked = server.calls.length;
++    await wait(60_000);
++    expect(server.calls).toHaveLength(asked);
++  });
++
++  it("asks once where the server refuses, or keeps nothing", async () => {
++    fetchMock.mockImplementation(() => json(404, {}));
++    render(<Box typed="" />);
++    await wait(40_000);
+     expect(fetchMock).toHaveBeenCalledTimes(1);
++    close("new tab");
++    const server = serve([]);
++    render(<Box typed="" />);
++    await wait(40_000);
++    expect(server.calls).toHaveLength(1);
+   });
+ 
+-  it("leaves a message alone that still waits, or that another device took", async () => {
+-    const waiting = serve([hold("h1", [line("a", "waits")], "held")]);
+-    const first = render(<Box typed="" />);
+-    await waitFor(() => expect(waiting.calls).toHaveLength(1));
+-    await act(() => vi.advanceTimersByTimeAsync(10_000));
+-    expect(waiting.calls).toHaveLength(1); // no press, so no polling
+-    first.unmount();
+-    fetchMock.mockImplementation((url: string) =>
+-      Promise.resolve(
+-        url.includes("?")
+-          ? new Response(JSON.stringify({ held: [hold("h2", [line("b", "theirs")])] }))
+-          : new Response("{}", { status: 409 }),
+-      ),
+-    );
++  it("leaves a message alone that still waits, or that another device has", async () => {
++    const server = serve([
++      hold("h1", [line("a", "waits")], "held"),
++      hold("h2", [line("b", "theirs")]),
++    ]);
++    await server.claim("h2");
+     render(<Box typed="" />);
+-    await act(() => vi.advanceTimersByTimeAsync(5_000));
++    await wait(50_000);
+     expect(box().value).toBe("");
+   });
+ });
+diff --git a/web/src/lib/aeHeldMessages.ts b/web/src/lib/aeHeldMessages.ts
+index c8d6afaebaf7a3c01a399e1e87d8a9390afd4d5a..a091d6d61c1848a69926e92c2f8f96a2111c801b 100644
+--- a/web/src/lib/aeHeldMessages.ts
++++ b/web/src/lib/aeHeldMessages.ts
+@@ -1,7 +1,12 @@
+ // Messages the server saved while the session limit asked, coming back to the message box
+-// (omnigent-ae, 2026-12-17). The server keeps a returned message until a device takes it, puts
+-// its words and pictures in the box and acknowledges it; the acknowledgement deletes the record.
+-// This browser remembers what it took, so a lost acknowledgement never inserts the words twice.
++// (omnigent-ae, 2026-12-17). The server owns the record. A page claims a returned message, reads
++// its pictures, renews the claim, and only then puts the words in the box and acknowledges them,
++// which deletes the server's copy. A page whose claim ran out meanwhile inserts nothing.
++//
++// The one thing kept here is "these words are in this tab's box, the acknowledgement is owed". It
++// lives in sessionStorage because the draft does: another tab must not take it for its own, or it
++// would delete words that went away with the tab that had them.
++import { sessionFileContentPath } from "@/lib/aeRailSentFiles";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export interface AeHeldLine {
+@@ -18,74 +23,63 @@ export interface AeHold {
+   lines: AeHeldLine[];
+ }
+ 
+-/** A line that may have reached the chat: shown with a Copy button, never put in the box. */
++/** A line that may have reached the chat: the server keeps it until the person dismisses it. */
+ export interface AeUnsureLine {
+   id: string;
++  holdId: string;
+   text: string;
++  files: { id: string; name: string; image: boolean }[];
+ }
+ 
+-interface Taken {
+-  session: string;
+-  at: number;
+-  acked: boolean;
+-  unsure: AeUnsureLine[];
++interface Claim {
++  hold: AeHold;
++  take_id: string;
++  taken_before: boolean;
+ }
+ 
+-export const AE_HOLD_CARD_PREFIX = "elicit_hold_";
+-const TAKEN_KEY = "ae-held-taken";
+-const KEEP_MS = 30 * 24 * 3600_000;
+-const JSON_HEADERS = { "Content-Type": "application/json" };
++interface Owed {
++  take_id: string;
++  line_ids: string[];
++}
+ 
+-function readTaken(): Record<string, Taken> {
++export const AE_HOLD_CARD_PREFIX = "elicit_hold_";
++const OWED_KEY = "ae-held-owed";
++const TAKEN_BEFORE = "They may already be in the box on another device or tab.";
++
++// What this tab inserted and has not acknowledged; read once, as the draft is.
++let owedHere: Record<string, Owed> | null = null;
++// Holds this page inserted itself. A reload keeps a draft's words and drops its pictures.
++const insertedHere = new Set<string>();
++// Claims not used yet, so leaving the chat and coming back does not wait out the lease.
++const claims = new Map<string, string>();
++
++function owed(): Record<string, Owed> {
++  if (owedHere) return owedHere;
++  owedHere = {};
+   try {
+-    const raw: unknown = JSON.parse(localStorage.getItem(TAKEN_KEY) ?? "{}");
+-    return raw && typeof raw === "object" ? (raw as Record<string, Taken>) : {};
++    const raw: unknown = JSON.parse(sessionStorage.getItem(OWED_KEY) ?? "{}");
++    if (raw && typeof raw === "object") owedHere = raw as Record<string, Owed>;
+   } catch {
+-    return {};
++    // blocked or damaged: nothing is known to be owed
+   }
++  return owedHere;
+ }
+ 
+-// Storage can be full or blocked; this page still remembers for as long as it is open.
+-let memory: Record<string, Taken> | null = null;
+-
+-function taken(): Record<string, Taken> {
+-  return { ...readTaken(), ...memory };
+-}
+-
+-function writeTaken(next: Record<string, Taken>): void {
+-  const now = Date.now();
+-  memory = Object.fromEntries(
+-    Object.entries(next).filter(
+-      ([, t]) => (!t.acked || t.unsure.length > 0) && now - t.at < KEEP_MS,
+-    ),
+-  );
++function setOwed(holdId: string, entry: Owed | null): void {
++  const { [holdId]: _, ...rest } = owed();
++  owedHere = entry ? { ...rest, [holdId]: entry } : rest;
+   try {
+-    localStorage.setItem(TAKEN_KEY, JSON.stringify(memory));
++    sessionStorage.setItem(OWED_KEY, JSON.stringify(owedHere));
+   } catch {
+-    // kept in `memory`
++    // full or blocked: this page still remembers for as long as it is open
+   }
+ }
+ 
+-/** Test seam: a fresh page (storage survives, memory does not). */
++/** Test seam: a fresh page (sessionStorage survives, memory does not). */
+ export function aeResetHeldMemory(): void {
+-  memory = null;
+-}
+-
+-export function aeUnsureLines(sessionId: string): AeUnsureLine[] {
+-  return Object.values(taken())
+-    .filter((t) => t.session === sessionId)
+-    .flatMap((t) => t.unsure);
+-}
+-
+-export function aeDismissUnsure(lineId: string): void {
+-  writeTaken(
+-    Object.fromEntries(
+-      Object.entries(taken()).map(([id, t]) => [
+-        id,
+-        { ...t, unsure: t.unsure.filter((line) => line.id !== lineId) },
+-      ]),
+-    ),
+-  );
++  owedHere = null;
++  insertedHere.clear();
++  claims.clear();
+ }
+ 
+ const held = (path: string) => `/v1/ae/held${path}`;
+@@ -98,13 +92,21 @@ export async function aeFetchHeld(sessionId: string): Promise<AeHold[]> {
+   return ((await res.json()) as { held?: AeHold[] }).held ?? [];
+ }
+ 
+-const post = (holdId: string, what: "take" | "ack") =>
++const post = (holdId: string, what: "take" | "ack", body: object) =>
+   authenticatedFetch(held(`/${encodeURIComponent(holdId)}/${what}`), {
+     method: "POST",
+-    headers: JSON_HEADERS,
+-    body: "{}",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(body),
+   });
+ 
++/** Claim a returned message, or renew `takeId`. Null: it is gone, or another device has it. */
++async function claim(holdId: string, takeId?: string): Promise<Claim | null> {
++  const res = await post(holdId, "take", takeId ? { take_id: takeId } : {});
++  if (res.status === 404 || res.status === 409) return null;
++  if (!res.ok) throw new Error(`Could not take the saved message (${res.status})`);
++  return (await res.json()) as Claim;
++}
++
+ interface Block {
+   type?: string;
+   text?: string;
+@@ -131,9 +133,7 @@ export function aeHeldText(line: AeHeldLine): string {
+ 
+ /** A picture or file of a saved line; null when the server no longer has it. */
+ async function readFile(sessionId: string, block: Block): Promise<File | null> {
+-  const res = await authenticatedFetch(
+-    `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(block.file_id ?? "")}/content`,
+-  );
++  const res = await authenticatedFetch(sessionFileContentPath(sessionId, block.file_id ?? ""));
+   if (res.status === 404) return null;
+   if (!res.ok) throw new Error(`Could not read a saved picture (${res.status})`);
+   const blob = await res.blob();
+@@ -141,15 +141,51 @@ async function readFile(sessionId: string, block: Block): Promise<File | null> {
+   return new File([blob], block.filename ?? `picture.${type.split("/")[1] || "png"}`, { type });
+ }
+ 
+-/** Tell the server every taken message landed; a failure stays for the next call. */
+-export async function aeAckTaken(): Promise<void> {
+-  for (const [id, entry] of Object.entries(taken())) {
+-    if (entry.acked) continue;
++/** The lines of these holds that may have arrived: shown, never put in the box. */
++export function aeUnsureLines(holds: AeHold[]): AeUnsureLine[] {
++  return holds.flatMap((hold) =>
++    hold.lines
++      .filter((line) => line.unsure)
++      .map((line) => ({
++        id: line.id,
++        holdId: hold.id,
++        text: aeHeldText(line),
++        files: blocksOf(line).flatMap((b) =>
++          b.file_id
++            ? [
++                {
++                  id: b.file_id,
++                  name: b.filename ?? (b.type === "input_image" ? "Picture" : "File"),
++                  image: b.type === "input_image",
++                },
++              ]
++            : [],
++        ),
++      })),
++  );
++}
++
++/** The person has seen this line: delete the server's copy. Throws when that did not work. */
++export async function aeDismissUnsure(line: AeUnsureLine): Promise<void> {
++  const res = await post(line.holdId, "ack", { line_ids: [line.id] });
++  if (!res.ok) throw new Error(`Could not dismiss the message (${res.status})`);
++}
++
++/** Acknowledge what this tab inserted; a failure stays for the next call. */
++export async function aeAckOwed(): Promise<void> {
++  for (const [id, entry] of Object.entries(owed())) {
+     try {
+-      // oxlint-disable-next-line no-await-in-loop -- each one edits what the last one wrote
+-      const res = await post(id, "ack");
+-      const now = taken();
+-      if (res.ok && now[id]) writeTaken({ ...now, [id]: { ...now[id], acked: true } });
++      /* oxlint-disable no-await-in-loop -- each one edits what the last one wrote */
++      const res = await post(id, "ack", entry);
++      if (res.ok) {
++        setOwed(id, null);
++      } else if (res.status === 409) {
++        // The claim ran out before the acknowledgement arrived. The words are in this box, so
++        // a new claim only serves to acknowledge them, at the next call.
++        const again = await claim(id);
++        if (again) setOwed(id, { ...entry, take_id: again.take_id });
++      }
++      /* oxlint-enable no-await-in-loop */
+     } catch {
+       // offline: the next poll, focus or chat open tries again
+     }
+@@ -164,29 +200,34 @@ export interface AeHeldBox {
+   say: (text: string) => void;
+ }
+ 
+-/** Put one returned message in the box. False: another device has it, or the box went away. */
+-export async function aeTakeHold(hold: AeHold, box: AeHeldBox): Promise<boolean> {
+-  if (taken()[hold.id]) return true; // inserted before; only the acknowledgement is owed
+-  const res = await post(hold.id, "take");
+-  if (!res.ok) return false;
+-  const { hold: mine } = (await res.json()) as { hold: AeHold };
+-  const back = mine.lines.filter((line) => !line.unsure);
+-  const wanted = back.flatMap(blocksOf).filter((b) => b.file_id);
+-  const files = await Promise.all(wanted.map((b) => readFile(mine.session_id, b)));
+-  if (!box.open() || taken()[mine.id]) return false;
+-  const unsure = mine.lines
+-    .filter((line) => line.unsure)
+-    .map((line) => ({ id: line.id, text: aeHeldText(line) }));
+-  writeTaken({
+-    ...taken(),
+-    [mine.id]: { session: mine.session_id, at: Date.now(), acked: false, unsure },
+-  });
++/** Put one returned message in the box, unless another device has it or the box went away. */
++export async function aeTakeHold(hold: AeHold, box: AeHeldBox): Promise<void> {
++  const plain = hold.lines.filter((line) => !line.unsure);
++  const wanted = plain.flatMap(blocksOf).filter((b) => b.file_id);
++  const due = owed()[hold.id];
++  // Inserted before; only the acknowledgement is owed. After a reload the draft has its words
++  // but not its pictures, so those are read again.
++  if (plain.length === 0 || (due && (insertedHere.has(hold.id) || wanted.length === 0))) return;
++  const known = claims.get(hold.id) ?? due?.take_id;
++  const mine = (known && (await claim(hold.id, known))) || (await claim(hold.id));
++  if (!mine) return;
++  claims.set(hold.id, mine.take_id);
++  const files = await Promise.all(wanted.map((b) => readFile(hold.session_id, b)));
++  const renewed = await claim(hold.id, mine.take_id);
++  if (!renewed) claims.delete(hold.id);
++  if (!renewed || !box.open()) return;
++  // Nothing may wait between here and the insert: the words and the note of them go together.
++  claims.delete(hold.id);
++  setOwed(hold.id, { take_id: mine.take_id, line_ids: plain.map((line) => line.id) });
++  insertedHere.add(hold.id);
+   const got = files.filter((f): f is File => f !== null);
+-  const text = back.map(aeHeldText).filter(Boolean).join("\n\n");
++  const text = due ? "" : plain.map(aeHeldText).filter(Boolean).join("\n\n");
+   if (text || got.length > 0) box.insert(text, got);
+-  const missing = files.length - got.length;
+-  const why = [mine.note, missing > 0 ? "A picture could not be read back." : null];
++  const why = [
++    due ? null : hold.note,
++    !due && mine.taken_before ? TAKEN_BEFORE : null,
++    got.length < files.length ? "A picture could not be read back." : null,
++  ];
+   const said = why.filter(Boolean).join(" ");
+   if (said) box.say(said);
+-  return true;
+ }

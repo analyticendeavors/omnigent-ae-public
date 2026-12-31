@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:36:01 -0800
+Subject: [PATCH] [ae-patch] A Merge for me press marks the cached waiting list
+ and progress view merging at once
+
+---
+ .../aeProgress/AeMergeForMe.test.tsx          | 65 ++++++++++++++++++-
+ .../components/aeProgress/AeMergeForMe.tsx    | 54 ++++++++++++++-
+ 2 files changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/web/src/components/aeProgress/AeMergeForMe.test.tsx b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+index 907e59097d8f42ad60e2f629728a484911d904cc..1016f41f265300e7be9d4d7cb2a2c2bf15634b50 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.test.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+@@ -42,10 +42,13 @@ import {
+   aeNoteYes,
+   aeResetSeenYes,
+ } from "@/lib/aeMergeForMe";
+-import type { AeWaitingItem } from "@/lib/aeWaitingCards";
++import type { AeWaitingItem, AeWaitingList } from "@/lib/aeWaitingCards";
+ import { aeCanClear, aeItemMarker } from "@/lib/aeWaitingActions";
+ import { aeWaitingIsCard } from "@/lib/aeWaitingCards";
+ import { useChatStore } from "@/store/chatStore";
++import { aeProgressQueryKey } from "@/hooks/useAeProgress";
++import type { AeProgressView } from "@/lib/aeProgress";
++import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { AeMergingRow } from "./AeMergeForMe";
+ import { AeWaitingInbox } from "./AeWaitingInbox";
+ 
+@@ -364,3 +367,63 @@ describe("a merge that merges on its own", () => {
+     await waitFor(() => expect(button).toBeEnabled());
+   });
+ });
++
++describe("a press leaves Your move at once", () => {
++  const owner = "pr:acme/widgets#378";
++  const progress = () =>
++    ({
++      asks: [
++        {
++          checkpoints: [
++            { id: "s7", owner, merging: false },
++            { id: "s8", owner: "pr:acme/other#1", merging: false },
++          ],
++        },
++      ],
++      plan: { left: 2, onYou: 2, waiting: 0, merging: 0 },
++    }) as unknown as AeProgressView;
++  function seeded() {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    client.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, {
++      items: [step(PR)],
++    } as unknown as AeWaitingList);
++    client.setQueryData(aeProgressQueryKey("conv_a"), progress());
++    render(
++      <QueryClientProvider client={client}>
++        <AeWaitingInbox items={[step(PR)]} sessionId="conv_x" nowMs={0} />
++      </QueryClientProvider>,
++    );
++    return client;
++  }
++  const cachedItem = (client: QueryClient) =>
++    client.getQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY)!.items[0]!;
++
++  it("marks the cached item merging with the yes and moves the step in the counts", async () => {
++    fetchMock.mockResolvedValue(json(200, { yes: true, sha: HEAD, at: 100, covers_look: true }));
++    const client = seeded();
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    await waitFor(() => expect(cachedItem(client).merging).toBe(true));
++    expect((cachedItem(client).pr as { yes: unknown }).yes).toEqual({
++      at: 100,
++      head: HEAD,
++      covers_look: true,
++    });
++    const view = client.getQueryData<AeProgressView>(aeProgressQueryKey("conv_a"))!;
++    expect(view.plan).toMatchObject({ onYou: 1, merging: 1 });
++    expect(view.asks[0]!.checkpoints.map((c) => c.merging)).toEqual([true, false]);
++  });
++
++  it.each([
++    ["a refusal", () => fetchMock.mockResolvedValue(json(409, { error: { message: "Moved" } }))],
++    ["a lost answer", () => fetchMock.mockRejectedValue(new TypeError("Failed to fetch"))],
++    ["a 5xx", () => fetchMock.mockResolvedValue(json(502, { error: { message: "Bad" } }))],
++  ])("does not mark it merging after %s", async (_name, fail) => {
++    fail();
++    const client = seeded();
++    fireEvent.click(screen.getByTestId("ae-merge-for-me-button"));
++    await screen.findByTestId("ae-merge-error");
++    expect(cachedItem(client).merging).toBeUndefined();
++    const view = client.getQueryData<AeProgressView>(aeProgressQueryKey("conv_a"))!;
++    expect(view.plan).toMatchObject({ onYou: 2, merging: 0 });
++  });
++});
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index 445906fa448e4c21245c1632b1798b2cc6cca16d..5fd1b7d662034cc1f7e291abcf4dad8f4f6a07e2 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -26,7 +26,7 @@ import {
+   takeBackAeMergeYes,
+ } from "@/lib/aeMergeForMe";
+ import { aeProgressQueryKey } from "@/hooks/useAeProgress";
+-import { aeClock } from "@/lib/aeProgress";
++import { aeClock, type AeProgressView } from "@/lib/aeProgress";
+ import type { AeWaitingList } from "@/lib/aeWaitingCards";
+ import { AE_WAITING_QUERY_KEY } from "@/lib/aeWaitingKey";
+ import { cn } from "@/lib/utils";
+@@ -118,6 +118,57 @@ export function useAeMergeYesCall(pr: AeMergePr, sessionId: string | null) {
+   return { busy, failure, run, takeBack };
+ }
+ 
++/**
++ * A stored yes (the server answered 200) moves the step out of Your move at once: the cached
++ * waiting list marks the item merging with that yes, and the cached progress view moves the
++ * step from "on you" to "merging" in its counts. The refetches that follow replace the guess.
++ * Never called for a refused or lost press.
++ */
++function aeMarkMerging(
++  client: ReturnType<typeof useQueryClient>,
++  pr: AeMergePr,
++  yes: AeOwnerYes,
++  sessionId: string | null,
++) {
++  client.setQueryData<AeWaitingList>(
++    AE_WAITING_QUERY_KEY,
++    (list) =>
++      list && {
++        ...list,
++        items: list.items.map((item) => {
++          const raw = item.pr as Record<string, unknown> | null | undefined;
++          if (!raw || raw.url !== pr.url) return item;
++          return {
++            ...item,
++            merging: true,
++            pr: { ...raw, yes: { at: yes.at, head: yes.head, covers_look: yes.coversLook } },
++          };
++        }),
++      },
++  );
++  if (!sessionId) return;
++  const owner = `pr:${aeMergeRef(pr)}`.toLowerCase();
++  client.setQueryData<AeProgressView | "denied" | null>(aeProgressQueryKey(sessionId), (view) => {
++    if (!view || view === "denied") return view;
++    let moved = 0;
++    const asks = view.asks.map((ask) => ({
++      ...ask,
++      checkpoints: ask.checkpoints.map((cp) => {
++        if (cp.owner.toLowerCase() !== owner || cp.merging) return cp;
++        moved += 1;
++        return { ...cp, merging: true };
++      }),
++    }));
++    if (moved === 0) return view;
++    const plan = view.plan && {
++      ...view.plan,
++      onYou: Math.max(0, view.plan.onYou - moved),
++      merging: (view.plan.merging ?? 0) + moved,
++    };
++    return { ...view, asks, plan };
++  });
++}
++
+ /** The item as the server lists it once its yes is gone: no merging mark, no yes. */
+ function aeWithoutYes(item: AeWaitingList["items"][number], url: string) {
+   const pr = item.pr as Record<string, unknown> | null | undefined;
+@@ -234,6 +285,7 @@ export function AeMergeForMe({
+       const yes = await sayAeMergeYes(pr, shownHead, sessionId);
+       aeNoteYes(pr.url, yes.head);
+       setPosted({ yes, atMs: Date.now() });
++      aeMarkMerging(client, pr, yes, sessionId);
+     });
+   };
+   const takeBack = () => takeBackYes(() => setPosted(null));

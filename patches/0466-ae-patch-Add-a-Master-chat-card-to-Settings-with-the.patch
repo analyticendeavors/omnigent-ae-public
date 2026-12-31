@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:15:54 -0800
+Subject: [PATCH] [ae-patch] Add a Master chat card to Settings with the
+ morning brief time and the urgent notes switch
+
+Settings, General, after Sessions: a time select (Off, then every quarter hour from 05:00 to 21:45) and a switch, each with its hint behind an info icon. They save master_brief_at and master_alerts with the roles; aeRolesDoc and the parser now carry both so no other save erases them. The hash #master-chat scrolls to the card and focuses the select, for the morning brief's Change time link.
+---
+ web/src/lib/aeRoles.test.ts                   |  16 ++
+ web/src/lib/aeRoles.ts                        |  10 +
+ web/src/lib/aeSettingHints.ts                 |  10 +
+ web/src/pages/SettingsPage.tsx                |   2 +
+ .../settings/AeMasterChatSettings.test.tsx    | 242 ++++++++++++++++++
+ .../pages/settings/AeMasterChatSettings.tsx   | 150 +++++++++++
+ 6 files changed, 430 insertions(+)
+ create mode 100644 web/src/pages/settings/AeMasterChatSettings.test.tsx
+ create mode 100644 web/src/pages/settings/AeMasterChatSettings.tsx
+
+diff --git a/web/src/lib/aeRoles.test.ts b/web/src/lib/aeRoles.test.ts
+index 13f9d0b335a0e1d04e92dc5d8e5210d856885afc..1a24d7c2c6335ab37b63abca92e99e9eef3b779f 100644
+--- a/web/src/lib/aeRoles.test.ts
++++ b/web/src/lib/aeRoles.test.ts
+@@ -145,6 +145,22 @@ describe("aeRoles", () => {
+     }
+   });
+ 
++  it("keeps the master chat brief time and urgent notes through parse and save", () => {
++    const body = { ...doc([preset("a")]), starters: [] };
++    expect(aeParseRolesState(body)?.master_brief_at).toBeUndefined();
++    expect("master_brief_at" in aeRolesDoc(doc([preset("a")]))).toBe(false);
++    expect("master_alerts" in aeRolesDoc(doc([preset("a")]))).toBe(false);
++    const parsed = aeParseRolesState({ ...body, master_brief_at: "off", master_alerts: false });
++    expect(parsed).toMatchObject({ master_brief_at: "off", master_alerts: false });
++    expect(aeRolesDoc({ ...(parsed as AeRolesDoc), child_prompts: false })).toMatchObject({
++      master_brief_at: "off",
++      master_alerts: false,
++    });
++    const bad = aeParseRolesState({ ...body, master_brief_at: 8, master_alerts: "no" });
++    expect(bad?.master_brief_at).toBeUndefined();
++    expect(bad?.master_alerts).toBeUndefined();
++  });
++
+   it("aeWithInsights replaces the setting and keeps the rest of the doc", () => {
+     const base = {
+       ...doc([preset("a")]),
+diff --git a/web/src/lib/aeRoles.ts b/web/src/lib/aeRoles.ts
+index 13c8a3aacc104c5ed7aae53e2832a234d8a7229d..7e0d72826b3e9fd5d781374906deba3ae693e3af 100644
+--- a/web/src/lib/aeRoles.ts
++++ b/web/src/lib/aeRoles.ts
+@@ -208,6 +208,10 @@ export interface AeRolesDoc {
+   child_relay?: boolean;
+   /** Context tokens at which a top-level chat shows a Compact card; 0 is off, absent reads as 300000. */
+   lead_handoff_tokens?: number | null;
++  /** The master chat's morning brief: "HH:MM" on a quarter hour, or "off"; absent reads as 08:00. */
++  master_brief_at?: string;
++  /** Urgent notes in the master chat; absent reads as on. */
++  master_alerts?: boolean;
+   /** The user's own reviewer personas (the built-in ones come in `builtin_personas`); absent keeps them. */
+   personas?: AePersona[];
+ }
+@@ -356,6 +360,8 @@ export function aeParseRolesState(value: unknown): AeRolesState | null {
+     child_prompts,
+     child_relay,
+     lead_handoff_tokens,
++    master_brief_at,
++    master_alerts,
+     personas,
+     builtin_personas,
+   } = value;
+@@ -382,6 +388,8 @@ export function aeParseRolesState(value: unknown): AeRolesState | null {
+     lead_handoff_tokens >= 0
+       ? { lead_handoff_tokens }
+       : {}),
++    ...(typeof master_brief_at === "string" ? { master_brief_at } : {}),
++    ...(typeof master_alerts === "boolean" ? { master_alerts } : {}),
+   };
+ }
+ 
+@@ -399,6 +407,8 @@ export function aeRolesDoc(state: AeRolesDoc): AeRolesDoc {
+     ...(state.lead_handoff_tokens !== undefined
+       ? { lead_handoff_tokens: state.lead_handoff_tokens }
+       : {}),
++    ...(state.master_brief_at !== undefined ? { master_brief_at: state.master_brief_at } : {}),
++    ...(state.master_alerts !== undefined ? { master_alerts: state.master_alerts } : {}),
+     ...(state.personas ? { personas: state.personas } : {}),
+   };
+ }
+diff --git a/web/src/lib/aeSettingHints.ts b/web/src/lib/aeSettingHints.ts
+index b5df4c6923328ee26808c436bb3046de94736c44..cbfc04bfd2c3b149ac3e5fd8cd0a6a72fdb8d281 100644
+--- a/web/src/lib/aeSettingHints.ts
++++ b/web/src/lib/aeSettingHints.ts
+@@ -230,6 +230,16 @@ export const AE_SETTING_HINTS = {
+     hint: "Past this many thousand tokens, a chat shows a Compact card above the composer and in the rail. Default: 300. Off: never.",
+     source: "existing",
+   },
++  "master.brief": {
++    label: "Morning brief",
++    hint: "Weekdays at this time (server zone), the master chat posts one brief: slots, what waits on you, the deploy. Default: 08:00. Off: none.",
++    source: "tooltip",
++  },
++  "master.alerts": {
++    label: "Urgent notes",
++    hint: "The master chat writes when a session failed and stayed stopped 10 minutes, or a deploy will restart working sessions. Default: on.",
++    source: "tooltip",
++  },
+   "chat.suggestion_keys": {
+     label: "Suggestion keys",
+     hint: "Next and Previous step through the composer's suggestions when it offers several. Defaults Alt+] and Alt+[. Change records a new combo.",
+diff --git a/web/src/pages/SettingsPage.tsx b/web/src/pages/SettingsPage.tsx
+index d6b13aea26acd7641a4580a68ce11be11de8f71c..04ab7d00b1b8a72d5ad376070f0bfdf5f1796b3a 100644
+--- a/web/src/pages/SettingsPage.tsx
++++ b/web/src/pages/SettingsPage.tsx
+@@ -263,6 +263,7 @@ import {
+ import { AE_ROLES_SETTINGS } from "@/lib/aeRoles";
+ import { AE_CHAT_SETTINGS, AeChatSettingsSection } from "./settings/AeChatSettingsSection";
+ import { AeChildPromptSettings } from "./settings/AeChildPromptSettings";
++import { AeMasterChatSettings } from "./settings/AeMasterChatSettings";
+ import { AeRolesSettingsSection } from "./settings/AeRolesSettingsSection";
+ import { SettingsAiAccountsSection } from "./settings/SettingsAiAccountsSection";
+ import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+@@ -1740,6 +1741,7 @@ function GeneralSection() {
+           <BackgroundSessionTitlesControl />
+           <AeChildPromptSettings />
+         </SettingsGroup>
++        <AeMasterChatSettings />
+         <SettingsGroup title="Terminal" testId="settings-group-terminal">
+           <TerminalClipboardControl />
+         </SettingsGroup>
+diff --git a/web/src/pages/settings/AeMasterChatSettings.test.tsx b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cc56b7cf1ba3831c8fcced9b13ac74332b0a7ea
+--- /dev/null
++++ b/web/src/pages/settings/AeMasterChatSettings.test.tsx
+@@ -0,0 +1,242 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
++vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
++
++import { showToast } from "@/components/ui/toast";
++import { aeRolesDoc } from "@/lib/aeRoles";
++import { AE_HINT_MAX, AE_SETTING_HINTS } from "@/lib/aeSettingHints";
++import { authenticatedFetch } from "@/lib/identity";
++import { AE_BRIEF_TIMES, AeMasterChatSettings } from "./AeMasterChatSettings";
++
++const STATE = {
++  revision: 3,
++  default_preset: "balanced",
++  apply_start_on: true,
++  presets: [
++    {
++      id: "balanced",
++      title: "Balanced",
++      icon: "scale",
++      color: "teal",
++      description: "",
++      roles: {
++        lead: { mode: "session" },
++        planner: { mode: "auto" },
++        reviewer: { mode: "auto" },
++        builder: { mode: "auto" },
++        helper: { mode: "auto" },
++      },
++      rules: { raise_or_lower: "tell", lead_steps_down: true, auto_raises: 1 },
++    },
++  ],
++  starters: [],
++};
++
++const json = (body: unknown, status = 200) =>
++  Promise.resolve(new Response(JSON.stringify(body), { status }));
++
++function mount() {
++  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  return render(
++    <QueryClientProvider client={qc}>
++      <AeMasterChatSettings />
++    </QueryClientProvider>,
++  );
++}
++
++const puts = () =>
++  vi
++    .mocked(authenticatedFetch)
++    .mock.calls.filter(([, init]) => init?.method === "PUT")
++    .map(([, init]) => JSON.parse(String(init!.body)));
++
++async function ready() {
++  const select = await screen.findByTestId("ae-master-brief-select");
++  await waitFor(() => expect(select).not.toBeDisabled());
++  return select;
++}
++
++function openSelect(select: HTMLElement) {
++  fireEvent.keyDown(select, { key: "Enter" });
++}
++
++beforeEach(() => {
++  vi.mocked(authenticatedFetch).mockReset();
++  vi.mocked(showToast).mockReset();
++  window.location.hash = "";
++});
++afterEach(cleanup);
++
++describe("AeMasterChatSettings", () => {
++  it("renders nothing outside a query client", () => {
++    render(<AeMasterChatSettings />);
++    expect(screen.queryByTestId("settings-group-master-chat")).toBeNull();
++  });
++
++  it("shows both controls with their labels and a non-empty hint each", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    await ready();
++    const group = screen.getByTestId("settings-group-master-chat");
++    expect(within(group).getByText("Master chat")).toBeTruthy();
++    for (const [testId, id] of [
++      ["ae-master-brief", "master.brief"],
++      ["ae-master-alerts", "master.alerts"],
++    ] as const) {
++      const { label, hint } = AE_SETTING_HINTS[id];
++      expect(hint.trim()).not.toBe("");
++      expect(hint.length).toBeLessThanOrEqual(AE_HINT_MAX);
++      expect(screen.getByTestId(testId).textContent).toContain(label);
++      const about = screen.getByRole("button", { name: `About ${label}` });
++      expect(about.tabIndex).toBeGreaterThanOrEqual(0);
++    }
++  });
++
++  it("reads absent values as 08:00 and on", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    const select = await ready();
++    expect(select.textContent).toBe("08:00");
++    expect(screen.getByTestId("ae-master-alerts-toggle")).toBeChecked();
++  });
++
++  it("reads the stored time and off", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_brief_at: "07:30", master_alerts: false }),
++    );
++    mount();
++    const select = await ready();
++    expect(select.textContent).toBe("07:30");
++    expect(screen.getByTestId("ae-master-alerts-toggle")).not.toBeChecked();
++    cleanup();
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_brief_at: "off" }),
++    );
++    mount();
++    expect((await ready()).textContent).toBe("Off");
++  });
++
++  it("lists Off, then every quarter hour from 05:00 to 21:45 and nothing else", async () => {
++    expect(AE_BRIEF_TIMES[0]).toBe("05:00");
++    expect(AE_BRIEF_TIMES.at(-1)).toBe("21:45");
++    expect(AE_BRIEF_TIMES).toHaveLength(68);
++    for (const time of AE_BRIEF_TIMES) expect(time).toMatch(/^(0[5-9]|1\d|2[01]):(00|15|30|45)$/);
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    openSelect(await ready());
++    const options = (await screen.findAllByRole("option")).map((o) => o.textContent);
++    expect(options).toEqual(["Off", ...AE_BRIEF_TIMES]);
++  });
++
++  it("saves a picked time as master_brief_at", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation((_p, init) =>
++      json(init?.method === "PUT" ? { ...STATE, revision: 4, master_brief_at: "06:15" } : STATE),
++    );
++    mount();
++    openSelect(await ready());
++    fireEvent.click(await screen.findByRole("option", { name: "06:15" }));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0]).toMatchObject({ revision: 3, master_brief_at: "06:15" });
++  });
++
++  it("saves Off as the string off", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    openSelect(await ready());
++    fireEvent.click(await screen.findByRole("option", { name: "Off" }));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0]).toMatchObject({ master_brief_at: "off" });
++  });
++
++  it("saves the switch as master_alerts true or false", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0]).toMatchObject({ master_alerts: false });
++    cleanup();
++    vi.mocked(authenticatedFetch).mockImplementation(() =>
++      json({ ...STATE, master_alerts: false }),
++    );
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(puts()).toHaveLength(2));
++    expect(puts()[1]).toMatchObject({ master_alerts: true });
++  });
++
++  it("disables both controls while a save is in flight", async () => {
++    let release: (value: Response) => void = () => {};
++    vi.mocked(authenticatedFetch).mockImplementation((_p, init) =>
++      init?.method === "PUT"
++        ? new Promise<Response>((resolve) => {
++            release = resolve;
++          })
++        : json(STATE),
++    );
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(screen.getByTestId("ae-master-brief-select")).toBeDisabled());
++    expect(screen.getByTestId("ae-master-alerts-toggle")).toBeDisabled();
++    release(new Response(JSON.stringify({ ...STATE, revision: 4, master_alerts: false })));
++    await waitFor(() => expect(screen.getByTestId("ae-master-brief-select")).not.toBeDisabled());
++  });
++
++  it("shows the conflict toast when the server's revision moved", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation((_p, init) =>
++      init?.method === "PUT" ? json({ error: { ...STATE, revision: 9 } }, 409) : json(STATE),
++    );
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
++    expect(vi.mocked(showToast).mock.calls[0]![0]).toContain("changed on another device");
++  });
++
++  it("shows the error toast when the save fails", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation((_p, init) =>
++      init?.method === "PUT" ? json({ detail: "nope" }, 500) : json(STATE),
++    );
++    mount();
++    await ready();
++    fireEvent.click(screen.getByTestId("ae-master-alerts-toggle"));
++    await waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
++    expect(vi.mocked(showToast).mock.calls[0]![0]).toContain("Could not save");
++  });
++
++  it("focuses the time select and scrolls to the card when the hash is #master-chat", async () => {
++    window.location.hash = "#master-chat";
++    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    const select = await ready();
++    await waitFor(() => expect(document.activeElement).toBe(select));
++    expect(scroll).toHaveBeenCalled();
++    scroll.mockRestore();
++  });
++
++  it("leaves focus alone without the hash", async () => {
++    vi.mocked(authenticatedFetch).mockImplementation(() => json(STATE));
++    mount();
++    const select = await ready();
++    expect(document.activeElement).not.toBe(select);
++  });
++});
++
++describe("aeRolesDoc carries the master chat fields", () => {
++  it("keeps both through a save of an unrelated field", () => {
++    const doc = aeRolesDoc({
++      ...STATE,
++      master_brief_at: "07:30",
++      master_alerts: false,
++      child_prompts: false,
++    } as never);
++    expect(doc).toMatchObject({ master_brief_at: "07:30", master_alerts: false });
++    expect(aeRolesDoc(STATE as never)).not.toHaveProperty("master_brief_at");
++  });
++});
+diff --git a/web/src/pages/settings/AeMasterChatSettings.tsx b/web/src/pages/settings/AeMasterChatSettings.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a302e942b442287e7e3616816ec5b1c49413874
+--- /dev/null
++++ b/web/src/pages/settings/AeMasterChatSettings.tsx
+@@ -0,0 +1,150 @@
++// Settings > General > Master chat (omnigent-ae, 2026-11-28): the morning brief time and the
++// urgent notes switch, saved with the user's roles (`master_brief_at` and `master_alerts`, top
++// level). Absent reads as 08:00 and on. The morning brief's "Change time" link opens this card
++// through the hash `#master-chat`: the card scrolls into view and the time select takes focus.
++
++import { QueryClientContext } from "@tanstack/react-query";
++import { BellIcon, ClockIcon } from "lucide-react";
++import { useContext, useEffect, useId, useRef, useState } from "react";
++import { AeHint } from "@/components/AeHint";
++import { SettingsGroup } from "@/components/SettingsGroup";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Switch } from "@/components/ui/switch";
++import { showToast } from "@/components/ui/toast";
++import { useAeRoles, useAeRolesSave } from "@/hooks/useAeRoles";
++import { aeRolesDoc } from "@/lib/aeRoles";
++import { AE_SETTING_HINTS } from "@/lib/aeSettingHints";
++
++const CONFLICT = "Your settings changed on another device, so they were reloaded.";
++const DEFAULT_BRIEF_AT = "08:00";
++const HASH = "#master-chat";
++
++/** Every quarter hour from 05:00 to 21:45, the window the server accepts. */
++export const AE_BRIEF_TIMES: string[] = Array.from({ length: (22 - 5) * 4 }, (_, i) => {
++  const minutes = 5 * 60 + i * 15;
++  const pad = (n: number) => String(n).padStart(2, "0");
++  return `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
++});
++
++function useMasterSave() {
++  const roles = useAeRoles();
++  const save = useAeRolesSave();
++  const [saving, setSaving] = useState(false);
++  const state = roles.data;
++  const write = async (patch: { master_brief_at?: string; master_alerts?: boolean }) => {
++    if (!state || saving) return;
++    setSaving(true);
++    try {
++      const result = await save(aeRolesDoc({ ...state, ...patch }));
++      if (!result.ok) showToast(CONFLICT);
++    } catch (error) {
++      showToast(`Could not save: ${error instanceof Error ? error.message : String(error)}`);
++    } finally {
++      setSaving(false);
++    }
++  };
++  return { state, saving, write };
++}
++
++const CELL = "flex h-12 min-w-0 items-center gap-2 px-3.5 whitespace-nowrap";
++
++function Card() {
++  const { state, saving, write } = useMasterSave();
++  const briefLabel = useId();
++  const alertsLabel = useId();
++  const trigger = useRef<HTMLButtonElement>(null);
++  const card = useRef<HTMLDivElement>(null);
++  const loaded = !!state;
++  const [focused, setFocused] = useState(false);
++
++  // Arriving from the brief's link: a disabled select cannot take focus, so wait for the state.
++  useEffect(() => {
++    if (focused || !loaded || window.location.hash !== HASH) return;
++    setFocused(true);
++    card.current?.scrollIntoView?.({ block: "center" });
++    trigger.current?.focus();
++  }, [focused, loaded]);
++
++  const briefAt = state?.master_brief_at ?? DEFAULT_BRIEF_AT;
++  return (
++    <div
++      ref={card}
++      id="master-chat"
++      className="grid grid-cols-1 divide-y divide-border sm:grid-cols-2 sm:divide-x sm:divide-y-0"
++      data-testid="ae-master-chat"
++    >
++      <div className={CELL} data-testid="ae-master-brief">
++        <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span id={briefLabel} className="text-ui font-medium">
++          {AE_SETTING_HINTS["master.brief"].label}
++        </span>
++        <AeHint id="master.brief" />
++        <span className="flex-1" />
++        <Select
++          value={briefAt}
++          disabled={!loaded || saving}
++          onValueChange={(next) => void write({ master_brief_at: next })}
++          componentId="settings.general.master_brief_at"
++          valueHasNoPii
++        >
++          <SelectTrigger
++            ref={trigger}
++            size="sm"
++            aria-labelledby={briefLabel}
++            data-testid="ae-master-brief-select"
++            className="shrink-0"
++          >
++            <SelectValue>{briefAt === "off" ? "Off" : briefAt}</SelectValue>
++          </SelectTrigger>
++          <SelectContent>
++            <SelectItem value="off" data-testid="ae-master-brief-off">
++              Off
++            </SelectItem>
++            {AE_BRIEF_TIMES.map((time) => (
++              <SelectItem key={time} value={time}>
++                {time}
++              </SelectItem>
++            ))}
++          </SelectContent>
++        </Select>
++      </div>
++      <div className={CELL} data-testid="ae-master-alerts">
++        <BellIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span id={alertsLabel} className="text-ui font-medium">
++          {AE_SETTING_HINTS["master.alerts"].label}
++        </span>
++        <AeHint id="master.alerts" />
++        <span className="flex-1" />
++        <Switch
++          aria-labelledby={alertsLabel}
++          checked={state?.master_alerts !== false}
++          disabled={!loaded || saving}
++          onCheckedChange={(next) => void write({ master_alerts: next })}
++          data-testid="ae-master-alerts-toggle"
++          className="shrink-0"
++          componentId="settings.general.master_alerts"
++        />
++      </div>
++    </div>
++  );
++}
++
++/** The Master chat group; nothing outside a query client (the settings page's tests render without one). */
++export function AeMasterChatSettings() {
++  if (!useContext(QueryClientContext)) return null;
++  return (
++    <SettingsGroup
++      title="Master chat"
++      testId="settings-group-master-chat"
++      contentClassName="overflow-hidden p-0"
++    >
++      <Card />
++    </SettingsGroup>
++  );
++}

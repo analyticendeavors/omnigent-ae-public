@@ -1,0 +1,689 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:31:18 -0800
+Subject: [PATCH] [ae-patch] Fold a nested handoff chat's open helpers behind a
+ +N chip
+
+In the sidebar's Families view a handoff chat sits under the chat that opened
+it. Its own open helpers drew one more level down, so one handoff could take
+half the list. The handoff chat now shows on one level with a "+N" chip that
+opens and folds its helpers in place. The choice is kept per chat.
+
+A folded chip still says what it hides: the row takes the orange marker when a
+hidden helper waits on the user, and the chip carries a spinner when one is
+running. The open chat is never hidden: its family shows while it is open.
+
+The fold rules live in web/src/lib/aeFamilyNested.ts and
+aeFamilySidebarFolds.ts, and the chip in web/src/shell/AeNestedFoldChip.tsx, so
+the sidebar itself changes in few lines.
+---
+ web/src/lib/aeFamilyNested.test.ts        | 173 ++++++++++++++++++++++
+ web/src/lib/aeFamilyNested.ts             |  80 ++++++++++
+ web/src/lib/aeFamilySidebarFolds.ts       |  26 ++++
+ web/src/lib/aeFamilyTree.test.ts          |  19 +++
+ web/src/lib/aeFamilyTree.ts               |  19 ++-
+ web/src/lib/aeLeadRowSlots.ts             |   4 +
+ web/src/shell/AeFamilyTree.tsx            |   9 +-
+ web/src/shell/AeNestedFoldChip.tsx        |  57 +++++++
+ web/src/shell/Sidebar.aeFamilies.test.tsx |  57 +++++++
+ web/src/shell/Sidebar.tsx                 |  18 ++-
+ 10 files changed, 449 insertions(+), 13 deletions(-)
+ create mode 100644 web/src/lib/aeFamilyNested.test.ts
+ create mode 100644 web/src/lib/aeFamilyNested.ts
+ create mode 100644 web/src/lib/aeFamilySidebarFolds.ts
+ create mode 100644 web/src/shell/AeNestedFoldChip.tsx
+
+diff --git a/web/src/lib/aeFamilyNested.test.ts b/web/src/lib/aeFamilyNested.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d137b12246780c1bcc2906d98335c407b87c9f43
+--- /dev/null
++++ b/web/src/lib/aeFamilyNested.test.ts
+@@ -0,0 +1,173 @@
++import { act, renderHook } from "@testing-library/react";
++import { afterEach, describe, expect, it } from "vitest";
++import type { Conversation } from "@/hooks/useConversations";
++import { aeFamilies } from "./aeFamily";
++import { aeNestedAbove, aeNestedKey } from "./aeFamilyNested";
++import { useAeSidebarFolds } from "./aeFamilySidebarFolds";
++import { aeFamilyTree, resetAeFamilyFoldsCache, toggleAeFamilyFold } from "./aeFamilyTree";
++
++function row(id: string, labels: Record<string, string> = {}, extra: Partial<Conversation> = {}) {
++  return {
++    id,
++    object: "conversation",
++    title: id,
++    created_at: 0,
++    updated_at: 0,
++    labels,
++    permission_level: null,
++    status: "idle",
++    ...extra,
++  } as Conversation;
++}
++
++const orch = (id: string) => ({ "ae.orch": id });
++const opened = (id: string) => ({ "ae.orch": "1", "ae.opened_by": id });
++const forkOf = (id: string, orchId: string) => ({
++  "ae.orch": orchId,
++  "omnigent.fork.source_id": id,
++});
++
++function build(
++  ordered: Conversation[],
++  {
++    folded = [] as string[],
++    openCards = undefined as ReadonlyMap<string, number> | undefined,
++    searching = false,
++  } = {},
++) {
++  return aeFamilyTree(ordered, aeFamilies(ordered, true, true), {
++    folded: new Set(folded),
++    byLead: false,
++    openCards,
++    searching,
++  });
++}
++
++const ids = (built: ReturnType<typeof build>) => built.sessions.map((c) => c.id);
++
++const FAMILY = [
++  row("lead"),
++  row("handoff", opened("lead")),
++  row("helper", orch("handoff")),
++  row("sibling", orch("lead")),
++];
++
++afterEach(() => {
++  localStorage.clear();
++  resetAeFamilyFoldsCache();
++});
++
++describe("a nested handoff chat's helpers", () => {
++  it("fold away by default, with the lines of the rows that stay", () => {
++    const built = build(FAMILY);
++    expect(ids(built)).toEqual(["lead", "handoff", "sibling"]);
++    expect(built.tree.nestedFolds.get("handoff")).toMatchObject({ count: 1, folded: true });
++    expect(built.tree.rows.get("handoff")).toMatchObject({ depth: 1, more: true, stem: false });
++    // The family's own numbers still hold every session.
++    expect(built.tree.leads.get("lead")).toMatchObject({ count: 3, folded: false });
++  });
++
++  it("show under the handoff chat while its nested key is stored", () => {
++    const built = build(FAMILY, { folded: [aeNestedKey("handoff")] });
++    expect(ids(built)).toEqual(["lead", "handoff", "helper", "sibling"]);
++    expect(built.tree.nestedFolds.get("handoff")).toMatchObject({ count: 1, folded: false });
++    expect(built.tree.rows.get("helper")).toMatchObject({ depth: 2 });
++  });
++
++  it("are counted without the closed ones, at any depth; no chip when none is open", () => {
++    const ordered = [
++      ...FAMILY,
++      row("grandchild", orch("helper")),
++      row("closed", { ...orch("handoff"), "ae.status": "reference" }),
++    ];
++    const built = build(ordered);
++    expect(built.tree.nestedFolds.get("handoff")?.count).toBe(2);
++    expect(ids(built)).not.toContain("grandchild");
++    expect([...built.tree.closed.values()][0]).toMatchObject({ kind: "fold", count: 1 });
++    const none = build([
++      row("lead"),
++      row("handoff", opened("lead")),
++      row("closed", { ...orch("handoff"), "ae.status": "reference" }),
++    ]);
++    expect(none.tree.nestedFolds.size).toBe(0);
++  });
++
++  it("leave a fork and a second handoff chat in view, under the handoff row", () => {
++    const built = build([
++      ...FAMILY,
++      row("fork", forkOf("helper", "handoff")),
++      row("second", opened("helper")),
++      row("second-helper", orch("second")),
++    ]);
++    expect(ids(built)).toEqual(["lead", "handoff", "fork", "second", "sibling"]);
++    expect(built.tree.rows.get("fork")).toMatchObject({ depth: 2, more: true });
++    expect(built.tree.rows.get("second")).toMatchObject({ depth: 2, more: false });
++    expect(built.tree.nestedFolds.get("second")).toMatchObject({ count: 1, folded: true });
++  });
++
++  it("stay in view when the handoff chat leads its own family at the top level", () => {
++    const built = build([row("handoff", opened("gone")), row("helper", orch("handoff"))]);
++    expect(ids(built)).toEqual(["handoff", "helper"]);
++    expect(built.tree.nestedFolds.size).toBe(0);
++  });
++
++  it("stay in view during a search", () => {
++    const built = build(FAMILY, { searching: true });
++    expect(ids(built)).toContain("helper");
++    expect(built.tree.nestedFolds.size).toBe(0);
++  });
++
++  it("roll what waits, and a run, up to the handoff row while folded only", () => {
++    const ordered = [
++      row("lead"),
++      row("handoff", opened("lead")),
++      row("helper", orch("handoff"), { status: "running", pending_elicitations_count: 1 }),
++    ];
++    const openCards = new Map([["helper", 2]]);
++    expect(build(ordered, { openCards }).tree.nestedFolds.get("handoff")).toEqual({
++      count: 1,
++      folded: true,
++      waiting: { count: 1, cards: 2 },
++      running: true,
++    });
++    expect(
++      build(ordered, { openCards, folded: [aeNestedKey("handoff")] }).tree.nestedFolds.get(
++        "handoff",
++      ),
++    ).toEqual({ count: 1, folded: false, waiting: { count: 0, cards: 0 }, running: false });
++    // The handoff chat's own spinner says it already.
++    const both = ordered.map((c) => (c.id === "handoff" ? { ...c, status: "running" } : c));
++    expect(build(both as Conversation[]).tree.nestedFolds.get("handoff")?.running).toBe(false);
++  });
++});
++
++describe("useAeSidebarFolds", () => {
++  const display = aeFamilies([...FAMILY, row("fork", forkOf("helper", "handoff"))], true, true);
++
++  it("finds the handoff chat that hides a chat, and none for a chat in view", () => {
++    expect(aeNestedAbove(display, "helper")).toBe("handoff");
++    for (const id of ["handoff", "sibling", "fork", "lead", "unknown", null]) {
++      expect(aeNestedAbove(display, id)).toBeNull();
++    }
++  });
++
++  it("shows the open helper's row for this visit, until a fold is toggled", () => {
++    const { result, rerender } = renderHook(({ active }) => useAeSidebarFolds(display, active), {
++      initialProps: { active: "helper" as string | null },
++    });
++    expect(result.current.has(aeNestedKey("handoff"))).toBe(true);
++    expect(localStorage.getItem("omnigent:ae-family-folds")).toBeNull();
++    rerender({ active: "sibling" });
++    expect(result.current.has(aeNestedKey("handoff"))).toBe(false);
++    rerender({ active: "helper" });
++    expect(result.current.has(aeNestedKey("handoff"))).toBe(true);
++    act(() => toggleAeFamilyFold(aeNestedKey("handoff"), false));
++    expect(result.current.has(aeNestedKey("handoff"))).toBe(false);
++  });
++
++  it("unfolds the family too when the open helper's whole family is folded", () => {
++    toggleAeFamilyFold("lead", true);
++    const { result } = renderHook(() => useAeSidebarFolds(display, "helper"));
++    expect([...result.current]).toEqual([aeNestedKey("handoff")]);
++  });
++});
+diff --git a/web/src/lib/aeFamilyNested.ts b/web/src/lib/aeFamilyNested.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c9df920e49fb6f5548c4ec84a9a8c008aef1827
+--- /dev/null
++++ b/web/src/lib/aeFamilyNested.ts
+@@ -0,0 +1,80 @@
++// A handoff chat drawn under the chat that opened it shows on one level (omnigent-ae,
++// 2026-12-21): its open helpers fold behind a "+N" chip after its title. Folded is the
++// default, so the stored fold set (`aeFamilyTree.ts`) holds a `nested:` key only for a
++// handoff chat that is shown. Pure: the tree draws from it (`aeFamilyTree`), the hook that
++// reads the stored set is in `aeFamilySidebarFolds.ts`, the chip in `shell/AeNestedFoldChip.tsx`.
++
++import type { Conversation } from "@/hooks/useConversations";
++import { type AeFamilies, aeFamilyChildren } from "@/lib/aeFamily";
++import { aeIsClosedMember } from "@/lib/aeFamilyClosed";
++
++/** What a nested handoff chat's chip shows. */
++export interface AeNestedFold {
++  /** Its open helpers, at any depth; never 0. */
++  count: number;
++  folded: boolean;
++  /** Folded: the hidden helpers' pop-ups (`count`) and open cards, for the row's marker. */
++  waiting: { count: number; cards: number };
++  /** Folded with a hidden helper running while the handoff chat itself is not. */
++  running: boolean;
++}
++
++/** The stored key of a nested handoff chat that is shown; a plain id is a folded family. */
++export function aeNestedKey(id: string): string {
++  return `nested:${id}`;
++}
++
++/** The open helpers of a nested handoff chat: closed ones are in the family's closed group. */
++function helpersOf(members: readonly Conversation[], id: string): Conversation[] {
++  return aeFamilyChildren(members, id).filter((c) => !aeIsClosedMember(c));
++}
++
++/**
++ * The folds of one family's nested handoff chats, by id, and each hidden helper with the
++ * handoff chat it is folded into. A family's root is its lead, never nested.
++ */
++export function aeNestedFolds(
++  members: readonly Conversation[],
++  families: AeFamilies,
++  folded: ReadonlySet<string>,
++  waitingOf: (hidden: readonly Conversation[]) => { count: number; cards: number },
++): { folds: Map<string, AeNestedFold>; hidden: Map<string, string> } {
++  const folds = new Map<string, AeNestedFold>();
++  const hidden = new Map<string, string>();
++  for (const c of members) {
++    const role = families.byRow.get(c.id);
++    if (!role?.opened || role.isLead) continue;
++    const helpers = helpersOf(members, c.id);
++    if (helpers.length === 0) continue;
++    const isFolded = !folded.has(aeNestedKey(c.id));
++    const away = isFolded ? helpers : [];
++    for (const helper of away) hidden.set(helper.id, c.id);
++    folds.set(c.id, {
++      count: helpers.length,
++      folded: isFolded,
++      waiting: waitingOf(away),
++      running: c.status !== "running" && away.some((helper) => helper.status === "running"),
++    });
++  }
++  return { folds, hidden };
++}
++
++/** The nested handoff chat whose fold holds the open helper `id`, or null. */
++export function aeNestedAbove(families: AeFamilies, id: string | null): string | null {
++  const members = id ? families.byRow.get(id)?.family.members : undefined;
++  const above = members?.find((c) => {
++    const role = families.byRow.get(c.id);
++    return role?.opened && !role.isLead && helpersOf(members, c.id).some((h) => h.id === id);
++  });
++  return above?.id ?? null;
++}
++
++/** The folds as text: the kept tree changes when a chip does (`useAeStableTree`). */
++export function aeNestedSignature(folds: ReadonlyMap<string, AeNestedFold>): string {
++  return [...folds]
++    .map(
++      ([id, fold]) =>
++        `${id}:${fold.count}:${+fold.folded}${+fold.running}:${fold.waiting.count}:${fold.waiting.cards}`,
++    )
++    .join(",");
++}
+diff --git a/web/src/lib/aeFamilySidebarFolds.ts b/web/src/lib/aeFamilySidebarFolds.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c30d25b6e3fc23176c25d995a16f0ae8361884f
+--- /dev/null
++++ b/web/src/lib/aeFamilySidebarFolds.ts
+@@ -0,0 +1,26 @@
++// The sidebar's folds as the open chat sees them (omnigent-ae, 2026-12-21): the family of the
++// open chat unfolds while that chat is hidden in it, and so does the nested handoff chat whose
++// helper it is. Apart from `aeFamilyNested.ts`, which the tree itself imports.
++
++import { useMemo, useRef } from "react";
++import type { AeFamilies } from "@/lib/aeFamily";
++import { aeNestedAbove, aeNestedKey } from "@/lib/aeFamilyNested";
++import { useAeEffectiveFolds, useAeFamilyFolds } from "@/lib/aeFamilyTree";
++
++/** The stored folds, with the open chat in view for this visit until the user toggles any fold. */
++export function useAeSidebarFolds(
++  display: AeFamilies,
++  activeId: string | null,
++): ReadonlySet<string> {
++  const remembered = useAeFamilyFolds();
++  const root = activeId ? (display.byRow.get(activeId)?.family.root ?? null) : null;
++  const effective = useAeEffectiveFolds(remembered, activeId, root);
++  const above = useMemo(() => aeNestedAbove(display, activeId), [display, activeId]);
++  const visit = useRef<{ id: string | null; folds: ReadonlySet<string> } | null>(null);
++  if (visit.current?.id !== activeId) visit.current = { id: activeId, folds: remembered };
++  const show = visit.current.folds === remembered ? above : null;
++  return useMemo(
++    () => (show === null ? effective : new Set([...effective, aeNestedKey(show)])),
++    [effective, show],
++  );
++}
+diff --git a/web/src/lib/aeFamilyTree.test.ts b/web/src/lib/aeFamilyTree.test.ts
+index 07d1ac8eb4b6e3d71907877a01350cc9ed611e4d..655046465aa3a268e203b981decb894e5a776b7e 100644
+--- a/web/src/lib/aeFamilyTree.test.ts
++++ b/web/src/lib/aeFamilyTree.test.ts
+@@ -429,6 +429,25 @@ describe("useAeStableTree", () => {
+     expect(result.current).not.toBe(first);
+   });
+ 
++  it("changes the stable tree when only a nested handoff chat's fold changes", () => {
++    // Its helper is closed to the tree's rows either way: only the fold itself differs.
++    const withFold = (folded: boolean, running = false) => ({
++      ...treeFor(1),
++      nestedFolds: new Map([["h", { count: 1, folded, waiting: { count: 0, cards: 0 }, running }]]),
++    });
++    const { result, rerender } = renderHook(({ tree }) => useAeStableTree(tree), {
++      initialProps: { tree: withFold(true) },
++    });
++    const first = result.current;
++    rerender({ tree: withFold(true) });
++    expect(result.current).toBe(first);
++    rerender({ tree: withFold(true, true) });
++    expect(result.current).not.toBe(first);
++    const second = result.current;
++    rerender({ tree: withFold(false) });
++    expect(result.current).not.toBe(second);
++  });
++
+   it("changes the stable tree when only a nested count changes", () => {
+     const withNested = (count: number, open: number) => ({
+       ...treeFor(1),
+diff --git a/web/src/lib/aeFamilyTree.ts b/web/src/lib/aeFamilyTree.ts
+index ce404f1ffe5216927b9eff5abc4d5200a2364498..c646ede715468482e52c6bb76c6afed244f5580d 100644
+--- a/web/src/lib/aeFamilyTree.ts
++++ b/web/src/lib/aeFamilyTree.ts
+@@ -23,6 +23,7 @@ import {
+   aeIsClosedMember,
+   aeNewestFirst,
+ } from "@/lib/aeFamilyClosed";
++import { type AeNestedFold, aeNestedFolds, aeNestedSignature } from "@/lib/aeFamilyNested";
+ import { aeStatusOf } from "@/lib/aeLabels";
+ 
+ export const AE_FAMILIES_SECTION = "Families";
+@@ -103,6 +104,8 @@ export interface AeFamilyTree {
+    * `own` count a top-level lead has. Only the hover card reads it; no row draws from it.
+    */
+   nested: ReadonlyMap<string, AeTreeLead["own"]>;
++  /** A handoff chat drawn under a member that has open helpers, by its id: its "+N" chip. */
++  nestedFolds: ReadonlyMap<string, AeNestedFold>;
+   familyCount: number;
+ }
+ 
+@@ -194,6 +197,7 @@ export function aeFamilyTree(
+   const leads = new Map<string, AeTreeLead>();
+   const closedEntries = new Map<string, AeClosedEntry>();
+   const standIns = new Set<string>();
++  const nestedFolds = new Map<string, AeNestedFold>();
+   const familyRows: Conversation[] = [];
+   for (const [root, members] of ranked) {
+     const family = families.byRoot.get(root)!;
+@@ -216,11 +220,18 @@ export function aeFamilyTree(
+     // A handoff chat with no other link goes under the listed chat that opened it.
+     const memberById = new Map(members.map((c) => [c.id, c] as const));
+     const childrenOf = new Map<string, Conversation[]>();
+-    for (const c of openOthers) {
++    // A search shows every match, so it folds no handoff chat's helpers away.
++    const nestedIn = searching
++      ? null
++      : aeNestedFolds(members, families, folded, (away) => waitingOf(away, openCards));
++    for (const [id, fold] of nestedIn?.folds ?? []) nestedFolds.set(id, fold);
++    const drawn = openOthers.filter((c) => !nestedIn?.hidden.has(c.id));
++    for (const c of drawn) {
+       const fork = c.labels?.[AE_FORK_SOURCE_KEY]?.trim();
+       const parent =
+         fork && ids.has(fork) ? fork : (aeOrchParent(c.labels) ?? aeOpenerOf(c, memberById));
+-      const key = parent && parent !== c.id && ids.has(parent) ? parent : root;
++      const listedParent = parent && parent !== c.id && ids.has(parent) ? parent : root;
++      const key = nestedIn?.hidden.get(listedParent) ?? listedParent;
+       const list = childrenOf.get(key);
+       if (list) list.push(c);
+       else childrenOf.set(key, [c]);
+@@ -236,7 +247,7 @@ export function aeFamilyTree(
+       }
+     };
+     walk(root, 1);
+-    for (const c of openOthers) {
++    for (const c of drawn) {
+       if (seen.has(c.id)) continue;
+       seen.add(c.id);
+       flat.push({ c, depth: 1 });
+@@ -367,6 +378,7 @@ export function aeFamilyTree(
+       leads,
+       standIns,
+       nested,
++      nestedFolds,
+       familyCount: ranked.length,
+     },
+   };
+@@ -503,6 +515,7 @@ function treeSignature(tree: AeFamilyTree): string {
+     );
+   }
+   for (const [id, own] of tree.nested) parts.push(`N${id}:${own.count}:${own.open}`);
++  parts.push(`F${aeNestedSignature(tree.nestedFolds)}`);
+   parts.push([...tree.standIns].join(","));
+   return parts.join("\n");
+ }
+diff --git a/web/src/lib/aeLeadRowSlots.ts b/web/src/lib/aeLeadRowSlots.ts
+index 0d0c0c58a6c547b36a7c545f06aae7e61c86437b..5b78bffd250afbfd4f2cae9c510319d8ba877c5e 100644
+--- a/web/src/lib/aeLeadRowSlots.ts
++++ b/web/src/lib/aeLeadRowSlots.ts
+@@ -193,6 +193,10 @@ export const AE_ROW_AWAITING_SPINNER_RIGHT = "right-[30px]";
+ export const AE_ROW_AWAITING_RUNNING_RESERVE = "pr-[50px]";
+ export const AE_ROW_AWAITING_RUNNING_RESERVE_SHARED = "pr-[78px]";
+ export const AE_ROW_AWAITING_RUNNING_SHARED_RIGHT = "right-[46px]";
++// A nested handoff chat's bubble carries a count, 16px left of it (AE_AWAITING_COUNT_W): the
++// spinner and the shared icon move that far left (30 + 16 = 46 for the spinner). The title's
++// room comes from the row's "+N" chip, which keeps the same 16px (shell/AeNestedFoldChip.tsx).
++export const AE_ROW_AWAITING_COUNTED_SHIFT = "-translate-x-4";
+ 
+ // A row outside a family puts its time right-2, right-aligned in the 34px column; the
+ // title ends 8px before the text's rendered width (the --ae-time-w style the row
+diff --git a/web/src/shell/AeFamilyTree.tsx b/web/src/shell/AeFamilyTree.tsx
+index c1c7572856e001af23502481b05f3426bbc01b32..f89562b873a27106af87cc78b66475f28d61030f 100644
+--- a/web/src/shell/AeFamilyTree.tsx
++++ b/web/src/shell/AeFamilyTree.tsx
+@@ -58,6 +58,7 @@ import { AeFamilyContext } from "@/lib/aeFamilyView";
+ import { cn } from "@/lib/utils";
+ import { SessionStateBadge } from "@/components/SessionStateBadge";
+ import { AeFamilyDotButton } from "@/shell/AeFamilyDot";
++import { AeNestedFoldChip } from "@/shell/AeNestedFoldChip";
+ import { useAeStandInArchive } from "@/shell/AeFamilyArchive";
+ import { SIDEBAR_ROW } from "@/shell/sidebarStyles";
+ 
+@@ -269,7 +270,7 @@ function FoldChevron({
+ 
+ const USAGE_MS = 60_000;
+ 
+-/** A listed lead's fold chevron; nothing for a child, its role badge sits before the title. */
++/** A listed lead's fold chevron, or a nested handoff chat's "+N" chip; nothing for any other child. */
+ export function AeFamilyFold({
+   conversationId,
+   slotTop,
+@@ -281,6 +282,8 @@ export function AeFamilyFold({
+   const { tree } = useContext(AeFamilyContext);
+   const inFamilies = useContext(InFamilies);
+   const lead = inFamilies ? tree?.leads.get(conversationId) : undefined;
++  const nested = inFamilies && !lead ? tree?.nestedFolds.get(conversationId) : undefined;
++  if (nested) return <AeNestedFoldChip id={conversationId} fold={nested} />;
+   if (!lead || lead.standIn) return null;
+   return <FoldChevron lead={lead} slotTop={slotTop} />;
+ }
+@@ -300,13 +303,15 @@ export function useAeLeadSlots(conversationId: string): {
+   return { slots, foldedRunning: slots && !!lead?.folded && !!lead?.running };
+ }
+ 
+-/** A folded lead's hidden pop-ups and cards, for its rolled-up marker; null when open. */
++/** A folded lead's (or nested handoff chat's) hidden pop-ups and cards, for its rolled-up marker; null when open. */
+ export function useAeFamilyWaiting(
+   conversationId: string,
+ ): { count: number; cards: number } | null {
+   const { tree } = useContext(AeFamilyContext);
+   const inFamilies = useContext(InFamilies);
+   const lead = inFamilies ? tree?.leads.get(conversationId) : undefined;
++  const nested = inFamilies && !lead ? tree?.nestedFolds.get(conversationId) : undefined;
++  if (nested?.folded) return nested.waiting;
+   return lead?.folded && !lead.standIn ? lead.waiting : null;
+ }
+ 
+diff --git a/web/src/shell/AeNestedFoldChip.tsx b/web/src/shell/AeNestedFoldChip.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e57445cafe77a2bcf7e7bd6777ce4eab07d9ff64
+--- /dev/null
++++ b/web/src/shell/AeNestedFoldChip.tsx
+@@ -0,0 +1,57 @@
++// The "+N" chip after a nested handoff chat's title (omnigent-ae, 2026-12-21): it shows and
++// hides the chat's open helpers without opening the chat. The fold: lib/aeFamilyNested.ts.
++
++import type { MouseEvent } from "react";
++import { type AeNestedFold, aeNestedKey } from "@/lib/aeFamilyNested";
++import { toggleAeFamilyFold } from "@/lib/aeFamilyTree";
++import { cn } from "@/lib/utils";
++
++export function AeNestedFoldChip({ id, fold }: { id: string; fold: AeNestedFold }) {
++  const { count, folded, running } = fold;
++  const waits = fold.waiting.count + fold.waiting.cards > 0;
++  const helpers = `${count} helper${count === 1 ? "" : "s"}`;
++  // The chip sits in the row's link: a click must not open the chat, or start a rename.
++  const stop = (event: MouseEvent) => {
++    event.preventDefault();
++    event.stopPropagation();
++  };
++  return (
++    <button
++      type="button"
++      title={`${helpers}, click to ${folded ? "show" : "hide"}`}
++      aria-label={
++        `${folded ? "Show" : "Hide"} ${helpers}` +
++        (waits ? ", one waits on you" : "") +
++        (running ? ", one is running" : "")
++      }
++      // Not aria-expanded: an expanded control inside a row reveals the row's hover controls.
++      data-folded={folded}
++      data-testid="ae-nested-fold"
++      className={cn(
++        // The tap target runs the row's full height on a phone.
++        "relative ml-1.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-foreground/30 px-1.5 font-semibold text-[10px] text-foreground/80 leading-[15px] tabular-nums before:absolute before:-inset-x-1 before:-inset-y-3 before:content-[''] hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
++        // Room for the count left of the row's speech bubble (AE_AWAITING_COUNT_W).
++        waits && "mr-4",
++      )}
++      onClick={(event) => {
++        stop(event);
++        toggleAeFamilyFold(aeNestedKey(id), folded);
++      }}
++      onDoubleClick={stop}
++      // The click follows from the key; the list's own row keys must not see it.
++      onKeyDown={(event) => {
++        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
++      }}
++    >
++      {running && (
++        <span
++          aria-hidden="true"
++          data-testid="ae-nested-fold-running"
++          className="size-2 animate-spin rounded-full border-[1.5px] border-current border-t-transparent motion-reduce:animate-none"
++        />
++      )}
++      {folded ? "+" : "-"}
++      {count}
++    </button>
++  );
++}
+diff --git a/web/src/shell/Sidebar.aeFamilies.test.tsx b/web/src/shell/Sidebar.aeFamilies.test.tsx
+index ad74394d50db5c9ee44b93b827027a0bd3040168..1325a14dac717ea4e430aac78df71d50145a915c 100644
+--- a/web/src/shell/Sidebar.aeFamilies.test.tsx
++++ b/web/src/shell/Sidebar.aeFamilies.test.tsx
+@@ -519,6 +519,63 @@ describe("Grouping > Family", () => {
+     expect(rowNames()).toHaveLength(6);
+   });
+ 
++  describe("a nested handoff chat with an open helper", () => {
++    const lead = sid("Role routing build");
++    const show = (helper: Partial<Conversation> = {}) => {
++      const rows = [
++        ...ROWS,
++        row("Handoff", 45, { "ae.orch": "1", "ae.opened_by": lead }),
++        { ...row("Handoff helper", 44, { "ae.orch": sid("Handoff") }), ...helper },
++      ];
++      useConvMock.mockImplementation(() => conversationPage(rows));
++      setView({ grouping: "family" });
++      return renderSidebar();
++    };
++    const chip = () => within(rowItem("Handoff")).getByTestId("ae-nested-fold");
++
++    it("folds the helper behind a chip that shows and hides it without opening the chat", () => {
++      show();
++      expect(rowItem("Handoff helper")).toBeNull();
++      expect(chip().textContent).toBe("+1");
++      expect(chip().title).toBe("1 helper, click to show");
++      expect(chip().getAttribute("aria-label")).toBe("Show 1 helper");
++      // The click never reaches the row's link: its default action is stopped.
++      expect(fireEvent.click(chip())).toBe(false);
++      expect(rowItem("Handoff helper")).toBeTruthy();
++      expect(chip().textContent).toBe("-1");
++      expect(chip().title).toBe("1 helper, click to hide");
++      expect(rowItem("Handoff").querySelector('a[aria-current="page"]')).toBeNull();
++      fireEvent.click(chip());
++      expect(rowItem("Handoff helper")).toBeNull();
++    });
++
++    it("remembers a shown helper across a remount", () => {
++      const view = show();
++      fireEvent.click(chip());
++      expect(JSON.parse(localStorage.getItem("omnigent:ae-family-folds")!)).toEqual([
++        `nested:${sid("Handoff")}`,
++      ]);
++      view.unmount();
++      resetAeFamilyFoldsCache();
++      renderSidebar();
++      expect(rowItem("Handoff helper")).toBeTruthy();
++    });
++
++    it("lights the handoff row's marker for a hidden helper that waits, with room for its count", () => {
++      show({ pending_elicitations_count: 1, status: "running" });
++      const item = within(rowItem("Handoff"));
++      expect(item.getByTestId("session-state-badge").textContent).toContain("1");
++      expect(chip().className).toContain("mr-4");
++      expect(chip().getAttribute("aria-label")).toBe(
++        "Show 1 helper, one waits on you, one is running",
++      );
++      expect(item.getByTestId("ae-nested-fold-running")).toBeTruthy();
++      fireEvent.click(chip());
++      expect(item.queryByTestId("session-state-badge")).toBeNull();
++      expect(chip().className).not.toContain("mr-4");
++    });
++  });
++
+   describe("closed rows", () => {
+     const lead = sid("Role routing build");
+     const ref = (name: string, updated: number) =>
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 7dc75fdb26d4bfb378d20fb3ee869e76ac86e004..c15420dff9ac84e9f037e68d95e433c526d0a4d5 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -270,10 +270,9 @@ import {
+   aeFamilyTree,
+   aePinnedTree,
+   aeWithFamiliesSection,
+-  useAeEffectiveFolds,
+-  useAeFamilyFolds,
+   useAeStableTree,
+ } from "@/lib/aeFamilyTree";
++import { useAeSidebarFolds } from "@/lib/aeFamilySidebarFolds";
+ import { AE_TIME_COLUMN } from "@/lib/aeFamilyBadge";
+ import {
+   AE_LEAD_ACTION_BUTTON,
+@@ -295,6 +294,7 @@ import {
+   AE_ROW_AWAITING_RUNNING_RESERVE,
+   AE_ROW_AWAITING_RUNNING_RESERVE_SHARED,
+   AE_ROW_AWAITING_RUNNING_SHARED_RIGHT,
++  AE_ROW_AWAITING_COUNTED_SHIFT,
+   AE_ROW_AWAITING_SPINNER_RIGHT,
+   AE_ROW_AWAITING_RESERVE,
+   AE_ROW_AWAITING_RESERVE_SHARED,
+@@ -1969,11 +1969,7 @@ function ConversationList({
+   // chat snaps back to its real position once you've left.
+   const { conversationId: activeId } = useParams<{ conversationId: string }>();
+   // The open session's family unfolds while it is one of its hidden sessions.
+-  const familyFolds = useAeEffectiveFolds(
+-    useAeFamilyFolds(),
+-    activeId ?? null,
+-    activeId ? (display.byRow.get(activeId)?.family.root ?? null) : null,
+-  );
++  const familyFolds = useAeSidebarFolds(display, activeId ?? null);
+   const familyClosed = useAeFamilyClosed(families, view.grouping === "family", searchQuery);
+   // The one poller of the waiting list; every other reader follows it.
+   const openCards = useAeOpenCardCounts({ poll: true });
+@@ -5728,7 +5724,12 @@ function ConversationRowImpl({
+       {!selectionMode && awaitingRunning && !leadSlots.slots && (
+         <span
+           data-testid="ae-awaiting-spinner"
+-          className={cn(SESSION_STATE_SLOT_CLASS, overlayTop, AE_ROW_AWAITING_SPINNER_RIGHT)}
++          className={cn(
++            SESSION_STATE_SLOT_CLASS,
++            overlayTop,
++            AE_ROW_AWAITING_SPINNER_RIGHT,
++            counted && AE_ROW_AWAITING_COUNTED_SHIFT,
++          )}
+         >
+           {/* 14px beside the marker, the needs-levels mockup's spinner. */}
+           <RunningDot className="size-3.5" />
+@@ -5779,6 +5780,7 @@ function ConversationRowImpl({
+                 : showUpdated
+                   ? AE_ROW_TIME_SHARED_RIGHT
+                   : "right-1",
++            counted && !leadSlots.slots && AE_ROW_AWAITING_COUNTED_SHIFT,
+           )}
+           style={
+             leadSlots.slots

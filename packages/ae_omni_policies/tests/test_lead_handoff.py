@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
-from ae_omni_policies import labels, lead_handoff, schedules
+from ae_omni_policies import labels, lead_handoff, schedules, wakeups
 
 OLD = "a30d81920fd548eebef40eca969eeac1"
 NEW = "b41e92031ae659ffcf51f5fdb7a0fdb2"
@@ -390,6 +391,8 @@ class _Http:
         self.tasks = tasks
         self.patched: list[tuple[str, dict[str, Any]]] = []
         self.patch_status = patch_status
+        self.deleted: list[str] = []
+        self.delete_status = 200
 
     async def get(self, path: str) -> httpx.Response:
         assert path == "/v1/scheduled-tasks"
@@ -399,6 +402,10 @@ class _Http:
         self.patched.append((path.rsplit("/", 1)[1], json))
         return httpx.Response(self.patch_status, json={})
 
+    async def delete(self, path: str) -> httpx.Response:
+        self.deleted.append(path.rsplit("/", 1)[1])
+        return httpx.Response(self.delete_status, json={})
+
 
 def _checkin(note: str | None = "watch PR 412") -> dict[str, Any]:
     return {
@@ -406,6 +413,23 @@ def _checkin(note: str | None = "watch PR 412") -> dict[str, Any]:
         "name": schedules.CHECKIN_NAME,
         "prompt": schedules.checkin_prompt(OLD, note),
     }
+
+
+async def test_finish_repoints_a_labelled_checkin_but_not_a_lookalike(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lead = _lead()
+    store = _Store([lead])
+    monkeypatch.setattr(lead_handoff.sessions, "list_top_level", lambda s: store.rows)
+    labelled = {**_checkin(), "id": "t_new", "name": f"{schedules.CHECKIN_NAME}: Fix the build"}
+    lookalike = {**_checkin(), "id": "t_x", "name": f"{schedules.CHECKIN_NAME}X"}
+    http = _Http([labelled, lookalike])
+    result = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert result.checkin == "rewritten"
+    patched = dict(http.patched)
+    assert patched["t_new"] == {"prompt": schedules.checkin_prompt(NEW, "watch PR 412")}
+    # A lookalike name is an ordinary task: it is listed by name, not counted as the check-in.
+    assert result.tasks == [f"{schedules.CHECKIN_NAME}X"]
 
 
 async def test_finish_repoints_children_checkin_and_tasks_then_sets_reference(
@@ -438,6 +462,29 @@ async def test_finish_repoints_children_checkin_and_tasks_then_sets_reference(
     assert "task_x" not in patched
 
 
+async def test_finish_moves_waiting_wakeups_and_clear_commit_moves_them_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = wakeups.shared_state()
+    made = {
+        "session_id": OLD,
+        "owner": None,
+        "at": time.time() + 600,
+        "note": "look again",
+        "zone": "UTC",
+    }
+    waiting = wakeups.create(state, **made)
+    done = wakeups.create(state, **made)
+    wakeups.cancel(state, done["id"])
+    store = _Store([_lead()])
+    monkeypatch.setattr(lead_handoff.sessions, "list_top_level", lambda s: store.rows)
+    await lead_handoff.finish(store, _Http([]), OLD, NEW)  # type: ignore[arg-type]
+    assert wakeups.find(state, waiting["id"])["session_id"] == NEW  # type: ignore[index]
+    assert wakeups.find(state, done["id"])["session_id"] == OLD  # type: ignore[index]
+    await lead_handoff.clear_commit(store, _Http([]), OLD, NEW)  # type: ignore[arg-type]
+    assert wakeups.find(state, waiting["id"])["session_id"] == OLD  # type: ignore[index]
+
+
 async def test_finish_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     child = _row(CHILD, {labels.ORCH: OLD})
     store = _Store([_lead(), child])
@@ -449,6 +496,22 @@ async def test_finish_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     http.patched.clear()
     again = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
     assert again.children == [] and http.patched == [] and again.checkin == "none"
+
+
+async def test_only_the_old_leads_own_checkin_row_is_rewritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _Store([_lead()])
+    monkeypatch.setattr(lead_handoff.sessions, "list_top_level", lambda s: store.rows)
+    theirs = {
+        "id": "task_theirs",
+        "name": schedules.CHECKIN_NAME,
+        "prompt": schedules.checkin_prompt("someone-else", None),
+    }
+    http = _Http([theirs, _checkin(None)])
+    result = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert [task_id for task_id, _ in http.patched] == ["task_checkin"]
+    assert result.checkin == "rewritten" and not result.problems
 
 
 async def test_a_hand_edited_checkin_prompt_is_not_overwritten(
@@ -470,7 +533,10 @@ def test_the_checkin_is_rebuilt_not_string_replaced() -> None:
     assert lead_handoff.rebuilt_checkin(prompt, OLD, NEW) == schedules.checkin_prompt(
         NEW, "Focus on PR 412 and the deploy"
     )
-    assert lead_handoff.rebuilt_checkin(schedules.checkin_prompt(None, None), OLD, NEW) is None
+    legacy = (
+        "Scheduled orchestrator check-in. Run the check-in your instructions describe, then stop."
+    )
+    assert lead_handoff.rebuilt_checkin(legacy, OLD, NEW) is None
     assert lead_handoff.rebuilt_checkin(prompt, "0" * 32, NEW) is None
 
 
@@ -789,3 +855,56 @@ async def test_a_different_confirmed_owner_still_undoes(monkeypatch: pytest.Monk
     repair = _repair_for(store, _Identity({OLD: "owner", NEW: "someone-else"}), _Http([]))
     assert await repair(OLD, NEW) is False
     assert lead_handoff.handoff_target(lead) is None and child.labels[labels.ORCH] == OLD
+
+
+async def test_the_old_row_is_deleted_when_the_new_lead_already_has_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _Store([_lead()])
+    monkeypatch.setattr(lead_handoff.sessions, "list_top_level", lambda s: store.rows)
+    mine = _checkin(None)
+    new_row = {
+        "id": "task_new",
+        "name": schedules.CHECKIN_NAME,
+        "prompt": schedules.checkin_prompt(NEW, None),
+    }
+    http = _Http([mine, new_row])
+    result = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert http.deleted == ["task_checkin"] and http.patched == []
+    assert "deleted" in result.checkin and not result.problems
+    # Already gone (404) is not a problem; any other failure is reported.
+    http = _Http([mine, new_row])
+    http.delete_status = 404
+    gone = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert not gone.problems and gone.checkin.startswith("already gone")
+    http = _Http([mine, new_row])
+    http.delete_status = 500
+    failed = await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert failed.problems == ["could not delete task task_checkin: 500"]
+    # A paused row of the new lead does not count: the old row moves as before.
+    http = _Http([mine, new_row | {"state": "paused"}])
+    await lead_handoff.finish(store, http, OLD, NEW)  # type: ignore[arg-type]
+    assert [task_id for task_id, _ in http.patched] == ["task_checkin"]
+    assert "prompt" in http.patched[0][1]
+
+
+def test_the_handoff_is_not_followed_into_another_owners_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.runtime as runtime
+
+    from ae_omni_policies import merge_watch
+
+    rows = {
+        "mine": _row("mine", {labels.HANDOFF_TO: "theirs"}),
+        "theirs": _row("theirs"),
+        "mine2": _row("mine2", {labels.HANDOFF_TO: "mine3"}),
+        "mine3": _row("mine3"),
+    }
+    store = SimpleNamespace(get_conversation=rows.get)
+    monkeypatch.setattr(runtime, "get_conversation_store", lambda: store)
+    monkeypatch.setattr(
+        merge_watch, "_owner_of", lambda conv, _s: "b" if conv.id == "theirs" else "a"
+    )
+    assert merge_watch._handoff_target("mine") == "mine"
+    assert merge_watch._handoff_target("mine2") == "mine3"

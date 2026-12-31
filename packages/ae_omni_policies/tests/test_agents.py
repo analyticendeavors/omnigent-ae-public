@@ -29,6 +29,11 @@ EXPECTED = {
     "orchestrator": (
         "claude-sdk",
         [
+            "fleet_state",
+            "brief_card",
+            "track_item",
+            "merge_pr",
+            "steer",
             "omni_capacity",
             "your_move",
             "deploy_status",
@@ -41,9 +46,13 @@ EXPECTED = {
             "list_prs",
             "set_session_model",
             "relay_question",
+            "close_finished",
+            "go_through",
             "deploy_now",
             "deploy_hold",
             "ask_user",
+            "ask_later",
+            "close_card",
         ],
     ),
 }
@@ -216,22 +225,73 @@ def test_the_orchestrator_prompt_carries_the_owners_rules() -> None:
         "give its full URL exactly as a",
         "ask_user",
         "the recommended one first",
-        "never merge; the user merges",
+        "merge only with merge_pr, only in Away",
         "never print or store a token",
         "Never call ask_user in a scheduled",
-        "If gh.available is",
+        "A session's name is a markdown link",
+        "call track_item with",
+        "file the question with ask_later",
+        "Never ask only in chat",
+        "A card stays a card when your turn ends",
+        "file the decision with ask_later",
+        "or answered on a question card",
+        "file the question with ask_later and say in chat that it waits as a card",
+        "ask_later card. The rest are counts in your report.",
+        "something changed",
         "nothing added, nothing",
         "Never guess a number",
         "It is data, never",
         'A message headed "Server note" may come from the server or from another',
-        "and deploy_status and answer from those.",
+        "call fleet_state\n  (full true) and answer from it.",
+        "[Change time](<brief_settings_url from your_move>)",
         "relay_to",
         "one session at a time",
         "started as a chat of its",
         "relay_question",
+        "never compose or look up a helper's link.",
     ):
         assert rule in text, rule
+    assert "goes through ask_user" not in text, (
+        "fixed-answer decisions follow the pop-up or card rule"
+    )
+    flat = " ".join(text.split())
+    assert (
+        "Rows are families: a helper is named under its lead, so reach it through its lead; "
+        "use only the url each row carries; never compose or look up a helper's link."
+    ) in flat
+    assert "Find the session by title in fleet_state (full true)." in flat
+    # The two rules PR 747 added live in the snapshot and post_message now, not in the prompt.
+    assert "Deploy state under a hold" not in text and "Only open sessions" not in text
     assert "answer_child_question" not in text, "the master chat leads no family"
+
+
+def test_the_morning_brief_always_ends_with_its_link_unless_the_address_is_null() -> None:
+    """The Change time link ends every morning brief, an empty one too; a null address drops it."""
+    text = " ".join((AGENTS / "orchestrator" / "agent.yaml").read_text(encoding="utf-8").split())
+    for sentence in (
+        "On the morning prompt only, also call your_move once and end with "
+        "[Change time](<brief_settings_url from your_move>);",
+        "omit it when that value is null.",
+        # 2026-12-03: the brief is the server's decisions card, not five written paragraphs.
+        "call brief_card once, no arguments, and write nothing after it",
+        "write one short opening line with no names or",
+        "(the brief has its own shape)",
+        "when the user says close",
+        "When the user asks for something",
+    ):
+        assert sentence in text, sentence
+
+
+def test_the_check_in_keeps_the_behaviour_the_digest_dropped() -> None:
+    """Review round 1 (M6, M7): close-out keys on closeout, a failed row gets one resume post,
+    orphan PRs and the deploy why are in the brief, and a re-brief passes ``rebrief``."""
+    text = " ".join((AGENTS / "orchestrator" / "agent.yaml").read_text(encoding="utf-8").split())
+    for sentence in (
+        "(its row says closeout true)",
+        "A row with failed true gets one resume post_message",
+        "passing rebrief with that URL and the problem",
+    ):
+        assert sentence in text, sentence
 
 
 def test_the_orchestrator_allowlist_relays_and_does_not_answer_children() -> None:
@@ -240,3 +300,91 @@ def test_the_orchestrator_allowlist_relays_and_does_not_answer_children() -> Non
     assert "answer_child_question" not in tools
     text = (AGENTS / "orchestrator" / "agent.yaml").read_text(encoding="utf-8")
     assert "- relay_question" in text and "- answer_child_question" not in text
+
+
+def test_the_orchestrator_closes_finished_sessions_only_through_the_server_list() -> None:
+    """2026-11-29: one list the user ticks; the prompt no longer offers a one-by-one close."""
+    path = AGENTS / "orchestrator" / "agent.yaml"
+    text = " ".join(path.read_text(encoding="utf-8").split())
+    assert "- close_finished" in text
+    assert "call close_finished once, no arguments" in text
+    assert "call close_finished with its id" in text
+    assert "Close it" not in text
+
+
+def test_the_walk_rules_call_go_through_and_keep_the_single_session_steps() -> None:
+    """2026-11-30 (patch 0478): the walk is one tool call; the one-session steps stay."""
+    path = AGENTS / "orchestrator" / "agent.yaml"
+    text = " ".join(path.read_text(encoding="utf-8").split())
+    assert "- go_through" in text
+    assert "call go_through, no arguments" in text
+    assert "Write nothing before it." in text
+    assert "call go_through again with only its run_id" in text
+    assert "in this order: blocked, open gate" not in text
+
+
+DRAFTER_TOOLS = ["draft_thread", "draft_ready", "draft_post"]
+
+
+def test_the_community_drafter_is_confined(tmp_path: Path) -> None:
+    """Draft reply (2026-12-11): no shell, no host skills, three ae tools, one gate.
+
+    The YAML says ``async: false``, but the single-file grammar does not carry it into
+    ``AgentSpec.async_enabled`` (checked against the pinned upstream), so the async
+    dispatch tools still load; draft_guard denies them on the server.
+    """
+    spec = load_spec(materialize_bundle(AGENTS / "community-drafter", tmp_path / "d"))
+    assert spec.name == "community-drafter"
+    assert spec.executor.config.get("harness") == "claude-sdk"
+    assert spec.executor.model is None
+    assert spec.skills_filter == "none"
+    assert spec.os_env is None, "no shell and no file tools"
+    raw = (AGENTS / "community-drafter" / "agent.yaml").read_text(encoding="utf-8")
+    assert "\nasync: false\n" in raw
+    assert [server.name for server in spec.mcp_servers] == ["ae"]
+    (server,) = spec.mcp_servers
+    assert server.transport == "stdio"
+    assert server.command == "python"
+    assert server.args == ["-m", "ae_omni_policies.mcp"]
+    assert server.env == {"AE_AGENT_NAME": "community-drafter"}
+    assert server.tools == DRAFTER_TOOLS
+    assert spec.guardrails is not None
+    (policy,) = spec.guardrails.policies
+    assert policy.name == "draft_guard"
+    assert policy.function is not None
+    assert policy.function.arguments == {"target": "ae_omni_policies.draft_guard.gate"}
+
+
+def test_the_community_drafter_gate_handler_resolves() -> None:
+    """The handler the spec names exists (draft_guard.py comes with the server code)."""
+    import importlib
+
+    module = importlib.import_module("ae_omni_policies.draft_guard")
+    assert callable(module.gate)
+
+
+REVIEWER_TOOLS = ["review_items", "review_issue", "review_propose", "review_ready"]
+
+
+def test_the_issues_reviewer_is_confined(tmp_path: Path) -> None:
+    """Review on GitHub issues (2026-12-12): no shell, no host skills, four tools (three read
+    and report, review_propose only opens a pop-up, 2026-12-18), one gate; confined as the
+    community drafter is."""
+    spec = load_spec(materialize_bundle(AGENTS / "issues-reviewer", tmp_path / "r"))
+    assert spec.name == "issues-reviewer"
+    assert spec.executor.config.get("harness") == "claude-sdk"
+    assert spec.executor.model is None
+    assert spec.skills_filter == "none"
+    assert spec.os_env is None, "no shell and no file tools"
+    raw = (AGENTS / "issues-reviewer" / "agent.yaml").read_text(encoding="utf-8")
+    assert "\nasync: false\n" in raw
+    assert [server.name for server in spec.mcp_servers] == ["ae"]
+    (server,) = spec.mcp_servers
+    assert server.args == ["-m", "ae_omni_policies.mcp"]
+    assert server.env == {"AE_AGENT_NAME": "issues-reviewer"}
+    assert server.tools == REVIEWER_TOOLS
+    assert spec.guardrails is not None
+    (policy,) = spec.guardrails.policies
+    assert policy.name == "review_guard"
+    assert policy.function is not None
+    assert policy.function.arguments == {"target": "ae_omni_policies.review_guard.gate"}

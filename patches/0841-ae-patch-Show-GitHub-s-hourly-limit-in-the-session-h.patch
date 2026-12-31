@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:04:34 -0800
+Subject: [PATCH] [ae-patch] Show GitHub's hourly limit in the session header,
+ and make Share its icon alone
+
+---
+ web/src/components/AeGithubLimitChip.test.tsx | 92 +++++++++++++++++++
+ web/src/components/AeGithubLimitChip.tsx      | 76 +++++++++++++++
+ web/src/lib/aeGithubLimit.ts                  | 71 ++++++++++++++
+ web/src/shell/ChatHeader.test.tsx             | 20 ++--
+ web/src/shell/ChatHeader.tsx                  | 12 +--
+ 5 files changed, 252 insertions(+), 19 deletions(-)
+ create mode 100644 web/src/components/AeGithubLimitChip.test.tsx
+ create mode 100644 web/src/components/AeGithubLimitChip.tsx
+ create mode 100644 web/src/lib/aeGithubLimit.ts
+
+diff --git a/web/src/components/AeGithubLimitChip.test.tsx b/web/src/components/AeGithubLimitChip.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc75637a081ed1f7e544c57c7a2ea1a63de03c9f
+--- /dev/null
++++ b/web/src/components/AeGithubLimitChip.test.tsx
+@@ -0,0 +1,92 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++  AE_GITHUB_LIMIT_QUERY_KEY,
++  aeGithubLimitText,
++  aeGithubPercent,
++  parseAeGithubLimit,
++} from "@/lib/aeGithubLimit";
++import { AeGithubLimitChip } from "./AeGithubLimitChip";
++
++const authenticatedFetch = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<object>()),
++  authenticatedFetch,
++}));
++
++afterEach(() => {
++  cleanup();
++  authenticatedFetch.mockReset();
++});
++
++const now = () => Math.floor(Date.now() / 1000);
++
++function answer(extra: Record<string, unknown> = {}) {
++  return {
++    limit: 5000,
++    used: 2510,
++    remaining: 2490,
++    resets_at: now() + 2300,
++    runs_out_at: now() + 1200,
++    warn: true,
++    ...extra,
++  };
++}
++
++function renderChip(body: unknown, ok = true) {
++  authenticatedFetch.mockResolvedValue({ ok, status: ok ? 200 : 500, json: async () => body });
++  const client = new QueryClient();
++  render(
++    <QueryClientProvider client={client}>
++      <AeGithubLimitChip />
++    </QueryClientProvider>,
++  );
++  return client;
++}
++
++describe("AeGithubLimitChip", () => {
++  it("shows the share used and opens the numbers on a tap", async () => {
++    renderChip(answer());
++    const chip = await screen.findByRole("button", { name: "GitHub limit 50% used; show details" });
++    expect(chip).toHaveTextContent("50%");
++    fireEvent.click(chip);
++    expect(await screen.findByText(/At this pace it runs out about/)).toBeInTheDocument();
++    expect(screen.getByText(/2,510 of 5,000 calls used this hour/)).toBeInTheDocument();
++  });
++
++  it.each([
++    ["no warning", answer({ warn: false }), true],
++    ["no count yet", answer({ limit: null, used: null, resets_at: null }), true],
++    ["a refill that already passed", answer({ resets_at: now() - 5 }), true],
++    ["a server that cannot answer", {}, false],
++  ])("shows nothing for %s", async (_name, body, ok) => {
++    const client = renderChip(body, ok);
++    await waitFor(() =>
++      expect(client.getQueryState(AE_GITHUB_LIMIT_QUERY_KEY)?.status).toBe(
++        ok ? "success" : "error",
++      ),
++    );
++    expect(screen.queryByTestId("ae-github-limit-chip")).toBeNull();
++  });
++
++  it("says the limit is used up once it is empty", async () => {
++    renderChip(answer({ used: 5000, remaining: 0 }));
++    const chip = await screen.findByRole("button", {
++      name: "GitHub limit used up; show details",
++    });
++    expect(chip).toHaveTextContent("100%");
++  });
++});
++
++describe("the words", () => {
++  it("never says 100% while calls are left", () => {
++    const state = parseAeGithubLimit(answer({ used: 4999 }));
++    expect(state && aeGithubPercent(state)).toBe(99);
++  });
++
++  it("names only the refill when the pace lasts", () => {
++    const state = parseAeGithubLimit(answer({ runs_out_at: null }));
++    expect(state && aeGithubLimitText(state)).toMatch(/^It refills at /);
++  });
++});
+diff --git a/web/src/components/AeGithubLimitChip.tsx b/web/src/components/AeGithubLimitChip.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..aafdf601e00860287aa510e722d772082abbeb6a
+--- /dev/null
++++ b/web/src/components/AeGithubLimitChip.tsx
+@@ -0,0 +1,76 @@
++// The session header's GitHub limit badge (omnigent-ae, 2026-12-22): "50%" in
++// amber beside the slots chip, on every session and on the phone, only while the
++// server says the hourly limit will not last to its refill (red once it is
++// empty). A tap opens the numbers in place: a tooltip never shows on a phone.
++//
++// Why the header: on 2026-12-22 the limit ran out unseen and merges stopped; the
++// owner picked this place over the sidebar, the Admin Center and a banner.
++
++import {
++  Popover,
++  PopoverContent,
++  PopoverDescription,
++  PopoverHeader,
++  PopoverTitle,
++  PopoverTrigger,
++} from "@/components/ui/popover";
++import { aeGithubLimitText, aeGithubPercent, useAeGithubLimit } from "@/lib/aeGithubLimit";
++import { cn } from "@/lib/utils";
++
++/** GitHub's cat as an outline; lucide dropped its brand icons. */
++function GithubOutlineIcon({ className }: { className?: string }) {
++  return (
++    <svg
++      viewBox="0 0 24 24"
++      fill="none"
++      stroke="currentColor"
++      strokeWidth="2"
++      strokeLinecap="round"
++      strokeLinejoin="round"
++      aria-hidden="true"
++      className={className}
++    >
++      <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
++      <path d="M9 18c-4.51 2-5-2-7-2" />
++    </svg>
++  );
++}
++
++export function AeGithubLimitChip() {
++  const state = useAeGithubLimit();
++  if (!state) return null;
++  const percent = aeGithubPercent(state);
++  const empty = percent === 100;
++  const title = empty ? "GitHub limit used up" : `GitHub limit ${percent}% used`;
++  return (
++    <Popover>
++      <PopoverTrigger asChild>
++        <button
++          type="button"
++          data-testid="ae-github-limit-chip"
++          aria-label={`${title}; show details`}
++          title={title}
++          className={cn(
++            "inline-flex h-7 items-center gap-1 rounded-full border px-2 text-xs font-semibold tabular-nums max-md:h-11 max-md:border-0 max-md:px-2",
++            empty
++              ? "border-destructive/40 text-destructive"
++              : "border-amber-500/60 text-amber-700 dark:text-amber-400",
++          )}
++        >
++          <GithubOutlineIcon className="size-3.5 max-md:size-4" />
++          <span>{percent}%</span>
++        </button>
++      </PopoverTrigger>
++      <PopoverContent align="end" className="max-w-[calc(100vw-1rem)]">
++        <PopoverHeader>
++          <PopoverTitle>{title}</PopoverTitle>
++          <PopoverDescription>{aeGithubLimitText(state)}</PopoverDescription>
++        </PopoverHeader>
++        <p className="text-xs text-muted-foreground tabular-nums">
++          {state.used.toLocaleString()} of {state.limit.toLocaleString()} calls used this hour,
++          shared by every chat.
++        </p>
++      </PopoverContent>
++    </Popover>
++  );
++}
+diff --git a/web/src/lib/aeGithubLimit.ts b/web/src/lib/aeGithubLimit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec3554206469b915696e5b7b93592c9b46024b89
+--- /dev/null
++++ b/web/src/lib/aeGithubLimit.ts
+@@ -0,0 +1,71 @@
++// GitHub's hourly limit for the header badge (omnigent-ae, 2026-12-22): `GET
++// /v1/ae/github-limit`, which the server answers from memory. The limit is one
++// count shared by every chat and the server, and when it is empty merges and
++// checks stop until it refills. The server decides `warn`; this file words it.
++
++import { useQuery } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++
++export const AE_GITHUB_LIMIT_QUERY_KEY = ["ae", "github-limit"] as const;
++const POLL_MS = 60_000;
++
++export interface AeGithubLimit {
++  limit: number;
++  used: number;
++  /** Unix seconds. */
++  resetsAt: number;
++  /** Unix seconds; `null` when the present pace lasts to the refill. */
++  runsOutAt: number | null;
++}
++
++/** The answer while the server warns, else `null` (no warning, no count, or not readable). */
++export function parseAeGithubLimit(answer: unknown): AeGithubLimit | null {
++  const row = (answer ?? {}) as Record<string, unknown>;
++  const { limit, used, resets_at: resetsAt, runs_out_at: runsOutAt } = row;
++  if (row.warn !== true) return null;
++  if (typeof limit !== "number" || typeof used !== "number" || typeof resetsAt !== "number") {
++    return null;
++  }
++  if (!(limit > 0)) return null;
++  return { limit, used, resetsAt, runsOutAt: typeof runsOutAt === "number" ? runsOutAt : null };
++}
++
++async function fetchAeGithubLimit(): Promise<AeGithubLimit | null> {
++  const res = await authenticatedFetch("/v1/ae/github-limit", { method: "GET" });
++  if (!res.ok) throw new Error(`GET /v1/ae/github-limit answered ${res.status}`);
++  return parseAeGithubLimit(await res.json());
++}
++
++/** The limit while there is something to warn about; read once a minute. */
++export function useAeGithubLimit(): AeGithubLimit | null {
++  const { data, isError } = useQuery({
++    queryKey: AE_GITHUB_LIMIT_QUERY_KEY,
++    queryFn: fetchAeGithubLimit,
++    refetchInterval: POLL_MS,
++    staleTime: POLL_MS / 2,
++    retry: false,
++  });
++  // A server that stopped answering must not leave an old warning on screen.
++  if (isError || !data || data.resetsAt * 1000 <= Date.now()) return null;
++  return data;
++}
++
++/** The share used in whole percent; never "100%" while calls are left. */
++export function aeGithubPercent({ limit, used }: AeGithubLimit): number {
++  return used >= limit ? 100 : Math.min(Math.floor((used / limit) * 100), 99);
++}
++
++function clock(seconds: number): string {
++  return new Date(seconds * 1000).toLocaleTimeString(undefined, {
++    hour: "numeric",
++    minute: "2-digit",
++  });
++}
++
++/** What the badge means, in one or two plain sentences. */
++export function aeGithubLimitText(state: AeGithubLimit): string {
++  const refill = `It refills at ${clock(state.resetsAt)}.`;
++  if (state.used >= state.limit) return `Merges and checks wait until the refill. ${refill}`;
++  if (state.runsOutAt === null) return refill;
++  return `At this pace it runs out about ${clock(state.runsOutAt)}, and merges and checks stop. ${refill}`;
++}
+diff --git a/web/src/shell/ChatHeader.test.tsx b/web/src/shell/ChatHeader.test.tsx
+index 9789c622021960b4384e0fec7fc37d9fd65ab85e..437962d3fb3d2576adeb3466b86e307d85c4d37d 100644
+--- a/web/src/shell/ChatHeader.test.tsx
++++ b/web/src/shell/ChatHeader.test.tsx
+@@ -144,20 +144,20 @@ afterEach(() => {
+ });
+ 
+ describe("ChatHeader — deployed Share presentation", () => {
+-  it("matches the compact Vercel action", () => {
++  it("is the pink icon alone, named for a screen reader and on hover", () => {
+     renderHeader({ sidebarOpen: true, canShare: true });
+ 
+     const share = screen.getByRole("button", { name: "Share session" });
+     expect(share).toHaveClass(
+       "h-6",
+-      "gap-1",
++      "w-7",
+       "rounded-[6px]",
+-      "px-2",
+-      "text-ui",
++      "p-0",
+       "share-button-glassy",
+       "md:inline-flex",
+     );
+-    expect(share).not.toHaveClass("h-8", "rounded-full", "px-6");
++    expect(share).toHaveAttribute("title", "Share");
++    expect(share).toHaveTextContent(/^$/);
+     expect(share.querySelector(".lucide-user-plus")).not.toBeNull();
+   });
+ 
+@@ -172,14 +172,8 @@ describe("ChatHeader — deployed Share presentation", () => {
+     const share = screen.getByRole("button", { name: "Share session" });
+     expect(share).toBeDisabled();
+     expect(share).toHaveAttribute("title", "Sharing is unavailable");
+-    expect(share).toHaveClass(
+-      "h-6",
+-      "gap-1",
+-      "rounded-[6px]",
+-      "px-2",
+-      "text-ui",
+-      "share-button-glassy",
+-    );
++    expect(share).toHaveClass("h-6", "w-7", "rounded-[6px]", "p-0", "share-button-glassy");
++    expect(share).toHaveTextContent(/^$/);
+     expect(share.querySelector(".lucide-user-plus")).not.toBeNull();
+   });
+ });
+diff --git a/web/src/shell/ChatHeader.tsx b/web/src/shell/ChatHeader.tsx
+index 11cd9ef22cd39c8444ae64dd96ec85c46b0aee83..1884501f0f1c4482e9b98664ff7a52e519bd9851 100644
+--- a/web/src/shell/ChatHeader.tsx
++++ b/web/src/shell/ChatHeader.tsx
+@@ -48,6 +48,7 @@ import { MOBILE_GLASS_SURFACE } from "./mobileGlass";
+ import { TAB_BADGE_BASE } from "./railTabs";
+ import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
+ import { SidebarOpenButton } from "./SidebarOpenButton";
++import { AeGithubLimitChip } from "@/components/AeGithubLimitChip";
+ import { AeSessionChip } from "@/components/AeSessionChip";
+ import { AeSessionRailToggle, aeWithSessionRailItem } from "./AeSessionRailToggle";
+ 
+@@ -288,12 +289,11 @@ function PendingHeaderActions({ isMobile }: { isMobile: boolean }) {
+         aria-label="Share session"
+         title={PENDING_ACTION_TITLE}
+         disabled
+-        className="share-button-glassy hidden h-6 gap-1 rounded-[6px] px-2 text-ui font-normal text-white md:inline-flex"
++        className="share-button-glassy hidden h-6 w-7 rounded-[6px] p-0 text-white md:inline-flex"
+       >
+         <span className="flex size-4 shrink-0 items-center justify-center">
+           <UserPlusIcon />
+         </span>
+-        Share
+       </Button>
+     </>
+   );
+@@ -611,6 +611,7 @@ export function ChatHeader({
+       </div>
+ 
+       <div className="flex items-center gap-2 max-md:gap-0 max-md:empty:hidden">
++        {conversationId && <AeGithubLimitChip />}
+         {conversationId && <AeSessionChip conversationId={conversationId} />}
+         {/* Other users currently viewing this session (presence).
+             Self-contained — reads the chat store directly, renders
+@@ -759,12 +760,11 @@ export function ChatHeader({
+                   title={shareDisabledReason}
+                   // share-button-glassy (index.css) paints the pink gradient,
+                   // shadow, and white text in both light and dark mode.
+-                  className="share-button-glassy h-6 gap-1 rounded-[6px] px-2 text-ui font-normal text-white"
++                  className="share-button-glassy h-6 w-7 rounded-[6px] p-0 text-white"
+                 >
+                   <span className="flex size-4 shrink-0 items-center justify-center">
+                     <UserPlusIcon />
+                   </span>
+-                  Share
+                 </Button>
+               </span>
+             </TooltipTrigger>
+@@ -774,16 +774,16 @@ export function ChatHeader({
+           <Button
+             type="button"
+             aria-label="Share session"
++            title="Share"
+             onClick={onShare}
+             componentId="chat.header.share"
+             // share-button-glassy (index.css) paints the pink gradient,
+             // shadow, and white text in both light and dark mode.
+-            className="share-button-glassy hidden h-6 gap-1 rounded-[6px] px-2 text-ui font-normal text-white md:inline-flex"
++            className="share-button-glassy hidden h-6 w-7 rounded-[6px] p-0 text-white md:inline-flex"
+           >
+             <span className="flex size-4 shrink-0 items-center justify-center">
+               <UserPlusIcon />
+             </span>
+-            Share
+           </Button>
+         ) : null}
+         {conversationId && hasRailContent && (

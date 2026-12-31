@@ -67,6 +67,13 @@ A helper session that is closed drops out of its parent's count at once, so the 
 **Where:** The hourglass on the session's sidebar row.<br>
 **Built from:** core patch [`0133`](../../patches/0133-ae-patch-Stop-counting-a-closed-subagent-toward-its-.patch)
 
+## Closing a terminal ends what it started
+
+Closing a chat's terminal also ends every process it started, a server left in the background included. Before, such a process could go on for days with nobody watching. Only the closed terminal's own processes are touched.
+
+**Where:** Any chat's terminal on a Linux host with systemd.<br>
+**Built from:** core patches [`0688`](../../patches/0688-ae-patch-Kill-every-process-a-terminal-pane-started-.patch), [`0689`](../../patches/0689-ae-patch-Kill-only-a-terminal-s-own-recorded-pane-sc.patch), [`0690`](../../patches/0690-ae-patch-Bound-close-s-kill-server-and-kill-the-reco.patch)
+
 ## Role, model, effort and spend per agent
 
 <p align="center"><img src="../media/agents-roles-spend.jpg" alt="Role, model, effort and spend per agent"></p>

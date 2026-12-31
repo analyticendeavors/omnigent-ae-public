@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:31:34 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0737: no merging wait
+ on the track's line, the row notes its yes
+
+The dock named a merging item as the first thing on the owner, so a chat whose only owner
+item was a merge with the yes in showed "after your merge" on the track; merging items are
+skipped. The merging row never noted the yes it showed, so after a new push in a tab that
+only saw the row, Merge for me skipped the moved line and its cooldown; the shared
+useAeMergeYesCall now notes the shown yes for both.
+---
+ web/src/components/AeActionDock.tsx                   |  7 +++++--
+ web/src/components/aeProgress/AeMergeForMe.test.tsx   |  8 ++++++++
+ web/src/components/aeProgress/AeMergeForMe.tsx        | 10 +++++-----
+ .../components/aeProgress/AeProgressTrack.test.tsx    | 11 +++++++++++
+ 4 files changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 5bacc23cc1f4b8e6880eba1a89dd7dc28971b911..b85974da01693a0f3e118046919eb27b63ce9a5d 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -948,8 +948,11 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     progress?.plan?.onYou ?? 0,
+     popups.length,
+   );
+-  // The first thing on the owner, named on the track when no finish can be told.
+-  const firstOwn = aeWaitingOrder(waiting ?? []).find((i) => aeWaitingIsOwn(i, sessionId, family));
++  // The first thing on the owner, named on the track when no finish can be told. A merge with
++  // the owner's yes in is not on them: it merges on its own.
++  const firstOwn = aeWaitingOrder(waiting ?? []).find(
++    (i) => !i.merging && aeWaitingIsOwn(i, sessionId, family),
++  );
+   // The owner's acts the server holds for this chat and its helpers until they are free.
+   const ownQueued = useMemo(
+     () => (waitingList?.queued ?? []).filter((i) => aeWaitingIsOwn(i, sessionId, family)),
+diff --git a/web/src/components/aeProgress/AeMergeForMe.test.tsx b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+index a17631958e154e280f3621a64d790539c2e007b5..907e59097d8f42ad60e2f629728a484911d904cc 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.test.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.test.tsx
+@@ -346,6 +346,14 @@ describe("a merge that merges on its own", () => {
+     expect(init.credentials).toBe("same-origin");
+   });
+ 
++  it("notes the yes it shows, so after a new push the card says the yes no longer applies", () => {
++    renderRow();
++    cleanup();
++    renderStep({ ...PR, head: NEW_HEAD });
++    expect(screen.getByTestId("ae-merge-moved")).toHaveTextContent(AE_MERGE_FOR_ME_MOVED);
++    expect(screen.getByTestId("ae-merge-for-me-button")).toBeDisabled();
++  });
++
+   it("shows a failed take back under the row and keeps the button", async () => {
+     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+     const button = renderRow();
+diff --git a/web/src/components/aeProgress/AeMergeForMe.tsx b/web/src/components/aeProgress/AeMergeForMe.tsx
+index ea971ff03e0080aed2bc5cb6ab1219d5bf821d2e..445906fa448e4c21245c1632b1798b2cc6cca16d 100644
+--- a/web/src/components/aeProgress/AeMergeForMe.tsx
++++ b/web/src/components/aeProgress/AeMergeForMe.tsx
+@@ -80,6 +80,11 @@ export function useAeMergeYesCall(pr: AeMergePr, sessionId: string | null) {
+   // Set before the first await, so a double click sends one request.
+   const inFlight = useRef(false);
+   const [failure, setFailure] = useState<{ text: string; unsure: boolean } | null>(null);
++  // Note the yes shown, so a later push in this tab still says it no longer applies.
++  const yesHead = pr.yes?.head ?? null;
++  useEffect(() => {
++    if (yesHead) aeNoteYes(pr.url, yesHead);
++  }, [pr.url, yesHead]);
+   const run = (work: () => Promise<void>) => {
+     if (inFlight.current) return;
+     inFlight.current = true;
+@@ -222,11 +227,6 @@ export function AeMergeForMe({
+     return () => clearTimeout(timer);
+     // oxlint-disable-next-line react-hooks/exhaustive-deps -- runs per head, not per poll
+   }, [pr.head]);
+-  const yesHead = pr.yes?.head ?? null;
+-  useEffect(() => {
+-    if (yesHead) aeNoteYes(pr.url, yesHead);
+-  }, [pr.url, yesHead]);
+-
+   const shownHead = pr.head;
+   const press = () => {
+     if (!shownHead || !sessionId) return;
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 7b3cbdbd034268139bb2612cddfbcef9b0cad4ec..ea88724076eff9c22a6db65e83945b1b84a4bb81 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -1186,6 +1186,17 @@ describe("a merge wait with the owner's yes at its head", () => {
+     expect(list!.items[0]).not.toHaveProperty("merging");
+   });
+ 
++  it("never names a merging wait as what the track waits on", async () => {
++    // A server that still counts work behind it: the track does not blame the owner's merge.
++    const held = { ...AE_PROGRESS_MERGING_SAMPLE, finish_basis: "lower_bound", behind_you: 1 };
++    setup(held, null, [merging()]);
++    await waitFor(async () => expect(await track()).toHaveTextContent("3 left"));
++    expect(await track()).not.toHaveTextContent("after your");
++    cleanup();
++    setup(held, null, [aeMergingItemSample(SID, false) as AeWaitingItem]);
++    await waitFor(async () => expect(await track()).toHaveTextContent("after your merge"));
++  });
++
+   it("a yes a new push voided counts on the owner as before", async () => {
+     setup(AE_PROGRESS_MERGE_ON_YOU_SAMPLE, null, [
+       aeMergingItemSample(SID, false) as AeWaitingItem,

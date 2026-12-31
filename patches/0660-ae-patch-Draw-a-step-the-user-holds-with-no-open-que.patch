@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:23:22 -0800
+Subject: [PATCH] [ae-patch] Draw a step the user holds with no open question
+ as waiting, not as theirs
+
+---
+ web/src/lib/aeProgress.test.ts | 37 ++++++++++++++++++++++++++++++++++
+ web/src/lib/aeProgress.ts      | 16 +++++++++++----
+ 2 files changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/web/src/lib/aeProgress.test.ts b/web/src/lib/aeProgress.test.ts
+index 98b6b71a1db037fed34a34d1e0093d02b09430c8..adeecbde6ea339f912e08341b2c29a01a9436903 100644
+--- a/web/src/lib/aeProgress.test.ts
++++ b/web/src/lib/aeProgress.test.ts
+@@ -25,6 +25,7 @@ import {
+   aeMovedText,
+   aeOwnerRole,
+   aeProgressOwner,
++  aeOnYou,
+   aeLeftSegments,
+   aeCapSegments,
+   AE_SEGMENT_CAP,
+@@ -542,3 +543,39 @@ describe("the questions-first pane's words", () => {
+     );
+   });
+ });
++
++describe("a step with no question behind it", () => {
++  const raw = (id: string, state: string, more: Record<string, unknown> = {}) => ({
++    id,
++    name: `Step ${id}`,
++    kind: "wait",
++    owner: "user",
++    state,
++    ...more,
++  });
++  const view = parseAeProgress({
++    has_record: true,
++    counts: { done: 0, total: 2, left: 2, on_you: 1, waiting: 1, running: 0 },
++    machine_unknown: 0,
++    asks: [
++      {
++        id: "a1",
++        title: "T",
++        checkpoints: [raw("asked", "needs_you"), raw("quiet", "next", { unasked: true })],
++      },
++    ],
++  })!;
++  const [asked, quiet] = aeProgressSteps(view);
++
++  it("is not the user's, though the user owns it", () => {
++    expect(aeOnYou(asked!)).toBe(true);
++    expect(aeOnYou(quiet!)).toBe(false);
++    expect(aeYourMoves(view).map((step) => step.id)).toEqual(["asked"]);
++    expect(aeLeftSegments(view)).toEqual(["you", "waiting"]);
++  });
++
++  it("reads as waiting where a user's step reads as yours", () => {
++    expect(aeStepTime(asked!, EVENING)).toBe("yours");
++    expect(aeStepTime(quiet!, EVENING)).toBe("waiting");
++  });
++});
+diff --git a/web/src/lib/aeProgress.ts b/web/src/lib/aeProgress.ts
+index 5da280b6671ad97cdf10f5065815e2bcfc887a62..d3375873a279ac6e2f621c41985270f14f9f9d8f 100644
+--- a/web/src/lib/aeProgress.ts
++++ b/web/src/lib/aeProgress.ts
+@@ -29,6 +29,8 @@ export interface AeProgressRow {
+   startedAt: number | null;
+   endedAt: number | null;
+   count: [number, number] | null;
++  /** Held for the user with no question behind it (the server's mark): it only waits. */
++  unasked?: boolean;
+ }
+ 
+ export interface AeProgressCheckpoint extends AeProgressRow {
+@@ -134,6 +136,7 @@ function parseRow(raw: Json): AeProgressRow {
+     startedAt: num(raw.started_at),
+     endedAt: num(raw.ended_at),
+     count: at != null && of != null ? [at, of] : null,
++    ...(raw.unasked === true ? { unasked: true } : {}),
+   };
+ }
+ 
+@@ -299,6 +302,7 @@ export function aeStepTime(
+     case "needs_you":
+       return "yours";
+     case "next":
++      if (step.unasked) return "waiting";
+       if (left !== null) return `~${left} min`;
+       // A wait on the user or a pull request has no length: name what ends it.
+       if (step.kind === "wait" && step.owner === "user") return "yours";
+@@ -430,11 +434,15 @@ export type AeProgressSegment = "done" | "running" | "you" | "waiting";
+ 
+ const SEGMENT_ORDER: AeProgressSegment[] = ["done", "running", "you", "waiting"];
+ 
+-/** A step the user ends: theirs, marked as theirs, or a wait on a pull request's merge. */
++/**
++ * A step the user ends: theirs, marked as theirs, or a wait on a pull request's merge. One
++ * the server marks `unasked` has no question behind it, so there is nothing to end yet.
++ */
+ export const aeOnYou = (step: AeProgressRow) =>
+-  step.owner === "user" ||
+-  step.state === "needs_you" ||
+-  (step.kind === "wait" && step.owner.startsWith("pr:"));
++  !step.unasked &&
++  (step.owner === "user" ||
++    step.state === "needs_you" ||
++    (step.kind === "wait" && step.owner.startsWith("pr:")));
+ 
+ const isOpen = (step: AeProgressRow) => isCounted(step) && step.state !== "done";
+ 

@@ -5,12 +5,16 @@
 ``--dry-run`` prints what it would post and posts nothing; ``--slow`` forces the
 hourly scans now. Why it exists is in :mod:`ae_omni_policies.box_health`.
 
+Every run also stops orphaned headless test browsers (:func:`reap_orphan_browsers`,
+2026-12-10); that and the cleanups are the only things here that change the box.
+
 Two passes, one post:
 
 - **Fast, every run:** temperatures from ``/sys/class/hwmon`` (matched by chip name,
-  never by index: the numbers shuffle between boots), load and CPU busy %, memory,
-  local mounts with space and inodes, uptime, and failed systemd units. Cheap; it
-  catches inode exhaustion within five minutes.
+  never by index: the numbers shuffle between boots), load and CPU busy %, GPU busy %
+  (amdgpu only, about 3 seconds of readings), memory, local mounts with space and
+  inodes, uptime, and failed systemd units. Cheap; it catches inode exhaustion within
+  five minutes.
 - **Slow, at most every ``AE_BOX_HEALTH_SLOW_MINUTES``:** per box user, the Claude
   Code temp folders, pytest temp, the leftovers at the top of ``/tmp`` and the
   worktrees; Docker's totals, the journal's size, a few folder sizes, and each mapped
@@ -30,6 +34,10 @@ There is no shell: no ``sh -c``, no ``bash``. The relay runs as ``agent``, never
 root, and every in-container command carries ``timeout``; its output is read as
 ``find -printf`` metadata only, never file contents, and cut at a line cap.
 
+One exception to the privacy rule (2026-12-30): a spinning runner is posted with its session
+id and its dump file's name, so the Needs you line can say which chat to look at
+(:mod:`ae_omni_policies.box_health_spin`). The dump itself never leaves the box.
+
 A part that cannot be read goes in ``failed`` and the rest is posted; the exit status
 is then 1 so the timer shows the run as failed (as ``secrets_relay`` does).
 """
@@ -46,6 +54,7 @@ import logging
 import os
 import pwd
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -62,7 +71,14 @@ from typing import Any, Protocol
 import httpx
 from pydantic import ValidationError
 
-from ae_omni_policies import box_cleanup, box_health, box_health_scan, omni
+from ae_omni_policies import (
+    box_cleanup,
+    box_health,
+    box_health_renders,
+    box_health_scan,
+    box_health_spin,
+    omni,
+)
 
 _logger = logging.getLogger("ae_omni_policies.box_health_relay")
 
@@ -92,6 +108,11 @@ CONTAINER_TIMEOUT_S = 30
 DU_TIMEOUT_S = 60
 DF_TIMEOUT_S = 120
 HOST_DU_TIMEOUT_S = 120
+BROWSER_NAME = "chrome-headless-shell"
+BROWSER_MIN_AGE_S = 3600
+"""How old a browser must be before it counts as orphaned; the one place to lower it."""
+HOST_SERVICE_MODULE = "omnigent.host.service_entry"
+BROWSER_GRACE_S = 5.0
 
 # Every argument list the relay may send into a container. The placeholders are
 # replaced by container_argv() and nothing else: <c> the mapped container, <user>
@@ -457,6 +478,7 @@ def matches_container_template(argv: Sequence[str], mapped: Sequence[str], user:
 class RunResult:
     returncode: int
     out: str = ""
+    err: str = ""
 
 
 @dataclass
@@ -495,7 +517,7 @@ class SubprocessRunner:
             return RunResult(124)
         except OSError:
             return RunResult(127)
-        return RunResult(done.returncode, done.stdout)
+        return RunResult(done.returncode, done.stdout, done.stderr)
 
     def stream(self, argv: Sequence[str], timeout: float, max_lines: int) -> StreamResult:
         result = StreamResult()
@@ -576,16 +598,28 @@ class Settings:
     max_entries: int
     group_max_entries: int
     max_seconds: float
+    item_days: float
+    """``AE_BOX_HEALTH_ITEM_DAYS``: how old a scratchpad item of a kept chat must be to be aged."""
     dirs: list[tuple[str, str]]
     """(label, path) for each folder to size; only the label is posted."""
     worktrees: str
     skip_mounts: list[str]
     state_file: Path
     guard_file: str
+    render_state: str = ""
+    render_queue: str = ""
     dry_run: bool = False
     """A dry run measures and prints; it never removes anything (set by ``--dry-run``)."""
     cleanup: bool = True
     """``AE_BOX_HEALTH_CLEANUP``: off hides the buttons and stops the hourly container aging."""
+    browser_root: str = ""
+    """``AE_BOX_HEALTH_BROWSER_ROOT``: only an orphaned test browser whose profile is under this
+    folder is stopped. Not an off switch (an empty value means the default); that is
+    ``AE_BOX_HEALTH_CLEANUP=off``."""
+    spin_pct: float = 80.0
+    spin_minutes: int = 30
+    spin_dump_dir: str = ""
+    """Where a spinning runner's evidence goes; empty writes none."""
 
 
 def _split(raw: str) -> list[str]:
@@ -640,6 +674,13 @@ def settings_from_env(env: Mapping[str, str] | None = None, home: str | None = N
         )
         user = "agent"
     state = text("AE_BOX_HEALTH_STATE_FILE")
+    uid = str(os.getuid())
+    browser_root = text("AE_BOX_HEALTH_BROWSER_ROOT").replace("{uid}", uid)
+    if not _plain_folder(browser_root):
+        _logger.warning(
+            "AE_BOX_HEALTH_BROWSER_ROOT is not an absolute folder without '..'; using the default"
+        )
+        browser_root = default("AE_BOX_HEALTH_BROWSER_ROOT").replace("{uid}", uid)
     return Settings(
         users=parse_users(env.get("AE_BOX_USERS", "")),
         container_user=user,
@@ -649,13 +690,27 @@ def settings_from_env(env: Mapping[str, str] | None = None, home: str | None = N
         max_entries=int(_float(env, "AE_BOX_HEALTH_WALK_MAX_ENTRIES", 500000, 100, 10**8)),
         group_max_entries=int(_float(env, "AE_BOX_HEALTH_GROUP_MAX_ENTRIES", 100000, 100, 10**8)),
         max_seconds=_float(env, "AE_BOX_HEALTH_WALK_MAX_SECONDS", 30, 1, 3600),
+        item_days=_float(
+            env, "AE_BOX_HEALTH_ITEM_DAYS", box_cleanup.ITEM_DAYS_DEFAULT, 0.01, 3650
+        ),
         dirs=parse_dirs(text("AE_BOX_HEALTH_DIRS")),
         worktrees=text("AE_BOX_HEALTH_WORKTREES"),
         skip_mounts=_split(text("AE_BOX_HEALTH_SKIP_MOUNTS")),
         state_file=Path(state.replace("~", home, 1) if state.startswith("~") else state),
         guard_file=text("AE_BOX_HEALTH_GUARD_FILE").replace("{uid}", str(os.getuid())),
+        render_state=_expand("~/.local/state/ae-render-lane", home),
+        render_queue=f"/run/user/{os.getuid()}/ae-render",
         cleanup=text("AE_BOX_HEALTH_CLEANUP").lower() not in {"off", "0", "false", "no"},
+        browser_root=browser_root,
+        spin_pct=_float(env, "AE_BOX_HEALTH_RUNNER_SPIN_PCT", 80, 10, 100),
+        spin_minutes=int(_float(env, "AE_BOX_HEALTH_RUNNER_SPIN_MINUTES", 30, 5, 1440)),
+        spin_dump_dir=_expand("~/.omnigent/spin-dumps", home),
     )
+
+
+def _plain_folder(path: str) -> bool:
+    """Absolute, not the filesystem root, and no ``..`` anywhere."""
+    return os.path.isabs(path) and ".." not in path.split("/") and path.strip("/") != ""
 
 
 def _expand(path: str, home: str) -> str:
@@ -674,8 +729,13 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def read_sensors(sys_root: Path) -> tuple[list[box_health.Sensor], float | None]:
+def read_sensors(
+    sys_root: Path, gpu_card: Path | None = None
+) -> tuple[list[box_health.Sensor], float | None]:
     """Temperatures by chip name, never by hwmon index; the GPU's power in watts, if any.
+
+    With *gpu_card*, the card whose busy percent is posted, another AMD card's heat and power
+    are left out, so the GPU's numbers never come from two cards.
 
     :raises RelayError: When there is no hwmon at all.
     """
@@ -684,12 +744,15 @@ def read_sensors(sys_root: Path) -> tuple[list[box_health.Sensor], float | None]
         raise RelayError(f"{base} is missing; the box has no hwmon sensors to read")
     found: list[tuple[int, str, box_health.Sensor]] = []
     power: float | None = None
+    own = {path.name for path in gpu_card.glob("device/hwmon/hwmon*")} if gpu_card else None
     for chip_dir in sorted(base.iterdir()):
         name = _read(chip_dir / "name")
         if not name or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,40}", name):
             continue
         rank = next((i for i, p in enumerate(_SENSOR_ORDER) if name.startswith(p)), 9)
         if name.startswith("amdgpu"):
+            if own is not None and chip_dir.name not in own:
+                continue
             watts = _read(chip_dir / "power1_average")
             if watts and watts.isdigit():
                 power = int(watts) / 1e6
@@ -708,6 +771,40 @@ def read_sensors(sys_root: Path) -> tuple[list[box_health.Sensor], float | None]
             )
     found.sort(key=lambda item: item[0])
     return [sensor for _, _, sensor in found][:24], power
+
+
+GPU_BUSY_READS = 12
+GPU_BUSY_STEP_S = 0.25
+
+
+def read_gpu_busy(
+    sys_root: Path, *, sleep: Callable[[float], None] = time.sleep
+) -> tuple[float | None, Path | None]:
+    """How busy the first AMD GPU that answers is, 0 to 100, and its card's folder.
+
+    The kernel's number is an instant that jumps between 11 and 21 at a steady light load, so
+    this is the mean of 12 readings over about 3 seconds (2026-12-29); a reading that fails is
+    left out. A box without the file is normal: no failed part, and no wait.
+    """
+    # card0-DP-1 and the like are the card's connectors.
+    cards = [
+        card
+        for card in sorted((sys_root / "class" / "drm").glob("card*"))
+        if re.fullmatch(r"card[0-9]+", card.name)
+        and os.path.exists(card / "device" / "gpu_busy_percent")
+    ]
+    values: dict[Path, list[int]] = {card: [] for card in cards}
+    for step in range(GPU_BUSY_READS if cards else 0):
+        if step:
+            sleep(GPU_BUSY_STEP_S)
+        for card in cards:
+            raw = _read(card / "device" / "gpu_busy_percent")
+            if raw and re.fullmatch(r"[0-9]{1,3}", raw) and int(raw) <= 100:
+                values[card].append(int(raw))
+    for card, seen in values.items():
+        if seen:
+            return round(sum(seen) / len(seen), 1), card
+    return None, None
 
 
 def _psi(path: Path) -> dict[str, dict[str, float]]:
@@ -859,6 +956,10 @@ def read_failed_units(runner: Runner) -> tuple[list[str], int, list[str], int]:
             tokens = [t for t in line.split() if t not in ("●", "*", "x")]
             if not tokens or "." not in tokens[0]:
                 continue
+            if key == "failed_user" and re.fullmatch(r"app-.+\.scope", tokens[0]):
+                # A transient desktop-app scope (a test browser that exited while systemd
+                # moved it into its cgroup); no service is down, so it is not counted.
+                continue
             shown = box_health.safe_unit(tokens[0])
             if shown is None:
                 others += 1
@@ -930,6 +1031,182 @@ def read_guard(
         ),
         streak,
     )
+
+
+# ── orphaned test browsers ──────────────────────────────────────────────────
+
+
+def _proc_stat(proc: Path, pid: int) -> tuple[str, int, int] | None:
+    """``(state, ppid, start time in clock ticks)`` from ``/proc/<pid>/stat``, or ``None``."""
+    # The command name sits in brackets and may hold spaces or brackets itself.
+    fields = (_read(proc / str(pid) / "stat") or "").rpartition(")")[2].split()
+    try:
+        return fields[0], int(fields[1]), int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def _proc_uid(proc: Path, pid: int) -> int | None:
+    match = re.search(r"^Uid:\s+(\d+)", _read(proc / str(pid) / "status") or "", re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def _browser_exe(proc: Path, pid: int) -> bool:
+    """The running file itself is the browser: ``argv`` is whatever the process claims.
+
+    The kernel adds `` (deleted)`` once the file is removed, as a Playwright update does to
+    old browser versions, so such an orphan still counts.
+    """
+    try:
+        target = os.readlink(proc / str(pid) / "exe")
+    except OSError:
+        return False
+    return os.path.basename(target) in (BROWSER_NAME, f"{BROWSER_NAME} (deleted)")
+
+
+@dataclass(frozen=True)
+class PidFds:
+    """The three pidfd calls; tests pass fakes, so they never signal a real process."""
+
+    open: Callable[[int], int] = os.pidfd_open
+    send: Callable[[int, int], None] = signal.pidfd_send_signal
+    close: Callable[[int], None] = os.close
+
+
+def _is_adopter(proc: Path, pid: int, uid: int) -> bool:
+    """The user's own ``systemd`` or OmniGent host service: what adopts a browser whose test
+    run is gone (the host service while it runs, ``systemd --user`` after a host restart).
+
+    The host service is ``python [options] -m omnigent.host.service_entry``: the module name
+    elsewhere in a command line (a script argument, a node process) does not count.
+    """
+    if _proc_uid(proc, pid) != uid:
+        return False
+    if _read(proc / str(pid) / "comm") == "systemd":
+        return True
+    argv = (_read(proc / str(pid) / "cmdline") or "").split("\0")
+    if not re.fullmatch(r"python[0-9.]*", os.path.basename(argv[0])):
+        return False
+    rest = argv[1:]
+    while rest and rest[0] != "-m" and rest[0].startswith("-"):
+        rest = rest[2:] if rest[0] in ("-X", "-W") else rest[1:]  # these two take a value
+    return rest[:2] == ["-m", HOST_SERVICE_MODULE]
+
+
+def find_orphan_browsers(proc: Path, root: str, uid: int) -> list[tuple[int, int, float]]:
+    """``(pid, start ticks, age in seconds)`` of each orphaned headless test browser.
+
+    Every rule must hold: our own uid, the top-level browser (no ``--type=``), older than one
+    hour, every ``--user-data-dir`` inside *root*, and adopted by our own ``systemd --user`` or
+    OmniGent host service (its test run is gone). Anything that cannot be read is left alone.
+
+    :raises RelayError: When the uptime cannot be read.
+    """
+    if not _plain_folder(root):
+        return []
+    uptime = (_read(proc / "uptime") or "").split()
+    if not uptime or not re.fullmatch(r"[0-9.]+", uptime[0]):
+        raise RelayError(f"{proc / 'uptime'} did not hold an uptime")
+    ticks = os.sysconf("SC_CLK_TCK")
+    inside = os.path.realpath(root) + os.sep
+    found: list[tuple[int, int, float]] = []
+    for entry in proc.iterdir():
+        if not DIGITS_RE.fullmatch(entry.name):
+            continue
+        pid = int(entry.name)
+        argv = (_read(entry / "cmdline") or "").split("\0")
+        if os.path.basename(argv[0]) != BROWSER_NAME or any("--type=" in a for a in argv):
+            continue
+        profiles = [a.partition("=")[2] for a in argv if a.startswith("--user-data-dir=")]
+        if not profiles or not all(
+            _plain_folder(p) and os.path.realpath(p).startswith(inside) for p in profiles
+        ):
+            continue
+        stat = _proc_stat(proc, pid)
+        if stat is None or _proc_uid(proc, pid) != uid or not _browser_exe(proc, pid):
+            continue
+        _state, ppid, start = stat
+        age = float(uptime[0]) - start / ticks
+        if age <= BROWSER_MIN_AGE_S:
+            continue
+        if not _is_adopter(proc, ppid, uid):
+            continue
+        found.append((pid, start, age))
+    return sorted(found)
+
+
+def reap_orphan_browsers(
+    settings: Settings,
+    proc: Path,
+    *,
+    pidfds: PidFds | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """SIGTERM every orphaned test browser, SIGKILL what outlives the grace; how many were
+    signalled. Its renderers exit with it. A browser test killed mid-run leaves its browser
+    behind; on 2026-12-10 such orphans held the box at a load of 150 to 200.
+
+    Both signals go through a pidfd opened before the process is checked again, so a pid
+    reused by a new process is never signalled.
+
+    ``AE_BOX_HEALTH_CLEANUP=off`` stops nothing; a dry run only logs how many it would stop.
+    Only pids, ages and counts are logged.
+    """
+    if not settings.cleanup:
+        return 0
+    found = find_orphan_browsers(proc, settings.browser_root, os.getuid())
+    if settings.dry_run:
+        _logger.warning("dry run: would stop %d orphan test browsers", len(found))
+        return 0
+    fds = pidfds or PidFds()
+
+    def failed(pid: int, exc: OSError) -> None:
+        if not isinstance(exc, ProcessLookupError):  # already gone is not a fault
+            _logger.warning("orphan test browser pid %d: %s", pid, exc.__class__.__name__)
+
+    def send(pid: int, fd: int, sig: signal.Signals) -> bool:
+        try:
+            fds.send(fd, sig)
+        except OSError as exc:
+            failed(pid, exc)
+            return False
+        return True
+
+    def alive(pid: int, start: int) -> bool:
+        stat = _proc_stat(proc, pid)
+        return stat is not None and stat[0] != "Z" and stat[2] == start
+
+    opened: list[int] = []
+    waiting: list[tuple[int, int, int]] = []  # (pid, start ticks, pidfd) of those signalled
+    try:
+        for pid, start, age in found:
+            try:
+                fd = fds.open(pid)
+            except OSError as exc:
+                failed(pid, exc)
+                continue
+            opened.append(fd)
+            # The pidfd now pins one process; make sure it is still the one the scan judged.
+            if not (alive(pid, start) and _browser_exe(proc, pid)):
+                continue
+            if send(pid, fd, signal.SIGTERM):
+                _logger.warning(
+                    "stopped orphan test browser pid %d, %.1f hours old", pid, age / 3600
+                )
+                waiting.append((pid, start, fd))
+        stopped = len(waiting)
+        for _ in range(int(BROWSER_GRACE_S * 2)):
+            waiting = [item for item in waiting if alive(item[0], item[1])]
+            if not waiting:
+                break
+            sleep(0.5)
+        for pid, start, fd in waiting:
+            if alive(pid, start):
+                send(pid, fd, signal.SIGKILL)
+    finally:
+        for fd in opened:
+            fds.close(fd)
+    return stopped
 
 
 # ── Docker and sizes ────────────────────────────────────────────────────────
@@ -2080,7 +2357,12 @@ def build_cleanup(
                     action="docker_prune", owner="all", where="all", count=1, bytes=reclaim
                 )
             )
-    return box_health.Cleanup(enabled=True, actions=items[:12], auto_aged=list(aged)[:5])
+    return box_health.Cleanup(
+        enabled=True,
+        actions=items[:12],
+        auto_aged=list(aged)[:5],
+        auto_items=last_auto_items,
+    )
 
 
 REASON_SET = frozenset(box_health.SKIP_REASONS)
@@ -2184,6 +2466,9 @@ AUTO_CLEAN_ACTIONS: tuple[str, ...] = ("claude_scratch", "tmp_litter")
 """Host actions the relay runs by itself on the hourly pass. Each is the same guarded plan a
 button runs (live sessions, locks and the age rule included). Docker prune (it clears the
 shared deploy build cache) and review checkouts stay buttons."""
+last_auto_items: box_health.AutoItems | None = None
+"""What the latest hourly pass removed as old scratchpad items (counts and bytes only); the
+slow scan posts it. Lost on a restart, like the container ageing's last-hour list."""
 AUTO_CLEAN_DEADLINE_S = 40.0
 AUTO_CLEAN_MIN_DAYS = 2.0
 
@@ -2198,6 +2483,8 @@ def auto_clean_host(
 ) -> dict[str, int]:
     """Run the safe host cleanups without a button. Never raises; returns removed counts by
     action. A refused or failed action is logged by kind only and left for the next pass."""
+    global last_auto_items
+    last_auto_items = box_health.AutoItems(count=0, bytes=0)  # a skipped pass reports none
     removed: dict[str, int] = {}
     if not settings.cleanup or settings.dry_run:
         return removed
@@ -2223,8 +2510,14 @@ def auto_clean_host(
                 max_seconds=min(10.0, settings.max_seconds),
                 docker_run=docker_run,
                 remove_seconds=max(1.0, deadline.remaining()),
+                item_days=settings.item_days if action == "claude_scratch" else None,
             )
             removed[action] = outcome.removed
+            if action == "claude_scratch":
+                removed[box_cleanup.ITEM_GROUP] = outcome.removed_items
+                last_auto_items = box_health.AutoItems(
+                    count=outcome.removed_items, bytes=outcome.bytes_items
+                )
             # A warning, not info: the unit logs at WARNING, and an hourly line is how the
             # journal shows the feature ran (removed, and why the rest was kept).
             kept = ", ".join(
@@ -2550,6 +2843,7 @@ class Fast:
 
     sensors: list[box_health.Sensor] = field(default_factory=list)
     gpu_power: float | None = None
+    gpu_busy: float | None = None
     cpu: box_health.Cpu | None = None
     counters: dict[str, Any] = field(default_factory=dict)
     memory: box_health.Memory | None = None
@@ -2560,7 +2854,11 @@ class Fast:
     failed_user_units_other: int = 0
     guard: box_health.Guard | None = None
     guard_streak: dict[str, Any] = field(default_factory=dict)
+    renders: box_health.Renders | None = None
     uptime_s: int | None = None
+    orphan_browsers_stopped: int = 0
+    spinners: list[box_health.Spinner] = field(default_factory=list)
+    spin_state: dict[str, Any] = field(default_factory=dict)
     stamp: float = 0.0
     failed: list[str] = field(default_factory=list)
 
@@ -2572,16 +2870,18 @@ def collect_fast(
     roots: Roots | None = None,
     state: dict[str, Any] | None = None,
     stamp: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Fast:
-    """The fast pass: temperatures, load, memory, mounts, failed units and the temp guard."""
+    """The fast pass: temperatures, CPU, GPU, memory, mounts, failed units and the temp guard."""
     roots = roots or Roots()
     state = state or {}
     fast = Fast(stamp=time.time() if stamp is None else stamp)
     failed = fast.failed
     if settings.users.bad:
         failed.append("users")
+    fast.gpu_busy, gpu_card = read_gpu_busy(roots.sys, sleep=sleep)
     with _guard(failed, "sensors"):
-        fast.sensors, fast.gpu_power = read_sensors(roots.sys)
+        fast.sensors, fast.gpu_power = read_sensors(roots.sys, gpu_card)
     with _guard(failed, "cpu"):
         fast.cpu, fast.counters = read_cpu(roots.proc, state.get("cpu_stat"))
     with _guard(failed, "memory"):
@@ -2598,6 +2898,21 @@ def collect_fast(
     fast.guard, fast.guard_streak = read_guard(
         settings.guard_file, fast.stamp, previous=state.get("guard_unmatched")
     )
+    if settings.render_state:
+        fast.renders = box_health_renders.read_renders(
+            settings.render_state, settings.render_queue, fast.stamp
+        )
+    fast.spin_state = state.get("spin") or {}
+    with _guard(failed, "runners"):
+        fast.spinners, fast.spin_state = box_health_spin.check(
+            roots.proc,
+            fast.spin_state,
+            stamp=fast.stamp,
+            pct=settings.spin_pct,
+            minutes=settings.spin_minutes,
+            dump_dir="" if settings.dry_run else settings.spin_dump_dir,
+            runner=runner,
+        )
     uptime = (_read(roots.proc / "uptime") or "").split()
     if uptime and re.fullmatch(r"[0-9.]+", uptime[0]):
         fast.uptime_s = int(float(uptime[0]))
@@ -2635,6 +2950,7 @@ def assemble(
         failed=list(dict.fromkeys(parts))[:20],
         sensors=fast.sensors,
         gpu_power_w=fast.gpu_power,
+        gpu_busy_pct=fast.gpu_busy,
         cpu=fast.cpu,
         memory=fast.memory,
         mounts=fast.mounts,
@@ -2643,7 +2959,10 @@ def assemble(
         failed_units_other=fast.failed_units_other,
         failed_user_units_other=fast.failed_user_units_other,
         guard=fast.guard,
+        renders=fast.renders,
+        orphan_browsers_stopped=fast.orphan_browsers_stopped,
         slow=slow,
+        spinners=fast.spinners,
     )
 
 
@@ -2714,6 +3033,7 @@ def new_state_of(
         "slow": slow.model_dump(mode="json") if slow else None,
         "guard_unmatched": fast.guard_streak,
         "volumes": cache.get("volumes") or before.get("volumes"),
+        "spin": fast.spin_state,
     }
 
 
@@ -2790,6 +3110,7 @@ async def run(
     out: Any = None,
     now: float | None = None,
     home: str | None = None,
+    pidfds: PidFds | None = None,
 ) -> int:
     """Measure, then print (dry run) or post; the exit status.
 
@@ -2808,6 +3129,17 @@ async def run(
     fast = await asyncio.to_thread(
         collect_fast, settings, runner=runner, roots=roots, state=state, stamp=now
     )
+    if not dry_run:
+        # Before any post: the runner counters and "already dumped" must survive a server outage.
+        try:
+            save_state(settings.state_file, {**state, "spin": fast.spin_state})
+        except OSError as exc:
+            print(f"box-health: the state file could not be saved ({exc.strerror})", file=out)
+    # Before any post, so the first one carries the count and a server outage cannot stop it.
+    with _guard(fast.failed, "browsers"):
+        fast.orphan_browsers_stopped = await asyncio.to_thread(
+            reap_orphan_browsers, settings, (roots or Roots()).proc, pidfds=pidfds
+        )
     cached = cached_slow(state)
     due = slow_due(settings, cached, fast.stamp, force=force_slow or dry_run)
     cache: dict[str, Any] = {"volumes": state.get("volumes")} if state.get("volumes") else {}

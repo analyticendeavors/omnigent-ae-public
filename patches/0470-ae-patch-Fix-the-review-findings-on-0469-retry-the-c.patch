@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:07:54 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0469: retry the
+ cancelled bind snapshot through the cache, and seed a fallback only into an
+ unchanged entry.
+
+The first cancel now retries fetchQuery, which joins the refetch an
+invalidation starts, so no duplicate GET goes out. Only a second cancel falls
+back to a direct fetch, and its result is written to the cache only when the
+same entry still exists, its dataUpdateCount has not moved and the bind is not
+disposed. A cancel after dispose propagates instead of retrying. The store
+test waits for the bind's fetchQuery instead of a timer and asserts the retry
+joined the refetch; new unit tests cover removal, newer data and dispose while
+the fallback is pending.
+---
+ web/src/lib/aeBindSnapshot.test.ts   | 120 +++++++++++++++++++++++++++
+ web/src/lib/aeBindSnapshot.ts        |  40 +++++++--
+ web/src/store/aeBindSnapshot.test.ts |  15 ++--
+ web/src/store/chatStore.ts           |   2 +-
+ 4 files changed, 163 insertions(+), 14 deletions(-)
+ create mode 100644 web/src/lib/aeBindSnapshot.test.ts
+
+diff --git a/web/src/lib/aeBindSnapshot.test.ts b/web/src/lib/aeBindSnapshot.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..da87038f6f4674157231d6b02b4ab249df04c828
+--- /dev/null
++++ b/web/src/lib/aeBindSnapshot.test.ts
+@@ -0,0 +1,120 @@
++import { isCancelledError, QueryClient } from "@tanstack/react-query";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { aeFetchBindSnapshot } from "./aeBindSnapshot";
++import { getSessionSlim } from "./sessionsApi";
++import type { Session } from "./types";
++
++vi.mock("./sessionsApi", () => ({ getSessionSlim: vi.fn() }));
++
++const ID = "conv_fallback";
++const KEY = ["session", ID];
++
++interface Pending {
++  resolve: (session: Session) => void;
++}
++
++let client: QueryClient;
++let pending: Pending[];
++
++function session(title: string): Session {
++  return { id: ID, title } as unknown as Session;
++}
++
++beforeEach(() => {
++  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  pending = [];
++  vi.mocked(getSessionSlim).mockReset();
++  vi.mocked(getSessionSlim).mockImplementation(
++    () =>
++      new Promise<Session>((resolve) => {
++        pending.push({ resolve });
++      }),
++  );
++});
++
++async function waitForCalls(count: number): Promise<void> {
++  await vi.waitFor(() => expect(pending).toHaveLength(count));
++}
++
++/** Cancel both fetchQuery attempts so the helper reaches its direct fetch. */
++async function reachFallback(
++  isLive: () => boolean = () => true,
++): Promise<{ result: Promise<Session> }> {
++  const result = aeFetchBindSnapshot(client, ID, isLive);
++  await waitForCalls(1);
++  await client.cancelQueries({ queryKey: KEY });
++  await waitForCalls(2);
++  await client.cancelQueries({ queryKey: KEY });
++  await waitForCalls(3);
++  // Wrapped: an async function returning a promise would wait for it.
++  return { result };
++}
++
++describe("aeFetchBindSnapshot", () => {
++  it("returns the snapshot of an uncancelled fetch", async () => {
++    const result = aeFetchBindSnapshot(client, ID, () => true);
++    await waitForCalls(1);
++    pending[0]!.resolve(session("one"));
++    await expect(result).resolves.toMatchObject({ title: "one" });
++    expect(vi.mocked(getSessionSlim)).toHaveBeenCalledTimes(1);
++  });
++
++  it("retries once through the cache before falling back", async () => {
++    const result = aeFetchBindSnapshot(client, ID, () => true);
++    await waitForCalls(1);
++    await client.cancelQueries({ queryKey: KEY });
++    await waitForCalls(2);
++    pending[1]!.resolve(session("retried"));
++    await expect(result).resolves.toMatchObject({ title: "retried" });
++    expect(client.getQueryData(KEY)).toMatchObject({ title: "retried" });
++  });
++
++  it("seeds the unchanged entry after a fallback", async () => {
++    const { result } = await reachFallback();
++    pending[2]!.resolve(session("direct"));
++    await expect(result).resolves.toMatchObject({ title: "direct" });
++    expect(client.getQueryData(KEY)).toMatchObject({ title: "direct" });
++  });
++
++  it("does not recreate an entry removed while the fallback is pending", async () => {
++    const { result } = await reachFallback();
++    client.removeQueries({ queryKey: KEY, exact: true });
++    pending[2]!.resolve(session("direct"));
++    await expect(result).resolves.toMatchObject({ title: "direct" });
++    expect(client.getQueryCache().find({ queryKey: KEY, exact: true })).toBeUndefined();
++  });
++
++  it("does not overwrite data written while the fallback is pending", async () => {
++    const { result } = await reachFallback();
++    client.setQueryData(KEY, session("newer"));
++    pending[2]!.resolve(session("older"));
++    await expect(result).resolves.toMatchObject({ title: "older" });
++    expect(client.getQueryData(KEY)).toMatchObject({ title: "newer" });
++  });
++
++  it("does not seed after the bind is disposed", async () => {
++    let live = true;
++    const { result } = await reachFallback(() => live);
++    live = false;
++    pending[2]!.resolve(session("direct"));
++    await expect(result).resolves.toMatchObject({ title: "direct" });
++    expect(client.getQueryData(KEY)).toBeUndefined();
++  });
++
++  it("rethrows a cancel once the bind is disposed", async () => {
++    let live = true;
++    const result = aeFetchBindSnapshot(client, ID, () => live);
++    await waitForCalls(1);
++    live = false;
++    await client.cancelQueries({ queryKey: KEY });
++    const error: unknown = await result.catch((err: unknown) => err);
++    expect(isCancelledError(error)).toBe(true);
++    expect(pending).toHaveLength(1);
++  });
++
++  it("rethrows a server error without retrying", async () => {
++    vi.mocked(getSessionSlim).mockRejectedValueOnce(new Error("404 not found"));
++    await expect(aeFetchBindSnapshot(client, ID, () => true)).rejects.toThrow("404 not found");
++    expect(vi.mocked(getSessionSlim)).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/web/src/lib/aeBindSnapshot.ts b/web/src/lib/aeBindSnapshot.ts
+index e240f2fcf71c758fb7a347886c409c86caa6769f..8a9fbafdfd2479eab06e946724cba4f53a6e02f9 100644
+--- a/web/src/lib/aeBindSnapshot.ts
++++ b/web/src/lib/aeBindSnapshot.ts
+@@ -8,18 +8,42 @@ import type { Session } from "./types";
+  * The bind shares the `["session", id]` key with `useSession` and others. A
+  * `removeQueries`, `resetQueries` or cancelling `invalidateQueries` on that key
+  * while the fetch is in flight rejects it with TanStack's CancelledError, which
+- * says nothing about the session. Refetch directly so only a real server error
+- * (a 404, a 500) reaches the caller and its "Couldn't load" screen.
++ * says nothing about the session. The first cancel retries `fetchQuery`, which
++ * joins the refetch an invalidation starts; a second falls back to a direct
++ * fetch. Only a real server error (a 404, a 500) reaches the caller.
++ *
++ * `isLive` is false once the bind is disposed: a cancel then propagates, and a
++ * fallback result never touches the cache.
+  */
+-export async function aeFetchBindSnapshot(queryClient: QueryClient, id: string): Promise<Session> {
++export async function aeFetchBindSnapshot(
++  queryClient: QueryClient,
++  id: string,
++  isLive: () => boolean,
++): Promise<Session> {
+   const queryKey = ["session", id];
+   const queryFn = (): Promise<Session> => getSessionSlim(id, { refreshState: true });
+-  try {
+-    return await queryClient.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
+-  } catch (err) {
+-    if (!isCancelledError(err)) throw err;
++  for (let attempt = 0; attempt < 2; attempt++) {
++    try {
++      // The retry runs only after a cancel, so the attempts are serial by design.
++      // oxlint-disable-next-line no-await-in-loop
++      return await queryClient.fetchQuery({ queryKey, queryFn, staleTime: 0, retry: false });
++    } catch (err) {
++      if (!isCancelledError(err) || !isLive()) throw err;
++    }
+   }
++  const query = queryClient.getQueryCache().find<Session>({ queryKey, exact: true });
++  const updatesBefore = query?.state.dataUpdateCount;
+   const session = await queryFn();
+-  queryClient.setQueryData(queryKey, session);
++  // Seed only the entry that was there when the fallback began, and only if
++  // nothing removed it or wrote newer data meanwhile.
++  const current = queryClient.getQueryCache().find<Session>({ queryKey, exact: true });
++  if (
++    isLive() &&
++    query !== undefined &&
++    current === query &&
++    current.state.dataUpdateCount === updatesBefore
++  ) {
++    queryClient.setQueryData(queryKey, session);
++  }
+   return session;
+ }
+diff --git a/web/src/store/aeBindSnapshot.test.ts b/web/src/store/aeBindSnapshot.test.ts
+index 666e15c319b1e9624938889d456f4739b47eec9f..1ecba80fa2b59536ed4ade1ba7e2f640ca98ade5 100644
+--- a/web/src/store/aeBindSnapshot.test.ts
++++ b/web/src/store/aeBindSnapshot.test.ts
+@@ -133,13 +133,15 @@ describe("bind snapshot cancelled by a cache operation", () => {
+     const release = holdFirstSnapshot();
+     const unsubscribe = observer.subscribe(() => {});
+     await waitForSnapshotGet(1);
++    const fetchQuery = vi.spyOn(client, "fetchQuery");
++    const sessionFetches = (): number =>
++      fetchQuery.mock.calls.filter(([o]) => o.queryKey[0] === "session" && o.queryKey[1] === ID)
++        .length;
+ 
+     const opening = useChatStore.getState().switchTo(ID);
+-    await vi.waitFor(() => expect(conversationRegistry.peek(ID)).toBeDefined());
+-    // Let the bind reach its snapshot fetchQuery before invalidating.
+-    await new Promise((resolve) => {
+-      setTimeout(resolve, 0);
+-    });
++    // The bind's fetchQuery has joined the observer's held GET.
++    await vi.waitFor(() => expect(sessionFetches()).toBe(1));
++    expect(snapshotGets).toBe(1);
+     void client.invalidateQueries({ queryKey: ["session", ID] });
+     release();
+     await opening;
+@@ -148,6 +150,9 @@ describe("bind snapshot cancelled by a cache operation", () => {
+       expect(conversationRegistry.peek(ID)!.getState().loadingConversation).toBe(false),
+     );
+     expect(conversationRegistry.peek(ID)!.getState().conversationLoadError).toBeNull();
++    // The retry joined the invalidation's refetch: a second fetchQuery, no third GET.
++    expect(sessionFetches()).toBe(2);
++    expect(snapshotGets).toBe(2);
+     unsubscribe();
+   });
+ 
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 91a1c7e6d7bbbbf2f13aa2c46b45eec74667547f..4c3900252624754aa512e41ccd97b730859cc1d8 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -4373,7 +4373,7 @@ async function bindStream(
+     // stays still — rather than a small page followed by background growth
+     // the reader sees as the transcript shifting seconds after it settled.
+     const [session, page] = await Promise.all([
+-      aeFetchBindSnapshot(queryClient, id),
++      aeFetchBindSnapshot(queryClient, id, () => !isConversationDisposed(id)),
+       fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS }),
+     ]);
+     if (isConversationDisposed(id)) return;

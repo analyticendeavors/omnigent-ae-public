@@ -944,13 +944,12 @@ def test_agent_slots_carry_a_stable_name_the_readers_resolve_by() -> None:
 
 
 @pytest.mark.parametrize("role", ["planner", "builder", "helper"])
-def test_workers_take_a_codex_slot_but_no_other_agent(role: str) -> None:
+def test_workers_take_a_slot_on_any_agent(role: str) -> None:
     preset = _preset("a")
     preset["roles"][role] = _CODEX | {"model": "gpt-5.6-sol", "effort": "high"}
     RolesPut.model_validate(_body(presets=[preset]))
     preset["roles"][role] = _CODEX | {"agent": "ag_gemini", "agent_name": None, "name": "Gemini"}
-    with pytest.raises(ValidationError, match="Claude or Codex"):
-        RolesPut.model_validate(_body(presets=[preset]))
+    RolesPut.model_validate(_body(presets=[preset]))
     preset["roles"]["lead"] = _CODEX
     preset["roles"][role] = {"mode": "auto"}
     with pytest.raises(ValidationError):
@@ -1221,3 +1220,15 @@ def test_master_brief_at_21_45_saves_and_22_00_is_refused() -> None:
 def test_master_brief_at_refuses_bad_values(bad: object) -> None:
     with pytest.raises(ValueError, match=r"master_brief_at|string"):
         RolesPut.model_validate(_body(master_brief_at=bad))
+
+
+@pytest.mark.parametrize("value", [1, None])
+def test_cards_per_call_accepts_one_or_nothing(value: int | None) -> None:
+    body = RolesPut.model_validate({**_body(), "master_cards_per_call": value})
+    assert body.master_cards_per_call == value
+
+
+@pytest.mark.parametrize("value", [0, 2, 20, "1", True, -1])
+def test_cards_per_call_refuses_anything_else(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        RolesPut.model_validate({**_body(), "master_cards_per_call": value})

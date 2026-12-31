@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:33:14 -0800
+Subject: [PATCH] [ae-patch] Keep a step the owner marked done or dropped out
+ of the open rows until the server reads it
+
+---
+ web/src/components/AeActionDock.test.tsx      | 19 +++++++++++
+ web/src/components/AeActionDock.tsx           |  2 +-
+ .../components/aeProgress/AeProgressSheet.tsx |  5 ++-
+ web/src/lib/aeServerQueue.ts                  | 32 ++++++++++++++++---
+ web/src/lib/aeWaitingInbox.ts                 |  6 ++--
+ 5 files changed, 55 insertions(+), 9 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 96082ff8391a25d9c22c7a857f37df514f3b9fc0..b7e6a032260828ec0a9e8aa510b47daa68a0a9dd 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -2315,6 +2315,25 @@ describe("the dock with this chat's open questions", () => {
+       expect(after.getAllByTestId("ae-progress-move").length).toBeGreaterThan(0);
+     });
+ 
++    // Review round 1, C1: a step marked done came back from the record as open, Done and all.
++    it("C1: drops a step marked done from the list at once, and closes after the last", async () => {
++      renderWithQuestions(AE_PROGRESS_PLAN_SAMPLE, [], [], { s1: 2 });
++      const routes = vi.mocked(authenticatedFetch).getMockImplementation()!;
++      vi.mocked(authenticatedFetch).mockImplementation((input, init) =>
++        String(input).endsWith("/v1/ae/steps/dismiss") && init?.method === "POST"
++          ? json({ ok: true, queue_id: "q2" })
++          : routes(input, init),
++      );
++      pressQuietly(await screen.findByTestId("ae-progress-track"));
++      const moves = () =>
++        within(screen.getByTestId("ae-progress-your-move")).queryAllByTestId("ae-progress-move");
++      expect(moves()).toHaveLength(2);
++      fireEvent.click(within(moves()[0]!).getByTestId("ae-row-done"));
++      await vi.waitFor(() => expect(moves()).toHaveLength(1));
++      fireEvent.click(within(moves()[0]!).getByTestId("ae-row-done"));
++      await vi.waitFor(() => expect(screen.queryByTestId("ae-dock-tray")).toBeNull());
++    });
++
+     it("leaves a timeline opened with no cards open when the list is read again", async () => {
+       const view = renderWithQuestions(AE_PROGRESS_SAMPLE, [], [], {});
+       pressQuietly(await screen.findByTestId("ae-progress-track"));
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 8f737ef80816df06863c993ff5d1227a879cf7ca..b9d9f272f2ce1a9faff5b929210287d28c44191c 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -925,7 +925,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // A card held after the list dropped it (answered elsewhere under a typed reply) keeps the
+   // pane, and the tray, open on it until Dismiss.
+   const hold = useAeCardHold(sessionId);
+-  const inbox = aeInboxItems(waiting, progress, sessionId, family);
++  const inbox = aeInboxItems(waiting, progress, sessionId, family, waitingList?.queued);
+   const hasCards = progress !== null || questions.length > 0 || hold !== null;
+   // This chat's own and its family's rows make a pane too, and count (aeOwnRowsOnYou: with a plan
+   // the server's count above already holds this chat's own plan steps).
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index d6c13b3496aa43aa611c8fb21ea298da538dba44..3856bb219d5cd44bd31f98a741c9fa6cf55f84e1 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -47,6 +47,7 @@ import {
+   type AeWaitingItem,
+   aeWaitingIsOwn,
+   useAeCardHold,
++  useAeWaitingList,
+   useAeWaitingShown,
+ } from "@/lib/aeWaitingCards";
+ import { useAeFamilyChildIds } from "@/lib/aeFamilyWaiting";
+@@ -692,10 +693,12 @@ export function AeProgressSheet({
+   // A card the list dropped while held (a typed reply) keeps the section open.
+   const hold = useAeCardHold(sessionId);
+   const waiting = useAeWaitingShown();
++  // The owner's acts the list holds: a step acted on is not rebuilt as open.
++  const acted = useAeWaitingList().data?.queued;
+   const masterId = useAeMasterChatIdIfCached();
+   const isMaster = Boolean(sessionId) && sessionId === masterId;
+   const family = useAeFamilyChildIds(isMaster ? null : sessionId, waiting);
+-  const all = aeInboxItems(waiting, view, sessionId, family);
++  const all = aeInboxItems(waiting, view, sessionId, family, acted);
+   const inbox = isMaster ? all : all.filter((item) => aeWaitingIsOwn(item, sessionId, family));
+   // A pop-up that pauses the chat opens the list too, cards or not, for its band.
+   const list =
+diff --git a/web/src/lib/aeServerQueue.ts b/web/src/lib/aeServerQueue.ts
+index 1b7341dcdc8e8b37ae3d8b7bf71b1c5bb13ac6fa..acf82e276c1b222082affadb52ebd3b9b3c12b80 100644
+--- a/web/src/lib/aeServerQueue.ts
++++ b/web/src/lib/aeServerQueue.ts
+@@ -51,9 +51,22 @@ export function aeMoveToQueued(
+   line: string,
+   act: string,
+   queueId?: string,
++  // A step the list has not read yet, rebuilt from the chat's record: queued, counted nowhere.
++  unlisted?: AeWaitingItem,
+ ): AeWaitingList {
+   const item = list.items.find((one) => one.id === itemId);
+   const known = (list.queued ?? []).find((one) => one.id === itemId);
++  if (!item && !known && unlisted) {
++    const queued: AeWaitingItem = {
++      ...unlisted,
++      state: "queued",
++      queue_id: queueId,
++      queued_line: line,
++      queued_act: act,
++      queued_at: Date.now() / 1000,
++    };
++    return { ...list, queued: [...(list.queued ?? []), queued] };
++  }
+   if (!item) {
+     if (!known || !queueId || known.queue_id) return list;
+     const queued = list.queued.map((one) =>
+@@ -135,9 +148,15 @@ async function post(path: string, body: unknown): Promise<Record<string, unknown
+ }
+ 
+ /** The list with a refused act's item open again, where it was before the act moved it. */
+-export function aeTakeBackQueued(list: AeWaitingList, item: AeWaitingItem): AeWaitingList {
++export function aeTakeBackQueued(
++  list: AeWaitingList,
++  item: AeWaitingItem,
++  listed = true,
++): AeWaitingList {
+   const known = (list.queued ?? []).find((one) => one.id === item.id);
+   if (!known || known.queue_id || list.items.some((one) => one.id === item.id)) return list;
++  // A step rebuilt from the record was never on the list: it only leaves the queued part.
++  if (!listed) return { ...list, queued: list.queued.filter((one) => one.id !== item.id) };
+   const sid = item.session_id ?? "";
+   const bySession = { ...list.counts_by_session };
+   if (sid) bySession[sid] = (bySession[sid] ?? 0) + 1;
+@@ -173,9 +192,12 @@ export async function aeQueueAct(
+   const qc = client;
+   const word = act.kind === "step" ? act.as : act.kind;
+   inFlight.add(item.id);
+-  qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+-    list ? aeMoveToQueued(list, item.id, line, word) : list,
+-  );
++  let listed = true;
++  qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) => {
++    if (!list) return list;
++    listed = list.items.some((one) => one.id === item.id);
++    return aeMoveToQueued(list, item.id, line, word, undefined, item);
++  });
+   const { path, body } = aeActRoute(item, act);
+   try {
+     const data = await post(path, body);
+@@ -188,7 +210,7 @@ export async function aeQueueAct(
+     // Refused: the item is open again here at once, not only after the next read.
+     inFlight.delete(item.id);
+     qc?.setQueryData<AeWaitingList>(AE_WAITING_QUERY_KEY, (list) =>
+-      list ? aeTakeBackQueued(list, item) : list,
++      list ? aeTakeBackQueued(list, item, listed) : list,
+     );
+     throw failure;
+   } finally {
+diff --git a/web/src/lib/aeWaitingInbox.ts b/web/src/lib/aeWaitingInbox.ts
+index 2a4d041bf32cfb39f43af1b73ff1043a53cc77f6..e1ba02f6397054a9e39242655ea8e9a0f847aab3 100644
+--- a/web/src/lib/aeWaitingInbox.ts
++++ b/web/src/lib/aeWaitingInbox.ts
+@@ -55,13 +55,15 @@ export function aeStepAsItem(
+ /**
+  * What the inbox lists: every waiting item but this chat's and its family's question cards
+  * (drawn in full above), this chat's merges (the dock has its own line for them) and its steps
+- * that wait on a merge, plus this chat's steps on the user that the list has not read yet.
++ * that wait on a merge, plus this chat's steps on the user that the list has not read yet and
++ * the owner has not acted on (`queued`, the list's queued part).
+  */
+ export function aeInboxItems(
+   items: readonly AeWaitingItem[] | undefined,
+   view: AeProgressView | null | undefined,
+   sessionId: string | null | undefined,
+   family?: ReadonlySet<string>,
++  queued?: readonly AeWaitingItem[],
+ ): AeWaitingItem[] {
+   const all = items ?? [];
+   const questions = aeChatQuestions(all, sessionId, family);
+@@ -76,7 +78,7 @@ export function aeInboxItems(
+       !(sessionId && item.session_id === sessionId && item.kind === "prompt"),
+   );
+   if (!sessionId || !view) return listed;
+-  const ids = new Set(listed.map((item) => item.id));
++  const ids = new Set([...listed, ...(queued ?? [])].map((item) => item.id));
+   const steps = aeMovesWithoutCard(view, questions, sessionId, family)
+     .map((step) => aeStepAsItem(view, sessionId, step))
+     .filter((item) => !ids.has(item.id));

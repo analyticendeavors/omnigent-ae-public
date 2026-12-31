@@ -1,6 +1,6 @@
 """First seen, per-item events and the Done log for the Admin Center (2026-11-16, D2 phase 2).
 
-Three things live in one JSON file on the data volume (``AE_ATTENTION_LOG_FILE``, default
+Four things live in one JSON file on the data volume (``AE_ATTENTION_LOG_FILE``, default
 ``/data/ae-attention-log.json``), written with the same atomic replace as the dismissal file:
 
 * ``items``: per item key, ``first_seen`` (the first time any read listed it), ``last_seen`` and a
@@ -13,10 +13,15 @@ Three things live in one JSON file on the data volume (``AE_ATTENTION_LOG_FILE``
   runs it from the five-minute cleanup.
 * ``tracked``: the items the previous clean pass listed, with how many clean passes in a row
   have missed them. It is what makes the one-pass grace survive a restart.
+* ``chats`` (2026-12-23): which session a ``chat-started`` event started, per item key and then by
+  a short random ``ref`` stored on that event (:func:`_chat_mark`), so dropping another event
+  moves nothing. The session id stands beside the events and never in them, because a server from
+  before that day answers stored events as they are: after a rollback an id inside one would reach
+  people who may not open that chat. That server ignores the map.
 
 Every write takes one asyncio lock and re-reads the file inside it. An unreadable file (bad
-JSON, wrong shape) is **unknown**, never empty: reads report ``ok=False``, writes raise
-:class:`LogUnreadable` and the file is left as it is until it reads again.
+JSON, wrong shape, not UTF-8, emptied) is **unknown**, never empty: reads report ``ok=False``,
+writes raise :class:`LogUnreadable` and the file is left as it is until it reads again.
 
 Kept 30 days and at most 2,000 events (oldest dropped first); the Done list is held to the same
 two limits.
@@ -34,6 +39,7 @@ import asyncio
 import contextlib
 import json
 import os
+import secrets
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -84,9 +90,11 @@ def parse(text: Any) -> datetime | None:
     if not isinstance(text, str):
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
-    except ValueError:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
+    # A year at the edge of the calendar cannot be moved to another zone.
+    return moment if 1970 <= moment.year < 9000 else None
 
 
 def key_for(item_id: str, login: str) -> str:
@@ -102,6 +110,19 @@ class Snapshot:
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
     done: list[dict[str, Any]] = field(default_factory=list)
     tracked: dict[str, dict[str, Any]] = field(default_factory=dict)
+    chats: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def with_chats(self, key: str) -> list[dict[str, Any]]:
+        """The item's stored events, a ``chat-started`` one with its session as ``chat`` where the
+        log knows it. Whoever hands one out first checks that the reader may open that chat
+        (``router._own_chats_only``)."""
+        known = self.chats.get(key) or {}
+        out = []
+        for event in (self.items.get(key) or {}).get("events") or []:
+            mark = _chat_mark(event)
+            shown = {name: value for name, value in event.items() if name != "ref"}
+            out.append({**shown, "chat": known[mark]} if mark in known else shown)
+        return out
 
     def first_seen(self, key: str) -> str | None:
         row = self.items.get(key)
@@ -120,21 +141,92 @@ class Snapshot:
             return []
         first = row.get("first_seen")
         lead = [_event(parse(first), "first-seen", None)] if parse(first) else []
-        return lead + list(row.get("events") or [])
+        return lead + self.with_chats(key)
+
+
+def _texts(row: dict[str, Any], *fields: str) -> bool:
+    return all(isinstance(row.get(name), str | None) for name in fields)
+
+
+def _valid_item(row: Any) -> bool:
+    events = row.get("events") if isinstance(row, dict) else ()
+    return (
+        isinstance(events, list | None)
+        and _texts(row, "first_seen", "last_seen")
+        and isinstance(row.get("assigned"), dict | None)
+        and all(isinstance(e, dict) and _texts(e, "at", "what", "by", "to") for e in events or [])
+    )
 
 
 def _valid(body: Any) -> bool:
+    """Whether every part has the shape the readers count on. One wrong value makes the whole file
+    unknown: a week read around the damage would look like a quiet one (2026-12-23)."""
     if not isinstance(body, dict):
         return False
     items, done, tracked = body.get("items"), body.get("done"), body.get("tracked")
     return (
         isinstance(items, dict)
-        and all(isinstance(r, dict) for r in items.values())
+        and all(_valid_item(r) for r in items.values())
         and isinstance(done, list)
-        and all(isinstance(r, dict) for r in done)
+        and all(
+            isinstance(r, dict) and _texts(r, "id", "source", "kind", "title", "done_at")
+            for r in done
+        )
         and isinstance(tracked, dict)
-        and all(isinstance(r, dict) for r in tracked.values())
+        and all(
+            isinstance(r, dict)
+            and _texts(r, "source", "kind", "title", "scope")
+            and isinstance(r.get("misses"), int | None)
+            for r in tracked.values()
+        )
     )
+
+
+def _chat_mark(event: Mapping[str, Any]) -> str:
+    """What names a ``chat-started`` event in its item's ``chats``: the random ``ref`` stored on
+    it, which says nothing of the chat and does not change when other events are dropped. Empty
+    for any other event."""
+    ref = event.get("ref") if event.get("what") == "chat-started" else None
+    return ref if isinstance(ref, str) else ""
+
+
+def _chats_of(body: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The file's ``chats`` without what has no event any more or is damaged: a lost entry
+    costs one button, so it never makes the log unreadable. An older server's file has none."""
+    stored = body.get("chats")
+    out: dict[str, dict[str, str]] = {}
+    for key, known in stored.items() if isinstance(stored, dict) else ():
+        row = body["items"].get(key)
+        if row is None or not isinstance(known, dict):
+            continue
+        marks = {_chat_mark(event) for event in row.get("events") or []} - {""}
+        kept = {m: sid for m, sid in known.items() if m in marks and isinstance(sid, str)}
+        if kept:
+            out[key] = kept
+    return out
+
+
+def _current_id(item_id: str) -> str:
+    """An id as it is spelled now: two kinds of Social row were renamed on 2026-12-15."""
+    if item_id == "social-comments":
+        return "social:yt-comments"
+    if item_id.startswith("social-dbx:"):
+        return "social:dbx:" + item_id.removeprefix("social-dbx:")
+    return item_id
+
+
+def _rename_ids(body: dict[str, Any]) -> None:
+    """Move rows stored under a renamed id to the new one, so the item keeps its age and events
+    and :meth:`LogStore.track` does not log the old id as Done while the item is still open. A
+    row already under the new id wins. Safe to drop once ``KEEP_DAYS`` have passed."""
+    for part in ("items", "tracked"):
+        rows = body[part]
+        for old in [key for key in rows if _current_id(key) != key]:
+            rows.setdefault(_current_id(old), rows[old])
+            del rows[old]
+    for row in body["done"]:
+        if isinstance(row.get("id"), str):
+            row["id"] = _current_id(row["id"])
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -218,6 +310,10 @@ def prune(body: dict[str, Any], now: datetime) -> None:
         (d for d in body["done"] if (parse(d.get("done_at")) or now) >= cutoff),
         key=lambda d: str(d.get("done_at") or ""),
     )[-MAX_DONE:]
+    if chats := _chats_of(body):
+        body["chats"] = chats
+    else:
+        body.pop("chats", None)
 
 
 class LogStore:
@@ -240,19 +336,17 @@ class LogStore:
             return True, json.loads(json.dumps(self._memory))
         blank: dict[str, Any] = {"items": {}, "done": [], "tracked": {}}
         try:
-            text = self._path.read_text(encoding="utf-8")
+            # An emptied file was a log once (a write is one atomic replace, never empty): "" does
+            # not parse, so it is unknown, not a first start.
+            body = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return True, blank
-        except OSError:
-            return False, blank
-        if not text.strip():
-            return True, blank
-        try:
-            body = json.loads(text)
-        except ValueError:
+        except (OSError, ValueError, RecursionError):  # ValueError: not UTF-8 or not JSON
             return False, blank
         if not _valid(body):
             return False, blank
+        _rename_ids(body)
+        body["chats"] = _chats_of(body)
         return True, body
 
     def _write(self, body: dict[str, Any]) -> None:
@@ -267,7 +361,7 @@ class LogStore:
     async def snapshot(self) -> Snapshot:
         """The file as it is now (no lock: a write is one atomic replace)."""
         ok, body = await asyncio.to_thread(self._read)
-        return Snapshot(ok, body["items"], body["done"], body["tracked"])
+        return Snapshot(ok, body["items"], body["done"], body["tracked"], body.get("chats") or {})
 
     async def _edit(self, change: Callable[[dict[str, Any]], Any], now: datetime) -> Any:
         async with self._guard():
@@ -312,9 +406,15 @@ class LogStore:
         return await self._edit(change, now)
 
     async def add_events(
-        self, entries: Iterable[tuple[str, str, str | None]], now: datetime
+        self,
+        entries: Iterable[tuple[str, str, str | None]],
+        now: datetime,
+        chat: str | None = None,
     ) -> None:
-        """Append ``(key, what, by)`` events; a key never seen before gets its first-seen too."""
+        """Append ``(key, what, by)`` events; a key never seen before gets its first-seen too.
+
+        *chat* is the session the ``chat-started`` events among them started; it is kept in
+        ``chats``, beside the events. Events from before 2026-12-23 have none."""
         rows = [e for e in entries if e[1] in WHAT]
         if not rows:
             return
@@ -323,7 +423,11 @@ class LogStore:
             for key, what, by in rows:
                 row = _row(body["items"], key, now)
                 row["last_seen"] = iso(now)
-                row["events"].append(_event(now, what, by))
+                event = _event(now, what, by)
+                row["events"].append(event)
+                if chat and what == "chat-started":
+                    event["ref"] = secrets.token_hex(4)
+                    body.setdefault("chats", {}).setdefault(key, {})[event["ref"]] = chat
 
         await self._edit(change, now)
 

@@ -105,13 +105,21 @@ VAULT_NAMES: dict[str, str] = {
     "AE_DECISION_API_KEY": "foundry-decision-api-key",
     "AE_DECISION_ENDPOINT": "foundry-decision-endpoint",
     "AE_SPEECH_KEY": "azure-speech-key",
+    "AE_GUEST_GIST_TOKEN": "guest-pipeline-gist-token",
+    "AE_GUEST_GIST_ID": "guest-pipeline-gist-id",
+    "AE_COMMUNITY_POST_TOKEN": "omnigent-ae-community-post-token",
+    "AE_ACCESS_BROKER_KEY": "ae-access-broker-box-key",
 }
 
 KNOWN_NAMES = frozenset(VAULT_NAMES.values())
 
 # The host's own keys, which live in /secure/env/omnigent-host.env, not the
 # server's file. The relay reports each one's presence by name only.
-HOST_VAULT_NAMES: dict[str, str] = {"CLAUDE_CODE_OAUTH_TOKEN": "claude-code-oauth-token"}
+HOST_VAULT_NAMES: dict[str, str] = {
+    "CLAUDE_CODE_OAUTH_TOKEN": "claude-code-oauth-token",
+    "AE_AZURE_OPENAI_BACKUP_KEY": "azure-openai-backup-key",
+    "AE_AZURE_OPENAI_BACKUP_SC_KEY": "azure-openai-backup-sc-key",
+}
 
 BOX_NAMES = frozenset(VAULT_NAMES.values()) | frozenset(HOST_VAULT_NAMES.values())
 """Every vault name the box pulls, server and host."""
@@ -163,13 +171,13 @@ ROTATE: dict[str, tuple[str, str]] = {
     ),
     "databricks-mvp-client-id": (
         "https://accounts.cloud.databricks.com/user-management/serviceprincipals",
-        "Databricks account Analytic Endeavors (MVP){account}, "
-        "service principal ae-admin-center. The client ID does not change; rotate the secret.",
+        "Databricks account console{account}: open the service principal this server "
+        "signs in as. The client ID does not change; rotate the secret.",
     ),
     "databricks-mvp-client-secret": (
         "https://accounts.cloud.databricks.com/user-management/serviceprincipals",
-        "Databricks account Analytic Endeavors (MVP){account}, "
-        "service principal ae-admin-center, Secrets tab. "
+        "Databricks account console{account}: open the service principal this server "
+        "signs in as, Secrets tab. "
         "Check the account name before you generate one.",
     ),
 }

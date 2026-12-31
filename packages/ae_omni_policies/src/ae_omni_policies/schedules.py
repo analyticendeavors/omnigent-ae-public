@@ -29,7 +29,9 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
 from typing import Any
@@ -104,16 +106,76 @@ SCHEDULES: tuple[Schedule, ...] = (SHUTDOWN,)
 # morning brief (2026-11-28). Only a task with exactly one of these names is ever deleted.
 RETIRED: tuple[str, ...] = ("AE steward",)
 
-# The orchestrator's check-in (2026-09-25): one row, by name, that the
+# The orchestrator's check-in (2026-09-25): rows, all with this name, that the
 # orchestrator agent writes itself through the ``schedule_checkin`` tool, not
-# the seeder: how often depends on the work in flight. Upstream's floor is one
-# hour and a rule must fire at least twice, so a check-in is hourly or slower
-# and a one-off "in 20 minutes" is not possible; every fire starts a fresh
-# orchestrator session, which hands the check-in to the orchestrator session
-# The owner is talking to when there is one, so its context carries over.
+# the seeder: how often depends on the work in flight. Since 2026-12-02 each chat
+# owns its own row (the session its prompt names); the name stays shared because the
+# web rail and the waker key on it. Upstream's floor is one hour and a rule must
+# fire at least twice, so a check-in is hourly or slower; the server relays each
+# fire into the chat its row names and never starts a fresh session for it.
 CHECKIN_NAME = "AE orchestrator check-in"
 CHECKIN_AGENT = "orchestrator"
 MAX_CHECKIN_HOURS = 24
+#: The longest chat label a check-in name carries after the prefix.
+CHECKIN_LABEL_CHARS = 40
+_CHECKIN_PREFIX = CHECKIN_NAME + ": "
+_LEADING_NON_WORD = re.compile(r"^[\W_]+")
+
+
+def name_key(name: object) -> str:
+    """The form the server compares task names in: trimmed and case-folded.
+
+    Every caller that looks a task up by name uses this, so a row the server would refuse as a
+    duplicate is found instead of created again (2026-12-11).
+    """
+    return str(name or "").strip().casefold()
+
+
+def is_checkin_name(name: object) -> bool:
+    """Whether *name* is a check-in row's name: the bare prefix or ``prefix: label``.
+
+    Anything else, such as ``AE orchestrator check-inX``, is not a check-in.
+    """
+    return isinstance(name, str) and (name == CHECKIN_NAME or name.startswith(_CHECKIN_PREFIX))
+
+
+def checkin_label(title: str | None) -> str:
+    """A chat title as a check-in label: no leading glyph or emoji, one space between words,
+    cut to :data:`CHECKIN_LABEL_CHARS` at a word boundary."""
+    text = _LEADING_NON_WORD.sub("", " ".join((title or "").split()))
+    if len(text) <= CHECKIN_LABEL_CHARS:
+        return text
+    cut = text[:CHECKIN_LABEL_CHARS]
+    if text[CHECKIN_LABEL_CHARS] != " " and " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip()
+
+
+def checkin_name(label: str | None) -> str:
+    """``AE orchestrator check-in: <label>`` for the owning chat's title; the bare prefix
+    when the label is empty."""
+    cleaned = checkin_label(label)
+    return f"{_CHECKIN_PREFIX}{cleaned}" if cleaned else CHECKIN_NAME
+
+
+def unique_checkin_name(name: str, taken: Iterable[object]) -> str:
+    """*name*, or ``name (2)``, ``name (3)``, the first one no name in *taken* has.
+
+    The bare prefix gains ``: (2)`` instead, so every numbered name still passes
+    :func:`is_checkin_name`.
+
+    The server refuses two tasks of one owner with the same name (2026-12-11), so two chats
+    with the same title get distinct rows. Compared the way the server does: trimmed and
+    case-insensitive.
+    """
+    used = {name_key(t) for t in taken if isinstance(t, str)}
+    # The bare prefix gains ": (2)", so every numbered name still passes is_checkin_name.
+    stem = f"{_CHECKIN_PREFIX}" if name == CHECKIN_NAME else f"{name} "
+    candidate, n = name, 1
+    while name_key(candidate) in used:
+        n += 1
+        candidate = f"{stem}({n})"
+    return candidate
 
 
 def checkin_rrule(every_hours: int, until: date | None = None, tz: str = TIMEZONE) -> str:
@@ -138,6 +200,14 @@ def checkin_rrule(every_hours: int, until: date | None = None, tz: str = TIMEZON
 CHECKIN_TEXT = "Check-in: run your check-in now."
 
 
+#: What the managed check-in prompt ends with; the owner is read only from a prompt that does.
+CHECKIN_TAIL = (
+    " Then stop. Only if that call fails, run the check-in yourself as your instructions describe."
+)
+#: Words a focus note may not hold (lower case): they are the managed clause's own.
+_NOTE_REFUSED = ("session_id", "hand it to")
+
+
 def handoff_clause(session_id: str) -> str:
     """The hand-off instruction for *session_id*; ``post_message`` looks for exactly this."""
     return (
@@ -146,33 +216,74 @@ def handoff_clause(session_id: str) -> str:
     )
 
 
-def checkin_prompt(session_id: str | None, note: str | None) -> str:
-    """What each check-in fire sends the fresh orchestrator session."""
+def checkin_prompt(session_id: str, note: str | None) -> str:
+    """What each check-in fire sends the fresh orchestrator session.
+
+    A check-in always names the session it belongs to (2026-12-02): one row per chat, and the
+    server relays it into that chat. A prompt that names no session is a pre-migration row.
+
+    :raises ValueError: When *session_id* is empty.
+    """
+    if not session_id or not session_id.strip():
+        raise ValueError("a check-in belongs to one chat; give the chat's session id")
+    if note and any(word in note.lower() for word in _NOTE_REFUSED):
+        raise ValueError(
+            'the focus note may not contain "session_id" or "Hand it to": the prompt names the '
+            "chat that owns the check-in, and a note that mimics that clause could point it at "
+            "another chat"
+        )
     lines = ["Scheduled orchestrator check-in."]
     if note:
         lines.append(f"Focus: {' '.join(note.split())}")
-    if session_id:
-        lines.append(
-            f"{handoff_clause(session_id)} "
-            "Then stop. Only if that call fails, run the check-in yourself as your "
-            "instructions describe."
-        )
-    else:
-        lines.append("Run the check-in your instructions describe, then stop.")
+    lines.append(f"{handoff_clause(session_id.strip())}{CHECKIN_TAIL}")
     return " ".join(lines)
+
+
+#: The managed check-in prompt's opening, and the session its hand-off clause names.
+CHECKIN_PROMPT_RE = re.compile(
+    r"^Scheduled orchestrator check-in\.(?: Focus: (?P<note>.*?))?"
+    r"(?: Hand it to the orchestrator session| Run the check-in your instructions)"
+)
+_OWNER_RE = re.compile(
+    r" with session_id (?P<session_id>\S+) and the text "
+    + re.escape(f'"{CHECKIN_TEXT}"{CHECKIN_TAIL}')
+    + "$"
+)
+
+
+def checkin_owner(row: dict[str, Any]) -> str | None:
+    """The session id a check-in row's prompt names, or ``None`` for a row that names none.
+
+    The id counts only when the prompt is exactly what :func:`checkin_prompt` builds for it, so
+    a focus note that mimics the hand-off clause (a row aimed at another chat) names no one.
+    """
+    prompt = row.get("prompt")
+    if not isinstance(prompt, str):
+        return None
+    opening = CHECKIN_PROMPT_RE.match(prompt)
+    found = _OWNER_RE.search(prompt)
+    if opening is None or found is None:
+        return None
+    owner = found["session_id"]
+    try:
+        rebuilt = checkin_prompt(owner, opening.group("note"))
+    except ValueError:
+        return None
+    return owner if rebuilt == prompt else None
 
 
 def checkin_schedule(
     every_hours: int,
     *,
+    session_id: str,
     until: date | None = None,
-    session_id: str | None = None,
     note: str | None = None,
     timezone: str = TIMEZONE,
+    name: str = CHECKIN_NAME,
 ) -> Schedule:
-    """The check-in row, in the same shape the seeder writes, in *timezone*."""
+    """The check-in row for *session_id*, in the same shape the seeder writes, in *timezone*."""
     return Schedule(
-        name=CHECKIN_NAME,
+        name=name,
         agent=CHECKIN_AGENT,
         rrule=checkin_rrule(every_hours, until, tz=timezone),
         prompt=checkin_prompt(session_id, note),
@@ -236,12 +347,27 @@ async def agents_by_name(http: httpx.AsyncClient) -> dict[str, str]:
 
 
 async def list_scheduled(http: httpx.AsyncClient) -> dict[str, dict[str, Any]]:
-    """The caller's scheduled tasks by name, through ``GET /v1/scheduled-tasks``."""
+    """The caller's scheduled tasks by :func:`name_key` of their name, through
+    ``GET /v1/scheduled-tasks``; look a task up with ``existing.get(name_key(name))``."""
+    return {
+        name_key(row["name"]): row
+        for row in await list_tasks(http)
+        if row.get("name") and name_key(row["name"])
+    }
+
+
+async def list_tasks(http: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Every scheduled task the caller owns, through ``GET /v1/scheduled-tasks``."""
     response = await http.get("/v1/scheduled-tasks")
     if response.status_code != 200:
         raise _failure("listing the scheduled tasks", response)
     rows = response.json().get("scheduled_tasks") or []
-    return {str(row["name"]): row for row in rows if isinstance(row, dict) and row.get("name")}
+    return [row for row in rows if isinstance(row, dict)]
+
+
+async def list_checkins(http: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Every check-in row (one per chat) from the scheduled tasks."""
+    return [row for row in await list_tasks(http) if is_checkin_name(row.get("name"))]
 
 
 async def projects_by_name(http: httpx.AsyncClient) -> dict[str, str]:
@@ -280,8 +406,9 @@ async def seed(
     projects = await projects_by_name(http)
     results: list[dict[str, Any]] = []
     for name in retired:
-        old = existing.get(name)
-        if old is None:
+        old = existing.get(name_key(name))
+        # Deleting stays exact: a hand-made "ae steward " is the owner's own task.
+        if old is None or old.get("name") != name:
             continue
         response = await http.delete(f"/v1/scheduled-tasks/{old['id']}")
         if response.status_code != 200:
@@ -300,7 +427,7 @@ async def seed(
         project_id = (
             projects.get(schedule.project.strip().casefold()) if schedule.project else None
         )
-        row = existing.get(schedule.name)
+        row = existing.get(name_key(schedule.name))
         if row is None:
             if project_id is not None:
                 body["project_id"] = project_id
@@ -404,6 +531,8 @@ async def amain(argv: list[str] | None = None) -> int:
 __all__ = [
     "CHECKIN_AGENT",
     "CHECKIN_NAME",
+    "CHECKIN_PROMPT_RE",
+    "CHECKIN_TAIL",
     "MANAGED_FIELDS",
     "MAX_CHECKIN_HOURS",
     "MAX_COST_USD",
@@ -416,12 +545,20 @@ __all__ = [
     "SeedError",
     "agents_by_name",
     "amain",
+    "checkin_label",
+    "checkin_name",
+    "checkin_owner",
     "checkin_prompt",
     "checkin_rrule",
     "checkin_schedule",
+    "is_checkin_name",
+    "list_checkins",
     "list_scheduled",
+    "list_tasks",
     "main",
+    "name_key",
     "projects_by_name",
     "seed",
     "server_defaults",
+    "unique_checkin_name",
 ]

@@ -101,7 +101,7 @@ async function mount(context: ExtensionContext): Promise<HTMLElement> {
 }
 
 const buttons = (node: ParentNode) => [...node.querySelectorAll<HTMLButtonElement>("button")];
-const pill = (node: ParentNode) => node.querySelector(".fabric-state")?.textContent;
+const pill = (node: ParentNode) => node.querySelector(".host-chip-state")?.textContent;
 const meta = (node: ParentNode) =>
   [...node.querySelectorAll(".fabric-meta-item")].map((item) => item.textContent);
 const notices = (node: ParentNode) =>
@@ -197,7 +197,7 @@ describe("a failed loop says why", () => {
   it("puts the restart case in its notice", async () => {
     const { context } = stubContext({ [GET]: [ok(status({ state: "failed", reason: "restart" }))] });
     const node = await mount(context);
-    expect(pill(node)).toBe("Not reconnected");
+    expect(pill(node)).toBe("not reconnected");
     expect(meta(node)).toEqual(["Signed in, but the host did not restart"]);
     expect(notices(node)[0]).toMatch(/did not restart/);
     expect(buttons(node)[0]?.textContent).toBe(ASK_LABEL);
@@ -208,8 +208,8 @@ describe("the section", () => {
   it("hides the button while the host is connected", async () => {
     const { context } = stubContext({ [GET]: [ok(connected())] });
     const node = await mount(context);
-    expect(pill(node)).toBe("Connected");
-    expect(node.querySelector(".card-fabric")).toBeNull();
+    expect(pill(node)).toBe("connected");
+    expect(node.querySelector(".host-card")).toBeNull();
     expect(buttons(node)).toEqual([]);
     expect(notices(node)).toEqual([]);
     expect(node.querySelector(".host-refreshed")?.textContent).toMatch(/^Updated /);
@@ -218,8 +218,8 @@ describe("the section", () => {
   it("shows the button and the 403 notice while the host is rejected", async () => {
     const { context } = stubContext({ [GET]: [ok(rejected())] });
     const node = await mount(context);
-    expect(pill(node)).toBe("Rejected");
-    expect(node.querySelector(".fabric-name")?.textContent).toBe("example-box");
+    expect(pill(node)).toBe("rejected");
+    expect(node.querySelector(".host-chip")?.textContent).toBe("example-box rejected");
     const [ask] = buttons(node);
     expect(ask?.textContent).toBe(ASK_LABEL);
     expect(ask?.classList.contains("btn-tint")).toBe(true);
@@ -229,7 +229,7 @@ describe("the section", () => {
   it("counts a sent link down every second", async () => {
     const { context, request } = stubContext({ [GET]: [ok(sent()), ok(sent())] });
     const node = await mount(context);
-    expect(pill(node)).toBe("Waiting for sign-in");
+    expect(pill(node)).toBe("waiting for sign-in");
     expect(meta(node)[1]).toMatch(/\(4:12 left\)$/);
     // The countdown only: no button while the loop runs.
     expect(buttons(node)).toEqual([]);
@@ -269,7 +269,7 @@ describe("the section", () => {
     expect(node.querySelector(".host-status")?.textContent).toBe(
       "The host is connected again, so it needs no link.",
     );
-    expect(pill(node)).toBe("Connected");
+    expect(pill(node)).toBe("connected");
     expect(buttons(node)).toEqual([]);
   });
 
@@ -286,30 +286,29 @@ describe("the section", () => {
     const { context } = stubContext({ [GET]: [ok(rejected()), failed(502, "upstream down")] });
     const node = await mount(context);
     await vi.advanceTimersByTimeAsync(POLL_DISCONNECTED_MS);
-    expect(pill(node)).toBe("Rejected");
+    expect(pill(node)).toBe("rejected");
     expect(notices(node).at(-1)).toMatch(/could not be read \(upstream down\)/);
   });
 
   it("shows only the failure when the first read fails", async () => {
     const { context } = stubContext({ [GET]: [failed(500, "boom")] });
     const node = await mount(context);
-    expect(node.querySelector(".card-fabric")).toBeNull();
+    expect(node.querySelector(".host-card")).toBeNull();
     expect(notices(node)[0]).toMatch(/could not be read \(boom\)/);
   });
 });
 
-describe("the header chip (2026-10-29)", () => {
+describe("the state line (2026-10-29)", () => {
   const chipOf = (node: ParentNode) => node.querySelector<HTMLElement>(".host-chip")!;
   const list = (node: ParentNode) => node.querySelector<HTMLElement>(".host-list")!;
 
-  it("shows the dot, the name and Connected when connected, and leaves the list empty", async () => {
+  it("shows the dot, the name and connected when connected, and leaves the list empty", async () => {
     const { context } = stubContext({ [GET]: [ok(connected())] });
     const node = await mount(context);
     const chip = chipOf(node);
     expect(chip.classList.contains("fabric-on")).toBe(true);
-    expect(chip.querySelector(".fabric-dot")).not.toBeNull();
-    expect(chip.querySelector(".host-chip-name")?.textContent).toBe("example-box");
-    expect(chip.querySelector(".fabric-state")?.textContent).toBe("Connected");
+    expect(chip.querySelector(".band-dot")).not.toBeNull();
+    expect(chip.textContent).toBe("example-box connected");
     expect(chip.getAttribute("title")).toBe("Box host");
     expect(list(node).childElementCount).toBe(0);
   });
@@ -319,7 +318,7 @@ describe("the header chip (2026-10-29)", () => {
     const node = await mount(context);
     const chip = chipOf(node);
     expect(chip.classList.contains("fabric-unknown")).toBe(true);
-    expect(chip.querySelector(".fabric-state")?.textContent).toBe("Not connected");
+    expect(pill(chip)).toBe("not connected");
     expect(meta(list(node))).toEqual(["The host is not connected to the server"]);
   });
 
@@ -340,7 +339,7 @@ describe("the header chip (2026-10-29)", () => {
     expect(chipOf(node)).toBe(chip);
     expect(chip.classList.contains("fabric-on")).toBe(true);
     expect(chip.classList.contains("fabric-unknown")).toBe(false);
-    expect(chip.querySelector(".fabric-state")?.textContent).toBe("Connected");
+    expect(pill(chip)).toBe("connected");
     expect(list(node).childElementCount).toBe(0);
   });
 
@@ -355,17 +354,17 @@ describe("the header chip (2026-10-29)", () => {
     kids.forEach((kid, i) => expect(chipOf(node).childNodes[i]).toBe(kid));
   });
 
-  it("says Reading... before the first answer and Unknown when the first read fails", async () => {
+  it("says it is reading before the first answer and unknown when the first read fails", async () => {
     const first = stubContext({ [GET]: [failed(500, "boom")] });
     const node = hostSection();
     document.getElementById("root")?.appendChild(node);
     activateHost(first.context, node);
-    expect(chipOf(node).textContent).toBe("Reading...");
+    expect(chipOf(node).textContent).toBe("reading the host...");
     await flush();
-    expect(chipOf(node).textContent).toBe("Unknown");
+    expect(chipOf(node).textContent).toBe("host unknown");
   });
 
-  it("is found when it lives outside the host block, in a card header", async () => {
+  it("is found when it lives outside the host block", async () => {
     const { context } = stubContext({ [GET]: [ok(connected())] });
     const block = hostSection();
     const card = document.createElement("section");
@@ -375,7 +374,7 @@ describe("the header chip (2026-10-29)", () => {
     document.getElementById("root")?.appendChild(card);
     activateHost(context, card);
     await flush();
-    expect(header.querySelector(".fabric-state")?.textContent).toBe("Connected");
+    expect(pill(header)).toBe("connected");
   });
 });
 
@@ -450,15 +449,15 @@ describe("a false admin_only answer (2026-10-28)", () => {
 describe("the Needs you link (2026-11-06)", () => {
   afterEach(() => resetAttention());
 
-  it("shows its source's count and follows the panel's reads", async () => {
+  it("shows only with an item, and follows the panel's reads", async () => {
     resetAttention();
     const { context } = stubContext({ [GET]: [ok(rejected())] });
     const node = await mount(context);
-    const link = () => node.querySelector(".needs-link");
-    expect(link()?.textContent).toBe("Reading Needs you...");
+    // No item, no line: a host that is away must not sit beside "Nothing needs you." (2026-12-23).
+    expect(node.querySelector(".needs-link-btn")).toBeNull();
     setAttention(needOverview([needItem("host-1", { source: "host", kind: "host-failed" })]));
-    expect(link()?.textContent).toBe("1 in Needs you");
+    expect(node.querySelector(".needs-link-btn")?.textContent).toBe("See in Needs you");
     setAttention(needOverview([]));
-    expect(link()?.textContent).toBe("Nothing needs you.");
+    expect(node.querySelector(".needs-link-btn")).toBeNull();
   });
 });

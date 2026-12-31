@@ -1,0 +1,574 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:25:47 -0800
+Subject: [PATCH] [ae-patch] Save a model Update only when the saved row
+ matches what the screen shows
+
+Review fixes for the Update-saves-at-once patch. The chips now hand the page each changed
+row with the row as the screen showed it; the page saves only when every such row is also
+what is saved (and the reviewer list has the same length). Otherwise the row has unsaved
+edits of its own, so the change goes into the draft only and the toast says it is not
+saved yet. This stops an Update from saving an unsaved effort, saving another reviewer
+slot, or claiming a save that did not happen. Undo records follow a reviewer back when a
+removal is discarded, a deleted preset's records are dropped, and the second click of a
+double click no longer lands on the new Undo.
+---
+ web/src/hooks/useAeModelUpdates.test.ts       | 59 ++++++++++++
+ web/src/hooks/useAeModelUpdates.ts            | 93 +++++++++++++------
+ .../pages/settings/AeModelUpdates.test.tsx    | 39 +++++++-
+ web/src/pages/settings/AeModelUpdates.tsx     | 10 +-
+ web/src/pages/settings/AeRolesEditor.tsx      | 12 ++-
+ .../settings/AeRolesSettingsSection.test.tsx  | 39 ++++++++
+ .../pages/settings/AeRolesSettingsSection.tsx | 70 ++++++++++----
+ 7 files changed, 272 insertions(+), 50 deletions(-)
+ create mode 100644 web/src/hooks/useAeModelUpdates.test.ts
+
+diff --git a/web/src/hooks/useAeModelUpdates.test.ts b/web/src/hooks/useAeModelUpdates.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c531f7a4dac1a9c4857b8ceaee1424e93a18595
+--- /dev/null
++++ b/web/src/hooks/useAeModelUpdates.test.ts
+@@ -0,0 +1,59 @@
++// The update nudge's Undo records: kept per preset, and dropped with a deleted preset so a new
++// preset that reuses its id starts clean (PR 1024 review, 2026-12-22).
++import { act, renderHook } from "@testing-library/react";
++import { describe, expect, it } from "vitest";
++import { aeWithRow } from "@/lib/aeModelUpdates";
++import type { AeRoleTable } from "@/lib/aeRoles";
++import { type AeSaveRows, useAeModelUpdates } from "./useAeModelUpdates";
++
++const CLAUDE = ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
++const OLD = {
++  lead: { mode: "session" },
++  planner: { mode: "fixed", model: "claude-haiku-5-5", effort: "high" },
++  reviewer: { mode: "fixed", model: "claude-haiku-5-5", effort: "medium" },
++  builder: { mode: "fixed", model: "claude-sonnet-5-5", effort: "medium" },
++  helper: { mode: "fixed", model: "claude-haiku-5-5", effort: "low" },
++} as AeRoleTable;
++
++interface Props {
++  id: string;
++  roles: AeRoleTable;
++  ids: string[];
++}
++
++function setup() {
++  let table = OLD;
++  const save: AeSaveRows = async (changes) => {
++    table = changes.reduce((t, c) => aeWithRow(t, c.key, c.to), table);
++    return "saved";
++  };
++  const hook = renderHook(
++    ({ id, roles, ids }: Props) => useAeModelUpdates(id, roles, CLAUDE, [], save, ids),
++    { initialProps: { id: "a", roles: OLD, ids: ["a", "b"] } },
++  );
++  return { hook, table: () => table };
++}
++
++describe("useAeModelUpdates Undo records", () => {
++  it("keeps a preset's Undo across a switch to another preset and back", async () => {
++    const { hook, table } = setup();
++    await act(async () => hook.result.current.update("builder"));
++    const updated = table();
++    hook.rerender({ id: "a", roles: updated, ids: ["a", "b"] });
++    expect(hook.result.current.updated.has("builder")).toBe(true);
++    hook.rerender({ id: "b", roles: OLD, ids: ["a", "b"] });
++    hook.rerender({ id: "a", roles: updated, ids: ["a", "b"] });
++    expect(hook.result.current.updated.has("builder")).toBe(true);
++  });
++
++  it("drops a deleted preset's Undo, so a new preset with its id has none", async () => {
++    const { hook, table } = setup();
++    await act(async () => hook.result.current.update("builder"));
++    const updated = table();
++    hook.rerender({ id: "a", roles: updated, ids: ["a", "b"] });
++    // Preset a is deleted and b opens; then a new preset reuses the id a, on the newer model.
++    hook.rerender({ id: "b", roles: OLD, ids: ["b"] });
++    hook.rerender({ id: "a", roles: updated, ids: ["a", "b"] });
++    expect(hook.result.current.updated.size).toBe(0);
++  });
++});
+diff --git a/web/src/hooks/useAeModelUpdates.ts b/web/src/hooks/useAeModelUpdates.ts
+index 391fc29f7c9de3cee129caa52b0af37922558a91..bf4e3e70d8eda6f33a0cfb793c96337c4f4dea9c 100644
+--- a/web/src/hooks/useAeModelUpdates.ts
++++ b/web/src/hooks/useAeModelUpdates.ts
+@@ -22,7 +22,6 @@ import {
+   aeModelUpdates,
+   aeRowAt,
+   aeUpdateRowName,
+-  aeWithRow,
+ } from "@/lib/aeModelUpdates";
+ import type { AeAgentEffort } from "@/lib/aeRoleBase";
+ import { aeReviewerList } from "@/lib/aeReviewers";
+@@ -45,11 +44,23 @@ export interface AeUpdated {
+   batch: boolean;
+ }
+ 
+-/** Applies a change to the saved preset (and any draft); resolves true once it is saved. */
++/** One row a click changes: the row as the screen shows it, and the row it becomes. */
++export interface AeRowChange {
++  key: string;
++  from: AeRowValue;
++  to: AeRowValue;
++}
++
++/** Saves the changes with a toast line. "saved" once the saved preset has them; "draft" when a
++ * row on screen differs from the saved one (an unsaved edit of its own), so only the draft took
++ * them; false when nothing changed. */
+ export type AeSaveRows = (
+-  change: (roles: AeRoleTable) => AeRoleTable,
++  changes: AeRowChange[],
+   message: string,
+-) => Promise<boolean>;
++) => Promise<"saved" | "draft" | false>;
++
++/** A row's content, to match a slot across the draft and the saved table. */
++const rowText = (row: unknown) => JSON.stringify(row);
+ 
+ export interface AeModelUpdatesState {
+   /** Rows with a newer model, not yet updated. */
+@@ -99,25 +110,45 @@ export function useAeModelUpdates(
+   claude: readonly string[],
+   codex: readonly NativeModelOption[],
+   onSave: AeSaveRows,
++  /** The presets that exist; records of any other (a deleted preset) are dropped, so a new
++   * preset that reuses a deleted one's id starts with no Undo. Left out, records are kept. */
++  presetIds?: readonly string[],
+ ): AeModelUpdatesState {
+   const [record, setRecord] = useState<Record_>({ presetId, roles, done: {} });
+   const [focusKey, setFocusKey] = useState<string | null>(null);
+   const [announcement, setAnnouncement] = useState("");
+-  // Follow the slots when one is removed: same object, new place; a removed slot's record goes.
++  // Follow the slots when the reviewer list grows or shrinks (a removal, or Discard bringing a
++  // removed one back): same object, or failing that the same content, in its new place. A
++  // record whose slot is gone is dropped.
+   if (record.presetId !== presetId || record.roles !== roles) {
+     let mine = record.done[presetId] ?? {};
+     const was = aeReviewerList(record.roles.reviewer);
+     const now = aeReviewerList(roles.reviewer);
+-    if (record.presetId === presetId && now.length < was.length) {
++    if (record.presetId === presetId && now.length !== was.length) {
++      const taken = new Set<number>();
++      const find = (row: unknown) => {
++        const free = (i: number) => !taken.has(i);
++        let at = now.findIndex((r, i) => free(i) && r === row);
++        if (at < 0) at = now.findIndex((r, i) => free(i) && rowText(r) === rowText(row));
++        if (at >= 0) taken.add(at);
++        return at;
++      };
+       mine = Object.fromEntries(
+         Object.entries(mine).flatMap(([key, entry]) => {
+           if (!key.startsWith("reviewer:")) return [[key, entry]];
+-          const at = now.indexOf(was[Number(key.slice(9))]);
++          const at = find(was[Number(key.slice(9))]);
+           return at < 0 ? [] : [[`reviewer:${at}`, { ...entry, key: `reviewer:${at}` }]];
+         }),
+       );
+     }
+-    setRecord({ presetId, roles, done: { ...record.done, [presetId]: mine } });
++    const all = Object.entries({ ...record.done, [presetId]: mine });
++    setRecord({
++      presetId,
++      roles,
++      done: Object.fromEntries(
++        presetIds ? all.filter(([id]) => id === presetId || presetIds.includes(id)) : all,
++      ),
++    });
+   }
+   const done = useMemo(() => record.done[presetId] ?? {}, [record, presetId]);
+   const pending = useMemo(() => aeModelUpdates(roles, { claude, codex }), [roles, claude, codex]);
+@@ -142,11 +173,14 @@ export function useAeModelUpdates(
+   const apply = async (updates: AeModelUpdate[], batch: boolean) => {
+     let next = roles;
+     const entries: AeUpdated[] = [];
++    const changes: AeRowChange[] = [];
+     for (const update of updates) {
+       const before = aeRowAt(next, update.key);
+       const after = aeApplyUpdate(next, update);
+-      if (!before || after === next) continue;
++      const row = aeRowAt(after, update.key);
++      if (!before || !row || after === next) continue;
+       next = after;
++      changes.push({ key: update.key, from: before, to: row });
+       entries.push({
+         key: update.key,
+         before,
+@@ -161,44 +195,51 @@ export function useAeModelUpdates(
+     }
+     if (entries.length === 0) return;
+     const id = presetId;
+-    const saved = await onSave(
+-      (table) => updates.reduce((t, update) => aeApplyUpdate(t, update), table),
++    const result = await onSave(
++      changes,
+       entries.length === 1
+         ? `${entries[0].name} now on ${entries[0].toLabel}.`
+-        : `${entries.length} models updated and saved.`,
++        : `${entries.length} models updated.`,
+     );
+-    if (!saved) return;
++    if (!result) return;
+     setMine(id, (mine) => ({ ...mine, ...Object.fromEntries(entries.map((e) => [e.key, e])) }));
+     setFocusKey(entries[0].key);
++    const how = result === "saved" ? "and saved" : "but not saved yet";
+     setAnnouncement(
+       entries.length === 1
+-        ? `${entries[0].name} updated to ${entries[0].toLabel} and saved`
+-        : `${entries.length} models updated and saved`,
++        ? `${entries[0].name} updated to ${entries[0].toLabel} ${how}`
++        : `${entries.length} models updated ${how}`,
+     );
+   };
+-  const revert = async (entries: AeUpdated[]) => {
++  const revert = async (all: AeUpdated[]) => {
++    // Only rows Undo actually changes: a row moved off the new model by hand is left alone.
++    const changes: AeRowChange[] = [];
++    const entries = all.filter((entry) => {
++      const current = aeRowAt(roles, entry.key);
++      const back = current && undone(current, entry);
++      if (!current || !back || back === current) return false;
++      changes.push({ key: entry.key, from: current, to: back });
++      return true;
++    });
+     if (entries.length === 0) return;
+     const id = presetId;
+-    const saved = await onSave(
+-      (table) =>
+-        entries.reduce((t, entry) => {
+-          const current = aeRowAt(t, entry.key);
+-          return current ? aeWithRow(t, entry.key, undone(current, entry)) : t;
+-        }, table),
++    const result = await onSave(
++      changes,
+       entries.length === 1
+         ? `${entries[0].name} back on ${entries[0].fromLabel}.`
+-        : `${entries.length} models put back and saved.`,
++        : `${entries.length} models put back.`,
+     );
+-    if (!saved) return;
++    if (!result) return;
+     const gone = entries.map((e) => e.key);
+     setMine(id, (mine) =>
+       Object.fromEntries(Object.entries(mine).filter(([k]) => !gone.includes(k))),
+     );
+     setFocusKey(entries[0].key);
++    const how = result === "saved" ? "and saved" : "but not saved yet";
+     setAnnouncement(
+       entries.length === 1
+-        ? `${entries[0].name} restored to ${entries[0].fromLabel} and saved`
+-        : `${entries.length} models restored and saved`,
++        ? `${entries[0].name} restored to ${entries[0].fromLabel} ${how}`
++        : `${entries.length} models restored ${how}`,
+     );
+   };
+   return {
+diff --git a/web/src/pages/settings/AeModelUpdates.test.tsx b/web/src/pages/settings/AeModelUpdates.test.tsx
+index c9c0e1f00f6831d1dd30a4611249fad60bb1ddc1..5a65b46a289e08e51e0e7a9571b3055b38baf394 100644
+--- a/web/src/pages/settings/AeModelUpdates.test.tsx
++++ b/web/src/pages/settings/AeModelUpdates.test.tsx
+@@ -5,6 +5,7 @@ import { AE_SETTING_HINTS, AE_HINT_MAX, type AeSettingHintId } from "@/lib/aeSet
+ import type { AeRolePreset, AeRoleTable } from "@/lib/aeRoles";
+ import type { AeTeamOption } from "@/lib/aeTeamOptions";
+ import type * as AeTablerIconModule from "@/lib/aeTablerIcon";
++import { aeWithRow } from "@/lib/aeModelUpdates";
+ import { AeRolesEditor, type AeRoleDraft } from "./AeRolesEditor";
+ 
+ const catalog = vi.hoisted(() => ({ rows: [] as unknown[] }));
+@@ -95,12 +96,15 @@ const PRESET: AeRolePreset = {
+ };
+ 
+ let latest: AeRoleDraft;
++/** Sets the editor's draft from a test, as Discard does. */
++let setLatest: (draft: AeRoleDraft) => void = () => {};
+ /** The toast line of each save the chips asked for, and whether the next save succeeds. */
+ const saves: string[] = [];
+ const save = { ok: true };
+ function Editor({ roles = ROLES }: { roles?: AeRoleTable }) {
+   const [draft, setDraft] = useState<AeRoleDraft>({ roles, rules: PRESET.rules });
+   latest = draft;
++  setLatest = setDraft;
+   return (
+     <AeRolesEditor
+       preset={PRESET}
+@@ -116,11 +120,14 @@ function Editor({ roles = ROLES }: { roles?: AeRoleTable }) {
+       onChange={setDraft}
+       onRevert={() => {}}
+       onSave={() => {}}
+-      onSaveRows={async (change, message) => {
++      onSaveRows={async (changes, message) => {
+         saves.push(message);
+         if (!save.ok) return false;
+-        setDraft((d) => ({ ...d, roles: change(d.roles) }));
+-        return true;
++        setDraft((d) => ({
++          ...d,
++          roles: changes.reduce((t, c) => aeWithRow(t, c.key, c.to), d.roles),
++        }));
++        return "saved";
+       }}
+       onMakeDefault={() => {}}
+       onEdit={() => {}}
+@@ -374,6 +381,19 @@ describe("the update nudge in the preset editor", () => {
+       expect(screen.getByTestId("ae-model-chip-reviewer:1")).toBeInTheDocument();
+     });
+ 
++    it("keeps the Undo on its reviewer when a removal is discarded", async () => {
++      render(<Editor roles={THREE} />);
++      await press(screen.getByRole("button", { name: "Update Reviewer 2 to GPT-6-Sol" }));
++      const updated = latest;
++      fireEvent.click(screen.getByRole("button", { name: "Remove Reviewer 1" }));
++      // Discard puts the saved list back: copies of the same rows, so they match by content.
++      act(() => setLatest(JSON.parse(JSON.stringify(updated)) as AeRoleDraft));
++      expect(screen.getByTestId("ae-model-updated-reviewer:1")).toHaveTextContent(
++        "Was GPT-5.6-Sol",
++      );
++      expect(screen.queryByTestId("ae-model-updated-reviewer:0")).not.toBeInTheDocument();
++    });
++
+     it("drops the Undo when the updated reviewer is removed, and gives none to the next one", async () => {
+       render(<Editor roles={THREE} />);
+       await press(screen.getByRole("button", { name: "Update Reviewer 2 to GPT-6-Sol" }));
+@@ -393,10 +413,21 @@ describe("the update nudge in the preset editor", () => {
+     expect(saves).toEqual([
+       "Planner now on Opus 5.6.",
+       "Planner back on Opus 5.5.",
+-      "3 models updated and saved.",
++      "3 models updated.",
+     ]);
+   });
+ 
++  it("ignores the second click of a double click that lands on the new Undo", async () => {
++    render(<Editor />);
++    await press(screen.getByRole("button", { name: "Update Planner to Opus 5.6" }));
++    const undo = screen.getByRole("button", { name: "Undo the update of Planner" });
++    await act(async () => {
++      fireEvent.click(undo, { detail: 2 });
++    });
++    expect(latest.roles.planner).toMatchObject({ model: "claude-opus-5-6" });
++    expect(saves).toEqual(["Planner now on Opus 5.6."]);
++  });
++
+   it("keeps the chip and changes nothing when the save is refused", async () => {
+     save.ok = false;
+     render(<Editor />);
+diff --git a/web/src/pages/settings/AeModelUpdates.tsx b/web/src/pages/settings/AeModelUpdates.tsx
+index c90b7812df2a4a691b7a7df1293157018a8ec4c6..cbb3498d485ac358d992e42b98c5e2b2224b0fcf 100644
+--- a/web/src/pages/settings/AeModelUpdates.tsx
++++ b/web/src/pages/settings/AeModelUpdates.tsx
+@@ -48,7 +48,11 @@ export function AeUpdateChip({
+           type="button"
+           disabled={disabled}
+           aria-label={`Undo the update of ${done.name}`}
+-          onClick={() => state.undo(rowKey)}
++          // Update saves fast enough that a double click's second click can land on this Undo,
++          // which takes Update's place; a click that is part of a multi-click is ignored.
++          onClick={(event) => {
++            if (event.detail <= 1) state.undo(rowKey);
++          }}
+           className={ACTION}
+         >
+           Undo
+@@ -147,7 +151,9 @@ export function AeUpdateBanner({
+             type="button"
+             data-testid="ae-model-undo-all"
+             disabled={disabled}
+-            onClick={state.undoAll}
++            onClick={(event) => {
++              if (event.detail <= 1) state.undoAll();
++            }}
+             className={ACTION}
+           >
+             Undo all
+diff --git a/web/src/pages/settings/AeRolesEditor.tsx b/web/src/pages/settings/AeRolesEditor.tsx
+index 868778759604ac8ff35f7b1bd979822d27fb5950..158e5699b60b0da8e358b0239c8f82c3a36e0413 100644
+--- a/web/src/pages/settings/AeRolesEditor.tsx
++++ b/web/src/pages/settings/AeRolesEditor.tsx
+@@ -182,6 +182,7 @@ export function AeRolesEditor({
+   onRevert,
+   onSave,
+   onSaveRows,
++  presetIds,
+   onMakeDefault,
+   onEdit,
+   onDuplicate,
+@@ -204,6 +205,8 @@ export function AeRolesEditor({
+   onSave: () => void;
+   /** Saves a model Update or its Undo at once, to the saved preset and any draft. */
+   onSaveRows: AeSaveRows;
++  /** Every preset's id, so Undo records of a deleted preset are dropped. */
++  presetIds?: readonly string[];
+   onMakeDefault: () => void;
+   onEdit: () => void;
+   onDuplicate: () => void;
+@@ -218,7 +221,14 @@ export function AeRolesEditor({
+   const agents = useAeReviewerAgents(undefined, aeRoleAgents(draft.roles));
+   const codex = useAeCodexCatalog(agents);
+   const claudeIds = useMemo(() => models.map((m) => m.value), [models]);
+-  const updates = useAeModelUpdates(preset.id, draft.roles, claudeIds, codex.rows, onSaveRows);
++  const updates = useAeModelUpdates(
++    preset.id,
++    draft.roles,
++    claudeIds,
++    codex.rows,
++    onSaveRows,
++    presetIds,
++  );
+   return (
+     <div data-testid="ae-roles-editor" className="flex flex-col">
+       <div className="flex flex-wrap items-start justify-between gap-3 pb-3">
+diff --git a/web/src/pages/settings/AeRolesSettingsSection.test.tsx b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+index ecd18e34ef24aa88a003d06ed281830758217936..57af8166d07c952406a804313e8ca7e1da645527 100644
+--- a/web/src/pages/settings/AeRolesSettingsSection.test.tsx
++++ b/web/src/pages/settings/AeRolesSettingsSection.test.tsx
+@@ -724,6 +724,45 @@ describe("AeRolesSettingsSection", () => {
+       });
+     });
+ 
++    it("changes only the draft, and says so, when the row has unsaved edits of its own", async () => {
++      serve(stateOf({ revision: 4 }));
++      renderSection();
++      await screen.findByRole("heading", { name: "Balanced" });
++      const builderEffort = editor().getByRole("radiogroup", { name: "Builder effort" });
++      fireEvent.click(within(builderEffort).getByRole("radio", { name: "High" }));
++      fireEvent.click(editor().getByRole("button", { name: "Update Builder to Sonnet 5.6" }));
++      await waitFor(() =>
++        expect(mocks.showToast).toHaveBeenCalledWith(
++          "Builder now on Sonnet 5.6. Not saved yet, because that row also has unsaved edits; press Save to keep it.",
++        ),
++      );
++      expect(puts()).toHaveLength(0);
++      expect(modelTrigger("Builder")).toHaveTextContent("Sonnet 5.6");
++      expect(editor().getByRole("button", { name: "Save" })).toBeEnabled();
++      fireEvent.click(editor().getByRole("button", { name: "Save" }));
++      await waitFor(() => expect(puts()).toHaveLength(1));
++      expect(puts()[0].presets[1].roles.builder).toEqual(fixed(SONNET_NEW, "high"));
++    });
++
++    it("puts back only the draft when the saved row has since changed", async () => {
++      serve(stateOf({ revision: 4 }));
++      renderSection();
++      await screen.findByRole("heading", { name: "Balanced" });
++      fireEvent.click(editor().getByRole("button", { name: "Update Builder to Sonnet 5.6" }));
++      const undo = await screen.findByRole("button", { name: "Undo the update of Builder" });
++      await waitFor(() => expect(undo).toBeEnabled());
++      const builderEffort = editor().getByRole("radiogroup", { name: "Builder effort" });
++      fireEvent.click(within(builderEffort).getByRole("radio", { name: "High" }));
++      fireEvent.click(screen.getByRole("button", { name: "Undo the update of Builder" }));
++      await waitFor(() =>
++        expect(mocks.showToast).toHaveBeenCalledWith(
++          "Builder back on Sonnet 5.5. Not saved yet, because that row also has unsaved edits; press Save to keep it.",
++        ),
++      );
++      expect(puts()).toHaveLength(1);
++      expect(modelTrigger("Builder")).toHaveTextContent("Sonnet 5.5");
++    });
++
+     it("ignores a second click while the save runs, so a double click cannot undo", async () => {
+       let release: () => void = () => {};
+       serve(stateOf({ revision: 4 }));
+diff --git a/web/src/pages/settings/AeRolesSettingsSection.tsx b/web/src/pages/settings/AeRolesSettingsSection.tsx
+index 41445c6aaca1a809e27fd61ca6ac4aab6dd586ab..1c3b5108ea2b0c6e5466239f55ec2d0aba43c56e 100644
+--- a/web/src/pages/settings/AeRolesSettingsSection.tsx
++++ b/web/src/pages/settings/AeRolesSettingsSection.tsx
+@@ -21,6 +21,8 @@ import { showToast } from "@/components/ui/toast";
+ import { useAeRoles, useAeRolesSave } from "@/hooks/useAeRoles";
+ import { useAeRoleModels } from "@/hooks/useAeRoleModels";
+ import type { AeSaveRows } from "@/hooks/useAeModelUpdates";
++import { aeRowAt, aeWithRow } from "@/lib/aeModelUpdates";
++import { aeReviewerList } from "@/lib/aeReviewers";
+ import {
+   AE_PRESET_LIMIT,
+   type AeRolePreset,
+@@ -36,6 +38,7 @@ import {
+   aeRestoreStarters,
+   aeSameRoles,
+   aeSetPinned,
++  type AeRoleTable,
+ } from "@/lib/aeRoles";
+ import { aeAllPersonas, aeRetirePersona } from "@/lib/aePersonas";
+ import { AePersonasSection } from "./AePersonasSection";
+@@ -159,27 +162,59 @@ export function AeRolesSettingsSection() {
+     }
+   };
+ 
+-  // A model Update or its Undo saves at once (2026-12-22, vote roles-update-save-r1): the change
+-  // goes into the saved preset, and into any unsaved draft so the screen keeps showing it; a
+-  // draft that then matches what was saved is dropped. Other draft edits stay unsaved.
+-  const saveRows: AeSaveRows = async (change, message) => {
++  // A model Update or its Undo saves at once (2026-12-22, vote roles-update-save-r1). Each change
++  // carries the row as the screen showed it. When every such row is also what is saved, the change
++  // goes into the saved preset and into any unsaved draft, and a draft that then matches what was
++  // saved is dropped; other draft edits stay unsaved. When a row on screen has an unsaved edit of
++  // its own (another model, effort or reviewer list), saving would either miss it or carry that
++  // edit along, so the change goes into the draft only and the toast says it is not saved yet.
++  const saveRows: AeSaveRows = async (changes, message) => {
+     const target = open;
+-    const roles = change(target.roles);
+-    if (roles === target.roles) return false;
+-    const ok = await commit(aeReplacePreset(state, { ...target, roles }), message);
+-    if (ok) {
++    if (changes.length === 0) return false;
++    const onto = (roles: AeRoleTable) =>
++      changes.reduce((t, c) => {
++        const row = aeRowAt(t, c.key);
++        return row && JSON.stringify(row) === JSON.stringify(c.from)
++          ? aeWithRow(t, c.key, c.to)
++          : t;
++      }, roles);
++    const shown = drafts[target.id]?.roles ?? target.roles;
++    const sameList =
++      aeReviewerList(shown.reviewer).length === aeReviewerList(target.roles.reviewer).length;
++    const savable = changes.every((c) => {
++      const row = aeRowAt(target.roles, c.key);
++      return (
++        (sameList || !c.key.startsWith("reviewer:")) &&
++        row !== null &&
++        JSON.stringify(row) === JSON.stringify(c.from)
++      );
++    });
++    if (!savable) {
+       setDrafts((all) => {
+-        const current = all[target.id];
+-        if (!current) return all;
+-        const next = { ...current, roles: change(current.roles) };
+-        if (aeSameRoles(next, { roles, rules: target.rules })) {
+-          const { [target.id]: _dropped, ...rest } = all;
+-          return rest;
+-        }
+-        return { ...all, [target.id]: next };
++        const current = all[target.id] ?? { roles: target.roles, rules: target.rules };
++        return { ...all, [target.id]: { ...current, roles: onto(current.roles) } };
+       });
++      showToast(
++        changes.length === 1
++          ? `${message} Not saved yet, because that row also has unsaved edits; press Save to keep it.`
++          : `${message} Not saved yet, because those rows also have unsaved edits; press Save to keep them.`,
++      );
++      return "draft";
+     }
+-    return ok;
++    const roles = onto(target.roles);
++    const ok = await commit(aeReplacePreset(state, { ...target, roles }), message);
++    if (!ok) return false;
++    setDrafts((all) => {
++      const current = all[target.id];
++      if (!current) return all;
++      const next = { ...current, roles: onto(current.roles) };
++      if (aeSameRoles(next, { roles, rules: target.rules })) {
++        const { [target.id]: _dropped, ...rest } = all;
++        return rest;
++      }
++      return { ...all, [target.id]: next };
++    });
++    return "saved";
+   };
+ 
+   const submitForm = async (details: AePresetDetails) => {
+@@ -294,6 +329,7 @@ export function AeRolesSettingsSection() {
+           onRevert={() => dropDraft(open.id)}
+           onSave={() => void saveDraft()}
+           onSaveRows={saveRows}
++          presetIds={presets.map((p) => p.id)}
+           onMakeDefault={() =>
+             void commit({ ...state, default_preset: open.id }, `${open.title} is now your default.`)
+           }

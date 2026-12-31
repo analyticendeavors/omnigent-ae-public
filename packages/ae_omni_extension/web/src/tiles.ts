@@ -53,6 +53,7 @@ import {
   shieldCheckIcon,
   sharedIcon,
   tagIcon,
+  youtubeIcon,
 } from "./icons";
 
 export type Health = "ok" | "attention" | "idle" | "problem";
@@ -71,6 +72,8 @@ export type TileId =
   | "homesecurity"
   | "git"
   | "social"
+  | "livestreams"
+  | "shorts"
   | "accounts"
   | "credit"
   | "azure"
@@ -103,6 +106,14 @@ export interface Tile {
    * not a clean answer: the wall keeps a card it has already drawn instead of dropping it on a bad read.
    */
   failed?: true;
+  /** Built from the last good answer while the newest read failed (staleTile), or from an answer the server calls old (serverOld). 2026-12-23. */
+  stale?: true;
+  /** The time of a stale tile's data in ms, where the server names it (serverOld); else tileGoodAt has it. */
+  since?: number;
+  /** What the row on the Services tab adds to the words ("1 not read"), so a half-read card never reads as fine there. */
+  also?: string;
+  /** The period *summary* covers ("in 30 days"); that row says it unless another tile of the card does (board.ts doingText). */
+  period?: string;
 }
 
 /** The strip's order and each tile's label and icon. */
@@ -126,13 +137,17 @@ export const TILE_ORDER: ReadonlyArray<{ id: TileId; label: string; icon: () => 
   { id: "git", label: "Git", icon: () => gitBranchIcon() },
   // 2026-11-06: the Social card's tile (social.ts), last.
   { id: "social", label: "Social", icon: () => calendarEventIcon() },
+  // 2026-12-11: the livestream schedule (livestreams/card.ts), on the Social tab.
+  { id: "livestreams", label: "Livestreams", icon: () => youtubeIcon() },
+  // 2026-12-10: the Shorts Related video tracker (shorts/card.ts), under the schedule on the Social tab.
+  { id: "shorts", label: "Shorts links", icon: () => youtubeIcon() },
 ];
 
 /** Labels for the member tiles that TILE_ORDER does not list. */
 const EXTRA_LABELS: Partial<Record<TileId, string>> = {
   azure: "Azure spend",
-  presets: "Spend",
-  family: "Family cost",
+  presets: "Presets",
+  family: "Chat costs",
   credit: "Databricks credit",
 };
 
@@ -140,7 +155,7 @@ export function tileLabel(id: TileId): string {
   return TILE_ORDER.find((spec) => spec.id === id)?.label ?? EXTRA_LABELS[id] ?? id;
 }
 
-export type DomainId = "ship" | "box" | "cloud" | "money";
+export type DomainId = "ship" | "social" | "box" | "cloud" | "money";
 
 export interface Domain {
   id: DomainId;
@@ -151,29 +166,43 @@ export interface Domain {
   cards: string[];
 }
 
-/** The four pills, in order (2026-11-06). */
+/**
+ * The four pills, in order (2026-11-06). 2026-12-10: Azure spend and Databricks credit moved from Cloud to the
+ * money area, whose label became "Spend"; the id stays "money" so saved tab and fold state keep working.
+ *
+ * 2026-12-11 (Social tab plan, PR 4): a Social area between Ship and Box holds the livestream schedule and
+ * the Social card, which left Ship; Ship keeps Deploys and Git repos. Why: the schedule and the posts that
+ * promote each stream are one job, and Ship was about code. A saved "ship" tab still opens Ship.
+ */
 export const DOMAINS: ReadonlyArray<Domain> = [
   {
     id: "ship",
     label: "Ship",
     icon: rocketIcon,
-    members: ["release", "hold", "git", "social"],
-    cards: ["deploys", "git", "social"],
+    members: ["release", "hold", "git"],
+    cards: ["deploys", "git"],
+  },
+  {
+    id: "social",
+    label: "Social",
+    icon: () => calendarEventIcon(),
+    members: ["livestreams", "shorts", "social"],
+    cards: ["livestreams", "shorts_related", "social"],
   },
   { id: "box", label: "Box", icon: serverIcon, members: ["boxhealth", "host", "secrets", "homesecurity"], cards: ["box", "home-security"] },
   {
     id: "cloud",
     label: "Cloud",
     icon: cloudIcon,
-    members: ["fabric", "databricks", "azure", "vault", "decision"],
-    cards: ["compute", "credit", "azure", "vault", "decision"],
+    members: ["fabric", "databricks", "vault", "decision"],
+    cards: ["compute", "vault", "decision"],
   },
   {
     id: "money",
-    label: "Accounts",
+    label: "Spend",
     icon: () => sharedIcon(),
-    members: ["accounts", "presets", "family"],
-    cards: ["accounts", "presets"],
+    members: ["accounts", "presets", "family", "azure"],
+    cards: ["accounts", "presets", "azure", "credit"],
   },
 ];
 
@@ -196,11 +225,19 @@ export function staleTile(tile: Tile, error: unknown): Tile {
   const { notSetUp: _gone, ...rest } = tile;
   return {
     ...rest,
+    stale: true,
     note: tile.note ? `${tile.note} \u00b7 last answer` : "last answer",
     // The pill line shows only the brief, so it carries the hint too (2026-11-06).
     brief: `${tile.brief ?? tile.summary ?? tile.value}, last answer`,
     health: worst([tile.health, "attention"]),
   };
+}
+
+/** *tile* marked old when the server says its own data is (*old*), from the time *iso*: for a card's row on the Services tab. */
+export function serverOld(tile: Tile, old: boolean, iso: string | null | undefined): Tile {
+  if (!old || tile.notSetUp) return tile;
+  const at = iso ? Date.parse(iso) : Number.NaN;
+  return { ...tile, stale: true, ...(Number.isNaN(at) ? {} : { since: at }) };
 }
 
 /** "1 h 50 m" or "12 m" for a count of seconds, rounded up to the minute. */
@@ -215,6 +252,8 @@ export function shortLeft(seconds: number): string {
 // ── the store ───────────────────────────────────────────────────────────────
 
 const tiles = new Map<TileId, Tile>();
+/** When each tile last came from a good answer: a stale tile says this time (board.ts doingText). */
+const goodAt = new Map<TileId, number>();
 const listeners = new Set<() => void>();
 const refreshers = new Map<string, () => unknown>();
 /** The newest answer any section reported, for the page header's "Updated". */
@@ -224,6 +263,9 @@ let updated: HTMLElement | null = null;
 /** A section's tile after a draw; *at* is when its answer arrived, if it did. */
 export function setTile(tile: Tile, at?: number): void {
   tiles.set(tile.id, tile);
+  // Without a time only a good answer counts as now: a redraw after a failed read must not make old words look new.
+  if (at && !tile.failed) goodAt.set(tile.id, at);
+  else if (!tile.stale && !tile.failed) goodAt.set(tile.id, Date.now());
   if (at && at > updatedAt) updatedAt = at;
   drawUpdated();
   for (const listener of listeners) listener();
@@ -238,6 +280,11 @@ export function getTile(id: TileId): Tile | undefined {
   return tiles.get(id);
 }
 
+/** When *id* last came from a good answer, in ms; undefined when it never did. */
+export function tileGoodAt(id: TileId): number | undefined {
+  return goodAt.get(id);
+}
+
 /** Called after every tile change (board.ts folds and sums its cards from them). */
 export function onTiles(listener: () => void): () => void {
   listeners.add(listener);
@@ -247,6 +294,12 @@ export function onTiles(listener: () => void): () => void {
 /** A section's normal read, for the page header's refresh button. */
 export function registerRefresh(id: string, read: () => unknown): void {
   refreshers.set(id, read);
+}
+
+/** Run one section's read, when it registered one (the Social tab's drawer after a save, 2026-12-19). */
+export function refreshOne(id: string): void {
+  const read = refreshers.get(id);
+  if (read) void read();
 }
 
 /** Run every registered read once. */
@@ -292,6 +345,7 @@ function drawUpdated(): void {
 /** Forget every tile, reader and listener (deactivate, and tests). */
 export function resetTiles(): void {
   tiles.clear();
+  goodAt.clear();
   listeners.clear();
   refreshers.clear();
   updatedAt = 0;

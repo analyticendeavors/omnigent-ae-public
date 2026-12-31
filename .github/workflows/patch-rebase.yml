@@ -6,7 +6,10 @@
 # patches/*.patch, upstream.lock (AE_BRANCH_SHA, PATCH_COUNT), the upstream
 # pointer and the doc entries naming the number. On 2026-10-20 PR 164 and
 # PR 171 were each rebased by hand three times in 90 minutes. This does the
-# same rebase on every push to main.
+# same rebase on every push to main that moves the series (patches/, the
+# upstream pointer or upstream.lock; since 2026-12-23, before that on every
+# push, most of which could not renumber anything). A patch PR that conflicts
+# with main only in other files waits for the next such push, or a dispatch.
 #
 #   find    lists open PRs into main that touch patches/ and that GitHub
 #           reads as CONFLICTING (mergeable is computed lazily, so it polls a
@@ -17,12 +20,13 @@
 #           --ci on the PR checkout, then just patches-check and just lint, and
 #           hands the new commits on as git bundles in an artifact
 #   push    per PR, on a fresh runner where no PR code runs, the only job
-#           with PATCH_BOT_TOKEN: checks the bundles against main's lock, the
-#           PR's old head and the fork's branches, pushes the fork topic
-#           branch (force, with lease) and then the PR branch (a plain push of
-#           a merge, so a moved head is refused), and comments the new patch
-#           number. A conflict the script will not settle, or any failed
-#           check, pushes nothing and comments what needs a person.
+#           with PATCH_BOT_TOKEN: works out from the PR's old head, main and
+#           the fork what the rebase must look like, refuses bundles that
+#           hold anything else, pushes the fork topic branch (force, with
+#           lease) and then the PR branch (a plain push of a merge, so a moved
+#           head is refused), and comments the new patch number. A conflict
+#           the script will not settle, or any failed check, pushes nothing
+#           and comments what needs a person.
 #
 # Why PATCH_BOT_TOKEN and not GITHUB_TOKEN: the built-in token cannot push to
 # the fork analyticendeavors/omnigent, and a push made with it starts no CI
@@ -35,6 +39,7 @@ name: Patch rebase
 on:
   push:
     branches: [main]
+    paths: ["patches/**", "upstream", "upstream.lock"]
   workflow_dispatch:
     inputs:
       pr:
@@ -226,7 +231,7 @@ jobs:
 
       - name: Set up uv
         if: steps.rebase.outputs.status == 'rebased'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: upstream/uv.lock
@@ -324,8 +329,11 @@ jobs:
       - name: Download the rebase result
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          # A pattern, not a name: no artifact (a PR whose head moved) is no
+          # error. One match lands straight in path, with no folder of its own,
+          # so path names the folder the next step reads.
           pattern: patch-rebase-${{ matrix.number }}
-          path: ${{ runner.temp }}/result
+          path: ${{ runner.temp }}/result/patch-rebase-${{ matrix.number }}
 
       - name: Read the rebase result
         id: result
@@ -333,13 +341,21 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/result/patch-rebase-$PR"
           if [ ! -f "$dir/result.env" ]; then
+            if [ -n "$(find "$RUNNER_TEMP/result" -type f 2>/dev/null | head -n 1)" ]; then
+              echo "::error::a result for PR $PR was downloaded, but not to $dir/result.env; nothing was pushed."
+              exit 1
+            fi
             echo "no result for PR $PR (its head moved before the rebase); nothing to do"
             echo "act=none" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           status="$(sed -n 's/^status=//p' "$dir/result.env")"
           job="$(sed -n 's/^job=//p' "$dir/result.env")"
-          if [ "$job" = "success" ] && [ "$status" = "rebased" ] && [ -f "$dir/pr.bundle" ]; then
+          if [ "$job" = "success" ] && [ "$status" = "rebased" ]; then
+            if [ ! -f "$dir/pr.bundle" ]; then
+              echo "::error::PR $PR was rebased, but its result holds no pr.bundle; nothing was pushed."
+              exit 1
+            fi
             act=push
           elif [ "$job" = "success" ]; then
             act=none
@@ -366,46 +382,102 @@ jobs:
           DIR: ${{ steps.result.outputs.dir }}
         run: |
           set -euo pipefail
+          # main as a commit, read before anything from the artifact comes in:
+          # a fetch also brings tags along, and a tag named origin/main would
+          # win over the remote branch in every later lookup.
+          main="$(git rev-parse --verify "refs/remotes/origin/main^{commit}")"
           # main moved again since the rebase: the run that push started
           # rebases this PR anew, so this one stands down.
           rebased_on="$(sed -n 's/^main=//p' "$DIR/result.env")"
-          if [ "$rebased_on" != "$(git rev-parse origin/main)" ]; then
+          if [ "$rebased_on" != "$main" ]; then
             echo "::notice::main moved past ${rebased_on:0:12} since the rebase; the newer run handles PR $PR."
             echo "go=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch --quiet origin "$PR_SHA"
-          git fetch --quiet "$DIR/pr.bundle" "patch-rebase-result:refs/patch-rebase/pr"
+          git fetch --quiet --no-tags origin "$PR_SHA"
+          git fetch --quiet --no-tags "$DIR/pr.bundle" "patch-rebase-result:refs/patch-rebase/pr"
           new_head="$(git rev-parse refs/patch-rebase/pr)"
-          git merge-base --is-ancestor "$PR_SHA" "$new_head" || { echo "::error::the bundled head does not descend from the PR's head"; exit 1; }
-          git merge-base --is-ancestor origin/main "$new_head" || { echo "::error::the bundled head does not contain main"; exit 1; }
+          refuse() { echo "$1" >> "$DIR/reason.md"; echo "::error::$1"; exit 1; }
+          git merge-base --is-ancestor "$PR_SHA" "$new_head" || refuse "The bundled head does not descend from the PR's head."
+          git merge-base --is-ancestor "$main" "$new_head" || refuse "The bundled head does not contain main."
+
+          # The bundles come from a job that ran PR code and its dependencies,
+          # so being a descendant proves nothing about their files (2026-12-16).
+          # What the rebase must look like is worked out again here from the
+          # PR's old head, main and the fork; anything else is refused.
+          lock_sha() { git show "$1:upstream.lock" | sed -n 's/^AE_BRANCH_SHA=//p'; }
+          old="$(lock_sha "$PR_SHA")"
+          main_fork="$(lock_sha "$main")"
+          base="$(lock_sha "$(git merge-base "$PR_SHA" "$main")")"
           new="$(git rev-parse "$new_head:upstream")"
-          old="$(git show "$PR_SHA:upstream.lock" | sed -n 's/^AE_BRANCH_SHA=//p')"
-          fork="$(git show origin/main:upstream.lock | sed -n 's/^AE_FORK=//p')"
-          series="$(git show origin/main:upstream.lock | sed -n 's/^AE_BRANCH=//p')"
-          main_fork="$(git show origin/main:upstream.lock | sed -n 's/^AE_BRANCH_SHA=//p')"
-          [ "$(git show "$new_head:upstream.lock" | sed -n 's/^AE_BRANCH_SHA=//p')" = "$new" ] \
-            || { echo "::error::the bundled head's lock and pointer disagree"; exit 1; }
+          for sha in "$old" "$main_fork" "$base" "$new"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || refuse "A fork commit in upstream.lock or the upstream pointer is not one 40-character sha."
+          done
+          fork="$(git show "$main:upstream.lock" | sed -n 's/^AE_FORK=//p')"
+          series="$(git show "$main:upstream.lock" | sed -n 's/^AE_BRANCH=//p')"
+
+          # 1. Outside the files the rebase rewrites, the tree is the plain
+          # merge. Conflicts (exit 1) are normal here: the lock and the
+          # pointer always conflict, and both are checked below.
+          rc=0
+          want="$(git -c advice.submoduleMergeConflict=false merge-tree --write-tree --no-messages "$PR_SHA" "$main")" || rc=$?
+          [ "$rc" -le 1 ] || refuse "git merge-tree could not merge main into the PR (exit $rc)."
+          want="${want%%$'\n'*}"
+          extra="$(git diff --no-renames --name-only "$want" "$new_head" -- . \
+            ':(exclude,glob)patches/*.patch' ':(exclude)patches/README.md' \
+            ':(exclude)upstream' ':(exclude)upstream.lock' ':(exclude)justfile' \
+            ':(exclude)README.md' ':(exclude)docs/UPSTREAM-SYNC.md' \
+            ':(exclude)docs/CHANGELOG.md' ':(exclude)docs/changelog.d' \
+            ':(exclude)docs/features/uncited-patches.txt')"
+          extra="$(tr -d '`' <<<"$extra")"  # names come from the PR: shown as code, so they mention nobody
+          [ -z "$extra" ] || refuse "The rebase result changes files a rebase never touches: \`${extra//$'\n'/, }\`"
+
+          # 2. Scripts source upstream.lock and CI runs the justfile, so both
+          # are compared whole: the lock may change only its fork commit, the
+          # justfile only patch numbers (a conflict there goes to a person).
+          tmp="$(mktemp -d)"
+          git show "$PR_SHA:upstream.lock" | sed "s/^AE_BRANCH_SHA=.*/AE_BRANCH_SHA=$new/" > "$tmp/lock.want"
+          git show "$new_head:upstream.lock" > "$tmp/lock.got"
+          cmp -s "$tmp/lock.want" "$tmp/lock.got" || refuse "The rebase result changes more in upstream.lock than its fork commit."
+          numbers='s/\bP[0-9]+\b/<P>/g; s/\b[0-9]{4}\b/<NNNN>/g'
+          git show "$want:justfile" | sed -E "$numbers" > "$tmp/justfile.want"
+          git show "$new_head:justfile" | sed -E "$numbers" > "$tmp/justfile.got"
+          cmp -s "$tmp/justfile.want" "$tmp/justfile.got" || refuse "The rebase result changes more in the justfile than patch numbers, or both sides edited the same lines."
+
+          # 3. The fork commit the PR pins holds main's series plus the PR's
+          # own fork change, and nothing else. Also checked when the pointer
+          # did not move: a stale pin would revert main's newest patches.
+          clone="$RUNNER_TEMP/fork"
+          git init --quiet "$clone"
+          git -C "$clone" fetch --quiet --no-tags --depth=1 "$fork" "$base" "$main_fork" "$old" \
+            || refuse "Could not fetch main's series or the PR's fork commit from the fork."
+          if [ "$new" != "$old" ] && [ "$new" != "$main_fork" ]; then
+            [ -f "$DIR/fork.bundle" ] || refuse "The PR now pins a new fork commit, but the result holds no fork.bundle."
+            git -C "$clone" fetch --quiet --no-tags "$DIR/fork.bundle" "patch-rebase-result:refs/heads/patch-rebase-result"
+            [ "$(git -C "$clone" rev-parse refs/heads/patch-rebase-result)" = "$new" ] \
+              || refuse "The fork bundle's head is not the commit the PR now pins."
+          fi
+          fork_want="$(git -C "$clone" merge-tree --write-tree --no-messages --merge-base="$base" "$main_fork" "$old")" \
+            || refuse "The PR's fork commits do not merge cleanly onto main's series, so the rebased ones cannot be checked."
+          [ "$(git -C "$clone" rev-parse "$new^{tree}")" = "$fork_want" ] \
+            || refuse "The fork commit the PR now pins is not main's series plus the PR's own change."
+
           # The fork branch moves only when the PR has fork commits of its
           # own and they moved: not when the merge alone settled it (new is
-          # old), and not when the PR now pins main's own series commit.
+          # old), and not when the PR now pins main's own series commit. The
+          # fork's main and its series branches are never a PR's to move.
           topic=""
           if [ "$new" != "$old" ] && [ "$new" != "$main_fork" ]; then
-            mapfile -t topics < <(git ls-remote --heads "$fork" | awk -v s="$old" '$1 == s { sub("^refs/heads/", "", $2); print $2 }' | grep -vxF "$series" || true)
+            mapfile -t topics < <(git ls-remote --heads "$fork" | awk -v s="$old" '$1 == s { sub("^refs/heads/", "", $2); print $2 }' | grep -vxF "$series" | grep -vxE 'main|ae/v[0-9]+\.[0-9]+\.[0-9]+(-public)?' || true)
             if [ "${#topics[@]}" -ne 1 ]; then
               {
-                echo "The PR pinned fork commit \`$old\`, and the fork branches other than \`$series\` at it are: ${topics[*]:-none}. The bot moves exactly one, so it cannot tell which."
+                echo "The PR pinned fork commit \`$old\`, and the fork topic branches at it are: ${topics[*]:-none}. The bot moves exactly one, so it cannot tell which."
                 echo "Push the fork commits to exactly one topic branch, or rebase by hand with \`just patches-rebase\`."
               } >> "$DIR/reason.md"
               echo "::error::fork commit $old is the head of ${#topics[@]} topic branches (${topics[*]:-none}); expected exactly one."
               exit 1
             fi
             topic="${topics[0]}"
-            git init --quiet "$RUNNER_TEMP/fork"
-            git -C "$RUNNER_TEMP/fork" fetch --quiet --depth=1 "$fork" "$main_fork" "$old"
-            git -C "$RUNNER_TEMP/fork" fetch --quiet "$DIR/fork.bundle" "patch-rebase-result:refs/heads/patch-rebase-result"
-            [ "$(git -C "$RUNNER_TEMP/fork" rev-parse refs/heads/patch-rebase-result)" = "$new" ] \
-              || { echo "::error::the fork bundle's head is not the commit the PR now pins"; exit 1; }
           fi
           {
             echo "go=true"
@@ -421,8 +493,9 @@ jobs:
       # the fork when CI checks the submodule out. If the PR push is refused
       # (its head moved during the run), the fork branch goes back. git gets
       # the bot token from a credential helper that reads it from env when git
-      # runs it, after the empty extraheader drops the checkout's read-only
-      # GITHUB_TOKEN; the token is never on a command line or in the log.
+      # runs it, and only for github.com, after the empty extraheader drops the
+      # checkout's read-only GITHUB_TOKEN; the token is never on a command line
+      # or in the log.
       - name: Push the fork branch, then the PR branch
         id: push
         if: steps.check.outputs.go == 'true'
@@ -440,7 +513,7 @@ jobs:
           reason="$DIR/reason.md"
           # shellcheck disable=SC2016 # expanded by the helper's shell when git runs it
           helper='!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$PATCH_BOT_TOKEN"; }; f'
-          botgit() { git -c "http.https://github.com/.extraheader=" -c credential.helper= -c "credential.helper=$helper" "$@"; }
+          botgit() { git -c "http.https://github.com/.extraheader=" -c credential.helper= -c "credential.https://github.com.helper=$helper" "$@"; }
           current="$(gh pr view "$PR" --json headRefOid --jq '.headRefOid')"
           if [ "$current" != "$PR_SHA" ]; then
             echo "::notice::PR $PR moved to ${current:0:12} during the run; nothing pushed (the next push to main looks again)."
@@ -458,7 +531,7 @@ jobs:
               if botgit -C "$RUNNER_TEMP/fork" push --force-with-lease="refs/heads/$TOPIC:$NEW" "$FORK" "$OLD:refs/heads/$TOPIC"; then
                 echo "The fork branch \`$TOPIC\` is back on \`$OLD\`." >> "$reason"
               else
-                echo "The fork branch \`$TOPIC\` could not be put back on \`$OLD\` and now holds \`$NEW\`; push it back by hand." >> "$reason"
+                echo "The fork branch \`$TOPIC\` could not be put back on \`$OLD\`; look at what it holds now before moving it (the bot had pushed \`$NEW\`)." >> "$reason"
               fi
             fi
             echo "::error::the push to $PR_BRANCH was refused; the comment says what happened to the fork branch."
@@ -482,7 +555,7 @@ jobs:
         run: |
           set -euo pipefail
           body="$RUNNER_TEMP/comment.md"
-          main_sha="$(git rev-parse origin/main)"
+          main_sha="$(git rev-parse refs/remotes/origin/main)"
           # Only four-digit pairs from the artifact reach the comment.
           map="$(sed -n 's/^map=//p' "$DIR/result.env" | grep -oE '[0-9]{4}=[0-9]{4}' || true)"
           {

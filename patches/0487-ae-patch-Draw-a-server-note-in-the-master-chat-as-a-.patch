@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:22:42 -0800
+Subject: [PATCH] [ae-patch] Draw a server note in the master chat as a card,
+ only for a message the server lists
+
+---
+ .../blocks/AeServerNoteCard.test.tsx          | 192 +++++++++++++++++
+ .../components/blocks/AeServerNoteCard.tsx    | 154 ++++++++++++++
+ web/src/components/blocks/BlockRenderer.tsx   |  15 +-
+ web/src/lib/aeServerNote.test.ts              | 118 +++++++++++
+ web/src/lib/aeServerNote.ts                   | 197 ++++++++++++++++++
+ web/src/lib/aeServerNoteFixture.ts            |  48 +++++
+ 6 files changed, 718 insertions(+), 6 deletions(-)
+ create mode 100644 web/src/components/blocks/AeServerNoteCard.test.tsx
+ create mode 100644 web/src/components/blocks/AeServerNoteCard.tsx
+ create mode 100644 web/src/lib/aeServerNote.test.ts
+ create mode 100644 web/src/lib/aeServerNote.ts
+ create mode 100644 web/src/lib/aeServerNoteFixture.ts
+
+diff --git a/web/src/components/blocks/AeServerNoteCard.test.tsx b/web/src/components/blocks/AeServerNoteCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2012e1d7fc339a1d72a17e505643d9b902f63d8b
+--- /dev/null
++++ b/web/src/components/blocks/AeServerNoteCard.test.tsx
+@@ -0,0 +1,192 @@
++// Which assistant message is drawn as a server note card. The messages go the live way: a raw
++// `response.output_item.done` event through the parser, the block stream and the bubble builder
++// into the real `BlockRenderer`, so the persisted item id must survive all of it.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
++import { deployCard, noteCard, NOTE_LEAD, helperOnlyRow } from "@/lib/aeServerNoteFixture";
++import { BlockStream } from "@/lib/blockStream";
++import type * as Identity from "@/lib/identity";
++import { buildBubbles } from "@/lib/renderItems";
++import { parseEvent } from "@/lib/sse";
++import { FileViewerContext } from "@/shell/FileViewerContext";
++import { BlockRenderer } from "./BlockRenderer";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<typeof Identity>()),
++  authenticatedFetch: fetchMock,
++}));
++
++const MASTER = "c".repeat(32);
++const OTHER_CHAT = "d".repeat(32);
++const TEXT = "**Server note · 09:00**\n\n`Build` lost its runner at 08:41 and is still stopped.";
++
++const FILE_VIEWER_NOOP = {
++  openFile: () => {},
++  openGithubTab: () => {},
++  isChangedPath: () => false,
++  conversationId: undefined,
++  workspaceRoot: null,
++  workspaceHome: null,
++};
++
++let listed: { session_id: string; notes: unknown[] };
++let status: number;
++let asked: number;
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  listed = { session_id: MASTER, notes: [{ item: "msg_note", card: noteCard() }] };
++  status = 200;
++  asked = 0;
++  fetchMock.mockImplementation(async (url: string) => {
++    if (url !== "/v1/ae/master-chat/notes")
++      return { ok: false, status: 404, json: async () => ({}) };
++    asked += 1;
++    const body = listed;
++    return { ok: status < 300, status, json: async () => body };
++  });
++});
++
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  fetchMock.mockReset();
++});
++
++/** The render items a live assistant message with this id and text becomes. */
++function liveItems(itemId: string, text: string) {
++  const event = parseEvent("response.output_item.done", {
++    item: {
++      type: "message",
++      id: itemId,
++      response_id: `resp_${itemId}`,
++      role: "assistant",
++      model: "orchestrator",
++      content: [{ type: "output_text", text }],
++    },
++  })!;
++  const bubble = buildBubbles(new BlockStream().reduceSync([event]), null)[0]!;
++  if (bubble.kind !== "assistant") throw new Error(`not an assistant bubble: ${bubble.kind}`);
++  return bubble.items;
++}
++
++async function draw({
++  itemId = "msg_note",
++  text = TEXT,
++  chat = MASTER,
++  master = MASTER as string | null,
++} = {}) {
++  const client = new QueryClient();
++  client.setQueryData(AE_MASTER_CHAT_QUERY_KEY, { sessionId: master, waiting: 0, unseen: false });
++  render(
++    <QueryClientProvider client={client}>
++      <MemoryRouter initialEntries={[`/c/${chat}`]}>
++        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
++          <BlockRenderer items={liveItems(itemId, text)} sessionStatus="idle" />
++        </FileViewerContext.Provider>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++  await wait(0);
++}
++
++const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
++const card = () => screen.queryByTestId("ae-server-note");
++const asText = () => screen.getByTestId("assistant-text-section").textContent ?? "";
++
++describe("a server note in the master chat", () => {
++  it("draws a listed live message as a card with a link to the lead and no button", async () => {
++    await draw();
++    expect(card()).not.toBeNull();
++    const link = screen.getByRole("link", { name: "Build" });
++    expect(link.getAttribute("href")).toBe(`/c/${NOTE_LEAD}`);
++    expect(card()!.querySelector("button")).toBeNull();
++    expect(card()!.textContent).toContain("Stopped at 08:41.");
++    expect(card()!.textContent).toContain("Helper Tests hit a rate limit at Nov 29 23:55.");
++    expect(card()!.textContent).toContain("More of its helpers stopped: 1.");
++    expect(asked).toBe(1);
++  });
++
++  it("draws a helper-only family and a deploy note", async () => {
++    listed.notes = [{ item: "msg_note", card: noteCard({ rows: [helperOnlyRow()], night: true }) }];
++    await draw();
++    expect(card()!.textContent).toContain("Stopped since midnight.");
++    expect(card()!.textContent).toContain("The lead is idle.");
++    cleanup();
++    listed = { session_id: MASTER, notes: [{ item: "msg_note", card: deployCard() }] };
++    await draw();
++    expect(card()!.textContent).toContain("restarts the box at about 09:10");
++    expect(card()!.textContent).toContain("Lead and 2 helpers.");
++  });
++
++  it("draws an agent message with the identical text and header as text", async () => {
++    await draw({ itemId: "msg_copied_by_a_session" });
++    await wait(30_000);
++    expect(card()).toBeNull();
++    expect(asText()).toContain("Server note · 09:00");
++  });
++
++  it("stays text in another chat, and asks nothing", async () => {
++    await draw({ chat: OTHER_CHAT });
++    expect(card()).toBeNull();
++    expect(asText()).toContain("Server note");
++    expect(asked).toBe(0);
++  });
++
++  it("stays text when the answer is for another chat", async () => {
++    listed.session_id = OTHER_CHAT;
++    await draw();
++    await wait(30_000);
++    expect(card()).toBeNull();
++  });
++
++  it("stays text with no master chat, and for a message without the hint", async () => {
++    await draw({ master: null });
++    expect(card()).toBeNull();
++    cleanup();
++    await draw({ text: "Plain words about a Server note · here." });
++    expect(card()).toBeNull();
++    expect(asked).toBe(0);
++  });
++
++  it.each([
++    ["the card fails the parser", 200, noteCard({ v: 2 })],
++    ["the fetch fails", 500, noteCard()],
++  ])("stays text when %s", async (_name, code, value) => {
++    status = code;
++    listed.notes = [{ item: "msg_note", card: value }];
++    await draw();
++    await wait(30_000);
++    expect(card()).toBeNull();
++    expect(asText()).toContain("still stopped");
++  });
++
++  it("asks again after 3 s and 10 s for a note not yet recorded, then stops", async () => {
++    listed.notes = [];
++    await draw();
++    expect(asked).toBe(1);
++    await wait(3_000);
++    expect(asked).toBe(2);
++    await wait(7_000);
++    expect(asked).toBe(3);
++    await wait(60_000);
++    expect(asked).toBe(3);
++    expect(card()).toBeNull();
++  });
++
++  it("turns into the card once a later answer lists it", async () => {
++    listed = { session_id: MASTER, notes: [] };
++    await draw();
++    expect(card()).toBeNull();
++    listed = { session_id: MASTER, notes: [{ item: "msg_note", card: noteCard() }] };
++    await wait(3_100); // the query tells its readers on a timer of its own
++    expect(card()).not.toBeNull();
++    await wait(60_000);
++    expect(asked).toBe(2);
++  });
++});
+diff --git a/web/src/components/blocks/AeServerNoteCard.tsx b/web/src/components/blocks/AeServerNoteCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6484af961b4bb2f4fb8859d2658f208f6933f49
+--- /dev/null
++++ b/web/src/components/blocks/AeServerNoteCard.tsx
+@@ -0,0 +1,154 @@
++// A server note in the master chat as a card (omnigent-ae, 2026-11-30): one row per session
++// family with its link. It has no buttons and asks for nothing. Which message may be drawn
++// this way is decided in `@/lib/aeServerNote`; every other message is drawn as the markdown
++// passed in. Every word from the data is a plain text node that wraps.
++
++import { InfoIcon } from "lucide-react";
++import type { ReactNode } from "react";
++import { useActiveConversationId } from "@/hooks/useActiveConversationId";
++import { useAeMasterChatIdIfCached } from "@/lib/aeMasterCard";
++import {
++  AE_SERVER_NOTE_HINT,
++  useAeServerNote,
++  type AeServerNoteData,
++  type AeServerNoteRow,
++} from "@/lib/aeServerNote";
++import { withBasePath } from "@/lib/basePath";
++import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
++import { cn } from "@/lib/utils";
++import { SessionRouteLink } from "./AeSessionLink";
++
++const WRAP = "[overflow-wrap:anywhere]";
++
++function plural(count: number, noun: string): string {
++  return `${count} ${noun}${count === 1 ? "" : "s"}`;
++}
++
++/** The row's sentences, written here from its values. */
++function rowLines(row: AeServerNoteRow, topic: AeServerNoteData["topic"]): string[] {
++  const lines: string[] = [];
++  if (row.orphan) lines.push(`Its lead is ${row.orphan}.`);
++  if (topic === "deploy") {
++    const helpers = row.helpers > 0 ? plural(row.helpers, "helper") : "";
++    if (row.lead === "working") lines.push(helpers ? `Lead and ${helpers}.` : "Still working.");
++    else if (helpers) lines.push(`${helpers}.`);
++    return lines;
++  }
++  if (row.at) lines.push(`Stopped at ${row.at}.`);
++  else lines.push(`The lead is ${row.lead}.`);
++  if (row.helper) {
++    lines.push(`Helper ${row.helper.title} ${row.helper.chip} at ${row.helper.at}.`);
++    if (row.stopped > 1) lines.push(`More of its helpers stopped: ${row.stopped - 1}.`);
++  }
++  return lines;
++}
++
++export function AeServerNoteCard({ note }: { note: AeServerNoteData }) {
++  return (
++    <div
++      role="group"
++      aria-label="Server note"
++      data-testid="ae-server-note"
++      className="flex min-w-0 flex-col gap-2 overflow-hidden rounded-lg border bg-card px-4 py-3 text-card-foreground"
++    >
++      <div className="flex min-w-0 flex-wrap items-center gap-x-2">
++        <InfoIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span className="font-semibold whitespace-nowrap">Server note</span>
++        <span className="whitespace-nowrap text-muted-foreground">{note.at}</span>
++      </div>
++      {note.night && <p className="text-sm text-muted-foreground">Stopped since midnight.</p>}
++      {note.restartAt && (
++        <p className={cn(WRAP, "text-sm text-muted-foreground")}>
++          {`A deploy restarts the box at about ${note.restartAt}. ` +
++            "They were told to finish their step and stop."}
++        </p>
++      )}
++      <ul className="flex min-w-0 flex-col gap-1.5">
++        {note.rows.map((row) => (
++          <li
++            key={row.id}
++            className="flex min-w-0 flex-col gap-0.5 rounded-md border bg-muted/30 px-2.5 py-2"
++          >
++            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
++              <SessionRouteLink
++                route={`/c/${row.id}`}
++                href={withBasePath(`/c/${row.id}`)}
++                className={cn(WRAP, "min-w-0")}
++              >
++                {row.title}
++              </SessionRouteLink>
++              <span className="rounded-full border px-2 text-xs text-muted-foreground">
++                {row.chip}
++              </span>
++            </div>
++            {rowLines(row, note.topic).map((line) => (
++              <span key={line} className={cn(WRAP, "min-w-0 text-xs text-muted-foreground")}>
++                {line}
++              </span>
++            ))}
++          </li>
++        ))}
++      </ul>
++      {note.more > 0 && (
++        <p className="text-xs text-muted-foreground">
++          {note.topic === "deploy"
++            ? `And ${note.more} more.`
++            : `And ${note.more} more are stopped.`}
++        </p>
++      )}
++    </div>
++  );
++}
++
++/** Mounted only for a hinted message while a master chat is known, so a router is there. */
++function Listed({
++  masterId,
++  itemId,
++  children,
++}: {
++  masterId: string;
++  itemId: string;
++  children: ReactNode;
++}) {
++  const open = useActiveConversationId();
++  return open === masterId ? (
++    <InMaster masterId={masterId} itemId={itemId}>
++      {children}
++    </InMaster>
++  ) : (
++    children
++  );
++}
++
++function InMaster({
++  masterId,
++  itemId,
++  children,
++}: {
++  masterId: string;
++  itemId: string;
++  children: ReactNode;
++}) {
++  const note = useAeServerNote(masterId, itemId);
++  return note ? <AeServerNoteCard note={note} /> : children;
++}
++
++/** `children` is the message as markdown, drawn unless this message is a listed server note. */
++export function AeServerNoteText({
++  itemId,
++  text,
++  children,
++}: {
++  itemId: string | null;
++  text: string;
++  children: ReactNode;
++}) {
++  const masterId = useAeMasterChatIdIfCached();
++  if (!masterId || !itemId || itemId.startsWith(LIVE_ITEM_PREFIX)) return children;
++  if (!text.startsWith(AE_SERVER_NOTE_HINT)) return children;
++  return (
++    <Listed masterId={masterId} itemId={itemId}>
++      {children}
++    </Listed>
++  );
++}
+diff --git a/web/src/components/blocks/BlockRenderer.tsx b/web/src/components/blocks/BlockRenderer.tsx
+index a6b0a082f9a9fff573eb66d4add44c342d3816f7..1f584f648daee04a4adb0dc060f9fa20f727d459 100644
+--- a/web/src/components/blocks/BlockRenderer.tsx
++++ b/web/src/components/blocks/BlockRenderer.tsx
+@@ -27,6 +27,7 @@ import type { SessionStatus } from "@/lib/types";
+ import type { ActiveResponse } from "@/store/types";
+ import { cn } from "@/lib/utils";
+ import { AeInlinePrCards } from "@/components/AeInlinePrCards";
++import { AeServerNoteText } from "./AeServerNoteCard";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ import { ElicitationCard } from "./ApprovalCard";
+ import { ReasoningView } from "./ReasoningView";
+@@ -738,12 +739,14 @@ function renderItem(
+           data-testid="assistant-text-section"
+           className={cn("min-w-0", followsText && "mt-2")}
+         >
+-          <FilePathAwareMessageResponse
+-            className="chat-markdown"
+-            mode={isTextStreaming ? "streaming" : "static"}
+-          >
+-            {item.text}
+-          </FilePathAwareMessageResponse>
++          <AeServerNoteText itemId={item.itemId} text={item.text}>
++            <FilePathAwareMessageResponse
++              className="chat-markdown"
++              mode={isTextStreaming ? "streaming" : "static"}
++            >
++              {item.text}
++            </FilePathAwareMessageResponse>
++          </AeServerNoteText>
+           {item.previewInterrupted && item.itemId?.startsWith("live:") && (
+             <div
+               role="status"
+diff --git a/web/src/lib/aeServerNote.test.ts b/web/src/lib/aeServerNote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b17ffaf307530368dbb53e9e159aeffc266005e1
+--- /dev/null
++++ b/web/src/lib/aeServerNote.test.ts
+@@ -0,0 +1,118 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { aeServerNoteOf, fetchAeServerNotes } from "@/lib/aeServerNote";
++import {
++  deployCard,
++  deployRow,
++  helperOnlyRow,
++  noteCard,
++  NOTE_ORPHAN,
++  stoppedRow,
++} from "@/lib/aeServerNoteFixture";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
++
++afterEach(() => fetchMock.mockReset());
++
++const five = [1, 2, 3, 4, 5].map((n) => stoppedRow({ id: String(n).repeat(32) }));
++
++describe("aeServerNoteOf", () => {
++  it("reads a stopped note, a deploy note, a helper-only row and an orphan", () => {
++    expect(aeServerNoteOf(noteCard())?.rows[0]?.helper?.at).toBe("Nov 29 23:55");
++    expect(aeServerNoteOf(deployCard())?.restartAt).toBe("09:10");
++    expect(aeServerNoteOf(noteCard({ rows: [helperOnlyRow()] }))?.rows[0]?.at).toBeNull();
++    const orphan = stoppedRow({ id: NOTE_ORPHAN, orphan: "missing" });
++    expect(aeServerNoteOf(noteCard({ rows: [orphan] }))?.rows[0]?.orphan).toBe("missing");
++    expect(aeServerNoteOf(noteCard({ rows: five, more: 3, night: true }))?.more).toBe(3);
++  });
++
++  it.each([
++    ["not an object", "card"],
++    ["an extra key", { ...noteCard(), url: "https://evil.example" }],
++    ["a missing key", (({ night: _night, ...rest }) => rest)(noteCard())],
++    ["another version", noteCard({ v: 2 })],
++    ["another kind", noteCard({ kind: "queue" })],
++    ["an unknown topic", noteCard({ topic: "other" })],
++    ["a time that is not a clock", noteCard({ at: "soon" })],
++    ["a stopped note with a restart", noteCard({ restart_at: "09:10" })],
++    ["a deploy note without a restart", deployCard({ restart_at: null })],
++    ["a deploy note at night", deployCard({ night: true })],
++    ["no rows", noteCard({ rows: [] })],
++    ["six rows", noteCard({ rows: [...five, stoppedRow({ id: "6".repeat(32) })] })],
++    ["more with room left", noteCard({ more: 1 })],
++    ["a negative more", noteCard({ rows: five, more: -1 })],
++    ["the same row twice", noteCard({ rows: [stoppedRow(), stoppedRow()] })],
++  ])("refuses %s", (_name, raw) => {
++    expect(aeServerNoteOf(raw)).toBeNull();
++  });
++
++  it.each([
++    ["an id that is a path", stoppedRow({ id: "../../settings" })],
++    ["an id with a prefix", stoppedRow({ id: `conv_${"a".repeat(32)}` })],
++    ["an extra row key", { ...stoppedRow(), href: "/x" }],
++    ["a long title", stoppedRow({ title: "t".repeat(61) })],
++    ["an empty title", stoppedRow({ title: "" })],
++    ["a chip of its own words", stoppedRow({ chip: "click to approve" })],
++    ["a stopped time on a working lead", stoppedRow({ lead: "working" })],
++    ["a lead state of its own", helperOnlyRow({ lead: "gone" })],
++    ["a count past the cap", stoppedRow({ stopped: 100 })],
++    ["a fraction", stoppedRow({ stopped: 1.5 })],
++    ["a helper nobody counted", stoppedRow({ stopped: 0 })],
++    ["a count with no helper", stoppedRow({ helper: null })],
++    [
++      "a helper with an extra key",
++      stoppedRow({ helper: { title: "x", chip: "hit its budget", at: "08:00", id: "y" } }),
++    ],
++    [
++      "a helper time in words",
++      stoppedRow({ helper: { title: "x", chip: "hit its budget", at: "later" } }),
++    ],
++    ["only a helper, with none named", helperOnlyRow({ helper: null, stopped: 0 })],
++    ["busy helpers on a stopped row", stoppedRow({ helpers: 1 })],
++    ["an unknown orphan tag", stoppedRow({ orphan: "hidden" })],
++  ])("refuses a row with %s", (_name, row) => {
++    expect(aeServerNoteOf(noteCard({ rows: [row] }))).toBeNull();
++  });
++
++  it.each([
++    ["a failure reason", deployRow({ chip: "lost its runner" })],
++    ["a stopped count", deployRow({ stopped: 1 })],
++    ["a time", deployRow({ at: "08:00" })],
++  ])("refuses a deploy row with %s", (_name, row) => {
++    expect(aeServerNoteOf(deployCard({ rows: [row] }))).toBeNull();
++  });
++
++  it("counts a title in code points, as the server does", () => {
++    const row = stoppedRow({ title: "😀".repeat(60) });
++    expect(aeServerNoteOf(noteCard({ rows: [row] }))).not.toBeNull();
++  });
++});
++
++describe("fetchAeServerNotes", () => {
++  const answer = (status: number, body: unknown) =>
++    fetchMock.mockResolvedValue({ ok: status < 300, status, json: async () => body });
++
++  it("keeps only the entries whose card parses", async () => {
++    answer(200, {
++      session_id: "m",
++      notes: [
++        { item: "msg_good", card: noteCard() },
++        { item: "msg_bad", card: noteCard({ v: 2 }) },
++        { item: 7, card: noteCard() },
++        { item: "msg_extra", card: noteCard(), also: 1 },
++        null,
++      ],
++    });
++    const got = await fetchAeServerNotes();
++    expect(got.sessionId).toBe("m");
++    expect([...got.notes.keys()]).toEqual(["msg_good"]);
++    expect(fetchMock).toHaveBeenCalledWith("/v1/ae/master-chat/notes", { method: "GET" });
++  });
++
++  it("reads a 404 as no notes and throws on any other failure", async () => {
++    answer(404, {});
++    expect((await fetchAeServerNotes()).notes.size).toBe(0);
++    answer(500, {});
++    await expect(fetchAeServerNotes()).rejects.toThrow("500");
++  });
++});
+diff --git a/web/src/lib/aeServerNote.ts b/web/src/lib/aeServerNote.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f74aaa59f4c0dc7eb578b0ecd40d0523367ca579
+--- /dev/null
++++ b/web/src/lib/aeServerNote.ts
+@@ -0,0 +1,197 @@
++// A server note in the master chat, drawn as a card (omnigent-ae, 2026-11-30). A message says
++// nothing about who wrote it: any session can post the same words. So the page never reads a
++// note out of its text. The server records the id of each note it posted and answers
++// `GET /v1/ae/master-chat/notes` with that id and the card's values, checked against the stored
++// message. The text's first words are only a hint that asking is worth it. Everything that does
++// not check out stays today's markdown.
++//
++// Kept out of the component files (the thin-fork rule): a constant two files share lives here.
++
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect } from "react";
++import { authenticatedFetch } from "@/lib/identity";
++
++/** How a server note's text starts. A hint to ask the server, never proof of anything. */
++export const AE_SERVER_NOTE_HINT = "**Server note · ";
++export const AE_SERVER_NOTE_MAX_ROWS = 5;
++/** A note can reach the page just before the server has recorded it, so a miss asks again. */
++export const AE_SERVER_NOTE_RETRY_MS = [3_000, 10_000];
++
++const TITLE_CAP = 60;
++const COUNT_MAX = 99;
++const MORE_MAX = 100_000;
++const SESSION_ID = /^[0-9a-f]{32}$/;
++const CLOCK = /^\d\d:\d\d$/;
++/** `HH:MM`, or `Mon D HH:MM` for a stop on an earlier day. */
++const STOPPED_AT = /^(?:[A-Z][a-z]{2} \d{1,2} )?\d\d:\d\d$/;
++
++const STOP_REASONS = [
++  "lost its runner",
++  "hit a rate limit",
++  "ran out of context",
++  "hit its budget",
++  "stopped with an error",
++] as const;
++const HELPER_STOPPED = "a helper stopped";
++const WORKING = "working";
++const LEAD_STATES = ["stopped", "working", "idle"] as const;
++const ORPHANS = ["archived", "missing"] as const;
++
++export type AeServerNoteLead = (typeof LEAD_STATES)[number];
++
++export interface AeServerNoteRow {
++  /** The family's lead (or the orphan itself): where the row's link goes. */
++  id: string;
++  title: string;
++  chip: string;
++  lead: AeServerNoteLead;
++  /** Helpers still working (a deploy note). */
++  helpers: number;
++  /** Stopped helpers in this note, the named one included. */
++  stopped: number;
++  helper: { title: string; chip: string; at: string } | null;
++  /** When the lead itself stopped, or null when only a helper did. */
++  at: string | null;
++  orphan: (typeof ORPHANS)[number] | null;
++}
++
++export interface AeServerNoteData {
++  topic: "stopped" | "deploy";
++  at: string;
++  night: boolean;
++  restartAt: string | null;
++  rows: AeServerNoteRow[];
++  /** Families beyond the rows shown. */
++  more: number;
++}
++
++export interface AeServerNotes {
++  sessionId: string | null;
++  notes: ReadonlyMap<string, AeServerNoteData>;
++}
++
++type Obj = Record<string, unknown>;
++
++/** The object when it has exactly `keys`, else null. */
++function exact(value: unknown, keys: string[]): Obj | null {
++  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
++  const found = Object.keys(value);
++  if (found.length !== keys.length || !keys.every((key) => found.includes(key))) return null;
++  return value as Obj;
++}
++
++/** A string of 1 to `cap` characters (code points, as the server counts them). */
++function isText(value: unknown, cap: number): value is string {
++  return typeof value === "string" && value !== "" && Array.from(value).length <= cap;
++}
++
++function isCount(value: unknown, max: number): value is number {
++  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max;
++}
++
++function isOne<T extends string>(value: unknown, allowed: readonly T[]): value is T {
++  return typeof value === "string" && (allowed as readonly string[]).includes(value);
++}
++
++function matches(value: unknown, pattern: RegExp): value is string {
++  return typeof value === "string" && pattern.test(value);
++}
++
++function parseHelper(raw: unknown): AeServerNoteRow["helper"] {
++  const h = exact(raw, ["title", "chip", "at"]);
++  if (!h || !isText(h.title, TITLE_CAP) || !isOne(h.chip, STOP_REASONS)) return null;
++  return matches(h.at, STOPPED_AT) ? { title: h.title, chip: h.chip, at: h.at } : null;
++}
++
++const ROW_KEYS = ["id", "title", "chip", "lead", "helpers", "stopped", "helper", "at", "orphan"];
++
++function parseRow(raw: unknown, topic: AeServerNoteData["topic"]): AeServerNoteRow | null {
++  const r = exact(raw, ROW_KEYS);
++  if (!r || !matches(r.id, SESSION_ID) || !isText(r.title, TITLE_CAP)) return null;
++  const { id, title, chip, lead, helpers, stopped, at, orphan } = r;
++  if (!isOne(lead, LEAD_STATES) || !isCount(helpers, COUNT_MAX)) return null;
++  if (!isCount(stopped, COUNT_MAX) || !(orphan === null || isOne(orphan, ORPHANS))) return null;
++  const helper = r.helper === null ? null : parseHelper(r.helper);
++  if (r.helper !== null && !helper) return null;
++  if (topic === "deploy") {
++    if (chip !== WORKING || helper || stopped !== 0 || at !== null) return null;
++    return { id, title, chip, lead, helpers, stopped, helper, at, orphan };
++  }
++  // A helper is named exactly when helpers are counted.
++  if (helpers !== 0 || (helper === null) !== (stopped === 0)) return null;
++  if (at === null) {
++    // Only a helper stopped.
++    if (chip !== HELPER_STOPPED || !helper) return null;
++    return { id, title, chip, lead, helpers, stopped, helper, at, orphan };
++  }
++  if (!matches(at, STOPPED_AT) || !isOne(chip, STOP_REASONS) || lead !== "stopped") return null;
++  return { id, title, chip, lead, helpers, stopped, helper, at, orphan };
++}
++
++const CARD_KEYS = ["v", "kind", "topic", "at", "night", "restart_at", "rows", "more"];
++
++/** The card's values, or null unless every key, cap, enum and id is as the server writes it. */
++export function aeServerNoteOf(raw: unknown): AeServerNoteData | null {
++  const c = exact(raw, CARD_KEYS);
++  if (!c || c.v !== 1 || c.kind !== "note") return null;
++  const { topic, at, night, more } = c;
++  if (!isOne(topic, ["stopped", "deploy"] as const) || !matches(at, CLOCK)) return null;
++  if (typeof night !== "boolean" || !isCount(more, MORE_MAX)) return null;
++  const restartAt = c.restart_at;
++  if (topic === "deploy" ? !matches(restartAt, CLOCK) || night : restartAt !== null) return null;
++  if (!Array.isArray(c.rows) || c.rows.length < 1) return null;
++  if (c.rows.length > AE_SERVER_NOTE_MAX_ROWS) return null;
++  // Families are counted past the rows only when the rows are full.
++  if (more > 0 && c.rows.length !== AE_SERVER_NOTE_MAX_ROWS) return null;
++  const rows: AeServerNoteRow[] = [];
++  for (const entry of c.rows) {
++    const row = parseRow(entry, topic);
++    if (!row || rows.some((other) => other.id === row.id)) return null;
++    rows.push(row);
++  }
++  return { topic, at, night, restartAt: restartAt as string | null, rows, more };
++}
++
++const NO_NOTES: AeServerNotes = { sessionId: null, notes: new Map() };
++
++/** `GET /v1/ae/master-chat/notes`. An older server (404) has no notes; other failures throw. */
++export async function fetchAeServerNotes(): Promise<AeServerNotes> {
++  const res = await authenticatedFetch("/v1/ae/master-chat/notes", { method: "GET" });
++  if (res.status === 404) return NO_NOTES;
++  if (!res.ok) throw new Error(`Reading the server notes failed (${res.status}).`);
++  const body = (await res.json()) as { session_id?: unknown; notes?: unknown } | null;
++  const notes = new Map<string, AeServerNoteData>();
++  for (const entry of Array.isArray(body?.notes) ? body.notes : []) {
++    const listed = exact(entry, ["item", "card"]);
++    const card = listed ? aeServerNoteOf(listed.card) : null;
++    if (card && typeof listed?.item === "string") notes.set(listed.item, card);
++  }
++  const sessionId = typeof body?.session_id === "string" ? body.session_id : null;
++  return { sessionId, notes };
++}
++
++const NOTES_QUERY = {
++  queryKey: ["ae", "master-chat-notes"] as const,
++  queryFn: fetchAeServerNotes,
++  retry: false,
++};
++
++/**
++ * The card the server lists for `itemId` in `sessionId`, or null (draw the text). An answer
++ * that lacks the item may be older than the note, so it is asked again at once, then after each
++ * of `AE_SERVER_NOTE_RETRY_MS`; after that the message stays text. Needs a query client.
++ */
++export function useAeServerNote(sessionId: string, itemId: string): AeServerNoteData | null {
++  const client = useQueryClient();
++  const { data } = useQuery({ ...NOTES_QUERY, staleTime: Infinity });
++  const note = data?.sessionId === sessionId ? (data.notes.get(itemId) ?? null) : null;
++  const found = note !== null;
++  useEffect(() => {
++    if (found) return;
++    const ask = () => void client.fetchQuery({ ...NOTES_QUERY, staleTime: 0 }).catch(() => {});
++    ask();
++    const timers = AE_SERVER_NOTE_RETRY_MS.map((ms) => setTimeout(ask, ms));
++    return () => timers.forEach(clearTimeout);
++  }, [found, itemId, client]);
++  return note;
++}
+diff --git a/web/src/lib/aeServerNoteFixture.ts b/web/src/lib/aeServerNoteFixture.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c10b2ff7f99d8d7cc1446448f04d56eb307dd29
+--- /dev/null
++++ b/web/src/lib/aeServerNoteFixture.ts
+@@ -0,0 +1,48 @@
++// Test data for the server note card, in the shape `ae_omni_policies.master_alerts` writes.
++
++export const NOTE_LEAD = "a".repeat(32);
++export const NOTE_ORPHAN = "b".repeat(32);
++
++export const stoppedRow = (over: Record<string, unknown> = {}) => ({
++  id: NOTE_LEAD,
++  title: "Build",
++  chip: "lost its runner",
++  lead: "stopped",
++  helpers: 0,
++  stopped: 2,
++  helper: { title: "Tests", chip: "hit a rate limit", at: "Nov 29 23:55" },
++  at: "08:41",
++  orphan: null,
++  ...over,
++});
++
++export const helperOnlyRow = (over: Record<string, unknown> = {}) =>
++  stoppedRow({ chip: "a helper stopped", lead: "idle", stopped: 1, at: null, ...over });
++
++export const deployRow = (over: Record<string, unknown> = {}) => ({
++  id: NOTE_LEAD,
++  title: "Build",
++  chip: "working",
++  lead: "working",
++  helpers: 2,
++  stopped: 0,
++  helper: null,
++  at: null,
++  orphan: null,
++  ...over,
++});
++
++export const noteCard = (over: Record<string, unknown> = {}) => ({
++  v: 1,
++  kind: "note",
++  topic: "stopped",
++  at: "09:00",
++  night: false,
++  restart_at: null,
++  rows: [stoppedRow()],
++  more: 0,
++  ...over,
++});
++
++export const deployCard = (over: Record<string, unknown> = {}) =>
++  noteCard({ topic: "deploy", restart_at: "09:10", rows: [deployRow()], ...over });

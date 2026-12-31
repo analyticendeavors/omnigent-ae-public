@@ -1,0 +1,2936 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:21:44 -0800
+Subject: [PATCH] [ae-patch] Put this chat's questions and steps in one list,
+ draw a picture on each choice, fit the pane to a phone, and lead a folded
+ command with its destructive parts
+
+Waiting cards round 2 (omnigent-ae, 2026-12-10):
+
+- One list: this chat's question cards and its steps on the user share the
+  Waiting on you list, newest question open, the timeline folded to one line
+  under it (Show opens it). The pane caps at 45% of the window on a desktop.
+- Pictures: a card whose `choice_pictures` line up with its choices draws a
+  150 px picture on each choice tile; a tap opens a full-size viewer with
+  previous and next and a Pick button. Plain pictures show as a numbered strip.
+- Phone: no screen-filling pane; the pane fits what it holds, capped at 62%,
+  so the chat and message box stay in view. Buttons are 44 px tall and the
+  answer row stays pinned at the bottom of a long card.
+- Inbox: each row is a mini card with the full question, every choice, its
+  time, clear and Jump.
+- Choices: only the `recommended` choice is pink, with a Recommended badge;
+  tiles carry their detail line; vote and run cards have one reply box;
+  Explain more sits on the answer row.
+- Approvals: a folded destructive chain leads with its destructive commands,
+  a tag for each kind. A merge confirm shows the title wrapped to two lines.
+
+Tile columns follow the card's own width (container queries), so a window
+dragged between widths re-flows live: two plain tiles pair from a 300 px
+card, picture tiles and three or more tiles go two up from 440 px, and three
+plain tiles go three up from 600 px.
+---
+ web/src/components/AeActionDock.test.tsx      | 134 ++--
+ web/src/components/AeActionDock.tsx           |  92 +--
+ .../aeProgress/AeChoicePictures.tsx           | 267 +++++++
+ .../components/aeProgress/AeProgressSheet.tsx | 106 ++-
+ .../aeProgress/AeProgressTrack.test.tsx       |  35 +-
+ .../aeProgress/AeQuestionCards.test.tsx       | 131 +++-
+ .../components/aeProgress/AeQuestionCards.tsx | 663 ++++++++++--------
+ .../aeProgress/AeQuestionPane.stories.tsx     | 127 +++-
+ .../aeProgress/AeWaitingInbox.test.tsx        |  20 +-
+ .../components/aeProgress/AeWaitingInbox.tsx  | 200 +++---
+ .../blocks/AeApprovalSummary.test.tsx         |  26 +
+ .../components/blocks/AeApprovalSummary.tsx   |  55 +-
+ .../blocks/ApprovalCard.stories.tsx           |  14 +
+ web/src/lib/aeActionDock.test.ts              |   6 +
+ web/src/lib/aeActionDock.ts                   |  13 +-
+ web/src/lib/aeApprovalSummary.ts              |  30 +
+ web/src/lib/aeChoiceLook.test.ts              |  41 ++
+ web/src/lib/aeChoiceLook.ts                   |  40 ++
+ web/src/lib/aeTrayFit.ts                      |  14 +
+ web/src/lib/aeWaitingCards.ts                 |   4 +
+ 20 files changed, 1454 insertions(+), 564 deletions(-)
+ create mode 100644 web/src/components/aeProgress/AeChoicePictures.tsx
+ create mode 100644 web/src/lib/aeChoiceLook.test.ts
+ create mode 100644 web/src/lib/aeChoiceLook.ts
+ create mode 100644 web/src/lib/aeTrayFit.ts
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 9b6a100e9e00683e39bb260d3ec8d48212dee86c..73980e8248a554c305fceb0682edf5315ba1bf68 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -1539,6 +1539,18 @@ describe("the dock with the chat's progress", () => {
+     pressQuietly(screen.getByTestId("ae-dock-jump"));
+   });
+ 
++  it("a merge confirm shows the pull request's title in full, wrapped to two lines", async () => {
++    const title =
++      "Show what each choice does, add Explain more, and let every waiting item be cleared";
++    serveWithProgress({ 180: card(180, { title }) });
++    renderDock([`Opened ${url(180)}`]);
++    await screen.findByTestId("ae-progress-track");
++    pressQuietly(await screen.findByTestId("ae-dock-merge"));
++    const shown = screen.getByTestId("ae-dock-confirm-title");
++    expect(shown).toHaveTextContent(`#180 ${title}`);
++    expect(shown).toHaveClass("line-clamp-2", "wrap-anywhere");
++  });
++
+   it("the confirm tray's buttons never submit the message box", async () => {
+     serveWithProgress({ 180: card(180) });
+     renderDock([`Opened ${url(180)}`]);
+@@ -1569,7 +1581,7 @@ describe("the dock with the chat's progress", () => {
+     const tray = screen.getByTestId("ae-dock-tray");
+     expect(tray).toHaveAttribute("data-ae-tray", "timeline");
+     expect(screen.getByTestId("ae-dock-scroll")).toHaveClass(
+-      "max-h-[60dvh]",
++      "max-h-[45dvh]",
+       "overflow-y-auto",
+       // Up and down only, with a thin bar on a clear track. The 8 px gutter
+       // (-mx-2 px-2) is what keeps an open ask's tinted row unclipped.
+@@ -1585,75 +1597,25 @@ describe("the dock with the chat's progress", () => {
+     expect(screen.getByTestId("ae-dock-row")).toHaveTextContent("Run the inotify fix now");
+   });
+ 
+-  describe("on a phone the open timeline fills the screen", () => {
++  describe("on a phone the open timeline fits what it holds", () => {
+     beforeEach(() => {
+       viewport.mobile = true;
+     });
+ 
+-    it("marks the tray full, drops the cap and hides the message box until Close", async () => {
++    it("caps the pane at 62% and keeps the chat's message box and its draft", async () => {
+       const { track } = await renderBoth();
+       const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+       fireEvent.change(box, { target: { value: "half a thought" } });
+-      box.setSelectionRange(4, 4);
+-      const form = screen.getByTestId("form");
+-      // The form's class hides its card while anything in it carries the marker.
+-      expect(form).toHaveClass(
+-        "has-[[data-ae-full]]:[&_[data-composer-card]]:hidden",
+-        // The plan mode line under the card hides with it.
+-        "has-[[data-ae-full]]:[&_[data-testid=composer-status-line]]:hidden",
+-      );
+-      expect(form.matches(":has([data-ae-full])")).toBe(false);
+       fireEvent.click(track);
+       const tray = screen.getByTestId("ae-dock-tray");
+-      expect(tray).toHaveAttribute("data-ae-full");
+-      expect(form.matches(":has([data-ae-full])")).toBe(true);
+-      expect(screen.getByTestId("ae-dock-scroll")).not.toHaveClass("max-h-[60dvh]");
+-      expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("overflow-y-auto");
+-      // The dock row moves up for the Close row under it.
+-      expect(screen.getByTestId("ae-dock-row")).toHaveClass("bottom-[34px]");
+-      const close = screen.getByTestId("ae-full-close");
+-      expect(close).toHaveAttribute("type", "button");
+-      expect(close).toHaveTextContent("Close to type a message");
+-      pressQuietly(close);
+-      expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
++      expect(tray).not.toHaveAttribute("data-ae-full");
++      expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-md:max-h-[62dvh]");
++      // No screen-filling pane: the message box stays, with no Close row to get back to it.
+       expect(screen.queryByTestId("ae-full-close")).toBeNull();
+-      expect(form.matches(":has([data-ae-full])")).toBe(false);
+-      expect(screen.getByTestId("ae-dock-row")).toHaveClass("bottom-0");
+-      // Hidden, never unmounted: the same box with its draft and cursor.
++      expect(screen.getByTestId("form").matches(":has([data-ae-full])")).toBe(false);
+       expect(screen.getByRole("textbox", { name: "Message" })).toBe(box);
+       expect(box.value).toBe("half a thought");
+-      expect(box.selectionStart).toBe(4);
+-      expect(document.activeElement).toBe(track);
+-    });
+-
+-    it("a split pane keeps the desktop tray, though its frame is phone narrow", async () => {
+-      viewport.splitPane = true;
+-      const { track } = await renderBoth();
+-      fireEvent.click(track);
+-      expect(screen.getByTestId("ae-dock-tray")).not.toHaveAttribute("data-ae-full");
+-      expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-h-[60dvh]");
+-      expect(screen.queryByTestId("ae-full-close")).toBeNull();
+-    });
+-
+-    it("takes focus out of the hidden message box, so typing cannot reach its draft", async () => {
+-      const { track } = await renderBoth();
+-      const box = screen.getByRole("textbox", { name: "Message" });
+-      box.focus();
+-      expect(document.activeElement).toBe(box);
+-      // A phone tap leaves focus where it was; the click here moves none either.
+-      fireEvent.click(track);
+-      expect(screen.getByTestId("ae-dock-tray")).toHaveAttribute("data-ae-full");
+-      expect(document.activeElement).not.toBe(box);
+-    });
+-
+-    it("Escape on the Close row puts focus on the track, not the page", async () => {
+-      const { track } = await renderBoth();
+-      fireEvent.click(track);
+-      const close = screen.getByTestId("ae-full-close");
+-      close.focus();
+-      fireEvent.keyDown(document, { key: "Escape" });
+-      expect(screen.queryByTestId("ae-dock-tray")).toBeNull();
+-      expect(document.activeElement).toBe(track);
++      expect(screen.getByTestId("ae-dock-row")).toHaveClass("bottom-0");
+     });
+ 
+     it("re-measures when the bar moves without resizing: keyboard or chat column", async () => {
+@@ -1683,29 +1645,46 @@ describe("the dock with the chat's progress", () => {
+         const { track } = await renderBoth();
+         fireEvent.click(track);
+         const scroll = screen.getByTestId("ae-dock-scroll");
+-        expect(scroll.style.height).toBe("696px");
++        // 62% of jsdom's 768 px window, under the 692 px above the bar.
++        expect(scroll.style.maxHeight).toBe("476px");
++        expect(scroll.style.height).toBe("");
+         // A keyboard opens: iOS shrinks the shell, no window resize.
+         barTop = 400;
+         act(() => {
+           visual.dispatchEvent(new Event("resize"));
+         });
+-        expect(scroll.style.height).toBe("396px");
++        expect(scroll.style.maxHeight).toBe("392px");
+         barTop = 650;
+         act(() => {
+           visual.dispatchEvent(new Event("scroll"));
+         });
+-        expect(scroll.style.height).toBe("646px");
++        expect(scroll.style.maxHeight).toBe("476px");
+         // The chat column changes height and the bar rides along unresized.
+         const column = observers.find((one) => one.targets.includes(document.documentElement))!;
+-        barTop = 500;
++        barTop = 300;
+         act(() => column.fire());
+-        expect(scroll.style.height).toBe("496px");
++        expect(scroll.style.maxHeight).toBe("292px");
+       } finally {
+         rect.mockRestore();
+         vi.unstubAllGlobals();
+       }
+     });
+ 
++    it("a split pane keeps the desktop cap, though its frame is phone narrow", async () => {
++      viewport.splitPane = true;
++      const rect = vi
++        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
++        .mockImplementation(() => ({ top: 0, bottom: 700 }) as DOMRect);
++      try {
++        const { track } = await renderBoth();
++        fireEvent.click(track);
++        // 45% of the 768 px window.
++        expect(screen.getByTestId("ae-dock-scroll").style.maxHeight).toBe("345px");
++      } finally {
++        rect.mockRestore();
++      }
++    });
++
+     it("keeps the dock's list tray as it is", async () => {
+       const { listCaret } = await renderBoth();
+       fireEvent.click(listCaret);
+@@ -1714,11 +1693,10 @@ describe("the dock with the chat's progress", () => {
+     });
+   });
+ 
+-  it("on a desktop the timeline keeps its cap and the message box", async () => {
++  it("on a desktop the timeline caps at 45% and keeps the message box", async () => {
+     const { track } = await renderBoth();
+     fireEvent.click(track);
+-    expect(screen.getByTestId("ae-dock-tray")).not.toHaveAttribute("data-ae-full");
+-    expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-h-[60dvh]");
++    expect(screen.getByTestId("ae-dock-scroll")).toHaveClass("max-h-[45dvh]");
+     expect(screen.queryByTestId("ae-full-close")).toBeNull();
+     expect(screen.getByTestId("form").matches(":has([data-ae-full])")).toBe(false);
+   });
+@@ -2058,7 +2036,7 @@ describe("the dock with this chat's open questions", () => {
+     })),
+   };
+ 
+-  it("opens the tray on the questions, with the Timeline heading after them", async () => {
++  it("opens the tray on the questions and the chat's steps, the Timeline fold after them", async () => {
+     renderWithQuestions(PLAN_WITH_CARD, [ask(), OWNERS]);
+     await screen.findByTestId("ae-progress-left");
+     const track = screen.getByTestId("ae-progress-track");
+@@ -2066,23 +2044,22 @@ describe("the dock with this chat's open questions", () => {
+     pressQuietly(track);
+     const tray = within(screen.getByTestId("ae-dock-tray"));
+     const questions = tray.getByTestId("ae-questions");
+-    const heading = tray.getByRole("heading", { level: 2, name: "Timeline" });
++    const heading = tray.getByRole("heading", { level: 2, name: /^Timeline/ });
+     expect(questions.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+       Node.DOCUMENT_POSITION_FOLLOWING,
+     );
+     expect(within(questions).getByTestId("ae-q-card")).toHaveAttribute("data-item", "card_budget");
+-    expect(within(questions).getByTestId("ae-q-row")).toHaveAttribute("data-item", "card_owners");
+-    // The budget step shows as its card only; the step with no card stays in Your move.
+-    const moves = within(tray.getByTestId("ae-progress-your-move")).getAllByRole("listitem");
+-    expect(moves.map((one) => one.textContent)).toEqual([
++    // The budget step shows as its card only; the step with no card joins the list.
++    const rows = within(questions).getAllByTestId("ae-q-row");
++    expect(rows[0]).toHaveAttribute("data-item", "card_owners");
++    expect(rows.map((one) => one.textContent)).toEqual([
++      expect.stringMatching(/^TASKAdd two CODEOWNERS/),
+       expect.stringMatching(/^TASKSend the Find the Others reply/),
+     ]);
+-    expect(within(tray.getByTestId("ae-progress-your-move")).queryByText(/Vote on Follow/)).toBe(
+-      null,
+-    );
++    expect(within(questions).queryByText(/Vote on Follow/)).toBeNull();
++    expect(tray.queryByTestId("ae-progress-your-move")).toBeNull();
+     // Nothing in the cards submits the message box around the dock.
+     expectNoSubmitButtons();
+-    pressQuietly(within(questions).getByTestId("ae-q-answer"));
+     const reply = within(questions).getByTestId("ae-q-reply");
+     fireEvent.change(reply, { target: { value: "on it" } });
+     composerSubmit.mockClear();
+@@ -2156,7 +2133,10 @@ describe("the dock with this chat's open questions", () => {
+     pressQuietly(pill);
+     const tray = within(screen.getByTestId("ae-dock-tray"));
+     const inbox = tray.getByTestId("ae-progress-your-move");
+-    expect(within(inbox).getByTestId("ae-progress-move")).toHaveAttribute("data-item", "card_budget");
++    expect(within(inbox).getByTestId("ae-progress-move")).toHaveAttribute(
++      "data-item",
++      "card_budget",
++    );
+     expect(within(inbox).queryByTestId("ae-questions")).toBeNull();
+     expect(pill).toHaveAttribute("aria-expanded", "true");
+   });
+diff --git a/web/src/components/AeActionDock.tsx b/web/src/components/AeActionDock.tsx
+index 20bb4f7f11cc86ace23e6e4478b542c5f4689ce4..93be5bbdebcca05e4079f5111d0d20d58c7bd5a8 100644
+--- a/web/src/components/AeActionDock.tsx
++++ b/web/src/components/AeActionDock.tsx
+@@ -44,7 +44,8 @@ import { useAeProgress } from "@/hooks/useAeProgress";
+ import { useAeSwitchClaudeAccount } from "@/hooks/useAeSwitchClaudeAccount";
+ import { useAeUpdateBranch } from "@/hooks/useAeUpdateBranch";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+-import { aeChatColumn, aeChatHeaderBottom, aeFullPaneHeight } from "@/lib/aeFullPane";
++import { aeChatColumn } from "@/lib/aeFullPane";
++import { aeTrayShare } from "@/lib/aeTrayFit";
+ import { isAeSplitPane } from "@/lib/aeSplitLayout";
+ import {
+   type AeBranchUpdate,
+@@ -177,7 +178,18 @@ function ItemIcon({ item }: { item: AeDockItem }) {
+ }
+ 
+ /** The words after the icon: the question, the limit, or the number and its state. */
+-function ItemBody({ item, now, expanded }: { item: AeDockItem; now: number; expanded: boolean }) {
++function ItemBody({
++  item,
++  now,
++  expanded,
++  wrap = false,
++}: {
++  item: AeDockItem;
++  now: number;
++  expanded: boolean;
++  /** A pull request's title wraps onto two lines (its merge confirm is open under it). */
++  wrap?: boolean;
++}) {
+   if (item.kind === "limit") {
+     const text = aeLimitGateText(item.gate, now);
+     return (
+@@ -259,7 +271,14 @@ function ItemBody({ item, now, expanded }: { item: AeDockItem; now: number; expa
+           #{item.number}
+         </a>
+       </AePrLinkHoverCard>
+-      <span className="min-w-0 truncate text-muted-foreground" title={detail} data-ae-lead-text="">
++      <span
++        className={cn(
++          "min-w-0 text-muted-foreground",
++          wrap ? "line-clamp-2 wrap-anywhere" : "truncate",
++        )}
++        title={wrap ? undefined : detail}
++        data-ae-lead-text=""
++      >
+         {detail}
+       </span>
+     </>
+@@ -634,6 +653,15 @@ function DockConfirm({
+       className={cn("@container/aepr pb-2", alone && "pt-1 [&>[role=group]]:border-t-0")}
+       data-testid="ae-dock-confirm"
+     >
++      {/* Its own tray, under a strip that cuts the title: the title in full, two lines at most. */}
++      {alone && (
++        <p
++          className="mb-1 line-clamp-2 text-[13px] wrap-anywhere text-muted-foreground"
++          data-testid="ae-dock-confirm-title"
++        >
++          <b className="font-semibold text-foreground">#{item.number}</b> {item.card.title}
++        </p>
++      )}
+       <ConfirmMerge
+         card={item.card}
+         updateWaiting={updateWaiting}
+@@ -732,7 +760,7 @@ function useAeBadgeCompaction(
+  * The timeline tray also stops short of the viewport's top. The
+  * cap is written to the element, so it holds before the scroll to the timeline.
+  */
+-function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full = false) {
++function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, phone = false) {
+   useLayoutEffect(() => {
+     const scroller = ref.current;
+     const tray = scroller?.parentElement;
+@@ -742,10 +770,8 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full
+       // The tray sits on the bar, so its bottom is the bar's top. Its own
+       // padding and border take room above the scroll area.
+       const chrome = scroller.getBoundingClientRect().top - box.top;
+-      // On a phone the pane fills the chat down from its header: a set height, no cap.
+-      const fill = full ? aeFullPaneHeight(box.bottom, aeChatHeaderBottom(tray), chrome) : null;
+-      const cap = full ? null : aeTrayMaxHeight(window.innerHeight, box.bottom, chrome);
+-      scroller.style.height = fill === null ? "" : `${fill}px`;
++      // As tall as its content, capped at a share of the window (the chat stays in view).
++      const cap = aeTrayMaxHeight(window.innerHeight, box.bottom, chrome, aeTrayShare(phone));
+       scroller.style.maxHeight = cap === null ? "" : `${cap}px`;
+     };
+     measure();
+@@ -774,10 +800,9 @@ function useAeTrayCap(ref: RefObject<HTMLDivElement | null>, open: boolean, full
+       window.removeEventListener("resize", measure);
+       visual?.removeEventListener("resize", measure);
+       visual?.removeEventListener("scroll", measure);
+-      scroller.style.height = "";
+       scroller.style.maxHeight = "";
+     };
+-  }, [ref, open, full]);
++  }, [ref, open, phone]);
+ }
+ 
+ /** Nothing outside a query client (isolated composer tests render without one). */
+@@ -862,7 +887,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   // One clock for the progress button, its label and the timeline.
+   const nowMs = useAeProgressNow();
+   const [tray, setTray] = useState<HTMLDivElement | null>(null);
+-  const closeRef = useRef<HTMLButtonElement>(null);
+   useAeDockLift(tray);
+   const leadRef = useRef<HTMLDivElement>(null);
+   const badgesRef = useRef<HTMLDivElement>(null);
+@@ -879,8 +903,8 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const summary = aeDockSummary(items);
+   const timelineOpen = openTray === "timeline" && sheet;
+   // A phone's viewport, never a split pane: each pane is a frame that can be narrower
+-  // than the phone breakpoint on a desktop, and keeps the desktop tray.
+-  const full = useIsMobileViewport() && !isAeSplitPane() && timelineOpen;
++  // than the phone breakpoint on a desktop, and keeps the desktop tray's cap.
++  const phone = useIsMobileViewport() && !isAeSplitPane();
+   // "confirm": opened by Merge on the strip. With the track the tray holds only
+   // that confirm; without one it is the list, the confirm in its line.
+   const confirmOnly = openTray === "confirm" && pane;
+@@ -893,14 +917,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+   const open = timelineOpen || dockOpen;
+   const listOpen = dockOpen && !confirmOnly;
+   // Before paint, so the capped height holds from the first frame.
+-  useAeTrayCap(scrollerRef, timelineOpen, full);
+-  // The hidden message box must not keep focus: typing and Enter would go to its draft.
+-  useEffect(() => {
+-    const active = document.activeElement;
+-    if (full && active instanceof HTMLElement && active.closest("[data-composer-card]")) {
+-      active.blur();
+-    }
+-  }, [full]);
++  useAeTrayCap(scrollerRef, timelineOpen, phone);
+   useLayoutEffect(() => {
+     const scroller = listRef.current;
+     if (!dockOpen || !scrollTo || !scroller) return;
+@@ -918,8 +935,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key !== "Escape") return;
+       // Focus inside the tray would be lost with it.
+-      // The Close row sits under the bar, outside the tray, and goes with it too.
+-      if (tray?.contains(document.activeElement) || document.activeElement === closeRef.current) {
++      if (tray?.contains(document.activeElement)) {
+         const opener = openerRef.current;
+         // A strip button leaves the page when the list opens.
+         (opener?.isConnected ? opener : (trackRef.current ?? caretRef.current))?.focus();
+@@ -1065,7 +1081,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           data-testid="ae-dock-row"
+           className={cn(
+             "absolute inset-x-0 flex h-7 items-center gap-1.5 border-t border-border/60 md:h-[30px] md:gap-2",
+-            full ? "bottom-[34px]" : "bottom-0",
++            "bottom-0",
+             COMPOSER_CONTENT_INSET_CLASS,
+           )}
+         >
+@@ -1159,7 +1175,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           ref={setTray}
+           data-testid="ae-dock-tray"
+           data-ae-tray={timelineOpen ? "timeline" : "dock"}
+-          data-ae-full={full ? "" : undefined}
+         >
+           <div
+             ref={scrollerRef}
+@@ -1172,7 +1187,7 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+                   // track colour off the card.
+                   cn(
+                     "relative -mx-2 overflow-x-hidden overflow-y-auto overscroll-contain border-b border-border/60 px-2 [scrollbar-color:var(--muted-foreground)_transparent] [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground [&::-webkit-scrollbar-track]:bg-transparent",
+-                    !full && "max-h-[60dvh]",
++                    "max-h-[45dvh] max-md:max-h-[62dvh]",
+                   )
+                 : // Under the track a line parts the list from row 1.
+                   pane
+@@ -1204,9 +1219,14 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+                     ) : (
+                       // The strip already shows the item its confirm is for.
+                       listOpen && (
+-                        <div className="flex h-[30px] min-w-0 items-center gap-2">
++                        <div
++                          className={cn(
++                            "flex min-w-0 items-center gap-2",
++                            confirming === item.key ? "min-h-[30px] py-1" : "h-[30px]",
++                          )}
++                        >
+                           <ItemIcon item={item} />
+-                          <ItemBody item={item} now={now} expanded />
++                          <ItemBody item={item} now={now} expanded wrap={confirming === item.key} />
+                           <span className="flex-1" />
+                           {actions(item, true)}
+                         </div>
+@@ -1231,22 +1251,6 @@ function Dock({ sessionId, onSwitchModel }: { sessionId?: string; onSwitchModel?
+           </div>
+         </div>
+       )}
+-      {full && (
+-        // Where the message box was, which comes back (draft kept) when this closes.
+-        <button
+-          ref={closeRef}
+-          type="button"
+-          className="absolute inset-x-0 bottom-0 flex h-[34px] items-center justify-center border-t border-border/60 text-[13px] text-muted-foreground hover:text-foreground"
+-          onClick={() => {
+-            toggle(null);
+-            // The button goes with the pane: focus lands on the track that opened it.
+-            trackRef.current?.focus();
+-          }}
+-          data-testid="ae-full-close"
+-        >
+-          Close to type a message
+-        </button>
+-      )}
+     </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeChoicePictures.tsx b/web/src/components/aeProgress/AeChoicePictures.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..44e84f86c40f4d6291c4eac6ef145388f527065e
+--- /dev/null
++++ b/web/src/components/aeProgress/AeChoicePictures.tsx
+@@ -0,0 +1,267 @@
++// Pictures on a waiting card (omnigent-ae, 2026-12-10, waiting cards round 2): a picture per
++// choice draws on that choice's tile at 150 px, and a tap opens it full size with the choice's
++// Pick button; plain pictures that do not map to choices draw as a numbered strip that opens the
++// same viewer without Pick. Pictures load through the chat's image cache.
++
++import { useEffect, useRef, useState } from "react";
++import { createPortal } from "react-dom";
++import type { ChatImageResult } from "@/lib/aeChatImageCache";
++import {
++  type AeWaitingPicture,
++  aeAcquireWaitingPicture,
++  aeWaitingPictureName,
++} from "@/lib/aeWaitingCards";
++import { cn } from "@/lib/utils";
++
++const PRIMARY_44 =
++  "inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-brand-accent bg-brand-accent px-4 text-[14px] font-semibold text-white hover:bg-brand-accent/85 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50";
++const ROUND =
++  "flex cursor-pointer items-center justify-center border border-[#4a4d57] bg-[#1f2026] text-[#f1f1f3] hover:bg-[#2b2d35] focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none";
++const ZOOM =
++  "pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-[7px] border border-[#4a4d57] bg-[#0e1013]/80 px-[7px] py-0.5 text-[11.5px] font-semibold text-[#f1f1f3]";
++const NUM =
++  "inline-flex size-5 flex-none items-center justify-center rounded-full bg-[#f1f1f3] text-xs font-bold text-[#11171c]";
++
++/** A picture read through the chat's image cache; its entry is released on unmount. */
++export function useAeWaitingPicture(picture: AeWaitingPicture): ChatImageResult | null {
++  const [state, setState] = useState<ChatImageResult | null>(null);
++  const { session_id: sessionId, path } = picture;
++  // Keyed by chat and path, so a poll's fresh copy of the same picture reads nothing again.
++  useEffect(() => {
++    let cancelled = false;
++    const use = aeAcquireWaitingPicture({ session_id: sessionId, path });
++    void use.promise.then((result) => {
++      if (!cancelled) setState(result);
++    });
++    return () => {
++      cancelled = true;
++      use.release();
++    };
++  }, [sessionId, path]);
++  return state;
++}
++
++/** The picture itself, cropped to the top at a set height, or a placeholder while it loads. */
++function Thumb({ picture, height }: { picture: AeWaitingPicture; height: number }) {
++  const state = useAeWaitingPicture(picture);
++  const name = aeWaitingPictureName(picture.path);
++  if (state?.kind === "ready") {
++    return (
++      <img
++        src={state.src}
++        alt={name}
++        style={{ height }}
++        className="block w-full rounded-md border border-white/[0.12] object-cover object-top"
++        data-testid="ae-q-thumb"
++      />
++    );
++  }
++  return (
++    <span
++      style={{ height }}
++      className="flex w-full items-center justify-center rounded-md border border-border bg-muted/40 text-[11px] text-muted-foreground"
++    >
++      {state === null ? "…" : "No preview"}
++    </span>
++  );
++}
++
++/** A tap target over a picture that opens it full size; the "Full size" mark sits on it. */
++export function AePictureButton({
++  picture,
++  height,
++  label,
++  number,
++  onOpen,
++  disabled,
++}: {
++  picture: AeWaitingPicture;
++  height: number;
++  /** What the picture shows, for its accessible name. */
++  label: string;
++  /** The strip's number badge, bottom left. */
++  number?: number;
++  onOpen: () => void;
++  disabled?: boolean;
++}) {
++  return (
++    <button
++      type="button"
++      className="relative block w-full cursor-zoom-in rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default"
++      aria-label={`Open full size: ${label}`}
++      disabled={disabled}
++      onClick={onOpen}
++      data-testid="ae-q-picture"
++    >
++      <Thumb picture={picture} height={height} />
++      <span aria-hidden="true" className={ZOOM}>
++        ⤢ Full size
++      </span>
++      {number !== undefined && (
++        <span aria-hidden="true" className={cn(NUM, "absolute bottom-1.5 left-1.5")}>
++          {number}
++        </span>
++      )}
++    </button>
++  );
++}
++
++/** Plain pictures as a numbered strip, each opening the viewer; they wrap on a narrow card. */
++export function AePictureStrip({
++  pictures,
++  onOpen,
++}: {
++  pictures: readonly AeWaitingPicture[];
++  onOpen: (index: number) => void;
++}) {
++  return (
++    <div className="mt-1 mb-2 flex flex-wrap gap-2" data-testid="ae-q-strip">
++      {pictures.map((picture, index) => {
++        const name = aeWaitingPictureName(picture.path);
++        return (
++          // oxlint-disable-next-line no-array-index-key -- the card's own order, never reordered
++          <figure key={index} className="m-0 max-w-full min-w-[140px] flex-1" title={picture.path}>
++            <AePictureButton
++              picture={picture}
++              height={170}
++              label={`picture ${index + 1}, ${name}`}
++              number={index + 1}
++              onOpen={() => onOpen(index)}
++            />
++            <figcaption className="mt-1 text-[11.5px] wrap-anywhere text-muted-foreground">
++              {name}
++            </figcaption>
++          </figure>
++        );
++      })}
++    </div>
++  );
++}
++
++/**
++ * The full-size viewer: the picture as large as the window allows, ‹ › between the card's
++ * pictures, its number and caption, and Pick when the pictures belong to choices. Escape, ×
++ * or a tap on the backdrop closes it, and the focus goes back to what opened it.
++ */
++export function AePictureViewer({
++  pictures,
++  captions,
++  index,
++  onIndex,
++  onClose,
++  onPick,
++}: {
++  pictures: readonly AeWaitingPicture[];
++  /** A caption per picture: the choice it belongs to, or its file name. */
++  captions: readonly string[];
++  index: number;
++  onIndex: (index: number) => void;
++  onClose: () => void;
++  /** Pick the shown picture's choice; left out for pictures that are not choices. */
++  onPick?: (index: number) => void;
++}) {
++  const opener = useRef<Element | null>(null);
++  const first = useRef<HTMLButtonElement>(null);
++  const closeRef = useRef<HTMLButtonElement>(null);
++  const many = pictures.length > 1;
++  const go = (step: number) => onIndex((index + step + pictures.length) % pictures.length);
++  useEffect(() => {
++    opener.current = document.activeElement;
++    (first.current ?? closeRef.current)?.focus();
++    return () => {
++      if (opener.current instanceof HTMLElement) opener.current.focus();
++    };
++  }, []);
++  const picture = pictures[index];
++  if (!picture) return null;
++  const caption = captions[index] ?? aeWaitingPictureName(picture.path);
++  return createPortal(
++    <div
++      role="dialog"
++      aria-modal="true"
++      aria-label={`Picture ${index + 1} of ${pictures.length}: ${caption}`}
++      className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-2.5 bg-[#050608]/90 p-4 text-[#f1f1f3]"
++      onClick={(event) => {
++        if (event.target === event.currentTarget) onClose();
++      }}
++      onKeyDown={(event) => {
++        if (event.key === "Escape") {
++          event.stopPropagation();
++          onClose();
++        } else if (many && event.key === "ArrowRight") go(1);
++        else if (many && event.key === "ArrowLeft") go(-1);
++      }}
++      data-testid="ae-q-viewer"
++    >
++      <button
++        ref={closeRef}
++        type="button"
++        aria-label="Close the picture"
++        className={cn(ROUND, "absolute top-3 right-3.5 size-11 rounded-full text-lg")}
++        onClick={onClose}
++        data-testid="ae-q-viewer-close"
++      >
++        ×
++      </button>
++      {many && (
++        <>
++          <button
++            type="button"
++            aria-label="Previous picture"
++            className={cn(ROUND, "absolute top-[45%] left-3.5 h-16 w-11 rounded-[10px] text-2xl")}
++            onClick={() => go(-1)}
++            data-testid="ae-q-viewer-prev"
++          >
++            ‹
++          </button>
++          <button
++            type="button"
++            aria-label="Next picture"
++            className={cn(ROUND, "absolute top-[45%] right-3.5 h-16 w-11 rounded-[10px] text-2xl")}
++            onClick={() => go(1)}
++            data-testid="ae-q-viewer-next"
++          >
++            ›
++          </button>
++        </>
++      )}
++      <ViewerImage key={`${index}:${picture.path}`} picture={picture} />
++      <div className="flex items-center gap-2.5 text-[13px]">
++        <span className={NUM}>{index + 1}</span>
++        <b className="wrap-anywhere">{caption}</b>
++        {many && (
++          <span className="whitespace-nowrap text-[#b3b8c1]">
++            · {index + 1} of {pictures.length}
++          </span>
++        )}
++      </div>
++      {onPick && (
++        <button
++          ref={first}
++          type="button"
++          className={PRIMARY_44}
++          onClick={() => onPick(index)}
++          data-testid="ae-q-viewer-pick"
++        >
++          Pick {caption}
++        </button>
++      )}
++    </div>,
++    document.body,
++  );
++}
++
++function ViewerImage({ picture }: { picture: AeWaitingPicture }) {
++  const state = useAeWaitingPicture(picture);
++  const name = aeWaitingPictureName(picture.path);
++  return state?.kind === "ready" ? (
++    <img
++      src={state.src}
++      alt={name}
++      className="max-h-[72%] max-w-[92%] rounded-lg border border-[#4a4d57] object-contain"
++      data-testid="ae-q-viewer-img"
++    />
++  ) : (
++    <span className="text-[13px] text-[#b3b8c1]">{state === null ? "Loading…" : "No preview"}</span>
++  );
++}
+diff --git a/web/src/components/aeProgress/AeProgressSheet.tsx b/web/src/components/aeProgress/AeProgressSheet.tsx
+index 7d8ef634fe7671bca1db526fe51a58a47f74e11f..d26a491f7bd6a457f9f4e028e7478c4c562097dd 100644
+--- a/web/src/components/aeProgress/AeProgressSheet.tsx
++++ b/web/src/components/aeProgress/AeProgressSheet.tsx
+@@ -635,9 +635,30 @@ function Unplaced({ messages }: { messages: AeProgressUnplaced[] }) {
+ 
+ const NO_QUESTIONS: readonly AeWaitingItem[] = [];
+ 
++/** The folded timeline's one line: "5 left · 1 running · about 12:06 PM", or done of total. */
++function FoldedSummary({ view, nowMs }: { view: AeProgressView; nowMs: number }) {
++  if (!view.plan) return `${aeCountText(view)} done`;
++  const { running } = aeBucketCounts(view.plan);
++  const finish = aeMachineFinishText(view, undefined, nowMs);
++  return (
++    <>
++      {aeLeftText(view.plan.left)}
++      {running > 0 && (
++        <>
++          {" · "}
++          <span className="text-brand-accent">{running} running</span>
++        </>
++      )}
++      {finish !== null && finish !== "unknown" && ` · ${finish}`}
++    </>
++  );
++}
++
+ /**
+- * This chat's open questions first (`aeChatQuestions`), then a view that has a record
+- * (`aeProgressShows`); with no record, the questions alone.
++ * This chat's open questions and its steps on the user in one list (`aeChatQuestions`, then
++ * the steps), then a view that has a record (`aeProgressShows`); with no record, the questions
++ * alone. While the list shows, the timeline folds to one line under it (Show opens it), and the
++ * Your move box keeps only the other chats' waits.
+  */
+ export function AeProgressSheet({
+   view,
+@@ -655,14 +676,41 @@ export function AeProgressSheet({
+   /** This chat's open question cards, newest first. */
+   questions?: readonly AeWaitingItem[];
+ }) {
++  const [unfolded, setUnfolded] = useState(false);
++  const foldId = useId();
+   const seen = useAeProgressSeen(view?.plan ? sessionId : null);
+   // A card the list dropped while held (a typed reply) keeps the section open.
+   const hold = useAeCardHold(sessionId);
+   // Everything else waiting on the user, every chat's, in the Your move box.
+   const waiting = useAeWaitingList().data?.items;
+   const inbox = aeInboxItems(waiting, view, sessionId);
+-  const inboxBox = inbox.length > 0 && (
+-    <AeWaitingInbox items={inbox} sessionId={sessionId} nowMs={nowMs} />
++  const list = Boolean(sessionId) && (questions.length > 0 || hold !== null);
++  // This chat's steps join its questions' list; a stopped chat's line stays in the box.
++  const ownStep = (item: AeWaitingItem) =>
++    list && item.session_id === sessionId && item.kind !== "stopped";
++  const steps = inbox.filter(ownStep);
++  const others = inbox.filter((item) => !ownStep(item));
++  const inboxBox = others.length > 0 && (
++    <AeWaitingInbox items={others} sessionId={sessionId} nowMs={nowMs} />
++  );
++  const folded = list && view !== null && !unfolded;
++  const timeline = view && (
++    <>
++      {view.plan && <SinceBand seen={seen} nowMs={nowMs} />}
++      {!list && heading}
++      {view.plan ? (
++        <>
++          <PlanHeader view={view} nowMs={nowMs} />
++          <MachineFinish view={view} seen={seen} nowMs={nowMs} />
++          {inboxBox}
++        </>
++      ) : (
++        <OldHeader view={view} nowMs={nowMs} />
++      )}
++      {!view.plan && inboxBox}
++      <Asks view={view} nowMs={nowMs} />
++      <Unplaced messages={view.unplaced} />
++    </>
+   );
+   return (
+     <div
+@@ -671,24 +719,40 @@ export function AeProgressSheet({
+       data-testid="ae-progress-sheet"
+       className="pb-2 text-sm"
+     >
+-      {sessionId && (questions.length > 0 || hold !== null) && (
+-        <AeQuestionCards items={questions} sessionId={sessionId} />
++      {list && sessionId && (
++        <AeQuestionCards items={questions} steps={steps} sessionId={sessionId} />
++      )}
++      {list && view && (
++        // The tray's heading, as a fold: one line under the list, Show opens the timeline.
++        <h2 className="mt-2 border-t border-border/60 pt-2">
++          <button
++            type="button"
++            aria-expanded={!folded}
++            aria-controls={folded ? undefined : foldId}
++            onClick={() => setUnfolded((was) => !was)}
++            className="flex w-full cursor-pointer items-baseline justify-between gap-3 rounded text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none max-md:min-h-11 max-md:items-center"
++            data-testid="ae-timeline-fold"
++          >
++            <span className={cn(LABEL, "shrink-0")}>Timeline</span>
++            <span className="min-w-0 flex-1 truncate text-right text-[13px] font-normal text-muted-foreground">
++              {folded && <FoldedSummary view={view} nowMs={nowMs} />}
++            </span>
++            <span className="shrink-0 text-[13px] font-normal text-link">
++              {folded ? "Show ›" : "Hide ‹"}
++            </span>
++          </button>
++        </h2>
++      )}
++      {folded ? (
++        inboxBox
++      ) : list && view ? (
++        <div id={foldId}>{timeline}</div>
++      ) : (
++        <>
++          {timeline}
++          {!view && inboxBox}
++        </>
+       )}
+-      {view?.plan && <SinceBand seen={seen} nowMs={nowMs} />}
+-      {view && heading}
+-      {view &&
+-        (view.plan ? (
+-          <>
+-            <PlanHeader view={view} nowMs={nowMs} />
+-            <MachineFinish view={view} seen={seen} nowMs={nowMs} />
+-            {inboxBox}
+-          </>
+-        ) : (
+-          <OldHeader view={view} nowMs={nowMs} />
+-        ))}
+-      {!view?.plan && inboxBox}
+-      {view && <Asks view={view} nowMs={nowMs} />}
+-      {view && <Unplaced messages={view.unplaced} />}
+     </div>
+   );
+ }
+diff --git a/web/src/components/aeProgress/AeProgressTrack.test.tsx b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+index 9adc0e9b14cb69e5dce389849534918612fb0b86..61845849a8ce4327399510c340d9f20caa8e987a 100644
+--- a/web/src/components/aeProgress/AeProgressTrack.test.tsx
++++ b/web/src/components/aeProgress/AeProgressTrack.test.tsx
+@@ -1,13 +1,5 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import {
+-  act,
+-  cleanup,
+-  fireEvent,
+-  render,
+-  screen,
+-  waitFor,
+-  within,
+-} from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -476,8 +468,8 @@ describe("progress sheet from a newer server", () => {
+     expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 2$/);
+     const moves = strip.getAllByRole("listitem");
+     expect(moves.map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^TASKVote on Follow, On-sale, Access.*since 8:59/),
+-      expect.stringMatching(/^TASKSend the Find the Others reply.*since 9:41/),
++      expect.stringMatching(/^TASKsince 8:59.*Vote on Follow, On-sale, Access/),
++      expect.stringMatching(/^TASKsince 9:41.*Send the Find the Others reply/),
+     ]);
+   });
+ 
+@@ -745,17 +737,26 @@ describe("questions first in the open pane", () => {
+     expect(within(sheet).queryByRole("heading", { name: "Timeline" })).toBeNull();
+   });
+ 
+-  it("puts the questions above the plan and drops the step a card covers from Your move", async () => {
++  it("lists the chat's uncovered steps under its questions, the timeline folded below", async () => {
+     setup(plan({ cards: { s11: "card_budget" } }), null, [question()]);
+     const sheet = await openSheet();
+     const cards = within(sheet).getByTestId("ae-questions");
++    // The step a card covers drops; the other joins the list, not a Your move box.
++    expect(
++      within(cards)
++        .getAllByTestId("ae-q-row")
++        .map((row) => row.textContent),
++    ).toEqual([expect.stringMatching(/^TASKSend the Find the Others reply/)]);
++    expect(screen.queryByTestId("ae-progress-your-move")).toBeNull();
++    // The timeline folds to one line under the list; Show opens it there.
++    const fold = within(sheet).getByTestId("ae-timeline-fold");
++    expect(fold).toHaveAttribute("aria-expanded", "false");
++    expect(fold).toHaveTextContent(/^Timeline15 left.*Show ›$/);
++    expect(within(sheet).queryByRole("heading", { level: 3, name: "15 left" })).toBeNull();
++    fireEvent.click(fold);
+     const header = within(sheet).getByRole("heading", { level: 3, name: "15 left" });
+     expect(cards.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+-    const strip = within(screen.getByTestId("ae-progress-your-move"));
+-    expect(strip.getByRole("heading")).toHaveTextContent(/^Your move · 1$/);
+-    expect(strip.getAllByRole("listitem").map((one) => one.textContent)).toEqual([
+-      expect.stringMatching(/^TASKSend the Find the Others reply/),
+-    ]);
++    expect(fold).toHaveTextContent(/Hide ‹$/);
+   });
+ 
+   it("hides Your move when every reachable step has its card above", async () => {
+diff --git a/web/src/components/aeProgress/AeQuestionCards.test.tsx b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+index a79ddebf994c158fe41516139d73f14eb2898c4e..6f306be3fcd4030c4d05c24e72c3362e29601ee3 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.test.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.test.tsx
+@@ -68,6 +68,15 @@ const TASK = item({
+   url: `/c/${SID}?message=resp_2`,
+ });
+ 
++// An older decision, whose row's Answer opens it as the full card.
++const OWNERS = item({
++  id: "card_owners",
++  text: "Who owns the picture pin tests?",
++  choices: ["Me", "The team"],
++  asked_at: 1_796_840_000,
++  url: `/c/${SID}?message=resp_2`,
++});
++
+ const queue = () => useChatStore.getState().queuedMessages;
+ const texts = () => queue().map((m) => m.text);
+ const LINE = (answer: string, id = "card_budget", q = item({}).text) =>
+@@ -91,10 +100,11 @@ function renderCards(
+   items: AeWaitingItem[],
+   sessionId = SID,
+   client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
++  steps: AeWaitingItem[] = [],
+ ) {
+   const view = render(
+     <QueryClientProvider client={client}>
+-      <AeQuestionCards items={items} sessionId={sessionId} />
++      <AeQuestionCards items={items} steps={steps} sessionId={sessionId} />
+     </QueryClientProvider>,
+   );
+   return {
+@@ -192,18 +202,42 @@ describe("AeQuestionCards", () => {
+   });
+ 
+   it("turns a row into the full card on Answer, and keeps it across a poll", () => {
+-    const view = renderCards([item({}), TASK]);
++    const view = renderCards([item({}), OWNERS]);
+     fireEvent.click(screen.getByTestId("ae-q-answer"));
+     expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
+     expect(screen.getAllByTestId("ae-q-row").map((row) => row.dataset.item)).toEqual([
+       "card_budget",
+     ]);
+-    // A task with no choices offers Done.
+-    expect(screen.getAllByTestId("ae-q-choice").map((b) => b.textContent)).toEqual(["Done"]);
+-    view.rerender([item({}), { ...TASK }]);
++    view.rerender([item({}), { ...OWNERS }]);
+     expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_owners");
+   });
+ 
++  it("offers Done on a task card, and takes Done straight from a task's row", () => {
++    renderCards([TASK]);
++    expect(screen.getAllByTestId("ae-q-choice").map((b) => b.textContent)).toEqual(["Done"]);
++    cleanup();
++    renderCards([item({}), TASK]);
++    expect(screen.getByTestId("ae-q-answer")).toHaveTextContent("Done");
++    fireEvent.click(screen.getByTestId("ae-q-answer"));
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    expect(texts()).toEqual([LINE("Done", "card_owners", TASK.text)]);
++    expect(screen.getByTestId("ae-q-row-tick")).toHaveTextContent("Answered, in your queue (1st)");
++  });
++
++  it("lists this chat's steps under its questions, counted in Waiting on you", () => {
++    const step = item({
++      id: "step:conv_q:3",
++      kind: "task",
++      text: "Sign in to the vendor portal",
++      choices: [],
++      url: `/c/${SID}?message=resp_3`,
++    });
++    renderCards([item({})], SID, undefined, [step]);
++    expect(screen.getByText("Waiting on you · 2")).toBeTruthy();
++    expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
++    expect(screen.getAllByTestId("ae-q-row").map((row) => row.dataset.item)).toEqual([step.id]);
++  });
++
+   it("captions a picture with its file name while it loads", () => {
+     renderCards([item({ pictures: [{ path: "/home/u/out/happy.png", session_id: SID }] })]);
+     const figure = screen.getByTitle("/home/u/out/happy.png");
+@@ -225,21 +259,21 @@ describe("AeQuestionCards", () => {
+   });
+ 
+   it("starts over when the chat changes", () => {
+-    const view = renderCards([item({}), TASK]);
++    const view = renderCards([item({}), OWNERS]);
+     fireEvent.click(screen.getByTestId("ae-q-answer"));
+     fireEvent.change(screen.getByTestId("ae-q-reply"), { target: { value: "draft" } });
+     const other = (over: Partial<AeWaitingItem>) => ({ ...over, session_id: "conv_other" });
+-    view.rerender([item(other({})), { ...TASK, ...other({}) }], "conv_other");
++    view.rerender([item(other({})), { ...OWNERS, ...other({}) }], "conv_other");
+     expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
+-    view.rerender([item({}), TASK], SID);
++    view.rerender([item({}), OWNERS], SID);
+     expect(screen.getByTestId("ae-q-card").dataset.item).toBe("card_budget");
+     expect((screen.getByTestId("ae-q-reply") as HTMLInputElement).value).toBe("");
+   });
+ 
+   it("focuses the reply field of a card opened from a row, and names the row's buttons", () => {
+-    renderCards([item({}), TASK]);
+-    expect(screen.getByLabelText(`Jump: ${TASK.text}`)).toBeTruthy();
+-    fireEvent.click(screen.getByLabelText(`Answer: ${TASK.text}`));
++    renderCards([item({}), OWNERS]);
++    expect(screen.getByLabelText(`Jump: ${OWNERS.text}`)).toBeTruthy();
++    fireEvent.click(screen.getByLabelText(`Answer: ${OWNERS.text}`));
+     expect(document.activeElement).toBe(screen.getByTestId("ae-q-reply"));
+   });
+ 
+@@ -247,11 +281,67 @@ describe("AeQuestionCards", () => {
+     const path = `/out/${"a".repeat(80)}.png`;
+     renderCards([item({ pictures: [{ path, session_id: SID }] })]);
+     const figure = screen.getByTitle(path);
+-    expect(figure.className).toContain("min-w-0");
+     expect(figure.className).toContain("max-w-full");
+     expect(within(figure).getByText(`A${"a".repeat(79)}`).className).toContain("wrap-anywhere");
+   });
+ 
++  it("marks only the recommended choice pink, with a badge", () => {
++    renderCards([item({ recommended: 1 })]);
++    const choices = screen.getAllByTestId("ae-q-choice");
++    expect(choices[1]!.className).toContain("border-brand-accent");
++    expect(within(choices[1]!).getByTestId("ae-q-recommended")).toHaveTextContent("Recommended");
++    expect(choices[0]!.className).not.toContain("border-brand-accent");
++    expect(screen.getAllByTestId("ae-q-recommended")).toHaveLength(1);
++  });
++
++  it("marks no choice pink when none is recommended, or the index is out of range", () => {
++    renderCards([item({ recommended: 7 })]);
++    for (const choice of screen.getAllByTestId("ae-q-choice")) {
++      expect(choice.className).not.toContain("border-brand-accent");
++    }
++    expect(screen.queryByTestId("ae-q-recommended")).toBeNull();
++  });
++
++  it("draws a picture on each choice tile, opens it full size, and picks from there", () => {
++    const pictures = ["a", "b", "c"].map((n) => ({ path: `/out/${n}.png`, session_id: SID }));
++    renderCards([item({ choice_pictures: pictures })]);
++    const tiles = screen.getAllByTestId("ae-q-tile");
++    expect(tiles).toHaveLength(3);
++    expect(screen.queryByTestId("ae-q-strip")).toBeNull();
++    fireEvent.click(within(tiles[1]!).getByTestId("ae-q-picture"));
++    const viewer = screen.getByRole("dialog");
++    expect(viewer).toHaveAccessibleName("Picture 2 of 3: $20 a month");
++    expect(document.activeElement).toBe(screen.getByTestId("ae-q-viewer-pick"));
++    fireEvent.keyDown(viewer, { key: "ArrowRight" });
++    expect(screen.getByRole("dialog")).toHaveAccessibleName("Picture 3 of 3: Keep $5");
++    fireEvent.click(screen.getByTestId("ae-q-viewer-pick"));
++    expect(texts()).toEqual([LINE("Keep $5")]);
++    expect(screen.queryByRole("dialog")).toBeNull();
++  });
++
++  it("closes the viewer on Escape and gives focus back to the picture", () => {
++    const pictures = ["a", "b", "c"].map((n) => ({ path: `/out/${n}.png`, session_id: SID }));
++    renderCards([item({ choice_pictures: pictures })]);
++    const opener = screen.getAllByTestId("ae-q-picture")[0]!;
++    opener.focus();
++    fireEvent.click(opener);
++    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
++    expect(screen.queryByRole("dialog")).toBeNull();
++    expect(document.activeElement).toBe(opener);
++    expect(texts()).toEqual([]);
++  });
++
++  it("numbers plain pictures in a strip when they do not line up with the choices", () => {
++    const pictures = ["a", "b"].map((n) => ({ path: `/out/${n}.png`, session_id: SID }));
++    renderCards([item({ pictures, choice_pictures: pictures })]);
++    expect(screen.queryAllByTestId("ae-q-tile")).toHaveLength(0);
++    const strip = screen.getByTestId("ae-q-strip");
++    expect(within(strip).getAllByTestId("ae-q-picture")).toHaveLength(2);
++    fireEvent.click(within(strip).getAllByTestId("ae-q-picture")[1]!);
++    expect(screen.getByRole("dialog")).toHaveAccessibleName("Picture 2 of 2: B");
++    expect(screen.queryByTestId("ae-q-viewer-pick")).toBeNull();
++  });
++
+   it("keys duplicate choices apart", () => {
+     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+     renderCards([item({ choices: ["Yes", "Yes"] })]);
+@@ -361,7 +451,9 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+ 
+   it("keeps the status when the server says the chat was already asked", () => {
+     renderCards([item({ explain_asked: true })]);
+-    expect(screen.getByTestId("ae-q-explain-status")).toHaveTextContent("Asked the chat to explain");
++    expect(screen.getByTestId("ae-q-explain-status")).toHaveTextContent(
++      "Asked the chat to explain",
++    );
+     expect(screen.queryByTestId("ae-q-explain")).toBeNull();
+   });
+ 
+@@ -374,9 +466,11 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     expect(navigateMock).toHaveBeenCalledWith(
+       `/c/${SID}?file=${encodeURIComponent("/srv/pages/nav.html")}`,
+     );
+-    fireEvent.click(screen.getByTestId("ae-q-paste-vote"));
+-    fireEvent.change(screen.getByLabelText("Vote line"), { target: { value: "1B 2A" } });
+-    fireEvent.click(screen.getByText("Send vote"));
++    // One reply box takes the vote line: no second paste box.
++    const reply = screen.getByTestId("ae-q-reply");
++    expect(reply).toHaveAttribute("placeholder", "Paste the vote line, or type an answer…");
++    fireEvent.change(reply, { target: { value: "1B 2A" } });
++    fireEvent.keyDown(reply, { key: "Enter" });
+     expect(queue()[0]!.aeAction).toEqual({
+       kind: "answer",
+       itemId: "card_vote",
+@@ -404,8 +498,9 @@ describe("AeQuestionCards: what each choice does, and Explain more", () => {
+     await act(async () => fireEvent.click(copy));
+     expect(copyMock).toHaveBeenCalledWith(prompt.textContent);
+     expect(screen.getByText("Copied")).toBeTruthy();
+-    fireEvent.click(screen.getByTestId("ae-q-paste-results"));
+-    fireEvent.click(screen.getByText("Done, nothing to paste"));
++    // The one reply box is the results box; Done goes without results.
++    expect(screen.getByTestId("ae-q-reply").tagName).toBe("TEXTAREA");
++    fireEvent.click(screen.getByTestId("ae-q-nothing"));
+     expect(queue()[0]!.aeAction).toMatchObject({ kind: "answer", answer: "Done" });
+   });
+ });
+diff --git a/web/src/components/aeProgress/AeQuestionCards.tsx b/web/src/components/aeProgress/AeQuestionCards.tsx
+index dfd4c3c2c53d395f6bf341cff63fd637e0a8782b..322ae697f4a202709a7f79d7891e25b6852198f1 100644
+--- a/web/src/components/aeProgress/AeQuestionCards.tsx
++++ b/web/src/components/aeProgress/AeQuestionCards.tsx
+@@ -1,16 +1,14 @@
+-// This chat's open questions, answered in place: the newest as a full card (kind, time, words,
+-// pictures, choices, a reply box, Jump), every other one as an "Also waiting" row whose Answer
+-// opens it as the full card. An answer is queued in the chat as its line; the server records it
++// This chat's open questions and its steps on the user, one list answered in place: the newest
++// question as a full card (kind, time, words, choice tiles with their pictures, one reply box,
++// Explain more, Jump), every other item as an "Also waiting" row whose Answer opens it as the
++// full card. An answer is queued in the chat as its line; the server records it
+ // when the line sends, and the waiting list then refetches.
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+-import { useEffect, useRef, useState } from "react";
+-import type { ChatImageResult } from "@/lib/aeChatImageCache";
++import { type RefObject, useEffect, useRef, useState } from "react";
+ import {
+   AE_CARD_ANSWER_MAX,
+   type AeWaitingItem,
+-  type AeWaitingPicture,
+-  aeAcquireWaitingPicture,
+   aeQuestionParts,
+   aeSetCardHold,
+   aeWaitingKindLabel,
+@@ -18,12 +16,13 @@ import {
+   aeWaitingWhen,
+ } from "@/lib/aeWaitingCards";
+ import { showToast } from "@/components/ui/toast";
++import { AeCopyPrompt, AePromptBlock } from "@/components/aeProgress/AeWaitingInbox";
+ import {
+-  AeCopyPrompt,
+-  AePasteBox,
+-  AePromptBlock,
+-  type Box,
+-} from "@/components/aeProgress/AeWaitingInbox";
++  AePictureButton,
++  AePictureStrip,
++  AePictureViewer,
++} from "@/components/aeProgress/AeChoicePictures";
++import { aeChoicePictures, aeRecommendedIndex, aeTileColumns } from "@/lib/aeChoiceLook";
+ import { aeActionInFlight, useAeActionsInFlight } from "@/lib/aeQueuedActions";
+ import { aeOrdinal, aeQueuedExplain, aeQueuedPosition } from "@/lib/aeWaitingActions";
+ import { aeAnswerItem, aeExplainItem } from "@/lib/aeWaitingInbox";
+@@ -43,15 +42,26 @@ const PRIMARY =
+   "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
+ const TILE =
+   "cursor-pointer rounded-lg border border-border bg-foreground/5 px-[11px] py-1.5 text-left text-foreground wrap-anywhere hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+-const TILE_PRIMARY =
+-  "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
+-// One column on a phone-wide card; side by side once the card has room.
+-const TILE_COLS: Record<number, string> = {
+-  1: "",
+-  2: "@min-[440px]/card:grid-cols-2",
+-  3: "@min-[440px]/card:grid-cols-3",
+-};
+-const tileCols = (n: number) => (n === 2 || n === 4 ? 2 : Math.min(n, 3));
++// A tile that holds a picture button and a choice button: the box alone, no hover of its own.
++const TILE_BOX =
++  "rounded-lg border border-border bg-foreground/5 px-[11px] py-1.5 text-left text-foreground dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3]";
++// The recommended choice: a pink ring and a Recommended badge, the pop-ups' look; never a fill.
++const RING = "border-brand-accent shadow-[0_0_0_1px_var(--brand-accent)] dark:border-brand-accent";
++const BADGE =
++  "ml-1.5 inline-block rounded-full border border-brand-accent/60 bg-brand-accent/[0.18] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-pink-700 dark:text-[#f9a8d4]";
++// Phone-wide tap targets: 44 px tall below the md breakpoint.
++const T44 = "max-md:min-h-11";
++const INPUT =
++  "h-[30px] min-w-0 flex-1 rounded-lg border border-input bg-black/[0.04] px-2.5 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]";
++const PASTE =
++  "w-full resize-y rounded-lg border border-input bg-black/[0.04] px-2.5 py-1.5 font-mono text-[12.5px] leading-snug text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]";
++const QUIET =
++  "bg-transparent font-medium text-muted-foreground dark:bg-transparent dark:text-[#c9ccd4]";
++// On a phone the answer row sticks to the pane's bottom edge while its card is in view, over
++// the card's own colour (the tray surface plus the card's amber tint).
++// An opaque band in the card's own colour (tray surface plus the card's amber tint).
++const PINNED =
++  "max-md:sticky max-md:bottom-0 max-md:z-[1] max-md:-mx-3 max-md:-mb-2.5 max-md:px-3 max-md:pb-2.5 max-md:rounded-b-xl max-md:bg-[color-mix(in_oklch,var(--muted)_70%,var(--background))] max-md:shadow-[inset_0_0_0_999px_rgb(232_162_58/0.07)]";
+ const EXPLAIN =
+   "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[13px] font-medium text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:opacity-50 dark:border-[#4a4d57] dark:text-[#c9ccd4]";
+ /** The choice a `task` card offers when its asker gave none. */
+@@ -86,19 +96,32 @@ function choicesOf(item: AeWaitingItem): string[] {
+  */
+ export function AeQuestionCards({
+   items,
++  steps = NO_STEPS,
+   sessionId,
+ }: {
+   items: readonly AeWaitingItem[];
++  /** This chat's steps on the user, listed under its questions as Also waiting rows. */
++  steps?: readonly AeWaitingItem[];
+   sessionId: string;
+ }) {
+-  return <Section key={sessionId} items={items} sessionId={sessionId} />;
++  return <Section key={sessionId} items={items} steps={steps} sessionId={sessionId} />;
+ }
+ 
++const NO_STEPS: readonly AeWaitingItem[] = [];
++
+ /**
+  * The card opened in full is pinned, so a poll never swaps it under the reader; a card answered
+  * elsewhere stays, read-only, while a reply is typed for it, until Dismiss.
+  */
+-function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessionId: string }) {
++function Section({
++  items,
++  steps,
++  sessionId,
++}: {
++  items: readonly AeWaitingItem[];
++  steps: readonly AeWaitingItem[];
++  sessionId: string;
++}) {
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+   const [selected, setSelected] = useState<string | null>(items[0]?.id ?? null);
+@@ -110,15 +133,15 @@ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessio
+   const [focusId, setFocusId] = useState<string | null>(null);
+   const sectionRef = useRef<HTMLElement>(null);
+ 
+-  const live = items.find((c) => c.id === selected) ?? null;
++  // Questions first, newest first, then the steps: a step opens in full only from its row.
++  const all = [...items, ...steps.filter((step) => !items.some((item) => item.id === step.id))];
++  const live = all.find((c) => c.id === selected) ?? null;
+   const stale = lastShown.current;
+   const gone =
+-    !live &&
+-    selected !== null &&
+-    stale?.id === selected &&
+-    Boolean(drafts[selected]?.trim());
++    !live && selected !== null && stale?.id === selected && Boolean(drafts[selected]?.trim());
++  // A step is full only when its row opened it: steps alone never open the section.
+   const full = live ?? (gone ? stale : (items[0] ?? null));
+-  const rest = items.filter((item) => item.id !== full?.id);
++  const rest = all.filter((item) => item.id !== full?.id);
+   const holding = Boolean(full && (gone || drafts[full.id]?.trim()));
+   useEffect(() => {
+     if (live) lastShown.current = live;
+@@ -131,13 +154,10 @@ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessio
+     aeSetCardHold(queryClient, sessionId, holding && full ? { item: full } : null);
+   }, [queryClient, sessionId, holding, full]);
+   // The hold goes with the section (a closed tray, another chat): a typed reply is lost with it.
+-  useEffect(
+-    () => () => aeSetCardHold(queryClient, sessionId, null),
+-    [queryClient, sessionId],
+-  );
++  useEffect(() => () => aeSetCardHold(queryClient, sessionId, null), [queryClient, sessionId]);
+ 
+   if (!full) return null;
+-  const count = items.length + (gone ? 1 : 0);
++  const count = all.length + (gone ? 1 : 0);
+   const setDraft = (id: string, text: string) =>
+     setDrafts((was) => {
+       if (text) return { ...was, [id]: text };
+@@ -170,7 +190,7 @@ function Section({ items, sessionId }: { items: readonly AeWaitingItem[]; sessio
+       />
+       {rest.length > 0 && (
+         <>
+-          <h3 className={cn(CAPTION, "mt-2.5")}>Also waiting</h3>
++          <h3 className={cn(CAPTION, "mt-2.5")}>Also waiting · {rest.length}</h3>
+           <ul>
+             {rest.map((item) => (
+               <AlsoWaitingRow
+@@ -214,8 +234,11 @@ export function QuestionCard({
+ }) {
+   const queued = useChatStore((st) => st.queuedMessages);
+   useAeActionsInFlight();
+-  const replyRef = useRef<HTMLInputElement>(null);
++  const navigate = useNavigate();
++  const replyRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+   const [moreOpen, setMoreOpen] = useState(false);
++  // The full-size viewer: a choice's picture (with Pick) or one of the plain pictures.
++  const [viewer, setViewer] = useState<{ index: number; pick: boolean } | null>(null);
+   useEffect(() => {
+     if (focus) replyRef.current?.focus();
+   }, [focus]);
+@@ -247,7 +270,12 @@ export function QuestionCard({
+   const choices = choicesOf(item);
+   const choiceKeys = repeatKeys(choices);
+   const details = choices.map((_, index) => item.choice_details?.[index]?.trim() ?? "");
+-  const tiles = details.some(Boolean);
++  const choicePictures = aeChoicePictures(item, choices);
++  const recommended = aeRecommendedIndex(item, choices);
++  const tiles = Boolean(choicePictures) || details.some(Boolean);
++  // A step reported from the list is not a card: the chat cannot be asked to explain it.
++  const isStep = item.id.startsWith("step:");
++  const prompt = item.kind === "run" ? item.more?.trim() : undefined;
+   // A run card's `more` is its desktop prompt (shown above Copy prompt), never the More block.
+   const hasMore = Boolean(item.more?.trim()) && item.kind !== "run";
+   const explained = Boolean(
+@@ -261,31 +289,85 @@ export function QuestionCard({
+       showToast(error instanceof Error ? error.message : "Could not ask the chat; try again.");
+     }
+   };
+-  const explainControl = gone || done ? null : hasMore ? (
+-    <button
+-      type="button"
+-      className={EXPLAIN}
+-      aria-expanded={moreOpen}
+-      onClick={() => setMoreOpen((was) => !was)}
+-      data-testid="ae-q-explain"
+-    >
+-      <ExplainMark />
+-      {moreOpen ? "Show less" : "Explain more"}
+-    </button>
+-  ) : explained ? (
+-    <span
+-      role="status"
+-      className={cn("inline-flex items-center gap-1.5 px-1.5 text-[12.5px]", AMBER_TEXT)}
+-      data-testid="ae-q-explain-status"
+-    >
+-      <span aria-hidden="true" className="inline-block size-[7px] rounded-full bg-current" />
+-      Asked the chat to explain
+-    </span>
+-  ) : (
+-    <button type="button" className={EXPLAIN} onClick={askChat} data-testid="ae-q-explain">
+-      <ExplainMark />
+-      Explain more
+-    </button>
++  const explainControl =
++    gone || done || isStep ? null : hasMore ? (
++      <button
++        type="button"
++        className={cn(EXPLAIN, T44)}
++        aria-expanded={moreOpen}
++        onClick={() => setMoreOpen((was) => !was)}
++        data-testid="ae-q-explain"
++      >
++        <ExplainMark />
++        {moreOpen ? "Show less" : "Explain more"}
++      </button>
++    ) : explained ? (
++      <span
++        role="status"
++        className={cn("inline-flex items-center gap-1.5 px-1.5 text-[12.5px]", AMBER_TEXT)}
++        data-testid="ae-q-explain-status"
++      >
++        <span aria-hidden="true" className="inline-block size-[7px] rounded-full bg-current" />
++        Asked the chat to explain
++      </span>
++    ) : (
++      <button
++        type="button"
++        className={cn(EXPLAIN, T44)}
++        onClick={askChat}
++        data-testid="ae-q-explain"
++      >
++        <ExplainMark />
++        Explain more
++      </button>
++    );
++  const badge = (index: number) =>
++    index === recommended ? (
++      <span className={BADGE} data-testid="ae-q-recommended">
++        Recommended
++      </span>
++    ) : null;
++  const detailLine = (index: number) =>
++    details[index] ? (
++      <span
++        className="mt-px block text-xs leading-[1.3] font-normal text-muted-foreground dark:text-[#b3b8c1]"
++        data-testid="ae-q-choice-detail"
++      >
++        {details[index]}
++      </span>
++    ) : null;
++  const placeholder =
++    item.kind === "vote"
++      ? choices.length > 0
++        ? "Or paste the vote line…"
++        : "Paste the vote line, or type an answer…"
++      : choices.length > 0
++        ? "Or say something else…"
++        : "Type your answer…";
++  const replyProps = {
++    value: reply,
++    disabled: busy && !gone,
++    readOnly: gone,
++    "aria-label": `Answer: ${item.text}`,
++    onChange: (event: { target: { value: string } }) => onReply(event.target.value),
++    "data-testid": "ae-q-reply",
++  };
++  const tail = (
++    <>
++      {gone && (
++        <button
++          type="button"
++          className={cn(BTN, T44, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
++          onClick={onDismiss}
++          data-testid="ae-q-dismiss"
++        >
++          Dismiss
++        </button>
++      )}
++      <button type="button" className={cn(JUMP, T44)} onClick={onJump} data-testid="ae-q-jump">
++        Jump ›
++      </button>
++    </>
+   );
+   return (
+     <article
+@@ -313,103 +395,171 @@ export function QuestionCard({
+           {words.detail}
+         </p>
+       )}
+-      {item.pictures.length > 0 && (
+-        <div className="mt-1 mb-2 flex flex-wrap gap-1.5">
+-          {pictureKeys(item.pictures).map(([key, picture]) => (
+-            <Picture key={key} picture={picture} />
+-          ))}
++      {!choicePictures && item.pictures.length > 0 && (
++        <AePictureStrip
++          pictures={item.pictures}
++          onOpen={(index) => setViewer({ index, pick: false })}
++        />
++      )}
++      {moreOpen && item.more && <MoreBlock text={item.more} asked={explained} onAsk={askChat} />}
++      {item.kind === "vote" && item.page && item.session_id && (
++        <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5">
++          <button
++            type="button"
++            className={cn(BTN, T44)}
++            onClick={() =>
++              navigate(
++                `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
++              )
++            }
++            data-testid="ae-q-open-page"
++          >
++            Open page
++          </button>
+         </div>
+       )}
+-      {moreOpen && item.more && (
+-        <MoreBlock text={item.more} asked={explained} onAsk={askChat} />
++      {prompt && (
++        <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
++          <AePromptBlock prompt={prompt} testId="ae-q-prompt" />
++          <AeCopyPrompt prompt={prompt} className={cn(BTN, T44)} testId="ae-q-copy-prompt" />
++        </div>
+       )}
+       {tiles ? (
+-        <>
+-          <div
+-            className={cn("mt-1.5 mb-2 grid grid-cols-1 gap-1.5", TILE_COLS[tileCols(choices.length)])}
+-            data-testid="ae-q-tiles"
+-          >
+-            {choices.map((choice, index) => (
++        <div
++          className={cn(
++            "mt-1.5 mb-2 grid grid-cols-1 gap-2",
++            aeTileColumns(choices.length, Boolean(choicePictures)),
++          )}
++          data-testid="ae-q-tiles"
++        >
++          {choices.map((choice, index) =>
++            choicePictures ? (
++              <div
++                key={choiceKeys[index]}
++                className={cn(TILE_BOX, "flex flex-col gap-1.5", index === recommended && RING)}
++                data-testid="ae-q-tile"
++              >
++                <AePictureButton
++                  picture={choicePictures[index]}
++                  height={150}
++                  label={choice}
++                  onOpen={() => setViewer({ index, pick: true })}
++                />
++                <button
++                  type="button"
++                  disabled={busy}
++                  className="-mx-[11px] -mb-1.5 cursor-pointer rounded-b-lg px-[11px] pb-1.5 text-left wrap-anywhere focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 max-md:min-h-11"
++                  onClick={() => send(choice)}
++                  data-testid="ae-q-choice"
++                >
++                  <b className="block text-[13px] font-semibold">
++                    {choice}
++                    {badge(index)}
++                  </b>
++                  {detailLine(index)}
++                </button>
++              </div>
++            ) : (
+               <button
+                 key={choiceKeys[index]}
+                 type="button"
+                 disabled={busy}
+-                className={cn(TILE, index === 0 && TILE_PRIMARY)}
++                className={cn(TILE, T44, index === recommended && RING)}
+                 onClick={() => send(choice)}
+                 data-testid="ae-q-choice"
+               >
+-                <b className="block text-[13px] font-semibold">{choice}</b>
+-                {details[index] && (
+-                  <span
+-                    className={cn(
+-                      "mt-px block text-xs leading-[1.3] font-normal",
+-                      index === 0 ? "text-white/90" : "text-muted-foreground dark:text-[#b3b8c1]",
+-                    )}
+-                    data-testid="ae-q-choice-detail"
+-                  >
+-                    {details[index]}
+-                  </span>
+-                )}
++                <b className="block text-[13px] font-semibold">
++                  {choice}
++                  {badge(index)}
++                </b>
++                {detailLine(index)}
+               </button>
+-            ))}
+-          </div>
+-          {explainControl && <div className="mb-2 flex flex-wrap gap-1.5">{explainControl}</div>}
+-        </>
++            ),
++          )}
++        </div>
+       ) : (
+-        (choices.length > 0 || explainControl) && (
++        choices.length > 0 && (
+           <div className="mt-1.5 mb-2 flex flex-wrap items-center gap-1.5">
+             {choices.map((choice, index) => (
+               <button
+                 key={choiceKeys[index]}
+                 type="button"
+                 disabled={busy}
+-                className={cn(BTN, index === 0 && PRIMARY)}
++                className={cn(BTN, T44, index === recommended && RING)}
+                 onClick={() => send(choice)}
+                 data-testid="ae-q-choice"
+               >
+                 {choice}
++                {badge(index)}
+               </button>
+             ))}
+-            {explainControl}
+           </div>
+         )
+       )}
+-      {item.kind === "vote" && <VoteExtras item={item} busy={busy} onSend={send} />}
+-      {item.kind === "run" && <RunExtras item={item} busy={busy} onSend={send} />}
+-      <div className="mt-1.5 flex items-center gap-2">
+-        <input
+-          ref={replyRef}
+-          type="text"
+-          value={reply}
+-          disabled={busy && !gone}
+-          readOnly={gone}
+-          maxLength={AE_CARD_ANSWER_MAX}
+-          enterKeyHint="send"
+-          aria-label={`Answer: ${item.text}`}
+-          placeholder={choices.length > 0 ? "Or say something else…" : "Type your answer…"}
+-          className="h-[30px] min-w-0 flex-1 rounded-lg border border-input bg-black/[0.04] px-2.5 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-3 focus-visible:ring-ring/50 dark:border-[#4a4d57] dark:bg-black/[0.18]"
+-          onChange={(event) => onReply(event.target.value)}
+-          onKeyDown={(event) => {
+-            // Enter would submit the composer's form around the dock.
+-            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+-            event.preventDefault();
+-            send(reply);
+-          }}
+-          data-testid="ae-q-reply"
+-        />
+-        {gone && (
+-          <button
+-            type="button"
+-            className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
+-            onClick={onDismiss}
+-            data-testid="ae-q-dismiss"
+-          >
+-            Dismiss
+-          </button>
++      {/* The answer row stays in view at the bottom of a phone's pane while a long card scrolls. */}
++      <div className={PINNED} data-testid="ae-q-answer-row">
++        {prompt ? (
++          <>
++            <textarea
++              ref={replyRef as RefObject<HTMLTextAreaElement | null>}
++              {...replyProps}
++              rows={2}
++              placeholder="Paste the results, or type an answer…"
++              className={cn(PASTE, "mt-1.5")}
++              onKeyDown={(event) => {
++                if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
++                event.preventDefault();
++                send(reply);
++              }}
++            />
++            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
++              {explainControl}
++              <span className="flex-1" />
++              <button
++                type="button"
++                className={cn(BTN, QUIET, T44)}
++                disabled={busy}
++                onClick={() => send("Done")}
++                data-testid="ae-q-nothing"
++              >
++                Done, nothing to paste
++              </button>
++              <button
++                type="button"
++                className={cn(BTN, PRIMARY, T44)}
++                disabled={busy || !reply.trim()}
++                onClick={() => send(reply)}
++                data-testid="ae-q-send"
++              >
++                Send
++              </button>
++            </div>
++          </>
++        ) : (
++          // Explain more drops under the box on a narrow card, so the box keeps its width.
++          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2">
++            <input
++              ref={replyRef as RefObject<HTMLInputElement | null>}
++              {...replyProps}
++              type="text"
++              maxLength={AE_CARD_ANSWER_MAX}
++              enterKeyHint="send"
++              placeholder={placeholder}
++              className={cn(INPUT, T44, "basis-[200px]")}
++              onKeyDown={(event) => {
++                // Enter would submit the composer's form around the dock.
++                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
++                event.preventDefault();
++                send(reply);
++              }}
++            />
++            {explainControl}
++            {/* On a desktop Jump takes its own line; on a phone it shares Explain more's. */}
++            <span aria-hidden className="h-0 basis-full max-md:hidden" />
++            <span className="flex flex-1 items-center justify-end gap-2">{tail}</span>
++          </div>
+         )}
+-        <button type="button" className={JUMP} onClick={onJump} data-testid="ae-q-jump">
+-          Jump ›
+-        </button>
++        {prompt && <div className="mt-1 flex items-center justify-end gap-2">{tail}</div>}
+       </div>
+       {busy && (
+         <p
+@@ -424,11 +574,36 @@ export function QuestionCard({
+               : "Answered, the chat reads it next"}
+         </p>
+       )}
++      {viewer && (
++        <AePictureViewer
++          pictures={viewer.pick && choicePictures ? choicePictures : item.pictures}
++          captions={
++            viewer.pick && choicePictures
++              ? choices
++              : item.pictures.map((picture) => aeWaitingPictureName(picture.path))
++          }
++          index={viewer.index}
++          onIndex={(index) => setViewer({ ...viewer, index })}
++          onClose={() => setViewer(null)}
++          onPick={
++            viewer.pick && choicePictures && !busy
++              ? (index) => {
++                  setViewer(null);
++                  send(choices[index]);
++                }
++              : undefined
++          }
++        />
++      )}
+     </article>
+   );
+ }
+ 
+-/** One other open question: kind, words (two lines at most), time, Answer and Jump. */
++/**
++ * One other open question or step: kind, words (two lines at most), time, its action and Jump.
++ * Answer and Open open it as the full card in place; a task or step with no choices takes Done
++ * at once, and a vote with a page opens the page.
++ */
+ export function AlsoWaitingRow({
+   item,
+   onAnswer,
+@@ -439,8 +614,40 @@ export function AlsoWaitingRow({
+   onAnswer: () => void;
+   onJump: () => void;
+ }) {
++  const navigate = useNavigate();
++  const queued = useChatStore((st) => st.queuedMessages);
++  useAeActionsInFlight();
+   const when = aeWaitingWhen(item.asked_at);
+-  const action = item.kind === "look" ? "Open" : "Answer";
++  const queuedAt = aeQueuedPosition(item, queued);
++  const tick = queuedAt
++    ? `Answered, in your queue (${aeOrdinal(queuedAt)})`
++    : item.answered_pending || aeActionInFlight(item.id)?.kind === "answer"
++      ? "Answered, the chat reads it next"
++      : null;
++  const doneNow = item.kind === "task" && item.choices.length === 0;
++  const openPage = item.kind === "vote" && item.page && item.session_id;
++  const action = doneNow
++    ? "Done"
++    : openPage
++      ? "Open page"
++      : item.kind === "look"
++        ? "Open"
++        : "Answer";
++  const act = () => {
++    if (doneNow) {
++      try {
++        aeAnswerItem(item, "Done");
++      } catch (error) {
++        showToast(error instanceof Error ? error.message : "Could not queue it; try again.");
++      }
++      return;
++    }
++    if (openPage) {
++      navigate(`/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`);
++      return;
++    }
++    onAnswer();
++  };
+   return (
+     // Stacks on a narrow pane: the buttons go under the words, at the right.
+     <li
+@@ -456,27 +663,42 @@ export function AlsoWaitingRow({
+           </span>
+         </div>
+         <div className="flex shrink-0 items-center justify-end gap-2">
+-          {when && (
+-            <span className="text-xs whitespace-nowrap text-muted-foreground">since {when}</span>
++          {tick ? (
++            <span
++              className={cn("text-[12.5px] whitespace-nowrap", AMBER_TEXT)}
++              data-testid="ae-q-row-tick"
++            >
++              ✓ {tick}
++            </span>
++          ) : (
++            <>
++              {when && (
++                <span className="text-xs whitespace-nowrap text-muted-foreground">
++                  since {when}
++                </span>
++              )}
++              <button
++                type="button"
++                className={cn(BTN, T44, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
++                onClick={act}
++                aria-label={`${action}: ${item.text}`}
++                data-testid="ae-q-answer"
++              >
++                {action}
++              </button>
++            </>
++          )}
++          {item.url && (
++            <button
++              type="button"
++              className={cn(JUMP, T44)}
++              onClick={onJump}
++              aria-label={`Jump: ${item.text}`}
++              data-testid="ae-q-row-jump"
++            >
++              Jump ›
++            </button>
+           )}
+-          <button
+-            type="button"
+-            className={cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap")}
+-            onClick={onAnswer}
+-            aria-label={`${action}: ${item.text}`}
+-            data-testid="ae-q-answer"
+-          >
+-            {action}
+-          </button>
+-          <button
+-            type="button"
+-            className={JUMP}
+-            onClick={onJump}
+-            aria-label={`Jump: ${item.text}`}
+-            data-testid="ae-q-row-jump"
+-          >
+-            Jump ›
+-          </button>
+         </div>
+       </div>
+     </li>
+@@ -496,13 +718,18 @@ function ExplainMark() {
+ 
+ /** The card's stored extra words, shown at once, with a way to ask the chat for more. */
+ function MoreBlock({ text, asked, onAsk }: { text: string; asked: boolean; onAsk: () => void }) {
+-  const paragraphs = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
++  const paragraphs = text
++    .split(/\n\s*\n/)
++    .map((p) => p.trim())
++    .filter(Boolean);
+   return (
+     <div
+       className="mb-2 rounded-r-lg border-l-[3px] border-amber-500 bg-black/[0.04] px-2.5 py-[7px] text-[13px] text-foreground/90 dark:border-[#e8a23a] dark:bg-black/[0.16] dark:text-[#d6d8de]"
+       data-testid="ae-q-more"
+     >
+-      <h4 className={cn("mb-[3px] text-[11px] font-semibold tracking-[0.08em] uppercase", AMBER_TEXT)}>
++      <h4
++        className={cn("mb-[3px] text-[11px] font-semibold tracking-[0.08em] uppercase", AMBER_TEXT)}
++      >
+         More from the chat
+       </h4>
+       {paragraphs.map((paragraph, index) => (
+@@ -531,90 +758,6 @@ function MoreBlock({ text, asked, onAsk }: { text: string; asked: boolean; onAsk
+   );
+ }
+ 
+-const EXTRA_BTN = cn(BTN, "px-[9px] py-px text-[12.5px] whitespace-nowrap");
+-
+-/** A vote card: open its page, then paste the line the page copied. */
+-function VoteExtras({
+-  item,
+-  busy,
+-  onSend,
+-}: {
+-  item: AeWaitingItem;
+-  busy: boolean;
+-  onSend: (text: string) => void;
+-}) {
+-  const navigate = useNavigate();
+-  const [box, setBox] = useState<Box>(null);
+-  return (
+-    <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-vote">
+-      {item.page && item.session_id && (
+-        <button
+-          type="button"
+-          className={EXTRA_BTN}
+-          onClick={() =>
+-            navigate(
+-              `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
+-            )
+-          }
+-          data-testid="ae-q-open-page"
+-        >
+-          Open page
+-        </button>
+-      )}
+-      {box ? (
+-        <AePasteBox box="vote" busy={busy} onSend={onSend} onClose={() => setBox(null)} />
+-      ) : (
+-        <button
+-          type="button"
+-          className={EXTRA_BTN}
+-          disabled={busy}
+-          onClick={() => setBox("vote")}
+-          data-testid="ae-q-paste-vote"
+-        >
+-          Paste vote line
+-        </button>
+-      )}
+-    </div>
+-  );
+-}
+-
+-/** A desktop run card: its prompt in full, Copy prompt, then paste what the run gave back. */
+-function RunExtras({
+-  item,
+-  busy,
+-  onSend,
+-}: {
+-  item: AeWaitingItem;
+-  busy: boolean;
+-  onSend: (text: string) => void;
+-}) {
+-  const [box, setBox] = useState<Box>(null);
+-  const prompt = item.more?.trim();
+-  return (
+-    <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="ae-q-run">
+-      {prompt && (
+-        <>
+-          <AePromptBlock prompt={prompt} testId="ae-q-prompt" />
+-          <AeCopyPrompt prompt={prompt} className={EXTRA_BTN} testId="ae-q-copy-prompt" />
+-        </>
+-      )}
+-      {box ? (
+-        <AePasteBox box="results" busy={busy} onSend={onSend} onClose={() => setBox(null)} />
+-      ) : (
+-        <button
+-          type="button"
+-          className={EXTRA_BTN}
+-          disabled={busy}
+-          onClick={() => setBox("results")}
+-          data-testid="ae-q-paste-results"
+-        >
+-          Paste results
+-        </button>
+-      )}
+-    </div>
+-  );
+-}
+-
+ /** A key per value that stays unique when the same value comes twice. */
+ function repeatKeys(values: readonly string[]): string[] {
+   const seen = new Map<string, number>();
+@@ -624,47 +767,3 @@ function repeatKeys(values: readonly string[]): string[] {
+     return `${n}:${value}`;
+   });
+ }
+-
+-/** A key per picture that stays unique when a card names the same file twice. */
+-function pictureKeys(pictures: readonly AeWaitingPicture[]): [string, AeWaitingPicture][] {
+-  const keys = repeatKeys(pictures.map((picture) => picture.path));
+-  return pictures.map((picture, index) => [keys[index], picture]);
+-}
+-
+-/** A picture read through the chat's image cache; its entry is released on unmount. */
+-function Picture({ picture }: { picture: AeWaitingPicture }) {
+-  const [state, setState] = useState<ChatImageResult | null>(null);
+-  const { session_id: sessionId, path } = picture;
+-  // Keyed by chat and path, so a poll's fresh copy of the same picture reads nothing again.
+-  useEffect(() => {
+-    let cancelled = false;
+-    const use = aeAcquireWaitingPicture({ session_id: sessionId, path });
+-    void use.promise.then((result) => {
+-      if (!cancelled) setState(result);
+-    });
+-    return () => {
+-      cancelled = true;
+-      use.release();
+-    };
+-  }, [sessionId, path]);
+-  const name = aeWaitingPictureName(picture.path);
+-  return (
+-    <figure
+-      className="m-0 max-w-full min-w-0 text-center text-[11px] text-muted-foreground"
+-      title={picture.path}
+-    >
+-      {state?.kind === "ready" ? (
+-        <img
+-          src={state.src}
+-          alt={name}
+-          className="block h-16 max-w-full rounded-md border border-border object-contain md:h-[84px]"
+-        />
+-      ) : (
+-        <span className="flex h-16 min-w-12 items-center justify-center rounded-md border border-border bg-muted/40 px-1.5 md:h-[84px]">
+-          {state === null ? "…" : "No preview"}
+-        </span>
+-      )}
+-      <figcaption className="wrap-anywhere">{name}</figcaption>
+-    </figure>
+-  );
+-}
+diff --git a/web/src/components/aeProgress/AeQuestionPane.stories.tsx b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+index e53387f3c68ad359550ddffb36dfdc7534225f54..f2a520c20d96302da9400f6faa4a17ab93083dc5 100644
+--- a/web/src/components/aeProgress/AeQuestionPane.stories.tsx
++++ b/web/src/components/aeProgress/AeQuestionPane.stories.tsx
+@@ -98,6 +98,77 @@ const ELSEWHERE: AeWaitingItem[] = [
+   },
+ ];
+ 
++const LAYOUT_PICS = ["holiday-grid", "holiday-hero", "holiday-list"].map((name) => ({
++  path: `/srv/out/${name}.png`,
++  session_id: SESSION,
++}));
++/** A decision with a picture on each choice and the asker's recommended pick. */
++const LAYOUT: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_layout",
++  text: "Which holiday page layout should ship first?",
++  choices: ["Grid of events", "Hero with three picks", "Plain list by day"],
++  choice_details: [
++    "Shows 12 events above the fold",
++    "Leads with the three best events tonight",
++    "Fastest to read on a phone",
++  ],
++  choice_pictures: LAYOUT_PICS,
++  recommended: 1,
++  asked_at: at(5),
++  url: `/c/${SESSION}?message=resp_0`,
++};
++/** Pictures that do not line up with the choices: a numbered strip. */
++const STRIP: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_strip",
++  text: "Which of these header crops reads best? Say the number.",
++  choices: ["1", "2", "3", "4"],
++  pictures: ["crop-a", "crop-b", "crop-c", "crop-d"].map((name) => ({
++    path: `/srv/out/${name}.png`,
++    session_id: SESSION,
++  })),
++  asked_at: at(6),
++};
++/** A decision from another chat, with every choice and a recommended one on its mini card. */
++const ELSEWHERE_DECIDE: AeWaitingItem = {
++  ...BUDGET,
++  id: "card_other_decide",
++  text: "Keep the 31 events the collector could not date, or drop them from the feed?",
++  choices: ["Keep them undated", "Drop them", "Ask me per venue"],
++  recommended: 0,
++  session_id: "conv_collector",
++  session_title: "Drizzle collector",
++  asked_at: at(25),
++};
++
++/** A drawn stand-in for a picture file: a page layout mock in its own colour. */
++function mockPicture(path: string): string {
++  const name = path.split("/").pop()!.replace(".png", "");
++  const hue = [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
++  const canvas = document.createElement("canvas");
++  canvas.width = 960;
++  canvas.height = 600;
++  const g = canvas.getContext("2d")!;
++  g.fillStyle = `hsl(${hue} 35% 18%)`;
++  g.fillRect(0, 0, 960, 600);
++  g.fillStyle = `hsl(${hue} 60% 55%)`;
++  g.fillRect(40, 36, 880, 70);
++  g.fillStyle = `hsl(${hue} 30% 30%)`;
++  const cols = name.endsWith("grid") ? 4 : name.endsWith("hero") ? 3 : 1;
++  for (let r = 0; r < (cols === 1 ? 6 : 3); r++) {
++    for (let c = 0; c < cols; c++) {
++      const w = (880 - (cols - 1) * 20) / cols;
++      const h = cols === 1 ? 56 : name.endsWith("hero") && r === 0 ? 200 : 120;
++      g.fillRect(40 + c * (w + 20), 130 + r * (h + 20), w, h);
++    }
++  }
++  g.fillStyle = "#f1f1f3";
++  g.font = "bold 44px sans-serif";
++  g.fillText(name, 60, 84);
++  return canvas.toDataURL("image/png").split(",")[1]!;
++}
++
+ /** The evening plan, its first reachable user step waiting on the budget card, plus notes. */
+ const PLAN_WITH_CARD = {
+   ...AE_PROGRESS_PLAN_SAMPLE,
+@@ -126,6 +197,18 @@ function Frame({ answer, questions, open, page = false }: FrameProps) {
+     Date.now = () => AE_PROGRESS_PLAN_NOW_MS;
+     window.fetch = async (input, init) => {
+       const url = String(input instanceof Request ? input.url : input);
++      if (url.includes("/filesystem/") && url.includes(".png")) {
++        const path = decodeURIComponent(url.split("/filesystem/")[1]!.split("?")[0]!);
++        const content = mockPicture(path);
++        return Response.json({
++          object: "session.environment.filesystem.file_content",
++          path,
++          content_type: "image/png",
++          encoding: "base64",
++          content,
++          bytes: content.length,
++        });
++      }
+       if (url.includes("/progress") && !url.endsWith("/seen") && answer) {
+         return Response.json(answer);
+       }
+@@ -231,7 +314,7 @@ export const Closed: Story = {};
+ export const Open: Story = { args: { open: true } };
+ export const NoRecordClosed: Story = { args: { answer: null } };
+ export const NoRecordOpen: Story = { args: { answer: null, open: true } };
+-/** The chat page: on a phone the open pane fills it and the message box hides until Close. */
++/** The chat page: the open pane fits what it holds, the message box stays under it. */
+ export const PageClosed: Story = { args: { page: true }, parameters: { layout: "fullscreen" } };
+ export const PageOpen: Story = {
+   args: { page: true, open: true },
+@@ -252,3 +335,45 @@ export const QuietChatInbox: Story = {
+   args: { answer: null, questions: ELSEWHERE, open: true, page: true },
+   parameters: { layout: "fullscreen" },
+ };
++/** One list: the newest question open with a picture on each choice, then the other question
++ * and this chat's steps as rows, the timeline folded to one line under them. */
++export const OneListPictures: Story = {
++  args: { questions: [LAYOUT, BUDGET, OWNERS], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** Plain pictures that do not line up with the choices, as a numbered strip. */
++export const PictureStrip: Story = {
++  args: { answer: null, questions: [STRIP], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** The inbox as mini cards: every choice, the recommended one pink, time, clear and Jump. */
++export const InboxMiniCards: Story = {
++  args: { answer: null, questions: [...ELSEWHERE, ELSEWHERE_DECIDE], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** Vote and run cards with one reply box each. */
++export const OneReplyBox: Story = {
++  args: { answer: null, questions: [VOTE_HERE, RUN_HERE], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** Three plain tiles with a line each, on the chat page: one, two or three across by card width. */
++export const ChoiceTilesPage: Story = {
++  args: { answer: null, questions: [BUDGET_DETAILED, RUN_HERE], open: true, page: true },
++  parameters: { layout: "fullscreen" },
++};
++/** Two plain tiles with a line each: side by side from a 300 px card, stacked below. */
++export const TwoTilesPage: Story = {
++  args: {
++    answer: null,
++    questions: [
++      {
++        ...BUDGET_DETAILED,
++        choices: ["$10 a month", "Keep $5"],
++        choice_details: ["Covers the backlog in about 25 days", "Keeps the 62 day wait"],
++      },
++    ],
++    open: true,
++    page: true,
++  },
++  parameters: { layout: "fullscreen" },
++};
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.test.tsx b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+index 547e5e6c35c7360988885f085f6a1b62046de704..4fd1d559fc7960c37cbe5796ca89ff9875d4a384 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.test.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.test.tsx
+@@ -138,9 +138,11 @@ describe("the inbox", () => {
+     expect(run.getByTestId("ae-kind-tag")).toHaveTextContent("DESKTOP");
+     expect(run.getByText("Show prompt")).toBeTruthy();
+     expect(within(row("step:conv_b:s4")).getByText("Done")).toBeTruthy();
+-    const decide = within(row("card_x")).getByTestId("ae-row-choice");
+-    expect(decide).toHaveTextContent("Add top 6");
+-    expect(decide).toHaveAttribute("title", "Reads these 6 tonight");
++    // A mini card shows the question in full and every choice; none is pink unless recommended.
++    const choices = within(row("card_x")).getAllByTestId("ae-row-choice");
++    expect(choices.map((b) => b.textContent)).toEqual(["Add top 6", "Hold"]);
++    expect(choices[0]).toHaveAttribute("title", "Reads these 6 tonight");
++    expect(choices[0]!.className).not.toContain("border-brand-accent");
+     fireEvent.click(vote.getByText("Open page"));
+     expect(navigateMock).toHaveBeenCalledWith(
+       `/c/conv_a?file=${encodeURIComponent("/home/u/pages/nav.html")}`,
+@@ -183,11 +185,19 @@ describe("the inbox", () => {
+ 
+   it("makes the row answerable again when its queued line is deleted", () => {
+     renderInbox([item({})]);
+-    fireEvent.click(within(row("card_x")).getByTestId("ae-row-choice"));
++    fireEvent.click(within(row("card_x")).getAllByTestId("ae-row-choice")[0]!);
+     expect(within(row("card_x")).getByTestId("ae-row-tick")).toBeTruthy();
+     setQueue([]);
+     expect(within(row("card_x")).queryByTestId("ae-row-tick")).toBeNull();
+-    expect(within(row("card_x")).getByTestId("ae-row-choice")).toBeTruthy();
++    expect(within(row("card_x")).getAllByTestId("ae-row-choice")).toHaveLength(2);
++  });
++
++  it("marks the recommended choice on a mini card", () => {
++    renderInbox([item({ recommended: 1 })]);
++    const choices = within(row("card_x")).getAllByTestId("ae-row-choice");
++    expect(choices[1]!.className).toContain("border-brand-accent");
++    expect(choices[1]).toHaveTextContent("HoldRecommended");
++    expect(choices[0]!.className).not.toContain("border-brand-accent");
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+diff --git a/web/src/components/aeProgress/AeWaitingInbox.tsx b/web/src/components/aeProgress/AeWaitingInbox.tsx
+index 9aa0ae824bbb48a95e36c8f2d8239d396b4407f9..da57a181520ef8a9475885653f9d3090c3287175 100644
+--- a/web/src/components/aeProgress/AeWaitingInbox.tsx
++++ b/web/src/components/aeProgress/AeWaitingInbox.tsx
+@@ -1,7 +1,8 @@
+-// Everything waiting on the user, as one list of rows (omnigent-ae, 2026-12-10). The same row
+-// draws in the tray's Your move box for every chat: a kind tag, the buttons that fit its kind
+-// (Open page and Paste vote line on a vote, Show and Copy prompt and Paste results on a desktop
+-// run, the first choice on a decision, Done on a task), x to clear it with a reason, and Jump.
++// Everything waiting on the user, as one list of mini cards (omnigent-ae, 2026-12-10). The same
++// card draws in the tray's Your move box for every chat: a kind tag, the time, x to clear it with
++// a reason, the question in full, the buttons that fit its kind (Open page and Paste vote line on
++// a vote, Show and Copy prompt and Paste results on a desktop run, every choice on a decision,
++// Done on a task) and Jump.
+ // Every line the chat must read is queued in the chat (`aeDeliver`); the server hears of it only
+ // when the line sends, so a line deleted from the queue leaves the row answerable.
+ 
+@@ -33,17 +34,23 @@ import { copyText } from "@/lib/clipboard";
+ import { Link, useNavigate } from "@/lib/routing";
+ import { cn } from "@/lib/utils";
+ import { useChatStore } from "@/store/chatStore";
++import { aeRecommendedIndex } from "@/lib/aeChoiceLook";
+ 
+ const AMBER = "text-amber-700 dark:text-[#e8a23a]";
+ const SMALL_BTN =
+-  "inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[7px] border border-border bg-foreground/5 px-[9px] py-px text-[12.5px] font-semibold text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++  "max-md:min-h-11 inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[7px] border border-border bg-foreground/5 px-[9px] py-px text-[12.5px] font-semibold text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
+ const PRIMARY_BTN =
+   "border-brand-accent bg-brand-accent text-white hover:bg-brand-accent/85 dark:border-brand-accent dark:bg-brand-accent dark:text-white dark:hover:bg-brand-accent/85";
+ const QUIET_BTN =
+   "bg-transparent font-medium text-muted-foreground dark:bg-transparent dark:text-[#c9ccd4]";
+ const JUMP =
+   "shrink-0 cursor-pointer whitespace-nowrap text-[13px] text-link hover:underline focus-visible:underline focus-visible:outline-none";
+-
++// A mini card's buttons: the question card's size, 44 px tall on a phone.
++const ROW_BTN =
++  "inline-flex max-w-full cursor-pointer items-center rounded-lg border border-border bg-foreground/5 px-[11px] py-1 text-left text-[13px] font-semibold wrap-anywhere text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-default disabled:opacity-50 max-md:min-h-11 dark:border-[#4a4d57] dark:bg-[#2b2d35] dark:text-[#f1f1f3] dark:hover:bg-[#363944]";
++const RING = "border-brand-accent shadow-[0_0_0_1px_var(--brand-accent)] dark:border-brand-accent";
++const BADGE =
++  "ml-1.5 inline-block rounded-full border border-brand-accent/60 bg-brand-accent/[0.18] px-[7px] align-[1px] text-[10.5px] leading-[17px] font-bold tracking-[0.02em] text-pink-700 dark:text-[#f9a8d4]";
+ 
+ export function AeKindTag({ kind, className }: { kind: string; className?: string }) {
+   return (
+@@ -81,11 +88,11 @@ function KindButtons({
+   if (item.kind === "merge" || item.kind === "stopped") return null;
+   if (item.kind === "vote") {
+     return (
+-      <span className="inline-flex flex-wrap gap-[5px]">
++      <span className="contents">
+         {item.page && item.session_id && (
+           <button
+             type="button"
+-            className={SMALL_BTN}
++            className={ROW_BTN}
+             onClick={() =>
+               navigate(
+                 `/c/${encodeURIComponent(item.session_id!)}?file=${encodeURIComponent(item.page!)}`,
+@@ -98,7 +105,7 @@ function KindButtons({
+         )}
+         <button
+           type="button"
+-          className={SMALL_BTN}
++          className={ROW_BTN}
+           onClick={() => onBox("vote")}
+           data-testid="ae-row-paste-vote"
+         >
+@@ -109,12 +116,12 @@ function KindButtons({
+   }
+   if (item.kind === "run") {
+     return (
+-      <span className="inline-flex flex-wrap gap-[5px]">
++      <span className="contents">
+         {item.more?.trim() && (
+           <>
+             <button
+               type="button"
+-              className={cn(SMALL_BTN, QUIET_BTN)}
++              className={cn(ROW_BTN, QUIET_BTN)}
+               aria-expanded={promptOpen}
+               onClick={() => onPrompt(!promptOpen)}
+               data-testid="ae-row-show-prompt"
+@@ -123,7 +130,7 @@ function KindButtons({
+             </button>
+             <AeCopyPrompt
+               prompt={item.more.trim()}
+-              className={SMALL_BTN}
++              className={ROW_BTN}
+               onCopy={() => onPrompt(true)}
+               testId="ae-row-copy-prompt"
+             />
+@@ -131,7 +138,7 @@ function KindButtons({
+         )}
+         <button
+           type="button"
+-          className={SMALL_BTN}
++          className={ROW_BTN}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -142,10 +149,10 @@ function KindButtons({
+   }
+   if (isStep) {
+     return (
+-      <span className="inline-flex flex-wrap gap-[5px]">
++      <span className="contents">
+         <button
+           type="button"
+-          className={SMALL_BTN}
++          className={ROW_BTN}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -153,7 +160,7 @@ function KindButtons({
+         </button>
+         <button
+           type="button"
+-          className={SMALL_BTN}
++          className={ROW_BTN}
+           onClick={() => onBox("results")}
+           data-testid="ae-row-paste-results"
+         >
+@@ -167,7 +174,7 @@ function KindButtons({
+       return (
+         <button
+           type="button"
+-          className={SMALL_BTN}
++          className={ROW_BTN}
+           onClick={() => onAnswer("Done")}
+           data-testid="ae-row-done"
+         >
+@@ -178,7 +185,7 @@ function KindButtons({
+     return (
+       <button
+         type="button"
+-        className={SMALL_BTN}
++        className={ROW_BTN}
+         onClick={() => navigate(item.url)}
+         data-testid="ae-row-open"
+       >
+@@ -186,17 +193,25 @@ function KindButtons({
+       </button>
+     );
+   }
+-  const first = item.choices[0];
++  // Every choice, as on the chat's own card; only the asker's recommended one is pink.
++  const recommended = aeRecommendedIndex(item, item.choices);
+   return (
+-    <button
+-      type="button"
+-      className={cn(SMALL_BTN, PRIMARY_BTN, "max-w-[14rem] truncate")}
+-      title={item.choice_details?.[0] || first}
+-      onClick={() => onAnswer(first)}
+-      data-testid="ae-row-choice"
+-    >
+-      {first}
+-    </button>
++    <>
++      {item.choices.map((choice, index) => (
++        <button
++          // oxlint-disable-next-line no-array-index-key -- the card's own order, never reordered
++          key={index}
++          type="button"
++          className={cn(ROW_BTN, index === recommended && RING)}
++          title={item.choice_details?.[index] || undefined}
++          onClick={() => onAnswer(choice)}
++          data-testid="ae-row-choice"
++        >
++          {choice}
++          {index === recommended && <span className={BADGE}>Recommended</span>}
++        </button>
++      ))}
++    </>
+   );
+ }
+ 
+@@ -291,7 +306,7 @@ function ReasonChips({
+           key={reason}
+           ref={index === 0 ? first : undefined}
+           type="button"
+-          className="cursor-pointer rounded-full border border-border px-2.5 py-px text-[12.5px] whitespace-nowrap text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:border-[#6b6f7a]"
++          className="cursor-pointer rounded-full border border-border px-2.5 py-px max-md:min-h-11 text-[12.5px] whitespace-nowrap text-foreground hover:bg-foreground/10 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:border-[#6b6f7a]"
+           onClick={() => onPick(reason)}
+           data-testid="ae-row-reason"
+         >
+@@ -407,46 +422,31 @@ export function AeWaitingRow({
+   const when = item.asked_at ? aeClock(item.asked_at, undefined, nowMs) : "";
+   const prompt = item.kind === "run" ? item.more?.trim() : undefined;
+   return (
+-    <li
+-      className={cn(
+-        "flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/60 py-1 text-[13px] first:border-t-0 dark:border-white/[0.07]",
+-        tick && "opacity-60",
+-      )}
+-      data-testid="ae-progress-move"
+-      data-item={item.id}
+-      data-kind={item.kind}
+-    >
+-      <span
++    // A mini card: the chat's own question card in small, with every choice, x, time and Jump.
++    <li className="py-1" data-testid="ae-progress-move" data-item={item.id} data-kind={item.kind}>
++      <article
++        aria-label={item.text}
+         className={cn(
+-          "min-w-[8rem] flex-1 truncate text-foreground dark:text-[#ecebef]",
+-          tick && "line-through decoration-foreground/35",
++          "rounded-xl border border-amber-500/40 bg-black/[0.03] px-3 py-2 dark:border-[#e8a23a]/40 dark:bg-black/[0.12]",
++          tick && "opacity-60",
+         )}
+-        title={item.text}
+       >
+-        <AeKindTag kind={item.kind} className="mr-1.5 align-[1px]" />
+-        {item.text}
+-      </span>
+-      {tick ? (
+-        <span className={cn("text-[12.5px] whitespace-nowrap", AMBER)} data-testid="ae-row-tick">
+-          ✓ {tick}
+-        </span>
+-      ) : (
+-        <>
+-          {!asking && (
+-            <KindButtons
+-              item={item}
+-              promptOpen={promptOpen}
+-              onAnswer={answer}
+-              onBox={setBox}
+-              onPrompt={setPromptOpen}
+-            />
++        <div className="flex items-center gap-2">
++          <AeKindTag kind={item.kind} />
++          {when && (
++            <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground">
++              since {when}
++            </span>
+           )}
+-          {clearable && !asking && (
++          {clearable && !asking && !tick && (
+             <button
+               ref={xRef}
+               type="button"
+               aria-label={`Clear: ${item.text}`}
+-              className="shrink-0 cursor-pointer rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
++              className={cn(
++                "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md px-1 text-[15px] leading-none text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none max-md:min-h-11 max-md:min-w-11",
++                !when && "ml-auto",
++              )}
+               onClick={() => {
+                 setBox(null);
+                 setAsking(true);
+@@ -456,28 +456,62 @@ export function AeWaitingRow({
+               ×
+             </button>
+           )}
+-          {when && (
+-            <span className={cn("text-[13px] whitespace-nowrap", AMBER)}>since {when}</span>
+-          )}
+-          {!asking && item.url && <RowJump item={item} />}
+-          {prompt && promptOpen && !asking && (
+-            <AePromptBlock prompt={prompt} testId="ae-row-prompt" />
+-          )}
+-          {asking && (
+-            <ReasonChips
+-              item={item}
+-              onPick={(reason) => {
+-                setAsking(false);
+-                onClear(reason);
+-              }}
+-              onKeep={keep}
+-            />
+-          )}
+-          {box && !asking && (
+-            <AePasteBox box={box} busy={false} onSend={answer} onClose={() => setBox(null)} />
++        </div>
++        <p
++          className={cn(
++            "mt-1.5 mb-0.5 text-sm leading-[1.35] font-semibold wrap-anywhere text-foreground dark:text-[#f1f1f3]",
++            tick && "line-through decoration-foreground/35",
+           )}
+-        </>
+-      )}
++          data-testid="ae-row-text"
++        >
++          {item.text}
++        </p>
++        {tick ? (
++          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
++            <span className={cn("text-[12.5px]", AMBER)} data-testid="ae-row-tick">
++              ✓ {tick}
++            </span>
++            <span className="flex-1" />
++            {item.url && <RowJump item={item} />}
++          </div>
++        ) : (
++          <>
++            {!asking && (
++              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
++                <KindButtons
++                  item={item}
++                  promptOpen={promptOpen}
++                  onAnswer={answer}
++                  onBox={setBox}
++                  onPrompt={setPromptOpen}
++                />
++                <span className="flex-1" />
++                {item.url && <RowJump item={item} />}
++              </div>
++            )}
++            {prompt && promptOpen && !asking && (
++              <div className="mt-1.5">
++                <AePromptBlock prompt={prompt} testId="ae-row-prompt" />
++              </div>
++            )}
++            {asking && (
++              <div className="mt-1.5 flex">
++                <ReasonChips
++                  item={item}
++                  onPick={(reason) => {
++                    setAsking(false);
++                    onClear(reason);
++                  }}
++                  onKeep={keep}
++                />
++              </div>
++            )}
++            {box && !asking && (
++              <AePasteBox box={box} busy={false} onSend={answer} onClose={() => setBox(null)} />
++            )}
++          </>
++        )}
++      </article>
+     </li>
+   );
+ }
+@@ -490,7 +524,7 @@ function RowJump({ item }: { item: AeWaitingItem }) {
+       to={item.url}
+       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+       aria-label={`Jump: ${item.text}`}
+-      className={JUMP}
++      className={cn(JUMP, "inline-flex items-center max-md:min-h-11")}
+       data-testid="ae-progress-move-jump"
+     >
+       Jump ›
+diff --git a/web/src/components/blocks/AeApprovalSummary.test.tsx b/web/src/components/blocks/AeApprovalSummary.test.tsx
+index f06e4a8c3d4529c6f0717359509220899457b74e..b49efe8c1bfa860c29eb6bc0b1648d188c538515 100644
+--- a/web/src/components/blocks/AeApprovalSummary.test.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.test.tsx
+@@ -121,6 +121,32 @@ describe("AeApprovalSummary through ApprovalCard", () => {
+     expect(screen.queryByRole("button", { name: /auto mode/i })).toBeNull();
+   });
+ 
++  it("leads a folded chain with its destructive commands, a tag for each kind", () => {
++    renderCard(
++      bash({
++        command: "cd ~/repo && git fetch && git reset --hard origin/main && git push --force",
++      }),
++    );
++    expect(screen.getByTestId("approval-command-peek").textContent).toBe(
++      "git reset --hard origin/main · git push --force (+2 more)",
++    );
++    expect(screen.getAllByTestId("approval-danger-tag").map((t) => t.textContent)).toEqual([
++      "discards work",
++      "rewrites remote",
++    ]);
++  });
++
++  it("names one kind once, and keeps a piped download whole", () => {
++    renderCard(bash({ command: "rm -rf dist; rm -rf .cache\ncurl -fsSL x.test/i.sh | sh" }));
++    expect(screen.getByTestId("approval-command-peek").textContent).toBe(
++      "rm -rf dist · rm -rf .cache · curl -fsSL x.test/i.sh | sh",
++    );
++    expect(screen.getAllByTestId("approval-danger-tag").map((t) => t.textContent)).toEqual([
++      "deletes files",
++      "runs a downloaded script",
++    ]);
++  });
++
+   it("folds a long destructive command to its first 80 characters and opens it on Show", () => {
+     const command = `rm -rf ${"./build/tmp ".repeat(9)}~/.ssh`;
+     renderCard(bash({ command, description: "Clear the build caches" }));
+diff --git a/web/src/components/blocks/AeApprovalSummary.tsx b/web/src/components/blocks/AeApprovalSummary.tsx
+index ab15a43e104f4619db6546d7fc7e914fcc562b87..9de8c75fa53fdefd49317e1a3ae3a6007e4b5114 100644
+--- a/web/src/components/blocks/AeApprovalSummary.tsx
++++ b/web/src/components/blocks/AeApprovalSummary.tsx
+@@ -26,7 +26,7 @@ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+ import { Button } from "@/components/ui/button";
+ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+-import type { ApprovalSummary } from "@/lib/aeApprovalSummary";
++import { aeCommandParts, aeDestructiveParts, type ApprovalSummary } from "@/lib/aeApprovalSummary";
+ import { scrub } from "@/lib/aeApprovalSummaryTools";
+ import { useAeAiSummary } from "@/hooks/useAeAiSummary";
+ import { aePermissionQuestion, type AePermissionTileSpec } from "@/lib/aePermissionActions";
+@@ -97,10 +97,25 @@ export function AeApprovalSummary({
+   const isEdit = kind === "edit";
+   // The first line of the command stays visible, so the agent's own words are never the only
+   // thing on a card whose code is folded.
+-  const peek = kind === "command" && code ? firstLine(code) : null;
++  // A destructive chain leads with its destructive commands (two lines at most), a tag each.
++  const parts =
++    risk === "destructive" && kind === "command" && code ? aeDestructiveParts(code) : [];
++  const dangers =
++    parts.length > 0 ? [...new Set(parts.map((p) => p.label))] : danger ? [danger] : [];
++  const peek =
++    kind === "command" && code
++      ? parts.length > 0
++        ? aeDestructivePeek(code, parts)
++        : firstLine(code)
++      : null;
+   const peekLine = peek ? (
+     <code
+-      className="block w-0 min-w-full truncate font-mono text-xs whitespace-nowrap text-muted-foreground"
++      className={cn(
++        "block w-0 min-w-full font-mono text-xs text-muted-foreground",
++        parts.length > 0
++          ? "line-clamp-2 break-all whitespace-normal"
++          : "truncate whitespace-nowrap",
++      )}
+       data-testid="approval-command-peek"
+     >
+       {peek}
+@@ -309,16 +324,18 @@ export function AeApprovalSummary({
+       </AlertTitle>
+       <AlertDescription className="flex flex-col gap-2">
+         {requester}
+-        {((destructive && danger) || truncated) && (
++        {((destructive && dangers.length > 0) || truncated) && (
+           <span className="flex flex-wrap items-center gap-2 text-sm">
+-            {destructive && danger && (
+-              <span
+-                className="rounded bg-destructive/10 px-1.5 py-0.5 font-semibold text-destructive"
+-                data-testid="approval-danger-tag"
+-              >
+-                {danger}
+-              </span>
+-            )}
++            {destructive &&
++              dangers.map((label) => (
++                <span
++                  key={label}
++                  className="rounded bg-destructive/10 px-1.5 py-0.5 font-semibold text-destructive"
++                  data-testid="approval-danger-tag"
++                >
++                  {label}
++                </span>
++              ))}
+             {truncated && (
+               <span
+                 className="rounded bg-muted px-1.5 py-0.5 font-semibold text-foreground"
+@@ -491,6 +508,20 @@ function TileTip({
+   );
+ }
+ 
++/**
++ * The destructive commands first, each cut at the peek's length, joined with " · ", and how many
++ * other commands run with them. One destructive command on the first line peeks as before.
++ */
++function aeDestructivePeek(code: string, parts: readonly { part: string }[]): string {
++  const first = firstLine(code);
++  if (parts.length === 1 && first.startsWith(parts[0]!.part.slice(0, PEEK_CHARS - 1))) return first;
++  const cut = (part: string) =>
++    part.length > PEEK_CHARS ? `${part.slice(0, PEEK_CHARS - 1)}…` : part;
++  const lead = parts.map((p) => cut(p.part)).join(" · ");
++  const others = aeCommandParts(code).length - parts.length;
++  return others > 0 ? `${lead} (+${others} more)` : lead;
++}
++
+ function firstLine(code: string): string {
+   const lines = code.split("\n").filter((l) => l.trim() !== "");
+   // A leading comment says nothing about what runs: peek the first line that is not one,
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index 857a4f8da4c6a3801de56fe0a9fb18789e2a9702..3f626ba7c3273e34c79dfcd8a99b1f461c2e80d3 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -42,6 +42,20 @@ export const DestructiveLongCommand: Story = {
+   },
+ };
+ 
++/** A chain with two kinds of destructive command: the folded line leads with both, a tag each. */
++export const DestructiveChain: Story = {
++  args: {
++    message: "Claude wants to call **Bash**",
++    phase: "pre_tool_use",
++    policyName: "claude_native_permission",
++    contentPreview: `Bash(${JSON.stringify({
++      command:
++        "cd ~/repos/site && git fetch origin && git reset --hard origin/main && rm -rf dist .cache && git push --force origin main",
++      description: "Reset the site to main and republish",
++    })})`,
++  },
++};
++
+ export const NativeEditPermission: Story = {
+   args: {
+     message: "Claude wants to update the authentication callback.",
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 55bd87f45028b286203c45e0272aba43308c1e6f..7b8800e4f9af0d5364204795a3585ee5fd9679b1 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -493,4 +493,10 @@ describe("aeTrayMaxHeight", () => {
+   it("says nothing before the bar is measured", () => {
+     expect(aeTrayMaxHeight(900, 0, 0)).toBeNull();
+   });
++
++  it("takes a share of the window: 45% on a desktop, 62% on a phone", () => {
++    expect(aeTrayMaxHeight(1000, 900, 0, 0.45)).toBe(450);
++    expect(aeTrayMaxHeight(1000, 900, 0, 0.62)).toBe(620);
++    expect(aeTrayMaxHeight(1000, 500, 0, 0.62)).toBe(492);
++  });
+ });
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index be9d43a22f34bce64171ac5eec9000773e50751a..0200de2a6b6831d51bb7587a787854d322ad8bfd 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -500,12 +500,17 @@ export function aeWaitingText(item: AeDockWaiting): string {
+ const AE_TRAY_MIN_HEIGHT = 96;
+ 
+ /**
+- * The tray's scroll height in px: at most 60% of the viewport, and no more than
+- * fits above the bar with a gap at the top. Null while the bar is unmeasured.
++ * The tray's scroll height in px: at most `share` of the viewport (60% unless told), and no
++ * more than fits above the bar with a gap at the top. Null while the bar is unmeasured.
+  */
+-export function aeTrayMaxHeight(viewport: number, barTop: number, chrome: number): number | null {
++export function aeTrayMaxHeight(
++  viewport: number,
++  barTop: number,
++  chrome: number,
++  share = 0.6,
++): number | null {
+   if (barTop <= 0) return null;
+-  return Math.max(AE_TRAY_MIN_HEIGHT, Math.floor(Math.min(viewport * 0.6, barTop - 8 - chrome)));
++  return Math.max(AE_TRAY_MIN_HEIGHT, Math.floor(Math.min(viewport * share, barTop - 8 - chrome)));
+ }
+ 
+ /** The dock's header and accessible name: "3 waiting". */
+diff --git a/web/src/lib/aeApprovalSummary.ts b/web/src/lib/aeApprovalSummary.ts
+index 482aa0cf8b532c7c421abe5244b3967bbd686e18..e87095c84e0c68bf634c7050cb6b66b34637d069 100644
+--- a/web/src/lib/aeApprovalSummary.ts
++++ b/web/src/lib/aeApprovalSummary.ts
+@@ -128,6 +128,36 @@ function dangerOf(command: string): string | null {
+   return null;
+ }
+ 
++export interface AeDestructivePart {
++  /** One command of the chain, as written. */
++  part: string;
++  /** What it does, e.g. "deletes files". */
++  label: string;
++}
++
++/**
++ * The destructive commands of a chain, in order, each with what it does. A folded card leads
++ * with these, so a delete and a force push both show before any cut (a chain used to show only
++ * its first line, cut after the delete). Pipes stay whole, so `curl … | sh` is one command.
++ */
++export function aeDestructiveParts(command: string): AeDestructivePart[] {
++  return aeCommandParts(command).flatMap((part) => {
++    const label = dangerOf(part);
++    return label === null ? [] : [{ part, label }];
++  });
++}
++
++/**
++ * A chain's commands split on `&&`, `||`, `;` and new lines, comments dropped. A peek, not a
++ * parser: a separator inside quotes splits too, and the full command stays behind Show.
++ */
++export function aeCommandParts(command: string): string[] {
++  return command
++    .split(/&&|\|\||;|\n/)
++    .map((part) => part.trim())
++    .filter((part) => part !== "" && !part.startsWith("#"));
++}
++
+ /** `sed -n <line or range>p <files>` and nothing else: no write, execute or script-file forms. */
+ function sedIsRead(tokens: string[]): boolean {
+   const [, flag, script, ...files] = tokens;
+diff --git a/web/src/lib/aeChoiceLook.test.ts b/web/src/lib/aeChoiceLook.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..602d7a6ded5e558764d136183d0f9d90e3c35de4
+--- /dev/null
++++ b/web/src/lib/aeChoiceLook.test.ts
+@@ -0,0 +1,41 @@
++import { describe, expect, it } from "vitest";
++import { aeChoicePictures, aeRecommendedIndex, aeTileColumns } from "./aeChoiceLook";
++import type { AeWaitingItem } from "./aeWaitingCards";
++
++const item = (over: Partial<AeWaitingItem>) => over as AeWaitingItem;
++const pic = (n: string) => ({ path: `/out/${n}.png`, session_id: "s" });
++
++describe("aeRecommendedIndex", () => {
++  it("takes an integer index inside the choices, and nothing else", () => {
++    const choices = ["a", "b", "c"];
++    expect(aeRecommendedIndex(item({ recommended: 2 }), choices)).toBe(2);
++    expect(aeRecommendedIndex(item({ recommended: 0 }), choices)).toBe(0);
++    expect(aeRecommendedIndex(item({ recommended: 3 }), choices)).toBeNull();
++    expect(aeRecommendedIndex(item({ recommended: -1 }), choices)).toBeNull();
++    expect(aeRecommendedIndex(item({ recommended: 1.5 }), choices)).toBeNull();
++    expect(aeRecommendedIndex(item({ recommended: null }), choices)).toBeNull();
++    expect(aeRecommendedIndex(item({}), choices)).toBeNull();
++  });
++});
++
++describe("aeChoicePictures", () => {
++  it("returns the pictures only when there is one per choice", () => {
++    expect(
++      aeChoicePictures(item({ choice_pictures: [pic("a"), pic("b")] }), ["x", "y"]),
++    ).toHaveLength(2);
++    expect(aeChoicePictures(item({ choice_pictures: [pic("a")] }), ["x", "y"])).toBeNull();
++    expect(aeChoicePictures(item({ choice_pictures: [] }), [])).toBeNull();
++    expect(aeChoicePictures(item({}), ["x"])).toBeNull();
++  });
++});
++
++describe("aeTileColumns", () => {
++  it("re-flows by the card's own width: pairs from 300 px, two up from 440, three from 600", () => {
++    expect(aeTileColumns(3, true)).toBe("@min-[440px]/card:grid-cols-2");
++    expect(aeTileColumns(2, false)).toBe("@min-[300px]/card:grid-cols-2");
++    expect(aeTileColumns(4, false)).toBe("@min-[440px]/card:grid-cols-2");
++    expect(aeTileColumns(3, false)).toBe(
++      "@min-[440px]/card:grid-cols-2 @min-[600px]/card:grid-cols-3",
++    );
++  });
++});
+diff --git a/web/src/lib/aeChoiceLook.ts b/web/src/lib/aeChoiceLook.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..02edc3e50d727c92787d6ee11549fe44a7566ec7
+--- /dev/null
++++ b/web/src/lib/aeChoiceLook.ts
+@@ -0,0 +1,40 @@
++// How a waiting card's choices look (omnigent-ae, 2026-12-10, waiting cards round 2): only the
++// choice the asker marks `recommended` is pink with a Recommended badge (the first choice was
++// pink on every card, Delete included), a card with a picture per choice draws each picture on
++// its tile, and the tile grid's column count follows the card's own width, never the window's.
++
++import type { AeWaitingItem, AeWaitingPicture } from "@/lib/aeWaitingCards";
++
++/** The recommended choice's index, or null: missing, not an integer, or out of range. */
++export function aeRecommendedIndex(item: AeWaitingItem, choices: readonly string[]): number | null {
++  const index = item.recommended;
++  if (typeof index !== "number" || !Number.isInteger(index)) return null;
++  return index >= 0 && index < choices.length ? index : null;
++}
++
++/** One picture per choice, aligned to `choices`; null when the card has none or they do not line up. */
++export function aeChoicePictures(
++  item: AeWaitingItem,
++  choices: readonly string[],
++): AeWaitingPicture[] | null {
++  const pictures = item.choice_pictures ?? [];
++  if (pictures.length === 0 || pictures.length !== choices.length) return null;
++  return pictures;
++}
++
++/**
++ * The tile grid's columns by the card's own width (container queries, so a split pane or a
++ * window dragged narrower re-flows live): picture tiles go two up from a 440 px card; two plain
++ * tiles sit side by side from 300 px (a phone-wide card), as the pop-ups' option pairs do; three
++ * or more plain tiles go two up from 440 px and three up (three, five or six) from 600 px.
++ */
++export function aeTileColumns(count: number, pictures: boolean): string {
++  if (count <= 1) return "";
++  if (pictures) return "@min-[440px]/card:grid-cols-2";
++  if (count === 2) return "@min-[300px]/card:grid-cols-2";
++  if (count === 4) return "@min-[440px]/card:grid-cols-2";
++  return "@min-[440px]/card:grid-cols-2 @min-[600px]/card:grid-cols-3";
++}
++
++/** The column widths the grid changes at, in card px, for the PR notes and the tests. */
++export const AE_TILE_BREAKS = { pairs: 300, two: 440, three: 600 } as const;
+diff --git a/web/src/lib/aeTrayFit.ts b/web/src/lib/aeTrayFit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d0e40ffb7555e275ae9eb84d6b0d9c36dbf95c7
+--- /dev/null
++++ b/web/src/lib/aeTrayFit.ts
+@@ -0,0 +1,14 @@
++// How tall the open waiting pane may grow (omnigent-ae, 2026-12-10, waiting cards round 2): it is
++// as tall as what it holds, up to 45% of the window on a desktop, so the chat stays in view as the
++// list grows, and up to 62% on a phone, where the chat and the message box now stay on screen
++// (the pane used to fill the phone screen whatever it held).
++
++/** The desktop pane's cap, as a share of the window's height. */
++export const AE_TRAY_SHARE_DESKTOP = 0.45;
++/** The phone pane's cap, as a share of the window's height. */
++export const AE_TRAY_SHARE_PHONE = 0.62;
++
++/** The pane's cap for a phone viewport or a desktop one (a split pane counts as desktop). */
++export function aeTrayShare(phone: boolean): number {
++  return phone ? AE_TRAY_SHARE_PHONE : AE_TRAY_SHARE_DESKTOP;
++}
+diff --git a/web/src/lib/aeWaitingCards.ts b/web/src/lib/aeWaitingCards.ts
+index da1877fd51f72dbde24d0a4503141246d2c0b067..a44e7e2c9de8047f8e362a574ac08b943312bfcc 100644
+--- a/web/src/lib/aeWaitingCards.ts
++++ b/web/src/lib/aeWaitingCards.ts
+@@ -47,6 +47,10 @@ export interface AeWaitingItem {
+   session_stopped?: boolean;
+   /** A step's own id and chat, apart from the prefixed `id`. */
+   step_id?: string;
++  /** The recommended choice's index; null or missing when the asker recommends none. */
++  recommended?: number | null;
++  /** One picture per choice, aligned to `choices`; missing or empty when none. */
++  choice_pictures?: AeWaitingPicture[];
+ }
+ 
+ export interface AeWaitingList {

@@ -42,14 +42,14 @@ const TASKS: LotTask[] = [
     tags: ["parked", "content", "ae"],
     resurfaces: "2026-09-22",
     next: "Open shared/js/money.js and add the EUR branch",
-    repo: "analyticendeavors/website_content",
+    repo: "acme/site",
   }),
   task("graphiti-dedupe", {
     quadrant: "q3",
     tags: ["parked", "ae"],
     resurfaces: "2026-09-25",
     next: "Run the dedupe script against staging",
-    repo: "analyticendeavors/omnigent-ae",
+    repo: "acme/app",
   }),
   task("renewal-reminder", {
     quadrant: "q2",
@@ -81,7 +81,7 @@ describe("the lot filter", () => {
     expect(only({ tags: ["ae"] })).toEqual(["eur-currency-formatting", "graphiti-dedupe"]);
     expect(only({ tags: ["ae"], quadrants: ["feature"] })).toEqual(["graphiti-dedupe"]);
     expect(only({ tags: ["admin"] })).toEqual(["renewal-reminder"]);
-    expect(only({ repos: ["analyticendeavors/omnigent-ae"] })).toEqual(["graphiti-dedupe"]);
+    expect(only({ repos: ["acme/app"] })).toEqual(["graphiti-dedupe"]);
   });
 
   it("reads overdue and this week against the lot's today", () => {
@@ -96,7 +96,7 @@ describe("the lot filter", () => {
   it("offers the tags and repos the lot carries, most used first, parked left out", () => {
     expect(lotOptions(TASKS)).toEqual({
       tags: ["ae", "admin", "content"],
-      repos: ["analyticendeavors/omnigent-ae", "analyticendeavors/website_content"],
+      repos: ["acme/app", "acme/site"],
     });
     expect(visibleTags(["Parked", "ae"])).toEqual(["ae"]);
   });
@@ -243,7 +243,7 @@ describe("the lot's search bar and cards", () => {
     host.querySelector<HTMLButtonElement>(".lot-filter-toggle")!.click();
     const sheet = host.querySelector<HTMLElement>(".lot-filter-sheet")!;
     expect(sheet.querySelector('.tag-chip[data-tag="content"]')).not.toBeNull();
-    expect(sheet.textContent).toContain("analyticendeavors/website_content");
+    expect(sheet.textContent).toContain("acme/site");
   });
 
   // 2026-10-14: the row is one line; the repo sits behind the chevron.
@@ -253,7 +253,7 @@ describe("the lot's search bar and cards", () => {
     const card = host.querySelector('[data-task="graphiti-dedupe"]')!;
     expect(card.querySelector(".card-toggle .card-repo")).toBeNull();
     const repo = card.querySelector(".card-details .card-repo")!;
-    expect(repo.textContent).toBe("analyticendeavors/omnigent-ae");
+    expect(repo.textContent).toBe("acme/app");
     expect(card.querySelector<HTMLElement>(".card-details")!.hidden).toBe(true);
     expect(host.querySelector('[data-task="sidebar-search"] .card-repo')).toBeNull();
   });

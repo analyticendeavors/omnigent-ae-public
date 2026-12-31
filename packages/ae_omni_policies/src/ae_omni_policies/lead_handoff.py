@@ -50,7 +50,15 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, FastAPI
 
-from ae_omni_policies import labels, merge_watch, role_prefs, schedules, sessions
+from ae_omni_policies import (
+    git_mode,
+    labels,
+    merge_watch,
+    role_prefs,
+    schedules,
+    sessions,
+    wakeups,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -178,11 +186,6 @@ def _bare(session_id: str | None) -> str | None:
 
 # ── finishing a handoff ─────────────────────────────────────────────────────
 
-_CHECKIN_PROMPT = re.compile(
-    r"^Scheduled orchestrator check-in\.(?: Focus: (?P<note>.*?))?"
-    r"(?: Hand it to the orchestrator session| Run the check-in your instructions)"
-)
-
 
 @dataclass
 class Finished:
@@ -215,19 +218,38 @@ def rebuilt_checkin(prompt: str, old_id: str, new_id: str) -> str | None:
     ``None`` unless the prompt parses AND rebuilding it with the old id gives it back exactly,
     so a prompt somebody edited by hand is never overwritten with a guess.
     """
-    match = _CHECKIN_PROMPT.match(prompt)
+    match = schedules.CHECKIN_PROMPT_RE.match(prompt)
     if match is None:
         return None
     note = match.group("note")
-    if schedules.checkin_prompt(old_id, note) != prompt:
+    try:
+        if schedules.checkin_prompt(old_id, note) != prompt:
+            return None
+        return schedules.checkin_prompt(new_id, note)
+    except ValueError:
         return None
-    return schedules.checkin_prompt(new_id, note)
+
+
+async def _delete_row(http: httpx.AsyncClient, row: dict[str, Any], out: Finished) -> None:
+    """Delete the old lead's check-in row because the new lead already has its own."""
+    try:
+        deleted = await http.delete(f"/v1/scheduled-tasks/{row['id']}")
+    except httpx.HTTPError as exc:
+        out.problems.append(f"could not delete task {row.get('id')}: {exc.__class__.__name__}")
+        return
+    if deleted.status_code == 404:
+        out.checkin = "already gone (the new lead has its own)"
+    elif deleted.status_code != 200:
+        out.problems.append(f"could not delete task {row.get('id')}: {deleted.status_code}")
+    else:
+        out.checkin = "deleted (the new lead has its own)"
 
 
 async def _rewrite_tasks(http: httpx.AsyncClient, old_id: str, new_id: str, out: Finished) -> None:
     """Point every scheduled task that names *old_id* at *new_id*.
 
-    The server-wide check-in is rebuilt with :func:`schedules.checkin_prompt`; any other task
+    The old lead's own check-in row is rebuilt with :func:`schedules.checkin_prompt`; any other
+    task
     (a ``sys_scheduled_task_create`` one) gets ``session_id <old id>`` and ``session <old id>``
     replaced in its prompt, and nothing else.
     """
@@ -242,11 +264,29 @@ async def _rewrite_tasks(http: httpx.AsyncClient, old_id: str, new_id: str, out:
     if rows is None:
         out.problems.append(f"could not list the scheduled tasks: {response.status_code}")
         return
+    # A new lead that already owns an active row keeps it; the old row is deleted, not moved, so
+    # the check-ins do not double (2026-12-02).
+    new_has_row = any(
+        isinstance(row, dict)
+        and schedules.is_checkin_name(row.get("name"))
+        and row.get("state") != "paused"
+        and schedules.checkin_owner(row) == new_id
+        for row in rows
+    )
     for row in rows:
         prompt = row.get("prompt") if isinstance(row, dict) else None
         if not isinstance(prompt, str) or old_id not in prompt:
             continue
-        if row.get("name") == schedules.CHECKIN_NAME:
+        if schedules.is_checkin_name(row.get("name")):
+            # Several chats each own a row; only the old lead's own row moves (2026-12-02).
+            owner = schedules.checkin_owner(row)
+            if owner is not None and owner != old_id:
+                continue
+            # An owner of None that still names the old lead is a hand-edited row: it falls
+            # through to "not rewritten" and is reported, never guessed at.
+            if new_has_row and owner == old_id:
+                await _delete_row(http, row, out)
+                continue
             fresh = rebuilt_checkin(prompt, old_id, new_id)
             if fresh is None:
                 out.checkin = "not rewritten"
@@ -272,7 +312,7 @@ async def _rewrite_tasks(http: httpx.AsyncClient, old_id: str, new_id: str, out:
             continue
         if patched.status_code != 200:
             out.problems.append(f"could not rewrite task {row.get('id')}: {patched.status_code}")
-        elif row.get("name") == schedules.CHECKIN_NAME:
+        elif schedules.is_checkin_name(row.get("name")):
             out.checkin = "rewritten"
         else:
             out.tasks.append(str(row.get("name") or row.get("id")))
@@ -281,9 +321,14 @@ async def _rewrite_tasks(http: httpx.AsyncClient, old_id: str, new_id: str, out:
 async def finish(store: Any, http: httpx.AsyncClient | None, old_id: str, new_id: str) -> Finished:
     """The idempotent steps after the commit point (``ae.handoff_to`` on the old lead).
 
-    Re-points the children, rewrites the scheduled tasks and sets the old lead to
-    ``reference``, which frees its slot. Safe to run again: each step only touches what still
-    names the old lead. A step that fails is reported in ``problems`` and the rest still run.
+    Re-points the children, rewrites the scheduled tasks, moves the waiting one-time wake-ups
+    (:func:`wakeups.repoint`) and sets the old lead to ``reference``, which frees its slot. Safe
+    to run again: each step only touches what still names the old lead; a step that fails is
+    reported in ``problems`` and the rest still run.
+
+    Never touches Git mode: ``ae.handoff_to`` is agent-writable and this also runs from the
+    repair sweep, so only ``hand_off_session`` links the leads in the Git mode store
+    (:func:`git_mode.link_handoff`), right after it created the new lead.
 
     :param http: A client for this server's own API as the lead's owner; ``None`` skips the
         scheduled tasks.
@@ -302,6 +347,11 @@ async def finish(store: Any, http: httpx.AsyncClient | None, old_id: str, new_id
         out.problems.append(
             "could not act as the lead's owner, so the scheduled tasks were skipped"
         )
+    try:
+        # The old lead's waiting one-time wake-ups go to the new lead (2026-12-15).
+        await asyncio.to_thread(wakeups.repoint, wakeups.shared_state(), old_id, new_id)
+    except Exception as exc:  # noqa: BLE001 (the repair sweep finishes it)
+        out.problems.append(f"could not move the wake-ups: {exc.__class__.__name__}")
     try:
         await asyncio.to_thread(store.set_labels, old_id, {labels.STATUS: labels.REFERENCE})
         out.status_set = True
@@ -386,14 +436,22 @@ async def clear_commit(
 
     ``finish`` may already have set the old lead to ``reference`` and re-pointed some of its
     children and tasks. Put back, in this order: the children whose ``ae.orch`` names the dead
-    lead, the check-in and the tasks that were rewritten to it, and the old lead's status (the
-    one stored in ``ae.handoff_prev_status`` at the commit point, ``working`` when none). Only
-    when all of that worked are the marks cleared (``ae.handoff_to``, ``_brief``, ``_done``,
-    ``_prev_status``); any problem leaves them so the next try repeats the undo.
+    lead, the check-in and the tasks that were rewritten to it, the wake-ups moved to it, and the
+    old lead's status (the one stored in ``ae.handoff_prev_status`` at the commit point,
+    ``working`` when none). Only when all of that worked are the marks cleared
+    (``ae.handoff_to``, ``_brief``, ``_done``, ``_prev_status``); any problem leaves them so the
+    next try repeats the undo. The Git mode link the server's own handoff made is removed first
+    (:func:`git_mode.unlink_handoff`).
 
     :returns: What was put back; ``cleared`` is true only when the marks were removed.
     """
     out = Finished()
+    try:
+        # Only a link the server's own handoff made to *dead_id* is removed (with any row it
+        # copied); a label alone never made one.
+        await asyncio.to_thread(git_mode.unlink_handoff, git_mode.shared_state(), old_id, dead_id)
+    except Exception as exc:  # noqa: BLE001 (the marks stay, so the next try repeats the undo)
+        out.problems.append(f"could not undo the Git mode link: {exc.__class__.__name__}")
     rows = await asyncio.to_thread(sessions.list_top_level, store)
     for child in children_of(rows, dead_id):
         try:
@@ -405,6 +463,10 @@ async def clear_commit(
         await _rewrite_tasks(http, dead_id, old_id, out)
     else:
         out.problems.append("could not act as the lead's owner, so the scheduled tasks stayed")
+    try:
+        await asyncio.to_thread(wakeups.unpoint, wakeups.shared_state(), old_id, dead_id)
+    except Exception as exc:  # noqa: BLE001 (the marks stay, so the next try repeats the undo)
+        out.problems.append(f"could not move the wake-ups back: {exc.__class__.__name__}")
     try:
         old = await asyncio.to_thread(store.get_conversation, old_id)
         prev = labels.label(old.labels if old else None, labels.HANDOFF_PREV_STATUS)

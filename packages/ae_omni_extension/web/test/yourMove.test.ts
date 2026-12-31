@@ -6,6 +6,18 @@ import { resetPrsState } from "../src/prs";
 import { resetSectionState } from "../src/sections";
 import { counts, renderYourMoveSection, resetYourMoveState } from "../src/yourMove";
 
+const OWN_PULL = {
+  repo: "analyticendeavors/omnigent-ae",
+  number: 23,
+  title: "Add the Your move panel",
+  url: "https://github.com/analyticendeavors/omnigent-ae/pull/23",
+  author: "ae-owner",
+  draft: false,
+  updated_at: null,
+  why: ["author"],
+  ci: "failing",
+} as const;
+
 const DATA: YourMove = {
   now: "2026-09-24T09:00:00-07:00",
   today: "2026-09-24",
@@ -385,6 +397,23 @@ describe("Your move", () => {
     expect(target.textContent).not.toContain("no GitHub token");
   });
 
+  it("says a tracked pull request is a session's, with its author, never yours", () => {
+    const { context } = stubContext();
+    const target = hosts();
+    const tracked: YourMove = {
+      ...DATA,
+      pulls: {
+        ...DATA.pulls,
+        items: [{ ...OWN_PULL, author: "bot-x", why: ["tracked"] }],
+      } as YourMove["pulls"],
+    };
+    renderYourMoveSection(target, { data: tracked, error: null }, { context, refresh: vi.fn() });
+    const subs = [...target.querySelectorAll<HTMLElement>("#your-move .card-sub")];
+    const sub = subs.map((node) => node.textContent ?? "").find((text) => text.includes("#23"))!;
+    expect(sub).toContain("tracked by a session, by bot-x");
+    expect(sub).not.toContain("yours");
+  });
+
   it("collapses to its heading when nothing waits", () => {
     const { context } = stubContext();
     const target = hosts();
@@ -496,7 +525,7 @@ describe("Your move merge", () => {
     await tapMerge(target);
     expect(request).toHaveBeenCalledWith({ method: "GET", path: CARD_PATH, body: undefined });
     const confirm = target.querySelector<HTMLElement>(".pr-confirm")!;
-    expect(buttonNamed(confirm, "Squash into main")).toBeTruthy();
+    expect(buttonNamed(confirm, "Merge as one commit into main")).toBeTruthy();
   });
 
   it("opens the confirm step on the recommended method with its reason (2026-09-28)", async () => {
@@ -522,7 +551,7 @@ describe("Your move merge", () => {
     expect(confirm.querySelector(".pr-confirm-why")?.textContent).toBe(`Recommended · ${why}`);
     expect(confirm.querySelector<HTMLLabelElement>(".pr-method[title]")?.title).toBe(why);
     confirm.querySelector<HTMLInputElement>('input[value="squash"]')!.closest("label")!.click();
-    expect(buttonNamed(confirm, "Squash into main")).toBeTruthy();
+    expect(buttonNamed(confirm, "Merge as one commit into main")).toBeTruthy();
   });
 
   it("shows the reason and turns Merge off when the gate is shut", async () => {
@@ -605,7 +634,7 @@ describe("Your move merge", () => {
       },
     ]);
     await tapMerge(target);
-    buttonNamed(target, "Squash into main").click();
+    buttonNamed(target, "Merge as one commit into main").click();
     await flush();
     const pull = pullOf(target);
     expect(pull.querySelector(".flash")?.textContent).toBe(
@@ -619,7 +648,7 @@ describe("Your move merge", () => {
   it("leaves a pull request merged here out of the count", async () => {
     const { target, render } = setup(undefined, [OK(RESULT)]);
     await tapMerge(target);
-    buttonNamed(target, "Squash into main").click();
+    buttonNamed(target, "Merge as one commit into main").click();
     await flush();
     // The cached answer still lists it; the count and the list both drop it.
     render();
@@ -632,7 +661,7 @@ describe("Your move merge", () => {
   it("keeps a dismissed merge out of the list for the cache window, then reads afresh", async () => {
     const { request, target, render } = setup(undefined, [OK(RESULT)]);
     await tapMerge(target);
-    buttonNamed(target, "Squash into main").click();
+    buttonNamed(target, "Merge as one commit into main").click();
     await flush();
     render();
     expect(target.querySelector(".card-pr-merged")).not.toBeNull();
@@ -659,7 +688,7 @@ describe("Your move merge", () => {
     const { target, render } = setup(undefined, [post.promise]);
     await tapMerge(target);
     const node = pullOf(target);
-    buttonNamed(node, "Squash into main").click();
+    buttonNamed(node, "Merge as one commit into main").click();
     render();
     render();
     expect(pullOf(target)).toBe(node);
@@ -676,12 +705,12 @@ describe("Your move merge", () => {
     const post = held();
     const { request, target, render } = setup(undefined, [post.promise]);
     await tapMerge(target);
-    const confirm = buttonNamed(target, "Squash into main");
+    const confirm = buttonNamed(target, "Merge as one commit into main");
     confirm.click();
     expect(confirm.disabled).toBe(true);
     confirm.click();
     render();
-    buttonNamed(target, "Squash into main").click();
+    buttonNamed(target, "Merge as one commit into main").click();
     post.release(OK(RESULT));
     await flush();
     await flush();

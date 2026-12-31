@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:22:51 -0800
+Subject: [PATCH] [ae-patch] Read inline chat images without waking the runner
+ and fix the review of 0613
+
+---
+ .../ai-elements/aeChatImages.test.ts          |  25 ++++
+ .../components/ai-elements/aeChatImages.ts    |  18 ++-
+ .../blocks/AeChatWorkspaceImage.tsx           | 109 +++++++++-------
+ .../blocks/ChatMarkdown.inlineImages.test.tsx | 121 ++++++++++++++++--
+ web/src/hooks/useFileContent.ts               |   2 +-
+ 5 files changed, 211 insertions(+), 64 deletions(-)
+
+diff --git a/web/src/components/ai-elements/aeChatImages.test.ts b/web/src/components/ai-elements/aeChatImages.test.ts
+index dd0a6fa34e725c873f2f03f96a0508bec47b1b40..69f1c864a86bb37a3edb0f0a032a41ee589f2b66 100644
+--- a/web/src/components/ai-elements/aeChatImages.test.ts
++++ b/web/src/components/ai-elements/aeChatImages.test.ts
+@@ -67,6 +67,21 @@ describe("filterChatImages", () => {
+     "out/x.png#frag",
+     "../outside/x.png",
+     "out/%2E%2E/x.png",
++    "out\\x.png",
++    "out%5Cx.png",
++    "DATA:image/png;base64,AAAA",
++    "Data:image/png;base64,AAAA",
++    "data:IMAGE/png;base64,AAAA",
++    "data:image/png;base64,AA AA",
++    "HTTPS://attacker.example/pixel.png",
++    "hTtPs://attacker.example/pixel.png",
++    "out/%252e%252e/x.png",
++    " https://attacker.example/pixel.png",
++    "\thttps://attacker.example/pixel.png",
++    "ht\ttps://attacker.example/pixel.png",
++    "https\t://attacker.example/pixel.png",
++    "%20https://attacker.example/pixel.png",
++    "out/x%3A.png",
+   ])("refuses %s and keeps the alt text", (src) => {
+     const props = filterSrc(src);
+     expect(props.src).toBeUndefined();
+@@ -74,6 +89,16 @@ describe("filterChatImages", () => {
+     expect(props.alt).toBe("sheet");
+   });
+ 
++  it.each(["https://attacker.example/x.png", "data:image/png;base64,AAAA"])(
++    "never turns a planted hast marker into a workspace image (%s)",
++    (src) => {
++      const props = filterSrc(src, { dataOmnigentImage: "/home/u/ws/x.png" });
++      expect(props.dataOmnigentImage).toBeUndefined();
++      expect(props[CHAT_IMAGE_PATH_ATTR]).toBeUndefined();
++      expect(props.src === undefined || props.src === src).toBe(true);
++    },
++  );
++
+   it("drops a marker the markdown author supplied", () => {
+     const props = filterSrc("https://attacker.example/x.png", {
+       [CHAT_IMAGE_PATH_ATTR]: "/etc/x.png",
+diff --git a/web/src/components/ai-elements/aeChatImages.ts b/web/src/components/ai-elements/aeChatImages.ts
+index 88f647d58fa8bf534d24da10341bb9d2d4d71d56..4ed23119c0f567029a89707c57205fd7c9bd0b3b 100644
+--- a/web/src/components/ai-elements/aeChatImages.ts
++++ b/web/src/components/ai-elements/aeChatImages.ts
+@@ -16,6 +16,8 @@
+ 
+ // Attribute carrying the local image path, percent-decoded.
+ export const CHAT_IMAGE_PATH_ATTR = "data-omnigent-image";
++// The same attribute as hast names it once raw HTML is parsed.
++const CHAT_IMAGE_PATH_PROPERTY = "dataOmnigentImage";
+ 
+ // A 1x1 transparent GIF. Harden passes data images, so a parked local image
+ // keeps its <img> through harden; the renderer never shows this src.
+@@ -23,9 +25,14 @@ export const PARKED_IMAGE_SRC =
+   "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+ 
+ const LOCAL_IMAGE_EXTENSION = /\.(?:png|jpe?g|gif|webp)$/i;
+-const DATA_IMAGE_URL = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]*$/i;
+-// A scheme (http:, javascript:, ...) or a protocol-relative URL.
+-const NON_LOCAL_SRC = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|\\\\)/;
++// Case-sensitive, as harden's own `data:image/` check is.
++const DATA_IMAGE_URL = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]*$/;
++// Anything a URL parser could read as a scheme, host or query: a colon,
++// whitespace or control characters (parsers drop tabs inside a scheme),
++// backslashes, `?` or `#`. The decoded path may hold plain spaces but no `%`,
++// so a double-encoded name (`%252e`) is refused rather than decoded twice.
++const NON_LOCAL_RAW = /[:?#%\\\s\u0000-\u001f\u007f]/;
++const NON_LOCAL_DECODED = /[:?#%\\\u0000-\u001f\u007f]/;
+ 
+ interface HastElement {
+   type: string;
+@@ -36,14 +43,14 @@ interface HastElement {
+ 
+ /** The decoded local image path `src` names, or null when it is not one. */
+ export function localChatImagePath(src: string): string | null {
+-  if (!src || NON_LOCAL_SRC.test(src) || /[?#]/.test(src)) return null;
++  if (!src || NON_LOCAL_RAW.test(src.replace(/%[0-9A-Fa-f]{2}/g, ""))) return null;
+   let path: string;
+   try {
+     path = decodeURIComponent(src);
+   } catch {
+     return null;
+   }
+-  if (/[?#\\]/.test(path) || path.startsWith("//")) return null;
++  if (NON_LOCAL_DECODED.test(path) || path.startsWith("//")) return null;
+   if (path.split("/").some((segment) => segment === "..")) return null;
+   return LOCAL_IMAGE_EXTENSION.test(path) ? path : null;
+ }
+@@ -64,6 +71,7 @@ export function filterChatImages() {
+       const props = { ...node.properties };
+       const src = props.src;
+       delete props[CHAT_IMAGE_PATH_ATTR];
++      delete props[CHAT_IMAGE_PATH_PROPERTY];
+       if (typeof src === "string" && isAllowedDataImage(src)) {
+         node.properties = props;
+         return;
+diff --git a/web/src/components/blocks/AeChatWorkspaceImage.tsx b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+index a541834fa5476b109a114ec0fe4b710bfc55b477..28f816ec9ab2d10c69094d09fe299a49b7027bba 100644
+--- a/web/src/components/blocks/AeChatWorkspaceImage.tsx
++++ b/web/src/components/blocks/AeChatWorkspaceImage.tsx
+@@ -1,14 +1,12 @@
+ // A local image an agent names in chat markdown (`![sheet](out/sheet.png)`),
+-// loaded through the same authenticated workspace filesystem route the
+-// FileViewer uses. `filterChatImages` decides which paths reach here.
++// read through the same workspace filesystem JSON route the FileViewer uses.
++// That route never wakes a sleeping sandbox or reconnects a runner, so drawing
++// an old transcript starts no compute. `filterChatImages` decides which paths
++// reach here.
+ 
+ import { useEffect, useState } from "react";
+ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
+-import { workspaceFileUrl } from "@/hooks/useFileContent";
+-import { withBasePath } from "@/lib/basePath";
+-import { isDatabricksWorkspace } from "@/lib/host";
+-import { authenticatedFetch } from "@/lib/identity";
+-import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
++import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+ import { isTempConvId } from "@/lib/tempConversationId";
+ import {
+   useFileViewer,
+@@ -16,39 +14,52 @@ import {
+   useWorkspacePaths,
+ } from "@/shell/FileViewerContext";
+ 
+-/** Whether a plain same-origin <img> request carries the viewer's identity. */
+-function loadsDirectly(): boolean {
+-  return !isDatabricksWorkspace() && !isIOSShell() && !isAndroidShell();
++/** Largest image drawn inline; bigger files show their alt text as a file link. */
++export const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024;
++
++// The MIME type comes from the extension `filterChatImages` already checked,
++// since the server's guess can be missing (webp on older Pythons).
++function rasterType(path: string): string | null {
++  const ext = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
++  if (!ext) return null;
++  return `image/${ext === "jpg" ? "jpeg" : ext}`;
+ }
+ 
+-/**
+- * The src to show for a workspace file URL. A browser loads the raw file route
+- * directly (the session cookie rides along); the managed embed and the mobile
+- * shells fetch the bytes with their auth headers and show a blob URL.
+- */
+-function useImageSrc(url: string | null): string | null {
+-  const direct = loadsDirectly();
+-  const [blobSrc, setBlobSrc] = useState<string | null>(null);
++type ImageState =
++  { kind: "loading" } | { kind: "ready"; src: string } | { kind: "too-large" } | { kind: "failed" };
++
++/** Reads the file's bytes into a blob URL, revoked when the path changes. */
++function useWorkspaceImage(conversationId: string | null, path: string | null): ImageState {
++  const [state, setState] = useState<ImageState>({ kind: "loading" });
+   useEffect(() => {
+-    setBlobSrc(null);
+-    if (!url || direct) return;
++    setState({ kind: conversationId && path ? "loading" : "failed" });
++    if (!conversationId || !path) return;
+     let objectUrl: string | null = null;
+     let cancelled = false;
+-    void authenticatedFetch(url)
+-      .then((res) => (res.ok ? res.blob() : null))
+-      .then((blob) => {
+-        if (cancelled || !blob) return;
+-        objectUrl = URL.createObjectURL(blob);
+-        setBlobSrc(objectUrl);
++    fetchFileContent(conversationId, path)
++      .then((data) => {
++        if (cancelled) return;
++        if (data.truncated || data.bytes > MAX_CHAT_IMAGE_BYTES) {
++          setState({ kind: "too-large" });
++          return;
++        }
++        const type = rasterType(path);
++        if (!type) {
++          setState({ kind: "failed" });
++          return;
++        }
++        objectUrl = URL.createObjectURL(fileContentToBlob({ ...data, content_type: type }));
++        setState({ kind: "ready", src: objectUrl });
+       })
+-      .catch(() => {});
++      .catch(() => {
++        if (!cancelled) setState({ kind: "failed" });
++      });
+     return () => {
+       cancelled = true;
+       if (objectUrl) URL.revokeObjectURL(objectUrl);
+     };
+-  }, [url, direct]);
+-  if (!url) return null;
+-  return direct ? withBasePath(url) : blobSrc;
++  }, [conversationId, path]);
++  return state;
+ }
+ 
+ export function AeChatWorkspaceImage({
+@@ -64,39 +75,49 @@ export function AeChatWorkspaceImage({
+   const openFile = useFileViewer();
+   const { root, home } = useWorkspacePaths();
+   const resolved = resolveChatFilePath(path, root, home)?.path ?? null;
+-  const url =
+-    conversationId && !isTempConvId(conversationId) && resolved
+-      ? workspaceFileUrl(conversationId, resolved, { download: "true" })
+-      : null;
+-  const src = useImageSrc(url);
+-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
++  const sessionId = conversationId && !isTempConvId(conversationId) ? conversationId : null;
++  const state = useWorkspaceImage(sessionId, resolved);
++  const [broken, setBroken] = useState<string | null>(null);
++  const label = alt || path;
++  const open = openFile && resolved ? () => openFile(resolved) : null;
+ 
+-  // Unresolved, still loading or failed: keep the alt text, as a refused image does.
+-  if (!src || failedSrc === src) {
++  if (state.kind === "too-large" && open) {
++    return (
++      <button
++        type="button"
++        title={path}
++        className="cursor-pointer appearance-none border-0 bg-transparent p-0 text-primary underline decoration-dotted underline-offset-2"
++        onClick={open}
++      >
++        {label}
++      </button>
++    );
++  }
++  // Unresolved, loading, missing, unreadable or too large: the alt text, as a refused image shows.
++  if (state.kind !== "ready" || broken === state.src) {
+     return (
+       <span className="text-muted-foreground" title={path}>
+-        {alt || path}
++        {label}
+       </span>
+     );
+   }
+ 
+   const image = (
+     <img
+-      src={src}
++      src={state.src}
+       alt={alt ?? ""}
+       title={title ?? path}
+-      loading="lazy"
+       className="my-1 block h-auto max-w-full rounded-md"
+-      onError={() => setFailedSrc(src)}
++      onError={() => setBroken(state.src)}
+     />
+   );
+-  if (!openFile || !resolved) return image;
++  if (!open) return image;
+   return (
+     <button
+       type="button"
+       aria-label={alt ? `Open image: ${alt}` : `Open image ${path}`}
+       className="m-0 inline-flex max-w-full cursor-pointer appearance-none border-0 bg-transparent p-0 leading-none"
+-      onClick={() => openFile(resolved)}
++      onClick={open}
+     >
+       {image}
+     </button>
+diff --git a/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+index 83dd302813f513ff2cbb5898f0ea4b1d614ca7df..c6ae045a751f2e3c198ef6a09142ec8ad45fc5dd 100644
+--- a/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.inlineImages.test.tsx
+@@ -1,14 +1,45 @@
+ // Images in chat markdown render inline only from sources that cannot leak:
+-// a local file through the same-origin workspace filesystem route, or a raster
+-// data URL. A remote image stays blocked, showing its alt text.
++// a local file read through the workspace filesystem JSON route (which never
++// wakes a sandbox or reconnects a runner), or a raster data URL. A remote
++// image stays blocked, showing its alt text.
+ 
+-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
++const fetchMock = vi.fn();
++const createObjectURL = vi.fn((_blob: Blob) => "blob:http://localhost/img-1");
++const revokeObjectURL = vi.fn();
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  createObjectURL.mockClear();
++  revokeObjectURL.mockClear();
++  vi.stubGlobal("fetch", fetchMock);
++  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL }));
++});
++
+ afterEach(cleanup);
+ 
++function fileResponse(body: Record<string, unknown>, status = 200): Response {
++  return {
++    ok: status >= 200 && status < 300,
++    status,
++    statusText: status === 200 ? "OK" : "Not Found",
++    json: async () => body,
++  } as unknown as Response;
++}
++
++const PNG_FILE = {
++  object: "session.environment.filesystem.file_content",
++  path: "out/sheet.png",
++  content_type: "image/png",
++  encoding: "base64",
++  content: "iVBORw0KGgo=",
++  bytes: 8,
++};
++
+ const openFile = vi.fn();
+ const FILE_VIEWER = {
+   openFile,
+@@ -19,10 +50,10 @@ const FILE_VIEWER = {
+   workspaceHome: "/home/u",
+ };
+ 
+-function renderMarkdown(markdown: string): HTMLElement {
++function renderMarkdown(markdown: string, viewer: typeof FILE_VIEWER = FILE_VIEWER): HTMLElement {
+   openFile.mockClear();
+   return render(
+-    <FileViewerContext.Provider value={FILE_VIEWER}>
++    <FileViewerContext.Provider value={viewer}>
+       <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+     </FileViewerContext.Provider>,
+   ).container;
+@@ -30,24 +61,72 @@ function renderMarkdown(markdown: string): HTMLElement {
+ 
+ const FS_ROUTE = "/v1/sessions/conv_1/resources/environments/default/filesystem";
+ 
++function fetchedUrls(): string[] {
++  return fetchMock.mock.calls.map(([input]) => String(input));
++}
++
+ describe("inline chat images", () => {
+-  it("loads a workspace image through the same-origin filesystem route", async () => {
++  it("reads a workspace image through the JSON route and shows it as a blob", async () => {
++    fetchMock.mockResolvedValue(fileResponse(PNG_FILE));
+     renderMarkdown("![contact sheet](/home/u/ws/out/sheet.png)");
+ 
+     const img = await screen.findByRole("img", { name: "contact sheet" });
+-    expect(img.getAttribute("src")).toBe(`${FS_ROUTE}/out/sheet.png?download=true`);
++    expect(img.getAttribute("src")).toBe("blob:http://localhost/img-1");
++    expect(fetchedUrls()).toEqual([`${FS_ROUTE}/out/sheet.png`]);
++    const blob = createObjectURL.mock.calls[0][0];
++    expect(blob.type).toBe("image/png");
+ 
+     fireEvent.click(screen.getByRole("button", { name: "Open image: contact sheet" }));
+     expect(openFile).toHaveBeenCalledWith("out/sheet.png");
+   });
+ 
+-  it("loads an image outside the workspace with the host base", async () => {
+-    renderMarkdown("![render](/home/u/Videos/x/frame.jpg)");
++  it("never calls the download route, which can wake a sandbox", async () => {
++    fetchMock.mockResolvedValue(fileResponse({ ...PNG_FILE, content_type: null }));
++    renderMarkdown("![a](out/a.webp) ![b](/home/u/Videos/x/frame.jpg)");
+ 
+-    const img = await screen.findByRole("img", { name: "render" });
+-    expect(img.getAttribute("src")).toBe(
+-      `${FS_ROUTE}/home/u/Videos/x/frame.jpg?download=true&base=host`,
+-    );
++    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(2));
++    expect(fetchedUrls()).toEqual([
++      `${FS_ROUTE}/out/a.webp`,
++      `${FS_ROUTE}/home/u/Videos/x/frame.jpg?base=host`,
++    ]);
++    expect(fetchedUrls().some((url) => url.includes("download"))).toBe(false);
++  });
++
++  it("shows the alt text when the file is missing or the runner is asleep", async () => {
++    fetchMock.mockResolvedValue(fileResponse({ detail: "not found" }, 404));
++    const container = renderMarkdown("![contact sheet](out/sheet.png)");
++
++    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
++    expect(await screen.findByText("contact sheet")).toBeTruthy();
++    expect(container.querySelector("img")).toBeNull();
++    expect(createObjectURL).not.toHaveBeenCalled();
++  });
++
++  it.each([
++    ["truncated", { truncated: true }],
++    ["over 10 MB", { bytes: 10 * 1024 * 1024 + 1 }],
++  ])("shows a file link instead of a %s image", async (_label, extra) => {
++    fetchMock.mockResolvedValue(fileResponse({ ...PNG_FILE, ...extra }));
++    const container = renderMarkdown("![big render](out/big.png)");
++
++    const link = await screen.findByRole("button", { name: "big render" });
++    expect(container.querySelector("img")).toBeNull();
++    fireEvent.click(link);
++    expect(openFile).toHaveBeenCalledWith("out/big.png");
++  });
++
++  it.each([
++    ["no conversation", undefined],
++    ["a temp conversation", "temp:abc"],
++  ])("shows the alt text with %s and fetches nothing", async (_label, conversationId) => {
++    const container = renderMarkdown("![contact sheet](out/sheet.png)", {
++      ...FILE_VIEWER,
++      conversationId,
++    });
++
++    expect(await screen.findByText("contact sheet")).toBeTruthy();
++    expect(container.querySelector("img")).toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+   it("renders a raster data URL inline", async () => {
+@@ -56,17 +135,31 @@ describe("inline chat images", () => {
+ 
+     const img = await screen.findByRole("img", { name: "dot" });
+     expect(img.getAttribute("src")).toBe(src);
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
+   it.each([
+     "https://attacker.example/pixel.png",
++    "HTTPS://attacker.example/pixel.png",
+     "//attacker.example/pixel.png",
+     "/home/u/ws/out/diagram.svg",
+     "data:image/svg+xml;base64,PHN2Zz4=",
++    "DATA:image/png;base64,AAAA",
+   ])("blocks %s and keeps the alt text", async (src) => {
+     const container = renderMarkdown(`![leak](${src})`);
+ 
+     expect(await screen.findByText("[Image blocked: leak]")).toBeTruthy();
+     expect(container.querySelector("img")).toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("blocks raw HTML that plants the marker on an outside image", async () => {
++    const container = renderMarkdown(
++      '<img alt="leak" src="https://attacker.example/x.png" data-omnigent-image="out/sheet.png">',
++    );
++
++    expect(await screen.findByText("[Image blocked: leak]")).toBeTruthy();
++    expect(container.querySelector("img")).toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
+   });
+ });
+diff --git a/web/src/hooks/useFileContent.ts b/web/src/hooks/useFileContent.ts
+index 1d4f8a6349b468d59d69a9939f9993e8f4f792f1..e73f3657641f856e07584910950ed2e15b4c1c4c 100644
+--- a/web/src/hooks/useFileContent.ts
++++ b/web/src/hooks/useFileContent.ts
+@@ -46,7 +46,7 @@ export interface FileContentResponse {
+  * :param path: Workspace-relative or host-absolute file path.
+  * :param query: Extra query parameters, e.g. ``{ download: "true" }``.
+  */
+-export function workspaceFileUrl(
++function workspaceFileUrl(
+   conversationId: string,
+   path: string,
+   query: Record<string, string> = {},

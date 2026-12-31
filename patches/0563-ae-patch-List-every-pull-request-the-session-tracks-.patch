@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:35:47 -0800
+Subject: [PATCH] [ae-patch] List every pull request the session tracks in the
+ action dock, not only those linked in the loaded chat
+
+The dock built its pull request items from the links in the chat's loaded replies, crossed with the session's tracked list. The page loads only the newest 100 transcript items, so in a busy session a tracked pull request whose last link sat further back lost its Merge item. The dock now reads the tracked list itself, sorted by repo and number, and asks about a deploy only for a merge inside the four-hour keep window.
+---
+ web/src/components/AeActionDock.test.tsx | 19 +++++++-
+ web/src/hooks/useAeActionDockItems.ts    | 55 +++++-------------------
+ web/src/lib/aeActionDock.test.ts         | 36 ++++++++++++++++
+ web/src/lib/aeActionDock.ts              | 33 ++++++++++++--
+ 4 files changed, 93 insertions(+), 50 deletions(-)
+
+diff --git a/web/src/components/AeActionDock.test.tsx b/web/src/components/AeActionDock.test.tsx
+index 0bff8e88aa856ae88e87952198088ca5ba26db2c..e3044589501da07728dd54a3b104916d933c1190 100644
+--- a/web/src/components/AeActionDock.test.tsx
++++ b/web/src/components/AeActionDock.test.tsx
+@@ -586,6 +586,22 @@ describe("AeActionDock", () => {
+     expect(screen.getByTestId("ae-dock-lead").textContent).toContain("#181");
+   });
+ 
++  it("offers Merge for a tracked pull request the loaded chat never links", async () => {
++    serve({ 180: card(180) });
++    useChatStore.setState({ conversationId: "s1", blocks: [said("Builders are running.", "m0")] });
++    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    qc.setQueryData(["github-info", "s1"], { available: true, prs: [{ url: url(180) }] });
++    render(
++      <QueryClientProvider client={qc}>
++        <MemoryRouter>
++          <AeActionDock sessionId="s1" />
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    expect((await screen.findByTestId("ae-dock-lead")).textContent).toContain("#180");
++    expect(screen.getByTestId("ae-dock-merge")).toBeTruthy();
++  });
++
+   it("offers nothing for a pull request the session does not track", async () => {
+     serve({ 180: card(180) });
+     useChatStore.setState({ conversationId: "s1", blocks: [said(`See ${url(180)}`, "m0")] });
+@@ -604,7 +620,8 @@ describe("AeActionDock", () => {
+       });
+     });
+     expect(screen.queryByTestId("ae-action-dock")).toBeNull();
+-    expect(readsBesidesProgress()).toEqual([]);
++    // Only the tracked one is read; the quoted link never is.
++    expect(readsBesidesProgress()).toEqual([`/v1/ae/prs/${REPO}/5`]);
+   });
+ 
+   it("lists a pull request linked twice with different casing once", async () => {
+diff --git a/web/src/hooks/useAeActionDockItems.ts b/web/src/hooks/useAeActionDockItems.ts
+index 65bb940cd229a9f975747d805d25ca2790cac37d..cd72d47a7f4039000dc95fe1b04fece7eabe89b5 100644
+--- a/web/src/hooks/useAeActionDockItems.ts
++++ b/web/src/hooks/useAeActionDockItems.ts
+@@ -1,6 +1,6 @@
+-// The action dock's data. Pull requests come from the whole transcript through
+-// the inline cards' own query keys and fetchers, so the dock and the cards
+-// agree; pending questions are the ones the transcript floats to the bottom,
++// The action dock's data. Pull requests are the session's tracked list, read
++// through the inline cards' own query keys and fetchers, so the dock and the
++// cards agree; pending questions are the ones the transcript floats to the bottom,
+ // published by Transcript.tsx. omnigent-ae, 2026-10-20.
+ 
+ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+@@ -21,16 +21,17 @@ import {
+   aeBranchUpdatePending,
+   aeDockArrange,
+   aeDockChildPrompts,
++  aeDockDeployRecent,
+   aeDockDeploys,
+   aeDockDrafts,
+   aeDockWaiting,
+   aeDockMerges,
+   aeDockPrAnchor,
+   aeDockQuestions,
++  aeDockTrackedPrs,
+ } from "@/lib/aeActionDock";
+ import { type AePrDeploy, aeHasDeployState, aePrDeployQuery } from "@/lib/aePrDeploy";
+-import { type AePrCard, aePrUrlsIn, fetchAePrCard, parseAePrUrl } from "@/lib/aePrs";
+-import type { AnyBlock } from "@/lib/blocks";
++import { type AePrCard, fetchAePrCard } from "@/lib/aePrs";
+ import { aeFamilyPrompts } from "@/lib/aeFamilyPrompts";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+ import { useChatStore } from "@/store/chatStore";
+@@ -117,25 +118,6 @@ function useDockChildPrompts(sessionId: string | undefined) {
+   );
+ }
+ 
+-// ── pull requests in the transcript ────────────────────────────────────
+-
+-const urlsOfBlock = new WeakMap<AnyBlock, string[]>();
+-
+-/** Every pull request URL in the transcript's finished replies, first mention first. */
+-export function aePrUrlsInBlocks(blocks: readonly AnyBlock[]): string[] {
+-  const seen = new Set<string>();
+-  for (const block of blocks) {
+-    if (block.type !== "text_done") continue;
+-    let urls = urlsOfBlock.get(block);
+-    if (!urls) {
+-      urls = aePrUrlsIn(block.fullText ?? "");
+-      urlsOfBlock.set(block, urls);
+-    }
+-    for (const url of urls) seen.add(url);
+-  }
+-  return [...seen];
+-}
+-
+ // ── deploys this page saw waiting, kept across a reload ────────────────
+ 
+ function trackKey(sessionId: string) {
+@@ -195,9 +177,6 @@ export function useAeActionDockItems(
+   sessionId: string | undefined,
+   questionsOnScreen: ReadonlySet<string>,
+ ): { items: AeDockItem[]; dismiss: (anchor: string) => void } {
+-  const joined = useChatStore((s) =>
+-    s.conversationId === sessionId ? aePrUrlsInBlocks(s.blocks).join("\n") : "",
+-  );
+   // The panel's tracked list, read only (never fetched from here), as the inline cards do.
+   const info = useQuery({
+     queryKey: ["github-info", sessionId],
+@@ -205,23 +184,9 @@ export function useAeActionDockItems(
+     enabled: false,
+   });
+   const tracked = info.data?.prs;
+-  const prs = useMemo(() => {
+-    // Only the session's own pull requests: a link merely quoted (another
+-    // session's, in a handoff) must never offer Merge. Unknown list, no items.
+-    if (!tracked || !joined) return [];
+-    const keep = new Set(tracked.map((pr) => pr.url.toLowerCase()));
+-    const seen = new Set<string>();
+-    const out: { url: string; repo: string; number: number }[] = [];
+-    for (const url of joined.split("\n")) {
+-      const parsed = parseAePrUrl(url);
+-      if (!parsed || !keep.has(url.toLowerCase())) continue;
+-      const anchor = aeDockPrAnchor(parsed.repo, parsed.number);
+-      if (seen.has(anchor)) continue;
+-      seen.add(anchor);
+-      out.push({ url, ...parsed });
+-    }
+-    return out;
+-  }, [joined, tracked]);
++  // Every pull request the session tracks, linked in the loaded transcript or
++  // not. Unknown list, no items; a link merely quoted is never tracked.
++  const prs = useMemo(() => aeDockTrackedPrs(tracked), [tracked]);
+   // The cards' own query. It polls only while no card in the feed polls it,
+   // fresh and every 2 s while an Update branch from the dock waits on the new head.
+   const queryClient = useQueryClient();
+@@ -255,7 +220,7 @@ export function useAeActionDockItems(
+   });
+   const withCards: AeDockPr[] = prs.map((pr, i) => ({ ...pr, card: cards[i]?.data }));
+   const mergedRelease = withCards.filter(
+-    (pr) => pr.card?.state === "merged" && aeHasDeployState(pr.repo),
++    (pr) => aeHasDeployState(pr.repo) && aeDockDeployRecent(pr, Date.now(), TRACK_KEEP_MS),
+   );
+   const deployResults = useQueries({
+     queries: mergedRelease.map(({ repo, number }) =>
+diff --git a/web/src/lib/aeActionDock.test.ts b/web/src/lib/aeActionDock.test.ts
+index 2cee873458bff2e924a1d81199d7293da038ebe2..55bd87f45028b286203c45e0272aba43308c1e6f 100644
+--- a/web/src/lib/aeActionDock.test.ts
++++ b/web/src/lib/aeActionDock.test.ts
+@@ -14,11 +14,13 @@ import {
+   aeDockChildPromptText,
+   aeDockDeploys,
+   aeDockDrafts,
++  aeDockDeployRecent,
+   aeDockMerges,
+   aeDockPrAnchor,
+   aeDockQuestions,
+   aeDockQuestionText,
+   aeDockSummary,
++  aeDockTrackedPrs,
+   aeTrayMaxHeight,
+   aeDockWaiting,
+   aeDraftText,
+@@ -102,6 +104,40 @@ describe("questions", () => {
+   });
+ });
+ 
++describe("tracked pull requests", () => {
++  const at = (repo: string, n: number) => ({ url: `https://github.com/${repo}/pull/${n}` });
++
++  it("lists every tracked github.com pull request by repo and number, once each", () => {
++    const tracked = [
++      at("other/side", 7),
++      at("Acme/Tool", 110),
++      at("acme/tool", 100),
++      at("acme/tool", 110),
++      { url: "https://gitlab.com/acme/tool/-/merge_requests/3" },
++    ];
++    expect(aeDockTrackedPrs(tracked).map((ref) => `${ref.repo}#${ref.number}`)).toEqual([
++      "acme/tool#100",
++      "acme/tool#110",
++      "other/side#7",
++    ]);
++  });
++
++  it("has none while the tracked list is unknown", () => {
++    expect(aeDockTrackedPrs(undefined)).toEqual([]);
++  });
++
++  it("asks about a deploy for a merge inside the keep window, or one with no merge time", () => {
++    const now = Date.parse("2026-10-20T23:00:00Z");
++    const merged = (merged_at: string | null) => ({
++      ...pr(9, { state: "merged", merged_at }),
++    });
++    expect(aeDockDeployRecent(merged("2026-10-20T21:56:00Z"), now, 4 * 3600_000)).toBe(true);
++    expect(aeDockDeployRecent(merged("2026-10-20T18:00:00Z"), now, 4 * 3600_000)).toBe(false);
++    expect(aeDockDeployRecent(merged(null), now, 4 * 3600_000)).toBe(true);
++    expect(aeDockDeployRecent(pr(9), now, 4 * 3600_000)).toBe(false);
++  });
++});
++
+ describe("merges", () => {
+   it("takes only cards ready to merge", () => {
+     const items = aeDockMerges([
+diff --git a/web/src/lib/aeActionDock.ts b/web/src/lib/aeActionDock.ts
+index 0a22f5a78bb46cbcd3c2c80f7208ec33818e1b83..183e776e47d51e15d046d995953bac7f26c69dc9 100644
+--- a/web/src/lib/aeActionDock.ts
++++ b/web/src/lib/aeActionDock.ts
+@@ -7,7 +7,7 @@ import { aeCompactTokens } from "@/lib/aeCompactSuggestion";
+ import { type AeAccountChoice, type AeLimitGate, aeLimitGateShort } from "@/lib/aeLimitGate";
+ import { type AePrDeploy, aeHasDeployState } from "@/lib/aePrDeploy";
+ import { type AePrReceipt, aePrReceipt } from "@/lib/aePrReceipt";
+-import { type AePrCard, aeCiText, aeReadyToMerge } from "@/lib/aePrs";
++import { type AePrCard, aeCiText, aeReadyToMerge, parseAePrUrl } from "@/lib/aePrs";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+ 
+ export type AeDockKind =
+@@ -216,7 +216,32 @@ export interface AeDockPr {
+   card?: AePrCard;
+ }
+ 
+-/** The transcript's pull requests that are ready to merge, first mentioned first. */
++/**
++ * The dock's pull requests: every github.com one the session tracks, by repo and
++ * number (the list's own order moves as they are touched). Never read from the
++ * transcript: the page holds only its newest items, so an older link would drop out.
++ */
++export function aeDockTrackedPrs(
++  tracked: readonly { url: string }[] | undefined,
++): { url: string; repo: string; number: number }[] {
++  const byAnchor = new Map<string, { url: string; repo: string; number: number }>();
++  for (const { url } of tracked ?? []) {
++    const parsed = parseAePrUrl(url);
++    if (!parsed) continue;
++    const anchor = aeDockPrAnchor(parsed.repo, parsed.number);
++    if (!byAnchor.has(anchor)) byAnchor.set(anchor, { url, ...parsed });
++  }
++  return [...byAnchor.values()].sort((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number);
++}
++
++/** Whether to ask about a merged pull request's deploy: merged within `keepMs`, or at no known time. */
++export function aeDockDeployRecent(pr: AeDockPr, now: number, keepMs: number): boolean {
++  if (pr.card?.state !== "merged") return false;
++  const mergedAt = Date.parse(pr.card.merged_at ?? "");
++  return !Number.isFinite(mergedAt) || now - mergedAt < keepMs;
++}
++
++/** The tracked pull requests that are ready to merge, lowest number first. */
+ export function aeDockMerges(prs: readonly AeDockPr[]): AeDockMerge[] {
+   const items: AeDockMerge[] = [];
+   prs.forEach((pr, order) => {
+@@ -227,7 +252,7 @@ export function aeDockMerges(prs: readonly AeDockPr[]): AeDockMerge[] {
+   return items;
+ }
+ 
+-/** The transcript's open draft pull requests, first mentioned first. */
++/** The tracked open draft pull requests, lowest number first. */
+ export function aeDockDrafts(prs: readonly AeDockPr[]): AeDockDraft[] {
+   const items: AeDockDraft[] = [];
+   prs.forEach((pr, order) => {
+@@ -238,7 +263,7 @@ export function aeDockDrafts(prs: readonly AeDockPr[]): AeDockDraft[] {
+   return items;
+ }
+ 
+-/** The transcript's other open pull requests (not drafts, not ready), first mentioned first. */
++/** The tracked other open pull requests (not drafts, not ready), lowest number first. */
+ export function aeDockWaiting(prs: readonly AeDockPr[]): AeDockWaiting[] {
+   const items: AeDockWaiting[] = [];
+   prs.forEach((pr, order) => {

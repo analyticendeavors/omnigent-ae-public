@@ -12,11 +12,11 @@ import { copyText } from "./lot";
 import { forgetPost, rememberPost } from "./socialPosted";
 import { shareAvailable, shareToLinkedin, usesShareSheet } from "./socialShare";
 import { visualState } from "./socialVisual";
-import { openUrl } from "./socialWords";
+import { draftHtml, openUrl } from "./socialWords";
 
 /** Copy the draft; the words the button then shows. */
 export async function copyDraft(text: string): Promise<"Copied" | "Copy failed"> {
-  return (await copyText(text)) ? "Copied" : "Copy failed";
+  return (await copyText(text, draftHtml(text))) ? "Copied" : "Copy failed";
 }
 
 /** Mark the post as posted (the card's own call). */
@@ -31,6 +31,8 @@ export const postSkipped = (context: ExtensionContext, slotId: string): Promise<
  */
 export function openNeedsEditor(slot: SocialSlot, text: string | null): boolean {
   if (text === null) return true;
+  // A matching Short shares text only (its video file comes from the strip), so nothing is waited for.
+  if (slot.visual_label === "video_file") return false;
   return usesShareSheet(slot) && shareAvailable() !== false && visualState(slot) === "loading";
 }
 
@@ -75,7 +77,7 @@ export async function openPost(
     }
     return {};
   }
-  const copying = started ?? copyText(text); // inside the tap, before any await
+  const copying = started ?? copyText(text, draftHtml(text)); // inside the tap, before any await
   if (!url) {
     const copied = await copying;
     return { note: { text: `${copied ? "Draft copied. " : ""}No channel link for this post.`, tone: "info" } };
@@ -114,8 +116,10 @@ export function canCopyFresh(): boolean {
 export function startFreshCopy(text: Promise<string>): Promise<boolean> | null {
   if (!canCopyFresh()) return null;
   try {
-    const blob = text.then((value) => new Blob([value], { type: "text/plain" }));
-    return navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]).then(
+    // Both types come from the one pending read, so the paste keeps its paragraphs (socialWords.ts).
+    const plain = text.then((value) => new Blob([value], { type: "text/plain" }));
+    const html = text.then((value) => new Blob([draftHtml(value)], { type: "text/html" }));
+    return navigator.clipboard.write([new ClipboardItem({ "text/plain": plain, "text/html": html })]).then(
       () => true,
       () => false,
     );

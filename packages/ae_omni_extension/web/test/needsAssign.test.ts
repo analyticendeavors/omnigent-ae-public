@@ -65,10 +65,10 @@ async function mount(list: AttentionOverview, extra: Record<string, Reply | (() 
 }
 
 const open = async (node: HTMLElement, id: string) => {
-  q(node, `[data-id="${id}"] .nt-toggle`)!.click();
+  q(node, `.nt-rows [data-id="${id}"] .nt-toggle`)!.click();
   await flush();
   await flush();
-  return q(node, `[data-id="${id}"]`)!;
+  return q(node, `.nt-rows [data-id="${id}"]`)!;
 };
 
 beforeEach(() => {
@@ -203,31 +203,31 @@ describe("the Assign picker in the opened row", () => {
 describe("the assignee's chip and a row that is another admin's", () => {
   it("shows initials with the full id as the accessible name and tooltip", async () => {
     const { node } = await mount(overview(withAssigned(), { me: ME }));
-    const chip = q(node, '[data-id="a"] .nt-assignee')!;
+    const chip = q(node, '.nt-rows [data-id="a"] .nt-assignee')!;
     expect(chip.textContent).toBe("O");
     expect(chip.getAttribute("aria-label")).toBe("Assigned to other@example.com");
     expect(chip.getAttribute("title")).toBe("Assigned to other@example.com");
     expect(chip.getAttribute("role")).toBe("img");
-    const mine = q(node, '[data-id="c"] .nt-assignee')!;
+    const mine = q(node, '.nt-rows [data-id="c"] .nt-assignee')!;
     expect(mine.getAttribute("aria-label")).toBe("Assigned to you (owner@example.com)");
     expect(mine.classList.contains("is-me")).toBe(true);
-    expect(q(node, '[data-id="b"] .nt-assignee')).toBeNull();
+    expect(q(node, '.nt-rows [data-id="b"] .nt-assignee')).toBeNull();
   });
 
   it("dims only a row assigned to someone else, and every row keeps its place", async () => {
     const rows = ROWS();
     const before = await mount(overview(rows, { me: ME }));
-    const order = all(before.node, ".nt-row").map((r) => r.dataset.id);
+    const order = all(before.node, ".nt-rows .nt-row").map((r) => r.dataset.id);
     deactivateAttention();
     document.body.replaceChildren();
     const root = document.createElement("div");
     root.id = "root";
     document.body.appendChild(root);
     const after = await mount(overview(withAssigned(ROWS()).map((r, i) => ({ ...r, id: rows[i]!.id })), { me: ME }));
-    expect(all(after.node, ".nt-row").map((r) => r.dataset.id)).toEqual(order);
-    expect(q(after.node, '[data-id="a"]')!.classList.contains("is-elsewhere")).toBe(true);
-    expect(q(after.node, '[data-id="b"]')!.classList.contains("is-elsewhere")).toBe(false);
-    expect(q(after.node, '[data-id="c"]')!.classList.contains("is-elsewhere")).toBe(false);
+    expect(all(after.node, ".nt-rows .nt-row").map((r) => r.dataset.id)).toEqual(order);
+    expect(q(after.node, '.nt-rows [data-id="a"]')!.classList.contains("is-elsewhere")).toBe(true);
+    expect(q(after.node, '.nt-rows [data-id="b"]')!.classList.contains("is-elsewhere")).toBe(false);
+    expect(q(after.node, '.nt-rows [data-id="c"]')!.classList.contains("is-elsewhere")).toBe(false);
   });
 
   it("leaves the counts as the server says: an item assigned elsewhere is listed but not counted", async () => {
@@ -236,8 +236,9 @@ describe("the assignee's chip and a row that is another admin's", () => {
     // The server's rule: the item assigned to another admin leaves the counts.
     list.counts = { urgent: 2, review: 0, by_source: { git: { urgent: 2, review: 0 } } };
     const { node } = await mount(list);
-    expect(all(node, ".nt-row")).toHaveLength(3);
-    expect(q(node, ".attn-counts")!.textContent).toMatch(/2 urgent/);
+    expect(all(node, ".nt-rows .nt-row")).toHaveLength(3);
+    // The Overview's card shows no total (2026-12-09); its urgent block lists only the counted urgent items.
+    expect(all(node, ".nt-urgent .nt-row")).toHaveLength(2);
   });
 });
 
@@ -250,17 +251,17 @@ describe('"Assigned to me"', () => {
     expect(q(chip, ".nt-view-n")!.textContent).toBe("1");
     expect(chip.getAttribute("aria-pressed")).toBe("false");
     expect(q(chip, ".icon-square")).not.toBeNull(); // an empty box when off
-    expect(all(node, ".nt-row")).toHaveLength(3);
+    expect(all(node, ".nt-rows .nt-row")).toHaveLength(3);
     chip.click();
     await flush();
-    expect(all(node, ".nt-row").map((r) => r.dataset.id)).toEqual(["c"]);
+    expect(all(node, ".nt-rows .nt-row").map((r) => r.dataset.id)).toEqual(["c"]);
     const on = q<HTMLButtonElement>(node, ".nt-view-chip")!;
     expect(on.classList.contains("is-on")).toBe(true);
     expect(on.getAttribute("aria-pressed")).toBe("true");
     expect(q(on, ".icon-square-check")).not.toBeNull(); // a ticked box when on
     on.click(); // a second click turns it off
     await flush();
-    expect(all(node, ".nt-row")).toHaveLength(3);
+    expect(all(node, ".nt-rows .nt-row")).toHaveLength(3);
     expect(q(node, ".nt-view-chip")!.getAttribute("aria-pressed")).toBe("false");
   });
 
@@ -308,7 +309,7 @@ describe('"Assigned to me"', () => {
     document.body.appendChild(root);
     resetAssignedView(); // a new page load reads the stored choice, not memory
     const again = await mount(overview(withAssigned(), { me: ME }));
-    expect(all(again.node, ".nt-row").map((r) => r.dataset.id)).toEqual(["c"]);
+    expect(all(again.node, ".nt-rows .nt-row").map((r) => r.dataset.id)).toEqual(["c"]);
     // Another person on the same browser has their own choice.
     expect(window.localStorage.getItem("needs.assigned.other@example.com")).toBeNull();
   });

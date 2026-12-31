@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:02:36 -0800
+Subject: [PATCH] [ae-patch] Add an Explain more button to Claude question
+ pop-ups.
+
+---
+ .../test_sessions_ae_explain_more.py          | 49 +++++++++++++++
+ .../components/blocks/ApprovalCard.test.tsx   | 61 +++++++++++++++++++
+ web/src/components/blocks/ApprovalCard.tsx    | 11 ++++
+ .../blocks/AskUserQuestionForm.stories.tsx    |  4 ++
+ .../blocks/AskUserQuestionForm.test.tsx       | 25 ++++++++
+ .../components/blocks/AskUserQuestionForm.tsx | 23 ++++++-
+ web/src/lib/aeExplainMore.test.ts             | 18 ++++++
+ web/src/lib/aeExplainMore.ts                  | 14 +++++
+ 8 files changed, 203 insertions(+), 2 deletions(-)
+ create mode 100644 tests/server/integration/test_sessions_ae_explain_more.py
+ create mode 100644 web/src/lib/aeExplainMore.test.ts
+ create mode 100644 web/src/lib/aeExplainMore.ts
+
+diff --git a/tests/server/integration/test_sessions_ae_explain_more.py b/tests/server/integration/test_sessions_ae_explain_more.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3570e0319dae02c6d53295dd069fc4c091b66794
+--- /dev/null
++++ b/tests/server/integration/test_sessions_ae_explain_more.py
+@@ -0,0 +1,49 @@
++"""The question pop-up's "Explain more" decline reaches Claude as the denial reason."""
++
++from __future__ import annotations
++
++import asyncio
++
++import httpx
++
++from tests.server.helpers import create_session_for_agent, create_test_agent
++from tests.server.integration.test_sessions_permission_request_hook import (
++    _claude_permission_payload,
++    _drain_until_elicitation,
++    _post_approval,
++)
++
++# web/src/lib/aeExplainMore.ts's AE_EXPLAIN_MORE_FEEDBACK.
++FEEDBACK = (
++    "The user asked for more detail before answering. Write what they need to read to "
++    "decide (or expand what you wrote), put it above the question in the same question "
++    'text ending with a line that starts with "Question:", then ask again.'
++)
++
++
++async def test_explain_more_decline_is_the_denial_message(client: httpx.AsyncClient) -> None:
++    agent = await create_test_agent(client, "test-permission-explain-more")
++    session_id = await create_session_for_agent(client, agent["id"])
++    payload = await _claude_permission_payload(tool_name="AskUserQuestion")
++    payload["tool_input"] = {
++        "questions": [{"question": "Deploy now?", "header": "Deploy", "options": []}]
++    }
++
++    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
++    await asyncio.sleep(0.05)
++    hook_task = asyncio.create_task(
++        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
++    )
++
++    event = await drain_task
++    assert event["params"]["policy_name"] == "claude_native_permission"
++    verdict = await _post_approval(
++        client, session_id, event["elicitation_id"], "decline", {"feedback": FEEDBACK}
++    )
++    assert verdict.status_code == 202, verdict.text
++    resp = await hook_task
++    assert resp.status_code == 200, resp.text
++    assert resp.json()["hookSpecificOutput"]["decision"] == {
++        "behavior": "deny",
++        "message": FEEDBACK,
++    }
+diff --git a/web/src/components/blocks/ApprovalCard.test.tsx b/web/src/components/blocks/ApprovalCard.test.tsx
+index 9bc4a238ba1bf058392309383a4e4c4b6318562e..0cfde9f50c025ceb668f563942c4ca80982a5ad5 100644
+--- a/web/src/components/blocks/ApprovalCard.test.tsx
++++ b/web/src/components/blocks/ApprovalCard.test.tsx
+@@ -9,6 +9,7 @@ import { buildBubbles, type RenderItem } from "@/lib/renderItems";
+ import { parseEventLines } from "@/lib/sse";
+ import { useChatStore } from "@/store/chatStore";
+ import { AE_MASTER_CHAT_QUERY_KEY } from "@/lib/aeMasterChat";
++import { AE_EXPLAIN_MORE_FEEDBACK } from "@/lib/aeExplainMore";
+ import {
+   askSchema,
+   cardSchema,
+@@ -2429,3 +2430,63 @@ describe("ApprovalCard — slots full ask", () => {
+     expect(screen.queryByTestId("ae-slots-full")).toBeNull();
+   });
+ });
++
++describe("ApprovalCard explain more", () => {
++  const question = {
++    elicitationId: "elic_explain",
++    message: "Claude has a question",
++    phase: "pre_tool_use",
++    contentPreview: "",
++    requestedSchema: {},
++    askUserQuestion: {
++      questions: [{ question: "Deploy now?", multiSelect: false, options: [{ label: "Yes" }] }],
++    },
++  };
++
++  it("submits a decline that carries the explain more feedback", () => {
++    const submitSpy = vi.fn().mockResolvedValue(undefined);
++    useChatStore.setState({ submitApproval: submitSpy } as Partial<
++      ReturnType<typeof useChatStore.getState>
++    >);
++    render(
++      <ApprovalCard
++        {...question}
++        policyName="claude_native_permission"
++        status="pending"
++        response={null}
++      />,
++    );
++
++    fireEvent.click(screen.getByRole("button", { name: "Explain more" }));
++
++    expect(submitSpy).toHaveBeenCalledExactlyOnceWith(
++      "elic_explain",
++      "decline",
++      { feedback: AE_EXPLAIN_MORE_FEEDBACK },
++      { source: "card" },
++    );
++  });
++
++  it.each(["cursor_native_permission", "agy_native_ask_question"])(
++    "has no button on a %s question, whose decline carries no feedback",
++    (policyName) => {
++      render(
++        <ApprovalCard {...question} policyName={policyName} status="pending" response={null} />,
++      );
++      expect(screen.queryByTestId("ask-user-question-explain-more")).toBeNull();
++    },
++  );
++
++  it("says more detail was asked for once answered", () => {
++    render(
++      <ApprovalCard
++        {...question}
++        policyName="claude_native_permission"
++        status="responded"
++        response={{ action: "decline", content: { feedback: AE_EXPLAIN_MORE_FEEDBACK } }}
++      />,
++    );
++    expect(screen.getByText("Asked for more detail")).toBeDefined();
++    expect(screen.queryByText("Rejected")).toBeNull();
++  });
++});
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index 56f08b27102f797f8abd854e762bfd4692ef679c..13d255d23abcbe310f1d4d9a7d051b64872defe5 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -51,6 +51,7 @@ import { summarizeApproval } from "@/lib/aeApprovalSummary";
+ import { withApprovalSource } from "@/lib/aeApprovalSource";
+ import { aeChoiceField, aeShortChoiceLabels } from "@/lib/aeChoiceButtons";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
++import { AE_EXPLAIN_MORE_FEEDBACK, aeIsExplainMore } from "@/lib/aeExplainMore";
+ import {
+   useAeAskCard,
+   useAeFinishedCard,
+@@ -639,6 +640,9 @@ export function ApprovalCard({
+       // Dismissed without deciding — neither approved nor rejected.
+       icon = <InfoIcon className="size-4 text-muted-foreground" />;
+       label = "Cancelled";
++    } else if (aeIsExplainMore(response)) {
++      icon = <InfoIcon className="size-4 text-muted-foreground" />;
++      label = "Asked for more detail";
+     } else if (submittedAnswers !== null) {
+       icon = <CheckIcon className="size-4 text-success" />;
+       label = "Submitted";
+@@ -855,6 +859,13 @@ export function ApprovalCard({
+             questions={askPayload.questions}
+             onSubmit={submitAnswers}
+             onReject={() => submitBinary("decline")}
++            // Claude's hook hands the model a decline's feedback; other harnesses' cards
++            // drawn here (Cursor, Antigravity) drop it.
++            onExplainMore={
++              policyName === "claude_native_permission"
++                ? () => submit(elicitationId, "decline", { feedback: AE_EXPLAIN_MORE_FEEDBACK })
++                : undefined
++            }
+           />
+         ) : isCodexCommandApproval ? (
+           <>
+diff --git a/web/src/components/blocks/AskUserQuestionForm.stories.tsx b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+index 8ec8b6a3c25a446d7aea37d6991ce633178e1d66..369be325a286d13f6380807be37bc9cf69d40f8a 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.stories.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.stories.tsx
+@@ -142,6 +142,10 @@ export const NoReading = reading("Which library should the chart use?", "", [
+   "None",
+ ]);
+ 
++export const ExplainMoreFooter: Story = {
++  args: { ...NoReading.args, onExplainMore: () => undefined },
++};
++
+ function requiredElement(root: HTMLElement, selector: string): HTMLElement {
+   const element = root.querySelector<HTMLElement>(selector);
+   if (!element) throw new Error(`Story element not found: ${selector}`);
+diff --git a/web/src/components/blocks/AskUserQuestionForm.test.tsx b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+index f1294852738112e68cfc313822b2ce170990d32f..f5a3ce0cf5eb109b31382b546f053306fb4d841d 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.test.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.test.tsx
+@@ -60,3 +60,28 @@ describe("AskUserQuestionForm reading and tiles", () => {
+     });
+   });
+ });
++
++describe("AskUserQuestionForm explain more", () => {
++  it("is hidden unless onExplainMore is passed", () => {
++    draw();
++    expect(screen.queryByTestId("ask-user-question-explain-more")).toBeNull();
++  });
++
++  it("sits just before Cancel and calls onExplainMore once", () => {
++    const onExplainMore = vi.fn();
++    const onReject = vi.fn();
++    render(
++      <AskUserQuestionForm
++        questions={QUESTIONS}
++        onSubmit={vi.fn()}
++        onReject={onReject}
++        onExplainMore={onExplainMore}
++      />,
++    );
++    const button = screen.getByRole("button", { name: "Explain more" });
++    expect(button.nextElementSibling).toBe(screen.getByRole("button", { name: /cancel/i }));
++    fireEvent.click(button);
++    expect(onExplainMore).toHaveBeenCalledTimes(1);
++    expect(onReject).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/components/blocks/AskUserQuestionForm.tsx b/web/src/components/blocks/AskUserQuestionForm.tsx
+index 3f57f73e3f286b81aa547c6fa9b96e5d0a664281..829e3a7c420c872b731bfef93f04ce9406e2eaea 100644
+--- a/web/src/components/blocks/AskUserQuestionForm.tsx
++++ b/web/src/components/blocks/AskUserQuestionForm.tsx
+@@ -49,6 +49,8 @@ interface AskUserQuestionFormProps {
+   questions: ClaudeQuestion[];
+   onSubmit: (answers: AskUserQuestionAnswers) => void;
+   onReject: () => void;
++  /** Draws "Explain more" beside Cancel; only a prompt that can carry feedback passes it. */
++  onExplainMore?: () => void;
+ }
+ 
+ /**
+@@ -87,7 +89,12 @@ function questionKey(question: ClaudeQuestion): string {
+   return question.id && question.id.length > 0 ? question.id : question.question;
+ }
+ 
+-export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQuestionFormProps) {
++export function AskUserQuestionForm({
++  questions,
++  onSubmit,
++  onReject,
++  onExplainMore,
++}: AskUserQuestionFormProps) {
+   // Currently-visible question (carousel index).
+   const [currentIndex, setCurrentIndex] = useState(0);
+ 
+@@ -370,11 +377,23 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
+             Submit
+           </Button>
+         )}
++        {onExplainMore && (
++          <Button
++            size="sm"
++            variant="ghost"
++            onClick={onExplainMore}
++            className="ml-auto"
++            data-testid="ask-user-question-explain-more"
++            componentId="question.explain_more"
++          >
++            Explain more
++          </Button>
++        )}
+         <Button
+           size="sm"
+           variant="outline"
+           onClick={onReject}
+-          className="ml-auto"
++          className={onExplainMore ? undefined : "ml-auto"}
+           componentId="question.cancel"
+         >
+           <XIcon className="mr-1 size-3.5" />
+diff --git a/web/src/lib/aeExplainMore.test.ts b/web/src/lib/aeExplainMore.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..da434e208b87d33a8ca8cf829ce1217cfa087a61
+--- /dev/null
++++ b/web/src/lib/aeExplainMore.test.ts
+@@ -0,0 +1,18 @@
++import { describe, expect, it } from "vitest";
++import { AE_EXPLAIN_MORE_FEEDBACK, aeIsExplainMore } from "./aeExplainMore";
++
++describe("aeIsExplainMore", () => {
++  it("is true for a decline that carries the exact feedback", () => {
++    const content = { feedback: AE_EXPLAIN_MORE_FEEDBACK };
++    expect(aeIsExplainMore({ action: "decline", content })).toBe(true);
++  });
++
++  it.each([
++    { action: "decline", content: { feedback: "Split the plan." } },
++    { action: "accept", content: { feedback: AE_EXPLAIN_MORE_FEEDBACK } },
++    { action: "accept" },
++    { action: "decline" },
++  ])("is false for %o", (response) => {
++    expect(aeIsExplainMore(response)).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aeExplainMore.ts b/web/src/lib/aeExplainMore.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..376e952c5f158bd120564e3566a7d882d7068635
+--- /dev/null
++++ b/web/src/lib/aeExplainMore.ts
+@@ -0,0 +1,14 @@
++/**
++ * "Explain more" on a Claude question pop-up (2026-12): the card declines the prompt with
++ * this feedback, and the server hands it to Claude as the reason for the denial.
++ */
++export const AE_EXPLAIN_MORE_FEEDBACK =
++  'The user asked for more detail before answering. Write what they need to read to decide (or expand what you wrote), put it above the question in the same question text ending with a line that starts with "Question:", then ask again.';
++
++/** Whether a resolved prompt's verdict is that button's. */
++export function aeIsExplainMore(response: {
++  action: string;
++  content?: Record<string, unknown> | null;
++}): boolean {
++  return response.action === "decline" && response.content?.feedback === AE_EXPLAIN_MORE_FEEDBACK;
++}

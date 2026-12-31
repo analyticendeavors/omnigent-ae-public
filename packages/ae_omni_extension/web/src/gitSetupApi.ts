@@ -4,7 +4,7 @@
 // the board around it), so the small `call` helper is repeated, as in cardsApi.ts.
 //
 // A token typed on the screen travels only in the body of `checkToken`, `saveMine` and
-// `saveCompanyToken`. Nothing here stores it, logs it, or puts it in a URL, and an error's text
+// `saveCompanyToken`, and the GitHub App's private key only in the body of `saveCompanyApp`. Nothing here stores it, logs it, or puts it in a URL, and an error's text
 // has the token cut out of it before it leaves this file (`scrub`).
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
@@ -20,6 +20,30 @@ export interface CompanyTokenOwner {
   saved_at?: string | null;
   github_login?: string | null;
   expires_at?: string | null;
+  unreadable?: boolean;
+  /** True when AE_GITHUB_TOKEN is set, so an account with no token of its own still reads. */
+  fallback?: boolean;
+}
+
+/** The Git card's GitHub App, as the cards answer and the App routes report it. Never a key. */
+export interface CompanyApp {
+  configured: boolean;
+  /** `env` when AE_GITHUB_APP_ID sets it, `saved` when saved here. */
+  source?: "env" | "saved" | null;
+  app_id?: string | null;
+  app_slug?: string | null;
+  app_name?: string | null;
+  saved_by?: string | null;
+  saved_at?: string | null;
+  /** Per account: installed, not installed, or null when GitHub has not said yet. */
+  installed?: Record<string, boolean | null>;
+  installed_on?: string[];
+  /**
+   * Per account: what the Git card's last load really read it with. `app` or `server` (the
+   * app's token could not be had, `reason` says why), or null when no load has run since this
+   * app was set, so the install is not yet proven.
+   */
+  used?: Record<string, { source: "app" | "server"; reason?: string } | null>;
 }
 
 /** One of the caller's saved accounts, from `GET /v1/ae/git/mine`. */
@@ -129,6 +153,15 @@ export const saveCompanyToken = (
   context: ExtensionContext,
   body: { owner: string; token: string },
 ): Promise<unknown> => call(context, "POST", "/v1/ae/git/company/token", body, body.token);
+
+export const saveCompanyApp = (
+  context: ExtensionContext,
+  body: { app_id: string; private_key: string },
+): Promise<{ app: CompanyApp }> =>
+  call(context, "POST", "/v1/ae/git/company/app", body, body.private_key);
+
+export const clearCompanyApp = (context: ExtensionContext): Promise<{ app: CompanyApp }> =>
+  call(context, "POST", "/v1/ae/git/company/app/clear", {});
 
 export const clearCompanyToken = (context: ExtensionContext, owner: string): Promise<unknown> =>
   call(context, "POST", "/v1/ae/git/company/clear", { owner });

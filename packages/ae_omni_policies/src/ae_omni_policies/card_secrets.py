@@ -49,7 +49,7 @@ CODE_NOT_FOUND = "card_secrets_not_found"
 #: A record id: ``company/git/<owner>`` or ``user/<login>/git/<github-login>`` (GitHub names are
 #: lower-cased; a sign-in login is any text without "/" so a prefix names exactly one user).
 _RECORD_ID = re.compile(
-    r"^(?:company/git/[a-z0-9-]{1,39}|user/[^/\x00-\x1f]{1,200}/git/[a-z0-9-]{1,39})$"
+    r"^(?:company/git/[a-z0-9-]{1,39}|company/git-app/(?:id|key)|user/[^/\x00-\x1f]{1,200}/git/[a-z0-9-]{1,39})$"
 )
 _LOGIN = re.compile(r"^[^/\x00-\x1f]{1,200}$")
 
@@ -79,6 +79,16 @@ class SaveError(CardSecretsError):
 def company_id(owner: str) -> str:
     """The record id of the company token for GitHub account *owner*."""
     return f"company/git/{owner.strip().lower()}"
+
+
+def app_id_record() -> str:
+    """The record id of the Git card GitHub App's ID."""
+    return "company/git-app/id"
+
+
+def app_key_record() -> str:
+    """The record id of the Git card GitHub App's private key (PEM)."""
+    return "company/git-app/key"
 
 
 def user_id(login: str, account: str) -> str:
@@ -462,6 +472,8 @@ __all__ = [
     "KeyInvalidError",
     "KeyMissingError",
     "SaveError",
+    "app_id_record",
+    "app_key_record",
     "company_id",
     "delete",
     "delete_prefix",

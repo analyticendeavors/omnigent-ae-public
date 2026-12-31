@@ -14,7 +14,7 @@ import { resetTiles, setTile } from "../src/tiles";
 
 vi.mock("@omnigent/extension-sdk", () => ({ defineExtension: vi.fn() }));
 
-const ALL: CardId[] = ["deploys", "git", "social", "box", "home-security", "compute", "credit", "azure", "vault", "decision", "accounts", "presets"];
+const ALL: CardId[] = ["deploys", "git", "livestreams", "social", "box", "home-security", "compute", "credit", "azure", "vault", "decision", "accounts", "presets"];
 const cardsFor = (ids: CardId[]): CardSet =>
   Object.fromEntries(
     ids.map((id) => [id, adminCard(id, `Title ${id}`, document.createElementNS("http://www.w3.org/2000/svg", "svg"), [], "body")]),
@@ -72,7 +72,7 @@ describe("the tabs follow the WAI-ARIA Tabs pattern", () => {
     await build();
     const list = document.querySelector('[role="tablist"]')!;
     expect(list.getAttribute("aria-label")).toBeTruthy();
-    expect(tabIds()).toEqual(["overview", "ship", "box", "cloud", "money", "services"]);
+    expect(tabIds()).toEqual(["overview", "ship", "social", "box", "cloud", "money", "services"]);
     for (const id of tabIds()) {
       expect(tab(id).getAttribute("aria-controls")).toBe(`as-panel-${id}`);
       expect(panel(id).getAttribute("role")).toBe("tabpanel");
@@ -83,8 +83,8 @@ describe("the tabs follow the WAI-ARIA Tabs pattern", () => {
   it("selects one tab, shows only its panel, and gives only that tab a tab stop", async () => {
     await build();
     expect(selected()).toEqual(["overview"]);
-    expect(tabIds().map((id) => tab(id).tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
-    expect(tabIds().map((id) => panel(id).hidden)).toEqual([false, true, true, true, true, true]);
+    expect(tabIds().map((id) => tab(id).tabIndex)).toEqual([0, -1, -1, -1, -1, -1, -1]);
+    expect(tabIds().map((id) => panel(id).hidden)).toEqual([false, true, true, true, true, true, true]);
     tab("cloud").click();
     expect(selected()).toEqual(["cloud"]);
     expect(tab("cloud").tabIndex).toBe(0);
@@ -113,6 +113,26 @@ describe("the tabs follow the WAI-ARIA Tabs pattern", () => {
   });
 });
 
+describe("the tab strip on a narrow page (2026-12-23)", () => {
+  it("keeps every tab in the strip once the board has drawn, and the arrow keys walk them all", async () => {
+    await build();
+    setTile({ id: "git", health: "attention", value: "x", note: "" });
+    const before = tabIds();
+    setAttention(overview([]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(tabIds()).toEqual(before);
+    expect(before.some((id) => tab(id).hasAttribute("data-chip"))).toBe(false);
+    const walked: string[] = [];
+    tab("overview").focus();
+    for (const _ of before) {
+      walked.push(selected()[0]!);
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    }
+    expect(walked).toEqual(before);
+    expect(selected()).toEqual(["overview"]);
+  });
+});
+
 describe("the tab rule", () => {
   it("gives a server with four connected cards or fewer no area tabs, and puts the cards under the table", async () => {
     await build(["deploys", "box", "compute", "accounts"]);
@@ -126,6 +146,11 @@ describe("the tab rule", () => {
     expect(tabIds()).toEqual(["overview", "ship", "box", "cloud", "services"]);
     expect(cardsIn(panel("ship"))).toEqual(["deploys", "git"]);
     expect(cardsIn(panel("cloud"))).toEqual(["compute", "vault"]);
+    // 2026-12-11: the livestream schedule and the Social card have their own tab between Ship and Box.
+    await build(["deploys", "git", "livestreams", "social", "box"]);
+    expect(tabIds()).toEqual(["overview", "ship", "social", "box", "services"]);
+    expect(cardsIn(panel("ship"))).toEqual(["deploys", "git"]);
+    expect(cardsIn(panel("social"))).toEqual(["livestreams", "social"]);
     // The Overview holds the table and the rail only.
     expect(cardsIn(panel("overview"))).toEqual([]);
   });
@@ -232,6 +257,23 @@ describe("Services and card navigation", () => {
     expect(selected()).toEqual(["cloud"]);
   });
 
+  it("on a phone never folds a card in the Social tab's stage, and leaves the folds elsewhere alone", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(390);
+    await build();
+    const card = (id: string) => panel(id === "deploys" ? "ship" : "social").querySelector<HTMLElement>(`[data-card="${id}"]`)!;
+    const press = (id: string) => card(id).querySelector<HTMLElement>(".admin-card-toggle")!.click();
+    const folded = (id: string) => [card(id).classList.contains("is-folded"), card(id).querySelector<HTMLElement>(".admin-card-body")!.hidden];
+    const was = folded("deploys");
+    press("deploys");
+    expect(folded("deploys")).toEqual(was.map((f) => !f));
+    press("deploys");
+    for (let i = 0; i < 2; i++) {
+      expect(folded("livestreams")).toEqual([false, false]);
+      press("livestreams");
+    }
+    width.mockRestore();
+  });
+
   it("raises the settings event from a gear with the card id", async () => {
     await build();
     const heard = vi.fn();
@@ -305,6 +347,27 @@ describe("the Services panel across a rebuild of the tabs", () => {
   });
 });
 
+describe("leaving the Services tab and coming back (2026-12-23)", () => {
+  it("takes the off line away and reads the cards again", async () => {
+    const { ctx } = await build();
+    const request = ctx.server.request as ReturnType<typeof vi.fn>;
+    const answer = (on: boolean, revision: number) => ({ ok: true, status: 200, body: { revision, state_ok: true, cards: ALL.map((id) => ({ ...row(id), on: id === "vault" ? on : true })) } });
+    request.mockImplementation(async ({ method }: { method: string }) => (method === "POST" ? answer(false, 6) : answer(true, 5)));
+    tab("services").click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    panel("services").querySelector<HTMLButtonElement>('[data-card="vault"] .ae-card-switch')!.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const line = () => panel("services").querySelector(".cs-off-text")!.textContent;
+    expect(line()).toContain("is off for everyone.");
+    tab("overview").click();
+    expect(line()).toBe("");
+    const reads = () => request.mock.calls.filter(([call]) => call.path === "/v1/ae/cards").length;
+    const before = reads();
+    tab("services").click();
+    expect(reads()).toBe(before + 1);
+  });
+});
+
 describe("the first layout waits for the first tile reads", () => {
   it("shows only the table until the cards have reported, then draws the tabs once", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -342,28 +405,105 @@ describe("the first layout waits for the first tile reads", () => {
       shell.layout();
       expect(document.querySelector('[role="tab"]')).toBeNull();
       vi.advanceTimersByTime(4000);
-      expect(tabIds()).toEqual(["overview", "ship", "box", "cloud", "money", "services"]);
+      expect(tabIds()).toEqual(["overview", "ship", "social", "box", "cloud", "money", "services"]);
     } finally {
       vi.useRealTimers();
     }
   });
 });
 
-describe("a quiet day", () => {
-  it("marks the Overview quiet only when nothing needs you and every source was read, and keeps the line on top", async () => {
+describe("the Overview summary board (2026-12-11)", () => {
+  const board = () => panel("overview").querySelector<HTMLElement>(".ob")!;
+  const badge = (id: string) => tab(id).querySelector<HTMLElement>(".as-badge")!;
+  async function live(ids: CardId[], answer: () => ReturnType<typeof overview>) {
+    const built = await build(ids);
+    (built.ctx.server.request as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ ok: true, status: 200, body: answer() }));
+    activateAttention(built.ctx, shell!.attention, { waiting: false, table: shell!.table.hooks });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return built;
+  }
+  const poll = async () => {
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+
+  it("holds only the board on a server with area tabs: no list, cards, wall, chips row or tiles in sight", async () => {
     await build();
-    const ov = () => document.querySelector<HTMLElement>("#as-panel-overview .as-ov")!;
-    expect(ov().classList.contains("is-quiet")).toBe(false);
+    expect(board().dataset.state).toBe("loading");
+    const ov = panel("overview");
+    expect(cardsIn(ov)).toEqual([]);
+    expect(ov.querySelector(".as-wall, .as-chips, .as-tiles, .as-done, .as-ov")).toBeNull();
+    // The list rests in a hidden holder here so it keeps reading and drawing.
+    const holder = ov.querySelector<HTMLElement>(".as-holder")!;
+    expect(holder.hidden).toBe(true);
+    expect(holder.contains(shell!.attention)).toBe(true);
+  });
+
+  it("keeps the list loading and the badges and the board updating while the Overview shows", async () => {
+    let rows = many(2, "pr-failing");
+    await live(ALL, () => overview(rows));
+    expect(selected()).toEqual(["overview"]);
+    expect(board().dataset.state).toBe("busy");
+    expect(board().querySelectorAll(".ob-band")).toHaveLength(1);
+    expect(board().querySelector(".ob-band")!.getAttribute("data-area")).toBe("ship");
+    expect(badge("ship").textContent).toBe("2");
+    // The list drew the whole list in its holder.
+    expect(shell!.attention.querySelectorAll('.nt-source[data-source="git"]')).toHaveLength(1);
+    rows = [...many(3, "pr-failing"), attnItem("b1", { source: "box", kind: "heat", url: "" })];
+    await poll();
+    expect(badge("ship").textContent).toBe("3");
+    expect(badge("box").hidden).toBe(false);
+    expect([...board().querySelectorAll<HTMLElement>(".ob-band")].map((c) => c.dataset.area)).toEqual(["ship", "box"]);
+    expect(board().querySelector(".ob-sum")!.textContent).toBe("4 urgent, in 2 of 2 areas");
+  });
+
+  it("opens the tab from the area's name, and the tab with that very item focused from a cell", async () => {
+    await live(ALL, () => overview([...many(2, "pr-failing"), attnItem("b1", { source: "box", kind: "heat", url: "" })]));
+    const head = board().querySelector<HTMLElement>('.ob-band[data-area="ship"] .ob-head')!;
+    expect(head.getAttribute("aria-label")).toBe("Open the Ship tab");
+    head.click();
+    expect(selected()).toEqual(["ship"]);
+    tab("overview").click();
+    board().querySelector<HTMLElement>('.ob-cell[data-id="pr-failing-2"]')!.click();
+    expect(selected()).toEqual(["ship"]);
+    expect(document.activeElement).toBe(panel("ship").querySelector('.nt-row[data-id="pr-failing-2"] .nt-toggle'));
+  });
+
+  it("offers the list's own Review all, and hides it when this viewer cannot start chats", async () => {
+    let canChat = true;
+    const rows = [attnItem("g1", { kind: "pr-ready", tone: "review", actions: ["review"] }), attnItem("g2", { kind: "pr-ready", tone: "review", actions: ["review"] })];
+    await live(ALL, () => overview(rows, { can_chat: canChat }));
+    const master = shell!.table.reviewAll();
+    const review = board().querySelector<HTMLElement>(".ob-review")!;
+    expect(master).not.toBeNull();
+    expect(review.hidden).toBe(false);
+    expect(review.textContent).toBe(`Review all ${master!.total}`);
+    canChat = false;
+    await poll();
+    expect(shell!.table.reviewAll()).toBeNull();
+    expect(review.hidden).toBe(true);
+  });
+
+  it("lists a quiet connected area as a chip under Nothing needs you", async () => {
+    setTile({ id: "vault", health: "ok", value: "All keys fresh", note: "" });
+    await live(ALL, () => overview(many(1, "pr-failing")));
+    const quiet = board().querySelector<HTMLElement>(".ob-quiet")!;
+    expect(quiet.querySelector(".ob-quiet-lab")!.textContent).toBe("Nothing needs you");
+    const chip = quiet.querySelector<HTMLElement>('.as-chip[data-area="cloud"]')!;
+    expect(chip.getAttribute("aria-label")).toBe("Open the Cloud tab: nothing needs you");
+    chip.click();
+    expect(selected()).toEqual(["cloud"]);
+  });
+
+  it("keeps the small server's Overview: the cards under the list, the chips and the quiet tiles", async () => {
+    await build(["deploys", "box", "compute", "accounts"]);
+    const ov = panel("overview");
+    expect(ov.querySelector(".ob")).toBeNull();
+    expect(ov.querySelector(".as-ov .as-chips")).not.toBeNull();
+    expect(ov.querySelector(".as-ov .as-tiles")).not.toBeNull();
+    expect(cardsIn(ov)).toEqual(["deploys", "box", "compute", "accounts"]);
     setAttention(overview([]));
-    expect(ov().classList.contains("is-quiet")).toBe(true);
-    expect(ov().querySelector(".as-tiles")).not.toBeNull();
-    expect(ov().querySelector("#needs-you")).not.toBeNull();
-    // An unread source is not a quiet day.
-    setAttention(overview([], { unknown: ["Git repos could not be read"] }));
-    expect(ov().classList.contains("is-quiet")).toBe(false);
-    setAttention(overview(many(1, "pr-failing")));
-    expect(ov().classList.contains("is-quiet")).toBe(false);
-    void attnItem;
+    expect(ov.querySelector(".as-ov")!.classList.contains("is-quiet")).toBe(true);
   });
 });
 
@@ -378,12 +518,12 @@ describe("the area links in the table", () => {
     return document.querySelectorAll(".nt-go").length;
   }
 
-  it("draw only for an area whose tab exists", async () => {
-    // Four connected cards: no area tabs, so no area link either.
+  it("never draw a tab button on an area line, with or without area tabs (2026-12-09: the arrow and the tab bar open it)", async () => {
     expect(await linksFor(["deploys", "box", "compute", "accounts"])).toBe(0);
     shell!.stop();
     deactivateAttention();
     resetAttention();
-    expect(await linksFor(ALL)).toBe(1);
+    expect(await linksFor(ALL)).toBe(0);
+    expect(document.querySelector(".nt-area")).not.toBeNull();
   });
 });

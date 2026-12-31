@@ -1,0 +1,1972 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:12:00 -0800
+Subject: [PATCH] [ae-patch] Show a message the session limit saved as the
+ sender's own bubble
+
+A message over the session limit is saved on the server and the send is
+answered at once. The page dropped it: no bubble, no word that it was kept.
+
+The saved messages the page already asks for are now merged into the pending
+bubbles, matched by the sender's stable id, with a short line under each.
+Rules that clear or promote sent bubbles leave saved ones alone. Every send
+path reads the held and duplicate answers: the box empties, the page is not
+left working, nothing is retried, and a line that belongs to a card counts as
+not sent. Receipts and the pending snapshot name the sender's stable id, so a
+native chat replaces the bubble instead of adding a second one.
+---
+ omnigent/runtime/pending_inputs.py            |   4 +-
+ omnigent/server/routes/_sessions/helpers.py   |  12 +-
+ .../server/routes/_sessions/orchestration.py  |  20 +-
+ omnigent/server/schemas.py                    |   4 +
+ openapi.json                                  |  13 +
+ tests/runtime/test_pending_inputs.py          |   9 +
+ .../routes/test_native_message_authorship.py  |   7 +-
+ .../routes/test_session_event_batches.py      |   1 +
+ web/src/components/AeHeldMessages.tsx         |  57 ++-
+ web/src/components/blocks/AeSlotsFullBody.tsx |   3 +-
+ web/src/components/chat/AeHeldNote.tsx        |  16 +
+ web/src/components/chat/Transcript.tsx        |   7 +-
+ web/src/components/chat/chatBubbleParts.tsx   |  10 +-
+ web/src/hooks/aeSessionActivityHooks.ts       |   4 +-
+ web/src/hooks/useAeSpeakReplies.ts            |  11 +-
+ web/src/hooks/useAeVoiceMode.ts               |   2 +-
+ web/src/lib/aeHeldMessages.ts                 |  19 +-
+ web/src/lib/aeHeldNote.ts                     |  13 +
+ web/src/lib/events.ts                         |   2 +
+ web/src/lib/renderItems.ts                    |   4 +
+ web/src/lib/sessionsApi.ts                    |  19 +-
+ web/src/lib/sse.ts                            |   1 +
+ web/src/lib/types.ts                          |   2 +
+ web/src/shell/WorkspacePanel.tsx              |   7 +
+ web/src/store/aeHeldBubbles.test.tsx          | 457 ++++++++++++++++++
+ web/src/store/aeHeldBubbles.ts                | 212 ++++++++
+ web/src/store/chatStore.test.ts               |   9 +-
+ web/src/store/chatStore.ts                    | 198 +++++++-
+ 28 files changed, 1062 insertions(+), 61 deletions(-)
+ create mode 100644 web/src/components/chat/AeHeldNote.tsx
+ create mode 100644 web/src/lib/aeHeldNote.ts
+ create mode 100644 web/src/store/aeHeldBubbles.test.tsx
+ create mode 100644 web/src/store/aeHeldBubbles.ts
+
+diff --git a/omnigent/runtime/pending_inputs.py b/omnigent/runtime/pending_inputs.py
+index 80129becaaaf89bc642684a5b77653ab3bef3c3a..88974829db994581fd421d7eff5cca145bc4c419 100644
+--- a/omnigent/runtime/pending_inputs.py
++++ b/omnigent/runtime/pending_inputs.py
+@@ -853,7 +853,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+         "content": [{"type": "input_text", "text": "hi"}],
+         "created_by": "alice@example.com"}]``.  ``"created_by"`` is
+         omitted (not ``null``) when unknown, keeping the wire shape
+-        backward-compatible with older clients.  Empty list when the
++        backward-compatible with older clients, and ``"stable_id"`` likewise
++        for a sender that gave none.  Empty list when the
+         session has no un-consumed messages.
+     """
+     with _lock:
+@@ -866,6 +867,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+                 "pending_id": entry.pending_id,
+                 "content": copy.deepcopy(entry.content),
+                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
++                **({"stable_id": entry.stable_id} if entry.stable_id is not None else {}),
+             }
+             for entry in entries.values()
+             if not entry.interrupted
+diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
+index 7629d985d59c780e7b8c6c6378d0b3f242c57bad..a3ff120fa33f5ee39256b9eda58c84b70a4ddc85 100644
+--- a/omnigent/server/routes/_sessions/helpers.py
++++ b/omnigent/server/routes/_sessions/helpers.py
+@@ -1701,6 +1701,7 @@ def _publish_input_consumed(
+     session_id: str,
+     item: ConversationItem,
+     cleared_pending_id: str | None = None,
++    cleared_stable_id: str | None = None,
+ ) -> None:
+     """
+     Publish a ``session.input.consumed`` event for a just-persisted
+@@ -1719,6 +1720,7 @@ def _publish_input_consumed(
+         web message mirrored back from the transcript), that entry's
+         id, e.g. ``"pending_a1b2c3"`` — so clients drop the optimistic
+         bubble by id. ``None`` when nothing was drained.
++    :param cleared_stable_id: The client-minted ``stable_id`` of that entry.
+ 
+     Hidden context items (``is_meta``, e.g. injected skill text or a
+     Claude background-task notification) are published too, flagged in
+@@ -1734,6 +1736,7 @@ def _publish_input_consumed(
+             data=item.data.model_dump() if item.data is not None else {},
+             created_by=item.created_by,
+             cleared_pending_id=cleared_pending_id,
++            cleared_stable_id=cleared_stable_id,
+         ),
+     )
+     session_stream.publish(session_id, event.model_dump())
+@@ -3052,6 +3055,7 @@ def _publish_external_conversation_item(
+     item: ConversationItem,
+     cleared_pending_id: str | None = None,
+     message_id: str | None = None,
++    cleared_stable_id: str | None = None,
+ ) -> None:
+     """
+     Broadcast a terminal-observed conversation item.
+@@ -3071,11 +3075,17 @@ def _publish_external_conversation_item(
+         — because it also folds the entry's file blocks into the durable
+         item before append.
+     :param message_id: Optional live-preview stream finalized by this item.
++    :param cleared_stable_id: The client-minted ``stable_id`` of the drained entry.
+     :returns: None.
+     """
+     if item.type == "message" and isinstance(item.data, MessageData):
+         if item.data.role == "user":
+-            _publish_input_consumed(session_id, item, cleared_pending_id=cleared_pending_id)
++            _publish_input_consumed(
++                session_id,
++                item,
++                cleared_pending_id=cleared_pending_id,
++                cleared_stable_id=cleared_stable_id,
++            )
+             return
+         if item.data.is_meta:
+             # Hidden context on a non-user message has no live rendering
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 20447c4dab87676fc3a00e7a52476708f559a1da..e0974316233120f5eb2c926cd65ec3327958d3d5 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -3104,7 +3104,10 @@ async def _persist_external_conversation_item_unlocked(
+                 match_method=match_method,
+             )
+             _publish_input_consumed(
+-                session_id, persisted_user, cleared_pending_id=skipped.pending_id
++                session_id,
++                persisted_user,
++                cleared_pending_id=skipped.pending_id,
++                cleared_stable_id=skipped.stable_id,
+             )
+             _publish_external_conversation_item(session_id, persisted_error)
+     if drained is not None:
+@@ -3138,7 +3141,11 @@ async def _persist_external_conversation_item_unlocked(
+     if pending_background_title is not None:
+         pending_background_title.schedule(expected_seed_title=conv.title)
+     _publish_persisted_external_item(
+-        session_id, body, persisted, cleared_pending_id=cleared_pending_id
++        session_id,
++        body,
++        persisted,
++        cleared_pending_id=cleared_pending_id,
++        cleared_stable_id=drained.stable_id if drained is not None else None,
+     )
+     await record_claude_subagent_return(session_id, persisted, conversation_store)
+     return persisted.id
+@@ -3190,6 +3197,7 @@ def _publish_persisted_external_item(
+     body: SessionEventInput,
+     persisted: ConversationItem,
+     cleared_pending_id: str | None = None,
++    cleared_stable_id: str | None = None,
+ ) -> None:
+     """Broadcast a newly persisted external item and drive any elicitation it resolves."""
+     message_id = body.data.get("message_id")
+@@ -3198,6 +3206,7 @@ def _publish_persisted_external_item(
+         persisted,
+         cleared_pending_id=cleared_pending_id,
+         message_id=message_id if isinstance(message_id, str) else None,
++        cleared_stable_id=cleared_stable_id,
+     )
+     _drive_terminal_resolved_elicitation(session_id, persisted)
+     # Only newly persisted items reach here, so a replayed item never opens the turn.
+@@ -3325,7 +3334,12 @@ async def _settle_undelivered_native_input(
+             response_id=persisted[0].response_id,
+             match_method="input_stable_id",
+         )
+-    _publish_input_consumed(session_id, persisted[0], cleared_pending_id=drained.pending_id)
++    _publish_input_consumed(
++        session_id,
++        persisted[0],
++        cleared_pending_id=drained.pending_id,
++        cleared_stable_id=drained.stable_id,
++    )
+ 
+ 
+ def _restore_drained_inputs(
+diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
+index 542a1720767bb689025309a847a0a298138bb46f..4703222c8e90c2a7beda6acd798197fd5d521d62 100644
+--- a/omnigent/server/schemas.py
++++ b/omnigent/server/schemas.py
+@@ -3577,6 +3577,9 @@ class SessionInputConsumedPayload(BaseModel):
+         client drop the matching optimistic bubble by id instead of
+         by position. ``None`` for non-native messages and for messages
+         that matched no pending entry (e.g. typed directly in the TUI).
++    :param cleared_stable_id: The client-minted ``stable_id`` of that drained
++        entry, for a client that never saw its pending id (a message the
++        server saved and sent itself). ``None`` as for ``cleared_pending_id``.
+     """
+ 
+     item_id: str
+@@ -3586,6 +3589,7 @@ class SessionInputConsumedPayload(BaseModel):
+     data: dict[str, Any]
+     created_by: str | None = None
+     cleared_pending_id: str | None = None
++    cleared_stable_id: str | None = None
+ 
+     model_config = ConfigDict(extra="ignore")
+ 
+diff --git a/openapi.json b/openapi.json
+index 993d006b85a3bb17352e695066c9da5612819f15..eaadb5493d880a1c48904ed0a7a5c36ec6a4d8e5 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -6556,6 +6556,19 @@
+             "description": "When this consumed message drains a `omnigent.runtime.pending_inputs` entry (a native- terminal web message round-tripping back from the transcript), the drained entry's id, e.g. `\"pending_a1b2c3\"`. Lets a client drop the matching optimistic bubble by id instead of by position. `None` for non-native messages and for messages that matched no pending entry (e.g. typed directly in the TUI).",
+             "title": "Cleared Pending Id"
+           },
++          "cleared_stable_id": {
++            "anyOf": [
++              {
++                "type": "string"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "description": "The client-minted `stable_id` of that drained entry, for a client that never saw its pending id (a message the server saved and sent itself). `None` as for `cleared_pending_id`.",
++            "title": "Cleared Stable Id"
++          },
+           "created_by": {
+             "anyOf": [
+               {
+diff --git a/tests/runtime/test_pending_inputs.py b/tests/runtime/test_pending_inputs.py
+index 9966440c95ee1511b45f0505a17050cccd7915df..97f0133adb465866b44b7da1b14852c26c2ac417 100644
+--- a/tests/runtime/test_pending_inputs.py
++++ b/tests/runtime/test_pending_inputs.py
+@@ -350,6 +350,15 @@ def test_created_by_none_when_not_provided() -> None:
+     assert drained.created_by is None
+ 
+ 
++def test_stable_id_in_snapshot_only_when_the_sender_gave_one() -> None:
++    """A reloaded page matches a replayed bubble to a saved message by this id."""
++    pending_inputs.record("conv_a", [_text_block("one")], stable_id="1" * 32)
++    pending_inputs.record("conv_a", [_text_block("two")])
++    one, two = pending_inputs.snapshot_for("conv_a")
++    assert one["stable_id"] == "1" * 32
++    assert "stable_id" not in two
++
++
+ def test_created_by_in_snapshot() -> None:
+     """
+     :func:`snapshot_for` includes ``created_by`` when present.
+diff --git a/tests/server/routes/test_native_message_authorship.py b/tests/server/routes/test_native_message_authorship.py
+index fd54dc7bf14fb7ae13f2d60b4277ad55592473cc..db4fb63874b82acda308c2c7fc6e6bc65013f2ce 100644
+--- a/tests/server/routes/test_native_message_authorship.py
++++ b/tests/server/routes/test_native_message_authorship.py
+@@ -68,7 +68,11 @@ async def test_native_authorship_survives_delivery_and_retries(
+     conv = store.create_conversation(title="Review")
+     content = [{"type": "input_text", "text": text}]
+     pending = [pending_inputs.record(conv.id, [{"type": "input_text", "text": "Still queued"}])]
+-    match = pending_inputs.record(conv.id, content, created_by=author) if matching else None
++    match = (
++        pending_inputs.record(conv.id, content, created_by=author, stable_id="5" * 32)
++        if matching
++        else None
++    )
+     if match and internal:
+         pending.append(match)
+     publish = Mock()
+@@ -86,6 +90,7 @@ async def test_native_authorship_survives_delivery_and_retries(
+         if call.args[1]["type"] == "session.input.consumed"
+     ]
+     assert receipt.get("cleared_pending_id") == (match if not internal else None)
++    assert receipt.get("cleared_stable_id") == ("5" * 32 if match and not internal else None)
+     assert receipt["data"].get("user_authored", False) is (not internal)
+     # Replaying a transcript record must not acknowledge a newer identical submission.
+     pending.append(pending_inputs.record(conv.id, content))
+diff --git a/tests/server/routes/test_session_event_batches.py b/tests/server/routes/test_session_event_batches.py
+index f35db69b537cfdd385adf634333fe55dffd8bc66..3731f7310b35ca9967347ec4729f1c1d7d3d19c7 100644
+--- a/tests/server/routes/test_session_event_batches.py
++++ b/tests/server/routes/test_session_event_batches.py
+@@ -144,6 +144,7 @@ class _SideEffectRecorder:
+         *,
+         message_id: str | None = None,
+         cleared_pending_id: str | None = None,
++        cleared_stable_id: str | None = None,
+     ) -> None:
+         self.published.append(item.id)
+ 
+diff --git a/web/src/components/AeHeldMessages.tsx b/web/src/components/AeHeldMessages.tsx
+index bd5feb026924fffb27585293a3aca52be6ba6abb..c87788fa04261c60d1f7fdb08ab23f379bf56a0a 100644
+--- a/web/src/components/AeHeldMessages.tsx
++++ b/web/src/components/AeHeldMessages.tsx
+@@ -1,5 +1,6 @@
+-// Brings messages the session limit held back to the message box, and shows a line that may have
+-// arrived (omnigent-ae, 2026-12-17). See lib/aeHeldMessages.ts.
++// Keeps the saved messages of the session limit in the chat as bubbles, brings declined ones back
++// to the message box, and shows a line that may have arrived (omnigent-ae, 2026-12-17). See
++// lib/aeHeldMessages.ts and store/aeHeldBubbles.ts.
+ import { useEffect, useRef, useState } from "react";
+ import { openSessionFile } from "@/components/aeRail/AeRailSentFiles";
+ import { SessionImage } from "@/components/SessionImage";
+@@ -7,6 +8,7 @@ import { Button } from "@/components/ui/button";
+ import { showToast } from "@/components/ui/toast";
+ import {
+   AE_HOLD_CARD_PREFIX,
++  type AeHold,
+   type AeUnsureLine,
+   aeAckOwed,
+   aeDismissUnsure,
+@@ -16,7 +18,7 @@ import {
+ } from "@/lib/aeHeldMessages";
+ import { sessionFileContentPath } from "@/lib/aeRailSentFiles";
+ import { copyText } from "@/lib/clipboard";
+-import { useChatStore } from "@/store/chatStore";
++import { aeHeldShown, aeHideHeld, aeShowHeld, useChatStore } from "@/store/chatStore";
+ 
+ const QUICK_MS = 2_000;
+ const QUICK_LOOKS = 15;
+@@ -52,12 +54,13 @@ export function AeHeldMessages({
+       0,
+     ),
+   );
++  const shown = useChatStore((s) => s.pendingUserMessages.filter((p) => p.aeHeld).length);
+   const [unsure, setUnsure] = useState<AeUnsureLine[]>([]);
+   const insertRef = useRef(onInsert);
+   insertRef.current = onInsert;
+   // A look that was under way during a dismissal still lists the line.
+   const dismissed = useRef(new Set<string>());
+-  const before = useRef({ cards, answered });
++  const before = useRef({ cards, answered, shown });
+   const look = useRef<(pressed: boolean) => void>(() => {});
+ 
+   useEffect(() => {
+@@ -95,17 +98,42 @@ export function AeHeldMessages({
+       say: (text: string) => showToast(text),
+     };
+     /** One look; whether to look again without being called. */
+-    const once = async () => {
++    const once = async (press: boolean): Promise<boolean> => {
+       try {
+-        const holds = await aeFetchHeld(sessionId);
++        const asked = aeHeldShown(sessionId);
++        const { holds, delivered } = await aeFetchHeld(
++          sessionId,
++          asked.flatMap((p) => (p.stableId ? [p.stableId] : [])),
++        );
+         if (box.open()) {
+           setUnsure(aeUnsureLines(holds).filter((line) => !dismissed.current.has(line.id)));
++          const lineOf = new Map(asked.map((p) => [p.tempId, p.aeHeld?.lineId ?? ""]));
++          aeShowHeld(sessionId, { holds, delivered, asked: lineOf });
++        }
++        const hide = (hold: AeHold) => {
++          const ids = hold.lines.map((line) => line.id);
++          if (box.open()) aeHideHeld(sessionId, ids);
++        };
++        const back = holds.filter((hold) => hold.state === "returned");
++        if (press && back.length > 0 && !document.hasFocus()) {
++          back.forEach(hide);
++          await pause(YIELD_MS);
++          return await once(false);
+         }
+         for (const hold of holds) {
+           if (!box.open() || hold.state !== "returned") continue;
+           // One that fails is taken at a later look; it must not keep the others back.
+           // oxlint-disable-next-line no-await-in-loop -- the words go in the box in order
+-          await aeTakeHold(hold, box).catch(() => {});
++          await aeTakeHold(hold, {
++            ...box,
++            insert: (text, files) => {
++              box.insert(text, files);
++              hide(hold);
++            },
++          }).then(
++            () => hide(hold),
++            () => {},
++          );
+         }
+         await aeAckOwed();
+         // A line that may have arrived waits for the person, not for this page.
+@@ -122,10 +150,9 @@ export function AeHeldMessages({
+         called = false;
+         let again = false;
+         if (visible()) {
+-          if (pressed && !document.hasFocus()) await pause(YIELD_MS);
++          const press = pressed;
+           pressed = false;
+-          if (!box.open()) return;
+-          again = await once();
++          again = await once(press);
+           looks += 1;
+         }
+         await rest(again ? (looks < QUICK_LOOKS ? QUICK_MS : SLOW_MS) : null);
+@@ -134,8 +161,10 @@ export function AeHeldMessages({
+     };
+     void run();
+     document.addEventListener("visibilitychange", call);
++    window.addEventListener("online", call);
+     return () => {
+       document.removeEventListener("visibilitychange", call);
++      window.removeEventListener("online", call);
+       gone.abort();
+       wake();
+     };
+@@ -143,9 +172,11 @@ export function AeHeldMessages({
+ 
+   useEffect(() => {
+     const was = before.current;
+-    before.current = { cards, answered };
+-    if (cards !== was.cards || answered !== was.answered) look.current(answered !== was.answered);
+-  }, [cards, answered]);
++    before.current = { cards, answered, shown };
++    if (cards !== was.cards || answered !== was.answered || shown > was.shown) {
++      look.current(answered !== was.answered);
++    }
++  }, [cards, answered, shown]);
+ 
+   if (unsure.length === 0) return null;
+   const dismiss = (line: AeUnsureLine) =>
+diff --git a/web/src/components/blocks/AeSlotsFullBody.tsx b/web/src/components/blocks/AeSlotsFullBody.tsx
+index c079e8136c1eaa32dcb34771e9d5bf1a22b409f9..2b1fb32751eda9cf07172f243dfab168eb9d14d6 100644
+--- a/web/src/components/blocks/AeSlotsFullBody.tsx
++++ b/web/src/components/blocks/AeSlotsFullBody.tsx
+@@ -7,6 +7,7 @@ import { CheckIcon, XIcon } from "lucide-react";
+ import { useId, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import { AE_ICON_CHEVRON_RIGHT } from "@/lib/aeAgentsIcons";
++import { AE_HELD_BUTTON } from "@/lib/aeHeldNote";
+ import type { AeSlotsFull } from "@/lib/aeSlotsFull";
+ import { AeTablerSvg } from "@/lib/aeTablerIcon";
+ import { cn } from "@/lib/utils";
+@@ -31,7 +32,7 @@ export function AeSlotsFullBody({
+       <div className="flex flex-wrap gap-2">
+         <Button size="sm" onClick={onApprove} componentId="approval.approve">
+           <CheckIcon className="mr-1 size-3.5" />
+-          Run as overflow
++          {AE_HELD_BUTTON}
+         </Button>
+         <Button size="sm" variant="outline" onClick={onDecline} componentId="approval.reject">
+           <XIcon className="mr-1 size-3.5" />
+diff --git a/web/src/components/chat/AeHeldNote.tsx b/web/src/components/chat/AeHeldNote.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..b90eb12cd10aa53b02893e3d97bb0171d93357a5
+--- /dev/null
++++ b/web/src/components/chat/AeHeldNote.tsx
+@@ -0,0 +1,16 @@
++// The line under a message the server saved (omnigent-ae, 2026-12-17). It stands where the
++// bubble's time and buttons go, at the same height, so nothing moves when the message goes in.
++import { CheckIcon } from "lucide-react";
++import { AE_HELD_NOTE, type AeHeldState } from "@/lib/aeHeldNote";
++
++export function AeHeldNote({ state }: { state: AeHeldState }) {
++  return (
++    <p
++      className="flex items-center justify-end gap-1.5 py-1 text-right text-[12.5px] leading-4 text-[color-mix(in_oklch,var(--brand-accent)_85%,black)] dark:text-[color-mix(in_oklch,var(--brand-accent)_75%,white)]"
++      data-testid="ae-held-note"
++    >
++      <CheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
++      {AE_HELD_NOTE[state]}
++    </p>
++  );
++}
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 87a48c95db64a1df222db42f32d8b7548ecb5fa7..7625c90f5577432babd3691c7b13c3f87c007c2a 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -178,10 +178,11 @@ function TranscriptImpl({
+   ]);
+ 
+   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+-  // A reply still on its way retires the question too.
++  // A reply still on its way retires the question too; one the server saved is not on its way.
++  const replyOnItsWay = pendingUserMessages.some((p) => !p.aeHeld);
+   const codexQuestions = useMemo(
+-    () => (pendingUserMessages.length > 0 ? [] : pendingCodexQuestions(blocks)),
+-    [blocks, pendingUserMessages.length],
++    () => (replyOnItsWay ? [] : pendingCodexQuestions(blocks)),
++    [blocks, replyOnItsWay],
+   );
+   useAePublishDockQuestions(conversationId, pendingElicitations, codexQuestions);
+   const streamBubbles = useMemo(
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index ebde96a931b63d3adaadcb0551ec046f2a8e4bfc..f73e0ce792a303529b08a5127980b569204c1fba 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -26,6 +26,7 @@ import {
+ } from "lucide-react";
+ import type { LucideIcon } from "lucide-react";
+ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
++import { AeHeldNote } from "@/components/chat/AeHeldNote";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
+ import {
+@@ -222,6 +223,7 @@ export function buildPendingBubbles(
+       // No server item id yet; tempId keeps React keys stable until promotion.
+       itemId: p.tempId,
+       pending: true,
++      ...(p.aeHeld ? { aeHeld: p.aeHeld.state } : {}),
+       content: p.content,
+       ...(author !== null ? { createdBy: author } : {}),
+       // Stamped once at send time; absent for snapshot-replayed entries,
+@@ -922,8 +924,14 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+             )}
+           </MessageContent>
+         </div>
++        {bubble.aeHeld && <AeHeldNote state={bubble.aeHeld} />}
+         {/* 40%-visible on touch, hover/focus-reveal on desktop. */}
+-        <div className="flex items-center justify-end gap-3 py-1 opacity-40 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100">
++        <div
++          className={cn(
++            "flex items-center justify-end gap-3 py-1 opacity-40 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
++            bubble.aeHeld && "hidden",
++          )}
++        >
+           {ts && (
+             <span
+               className="select-none text-[11px] leading-4 text-foreground/56"
+diff --git a/web/src/hooks/aeSessionActivityHooks.ts b/web/src/hooks/aeSessionActivityHooks.ts
+index b5a91d6f7ffcc4fb1a9a8467ba94e8a2f2405c16..cc21d21e9f9c76d2ab4718086ab816c6e753315e 100644
+--- a/web/src/hooks/aeSessionActivityHooks.ts
++++ b/web/src/hooks/aeSessionActivityHooks.ts
+@@ -435,7 +435,9 @@ export function useAeChatActivity(showsWorking: boolean): AeChatActivity {
+   const storeLastEventAt = useChatStore((s) => s.lastEventAt);
+   const storeProgress = useChatStore((s) => s.aeProgress);
+   const runningSince = useChatStore((s) => s.aeRunningSince);
+-  const pendingMessages = useChatStore((s) => s.pendingUserMessages);
++  const pendingAll = useChatStore((s) => s.pendingUserMessages);
++  // One the server saved is not on its way: it starts no clock and answers no question.
++  const pendingMessages = useMemo(() => pendingAll.filter((p) => !p.aeHeld), [pendingAll]);
+   const { children } = useChildSessions(conversationId);
+   const tasks = useAeScheduledTasks();
+   const agents = useMemo(() => aeRunningAgentChips(children), [children]);
+diff --git a/web/src/hooks/useAeSpeakReplies.ts b/web/src/hooks/useAeSpeakReplies.ts
+index 2edadda2bc6634cb77a058ecb9a4eb3ac5ddb71f..87dfd763e6d08543e4b575522e4da47b41767bf2 100644
+--- a/web/src/hooks/useAeSpeakReplies.ts
++++ b/web/src/hooks/useAeSpeakReplies.ts
+@@ -327,12 +327,14 @@ export function useAeSpeakReplies({
+         return;
+       }
+       const scan = scanBlocks(state.blocks);
+-      const pending = state.pendingUserMessages.length;
++      // One the server saved for the session limit counts as sent when it goes in.
++      const ids = state.pendingUserMessages.flatMap((m) => (m.aeHeld ? [] : [m.tempId]));
++      const pending = ids.length;
+       if (!synced) {
+         synced = true;
+         prevStatus = state.status;
+         prevPending = pending;
+-        prevIds = state.pendingUserMessages.map((m) => m.tempId);
++        prevIds = ids;
+         prevUserBlocks = scan.userBlocks;
+         staleResponses.clear();
+         snapshot(state.blocks, true);
+@@ -340,12 +342,15 @@ export function useAeSpeakReplies({
+       }
+       // A promoted pending message shrinks the queue as its bubble appears; that is not a send.
+       // A real send adds one entry and keeps the others; a rebuilt queue is not a send.
+-      const ids = state.pendingUserMessages.map((m) => m.tempId);
+       const grew = pending > prevPending;
+       const rebuilt =
+         grew && (pending - prevPending > 1 || prevIds.some((id) => !ids.includes(id)));
+       const sent =
+         (grew && !rebuilt) || (scan.userBlocks > prevUserBlocks && pending >= prevPending);
++      if (state.pendingUserMessages.some((m) => m.aeHeld && prevIds.includes(m.tempId))) {
++        clearCue();
++        endCue();
++      }
+       prevIds = ids;
+       prevPending = pending;
+       prevUserBlocks = scan.userBlocks;
+diff --git a/web/src/hooks/useAeVoiceMode.ts b/web/src/hooks/useAeVoiceMode.ts
+index feebf766f655a51c508753541198ecf93bf011da..fb6fe163383b5863eecf7180191a6634257ae157 100644
+--- a/web/src/hooks/useAeVoiceMode.ts
++++ b/web/src/hooks/useAeVoiceMode.ts
+@@ -138,7 +138,7 @@ export function useAeVoiceMode({
+     return undefined;
+   });
+   const sessionRunning = useChatStore((s) => s.sessionStatus === "running");
+-  const queued = useChatStore((s) => s.pendingUserMessages.length > 0);
++  const queued = useChatStore((s) => s.pendingUserMessages.some((p) => !p.aeHeld));
+   const questions = on ? questionsOf(block?.type === "elicitation" ? block : undefined) : null;
+   const cardActive = questions !== null;
+   const approval = on && !cardActive ? approvalOf(block) : null;
+diff --git a/web/src/lib/aeHeldMessages.ts b/web/src/lib/aeHeldMessages.ts
+index a091d6d61c1848a69926e92c2f8f96a2111c801b..6e5221ec72a6dded0871a4f55742172aa56d3f64 100644
+--- a/web/src/lib/aeHeldMessages.ts
++++ b/web/src/lib/aeHeldMessages.ts
+@@ -11,6 +11,10 @@ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export interface AeHeldLine {
+   id: string;
++  /** The id its sender gave it. The real message carries it too, or its receipt does. */
++  stable_id?: string;
++  /** Epoch seconds. */
++  saved_at?: number;
+   unsure: boolean;
+   event: { type: string; data: Record<string, unknown> };
+ }
+@@ -84,12 +88,19 @@ export function aeResetHeldMemory(): void {
+ 
+ const held = (path: string) => `/v1/ae/held${path}`;
+ 
+-export async function aeFetchHeld(sessionId: string): Promise<AeHold[]> {
+-  const res = await authenticatedFetch(held(`?session_id=${encodeURIComponent(sessionId)}`));
++/** This reader's saved messages, and which of the stable ids in `sent` have gone in since. */
++export async function aeFetchHeld(
++  sessionId: string,
++  sent: string[] = [],
++): Promise<{ holds: AeHold[]; delivered: string[] }> {
++  const query = new URLSearchParams({ session_id: sessionId });
++  for (const id of sent) query.append("sent", id);
++  const res = await authenticatedFetch(held(`?${query}`));
+   // Not this reader's chat, or a server without the route: asking again would not help.
+-  if (res.status >= 400 && res.status < 500) return [];
++  if (res.status >= 400 && res.status < 500) return { holds: [], delivered: [] };
+   if (!res.ok) throw new Error(`Could not read the saved messages (${res.status})`);
+-  return ((await res.json()) as { held?: AeHold[] }).held ?? [];
++  const answer = (await res.json()) as { held?: AeHold[]; delivered?: string[] };
++  return { holds: answer.held ?? [], delivered: answer.delivered ?? [] };
+ }
+ 
+ const post = (holdId: string, what: "take" | "ack", body: object) =>
+diff --git a/web/src/lib/aeHeldNote.ts b/web/src/lib/aeHeldNote.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b4a5f9090ec34f9aac8fc675d50b2d768c6d167
+--- /dev/null
++++ b/web/src/lib/aeHeldNote.ts
+@@ -0,0 +1,13 @@
++// The words that go with a message the server saved while the session limit asked (omnigent-ae,
++// 2026-12-17). One place, so the sentence always names the button the card really shows.
++
++/** The button on the session limit's card that lets a saved message go in. */
++export const AE_HELD_BUTTON = "Run as overflow";
++
++/** The line under a saved message's bubble. */
++export const AE_HELD_NOTE = {
++  held: `Saved. Goes in when you press ${AE_HELD_BUTTON}.`,
++  releasing: "Going in now.",
++} as const;
++
++export type AeHeldState = keyof typeof AE_HELD_NOTE;
+diff --git a/web/src/lib/events.ts b/web/src/lib/events.ts
+index 6ec9cc5ce89cdccca9d7e1e15008ee711138458f..66598425814f1fd5033e0afd62fc7a13142cbb2d 100644
+--- a/web/src/lib/events.ts
++++ b/web/src/lib/events.ts
+@@ -788,6 +788,8 @@ export interface SessionInputConsumedEvent {
+    * that matched no pending entry (e.g. typed directly in the TUI).
+    */
+   clearedPendingId?: string | null;
++  /** [ae] The stable id of that drained entry, for a message the server sent itself. */
++  clearedStableId?: string | null;
+ }
+ 
+ /**
+diff --git a/web/src/lib/renderItems.ts b/web/src/lib/renderItems.ts
+index eb506a2061acc92db0fd70b506562065727a8fd9..9b1fac589ad3756fe4b4d69e02154cfbc7d11043 100644
+--- a/web/src/lib/renderItems.ts
++++ b/web/src/lib/renderItems.ts
+@@ -28,6 +28,7 @@ import type {
+   ToolResultBlock,
+ } from "./blocks";
+ import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
++import type { AeHeldState } from "./aeHeldNote";
+ import { isUserInputElicitation } from "./askUserQuestion";
+ import {
+   type RoutingDecisionExtras,
+@@ -168,6 +169,8 @@ export type Bubble =
+       itemId: string;
+       /** Queued input that does not yet have a persisted transcript item. */
+       pending?: boolean;
++      /** [ae] Saved by the server until the owner answers the session limit's card. */
++      aeHeld?: AeHeldState;
+       content: MessageContentBlock[];
+       /** Shell input is literal command text, not Markdown or attachment markers. */
+       shellCommand?: string;
+@@ -1863,6 +1866,7 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
+     if (
+       a.itemId !== b.itemId ||
+       Boolean(a.pending) !== Boolean(b.pending) ||
++      a.aeHeld !== b.aeHeld ||
+       a.createdBy !== b.createdBy ||
+       a.createdAtS !== b.createdAtS ||
+       a.stableKey !== b.stableKey ||
+diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
+index 7fa9802a5067c2050823dcb00f98bb310dc09b56..cc8084a098258ec76c57063ede722e4d3a06c222 100644
+--- a/web/src/lib/sessionsApi.ts
++++ b/web/src/lib/sessionsApi.ts
+@@ -80,6 +80,12 @@ export interface PostEventResponse {
+   recovered?: boolean;
+   /** Machine-readable recovery outcome for retry_session control events. */
+   recovery?: "already_connected" | "native_terminal_ready" | "runner_relaunched";
++  /** [ae] The session limit asked about it: the server saved it and sends it after the press. */
++  held?: boolean;
++  /** [ae] The saved line's id, with `held`. */
++  lineId?: string;
++  /** [ae] The server has this message already; it was not sent again. */
++  duplicate?: boolean;
+ }
+ 
+ /**
+@@ -221,6 +227,7 @@ interface SessionResponseWire {
+     pending_id: string;
+     content: MessageContentBlock[];
+     created_by?: string;
++    stable_id?: string;
+   }[];
+   /**
+    * Numeric permission level (1=read, 2=edit, 3=manage, 4=owner) the
+@@ -360,6 +367,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
+       pendingId: p.pending_id,
+       content: p.content,
+       ...(p.created_by !== undefined ? { createdBy: p.created_by } : {}),
++      ...(p.stable_id !== undefined ? { stableId: p.stable_id } : {}),
+     })),
+     permissionLevel: wire.permission_level ?? null,
+     parentSessionId: wire.parent_session_id ?? null,
+@@ -453,6 +461,9 @@ function postEventResponseFromWire(wire: {
+   pending_id?: string;
+   recovered?: boolean;
+   recovery?: PostEventResponse["recovery"];
++  held?: boolean;
++  line_id?: string;
++  duplicate?: boolean;
+ }): PostEventResponse {
+   return {
+     queued: wire.queued,
+@@ -461,6 +472,8 @@ function postEventResponseFromWire(wire: {
+     pendingId: wire.pending_id,
+     recovered: wire.recovered,
+     recovery: wire.recovery,
++    ...(wire.held ? { held: true, lineId: wire.line_id } : {}),
++    ...(wire.duplicate ? { duplicate: true } : {}),
+   };
+ }
+ 
+@@ -1430,6 +1443,9 @@ export async function postEvent(
+       pending_id?: string;
+       recovered?: boolean;
+       recovery?: PostEventResponse["recovery"];
++      held?: boolean;
++      line_id?: string;
++      duplicate?: boolean;
+     },
+   );
+ }
+@@ -1517,7 +1533,8 @@ export function continueFailedTurn(sessionId: string): Promise<void> {
+   })
+     .then((result) => {
+       if (result.denied) throw new Error("The retry was blocked by a policy");
+-      if (!result.queued) throw new Error("The retry was not accepted");
++      // [ae] Saved by the session limit: it goes in with the owner's press.
++      if (!result.queued && !result.held) throw new Error("The retry was not accepted");
+     })
+     .finally(() => {
+       failedTurnContinuations.delete(sessionId);
+diff --git a/web/src/lib/sse.ts b/web/src/lib/sse.ts
+index 37147d07d85f73116e5b287f5ca3b00639431ee8..bb8529f102ae4b7b191dc93717ba3ea1f11cd416 100644
+--- a/web/src/lib/sse.ts
++++ b/web/src/lib/sse.ts
+@@ -845,6 +845,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
+       ...(typeof createdBy === "string" ? { createdBy } : {}),
+       data: payload,
+       clearedPendingId: typeof clearedPendingId === "string" ? clearedPendingId : null,
++      ...(typeof p.cleared_stable_id === "string" ? { clearedStableId: p.cleared_stable_id } : {}),
+     } satisfies SessionInputConsumedEvent;
+   }
+   if (eventType === "session.interrupted") {
+diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+index 5883e89c7d0e79c3d917ae6b7dfe5415782ea768..40f5de684db212508f8518b075b151935b117930 100644
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -51,6 +51,8 @@ export interface PendingInput {
+   content: MessageContentBlock[];
+   /** Authenticated identity of the posting actor, e.g. ``"alice@example.com"``. Absent when unknown. */
+   createdBy?: string;
++  /** [ae] The id the sending page gave the message. Absent when it gave none. */
++  stableId?: string;
+ }
+ 
+ /** Token usage statistics for a completed response. */
+diff --git a/web/src/shell/WorkspacePanel.tsx b/web/src/shell/WorkspacePanel.tsx
+index 47e6553207bb0b388b3be4e2af113c063507f9ff..deb1d597375265c12d2de257d5f4b56bc64f03c5 100644
+--- a/web/src/shell/WorkspacePanel.tsx
++++ b/web/src/shell/WorkspacePanel.tsx
+@@ -907,6 +907,13 @@ function WorkspacePanelImpl({
+             );
+             toast.error(message);
+           },
++          // Saved by the session limit: its bubble in the chat shows it, so this tab has no use.
++          onHeld: () => {
++            awaitingPendingIdsRef.current = awaitingPendingIdsRef.current.filter(
++              (id) => id !== pendingId,
++            );
++            sideChats.close(pendingId);
++          },
+         })
+         .then(() => {
+           if (sendFailed) throw new Error("side chat send failed");
+diff --git a/web/src/store/aeHeldBubbles.test.tsx b/web/src/store/aeHeldBubbles.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..18c32b37fc00470d19520f9c558a161aa3e5b02b
+--- /dev/null
++++ b/web/src/store/aeHeldBubbles.test.tsx
+@@ -0,0 +1,457 @@
++// A message the server saved for the session limit, shown as the person's own bubble, through the
++// real store, the real poll and the real bubble (omnigent-ae, 2026-12-17).
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, render, screen } from "@testing-library/react";
++import { useEffect } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AeHeldMessages } from "@/components/AeHeldMessages";
++import {
++  BubbleView,
++  bubbleKey,
++  buildPendingBubbles,
++  mergePendingBubbles,
++} from "@/components/chat/chatBubbleParts";
++import { AE_HELD_NOTE } from "@/lib/aeHeldNote";
++import { aeResetHeldMemory } from "@/lib/aeHeldMessages";
++import { aeActionInFlight, aeResetActionsInFlight } from "@/lib/aeQueuedActions";
++import { buildBubbles } from "@/lib/renderItems";
++import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
++import {
++  bindConversationForTest,
++  handleSessionEvent,
++  initChatStore,
++  useChatStore,
++} from "./chatStore";
++import { conversationRegistry } from "./conversationRegistry";
++
++const toasts = vi.hoisted(() => vi.fn());
++vi.mock("@/components/ui/toast", () => ({ showToast: toasts, toast: { error: toasts } }));
++
++const SID = "conv_held";
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
++
++interface Body {
++  type: string;
++  data: Record<string, unknown> & { stable_id?: string };
++}
++interface Line {
++  id: string;
++  stable_id: string;
++  saved_at: number;
++  unsure: boolean;
++  event: Body;
++}
++
++/** The server: it saves every message while the limit asks, and hands out what it keeps. */
++class Server {
++  full = true;
++  state: "held" | "releasing" | "returned" = "held";
++  lines: Line[] = [];
++  delivered: string[] = [];
++  posts: Body[] = [];
++  answer: ((body: Body) => Response | Promise<Response>) | null = null;
++  /** What a read of the saved messages waits for. */
++  reading: Promise<void> = Promise.resolve();
++
++  fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
++    const url = new URL(String(input), "http://box");
++    if (url.pathname === `/v1/sessions/${SID}/events`) {
++      const body = JSON.parse(String(init?.body)) as Body;
++      this.posts.push(body);
++      if (this.answer) return this.answer(body);
++      if (!this.full) return json({ queued: true, item_id: body.data.stable_id }, 202);
++      const line = this.save(body);
++      return json({ queued: false, held: true, hold_id: "h1", line_id: line.id }, 202);
++    }
++    if (url.pathname === "/v1/ae/held") {
++      const asked = url.searchParams.getAll("sent");
++      const answer = {
++        held: this.lines.length > 0 ? [this.hold()] : [],
++        delivered: asked.filter((id) => this.delivered.includes(id)),
++      };
++      await this.reading;
++      return json(answer);
++    }
++    if (url.pathname.endsWith("/take")) {
++      return json({ hold: this.hold(), take_id: "t1", taken_before: false });
++    }
++    if (url.pathname.endsWith("/ack")) this.lines = [];
++    return json({});
++  };
++
++  hold = () => ({ id: "h1", session_id: SID, state: this.state, note: null, lines: this.lines });
++
++  save(event: Body): Line {
++    const n = this.lines.length + 1;
++    const stable_id = event.data.stable_id ?? String(n).repeat(32);
++    const line = { id: `l${n}`, stable_id, saved_at: 1_000 + n, unsure: false, event };
++    this.lines = [...this.lines, line];
++    return line;
++  }
++
++  /** The first line reaches the chat; its receipt comes on the stream. */
++  goesIn(): Line {
++    const [line, ...rest] = this.lines;
++    this.lines = rest;
++    this.delivered.push(line!.stable_id);
++    return line!;
++  }
++}
++
++const message = (text: string, stable_id?: string, file?: string): Body => ({
++  type: "message",
++  data: {
++    role: "user",
++    content: [
++      ...(file ? [{ type: "input_image", file_id: file, filename: "plan.png" }] : []),
++      { type: "input_text", text },
++    ],
++    ...(stable_id ? { stable_id } : {}),
++  },
++});
++
++let server: Server;
++let box: string[];
++let inserting: () => void;
++
++function Page() {
++  const blocks = useChatStore((s) => s.blocks);
++  const pending = useChatStore((s) => s.pendingUserMessages);
++  const status = useChatStore((s) => s.status);
++  const flush = useChatStore((s) => s.maybeFlushQueuedHead);
++  useEffect(() => flush(), [status, flush]);
++  const bubbles = mergePendingBubbles(
++    buildBubbles(blocks, null),
++    buildPendingBubbles(pending, null),
++  );
++  return (
++    <>
++      <ol>
++        {bubbles.map((bubble) => (
++          <li key={bubbleKey(bubble)} data-key={bubbleKey(bubble)}>
++            <BubbleView bubble={bubble} />
++          </li>
++        ))}
++      </ol>
++      <AeHeldMessages
++        sessionId={SID}
++        onInsert={(text) => {
++          inserting();
++          box.push(text);
++        }}
++      />
++    </>
++  );
++}
++
++const open = () =>
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <ForkDialogContextProvider value={{ open: () => {} } as never}>
++        <Page />
++      </ForkDialogContextProvider>
++    </QueryClientProvider>,
++  );
++const wait = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
++const rows = () => screen.queryAllByRole("listitem");
++const notes = () => screen.queryAllByTestId("ae-held-note").map((n) => n.textContent);
++const send = (text: string) => act(() => useChatStore.getState().send(text, "agent"));
++const emit = (event: Parameters<typeof handleSessionEvent>[0]) =>
++  act(() => handleSessionEvent(event, SID));
++const status = (is: "idle" | "running") =>
++  emit({ type: "session_status", conversationId: SID, status: is });
++
++/** The receipt a chat gets: under the message's own id, or on a native chat naming the entry. */
++const receipt = (line: Line, native: boolean) =>
++  emit({
++    type: "session_input_consumed",
++    itemId: native ? "item_of_the_terminal" : line.stable_id,
++    itemType: "message",
++    isMeta: false,
++    data: line.event.data,
++    clearedPendingId: native ? "pending_unknown_here" : null,
++    ...(native ? { clearedStableId: line.stable_id } : {}),
++  });
++
++/** A page that knows nothing yet: a reload, or another device. */
++const fresh = (native = false) => {
++  cleanup();
++  conversationRegistry.clear();
++  aeResetHeldMemory();
++  bindConversationForTest(SID, {
++    isNativeTerminalSession: native,
++    boundAgentId: "agent",
++    abortController: new AbortController(), // its stream is open
++  });
++};
++
++beforeEach(() => {
++  vi.useFakeTimers({ shouldAdvanceTime: true });
++  vi.spyOn(document, "hasFocus").mockReturnValue(true);
++  initChatStore(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
++  useChatStore.setState({ queuedMessages: [] });
++  server = new Server();
++  box = [];
++  inserting = () => {};
++  vi.stubGlobal("fetch", vi.fn(server.fetch));
++  fresh();
++});
++
++afterEach(() => {
++  cleanup();
++  conversationRegistry.clear();
++  aeResetActionsInFlight();
++  toasts.mockReset();
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++describe("a message the session limit asks about", () => {
++  it("stays as one bubble with the line under it, and the page is ready for the next", async () => {
++    open();
++    let idleFirst = 0;
++    // The server tells the chat it is idle before it answers the send.
++    server.answer = (body) => {
++      handleSessionEvent({ type: "session_status", conversationId: SID, status: "idle" }, SID);
++      idleFirst = useChatStore.getState().pendingUserMessages.length;
++      return json({ queued: false, held: true, hold_id: "h1", line_id: server.save(body).id }, 202);
++    };
++    await send("fix the header");
++    expect(idleFirst).toBe(1); // no gap between the sent bubble and the saved one
++    await wait();
++    expect(rows()).toHaveLength(1);
++    expect(rows()[0]!.textContent).toContain("fix the header");
++    expect(notes()).toEqual(["Saved. Goes in when you press Run as overflow."]);
++    const state = useChatStore.getState();
++    expect(state.status).toBe("idle");
++    expect(state.failedSendDraft).toBeNull();
++    expect(state.blocks).toEqual([]);
++    expect(toasts).not.toHaveBeenCalled();
++    expect(server.posts).toHaveLength(1);
++  });
++
++  it.each([false, true])("goes in as the same bubble (native chat: %s)", async (native) => {
++    fresh(native);
++    open();
++    await send("fix the header");
++    await wait();
++    const key = rows()[0]!.dataset.key;
++    server.state = "releasing";
++    await wait(2_000);
++    expect(notes()).toEqual([AE_HELD_NOTE.releasing]);
++    receipt(server.goesIn(), native);
++    expect(rows()).toHaveLength(1);
++    expect(rows()[0]!.dataset.key).toBe(key);
++    expect(notes()).toEqual([]);
++    await wait(60_000);
++    expect(rows()).toHaveLength(1);
++    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
++  });
++
++  it("keeps one bubble when its receipt is late, early or never came", async () => {
++    open();
++    await send("late");
++    await wait();
++    const line = server.goesIn();
++    await wait(2_000); // the poll hears of it first
++    expect([rows().length, notes()]).toEqual([1, []]);
++    receipt(line, false);
++    expect(rows()).toHaveLength(1);
++
++    await send("early");
++    await wait();
++    let read = () => {};
++    server.reading = new Promise((resolve) => {
++      read = resolve;
++    });
++    await wait(2_000); // this look still lists the line
++    receipt(server.goesIn(), false);
++    read();
++    await wait(100);
++    expect([rows().length, notes()]).toEqual([2, []]);
++
++    await send("never");
++    await wait();
++    server.goesIn();
++    await wait(2_000);
++    expect([rows().length, notes()]).toEqual([3, []]);
++    status("idle");
++    expect(rows()).toHaveLength(2); // the transcript has it at the next read
++  });
++
++  it("gives the words back once, and the bubble leaves in that moment", async () => {
++    open();
++    await send("fix the header");
++    await wait();
++    const seen: number[] = [];
++    inserting = () => seen.push(useChatStore.getState().pendingUserMessages.length);
++    server.state = "returned";
++    await wait(2_000);
++    expect(box).toEqual(["fix the header"]);
++    expect(seen).toEqual([1]);
++    expect(rows()).toHaveLength(0);
++    await wait(60_000);
++    expect([box.length, rows().length]).toEqual([1, 0]);
++  });
++
++  it("shows on a reload and on another device, pictures too, and not twice", async () => {
++    server.save(message("fix the header", "a".repeat(32), "file_1"));
++    server.save(message("and the footer", "b".repeat(32)));
++    open();
++    await wait();
++    expect(rows().map((row) => row.textContent)).toEqual([
++      expect.stringContaining("fix the header"),
++      expect.stringContaining("and the footer"),
++    ]);
++    expect(notes()).toEqual([AE_HELD_NOTE.held, AE_HELD_NOTE.held]);
++    expect(useChatStore.getState().pendingUserMessages[0]!.content[0]).toMatchObject({
++      type: "input_image",
++      file_id: "file_1",
++    });
++    fresh();
++    open();
++    await wait(60_000);
++    expect(rows()).toHaveLength(2);
++  });
++
++  it("keeps the order of a second message that joins", async () => {
++    open();
++    await send("one");
++    await send("two");
++    await wait(2_000);
++    expect(rows().map((r) => /one|two/.exec(r.textContent ?? "")?.[0])).toEqual(["one", "two"]);
++    expect(notes()).toHaveLength(2);
++    receipt(server.goesIn(), false);
++    status("idle"); // a turn that ends clears sent bubbles, never a saved one
++    await wait();
++    expect(notes()).toHaveLength(1);
++    expect(rows()[1]!.textContent).toContain("two");
++  });
++
++  it("shows nothing of another person's: the server lists only one's own", async () => {
++    open();
++    await wait();
++    expect(rows()).toHaveLength(0);
++    // Their message goes in; it takes no bubble of this page's with it.
++    await send("mine");
++    await wait();
++    emit({
++      type: "session_input_consumed",
++      itemId: "c".repeat(32),
++      itemType: "message",
++      isMeta: false,
++      data: message("theirs").data,
++      clearedPendingId: null,
++    });
++    expect(rows()).toHaveLength(2);
++    expect(notes()).toEqual([AE_HELD_NOTE.held]);
++  });
++
++  it("finds the message whose answer was lost, and takes its words out of the box", async () => {
++    open();
++    server.answer = (body) => {
++      server.save(body);
++      throw new TypeError("offline");
++    };
++    await send("fix the header");
++    expect(useChatStore.getState().failedSendDraft?.text).toBe("fix the header");
++    act(() => void window.dispatchEvent(new Event("online")));
++    await wait();
++    expect(useChatStore.getState().failedSendDraft).toBeNull();
++    expect(notes()).toEqual([AE_HELD_NOTE.held]);
++  });
++
++  it("a second send of one the server has already leaves no stray bubble", async () => {
++    open();
++    server.answer = () => json({ queued: true, duplicate: true }, 202);
++    await send("again");
++    expect(useChatStore.getState().status).toBe("idle");
++    expect(useChatStore.getState().pendingUserMessages[0]).toMatchObject({ posted: true });
++    status("idle");
++    expect(rows()).toHaveLength(0);
++  });
++});
++
++describe("the other ways a message is sent", () => {
++  it("a saved command line", async () => {
++    open();
++    await act(() => useChatStore.getState().sendSlashCommand("tidy", "the list", "agent"));
++    await wait();
++    expect(notes()).toEqual([AE_HELD_NOTE.held]);
++    expect(rows()[0]!.textContent).toContain("/tidy the list");
++    expect(useChatStore.getState().status).toBe("idle");
++    server.goesIn();
++    emit({
++      type: "slash_command",
++      kind: "skill",
++      name: "kit:tidy",
++      arguments: "the list",
++      output: null,
++    } as Parameters<typeof handleSessionEvent>[0]);
++    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
++  });
++
++  it("a command line the server could not save goes back to the box", async () => {
++    open();
++    server.answer = () => json({ error: { code: "conflict", message: "Full." } }, 409);
++    await act(() => useChatStore.getState().sendSlashCommand("tidy", "the list", "agent"));
++    expect(useChatStore.getState().failedSendDraft?.text).toBe("/tidy the list");
++    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
++  });
++
++  it("two queued messages: both are saved in order, each posted once", async () => {
++    status("running");
++    open();
++    act(() => {
++      useChatStore.getState().enqueueMessage("one");
++      useChatStore.getState().enqueueMessage("two");
++    });
++    status("idle");
++    act(() => useChatStore.getState().maybeFlushQueuedHead());
++    await wait(100);
++    expect(server.posts.map((p) => (p.data.content as { text: string }[])[0]!.text)).toEqual([
++      "one",
++      "two",
++    ]);
++    expect(notes()).toHaveLength(2);
++    expect(useChatStore.getState().queuedMessages).toEqual([]);
++  });
++
++  it("the same for a chat in the background", async () => {
++    const client = new QueryClient();
++    client.setQueryData(["conversations"], {
++      pages: [{ data: [{ id: SID, status: "idle" }] }],
++      pageParams: [],
++    });
++    initChatStore(client);
++    const line = (n: number) => ({
++      queueId: `q${n}`,
++      text: `line ${n}`,
++      conversationId: SID,
++      stableId: String(n).repeat(32),
++    });
++    bindConversationForTest("conv_other");
++    useChatStore.setState({ queuedMessages: [line(1), line(2)] });
++    act(() => useChatStore.getState().flushBackgroundQueues());
++    await wait(100);
++    expect(server.lines.map((l) => l.stable_id)).toEqual(["1".repeat(32), "2".repeat(32)]);
++    expect(server.posts).toHaveLength(2);
++    expect(useChatStore.getState().queuedMessages).toEqual([]);
++  });
++
++  it("a line with an action beside it does not count as sent", async () => {
++    const action = { kind: "explain" as const, itemId: "card1", sessionId: SID };
++    status("running");
++    open();
++    act(() => useChatStore.getState().enqueueFor(SID, "Explain more.", action));
++    status("idle");
++    act(() => useChatStore.getState().maybeFlushQueuedHead());
++    await wait(100);
++    expect(notes()).toHaveLength(1);
++    expect(aeActionInFlight("card1")).toBeNull();
++    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
++    expect(urls.filter((url) => url.includes("explain"))).toEqual([]);
++  });
++});
+diff --git a/web/src/store/aeHeldBubbles.ts b/web/src/store/aeHeldBubbles.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f33dc177792e7f5660305d8a90dc32d405bb900
+--- /dev/null
++++ b/web/src/store/aeHeldBubbles.ts
+@@ -0,0 +1,212 @@
++// A message the server saved (lib/aeHeldMessages.ts) stays in the chat's list of optimistic
++// bubbles, marked `aeHeld`, so it keeps its place and its React key until the real message comes
++// (omnigent-ae, 2026-12-17). The rules for that list are about messages on their way: the oldest
++// one is taken for the next receipt, and an idle turn clears them. A saved message is not on its
++// way, so these helpers keep it out of those rules and match it by its stable id.
++import { aeHeldText, type AeHold } from "@/lib/aeHeldMessages";
++import type { AeHeldState } from "@/lib/aeHeldNote";
++import type { AnyBlock, MessageContentBlock } from "@/lib/blocks";
++import type { PostEventResponse } from "@/lib/sessionsApi";
++import type { PendingUserMessage } from "./chatStore";
++
++export interface AeHeldBubble {
++  state: AeHeldState;
++  lineId: string;
++  /** Epoch seconds, the server's clock. */
++  savedAt?: number;
++}
++
++/** What one look at the server says, beside what the page showed as saved when it asked. */
++export interface AeHeldLook {
++  holds: AeHold[];
++  /** The stable ids among those asked about that have gone in. */
++  delivered: string[];
++  /** The saved bubbles on the page when it asked: temp id to line id. */
++  asked: ReadonlyMap<string, string>;
++}
++
++interface Shown {
++  blocks: AnyBlock[];
++  pendingUserMessages: PendingUserMessage[];
++}
++
++const textOf = (content: MessageContentBlock[]): string =>
++  content
++    .map((b) => ("text" in b && typeof b.text === "string" ? b.text : ""))
++    .join(" ")
++    .replace(/\s+/g, " ")
++    .trim();
++
++const fileIds = (content: MessageContentBlock[]): string[] =>
++  content.flatMap((b) => ("file_id" in b && b.file_id ? [b.file_id] : []));
++
++/** Seconds a transcript item may be stamped before the line that became it. */
++const CLOCK_SLACK_S = 5;
++
++/**
++ * Whether the real message is already in the transcript. A native chat's item has its own id, so
++ * there the words and files decide, among the items since the message was saved.
++ */
++function inTranscript(blocks: AnyBlock[], p: PendingUserMessage, since: number): boolean {
++  if (p.stableId && blocks.some((b) => b.ctx.itemId === p.stableId)) return true;
++  const text = textOf(p.content);
++  const files = fileIds(p.content);
++  if (!text && files.length === 0) return false;
++  return blocks.some((b) => {
++    if (b.type !== "user_message") return false;
++    if ((b.ctx.createdAtS ?? b.ctx.clientCreatedAtS ?? 0) < since - CLOCK_SLACK_S) return false;
++    const has = fileIds(b.content);
++    return textOf(b.content).endsWith(text) && files.every((id) => has.includes(id));
++  });
++}
++
++/** `next` is the new list of messages on their way; the saved ones in `all` stay where they are. */
++export function aeWithHeld(
++  all: PendingUserMessage[],
++  next: PendingUserMessage[],
++): PendingUserMessage[] {
++  const left = new Set(next.map((p) => p.tempId));
++  const known = new Set(all.map((p) => p.tempId));
++  const saved = new Set(all.flatMap((p) => (p.aeHeld && p.stableId ? [p.stableId] : [])));
++  return [
++    ...next.filter((p) => !known.has(p.tempId) && !(p.stableId && saved.has(p.stableId))),
++    ...all.filter((p) => p.aeHeld || left.has(p.tempId)),
++  ];
++}
++
++/**
++ * Run a rule of the optimistic list without the saved messages. One that `isIt` names is the
++ * message the event is about, so the rule sees it first in line, as an ordinary sent message.
++ */
++export function aeAroundHeld<S extends Shown>(
++  s: S,
++  isIt: (p: PendingUserMessage) => boolean,
++  rule: (s: S) => Partial<S>,
++): Partial<S> {
++  const it = s.pendingUserMessages.find(isIt);
++  if (!it && !s.pendingUserMessages.some((p) => p.aeHeld)) return rule(s);
++  const all = s.pendingUserMessages.map((p) => (p === it ? { ...p, aeHeld: undefined } : p));
++  const onTheWay = all.filter((p) => !p.aeHeld);
++  onTheWay.sort((a, b) => Number(b.tempId === it?.tempId) - Number(a.tempId === it?.tempId));
++  const patch = rule({ ...s, pendingUserMessages: onTheWay });
++  if (!patch.pendingUserMessages) return patch;
++  return { ...patch, pendingUserMessages: aeWithHeld(all, patch.pendingUserMessages) };
++}
++
++/** The message a receipt is about: its item id on most chats, the named id on a native one. */
++export const aeNamedBy =
++  (ids: (string | null | undefined)[]) =>
++  (p: PendingUserMessage): boolean =>
++    p.stableId !== undefined && ids.includes(p.stableId);
++
++/** The saved command line a slash receipt is about; a plugin's skill is recorded by its full name. */
++export const aeHeldCommand =
++  (name: string, args: string) =>
++  (p: PendingUserMessage): boolean => {
++    if (!p.aeHeld) return false;
++    const line = (n: string) => `/${n} ${args}`.replace(/\s+/g, " ").trim();
++    return [line(name), line(name.slice(name.lastIndexOf(":") + 1))].includes(textOf(p.content));
++  };
++
++/** The list after a reconnect found messages that were committed meanwhile. */
++export function aeAfterRecovered(
++  all: PendingUserMessage[],
++  itemIds: (string | null)[],
++): PendingUserMessage[] {
++  const left = all.filter((p) => !aeNamedBy(itemIds)(p));
++  const others = itemIds.length - (all.length - left.length);
++  return aeWithHeld(left, left.filter((p) => !p.aeHeld).slice(Math.max(0, others)));
++}
++
++/** The list once the server answered a send with "saved", or with "I already have that one". */
++export function aeAnswered(
++  s: Shown,
++  answer: PostEventResponse,
++  stableId: string,
++  bubble: PendingUserMessage | null,
++): PendingUserMessage[] {
++  const all = s.pendingUserMessages;
++  if (answer.held) {
++    const aeHeld: AeHeldBubble = { state: "held", lineId: answer.lineId ?? "" };
++    const at = all.findIndex((p) => p.stableId === stableId || p.tempId === bubble?.tempId);
++    if (at < 0) return bubble ? [...all, { ...bubble, posted: true, aeHeld }] : all;
++    return all.map((p, i) =>
++      i === at ? { ...p, stableId, posted: true, aeHeld: p.aeHeld ?? aeHeld } : p,
++    );
++  }
++  return all.flatMap((p) => {
++    if (p.tempId !== bubble?.tempId || p.aeHeld) return [p];
++    return inTranscript(s.blocks, p, 0) ? [] : [{ ...p, posted: true }];
++  });
++}
++
++const sideLine = (p: PendingUserMessage) => /^\/(btw|side)\b/.test(textOf(p.content));
++
++/** The list after one look at the server, or the same list when nothing changed. */
++export function aeMergeHeld(
++  s: Shown,
++  look: AeHeldLook,
++  newTempId: () => string,
++  author: string | null,
++): PendingUserMessage[] {
++  const plain = (hold: AeHold) => hold.lines.filter((line) => !line.unsure);
++  const lines = look.holds.flatMap((hold) => {
++    const { state } = hold;
++    return state === "returned" ? [] : plain(hold).map((line) => ({ ...line, state }));
++  });
++  const returned = new Set(
++    look.holds.flatMap((hold) => (hold.state === "returned" ? plain(hold).map((l) => l.id) : [])),
++  );
++  type Line = (typeof lines)[number];
++  const isLine = (p: PendingUserMessage, line: Line) =>
++    (p.stableId !== undefined && p.stableId === line.stable_id) || p.aeHeld?.lineId === line.id;
++
++  const next = s.pendingUserMessages.flatMap((p) => {
++    const line = lines.find((l) => isLine(p, l));
++    if (line) {
++      if (p.aeHeld?.state === line.state && p.aeHeld.lineId === line.id) return [p];
++      const aeHeld = { state: line.state, lineId: line.id, savedAt: line.saved_at };
++      return [{ ...p, posted: true, aeHeld }];
++    }
++    // Sent by this page, or answered after the server was asked: this look knows nothing of it.
++    if (!p.aeHeld || !look.asked.has(p.tempId)) return [p];
++    // Declined: it leaves in the moment its words reach the message box.
++    if (returned.has(p.aeHeld.lineId)) return [p];
++    if (!p.stableId || !look.delivered.includes(p.stableId)) return [];
++    // It went in, and waits for its receipt as any sent message does.
++    const { aeHeld, ...sent } = p;
++    const since = aeHeld.savedAt ?? p.createdAtS ?? 0;
++    return sideLine(p) || inTranscript(s.blocks, p, since) ? [] : [sent];
++  });
++
++  const gone = new Set(look.asked.values());
++  let after = -1;
++  for (const line of lines) {
++    const at = next.findIndex((p) => isLine(p, line));
++    if (at >= 0) {
++      after = at;
++      continue;
++    }
++    if (gone.has(line.id)) continue; // its receipt came while the server was asked
++    const { content } = line.event.data;
++    const bubble: PendingUserMessage = {
++      tempId: newTempId(),
++      content: Array.isArray(content)
++        ? (content as MessageContentBlock[])
++        : [{ type: "input_text", text: aeHeldText(line) }],
++      posted: true,
++      aeHeld: { state: line.state, lineId: line.id, savedAt: line.saved_at },
++      ...(line.saved_at !== undefined ? { createdAtS: Math.floor(line.saved_at) } : {}),
++      ...(line.stable_id ? { stableId: line.stable_id } : {}),
++      ...(author !== null ? { author } : {}),
++    };
++    if (inTranscript(s.blocks, bubble, line.saved_at ?? 0)) continue;
++    const later = next.findIndex((p) => (p.createdAtS ?? 0) > (line.saved_at ?? Infinity));
++    after = after >= 0 ? after + 1 : later >= 0 ? later : next.length;
++    next.splice(after, 0, bubble);
++  }
++  const same =
++    next.length === s.pendingUserMessages.length &&
++    next.every((p, i) => p === s.pendingUserMessages[i]);
++  return same ? s.pendingUserMessages : next;
++}
+diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
+index ece9d9c298f6f96f9e4cf47afa75b99599781cd5..2fb95ed400533a291c83f135253328384f0c9fc2 100644
+--- a/web/src/store/chatStore.test.ts
++++ b/web/src/store/chatStore.test.ts
+@@ -4057,7 +4057,12 @@ describe("chatStore — sendSlashCommand", () => {
+     // a plaintext message would set type="message" and fail here.
+     expect(lastEventBody()).toEqual({
+       type: "slash_command",
+-      data: { kind: "skill", name: "grill-me", arguments: "review this plan" },
++      data: {
++        kind: "skill",
++        name: "grill-me",
++        arguments: "review this plan",
++        stable_id: expect.stringMatching(/^[0-9a-f]{32}$/),
++      },
+     });
+   });
+ 
+@@ -4069,7 +4074,7 @@ describe("chatStore — sendSlashCommand", () => {
+ 
+     await useChatStore.getState().sendSlashCommand("deslop", "", "agent_xyz");
+ 
+-    expect(lastEventBody().data).toEqual({ kind: "skill", name: "deslop", arguments: "" });
++    expect(lastEventBody().data).toMatchObject({ kind: "skill", name: "deslop", arguments: "" });
+   });
+ 
+   it("sets streaming status and pushes an optimistic echo of the typed command", async () => {
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 779db4197ef4706b21372a0abee6b841f2613f66..771c4a599ad53098083dd80f749764111f6da452 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -89,6 +89,7 @@ import {
+   interrupt as interruptSession,
+   openSessionStream,
+   postEvent,
++  type PostEventResponse,
+   type SessionItemsPage,
+   updateSession,
+ } from "@/lib/sessionsApi";
+@@ -103,6 +104,17 @@ import { createPresenceIdleTracker } from "@/lib/presenceIdle";
+ import type { AeSessionProgress } from "@/lib/aeSessionProgress";
+ import { aeObserveStreamEvent } from "@/lib/aeStreamObserver";
+ import { randomUUID } from "@/lib/randomUUID";
++import {
++  aeAfterRecovered,
++  aeAnswered,
++  aeAroundHeld,
++  type AeHeldBubble,
++  aeHeldCommand,
++  type AeHeldLook,
++  aeMergeHeld,
++  aeNamedBy,
++  aeWithHeld,
++} from "./aeHeldBubbles";
+ import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+ import { createInitialConversationState, isConversationStateKey } from "./conversationState";
+ import { getStreamSlotManager, type StreamSlot } from "./streamSlots";
+@@ -217,6 +229,8 @@ export interface SendOptions {
+   onError?: (message: string) => void;
+   /** Called once the server has accepted the message (not when policy denies it). */
+   onPosted?: () => void;
++  /** [ae] The session limit asked: the server saved the message, so it is not sent yet. */
++  onHeld?: () => void;
+ }
+ 
+ /**
+@@ -565,6 +579,10 @@ export interface PendingUserMessage {
+    * receipt names. Snapshot-replayed entries carry that id as `tempId`.
+    */
+   pendingId?: string;
++  /** [ae] The id the sending page gave the message; see store/aeHeldBubbles.ts. */
++  stableId?: string;
++  /** [ae] Saved by the server until the owner answers the session limit's card. */
++  aeHeld?: AeHeldBubble;
+ }
+ 
+ /**
+@@ -1544,6 +1562,8 @@ const sendChains = new Map<string | symbol, SendChain>();
+  * lost and an earlier refused attempt's item already sits in the transcript.
+  */
+ const inFlightSends = new Map<string, boolean>();
++/** [ae] Those whose chat went idle meanwhile: the bubble stays only if the answer is "saved". */
++const aeIdleWhileSending = new Set<string>();
+ 
+ // Sends with no conversation id yet (brand-new chat) serialize together: the
+ // session is created inside the chained work, so they can't key by id. A
+@@ -2242,6 +2262,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       // re-hydrates from the snapshot on return. On failure re-queue at the
+       // head (preserving this conversation's FIFO order) and set a cooldown so
+       // the next trigger backs off instead of hammering a failing runner.
++      let aeFlushAgain = false;
+       void (async () => {
+         await waitForPrior();
+         // Reuse prior successful uploads so cooldown-paced retries do not
+@@ -2255,8 +2276,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           type: "message",
+           data: { role: "user", content, stable_id: head.stableId },
+         });
++        // The limit saved it: nothing started, so no status change would flush the next line.
++        if (posted.held) aeFlushAgain = true;
+         if (!head.aeAction) return;
+-        if (posted.denied) aeActionNotSent(head.aeAction);
++        if (posted.denied || posted.held) aeActionNotSent(head.aeAction);
+         else void aeQueuedSent(head.aeAction, queryClient);
+       })()
+         .catch(() => {
+@@ -2283,6 +2306,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           // Hand the chain to the next POST (foreground or background) so it
+           // can start its own network work in submission order.
+           releaseSend();
++          if (aeFlushAgain) get().flushBackgroundQueues();
+         });
+     }
+   },
+@@ -2457,6 +2481,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+                 tempId,
+                 content,
+                 ...(initialDraft ? { initialDraft } : {}),
++                stableId,
+                 createdAtS: Math.floor(Date.now() / 1000),
+                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
+               },
+@@ -2547,7 +2572,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       if (fileBlocks.length > 0) {
+         setterFor(sessionId)((s) => ({
+           pendingUserMessages: s.pendingUserMessages.map((p) =>
+-            p.tempId === tempId ? { ...p, content: serverContent } : p,
++            p.tempId === tempId ? { ...p, stableId, content: serverContent } : p,
+           ),
+         }));
+       }
+@@ -2593,8 +2618,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           }
+           return patch;
+         });
++      } else if (postResult.held || postResult.duplicate) {
++        aeSettleAnswered(sessionId, postResult, stableId, !alreadyStreaming && !opensSideChat, {
++          tempId,
++          content: serverContent,
++          createdAtS: Math.floor(Date.now() / 1000),
++          ...(selfAuthor !== null ? { author: selfAuthor } : {}),
++        });
++        if (postResult.held) {
++          // A saved `/side` opens no tab now; the latch must not wait for another child.
++          if (opensSideChat && get().awaitingSideChatFor === submitConversationId) {
++            useChatStore.setState({ awaitingSideChatFor: null });
++          }
++          opts?.onHeld?.();
++        } else opts?.onPosted?.();
+       } else {
+         opts?.onPosted?.();
++        aeDropIdleBubble(sessionId, stableId);
+         // POST accepted: the server can now account for this message
+         // (native: pending_inputs replay until the round-trip commits it;
+         // non-native: already persisted). Mark the bubble settled — that is
+@@ -2660,7 +2700,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
+       // A live `session_input_consumed` for this very attempt proves the runner
+       // took it, whatever became of the POST's answer.
+-      let deliveredDespiteFailure = inFlightSends.get(stableId) === true;
++      // [ae] So does a saved bubble: the server has the message, only its answer was lost.
++      const aeSaved = draftState.pendingUserMessages.some(
++        (p) => p.aeHeld && p.stableId === stableId,
++      );
++      let deliveredDespiteFailure = inFlightSends.get(stableId) === true || aeSaved;
+       let unsettled = false;
+       if (
+         !deliveredDespiteFailure &&
+@@ -2713,7 +2757,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         failTarget === null ? get() : (setterForState(failTarget) ?? get());
+       // Roll back the optimistic bubble — no server idle will fire.
+       failSet((s) => ({
+-        pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId || p.aeHeld),
+       }));
+       if (!alreadyStreaming) {
+         if (failGet().activeResponse !== null) {
+@@ -2750,6 +2794,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       // reach a later message.
+       aeDropStartOn(submitConversationId);
+       inFlightSends.delete(stableId);
++      aeIdleWhileSending.delete(stableId);
+       // Release the next queued send regardless of success/failure so one
+       // failed POST can't stall the chain forever.
+       releaseSend();
+@@ -2785,6 +2830,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     pendingSeq += 1;
+     const tempId = `pend_${pendingSeq}`;
+     const commandText = args ? `/${name} ${args}` : `/${name}`;
++    const stableId = randomUUID().replace(/-/g, "");
+     const selfAuthor = getCurrentAuthorId();
+     pinnedSetter((s) => ({
+       pendingUserMessages: [
+@@ -2792,6 +2838,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         {
+           tempId,
+           content: [{ type: "input_text" as const, text: commandText }],
++          stableId,
+           createdAtS: Math.floor(Date.now() / 1000),
+           ...(selfAuthor !== null ? { author: selfAuthor } : {}),
+         },
+@@ -2807,6 +2854,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     // The session this command actually posts to, once resolved.
+     let postedSessionId: string | null = null;
+ 
++    inFlightSends.set(stableId, false);
+     try {
+       await waitForPrior();
+       // See `send`: rekey inside the call, before the new id is visible.
+@@ -2817,7 +2865,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       // message, and forwards the meta to the runner.
+       const postResult = await postEvent(sessionId, {
+         type: "slash_command",
+-        data: { kind: "skill", name, arguments: args },
++        data: { kind: "skill", name, arguments: args, stable_id: stableId },
+       });
+       if (postResult.denied) {
+         // Denied commands publish no receipt, so nothing will pop the
+@@ -2837,7 +2885,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+           }
+           return patch;
+         });
++      } else if (postResult.held || postResult.duplicate) {
++        aeSettleAnswered(sessionId, postResult, stableId, !alreadyStreaming, {
++          tempId,
++          content: [{ type: "input_text", text: commandText }],
++          createdAtS: Math.floor(Date.now() / 1000),
++          ...(selfAuthor !== null ? { author: selfAuthor } : {}),
++        });
+       } else {
++        aeDropIdleBubble(sessionId, stableId);
+         // POST accepted: the server persisted the visible receipt, so
+         // navigation can rely on the snapshot — mark the echo settled
+         // and drop any stash copy. Without this, an echo stashed by a
+@@ -2863,7 +2919,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       const failSet = failTarget === null ? setActive : setterFor(failTarget);
+       // Roll back the optimistic echo — no receipt will reconcile it.
+       failSet((s) => ({
+-        pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId || p.aeHeld),
++        // [ae] The limit could not save it: the typed line goes back to the box.
++        ...(failTarget !== null && err instanceof ApiError && err.status === 409
++          ? {
++              failedSendDraft: {
++                conversationId: failTarget,
++                text: commandText,
++                files: [],
++                stableId,
++                serverRefused: true,
++              },
++            }
++          : {}),
+       }));
+       if (!alreadyStreaming) {
+         finalizeActive(failSet, "failed", message, null);
+@@ -2875,6 +2943,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+         failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, code)] }));
+       }
+     } finally {
++      inFlightSends.delete(stableId);
++      aeIdleWhileSending.delete(stableId);
+       releaseSend();
+     }
+   },
+@@ -2888,7 +2958,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+       const draft = getSessionDraft(sessionId) ?? initialDraft;
+       setSessionDraft(sessionId, draft);
+       setActive({
+-        pendingUserMessages: [],
++        pendingUserMessages: state.pendingUserMessages.filter((p) => p.aeHeld),
+         status: "idle",
+         sendLatchedAt: null,
+         failedSendDraft: { ...draft, conversationId: sessionId },
+@@ -2917,7 +2987,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+     setActive((s) => {
+       if (s.conversationId !== sessionId) return {};
+       const patch: Partial<ChatState> = {
+-        pendingUserMessages: [],
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.aeHeld),
+         status: "idle",
+         sessionStatus: "idle",
+         backgroundTaskCount: 0,
+@@ -3535,7 +3605,12 @@ function queuedSendOptions(
+     replyDraft: message.replyDraft,
+     stableId,
+     pinnedConversationId: message.conversationId,
+-    ...(action ? { onPosted: () => void aeQueuedSent(action, queryClient) } : {}),
++    ...(action
++      ? {
++          onPosted: () => void aeQueuedSent(action, queryClient),
++          onHeld: () => aeActionNotSent(action),
++        }
++      : {}),
+     onError: (error) => {
+       if (action) aeActionNotSent(action);
+       setActive((s) => {
+@@ -3782,6 +3857,61 @@ function setterFor(conversationId: string | null): Setter {
+   return entrySetter(entry);
+ }
+ 
++/** [ae] Settle a send the server saved, or had already: no turn started for it. */
++function aeSettleAnswered(
++  sessionId: string,
++  answer: PostEventResponse,
++  stableId: string,
++  latched: boolean,
++  bubble: PendingUserMessage,
++): void {
++  setterFor(sessionId)((s) => ({
++    pendingUserMessages: aeAnswered(s, answer, stableId, { ...bubble, stableId }),
++    ...(latched && s.sessionStatus !== "running" ? { status: "idle", sendLatchedAt: null } : {}),
++  }));
++}
++
++/** [ae] A chat that went idle while its send was out has no turn left to clear the bubble. */
++function aeDropIdleBubble(sessionId: string, stableId: string): void {
++  if (!aeIdleWhileSending.has(stableId)) return;
++  setterFor(sessionId)((s) => ({
++    pendingUserMessages: s.pendingUserMessages.filter((p) => p.stableId !== stableId || p.aeHeld),
++  }));
++}
++
++/** [ae] The saved messages a chat shows. */
++export const aeHeldShown = (sessionId: string): PendingUserMessage[] =>
++  setterForState(sessionId)?.pendingUserMessages.filter((p) => p.aeHeld) ?? [];
++
++/** [ae] Show what one look at the server found; see store/aeHeldBubbles.ts. */
++export function aeShowHeld(sessionId: string, look: AeHeldLook): void {
++  const saved = look.holds.flatMap((hold) =>
++    hold.state === "returned" ? [] : hold.lines.flatMap((l) => (l.stable_id ? [l.stable_id] : [])),
++  );
++  setterFor(sessionId)((s) => {
++    const pendingUserMessages = aeMergeHeld(
++      s,
++      look,
++      () => `pend_${(pendingSeq += 1)}`,
++      getCurrentAuthorId(),
++    );
++    return {
++      // A send whose answer was lost is in the chat now, so its words must not also be in the box.
++      ...retractDeliveredSendDraft(s, new Set(saved), "consumed"),
++      ...(pendingUserMessages === s.pendingUserMessages ? {} : { pendingUserMessages }),
++    };
++  });
++}
++
++/** [ae] Take the bubbles of these saved lines away: their words are back in the message box. */
++export function aeHideHeld(sessionId: string, lineIds: string[]): void {
++  setterFor(sessionId)((s) => ({
++    pendingUserMessages: s.pendingUserMessages.filter(
++      (p) => !p.aeHeld || !lineIds.includes(p.aeHeld.lineId),
++    ),
++  }));
++}
++
+ /**
+  * Move conversation state written before a session existed onto its new entry.
+  *
+@@ -4527,17 +4657,19 @@ async function bindStream(
+         tempId: p.pendingId,
+         content: p.content,
+         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
++        ...(p.stableId !== undefined ? { stableId: p.stableId } : {}),
+       });
++      const aeOwn = state.pendingUserMessages.filter((p) => !p.aeHeld);
+       let candidatePending: PendingUserMessage[];
+       if (!hydratePending) {
+-        candidatePending = state.pendingUserMessages;
++        candidatePending = aeOwn;
+       } else {
+         const serverPending = (session.pendingInputs ?? []).map(toPending);
+         // One-to-one consumption so two identical queued sends still match
+         // pairwise. Content (not text) equality so image-only messages
+         // correlate too.
+         const unmatchedServer = serverPending.map((p) => contentKeyOf(p.content));
+-        const unknownToServer = state.pendingUserMessages.filter((p) => {
++        const unknownToServer = aeOwn.filter((p) => {
+           const i = unmatchedServer.indexOf(contentKeyOf(p.content));
+           if (i === -1) return true;
+           unmatchedServer.splice(i, 1);
+@@ -4587,7 +4719,7 @@ async function bindStream(
+       return {
+         ...effectiveBindingPatch,
+         blocks: syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
+-        pendingUserMessages: snapshotPending,
++        pendingUserMessages: aeWithHeld(state.pendingUserMessages, snapshotPending),
+         loadingConversation: false,
+         hasMoreHistory: page.hasMore,
+         oldestItemId,
+@@ -5383,9 +5515,12 @@ async function reconcileOnReconnect(
+     // the durable equivalent of its FIFO acknowledgement.
+     const recoveredUserInputs = unseen.filter(
+       (b) => b.type === "user_message" && !isSystemUserContent(b.content),
+-    ).length;
+-    if (recoveredUserInputs > 0) {
+-      patch.pendingUserMessages = s.pendingUserMessages.slice(recoveredUserInputs);
++    );
++    if (recoveredUserInputs.length > 0) {
++      patch.pendingUserMessages = aeAfterRecovered(
++        s.pendingUserMessages,
++        recoveredUserInputs.map((b) => b.ctx.itemId),
++      );
+     }
+     let nextBlocks = reconciledBlocks;
+     if (unseen.length > 0) {
+@@ -7202,6 +7337,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+   ): void => {
+     setterFor(sourceConversationId)(patch);
+   };
++  /** [ae] The same, for a rule of the optimistic list: saved messages keep out of it. */
++  const applyAroundHeld = (
++    isIt: (p: PendingUserMessage) => boolean,
++    rule: (s: ChatState) => Partial<ChatState>,
++  ): void => applyToConversation((s) => aeAroundHeld(s, isIt, rule));
+ 
+   /**
+    * Same as {@link applyToConversation}, for events that name their own target.
+@@ -7481,9 +7621,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       // server won't emit session.input.consumed for denied inputs, so
+       // it would otherwise linger in the transcript). The "Working…"
+       // indicator is driven by session.status, not this.
+-      applyToConversation({
+-        pendingUserMessages: [],
+-      });
++      applyToConversation((s) => ({
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.aeHeld),
++      }));
+       return;
+     case "browser_action_request":
+       // Embedded-browser action: fan out to the relay hook (which claims,
+@@ -7638,7 +7778,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+           // via the POST `denied` response — so the idle-clear is never
+           // needed for them and only races the round-trip.
+           if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
+-            patch.pendingUserMessages = [];
++            // [ae] A saved message stays, and so does one whose answer may be "saved".
++            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => {
++              if (p.aeHeld) return true;
++              if (!p.stableId || !inFlightSends.has(p.stableId)) return false;
++              aeIdleWhileSending.add(p.stableId);
++              return true;
++            });
+           }
+         }
+         // Surface terminal-native failures carried only by session status.
+@@ -7795,7 +7941,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       //   3. No pending entry — render the event payload as a fresh
+       //      committed bubble (TUI-typed message, marker, or another
+       //      client).
+-      applyToConversation((s) => {
++      applyAroundHeld(aeNamedBy([event.itemId, event.clearedStableId]), (s) => {
+         const eventContent = userContentFromEvent(event);
+         const pendingHead = s.pendingUserMessages[0];
+         // Bare envelopes typed in the terminal must not consume unrelated web input.
+@@ -7939,7 +8085,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       // until refresh. Pop the FIFO head here to ack the local
+       // send; observing clients and drafts still held locally cannot
+       // acknowledge a send, so they just render the block.
+-      applyToConversation((s) => {
++      applyAroundHeld(aeHeldCommand(event.name, event.arguments), (s) => {
+         if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft) return {};
+         const [, ...rest] = s.pendingUserMessages;
+         return { pendingUserMessages: rest };
+@@ -8040,22 +8186,24 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       // sent) never gets a `session.input.consumed` on THIS conversation — the
+       // runner moved to the new one — so its optimistic bubble would otherwise
+       // spin forever. Drop it; resuming starts a fresh turn.
+-      applyToNamedConversation(event.conversationId, { pendingUserMessages: [] });
++      applyToNamedConversation(event.conversationId, (s) => ({
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.aeHeld),
++      }));
+       return;
+     case "session_btw_sidechat":
+       // Transient /btw sidechat overlay: show the question + answer in a
+       // dismissable panel. Guard on active conversation so late events from
+       // switched-away streams don't hijack the UI. Clear pendingUserMessages
+       // and activeResponse (mirroring superseded behavior) to reset state.
+-      applyToNamedConversation(event.conversationId, {
++      applyToNamedConversation(event.conversationId, (s) => ({
+         btwSidechat: {
+           question: event.question,
+           answer: event.answer,
+           truncated: event.truncated,
+         },
+-        pendingUserMessages: [],
++        pendingUserMessages: s.pendingUserMessages.filter((p) => p.aeHeld),
+         activeResponse: null,
+-      });
++      }));
+       return;
+     case "session_resource_created":
+       if (event.resource.type === "terminal") {
