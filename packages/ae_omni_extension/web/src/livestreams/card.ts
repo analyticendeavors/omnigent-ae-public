@@ -27,7 +27,7 @@ import { setSummaryStreams } from "../socialSummary";
 import { registerRefresh, serverOld, setTile, staleTile, type Tile } from "../tiles";
 import { type Adapter, isOff, type LivestreamsAnswer, scheduleHealth } from "./model";
 import { createGearMenu, type GearMenu } from "./gearMenu";
-import { createSchedule, type Schedule, type SkipResult, type StreamFilter } from "./view";
+import { createSchedule, type Schedule, type ScheduleOptions, type SkipResult, type StreamFilter } from "./view";
 
 export const POLL_MS = 60_000;
 export const CARD_TITLE = "Livestream schedule";
@@ -132,6 +132,15 @@ export function onStreamSelect(listener: ((key: string | null) => void) | null):
   selectListener = listener;
 }
 
+type Above = NonNullable<ScheduleOptions["above"]>;
+let above: Above | null = null;
+
+/** The Social tab's own box above the open stream's tasks; null takes it away. Called again, the stream is drawn again. */
+export function setStreamAbove(next: Above | null): void {
+  above = next;
+  schedule?.redraw();
+}
+
 /** Open one stream and focus its heading (the Social tab's left list and calendar). */
 export const selectStream = (key: string): void => schedule?.select(key, true);
 
@@ -174,6 +183,7 @@ export function activateLivestreams(context: ExtensionContext, root: HTMLElement
     onSelect: (key) => {
       if (live()) selectListener?.(key);
     },
+    above: (detail, busy) => above?.(detail, busy) ?? null,
     onRetry: () => void refresh(),
     onSettings: (from) => from.dispatchEvent(new CustomEvent(CARD_SETTINGS_EVENT, { bubbles: true, detail: "livestreams" })),
     // A save or detail read that changed a row, or that found the card off: the tile and the summary follow at once.

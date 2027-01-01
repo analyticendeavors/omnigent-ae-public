@@ -16,6 +16,7 @@ import { onCardState, tileGone } from "./cardState";
 import { el, replaceChildren } from "./dom";
 import { checkIcon, chevronIcon } from "./icons";
 import { areaCounts, areaLabel, connectedCards, sourceList, unreadIn } from "./needsModel";
+import { areaById } from "./areas";
 import { DOMAINS, type Domain, getTile, memberText, onTiles, tileLabel, type Tile } from "./tiles";
 
 export interface RailOptions {
@@ -159,7 +160,8 @@ export function healthLine(members: Tile[]): string {
  */
 export function areaChip(domain: Domain, options: RailOptions): HTMLElement | null {
   const members = railMembers(domain);
-  if (!connectedCards(domain.id).length || !members.length) return null;
+  const area = areaById(domain.id);
+  if (!connectedCards(domain.id).length || (!members.length && !area)) return null;
   const counts = areaCounts(domain.id);
   const total = counts ? counts.urgent + counts.review : 0;
   const unread = unreadMark(domain.id);
@@ -181,7 +183,7 @@ export function areaChip(domain: Domain, options: RailOptions): HTMLElement | nu
       unread,
       total || unread ? null : el("span", { class: "rail-ok", role: "img", "aria-label": "Nothing needs you here" }, checkIcon()),
     ),
-    el("span", { class: "as-chip-line" }, healthLine(members)),
+    el("span", { class: "as-chip-line" }, members.length ? healthLine(members) : area?.quietLine),
   );
   if (linked) chip.addEventListener("click", () => options.openTab(domain.id));
   return chip;

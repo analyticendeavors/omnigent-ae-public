@@ -6,6 +6,9 @@ GitHub is a ``httpx.MockTransport``; the RSA key is made fresh for each run. Nam
 from __future__ import annotations
 
 import asyncio
+import itertools
+import re
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -97,6 +100,57 @@ def test_the_jwt_has_the_rs256_header_and_the_expected_claims() -> None:
     )
     now = int(NOW.timestamp())
     assert claims == {"iat": now - 60, "exp": now + 540, "iss": "123456"}
+
+
+# The pattern the linear search replaced (2026-12-31); it is the reference for what is found.
+_OLD_PEM = re.compile(r"-----BEGIN ((?:RSA )?PRIVATE KEY)-----(.*?)-----END \1-----", re.DOTALL)
+
+
+def _mark(edge: str, label: str) -> str:
+    return "-----" + f"{edge} {label}-----"
+
+
+_B = _mark("BEGIN", "PRIVATE KEY")
+_E = _mark("END", "PRIVATE KEY")
+_RB = _mark("BEGIN", "RSA PRIVATE KEY")
+_RE = _mark("END", "RSA PRIVATE KEY")
+
+
+def test_the_linear_search_finds_what_the_old_pattern_found() -> None:
+    table = [
+        "",
+        "hello",
+        _B,
+        _E + _B,
+        f"{_B}\nAAAA\n{_E}\n",
+        f"{_RB}\nAAAA\n{_RE}\n",
+        f"before {_B} AAAA BBBB {_E} after",
+        " ".join(PEM.split("\n")),
+        f"{_B}AAAA{_RE}",
+        f"{_B}AAAA{_RE}BBBB{_E}",
+        f"{_B} no end {_RB}CCCC{_RE}",
+        f"{_RB} no end {_B}CCCC{_E}",
+        f"{_B}one{_E}{_RB}two{_RE}",
+        f"{_RB}one{_RE}{_B}two{_E}",
+        f"{_B}one{_B}two{_E}three{_E}",
+        f"{_B}{_RB}x{_RE}{_E}",
+        f"-----{_B}x{_E}-----",
+        f"{_B[:-5]}{_E}",
+    ]
+    pieces = [_B, _E, _RB, _RE, "x", "-----", "\n"]
+    table += ["".join(c) for n in range(1, 5) for c in itertools.product(pieces, repeat=n)]
+    for text in table:
+        old = _OLD_PEM.search(text)
+        assert github_app._find_pem(text) == (old.groups() if old else None), repr(text)
+
+
+@pytest.mark.parametrize("unit", [_B, _RB, _B + _RE, _RB + _E])
+def test_a_large_key_with_no_matching_end_is_refused_quickly(unit: str) -> None:
+    hostile = unit * (1_000_000 // len(unit))
+    started = time.process_time()  # a busy machine's waits do not count
+    with pytest.raises(ValueError, match="PEM"):
+        github_app.normalize_pem(hostile)
+    assert time.process_time() - started < 0.5
 
 
 def test_a_pem_with_its_newlines_turned_into_spaces_is_rebuilt() -> None:

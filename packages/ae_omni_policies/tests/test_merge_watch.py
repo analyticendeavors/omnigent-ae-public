@@ -7,6 +7,8 @@ list the tests move. Added 2026-10-21 with the watcher.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -72,6 +74,9 @@ class Harness:
         self.asked_for: list[set[str]] = []
         self.posted: list[tuple[str, str]] = []
         self.outcomes: list[merge_watch.PostOutcome] = []
+        self.close_tries: list[str] = []
+        self.busy: set[str] = set()
+        self.already_closed: set[str] = set()
         self.store = StateFile(path)
         self.watcher = self._build()
 
@@ -87,6 +92,14 @@ class Harness:
             self.posted.append((session_id, text))
             return self.outcomes.pop(0) if self.outcomes else "posted"
 
+        async def close_reviewer(session_id: str, still_open: bool) -> bool:
+            if session_id in self.already_closed:
+                return True
+            if still_open:
+                return False
+            self.close_tries.append(session_id)
+            return session_id not in self.busy
+
         return MergeWatcher(
             github.GitHubSettings(token="test-token"),
             discover=discover,
@@ -94,6 +107,7 @@ class Harness:
             store=self.store,
             clock=lambda: self.clock[0],
             transport=httpx.MockTransport(self.gh.handler),
+            close_reviewer=close_reviewer,
         )
 
     async def restart(self) -> None:
@@ -935,3 +949,314 @@ async def test_a_master_chat_set_to_off_is_never_posted_to(
         assert await _post() == "drop" and calls == []
     else:
         assert await _post() == "posted" and "POST" in calls
+
+
+# ── reviewer chats close once their pull request merged (2026-12-31) ───────
+
+
+SCAN = merge_watch.DISCOVERY_INTERVAL_S
+
+
+async def _merge(harness: Harness, gh: FakeGitHub) -> None:
+    """Open, then merged; the scan that ran is older than the merge."""
+    gh.answers = [gh.ok("open", '"e1"'), gh.ok("merged", '"e2"')]
+    await harness.tick()
+    await harness.tick()
+    assert harness.watcher.records[f"{REPO}#196"].state == "merged"
+
+
+def _other_open(harness: Harness, *sessions: str) -> Watched:
+    other = Watched(repo=REPO, number=7, url=URL, state="open", sessions=list(sessions))
+    other.seen_at = harness.clock[0]
+    other.next_poll = harness.clock[0] + 1e6  # this fake answers for 196 only
+    harness.watcher.records[other.key] = other
+    return other
+
+
+async def test_a_merge_closes_its_reviewers_once_after_a_fresh_scan(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    harness.tracked = {URL: ["conv_a", "conv_r"]}
+    await _merge(harness, gh)
+    await harness.tick(SCAN)
+    assert harness.close_tries == [], "the last scan is older than the merge"
+    await harness.tick()
+    assert harness.close_tries == ["conv_a", "conv_r"]
+    assert harness.watcher.closing == {}
+    await harness.restart()
+    for _ in range(3):
+        await harness.tick(SCAN)
+    assert harness.close_tries == ["conv_a", "conv_r"], "one reopened later stays open"
+
+
+async def test_a_pull_request_taken_on_just_before_the_merge_keeps_the_reviewer(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    await _merge(harness, gh)
+    _other_open(harness, "conv_a")  # what the scan after the merge finds
+    await harness.tick(SCAN)
+    await harness.tick()
+    assert harness.close_tries == [] and harness.watcher.closing
+
+
+async def test_a_reviewer_listed_only_after_the_merge_is_closed_too(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    await _merge(harness, gh)
+    harness.tracked = {URL: ["conv_a", "conv_late"]}
+    await harness.tick(SCAN)
+    await harness.tick()
+    assert harness.close_tries == ["conv_a", "conv_late"]
+
+
+async def test_a_close_without_merging_leaves_the_reviewers(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    gh.answers = [gh.ok("open", '"e1"'), gh.ok("closed", '"e2"')]
+    for _ in range(4):
+        await harness.tick(SCAN)
+    assert harness.close_tries == [] and harness.watcher.closing == {}
+
+
+async def test_a_busy_reviewer_is_tried_again_each_minute_and_over_a_restart(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    harness.tracked = {URL: ["conv_a", "conv_r"]}
+    harness.busy = {"conv_a"}
+    await _merge(harness, gh)
+    await harness.tick(SCAN)
+    await harness.tick()
+    await harness.tick()
+    assert harness.close_tries == ["conv_a", "conv_r"], "not on every ten-second pass"
+    assert [row["sessions"] for row in harness.store.load_closing().values()] == [["conv_a"]]
+    await harness.restart()
+    harness.busy = set()
+    await harness.tick()
+    assert harness.close_tries == ["conv_a", "conv_r", "conv_a"]
+    assert harness.store.load_closing() == {}
+
+
+async def test_a_hanging_close_is_cut_off_and_the_others_are_saved(
+    harness: Harness, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.tracked = {URL: ["conv_a", "conv_b", "conv_r"]}
+    await _merge(harness, gh)
+    saved: list[Any] = []
+
+    async def close(session_id: str, still_open: bool) -> bool:
+        if session_id == "conv_r":
+            return True
+        await asyncio.sleep(0.02)
+        saved.append(harness.store.load_closing()[f"{REPO}#196"]["sessions"])
+        await asyncio.sleep(30)
+        return True
+
+    monkeypatch.setattr(merge_watch, "CLOSE_TIMEOUT_S", 0.2)
+    harness.watcher._close_reviewer = close
+    harness.clock[0] += SCAN
+    began = time.monotonic()
+    await harness.tick()
+    assert time.monotonic() - began < 5, "side by side, not one timeout after the other"
+    assert saved == [["conv_a", "conv_b"]] * 2, "written before the batch ended"
+
+
+async def test_a_reviewer_that_never_settles_is_given_up_without_a_last_try(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    harness.busy = {"conv_a"}
+    await _merge(harness, gh)
+    await harness.tick(SCAN)
+    await harness.tick(merge_watch.PRUNE_SETTLED_S + 1)
+    assert harness.close_tries == ["conv_a"]
+    harness.busy = set()
+    await harness.tick()
+    assert harness.close_tries == ["conv_a"] and harness.watcher.closing == {}
+
+
+async def test_a_reviewer_of_another_open_pull_request_waits(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    await _merge(harness, gh)
+    other = _other_open(harness, "conv_a")
+    await harness.tick(SCAN)
+    await harness.tick(SCAN)
+    assert harness.close_tries == []
+    other.state = "closed"
+    await harness.tick()
+    assert harness.close_tries == ["conv_a"]
+
+
+async def test_one_that_closed_itself_leaves_the_list_while_the_other_is_open(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    await _merge(harness, gh)
+    other = _other_open(harness, "conv_a")
+    harness.already_closed = {"conv_a"}
+    await harness.tick(SCAN)
+    await harness.tick(SCAN)
+    harness.already_closed = set()  # its owner reopens it
+    other.state = "closed"
+    await harness.tick(SCAN)
+    assert harness.close_tries == []
+
+
+async def test_one_closed_and_reopened_before_the_fresh_scan_stays_open(
+    harness: Harness, gh: FakeGitHub
+) -> None:
+    harness.already_closed = {"conv_a"}
+    harness.watcher._next_close = harness.clock[0] + 1e6  # a pass for another one just ran
+    await _merge(harness, gh)  # looked at right away, never closed on the older scan
+    harness.already_closed = set()  # its owner reopens it
+    await harness.tick(SCAN)
+    await harness.tick(SCAN)
+    assert harness.close_tries == [] and harness.watcher.closing == {}
+
+
+def _row(sid: str, title: str | None, **held: str) -> SimpleNamespace:
+    base = {"ae.role": "reviewer", "ae.orch": "conv_lead", "ae.repo": "Octo/Repo"}
+    return SimpleNamespace(id=sid, title=title, labels=base | held)
+
+
+def test_a_reviewer_that_tracks_nothing_is_found_by_its_title() -> None:
+    found = {URL: ["conv_lead", "r_both"]}
+    rows = [
+        _row("r_both", "Review PR 196 round 1"),
+        _row("r_title", "Review PR #196, round 1: security"),
+        _row("r_wrong", "Review PR 7"),  # no chat tracks it: nothing new is watched
+        _row("r_none", "Review the docs"),
+        _row("r_untitled", None),
+        _row("r_badrepo", "Review PR 7", **{"ae.repo": f"{REPO}/pull/196?x"}),
+        _row("builder", "Builder: PR 196", **{"ae.role": "builder"}),
+        SimpleNamespace(
+            id="r_norepo", title="PR 196", labels={"ae.role": "reviewer", "ae.orch": "conv_lead"}
+        ),
+        SimpleNamespace(
+            id="r_top", title="PR 196", labels={"ae.role": "reviewer", "ae.repo": REPO}
+        ),
+    ]
+    merge_watch._add_titled_reviewers(found, rows)
+    assert found == {URL: ["conv_lead", "r_both", "r_title"]}
+
+
+@pytest.mark.parametrize(
+    ("title", "named"),
+    [
+        ("Review PR 7 round 8", {7}),
+        ("Review 8: PR 7 drops in two bar patterns", {7}),
+        ("re-review pr7", {7}),
+        ("Review PRs 7, 8 and 9", {7, 8, 9}),
+        ("Review PR 7 and #8", {7, 8}),
+        ("Review PR #7/#8", {7, 8}),
+        ("Review PR 7 & pr 8", {7, 8}),
+        ("Review PR 7 with PR 8", {7, 8}),
+        (f"Review https://github.com/{REPO}/pull/9", {9}),
+        ("Review follow-up to PR 7", set()),
+        ("Review PR 8 after PR #7", {8}),
+    ],
+)
+def test_the_pull_requests_a_title_names(title: str, named: set[int]) -> None:
+    found: dict[str, list[str]] = {f"https://github.com/{REPO}/pull/{n}": [] for n in (7, 8, 9)}
+    merge_watch._add_titled_reviewers(found, [_row("r", title)])
+    assert {int(url.rsplit("/", 1)[1]) for url, ids in found.items() if ids} == named
+
+
+async def _close_live(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    held: dict[str, str],
+    live: str = "idle",
+    answer: int = 200,
+    still_open: bool = False,
+    identity: merge_watch.OwnerIdentity | None = None,
+    **extra: Any,
+) -> tuple[bool, list[Any]]:
+    import omnigent.runtime
+
+    from ae_omni_policies import retention
+
+    fields = {"id": "conv_r", "archived": False, "labels": held, "pending_elicitation_count": 0}
+    conv = SimpleNamespace(**(fields | extra))
+    store = SimpleNamespace(get_conversation=lambda _id: conv)
+    monkeypatch.setattr(omnigent.runtime, "get_conversation_store", lambda: store)
+
+    async def state(_store: Any, _conv: Any) -> str:
+        return live
+
+    calls: list[Any] = []
+
+    async def fake(app: Any, method: str, path: str, headers: Any, body: Any = None):
+        calls.append((method, path, headers.get("x-test"), body))
+        return httpx.Response(answer)
+
+    monkeypatch.setattr(retention, "live_state", state)
+    monkeypatch.setattr(merge_watch, "_call", fake)
+    done = await merge_watch.close_reviewer_live(
+        None,  # type: ignore[arg-type]
+        identity or _FixedIdentity(),
+        "conv_r",
+        still_open,
+    )
+    return done, calls
+
+
+class _NoOwner(merge_watch.OwnerIdentity):
+    """The owner lookup failed, as it does while the permission store is locked."""
+
+    async def headers(self, session_id: str) -> dict[str, str] | None:
+        return None
+
+
+REVIEWER = {"ae.role": "reviewer", "ae.orch": "conv_lead", "ae.status": "review"}
+
+
+async def test_a_finished_reviewer_is_set_to_reference_as_its_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    done, calls = await _close_live(monkeypatch, held=REVIEWER)
+    assert done
+    body = {"labels": {"ae.status": "reference"}}
+    assert calls == [("PATCH", "/v1/sessions/conv_r", "owner", body)]
+
+
+@pytest.mark.parametrize(
+    ("held", "extra"),
+    [
+        (REVIEWER | {"ae.role": "builder"}, {}),
+        (REVIEWER | {"ae.role": "lead"}, {}),
+        ({"ae.orch": "conv_lead"}, {}),
+        ({"ae.role": "reviewer", "ae.status": "review"}, {}),  # top level: the owner's own chat
+        (REVIEWER | {"ae.status": "parked"}, {}),
+        (REVIEWER | {"ae.status": "reference"}, {}),
+        (REVIEWER, {"archived": True}),
+    ],
+)
+async def test_every_other_chat_is_left_alone_for_good(
+    monkeypatch: pytest.MonkeyPatch, held: dict[str, str], extra: dict[str, Any]
+) -> None:
+    assert await _close_live(monkeypatch, held=held, **extra) == (True, [])
+    assert await _close_live(monkeypatch, held=held, still_open=True, **extra) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("held", "live", "extra"),
+    [
+        (REVIEWER, "running", {}),
+        (REVIEWER | {"ae.gate": "open"}, "idle", {}),
+        (REVIEWER | {"ae.status": "blocked"}, "idle", {}),
+        (REVIEWER, "idle", {"still_open": True}),
+        (REVIEWER, "idle", {"identity": _NoOwner()}),
+        (REVIEWER, "idle", {"pending_elicitation_count": 1}),
+    ],
+)
+async def test_a_reviewer_with_something_outstanding_is_looked_at_again(
+    monkeypatch: pytest.MonkeyPatch, held: dict[str, str], live: str, extra: dict[str, Any]
+) -> None:
+    assert await _close_live(monkeypatch, held=held, live=live, **extra) == (False, [])
+
+
+@pytest.mark.parametrize(("answer", "settled"), [(503, False), (429, False), (403, True)])
+async def test_a_failing_close_is_tried_again_and_a_refused_one_is_not(
+    monkeypatch: pytest.MonkeyPatch, answer: int, settled: bool
+) -> None:
+    done, calls = await _close_live(monkeypatch, held=REVIEWER, answer=answer)
+    assert done is settled and len(calls) == 1

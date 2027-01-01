@@ -17,6 +17,7 @@ from starlette.requests import Request
 
 from ae_omni_policies import (
     admin_cards,
+    areas,
     attention,
     auth,
     azure_cost,
@@ -29,6 +30,8 @@ from ae_omni_policies import (
 from ae_omni_policies import router as router_module
 
 WEB = Path(__file__).resolve().parents[2] / "ae_omni_extension" / "web" / "src"
+# The optional package's web code; the folder is not in every tree.
+PRIVATE_WEB = Path(__file__).resolve().parents[2] / "ae_private" / "web" / "src"
 OWNER = {"X-Forwarded-Email": "owner@example.com", "Sec-Fetch-Site": "same-origin"}
 MEMBER = {"X-Forwarded-Email": "member@example.com", "Sec-Fetch-Site": "same-origin"}
 
@@ -36,27 +39,37 @@ MEMBER = {"X-Forwarded-Email": "member@example.com", "Sec-Fetch-Site": "same-ori
 # ── the catalog against its neighbours ────────────────────────────────────────────────────────
 
 
+def _registered_areas() -> list[str]:
+    """Areas that register themselves (areas.ts): one id is tab, card and source."""
+    found = [
+        re.search(r'registerArea\(\{.*?\bid: "([a-z_-]+)"', path.read_text(encoding="utf-8"), re.S)
+        for path in sorted((*WEB.glob("*/register.ts"), *PRIVATE_WEB.glob("*/register.ts")))
+    ]
+    assert all(found)
+    return [match.group(1) for match in found if match]
+
+
 def test_catalog_ids_equal_the_boards_card_ids() -> None:
     text = (WEB / "board.ts").read_text(encoding="utf-8")
     # 2026-12-11: the union may span lines, one "| id" per line, once it is too long for one.
-    match = re.search(r"export type CardId =\s*([^;]+);", text)
+    match = re.search(r"export type SharedCardId =\s*([^;]+);", text)
     assert match is not None
-    ids = set(re.findall(r'"([a-z_-]+)"', match.group(1)))
+    ids = set(re.findall(r'"([a-z_-]+)"', match.group(1))) | set(_registered_areas())
     assert {card.id for card in admin_cards.CATALOG} == ids
-    assert len(admin_cards.CATALOG) == len(ids) == 14
+    assert len(admin_cards.CATALOG) == len(ids) == 14 + len(_registered_areas())
 
 
 def test_catalog_groups_match_the_tiles_domains() -> None:
     text = (WEB / "tiles.ts").read_text(encoding="utf-8")
-    block = text[text.index("export const DOMAINS") :]
+    block = text[text.index("const domains: Domain[]") :]
+    block = block[: block.index("\n];")]
     found = re.findall(r'id: "(\w+)",.*?cards: \[([^\]]*)\]', block, re.S)
-    by_group = {
-        group: re.findall(r'"([a-z_-]+)"', cards)
-        for group, cards in found
-        if group in {"ship", "social", "box", "cloud", "money"}
-    }
+    by_group = {group: re.findall(r'"([a-z_-]+)"', cards) for group, cards in found}
+    by_group |= {area: [area] for area in _registered_areas()}
     # Every area the board has is a server group, and the other way round.
-    assert set(by_group) == set(get_args(admin_cards.Group))
+    assert set(by_group) == set(get_args(admin_cards.Group)) | {
+        a.card.group for a in areas.registered()
+    }
     for card in admin_cards.CATALOG:
         assert card.id in by_group[card.group]
     # Order inside each group is the catalog's order.
@@ -69,8 +82,9 @@ def test_each_source_counts_in_the_area_of_the_card_that_owns_it() -> None:
     # with them; a source left behind would badge one tab while its card sits on another.
     text = (WEB / "needsModel.ts").read_text(encoding="utf-8")
     block = text[text.index("export const AREA_OF") :]
-    block = block[: block.index("};")]
+    block = block[: block.index("} satisfies")]
     area_of = dict(re.findall(r'"?([a-z-]+)"?: "(\w+)",', block))
+    area_of |= {area: area for area in _registered_areas()}
     for card in admin_cards.CATALOG:
         for source in card.sources:
             assert area_of[source] == card.group, (card.id, source)

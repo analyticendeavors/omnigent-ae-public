@@ -37,7 +37,8 @@ async function copyPlain(text: string): Promise<boolean> {
  */
 export const siteShortsPath = (video: string): string => `/ae-streams/#shorts/${encodeURIComponent(video)}`;
 
-export function streamsReviewAdapter(deps: Omit<StreamsDeps, "onViewer">, origin: string = typeof location !== "undefined" ? location.origin : ""): ReviewAdapter {
+/** The page's own API: *call* reads, *post* writes; a 401 sends the browser to sign in again. */
+export function siteCall(deps: Pick<StreamsDeps, "fetch" | "go">): { call: <T>(path: string, init?: RequestInit) => Promise<T>; post: <T>(path: string, body: unknown) => Promise<T> } {
   const call = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
     const headers = new Headers(init.headers);
     headers.set("X-AE-Streams", "1");
@@ -61,6 +62,11 @@ export function streamsReviewAdapter(deps: Omit<StreamsDeps, "onViewer">, origin
   };
   const post = <T>(path: string, body: unknown): Promise<T> =>
     call<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return { call, post };
+}
+
+export function streamsReviewAdapter(deps: Omit<StreamsDeps, "onViewer">, origin: string = typeof location !== "undefined" ? location.origin : ""): ReviewAdapter {
+  const { call, post } = siteCall(deps);
   const v = encodeURIComponent;
   return {
     surface: "streams",

@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:16:50 -0800
+Subject: [PATCH] [ae-patch] Read only the new bytes of a subagent transcript
+ on each poll
+
+The subagent parent scan re-parsed every transcript in full on each poll while an orphan meta file existed. Transcripts of 75 to 100 MB kept two runners near 90% CPU for over an hour. The scan now remembers how far it read and parses only appended complete lines.
+---
+ omnigent/harnesses/claude_native/forwarder.py | 85 ++++++++++++-------
+ .../forwarder/test_subagent_discovery.py      | 37 ++++++++
+ 2 files changed, 92 insertions(+), 30 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index 0971c6e58dc890b232b6278f0dee06f4c50bf7aa..b92514a65ede2746eca5c5eb95493fdf730d4502 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2493,32 +2493,20 @@ async def _forward_one_subagent(
+     await checkpoint.put(replace(new_entry, last_status=desired_status))
+ 
+ 
+-def _tool_use_ids_in_transcript(
+-    transcript_path: Path,
+-    *,
+-    include_sidechains: bool,
+-) -> set[str]:
+-    """Return assistant tool-use ids from a Claude transcript.
+-
+-    A partial trailing record is ignored because Claude may still be writing it;
+-    the next watcher poll reads the completed record.
+-
+-    :param transcript_path: Claude JSONL transcript to inspect.
+-    :param include_sidechains: Whether records mirrored from child agents
+-        belong to this transcript owner.
+-    :returns: Tool-use ids owned by this transcript.
+-    """
+-    try:
+-        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
+-        # while Claude is writing; the mangled tail line fails JSON parse below
+-        # and is skipped, and the completed record is read on the next poll.
+-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+-    except OSError:
+-        return set()
+-    tool_use_ids: set[str] = set()
+-    for line in lines:
++# Scan state per transcript: the byte offset up to which complete lines were
++# read, the file's inode, and the spawn ids found in them. Transcripts only
++# grow, so a poll reads just the new bytes instead of the whole file (a long
++# subagent transcript runs to 100 MB and was re-parsed on every poll).
++_TRANSCRIPT_SCAN_CACHE_LIMIT = 512
++_transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, frozenset[str]]] = {}
++
++
++def _spawn_ids_in_lines(lines: list[bytes], *, include_sidechains: bool) -> set[str]:
++    """Return spawn tool-use ids from JSONL *lines*; unparsable lines are skipped."""
++    found: set[str] = set()
++    for raw in lines:
+         try:
+-            record = json.loads(line)
++            record = json.loads(raw.decode("utf-8", errors="replace"))
+         except (json.JSONDecodeError, TypeError):
+             continue
+         if not isinstance(record, dict):
+@@ -2534,15 +2522,52 @@ def _tool_use_ids_in_transcript(
+         for block in content:
+             if not isinstance(block, dict) or block.get("type") != "tool_use":
+                 continue
+-            # Only the sub-agent spawn tool mints the ids in ``.meta.json``.
+-            # Restricting to it keeps an unrelated tool-use id collision from
+-            # making a legitimate spawn look ambiguous.
+             if block.get("name") not in _SUBAGENT_SPAWN_TOOL_NAMES:
+                 continue
+             tool_use_id = block.get("id")
+             if isinstance(tool_use_id, str) and tool_use_id:
+-                tool_use_ids.add(tool_use_id)
+-    return tool_use_ids
++                found.add(tool_use_id)
++    return found
++
++
++def _tool_use_ids_in_transcript(
++    transcript_path: Path,
++    *,
++    include_sidechains: bool,
++) -> set[str]:
++    """Return assistant tool-use ids from a Claude transcript.
++
++    Reads only the bytes appended since the last call for the same file. A
++    trailing line with no newline yet is parsed for this call but not
++    remembered, so a record Claude is still writing is read again, complete,
++    on the next poll. A shrunk or replaced file is scanned from the start.
++
++    :param transcript_path: Claude JSONL transcript to inspect.
++    :param include_sidechains: Whether records mirrored from child agents
++        belong to this transcript owner.
++    :returns: Tool-use ids owned by this transcript.
++    """
++    key = (str(transcript_path), include_sidechains)
++    try:
++        with transcript_path.open("rb") as handle:
++            inode = os.fstat(handle.fileno()).st_ino
++            offset, cached_inode, known = _transcript_scan_cache.get(key, (0, inode, frozenset()))
++            if cached_inode != inode or offset > os.fstat(handle.fileno()).st_size:
++                offset, known = 0, frozenset()
++            handle.seek(offset)
++            data = handle.read()
++    except OSError:
++        return set()
++    cut = data.rfind(b"\n") + 1
++    complete, tail = data[:cut], data[cut:]
++    found = set(known)
++    found |= _spawn_ids_in_lines(complete.split(b"\n"), include_sidechains=include_sidechains)
++    if len(_transcript_scan_cache) >= _TRANSCRIPT_SCAN_CACHE_LIMIT and key not in _transcript_scan_cache:
++        _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)))
++    _transcript_scan_cache[key] = (offset + cut, inode, frozenset(found))
++    if tail.strip():
++        found |= _spawn_ids_in_lines([tail], include_sidechains=include_sidechains)
++    return found
+ 
+ 
+ def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index d02e4789adf6864b8b8003c25fcdf03c140b9673..795957c90a8e17b891c0b4110cb9185a2069b929 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -805,3 +805,40 @@ async def test_fork_subagent_inheriting_its_own_spawn_record_registers(
+     assert start_paths == {"a-fork": "/v1/sessions/conv_root/events"}
+     assert state.subagents["a-fork"].child_conversation_id == "conv_a-fork"
+     assert state.subagents["a-fork"].parent_subagent_id is None
++
++
++def _spawn_line(tool_use_id: str, *, sidechain: bool = False) -> str:
++    return json.dumps(
++        {
++            "isSidechain": sidechain,
++            "message": {
++                "content": [{"type": "tool_use", "name": "Task", "id": tool_use_id}],
++            },
++        }
++    )
++
++
++def test_transcript_scan_reads_only_appended_bytes(tmp_path: Path) -> None:
++    """A repeat scan keeps earlier ids, adds new ones, and resets on a shrunk file."""
++    path = tmp_path / "t.jsonl"
++    path.write_text(_spawn_line("a") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a"}
++
++    # A partial trailing record counts for this call only, and completes later.
++    full = _spawn_line("b")
++    with path.open("a", encoding="utf-8") as handle:
++        handle.write(full[:10])
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a"}
++    with path.open("a", encoding="utf-8") as handle:
++        handle.write(full[10:] + "\n")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a", "b"}
++
++    # Corrupting the cached prefix must not matter: only new bytes are read.
++    with path.open("a", encoding="utf-8") as handle:
++        handle.write(_spawn_line("c", sidechain=True) + "\n")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a", "b"}
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=True) == {"a", "b", "c"}
++
++    # A shrunk file is scanned from the start.
++    path.write_text(_spawn_line("z") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"z"}

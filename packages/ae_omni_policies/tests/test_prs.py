@@ -1230,6 +1230,150 @@ def test_a_dismissed_review_clears_a_change_request() -> None:
     assert prs.review_summary(reviews, {})["state"] == "none"
 
 
+def _merge_back_mocks(
+    mock: respx.MockRouter,
+    number: int,
+    *,
+    carried: str = "b" * 40,
+    **extra: Any,
+) -> dict[str, respx.Route]:
+    """A card of merge-back/x into dev. main has the commit "b" that dev lacks; the pull
+    request's one commit is *carried*, with no merge commit."""
+    routes = mock_card(
+        mock,
+        number,
+        pull_extra={
+            "head": {"ref": "merge-back/x", "sha": SHA},
+            "base": {"ref": "dev", "sha": "d" * 40},
+            "commits": 1,
+            **extra.pop("pull_extra", {}),
+        },
+        repo_settings={
+            "default_branch": "main",
+            "allow_squash_merge": True,
+            "allow_merge_commit": True,
+            **extra.pop("repo_settings", {}),
+        },
+        **extra,
+    )
+    routes["outside"] = mock.get(f"{GH}/repos/{REPO}/compare/dev...main").respond(
+        200, json={"total_commits": 1, "commits": [{"sha": "b" * 40}]}
+    )
+    routes["commits"] = mock.get(f"{GH}/repos/{REPO}/pulls/{number}/commits").respond(
+        200, json=[{"sha": carried}]
+    )
+    return routes
+
+
+async def _merge_of_card(client: httpx.AsyncClient, number: int, fresh: bool = False) -> Any:
+    response = await client.get(
+        f"/v1/ae/prs/{REPO}/{number}", params={"fresh": "true"} if fresh else {}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["merge"]
+
+
+async def test_a_branch_cut_from_main_is_a_merge_back_and_is_read_once(
+    client: httpx.AsyncClient,
+) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7)
+        merge = await _merge_of_card(client, 7)
+        again = await _merge_of_card(client, 7, fresh=True)
+    assert merge["recommended_method"] == again["recommended_method"] == "merge"
+    assert merge["recommended_reason"] == (
+        "Merge commit keeps main and dev in step; a squash would make the next promotion conflict."
+    )
+    assert routes["outside"].call_count == routes["commits"].call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reads"),
+    [
+        # A topic branch that merged its own base: nothing it carries is main's.
+        ({"carried": "e" * 40}, 1),
+        ({"pull_extra": {"base": {"ref": "main", "sha": "d" * 40}}}, 0),
+        ({"pull_extra": {"base": {"ref": "dev"}}}, 0),
+        ({"repo_settings": {"allow_merge_commit": False}}, 0),
+        ({"repo_settings": {"default_branch": None}}, 0),
+        ({"pull_extra": {"state": "closed"}}, 0),
+        ({"pull_extra": {"commits": 251}}, 0),
+    ],
+)
+async def test_what_is_not_a_merge_back_stays_squash(
+    client: httpx.AsyncClient, kwargs: dict[str, Any], reads: int
+) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7, **kwargs)
+        merge = await _merge_of_card(client, 7)
+    assert merge["recommended_method"] == "squash"
+    assert routes["outside"].call_count == routes["commits"].call_count == reads
+
+
+async def test_nothing_outside_the_base_skips_the_commit_pages(client: httpx.AsyncClient) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7)
+        routes["outside"].respond(200, json={"total_commits": 0, "commits": []})
+        merge = await _merge_of_card(client, 7)
+    assert merge["recommended_method"] == "squash"
+    assert routes["commits"].call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("route", "failure"),
+    [
+        ("outside", httpx.Response(500, json={})),
+        ("outside", httpx.Response(200, json={"total_commits": 1, "commits": ["x"]})),
+        ("commits", httpx.Response(200, json=["x"])),
+        ("outside", prs.github.HeldBack("held")),
+    ],
+)
+async def test_a_failed_merge_back_read_keeps_the_card_and_is_asked_again(
+    client: httpx.AsyncClient, route: str, failure: Any
+) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7)
+        good = routes[route].return_value
+        routes[route].side_effect = [failure, good]
+        first = await _merge_of_card(client, 7)
+        prs.github.reset_read_memory()  # the client's own wait after a failed pull read
+        second = await _merge_of_card(client, 7, fresh=True)
+    assert (first["recommended_method"], second["recommended_method"]) == ("squash", "merge")
+
+
+@pytest.mark.parametrize(
+    ("total", "count"),
+    [(101, 1), (1, 2)],  # main's list is cut; the pull's list is short of its own count
+)
+async def test_a_no_from_an_incomplete_list_is_asked_again(
+    client: httpx.AsyncClient, total: int, count: int
+) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7, carried="e" * 40, pull_extra={"commits": count})
+        routes["outside"].respond(
+            200, json={"total_commits": total, "commits": [{"sha": "b" * 40}]}
+        )
+        await _merge_of_card(client, 7)
+        merge = await _merge_of_card(client, 7, fresh=True)
+    assert merge["recommended_method"] == "squash"
+    assert routes["outside"].call_count == 2
+
+
+async def test_a_moved_base_is_asked_again(client: httpx.AsyncClient) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        routes = _merge_back_mocks(mock, 7)
+        await _merge_of_card(client, 7)
+        moved = pull(
+            7,
+            head={"ref": "merge-back/x", "sha": SHA},
+            base={"ref": "dev", "sha": "f" * 40},
+            commits=1,
+        )
+        routes["pull"].respond(200, json=moved)
+        await _merge_of_card(client, 7, fresh=True)
+    assert routes["outside"].call_count == 2
+
+
 def test_merge_methods_without_the_fields_offers_both() -> None:
     assert prs.merge_methods(None) == (["squash", "merge"], "squash")
     assert prs.merge_methods({"name": "r"}) == (["squash", "merge"], "squash")

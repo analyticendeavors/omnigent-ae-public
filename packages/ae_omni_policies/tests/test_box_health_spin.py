@@ -549,3 +549,211 @@ def test_the_relay_posts_spinners_and_keeps_its_counters(tmp_path: Path) -> None
         state = relay.new_state_of(fast, None, {}, state)
     assert [s.pid for s in relay.assemble(fast, None).spinners] == [100]
     assert state["spin"]["100:500"]["dump"] == fast.spinners[0].dump
+
+
+def check_box(box: Box, stamp: float, **kw: Any) -> Any:
+    """One pass over *box* as it stands, at *stamp*, from its saved state."""
+    args: dict[str, Any] = {"pct": 80, "minutes": 30, "dump_dir": str(box.dumps)}
+    args |= {"runner": box.tools, "ticks_per_s": HZ} | kw
+    return box_health_spin.check(box.proc, box.state, stamp=stamp, **args)
+
+
+def test_state_from_the_first_version_still_flags_and_keeps_its_tries(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    box.run(6)
+    box.state["100:500"]["samples"] = [s[:3] for s in box.state["100:500"]["samples"]]
+    [spin] = box.step()
+    # No sample in the window has thread counters, so no thread is named.
+    assert spin.minutes == 30 and spin.hot_tid is None and spin.dump
+    assert "lifetime ticks (no window baseline yet)" in (box.dumps / spin.dump).read_text()
+
+    old = Box(tmp_path / "tries", pyspy=relay.RunResult(124))
+    [first] = old.run(7)
+    entry = old.state["100:500"]
+    del entry["retry"]
+    entry["samples"] = [s[:3] for s in entry["samples"]]
+    [again] = old.run(2)
+    assert again.dump == first.dump and not again.retrying
+    assert [p.name for p in old.dumps.iterdir()] == [first.dump]
+    assert len(old.tools.calls) == 6
+
+
+def test_a_slow_scan_still_gets_a_dump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Box(tmp_path)
+    box.run(6)
+    now = [0.0]
+    real = box_health_spin._table
+
+    def slow(*args: Any) -> Any:
+        now[0] += 4
+        return real(*args)
+
+    monkeypatch.setattr(box_health_spin, "_table", slow)
+    found, box.state = check_box(box, box.stamp + 300, clock=lambda: now[0])
+    assert found[0].minutes >= 0 and found[0].dump is None and box.tools.calls == []
+    box.ticks += 300 * HZ
+    process(box.proc, 100, ticks=box.ticks + 300 * HZ)
+    found, box.state = check_box(box, box.stamp + 600, clock=lambda: now[0])
+    assert found[0].dump and len(box.tools.calls) == 2
+
+
+def test_a_runner_that_cooled_off_gets_a_new_file_and_all_its_tries(tmp_path: Path) -> None:
+    box = Box(tmp_path, pyspy=relay.RunResult(124))
+    [first] = box.run(7)
+    box.run(3, core=0.0)
+    assert "tries" not in box.state["100:500"]
+    box.stamp += 3 * 86400
+    [spin] = box.run(12)
+    # One try before it cooled, one on the first cool pass (still over the average), then three.
+    assert spin.dump != first.dump and len(box.tools.calls) == 2 * (2 + 3)
+
+    # Within the day it goes back into the same file.
+    flap = Box(tmp_path / "flap", pyspy=relay.RunResult(124))
+    [begun] = flap.run(7)
+    flap.run(3, core=0.0)
+    assert flap.run(30)[0].dump == begun.dump
+    assert [p.name for p in flap.dumps.iterdir()] == [begun.dump]
+
+    done = Box(tmp_path / "done")
+    done.run(7)
+    dumped_at = done.state["100:500"]["dumped_at"]
+    done.run(3, core=0.0)
+    assert done.state["100:500"]["dumped_at"] == dumped_at
+
+
+def test_a_failed_write_never_reopens_an_older_days_dump(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    [first] = box.run(7)
+    text = (box.dumps / first.dump).read_text()
+    entry = box.state["100:500"]
+    entry["dumped_at"] = box.stamp - box_health_spin.REDUMP_S
+    entry["tries"] = 1
+    box.step()
+    assert (box.dumps / first.dump).read_text() == text
+
+
+def threads_passes(proc: Path, passes: int, minutes: int) -> tuple[Any, dict[str, Any]]:
+    """A runner with 64 idle threads of long history; thread 150 starts after the first pass."""
+    state: dict[str, Any] = {}
+    for n in range(passes):
+        process(proc, 100, ticks=n * 300 * HZ)
+        rows = [(tid, 200_000) for tid in range(1000, 1064)] + [(101, 0)]
+        rows += [(150, min(n * 300 * HZ, 180_000))] if n else []
+        for tid, ticks in rows:
+            (proc / "100" / "task" / str(tid)).mkdir(exist_ok=True)
+            (proc / "100" / "task" / str(tid) / "stat").write_text(stat_line(tid, 1, ticks))
+        found, state = box_health_spin.check(
+            proc,
+            state,
+            stamp=T0 + n * 300,
+            pct=80,
+            minutes=minutes,
+            dump_dir="",
+            runner=Tools(),
+            ticks_per_s=HZ,
+        )
+    return found, state
+
+
+def test_a_thread_born_in_the_window_is_counted_from_zero(tmp_path: Path) -> None:
+    found, _ = threads_passes(tmp_path / "proc", 7, 30)
+    assert [s.hot_tid for s in found] == [150]
+
+
+def test_the_saved_state_stays_small(tmp_path: Path) -> None:
+    _, state = threads_passes(tmp_path / "proc", 40, 180)
+    # 37 samples span the window; only every third keeps the threads.
+    samples = state["100:500"]["samples"]
+    assert len(samples) == 37 and sum(bool(s[3]) for s in samples) <= 13
+
+
+def test_another_session_between_two_passes_does_not_hide_a_spinner(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    state: dict[str, Any] = {}
+    for n in range(8):
+        # The zygote reaps a whole other session that came and went after pass 3.
+        process(proc, 50, reaped=1000 * HZ if n > 3 else 0, session=None, start=100)
+        process(proc, 100, ppid=50, ticks=n * 300 * HZ)
+        state.get("100:500", {})["zygote"] = ["50:100", 0]
+        found, state = box_health_spin.check(
+            proc,
+            state,
+            stamp=T0 + n * 300,
+            pct=80,
+            minutes=30,
+            dump_dir="",
+            runner=Tools(),
+            ticks_per_s=HZ,
+        )
+    assert [s.pid for s in found] == [100]
+    assert "zygote" not in state["100:500"]
+
+
+@pytest.mark.parametrize("kind", ["child", "kept harness", "new harness"])
+def test_a_flagged_runner_whose_children_turn_busy_gets_no_early_dump(
+    tmp_path: Path, kind: str
+) -> None:
+    box = Box(tmp_path)
+    box.run(6)
+    process(box.proc, 50, session=None, start=100)
+
+    def lay_out(ticks: int) -> None:
+        box.ticks += 300 * HZ
+        process(box.proc, 100, ppid=50, ticks=box.ticks)
+        busy = 200 if kind == "child" else 90
+        process(box.proc, busy, ppid=100 if kind == "child" else 50, ticks=ticks, start=600)
+        kids = "100" if kind == "child" else "100 90"
+        (box.proc / "50" / "task" / "51" / "children").write_text(kids)
+        if kind == "child":
+            (box.proc / "100" / "task" / "101" / "children").write_text("200")
+
+    if kind == "kept harness":
+        lay_out(box.kid_ticks)
+        box.stamp += 300
+        _, box.state = check_box(box, box.stamp, dump_dir="")
+        (box.proc / "50" / "task" / "51" / "children").write_text("100")
+    else:
+        box.stamp += 300
+        _, box.state = check_box(box, box.stamp, dump_dir="")
+    assert "hot_since" in box.state["100:500"]
+    lay_out(200 * HZ)
+    if kind == "kept harness":
+        (box.proc / "50" / "task" / "51" / "children").write_text("100")
+    found, box.state = check_box(box, box.stamp + 300)
+    assert found == [] and box.tools.calls == [] and "dumped_at" not in box.state["100:500"]
+
+
+@pytest.mark.parametrize("samples", [1, "samples", None])
+def test_saved_samples_of_the_wrong_type_heal(tmp_path: Path, samples: object) -> None:
+    box = Box(tmp_path)
+    box.state["100:500"] = {"samples": samples, "hot_since": T0, "tries": 1, "dump": None}
+    assert box.run(7)[0].dump
+
+
+def test_a_clock_step_back_does_not_dump_twice(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    box.run(12, write=False)
+    box.state["100:500"]["hot_since"] = box.stamp + 3600
+    [spin] = box.step()
+    assert spin.minutes == 0 and spin.dump
+    box.step()
+    assert len(box.tools.calls) == 2
+
+
+def test_a_dump_is_remembered_when_the_pass_then_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = Box(tmp_path)
+    box.run(6)
+
+    def boom(**kw: Any) -> Any:
+        raise ValueError("no spinner")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(box_health, "Spinner", boom)
+        with pytest.raises(ValueError):
+            box.step()
+    assert box.state["100:500"]["dumped_at"] == box.stamp
+    [spin] = box.step()
+    assert spin.dump and len(box.tools.calls) == 2
+    assert len(list(box.dumps.iterdir())) == 1

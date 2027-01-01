@@ -10,8 +10,8 @@
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { AeRequestError, describeError } from "../api";
 import { copyText } from "../lot";
-import type { ReviewAdapter } from "./adapter";
-import { type ListAnswer, type MediaKind, type ReadAnswer, staleState } from "./model";
+import { FileMoved, type ReviewAdapter } from "./adapter";
+import { type ListAnswer, type ReadAnswer, staleState } from "./model";
 
 const BASE = "/v1/ae/shorts-review";
 
@@ -44,6 +44,21 @@ interface ReadPart {
 /** Thrown when the stream changed between two parts of one read. */
 class Moved extends Error {}
 
+/** One file in base64 parts under *path*, as an address the page may show or play; with *sha*, only that very file. */
+export async function fetchFileParts(read: (path: string) => Promise<unknown>, path: string, progress?: (done: number, total: number) => void, sha?: string): Promise<string> {
+  const first = (await read(`${path}/0`)) as Part;
+  if (sha && first.sha256 !== sha) throw new FileMoved();
+  const chunks: Uint8Array[] = [decode(first.data)];
+  progress?.(1, first.parts);
+  for (let part = 1; part < first.parts; part++) {
+    const next = (await read(`${path}/${part}`)) as Part;
+    if (next.sha256 !== first.sha256) throw new FileMoved();
+    chunks.push(decode(next.data));
+    progress?.(part + 1, first.parts);
+  }
+  return URL.createObjectURL(new Blob(chunks as BlobPart[], { type: first.type }));
+}
+
 export function adminReviewAdapter(context: ExtensionContext, streamsSite: () => string | null = () => null): ReviewAdapter {
   const call = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
     let response: Awaited<ReturnType<typeof context.server.request>>;
@@ -65,19 +80,6 @@ export function adminReviewAdapter(context: ExtensionContext, streamsSite: () =>
       if (error instanceof AeRequestError && error.status === 404 && /not turned on/i.test(error.message)) return { off: true };
       throw error;
     }
-  };
-  const fetchParts = async (video: string, cid: string, kind: MediaKind, progress?: (done: number, total: number) => void): Promise<string> => {
-    const path = `${BASE}/${encodeURIComponent(video)}/media/${encodeURIComponent(cid)}/${kind}`;
-    const first = await call<Part>("GET", `${path}/0`);
-    const chunks: Uint8Array[] = [decode(first.data)];
-    progress?.(1, first.parts);
-    for (let part = 1; part < first.parts; part++) {
-      const next = await call<Part>("GET", `${path}/${part}`);
-      if (next.sha256 !== first.sha256) throw new Error("The file changed while it loaded; press play again.");
-      chunks.push(decode(next.data));
-      progress?.(part + 1, first.parts);
-    }
-    return URL.createObjectURL(new Blob(chunks as BlobPart[], { type: first.type }));
   };
   const readOnce = async (video: string): Promise<ReadAnswer> => {
     const path = `${BASE}/${encodeURIComponent(video)}/part`;
@@ -113,7 +115,7 @@ export function adminReviewAdapter(context: ExtensionContext, streamsSite: () =>
       const key = `${video}/${cid}/${kind}/${sha}`;
       let held = cache.get(key);
       if (!held) {
-        held = fetchParts(video, cid, kind, progress);
+        held = fetchFileParts((path) => call("GET", path), `${BASE}/${encodeURIComponent(video)}/media/${encodeURIComponent(cid)}/${kind}`, progress);
         cache.set(key, held);
         held.catch(() => cache.delete(key));
       }

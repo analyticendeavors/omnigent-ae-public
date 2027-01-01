@@ -2,7 +2,7 @@
 
 ``POST /v1/ae/attention/issue-act`` (router.py) hands :func:`act` an item it found in the
 viewer's own cached list, so the repo and the issue number always come from the server's read,
-never from the request. Three actions, each with the server's ``AE_GITHUB_TOKEN``:
+never from the request. Its own actions, each with the server's ``AE_GITHUB_TOKEN``:
 
 - **Mark reviewed** ticks the viewer's own ``- [ ] @<login> reviewed`` line of a review
   checklist. The token acts as its own ``GET /user`` login (``AE_GITHUB_LOGIN`` is ignored here),
@@ -17,6 +17,8 @@ never from the request. Three actions, each with the server's ``AE_GITHUB_TOKEN`
   while a run of that workflow is queued or in progress, and for six hours after the last
   dispatch for the same issue (a log under ``/data``). The workflow prunes only ids both in the
   issue's reviewed list and in its own fresh list.
+
+An area (:mod:`ae_omni_policies.areas`) may add actions of its own, which run here too.
 
 Every action: the fingerprint the row was drawn with must match the cached item's (409 when the
 list was read again since), one action at a time per issue (409), and the author must be a bot
@@ -37,14 +39,14 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from ae_omni_policies import git_issues, github
+from ae_omni_policies import areas, git_issues, github
 
 _logger = logging.getLogger(__name__)
 
@@ -108,6 +110,8 @@ def reset() -> None:
     _actor_failed.clear()
     _busy.clear()
     _done.clear()
+    for area in areas.registered():
+        area.reset()
 
 
 # ── done marks ───────────────────────────────────────────────────────────────────────────────
@@ -193,7 +197,7 @@ def _read_log(path: Path) -> dict[str, dict[str, Any]]:
         raise ActError(
             503,
             CODE_REFUSED,
-            f"The Run prune log ({path.name}) could not be read, so a recent run cannot be "
+            f"The log of started runs ({path.name}) could not be read, so a recent run cannot be "
             "ruled out. Fix or remove the file on the server, then try again.",
         ) from exc
     entries = raw.get("dispatches") if isinstance(raw, dict) else None
@@ -214,7 +218,7 @@ def _write_log(path: Path, entries: dict[str, dict[str, Any]]) -> None:
         raise ActError(
             503,
             CODE_REFUSED,
-            f"The Run prune log ({path.name}) could not be written, so nothing was started. "
+            f"The log of started runs ({path.name}) could not be written, so nothing was started. "
             "Check the server's /data volume, then try again.",
         ) from exc
 
@@ -237,23 +241,39 @@ def _clock(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).astimezone(git_issues.PACIFIC).strftime("%H:%M")
 
 
+def _offered(item: Mapping[str, Any], action: str, step: int | None) -> str | None:
+    """The fingerprint *action* was drawn with on the cached *item*; ``None``: not offered."""
+    if area := areas.for_action(action):
+        return area.offered(item, action, step)
+    offered = item.get("act") or {}
+    return offered.get("fp") if offered.get("do") == action else None
+
+
 async def act(
-    item: Mapping[str, Any], action: str, fingerprint: str, viewer: str | None
+    item: Mapping[str, Any],
+    action: str,
+    fingerprint: str,
+    viewer: str | None,
+    *,
+    reference: str | None = None,
+    step: int | None = None,
 ) -> dict[str, Any]:
     """Take *action* on the cached *item* for *viewer*; raises :class:`ActError` when refused.
 
     Returns ``{id, action, already, message}``; ``already`` is true when GitHub already shows it
-    done (a ticked box, a ``/publish`` still waiting for the publish watcher).
+    done (a ticked box, a ``/publish`` still waiting for the publish watcher, an area's comment).
+    *reference* and *step* go with an area's own actions.
     """
-    offered = item.get("act") or {}
-    if offered.get("do") != action:
+    area = areas.for_action(action)
+    offered = _offered(item, action, step)
+    if offered is None:
+        labels = {**git_issues.ACT_LABELS, **(area.action_labels if area else {})}
+        name = labels.get(action, action)
         raise ActError(
-            409,
-            CODE_CHANGED,
-            f"This issue does not offer {git_issues.ACT_LABELS.get(action, action)} for you now; "
-            "reload the list.",
+            409, CODE_CHANGED, f"This issue does not offer {name} for you now; reload the list."
         )
-    if offered.get("fp") != fingerprint or is_done(fingerprint):
+    # An area's actions read GitHub again and answer "already" themselves.
+    if offered != fingerprint or (area is None and is_done(fingerprint)):
         raise ActError(
             409,
             CODE_CHANGED,
@@ -276,6 +296,10 @@ async def act(
                 return await _mark_reviewed(gh, item, repo, number, viewer)
             if action == "approve":
                 return await _approve(gh, item, repo, number, viewer)
+            if area:
+                return await area.act(
+                    gh, item, action, repo, number, viewer, reference=reference, step=step
+                )
             return await _prune(gh, item, repo, number, viewer)
     finally:
         _busy.discard(key)
@@ -334,10 +358,15 @@ def _body(issue: Mapping[str, Any]) -> str:
     return str(issue.get("body") or "")[: git_issues.BODY_MAX]
 
 
-def _same_body(item: Mapping[str, Any], issue: Mapping[str, Any], action: str) -> None:
-    """Refuse when the fresh body is not the one the row was drawn from."""
-    expected = git_issues.act_print(item["state"], git_issues.body_print(_body(issue)), action)
-    if expected != (item.get("act") or {}).get("fp"):
+def _same_body(
+    item: Mapping[str, Any],
+    issue: Mapping[str, Any],
+    action: str,
+    body_print: Callable[[str], str] = git_issues.body_print,
+) -> None:
+    """Refuse when the fresh body is not the one the row was drawn from, by *body_print*."""
+    expected = git_issues.act_print(item["state"], body_print(_body(issue)), action)
+    if expected != _offered(item, action, None):
         raise ActError(
             409,
             CODE_CHANGED,
@@ -368,14 +397,20 @@ def tick_own_line(body: str, login: str) -> tuple[str, bool]:
             f"The checklist has {'no' if not hits else len(hits)} review line for @{login}; "
             "open the issue on GitHub.",
         )
-    n = hits[0]
-    m = own.match(lines[n].rstrip("\r"))
+    return _tick_line(body, hits[0], own)
+
+
+def _tick_line(body: str, n: int, box: re.Pattern[str]) -> tuple[str, bool]:
+    """``(new body, already ticked)`` with line *n*, which *box* matches as (before, mark, after),
+    ticked. The result is checked to differ in that one line."""
+    lines = body.split("\n")
+    m = box.match(lines[n].rstrip("\r"))
     assert m is not None
     if m.group(2) != " ":
         return body, True
     cr = "\r" if lines[n].endswith("\r") else ""
     lines[n] = f"{m.group(1)}x{m.group(3)}{cr}"
-    new = "\n".join(lines) + body[marker:]
+    new = "\n".join(lines)
     before, after = body.split("\n"), new.split("\n")
     changed = [i for i, (a, b) in enumerate(zip(before, after, strict=False)) if a != b]
     if len(before) != len(after) or changed != [n]:
@@ -402,7 +437,7 @@ async def _mark_reviewed(
         raise ActError(
             502, CODE_GITHUB, f"GitHub did not answer the tick ({exc}).", unsure=True
         ) from exc
-    if not await _ticked_after(gh, repo, number, login):
+    if not await _ticked_after(gh, repo, number, lambda after: tick_own_line(after, login)[1]):
         raise ActError(
             502,
             CODE_GITHUB,
@@ -413,15 +448,17 @@ async def _mark_reviewed(
     return _answer(item, "reviewed", "Marked reviewed on GitHub.", False)
 
 
-async def _ticked_after(gh: github.GitHubClient, repo: str, number: int, login: str) -> bool:
-    """Whether the issue shows *login*'s box ticked, read again once after
+async def _ticked_after(
+    gh: github.GitHubClient, repo: str, number: int, ticked_in: Callable[[str], bool]
+) -> bool:
+    """Whether the issue's body shows the box ticked, by *ticked_in*, read again once after
     :data:`READ_BACK_WAIT_S` when the first read does not (GitHub can lag its own PATCH)."""
     for attempt in range(2):
         if attempt:
             await asyncio.sleep(READ_BACK_WAIT_S)
         try:
             after = await gh.issue(repo, number)
-            _, ticked = tick_own_line(str(after.get("body") or ""), login)
+            ticked = ticked_in(str(after.get("body") or ""))
         except (github.GitHubError, ActError):
             ticked = False
         if ticked:
@@ -508,35 +545,75 @@ async def _prune(
             409, CODE_CHANGED, "The report carries no reviewed list to prune from; open it."
         )
     workflow = WORKFLOWS[found[0]]
+
+    def blocked(entries: Mapping[str, Any], now: float) -> str | None:
+        at = _logged_at(entries.get(f"{repo}#{number}"), now)
+        if now - at >= BLOCK_S:
+            return None
+        return (
+            f"Run prune was started for this report at {_clock(at)} PT; it can be started "
+            f"again after {_clock(at + BLOCK_S)} PT. Check the run on GitHub first."
+        )
+
+    await _start_run(
+        gh,
+        repo,
+        workflow,
+        {"execute": "true", "from_issue": str(number)},
+        key=f"{repo}#{number}",
+        entry={"by": viewer or ""},
+        blocked=blocked,
+        name="Run prune",
+        again="this report can be run again in six hours",
+    )
+    _logger.info("issue action: %s dispatched %s for %s#%s", viewer, workflow, repo, number)
+    return _answer(
+        item,
+        "prune",
+        f"Run prune started: {workflow} runs on the reviewed list and reports on a new issue.",
+        False,
+    )
+
+
+def _run_id(run: Mapping[str, Any]) -> int:
+    ident = run.get("id")
+    return ident if type(ident) is int else 0
+
+
+async def _start_run(
+    gh: github.GitHubClient,
+    repo: str,
+    workflow: str,
+    inputs: Mapping[str, str],
+    *,
+    key: str,
+    entry: Mapping[str, Any],
+    blocked: Callable[[Mapping[str, Any], float], str | None],
+    name: str,
+    again: str,
+) -> None:
+    """Dispatch *workflow* once: never beside an unfinished run of it, never while *blocked* says
+    why not from the log, and always written to the log (under *key*) before GitHub is asked."""
     path = _log_path()
     if path is None:
         # An in-memory log forgets a dispatch on restart, so a run could be started twice.
         raise ActError(
             503,
             CODE_REFUSED,
-            "Run prune needs the server's dispatch log on disk (the /data volume, or "
+            f"{name} needs the server's dispatch log on disk (the /data volume, or "
             f"{FILE_ENV}), so a run is never started twice; it has none. Run it from GitHub.",
         )
-    lock = _log_lock()
-    async with lock:
+    async with _log_lock():
         entries = _read_log(path)
-        key = f"{repo}#{number}"
         now = time.time()
-        last = entries.get(key) or {}
-        at = _logged_at(last, now)
-        if now - at < BLOCK_S:
-            raise ActError(
-                409,
-                CODE_BLOCKED,
-                f"Run prune was started for this report at {_clock(at)} PT; it can be started "
-                f"again after {_clock(at + BLOCK_S)} PT. Check the run on GitHub first.",
-            )
+        if why := blocked(entries, now):
+            raise ActError(409, CODE_BLOCKED, why)
         try:
             runs = await gh.workflow_runs(repo, workflow)
             branch = str((await gh.repository(repo)).get("default_branch") or "")
         except github.GitHubError as exc:
             raise ActError(
-                502, CODE_GITHUB, f"Could not check the pruning workflow's runs ({exc})."
+                502, CODE_GITHUB, f"Could not check the runs of {workflow} ({exc})."
             ) from exc
         if any(str(r.get("status") or "") in RUNNING for r in runs):
             raise ActError(
@@ -548,9 +625,11 @@ async def _prune(
             raise ActError(502, CODE_GITHUB, f"GitHub did not name {repo}'s default branch.")
         # Recorded before the dispatch: a dispatch that may have landed is never repeated blind.
         entries = {k: v for k, v in entries.items() if now - _logged_at(v, now) < BLOCK_S}
-        entries[key] = {"at": now, "by": viewer or "", "workflow": workflow}
+        before = entries.get(key)
+        # The run this starts gets a higher id than any there is now.
+        after = max(map(_run_id, runs), default=0)
+        entries[key] = {**entry, "at": now, "workflow": workflow, "after": after}
         _write_log(path, entries)
-        inputs = {"execute": "true", "from_issue": str(number)}
         try:
             status, why = await gh.dispatch_workflow(repo, workflow, branch, inputs)
         except github.GitHubError as exc:
@@ -558,12 +637,14 @@ async def _prune(
                 502,
                 CODE_GITHUB,
                 f"No answer from GitHub while starting {workflow} ({exc}), so it may have "
-                "started; this report can be run again in six hours.",
+                f"started; {again}.",
                 unsure=True,
             ) from exc
         if 400 <= status < 500:
             # A definite refusal, so nothing started: the block is lifted again.
             entries.pop(key, None)
+            if before is not None:
+                entries[key] = before
             _write_log(path, entries)
             raise ActError(502, CODE_GITHUB, f"GitHub did not start {workflow} ({why}).")
         if status != 204:
@@ -572,16 +653,14 @@ async def _prune(
                 502,
                 CODE_GITHUB,
                 f"GitHub answered {status} while starting {workflow} ({why}), so it may have "
-                "started; this report can be run again in six hours.",
+                f"started; {again}.",
                 unsure=True,
             )
-    _logger.info("issue action: %s dispatched %s for %s#%s", viewer, workflow, repo, number)
-    return _answer(
-        item,
-        "prune",
-        f"Run prune started: {workflow} runs on the reviewed list and reports on a new issue.",
-        False,
-    )
+        if "sure" in entry:
+            entries[key]["sure"] = True
+            # Started is started: a log that cannot be written now only keeps the longer block.
+            with contextlib.suppress(ActError):
+                _write_log(path, entries)
 
 
 _lock: asyncio.Lock | None = None
@@ -589,7 +668,7 @@ _lock_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _log_lock() -> asyncio.Lock:
-    """One Run prune at a time across issues, so two dispatches never race the log file."""
+    """One dispatch at a time across issues, so two never race the log file."""
     global _lock, _lock_loop
     loop = asyncio.get_running_loop()
     if _lock is None or _lock_loop is not loop:

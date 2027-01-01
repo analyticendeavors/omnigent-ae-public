@@ -897,6 +897,8 @@ def _compose_args(
     }
     run_env |= {k: v for k, v in env.items() if not k.startswith("config/")}
     run_env["PATH"] = f"{stub}:{run_env['PATH']}"
+    if "HOME" not in unset and "HOME" not in env:
+        run_env["HOME"] = str(tmp_path / "home")  # `up` makes the deploy state folder there
     result = subprocess.run(
         [str(root / "deploy" / "compose.sh"), *command],
         capture_output=True,
@@ -1000,6 +1002,51 @@ def test_compose_wrapper_mounts_the_owners_deploy_state_without_home(tmp_path: P
     named = base | {"AE_AUTO_UPDATE_HOST_DIR": "/srv/named"}
     _compose_args(tmp_path / "named", named, unset=("HOME",))
     assert out.read_text() == "/srv/named"
+
+
+def test_compose_wrapper_makes_the_mount_points_a_first_up_needs(tmp_path: Path) -> None:
+    """The overlay masks log and dumps/ inside the read-only deploy state folder.
+    Only auto-update.sh made them, so a Quick start's first `up` failed (2027-01-01)."""
+    base = {"config/secrets.env": "X=1\n"}
+    up = ("up", "-d")
+
+    def made(folder: Path) -> bool:
+        return (folder / "dumps").is_dir() and (folder / "log").is_file()
+
+    _compose_args(tmp_path / "first", base, up)
+    assert made(tmp_path / "first" / "home" / ".omnigent-ae-auto-update")
+    _compose_args(tmp_path / "read", base)
+    assert not (tmp_path / "read" / "home").exists(), "a read-only command makes nothing"
+
+    _compose_args(tmp_path / "named", base | {"AE_AUTO_UPDATE_HOST_DIR": str(tmp_path / "a")}, up)
+    assert made(tmp_path / "a")
+    line = f'export AE_AUTO_UPDATE_HOST_DIR="{tmp_path / "b"}"  # here\n'
+    _compose_args(tmp_path / "file", base | {"config/server.env": line}, up)
+    assert made(tmp_path / "b") and not (tmp_path / "file" / "home").exists()
+    both = {
+        "config/server.env": f"AE_AUTO_UPDATE_HOST_DIR={tmp_path / 'c'}\n",
+        "config/secrets.env": f"AE_AUTO_UPDATE_HOST_DIR={tmp_path / 'd'}\n",
+    }
+    _compose_args(tmp_path / "later", both, up)
+    assert made(tmp_path / "d") and not (tmp_path / "c").exists(), "the later file wins"
+
+    # A form only compose can resolve: nothing is made, in the default folder or a cut-off path.
+    for i, value in enumerate(['"${HOME}/state"', f'"{tmp_path}/with space"', f"{tmp_path}/e#f"]):
+        odd = base | {"config/server.env": f"AE_AUTO_UPDATE_HOST_DIR={value}\n"}
+        _compose_args(tmp_path / f"odd{i}", odd, up)
+        assert not (tmp_path / f"odd{i}" / "home").exists(), value
+    assert not (tmp_path / "e").exists() and not (tmp_path / "with").exists()
+
+    # What is there stays as it is.
+    (tmp_path / "a" / "log").write_text("kept\n")
+    _compose_args(tmp_path / "again", base | {"AE_AUTO_UPDATE_HOST_DIR": str(tmp_path / "a")}, up)
+    assert (tmp_path / "a" / "log").read_text() == "kept\n"
+
+    # A parent nobody can write, as a folder Docker made for root is to the user.
+    (tmp_path / "blocked").write_text("")
+    blocked = base | {"AE_AUTO_UPDATE_HOST_DIR": str(tmp_path / "blocked" / "state")}
+    (err,) = _compose_args(tmp_path / "refused", blocked, up, expect_refusal=True)
+    assert "cannot create" in err and "sudo rmdir" in err
 
 
 def test_compose_wrapper_lets_its_own_checkout_through(tmp_path: Path) -> None:

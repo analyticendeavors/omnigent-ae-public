@@ -413,17 +413,23 @@ def test_a_missing_real_gh_says_so_and_never_calls_the_wrapper(box: Box, tmp_pat
 
 
 def test_it_costs_little(box: Box) -> None:
-    """It took 18 ms when gh was a child process. The best of ten runs, since a shared machine only adds to it."""
+    """Processor time of the best of ten runs: 5 ms on 2026-12-31, and 15 with 15 more programs started.
+    Time on the clock also counts the wait for a processor, and failed at 19.4 ms on a full machine, so
+    its limit is loose: it is there for a wrapper that sleeps or waits for a lock."""
 
-    def best(command: Path) -> float:
-        times = []
+    def best(command: Path) -> tuple[float, float]:
+        spent, clock = [], []
         for _ in range(10):
-            start = time.perf_counter()
+            before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.perf_counter()
             subprocess.run([str(command), "pr", "view"], env=box.env, capture_output=True)
-            times.append(time.perf_counter() - start)
-        return min(times)
+            clock.append(time.perf_counter() - start)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            spent.append(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime)
+        return min(spent), min(clock)
 
-    assert best(box.gh) - best(box.real) < 0.018
+    wrapped, plain = best(box.gh), best(box.real)
+    assert wrapped[0] - plain[0] < 0.012
+    assert wrapped[1] - plain[1] < 0.5
 
 
 def test_installing_again_changes_nothing_and_remove_puts_the_link_back(box: Box) -> None:

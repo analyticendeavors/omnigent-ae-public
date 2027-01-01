@@ -155,7 +155,15 @@ class Reading:
 
 
 class DeployHoldSaveError(OSError):
-    """The hold could not be written or removed; what was there is unchanged."""
+    """The hold could not be written or removed; what was there is unchanged.
+
+    Its text holds the file path and the system error: it goes to the server log, and a
+    user is told :data:`NOT_SAVED_MESSAGE` instead.
+    """
+
+
+#: What a user is told for a :class:`DeployHoldSaveError`.
+NOT_SAVED_MESSAGE = "The deploy hold could not be saved; the server log has the details."
 
 
 # Epoch seconds past this (year 5138) cannot be formatted, so a file holding one is corrupt.
@@ -743,6 +751,7 @@ __all__ = [
     "KIND_CHAT",
     "KIND_OWNER",
     "MAX_HOURS",
+    "NOT_SAVED_MESSAGE",
     "RELEASED_KEEP_S",
     "RELEASE_REASONS",
     "STATE_FILE_ENV",

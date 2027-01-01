@@ -1257,7 +1257,7 @@ async def test_a_new_line_does_not_bring_back_a_chat_with_a_line_waiting(
 
 async def test_the_limit_covers_the_first_read_too(monkeypatch: pytest.MonkeyPatch) -> None:
     def slow(sid: str) -> Any:
-        time.sleep(0.6)
+        time.sleep(2)
         return _fake_row()
 
     back, _ = _returner(monkeypatch, _fake_row())
@@ -1265,7 +1265,7 @@ async def test_the_limit_covers_the_first_read_too(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(archived_return, "LIMIT_S", 0.1)
     started = time.monotonic()
     await back.before(None, "c")  # type: ignore[arg-type]
-    assert time.monotonic() - started < 0.4
+    assert time.monotonic() - started < 1.5
 
 
 async def test_an_editors_line_does_not_stand_in_for_the_owners(

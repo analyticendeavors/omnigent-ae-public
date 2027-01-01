@@ -97,6 +97,10 @@ def _ae_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
     # test_attention.py runs either.
     monkeypatch.setenv("AE_ATTENTION_DISMISSALS_FILE", "")
     monkeypatch.setenv("AE_ATTENTION_TIDY", "0")
+    # Reminders are off and in memory; only test_reminders.py runs them.
+    monkeypatch.delenv("AE_REMINDERS", raising=False)
+    monkeypatch.setenv("AE_REMINDERS_LOOP", "0")
+    monkeypatch.setenv("AE_REMINDERS_FILE", "")
     monkeypatch.setenv("AE_COST_ALERT_STATE_FILE", "")
     # The Social card keeps its state in memory unless a test points the file somewhere.
     monkeypatch.setenv("AE_SOCIAL_FILE", "")
@@ -137,9 +141,17 @@ def _ae_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
     monkeypatch.delenv("AE_GITHUB_TOKEN_OWNER", raising=False)
     for name in ("AE_SHORTS_HOSTS", "AE_SHORTS_CHANNELS", "AE_SHORTS_MAX_APPROVED"):
         monkeypatch.delenv(name, raising=False)
+    from ae_omni_policies import areas as _areas
     from ae_omni_policies import git_issue_actions as _issue_actions
 
+    _areas.load()
     _issue_actions.reset()
+    # An area's own GitHub reads never reach GitHub.
+    for area in _areas.registered():
+        for module in area.transports:
+            monkeypatch.setattr(
+                module, "TRANSPORT", httpx.MockTransport(lambda _: httpx.Response(404))
+            )
     # The issues Review records live in memory only, a fresh store per test.
     monkeypatch.setenv("AE_ISSUES_REVIEW_FILE", "")
     from ae_omni_policies import issues_review as _issues_review

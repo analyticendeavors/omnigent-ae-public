@@ -477,7 +477,8 @@ async def test_walk_matches_the_relays_live_target() -> None:
     for start in [*convs, "missing"]:
         target, conv = await _live_target(deps, start)
         kind, last, _visited = checkin_sweep.walk(store, start)
-        assert last == target, start
+        # Past the hop limit the relay names no target: the end was never read.
+        assert target == (None if kind == "hops" else last), start
         assert (kind == "live") == (conv is not None), start
         if conv is not None:
             assert conv is convs[last]

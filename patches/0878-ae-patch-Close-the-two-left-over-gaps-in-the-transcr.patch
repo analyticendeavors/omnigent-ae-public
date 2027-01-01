@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:33:18 -0800
+Subject: [PATCH] [ae-patch] Close the two left-over gaps in the transcript
+ scan cache
+
+A file is scanned in full every 10 minutes, so an in-place edit the window check cannot see lives at most that long. A full cache keeps its entries and leaves new files uncached, so a poll over more files than fit no longer evicts each one before its next use.
+---
+ omnigent/harnesses/claude_native/forwarder.py | 32 +++++++++++---
+ .../forwarder/test_subagent_discovery.py      | 44 +++++++++++++++++++
+ 2 files changed, 69 insertions(+), 7 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index 22d7fc577e25df6bfd9fcc033a5af9a318d2bd03..e7006d0eb151a38239273ea71a5c8a0b9bcd359e 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2499,7 +2499,11 @@ async def _forward_one_subagent(
+ # subagent transcript runs to 100 MB and was re-parsed on every poll).
+ _TRANSCRIPT_SCAN_CACHE_LIMIT = 4096
+ _TRANSCRIPT_WINDOW_BYTES = 256
+-_transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, bytes, frozenset[str]]] = {}
++# Even a file that looks untouched is scanned from the start this often, so an edit the
++# window check cannot see (same inode, same bytes before the saved offset) lives at most
++# this long in the cache.
++_TRANSCRIPT_FULL_RESCAN_S = 600.0
++_transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, bytes, frozenset[str], float]] = {}
+ _transcript_scan_lock = threading.Lock()
+ 
+ 
+@@ -2556,7 +2560,13 @@ def _tool_use_ids_in_transcript(
+             with _transcript_scan_lock:
+                 cached = _transcript_scan_cache.get(key)
+             offset, known, window = 0, frozenset(), b""
+-            if cached is not None and cached[1] == stat.st_ino and cached[0] <= stat.st_size:
++            now = time.monotonic()
++            if (
++                cached is not None
++                and cached[1] == stat.st_ino
++                and cached[0] <= stat.st_size
++                and now - cached[4] < _TRANSCRIPT_FULL_RESCAN_S
++            ):
+                 # Read the bytes just before the saved offset too: if they differ, the file
+                 # was rewritten in place and everything saved from it is stale.
+                 back = len(cached[2])
+@@ -2574,6 +2584,7 @@ def _tool_use_ids_in_transcript(
+         with _transcript_scan_lock:
+             _transcript_scan_cache.pop(key, None)
+         return set()
++    full_at = cached[4] if offset else now
+     cut = data.rfind(b"\n") + 1
+     complete, tail = data[:cut], data[cut:]
+     found = set(known)
+@@ -2581,20 +2592,27 @@ def _tool_use_ids_in_transcript(
+         complete.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains
+     )
+     with _transcript_scan_lock:
++        # A full cache keeps the files it has and leaves new ones uncached: a poll that walks
++        # more files than fit would otherwise evict each entry just before it is needed again,
++        # and every file would be read in full on every poll.
++        room = (
++            key in _transcript_scan_cache
++            or len(_transcript_scan_cache) < _TRANSCRIPT_SCAN_CACHE_LIMIT
++        )
+         # Another worker may have published a newer state for this file while this one read.
+         # Keep theirs; this call still returns its own, complete result.
+-        if _transcript_scan_cache.get(key) is cached:
+-            _transcript_scan_cache.pop(key, None)
++        if _transcript_scan_cache.get(key) is cached and room:
+             _transcript_scan_cache[key] = (
+                 offset + cut,
+                 stat.st_ino,
+                 (window + complete)[-_TRANSCRIPT_WINDOW_BYTES:],
+                 frozenset(found),
++                full_at,
+             )
+-            while len(_transcript_scan_cache) > _TRANSCRIPT_SCAN_CACHE_LIMIT:
+-                _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)), None)
+     if tail.strip():
+-        found |= _spawn_ids_in_lines(tail.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains)
++        found |= _spawn_ids_in_lines(
++            tail.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains
++        )
+     return found
+ 
+ 
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index 6d0c62fc125c798877e801bc7efc6d87d7547d40..e761e76fc9076db2be2e9ee26da303ccb8edd8af 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -898,3 +898,47 @@ def test_transcript_scan_rereads_a_rewrite_that_keeps_the_first_bytes(tmp_path:
+         "new",
+         "more",
+     }
++
++
++def test_transcript_scan_rescans_in_full_after_the_rescan_interval(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """An edit the window check cannot see is picked up once the rescan interval passes."""
++    path = tmp_path / "t.jsonl"
++    old_line = _spawn_line("old") + "\n"
++    path.write_text(old_line + "x" * 300 + "\n" + _spawn_line("tail") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"old", "tail"}
++    # Same length, same last 256 bytes before the saved offset, different earlier content.
++    raw = path.read_bytes().replace(b'"old"', b'"new"')
++    path.write_bytes(raw + (_spawn_line("more") + "\n").encode())
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++        "old",
++        "tail",
++        "more",
++    }
++    monkeypatch.setattr(forwarder, "_TRANSCRIPT_FULL_RESCAN_S", 0.0)
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++        "new",
++        "tail",
++        "more",
++    }
++
++
++def test_transcript_scan_full_cache_keeps_its_entries(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A full cache does not evict: files it holds stay incremental, extras are scanned."""
++    monkeypatch.setattr(forwarder, "_transcript_scan_cache", {})
++    monkeypatch.setattr(forwarder, "_TRANSCRIPT_SCAN_CACHE_LIMIT", 2)
++    paths = []
++    for index in range(3):
++        path = tmp_path / f"t{index}.jsonl"
++        path.write_text(_spawn_line(f"id{index}") + "\n", encoding="utf-8")
++        paths.append(path)
++    for _ in range(2):
++        for path in paths:
++            assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++                f"id{paths.index(path)}"
++            }
++    cached = {key[0] for key in forwarder._transcript_scan_cache}
++    assert cached == {str(paths[0]), str(paths[1])}

@@ -21,6 +21,9 @@ export default {
       ),
     },
   },
+  // streamDetails.test.ts reads the built streams page, which is outside this folder. Without this it loads only when
+  // another test file came first (2026-12-31).
+  server: { fs: { allow: [resolve(import.meta.dirname, "../../..")] } },
   test: {
     environment: "jsdom",
     include: ["test/**/*.test.ts"],

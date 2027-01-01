@@ -11,6 +11,7 @@ import pytest
 
 from ae_omni_policies import (
     admin_cards,
+    areas,
     azure_cost,
     card_config,
     databricks,
@@ -42,9 +43,14 @@ EDITABLE = {
 }
 
 
+def _area_fields() -> set[str]:
+    """What plugged-in areas make editable; each tests its own."""
+    return {name for area in areas.registered() for name in area.rules}
+
+
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in EDITABLE:
+    for name in EDITABLE | _area_fields():
         monkeypatch.delenv(name, raising=False)
 
 
@@ -71,7 +77,7 @@ async def _post(
 
 
 def test_the_editable_fields_are_exactly_the_audited_list() -> None:
-    assert set(admin_cards.EDITABLE) == EDITABLE
+    assert set(admin_cards.EDITABLE) == EDITABLE | _area_fields()
 
 
 def test_every_editable_field_has_a_rule_and_none_is_an_endpoint_or_a_secret() -> None:

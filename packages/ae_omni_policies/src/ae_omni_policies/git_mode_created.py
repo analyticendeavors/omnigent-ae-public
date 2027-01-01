@@ -28,7 +28,13 @@ has no ``git_branch`` and no server-written label, so it claims its branch with 
 (``claim_branch``; :func:`git_mode.put_claim`) before its first commit. Chat S created pull
 request P only when all of these hold:
 
-1. S's registry relationship for P is ``created`` (the caller passes only those).
+1. S's registry relationship for P is ``created``, or it is ``worked_on`` or ``attached``
+   (:data:`git_mode.BY_CLAIM`, 2026-12-31: a ``gh pr create`` inside a longer command is
+   recorded that way) and S itself holds a live, uncontested claim for P's base repository,
+   unbound or bound to P (:func:`with_claimed`, read from the store before any GitHub call).
+   For those two only S's own claim for P's branch can answer yes: not one bound to an earlier,
+   closed pull request (someone else may have reused the branch), a claim of another session on
+   its chain, a ``git_branch``, the label or a quiet run. ``inferred`` and ``card`` never count.
 2. A branch source on S's stored chain names P's ``head.ref``: a server ``git_branch``, a branch
    claim, the owner-stored quiet-run branch, or S's own ``ae.branch`` label as above. A
    ``git_branch`` counts only when its session's ``ae.repo`` label names P's base repository
@@ -39,8 +45,11 @@ request P only when all of these hold:
    hole where an agent writes that label itself.
 3. P's head repository equals its base repository.
 4. P was opened after S was created and after the claim's ``at``.
-5. P's earliest commit was authored after the claim's ``at`` (label: after S was created). Commit
-   dates can be forged, so this is a cheap filter, not a defence.
+5. P's own commits were all authored after the claim's ``at`` (label: P's earliest commit after S
+   was created). Own (2026-12-31) means on none of the base repository's protected long-lived
+   branches: GitHub also lists what a merge of ``main`` brought in, and those old commits say
+   nothing about who made the branch (:func:`_own_since`). No own commit is a no. Commit dates
+   can be forged, so this is a cheap filter, not a defence.
 6. P's author (``user.login``) is one of the agent logins the server is configured with
    (:data:`AGENT_LOGINS_ENV`), or the quiet run's stored bot account; unset, nothing is
    confirmed. A squatted claim then cannot lift a human's or another bot's pull request.
@@ -56,8 +65,10 @@ At most :data:`CONCURRENCY` checks run at once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
@@ -70,6 +81,10 @@ _logger = logging.getLogger(__name__)
 REMEMBER_S = 3600.0
 REMEMBER_MAX = 1024
 CONCURRENCY = 4
+#: Commits GitHub answers per page; a list this long may be cut off.
+COMMITS_PAGE = 100
+#: Long-lived branches one check compares with, one GitHub call each.
+MAX_LONG_LIVED = 4
 
 #: 2026-12-12T19:00:00Z. Chats created earlier were migrated to Merge when ready, and their
 #: ``ae.branch`` labels must not become claimants.
@@ -81,9 +96,13 @@ LABEL_UNTIL = 1797292800.0
 #: separated, any case). Unset or empty: no created claim is confirmed (rule 6).
 AGENT_LOGINS_ENV = "AE_GIT_MODE_AGENT_LOGINS"
 
+_SHA = re.compile(r"[0-9a-f]{40}")
+
 PullFetch = Callable[[str], Awaitable[dict[str, Any] | None]]
 
-_held: dict[tuple[str, str], tuple[float, bool]] = {}
+#: (session, pull request, own claim only): a no for an ``attached`` row never answers for a
+#: later ``created`` one.
+_held: dict[tuple[str, str, bool], tuple[float, bool]] = {}
 
 
 def reset() -> None:
@@ -198,6 +217,45 @@ async def github_pull(url: str) -> dict[str, Any] | None:
             return await client.pull(*parsed, conditional=False)
     except github.GitHubError:
         return None
+
+
+async def github_outside(key: str) -> dict[str, Any] | None:
+    """What a head has that each protected long-lived branch lacks. *key* is
+    ``outside:<head sha>:<canonical URL>``; answers ``{"branches": [{"name", "total",
+    "commits"}]}``, one entry per protected branch of the base repository named in
+    :data:`prs.LONG_LIVED_BRANCHES` or under :data:`prs.LONG_LIVED_PREFIXES` (``total`` is
+    ``None`` when that comparison cannot be read), or ``None`` when the branches cannot be
+    listed. Only protected ones, so a branch a chat just made hides nothing.
+    At most :data:`MAX_LONG_LIVED` branches, so five GitHub calls for one unit of the scan's
+    budget; leaving a branch out only makes the check stricter."""
+    from ae_omni_policies import github, prs
+
+    _, _, rest = key.partition(":")
+    sha, _, url = rest.partition(":")
+    parsed = prs.parse_pull_url(url)
+    settings = github.GitHubSettings.from_env()
+    if parsed is None or not settings.configured or not _SHA.fullmatch(sha):
+        return None
+    repo = parsed[0]
+    found: list[dict[str, Any]] = []
+    try:
+        async with github.GitHubClient(settings, app_reads=False) as client:
+            names = [
+                name
+                for name in await client.protected_branches(repo)
+                if name in prs.LONG_LIVED_BRANCHES or name.startswith(prs.LONG_LIVED_PREFIXES)
+            ]
+            names.sort(key=lambda name: name not in prs.LONG_LIVED_BRANCHES)
+            for name in names[:MAX_LONG_LIVED]:
+                total: int | None = None
+                rows: list[dict[str, Any]] = []
+                # Unreadable: the other branches may settle it without this one.
+                with contextlib.suppress(github.GitHubError):
+                    total, rows = await client.commits_outside(repo, name, sha)
+                found.append({"name": name, "total": total, "commits": rows})
+    except github.GitHubError:
+        return None
+    return {"branches": found}
 
 
 async def github_commits(key: str) -> dict[str, Any] | None:
@@ -336,6 +394,72 @@ async def _earliest(pr: str, commits: PullFetch | None) -> float:
     return first
 
 
+def _by_sha(rows: list[Any]) -> dict[str, Any]:
+    """Commit rows by SHA.
+
+    :raises _Undecided: A row has no full SHA, or two rows share one.
+    """
+    found: dict[str, Any] = {}
+    for row in rows:
+        sha = row.get("sha") if isinstance(row, Mapping) else None
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha) or sha in found:
+            raise _Undecided("commit shas")
+        found[sha] = row
+    return found
+
+
+async def _own_since(
+    pr: str,
+    pull: Mapping[str, Any],
+    since: float,
+    commits: PullFetch | None,
+    outside: PullFetch | None,
+) -> bool:
+    """Whether *pr*'s own commits (rule 5) were all authored after *since*, and there is one.
+
+    When every commit of a whole list is newer, that is the answer. Otherwise the list may hold
+    commits a merge brought in, so only those that no protected long-lived branch has are kept.
+    A list cut off at :data:`COMMITS_PAGE` could hide an old one, so it settles nothing: a
+    branch with more than that many commits of its own is a no.
+
+    :raises _Undecided: Something it rests on cannot be read now, or the reads are of two heads.
+    """
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, Mapping) else None
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        raise _Undecided("head")
+    read = await git_mode_pulls.read(f"commits:{pr}", commits or github_commits, budget="scan")
+    listed = (read.pull or {}).get("commits")
+    first = _earliest_authored(listed)
+    if first is None:
+        raise _Undecided("commits")
+    whole = []
+    if len(listed) < COMMITS_PAGE:
+        whole.append(_by_sha(listed))
+        if sha not in whole[0]:
+            raise _Undecided("head")  # pushed between the two reads
+        if first > since:
+            return True
+    key = f"outside:{sha}:{pr}"
+    read = await git_mode_pulls.read(key, outside or github_outside, budget="scan")
+    if read.pull is None:
+        raise _Undecided("long-lived branches")
+    # Its own branch may be long-lived by name (release/x): it holds all of its commits.
+    branches = [b for b in read.pull["branches"] if b["name"] != _head_ref(pull)]
+    compared = [_by_sha(b["commits"]) for b in branches if b["total"] == len(b["commits"])]
+    if compared:
+        whole += compared
+        own = [row for at, row in whole[0].items() if all(at in rows for rows in whole)]
+        first = _earliest_authored(own)
+        if own and first is None:
+            raise _Undecided("commit dates")
+        if first is not None and first > since:
+            return True
+    if any(b["total"] is None for b in branches):
+        raise _Undecided("long-lived branches")  # the unread one may hold the old commits
+    return False
+
+
 async def _decide(
     session_id: str,
     pr: str,
@@ -343,6 +467,8 @@ async def _decide(
     fetch: PullFetch,
     pull: Mapping[str, Any] | None,
     commits: PullFetch | None,
+    outside: PullFetch | None = None,
+    own_claim: bool = False,
 ) -> tuple[bool, bool]:
     """``(answer, cacheable)`` for :func:`confirm` (the evidence rule in the module docstring).
 
@@ -359,9 +485,16 @@ async def _decide(
         raise _Undecided("store") from exc
     chosen = chat_branch(conv)
     label = chosen[0] if chosen is not None and chosen[1] else None
+    if own_claim:  # rule 1: only the claim this session holds itself
+        branches, label = set(), None
+        claims = {
+            k: row
+            for k, row in claims.items()
+            if row["session"] == session_id and row["pr"] in (None, pr)
+        }
     try:
         quiet = (await asyncio.to_thread(_quiet_check, session_id, {}))[0]
-        if not (branches or claims or label or quiet):
+        if not (branches or claims or label or (quiet and not own_claim)):
             return False, False  # nothing to compare yet; a later read may have a branch
         if pull is None:
             read = await git_mode_pulls.read(pr, fetch, budget="scan")
@@ -395,7 +528,7 @@ async def _decide(
     if not (quiet or _login(pull) in logins):
         return False, True
     # A git_branch counts only for the repository its session names; unknown never counts.
-    if quiet or (head, base) in branches:
+    if (quiet and not own_claim) or (head, base) in branches:
         return True, True
     key = git_mode.claim_key(base, head)
     row = claims.get(key)
@@ -406,10 +539,15 @@ async def _decide(
         and (row["pr"] in (None, pr) or not row.get("rebound"))  # bind_claim decides a rebind
         and opened > row["at"]
     ):
-        if await _earliest(pr, commits) > row["at"]:
+        if await _own_since(pr, pull, row["at"], commits, outside):
             try:
                 bound = await asyncio.to_thread(
-                    git_mode.bind_claim, git_mode.shared_state(), key, row["session"], pr
+                    git_mode.bind_claim,
+                    git_mode.shared_state(),
+                    key,
+                    row["session"],
+                    pr,
+                    rebind=not own_claim,
                 )
             except git_mode.StoreError as exc:
                 raise _Undecided("store") from exc
@@ -427,6 +565,8 @@ async def confirm(
     *,
     pull: Mapping[str, Any] | None = None,
     commits: PullFetch | None = None,
+    outside: PullFetch | None = None,
+    own_claim: bool = False,
 ) -> bool | None:
     """Whether *session_id* created canonical pull request URL *pr* (the evidence rule in the
     module docstring): ``True``, ``False``, or ``None`` when it cannot be told now (GitHub
@@ -434,8 +574,11 @@ async def confirm(
     *pull* is GitHub's record when the caller already read it; otherwise it is read through
     :func:`git_mode_pulls.read` with *fetch* on the scan's budget. A claim or a label also reads
     the pull request's first page of commits (*commits*, default :func:`github_commits`, same
-    budget). A claim that confirms is bound to *pr* (:func:`git_mode.bind_claim`)."""
-    key = (session_id, pr)
+    budget), and a claim whose list holds an older commit or fills the page reads the branches
+    (*outside*, default :func:`github_outside`, same budget). A claim that
+    confirms is bound to *pr* (:func:`git_mode.bind_claim`). *own_claim*: only a claim
+    *session_id* holds itself may answer yes (a ``worked_on`` or ``attached`` row, rule 1)."""
+    key = (session_id, pr, own_claim)
     now = time.monotonic()
     held = _held.get(key)
     if held is not None and now - held[0] < REMEMBER_S:
@@ -447,7 +590,9 @@ async def confirm(
     if conv is None:
         return False  # not remembered: a chat that reads later may have its branch then
     try:
-        answer, remember = await _decide(session_id, pr, conv, fetch, pull, commits)
+        answer, remember = await _decide(
+            session_id, pr, conv, fetch, pull, commits, outside, own_claim
+        )
     except _Undecided:
         return None
     if remember:
@@ -455,7 +600,7 @@ async def confirm(
             _held.clear()
         _held[key] = (now, answer)
     if not answer:
-        _logger.info("git mode: %s's created claim on %s was not confirmed", session_id, pr)
+        _logger.info("git mode: %s was not confirmed as the creator of %s", session_id, pr)
     return answer
 
 
@@ -477,11 +622,21 @@ async def confirm_read(
         for pr, relationship in tracked.items()
         if relationship == "created" and pr in unseeded
     ]
+    return await _confirm_all(claims, fetch, commits)
+
+
+async def _confirm_all(
+    claims: list[tuple[str, str]],
+    fetch: PullFetch,
+    commits: PullFetch | None,
+    own_claim: bool = False,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """:func:`confirm` for each ``(session, pull request)``, as :func:`confirm_read` answers."""
     gate = asyncio.Semaphore(CONCURRENCY)
 
     async def one(sid: str, pr: str) -> bool | None:
         async with gate:
-            return await confirm(sid, pr, fetch, commits=commits)
+            return await confirm(sid, pr, fetch, commits=commits, own_claim=own_claim)
 
     answers = await asyncio.gather(*(one(sid, pr) for sid, pr in claims))
     confirmed: dict[str, set[str]] = {}
@@ -494,11 +649,78 @@ async def confirm_read(
     return confirmed, deferred
 
 
+def _own_claim_rows(state: Any, read: Mapping[str, Mapping[str, str]]) -> list[tuple[str, str]]:
+    """The ``worked_on`` and ``attached`` rows of *read* worth asking GitHub about (rule 1),
+    from the store alone: the session holds a live, uncontested claim for the pull request's
+    base repository, unbound or bound to it. Blocking.
+
+    :raises git_mode.StoreError: The store cannot be read.
+    """
+    from ae_omni_policies import git_mode, prs
+
+    rows = [
+        (sid, pr)
+        for sid, tracked in read.items()
+        for pr, relationship in tracked.items()
+        if relationship in git_mode.BY_CLAIM
+    ]
+    if not rows:
+        return []
+    now = time.time()
+    held: dict[str, list[tuple[str, str | None]]] = {}
+    for key, row in state.snapshot()["branch_claims"].items():
+        if row["contested"] or not row["missing"] or git_mode._claim_expired(row, now):
+            continue
+        held.setdefault(row["session"], []).append((key.partition(":")[0], row["pr"]))
+    out = []
+    for sid, pr in rows:
+        parsed = prs.parse_pull_url(pr) if sid in held else None
+        if parsed and any(
+            repo == parsed[0].lower() and bound in (None, pr) for repo, bound in held[sid]
+        ):
+            out.append((sid, pr))
+    return out
+
+
+async def with_claimed(
+    state: Any,
+    read: Mapping[str, Mapping[str, str]],
+    confirmed: Mapping[str, set[str]],
+    deferred: set[str],
+) -> dict[str, Any]:
+    """*confirmed* and *deferred* (:func:`confirm_read`'s answer for the ``created`` rows)
+    with the ``worked_on`` and ``attached`` rows the session's own claim proves (rule 1), as
+    the ``confirmed`` and ``defer`` arguments of :func:`git_mode.record_scan`.
+
+    :raises git_mode.StoreError: The store cannot be read or saved.
+    """
+    from ae_omni_policies import git_mode
+
+    every = {sid: set(found) for sid, found in confirmed.items()}
+    out = {"confirmed": every, "defer": set(deferred)}
+    rows = await asyncio.to_thread(_own_claim_rows, state, read)
+    if not rows:
+        return out
+    claimants: dict[str, set[str]] = {}
+    for sid, pr in rows:
+        claimants.setdefault(pr, set()).add(sid)
+    fresh = await asyncio.to_thread(git_mode.unseeded, state, claimants, claimants=claimants)
+    more, later = await _confirm_all(
+        [(sid, pr) for sid, pr in rows if pr in fresh], github_pull, None, own_claim=True
+    )
+    for pr, sids in more.items():
+        every.setdefault(pr, set()).update(sids)
+    out["defer"] |= later
+    return out
+
+
 __all__ = [
     "AGENT_LOGINS_ENV",
+    "COMMITS_PAGE",
     "CONCURRENCY",
     "LABEL_SINCE",
     "LABEL_UNTIL",
+    "MAX_LONG_LIVED",
     "REMEMBER_MAX",
     "REMEMBER_S",
     "PullFetch",
@@ -507,7 +729,9 @@ __all__ = [
     "confirm",
     "confirm_read",
     "github_commits",
+    "github_outside",
     "github_pull",
     "matches",
     "reset",
+    "with_claimed",
 ]

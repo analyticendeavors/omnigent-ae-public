@@ -2,7 +2,8 @@
 """Changelog fragments (A1, 2026-12-15): check, show and fold. Standard library only.
 
 Every pull request adds one file, docs/changelog.d/<branch>.md, instead of editing
-docs/CHANGELOG.md, so two open PRs never collide on the changelog. The format is in
+docs/CHANGELOG.md, so two open PRs never collide on the changelog (a PR that changes only
+packages/ae_private adds none there). The format is in
 docs/changelog.d/README.md. A fold PR made before a public release moves the fragments
 into docs/CHANGELOG.md and deletes them.
 
@@ -42,6 +43,11 @@ DATE_RE = re.compile(r" \((\d{4}-\d{2}-\d{2})(?=[,)])")
 
 # A PR touching only these needs no fragment (adding one is still allowed).
 EXEMPT_PREFIXES = ("docs/", "tests/", ".github/")
+
+# The optional package that public releases delete. Its notes go to its own changelog.d, which
+# fold never reads; a change made only there must not leave a public fragment behind.
+PRIVATE_DIR = "packages/ae_private/"
+PRIVATE_FRAGMENT_DIR = PRIVATE_DIR + "changelog.d/"
 
 
 class Problem(Exception):
@@ -179,13 +185,37 @@ def check(repo: Path, base: str, head: str, author: str, branch: str = "") -> li
 
     # Rules 1 to 3.
     exempt_paths = all(
-        p.startswith(EXEMPT_PREFIXES) or ("/" not in p and p.endswith(".md")) for p in files
+        p.startswith((*EXEMPT_PREFIXES, PRIVATE_DIR)) or ("/" not in p and p.endswith(".md"))
+        for p in files
     )
+    private = [p for p in files if p.startswith(PRIVATE_DIR)]
+    public = [p for p, s in fragments.items() if s == "A"]
+    # Files that need no note (docs, tests) do not make a public one right.
+    if private and public and exempt_paths:
+        problems.append(
+            f"{', '.join(sorted(public))}: no code outside {PRIVATE_DIR} changes here, "
+            f"and a fragment in {FRAGMENT_DIR}/ is published. Move the note to "
+            f"{PRIVATE_FRAGMENT_DIR}."
+        )
+    # Any name, and an edit of an older public note too: the text is what must not move.
+    changed = sorted(p for p, s in fragments.items() if s != "D")
+    dropped = [p for p in private if p.startswith(PRIVATE_FRAGMENT_DIR) and files[p] == "D"]
+    if changed and dropped:
+        problems.append(
+            f"{', '.join(changed)}: a note from {PRIVATE_FRAGMENT_DIR} never moves here. "
+            f"To delete {', '.join(sorted(dropped))}, open its own PR."
+        )
     revert = branch.startswith("revert-")
     added = [p for p, s in fragments.items() if s == "A"]
     reverted = []
+    # A fragment moved into the optional package's own notes is not a removal of a note.
+    moved = {
+        p
+        for p, s in fragments.items()
+        if s == "D" and files.get(PRIVATE_FRAGMENT_DIR + Path(p).name) == "A"
+    }
     for path, status in sorted(fragments.items()):
-        if status == "A":
+        if status == "A" or path in moved:
             continue
         if exempt_paths:
             # A correction or a removal on its own; an edit is still validated.
@@ -200,7 +230,7 @@ def check(repo: Path, base: str, head: str, author: str, branch: str = "") -> li
                 "and let the revert delete the fragment. To correct a fragment, open a PR "
                 "that changes only docs/, tests/, .github/ or root Markdown files."
             )
-    touched = any(s != "A" for s in fragments.values())
+    touched = any(s != "A" for p, s in fragments.items() if p not in moved)
     exempt = exempt_paths or author == "dependabot[bot]" or bool(reverted)
     if len(added) > 1:
         problems.append(

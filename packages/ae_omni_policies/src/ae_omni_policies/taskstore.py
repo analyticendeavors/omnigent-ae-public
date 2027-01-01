@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -442,6 +443,8 @@ def _snippet(text: str) -> str:
     return f"{flat[:200]}..." if len(flat) > 200 else flat
 
 
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
 UNKNOWN_REASON = (
     "Could not confirm whether the change was saved. Check the task before trying again."
 )
@@ -466,9 +469,17 @@ def _same(held: Any, sent: Any) -> bool:
     return held == sent
 
 
+def new_task_id(now: datetime) -> str:
+    """A ULID: the id a caller gives its task before it sends it (:meth:`create_task`)."""
+    value = int(now.timestamp() * 1000) << 80 | secrets.randbits(80)
+    return "".join(_CROCKFORD[value >> shift & 31] for shift in range(125, -1, -5))
+
+
 def _landed(task: dict[str, Any], body: dict[str, Any]) -> bool:
-    """Whether *task* already holds every value in the PATCH *body*."""
-    return all(_same(task.get(key), value) for key, value in body.items())
+    """Whether *task* already holds every value in the PATCH *body* (its guard is no value)."""
+    return all(
+        _same(task.get(key), value) for key, value in body.items() if key != "expect_updated_at"
+    )
 
 
 class TaskStoreClient:
@@ -507,7 +518,13 @@ class TaskStoreClient:
         return self._http
 
     async def _once(
-        self, method: str, path: str, body: Any | None = None, *, keep: bool = False
+        self,
+        method: str,
+        path: str,
+        body: Any | None = None,
+        *,
+        keep: bool = False,
+        task_id: str | None = None,
     ) -> Result:
         headers = {
             "CF-Access-Client-Id": self.settings.client_id,
@@ -518,6 +535,8 @@ class TaskStoreClient:
             # request out of that bucket and makes the origin's logs say who called.
             "user-agent": USER_AGENT,
         }
+        if task_id is not None:
+            headers["x-task-id"] = task_id
         key = (self.settings.app_url, self.settings.client_id, path)
         held = _lists.get(key) if keep else None
         if held is not None:
@@ -592,7 +611,8 @@ class TaskStoreClient:
         if keep:
             etag = response.headers.get("etag") or ""
             listed = isinstance(data, dict) and isinstance(data.get("tasks"), list)
-            if listed and _ETAG.fullmatch(etag):
+            # Part of a list (206) is never kept: its 304 would read as the whole one.
+            if status == 200 and listed and _ETAG.fullmatch(etag):
                 _lists[key] = (etag, text)
             else:
                 _lists.pop(key, None)
@@ -630,13 +650,17 @@ class TaskStoreClient:
             "POST", "/buckets", {"name": name, "surface": PARKING_SURFACE}, retry_transport=True
         )
 
-    async def create_task(self, fields: dict[str, Any]) -> Result:
+    async def create_task(self, fields: dict[str, Any], *, task_id: str | None = None) -> Result:
         """One attempt, never retried blind: a create may have landed whatever the answer.
 
         The worker resends on 5xx; a 502 or 504 from the edge after the origin
         committed would then park the fork twice. :meth:`park` re-reads instead.
+
+        With *task_id* (:func:`new_task_id`) the caller may send the same create again: 201
+        made it now, 200 answers the task an earlier try made, as it is now, and 409 says
+        that it was deleted since and is not made again.
         """
-        return await self._once("POST", "/tasks", fields)
+        return await self._once("POST", "/tasks", fields, task_id=task_id)
 
     async def list_tasks(self, status: str = "open") -> Result:
         """The tasks with *status*; an unchanged list costs a 304 and no body."""

@@ -7,7 +7,9 @@ read that is too old:
 1. A short cache per pull request URL (:data:`CACHE_S`, at most :data:`CACHE_MAX` entries; a
    failed read is cached too). A stale head only makes ``ae-merge``'s head-matched merge fail;
    it never widens a mode.
-2. Concurrent reads of one URL share one GitHub call.
+2. Concurrent reads of one URL share one GitHub call, except a ``fresh`` one (2026-12-31): a
+   look approval that carried counts only on a read begun for that answer
+   (:mod:`.look_carry`), so it skips the cache and any read in flight and spends the budget.
 3. A global budget of :data:`MISS_BUDGET` cache misses per :data:`MISS_WINDOW_S`; past it the
    read answers ``over_budget`` and the gate asks (``ask_reason`` ``github``). The scan's
    checks of ``created`` claims (:mod:`.git_mode_created`) spend a budget of their own,
@@ -105,19 +107,19 @@ def remember(
     _store(url, time.time() if read_at is None else read_at, pull, by_app)
 
 
-async def read(url: str, fetch: Fetch, *, budget: str = "gate") -> PullRead:
+async def read(url: str, fetch: Fetch, *, budget: str = "gate", fresh: bool = False) -> PullRead:
     """Canonical *url*'s pull request from the cache, from a read already in flight, or from
     *fetch* (which answers ``None`` when GitHub cannot be read) while *budget* lasts
-    (``gate``: :data:`MISS_BUDGET`; ``scan``: :data:`SCAN_BUDGET`).
+    (``gate``: :data:`MISS_BUDGET`; ``scan``: :data:`SCAN_BUDGET`). *fresh*: from *fetch* only.
 
     An open pull request the App read is no answer here: it may refuse (closed, merged), but a
     yes needs a state and head the server's own account just read, so *fetch* is asked."""
     now = time.monotonic()
-    held = _cache.get(url)
+    held = None if fresh else _cache.get(url)
     unproven = held is not None and held[3] and (held[2] or {}).get("state") == "open"
     if held is not None and now - held[0] < CACHE_S and not unproven:
         return PullRead(copy.deepcopy(held[2]), held[1])
-    task = _inflight.get(url)
+    task = None if fresh else _inflight.get(url)
     if task is None:
         spent = _misses.setdefault(budget, collections.deque())
         while spent and now - spent[0] >= MISS_WINDOW_S:

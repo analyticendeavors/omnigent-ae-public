@@ -6,7 +6,8 @@
 // module with no DOM, never a component file: the vitest suites mock whole component modules,
 // and a missing export would fail every test that renders them.
 
-import type { CardId } from "./board";
+import { onArea } from "./areas";
+import type { CardId, SharedCardId } from "./board";
 import type { TileId } from "./tiles";
 
 /**
@@ -28,9 +29,13 @@ export const CARD_TILES: Record<CardId, TileId[]> = {
   livestreams: ["livestreams"],
   shorts_related: ["shorts"],
   "home-security": ["homesecurity"],
-};
+} satisfies Record<SharedCardId, TileId[]>;
+// A registered area has no tile: its rows are its own tab.
+onArea((area) => {
+  CARD_TILES[area.id] = [];
+});
 
-export type CardGroup = "ship" | "social" | "box" | "cloud" | "money";
+export type CardGroup = "ship" | "social" | "box" | "cloud" | "money" | (string & {});
 
 export interface CardField {
   label: string;

@@ -13,13 +13,15 @@ import { REQUEST_TIMEOUT_MS } from "../src/requestTimeout";
 import type { SocialView } from "../src/api";
 import { activateLivestreams, deactivateLivestreams } from "../src/livestreams/card";
 import { activateShorts, deactivateShorts } from "../src/shorts/card";
-import { mountSocialTab, TOAST_MS } from "../src/social/tab";
+import { mountSocialTab, REVIEW_POLL_MS, TOAST_MS } from "../src/social/tab";
 import { resetComposerKept } from "../src/social/newPost";
 import { deactivateSocial, oneRead } from "../src/social";
 import { DRAFT_POLL_MS } from "../src/social/postText";
 import { getSummary, resetSummary, setSummarySocial } from "../src/socialSummary";
 import css from "../src/style.css?raw";
 import { dismissBanner, onBannerChange } from "../src/socialPosted";
+import type { VideosAdapter } from "../src/videos/adapter";
+import type { VideosList } from "../src/videos/model";
 import { closeSocialView, openSocialView, pushSocialComments, pushSocialView, resetParkedView, socialViewOpen, stageReady } from "../src/socialView";
 
 const NOW = Date.parse("2026-12-23T18:00:00Z"); // a Wednesday, so yesterday is on the calendar too
@@ -1254,6 +1256,48 @@ describe("your posts, over every page", () => {
       }
     },
   );
+
+  it("goes back to the calendar when the Videos card was turned off meanwhile", async () => {
+    stop();
+    host.remove();
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
+    let videos: VideosList | null = { videos: [] };
+    host = document.createElement("div");
+    document.body.append(host);
+    stop = mountSocialTab(host, { context: null, needs: document.createElement("div"), board, readReviews: async () => null, videos: { list: async () => videos } as unknown as VideosAdapter });
+    await settle();
+    open("place:videos");
+    await openYours("p2");
+    expect(q(".st-back")!.textContent).toBe("Videos");
+    videos = null;
+    vi.advanceTimersByTime(REVIEW_POLL_MS);
+    await settle();
+    q(".st-back")!.click();
+    await settle();
+    expect([calendarOpen(), q('.st-place[data-place="videos"]')!.hidden, q(".st-back")!.closest("[hidden]") !== null]).toEqual([true, true, true]);
+  });
+
+  it("leaves the list in front on one pane when the Videos card was turned off", async () => {
+    stop();
+    host.remove();
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
+    let videos: VideosList | null = { videos: [] };
+    host = document.createElement("div");
+    Object.defineProperty(host, "clientWidth", { configurable: true, value: 420 });
+    document.body.append(host);
+    stop = mountSocialTab(host, { context: null, needs: document.createElement("div"), board, readReviews: async () => null, videos: { list: async () => videos } as unknown as VideosAdapter });
+    await settle();
+    open("place:videos");
+    await settle();
+    q(".st-back")!.click();
+    await settle();
+    const stage = q(".st-stage")!;
+    expect(stage.hidden).toBe(true);
+    videos = null;
+    vi.advanceTimersByTime(REVIEW_POLL_MS);
+    await settle();
+    expect(stage.hidden).toBe(true);
+  });
 
   it("goes back to the post it was opened from, then to where that one was", async () => {
     open("place:stats");

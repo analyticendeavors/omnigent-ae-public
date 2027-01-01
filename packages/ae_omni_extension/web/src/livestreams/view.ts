@@ -16,7 +16,7 @@
 //
 // The view reaches the server only through an Adapter (model.ts), so each page brings its own.
 
-import { el } from "../dom";
+import { el, replaceAround } from "../dom";
 import { chevronLeftIcon } from "../icons";
 import { copyBox, detailId, type DetailState, headingId, renderDetail } from "./detail";
 import { createDetailStore } from "./detailStore";
@@ -37,6 +37,7 @@ import {
   orderSlots,
   rowOf,
   type Slot,
+  type SlotDetail,
 } from "./model";
 import { foldNode, rowNode } from "./rows";
 
@@ -69,6 +70,8 @@ export interface ScheduleOptions {
   onSelect?(key: string | null): void;
   /** Read the schedule again (Retry on a failed read). */
   onRetry?(): void;
+  /** A box above the open stream's tasks, the same node for as long as it shows: the Admin Center's YouTube details. */
+  above?(detail: SlotDetail, busy: boolean): HTMLElement | null;
   /** The card's settings: the quiet line under the schedule offers them, with the cadence and Copy link for Steve. */
   onSettings?(from: HTMLElement): void;
 }
@@ -101,6 +104,8 @@ export interface Schedule {
   showList(): void;
   /** Show one channel's streams, or all. */
   setFilter(filter: StreamFilter): void;
+  /** Draw again: what `above` gives has changed. */
+  redraw(): void;
   /** The stream on screen, or null while one screen at a time shows the schedule. */
   selected(): string | null;
   stop(): void;
@@ -298,6 +303,8 @@ export function createSchedule(options: ScheduleOptions): Schedule {
     (byFk(`row:${selectedKey ?? ""}`) ?? title).focus({ preventScroll: true });
   };
 
+  /** The box of `above` that is drawn, and what stands for it in the new page until it is put there. */
+  let kept: { box: HTMLElement; slot: HTMLElement } | null = null;
   const detailNode = (slot: Slot): HTMLElement => {
     const pane = el("section", { class: "ls-det ls-panel", id: detailId(slot.key), "aria-labelledby": headingId(slot.key) });
     const state: DetailState = {
@@ -309,6 +316,9 @@ export function createSchedule(options: ScheduleOptions): Schedule {
       copyFallback: copyFallback && copyFallback.key === slot.key ? copyFallback.box : null,
       mail: { openMsg, sumOpen, all: mailAll, limit: mode === "phone" ? MAIL_ROWS_PHONE : MAIL_ROWS },
     };
+    const box = state.detail ? (options.above?.(state.detail, state.busy) ?? null) : null;
+    kept = box && { box, slot: el("div") };
+    state.above = kept?.slot;
     renderDetail(pane, state, hooks);
     return pane;
   };
@@ -405,6 +415,7 @@ export function createSchedule(options: ScheduleOptions): Schedule {
     const read = clockText(list?.read_at);
     sub.textContent = off ? "" : `${CADENCE}${read ? `, read ${read}` : ""}`;
     const children: HTMLElement[] = [title];
+    kept = null;
     if (listError) children.push(banner(list ? `Showing the last answer: ${listError}` : `Could not read the schedule: ${listError}`, "error"));
     else if (list?.error) children.push(banner(`The schedule could not be fully read: ${list.error}`, "error"));
     if (list?.stale && !listError) children.push(banner("This schedule is from an older read; the pipeline has not written a newer one.", "info"));
@@ -430,7 +441,7 @@ export function createSchedule(options: ScheduleOptions): Schedule {
       back.addEventListener("click", showList);
       children.push(back, detailNode(slot));
     } else children.push(el("div", { class: "ls-grid" }, listNode(all), slot && !onePane() ? detailNode(slot) : null));
-    root.replaceChildren(...children, live);
+    replaceAround(root, [...children, live], kept);
     // A control that is gone (Bring back, Retry, a row) hands its focus to the stream's heading, never to the page.
     const fallback = (): HTMLElement => root.querySelector<HTMLElement>(".ls-det-title") ?? title;
     if (fk) ((fk.startsWith("#") ? root.querySelector<HTMLElement>(`#${cssId(fk.slice(1))}`) : byFk(fk)) ?? fallback())?.focus({ preventScroll: true });
@@ -493,6 +504,7 @@ export function createSchedule(options: ScheduleOptions): Schedule {
       }
       draw();
     },
+    redraw: () => draw(),
     selected,
     stop: () => {
       stopped = true;

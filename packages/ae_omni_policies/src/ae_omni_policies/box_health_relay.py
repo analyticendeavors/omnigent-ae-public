@@ -960,6 +960,10 @@ def read_failed_units(runner: Runner) -> tuple[list[str], int, list[str], int]:
                 # A transient desktop-app scope (a test browser that exited while systemd
                 # moved it into its cgroup); no service is down, so it is not counted.
                 continue
+            if key == "failed_user" and re.fullmatch(r"run-p\d+-i\d+\.service", tokens[0]):
+                # A one-shot ``systemd-run`` unit (a probe or sandboxed test command) that
+                # exited non-zero; no service is down, so it is not counted.
+                continue
             shown = box_health.safe_unit(tokens[0])
             if shown is None:
                 others += 1

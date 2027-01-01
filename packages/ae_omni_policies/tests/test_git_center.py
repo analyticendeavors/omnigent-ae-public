@@ -122,6 +122,8 @@ class Fake:
         self.auth: list[str] = []
         self.graphql_errors: dict[str, list[dict[str, Any]]] = {}
         self.graphql_null: set[str] = set()
+        # Renamed between the two reads: the name only the issues query is answered with.
+        self.renamed: dict[str, str] = {}
         self.compare_queries: list[str] = []
         self.runs_body: Any = None
         # Community searches (2026-12-10): search string to a body, an HTTP status, or absent
@@ -144,6 +146,11 @@ class Fake:
             value = self.repos.get(name)
             if isinstance(value, int):
                 return httpx.Response(value, json={"message": "nope"})
+            query = json.loads(request.content)["query"]
+            if value is not None and name in self.renamed and query == git_issues.ISSUES_QUERY:
+                value = {**value, "nameWithOwner": self.renamed[name]}
+            if value is not None and "nameWithOwner" not in query:
+                value = {k: v for k, v in value.items() if k != "nameWithOwner"}
             body: dict[str, Any] = {"data": {"repository": value}}
             if name in self.graphql_null:
                 body = {"data": None}

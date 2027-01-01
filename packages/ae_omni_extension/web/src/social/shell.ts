@@ -18,9 +18,10 @@ export const PHONE_PX = 600;
 export type Mode = "wide" | "mid" | "narrow" | "phone";
 export const modeFor = (width: number): Mode => (width >= WIDE_PX ? "wide" : width >= PAIR_PX ? "mid" : width >= PHONE_PX ? "narrow" : "phone");
 
-export const PLACES: Place[] = ["posts", "streams", "shorts", "comments", "stats", "settings"];
+export const PLACES: Place[] = ["posts", "videos", "streams", "shorts", "comments", "stats", "settings"];
 export const PLACE_NAME: Record<Place, string> = {
   posts: "Posts",
+  videos: "Videos",
   streams: "Streams",
   shorts: "Shorts",
   comments: "Comments",
@@ -35,6 +36,8 @@ export interface ShowOptions {
   sub?: Sub;
   fromList?: boolean;
   backTo?: string;
+  /** The head's words, when the place shows one item of its own (a video's blog post). */
+  title?: string;
 }
 const VIEW_PLACES: Place[] = ["comments", "stats", "settings"];
 
@@ -65,8 +68,8 @@ export interface Shell {
   show: (place: Place, options?: ShowOptions) => void;
   /** What *show* needs to come back to the page that is open now; *list*: the list is that page (one pane). */
   here: () => { place: Place; list: boolean; options: ShowOptions };
-  /** One pane: back to the list, with the focus on what opened the place. */
-  back: () => void;
+  /** One pane: back to the list, with the focus on what opened the place; *quiet* leaves the focus alone. */
+  back: (quiet?: boolean) => void;
   /** What the head's back button does. */
   goBack: () => void;
   destroy: () => void;
@@ -93,6 +96,7 @@ export function createShell(host: HTMLElement, hooks: ShellHooks): Shell {
   let sub: Sub | null = null;
   let fromList = true;
   let backTo: string | undefined;
+  let itemTitle: string | undefined;
 
   const rail = el("nav", { class: "st-rail", "aria-label": "Social" });
   const backText = el("span", {});
@@ -137,12 +141,12 @@ export function createShell(host: HTMLElement, hooks: ShellHooks): Shell {
       // Moved with the window's width: a focus in it stays.
       if (at instanceof HTMLElement && corner.contains(at)) at.focus({ preventScroll: true });
     }
-    back.hidden = !onePane() && !sub;
+    back.hidden = !onePane() && !sub && !backTo;
     // The page it leads to: the list is "Social" from every place.
     backText.textContent = backTo ? backTo : toCalendar() ? "Calendar" : "Social";
-    // The calendar's date range is its own title when there is no back button to stand beside, and the schedule needs none.
-    head.hidden = (place === "posts" || place === "streams") && !onePane() && !sub;
-    const name = sub === "new" ? "New post" : sub ? "Post" : PLACE_NAME[place];
+    // The calendar's date range is its own title when there is no back button to stand beside, the schedule needs none, and Videos has its own.
+    head.hidden = (place === "posts" || place === "streams" || place === "videos") && !onePane() && !sub && !backTo;
+    const name = sub === "new" ? "New post" : sub ? "Post" : (itemTitle ?? PLACE_NAME[place]);
     const post = sub === "post";
     // A phone's head also holds the arrows and "Your posts": the day is short there, and read out in full.
     title.textContent = !post ? name : mode === "phone" ? nav.label.replace(/^([A-Z][a-z]{2})[a-z]*day,/, "$1,") : nav.label;
@@ -179,7 +183,7 @@ export function createShell(host: HTMLElement, hooks: ShellHooks): Shell {
     stage,
     corner,
     view,
-    here: () => ({ place, list: !!stage.hidden, options: { opener: opener ?? undefined, sub: sub ?? undefined, fromList, backTo } }),
+    here: () => ({ place, list: !!stage.hidden, options: { opener: opener ?? undefined, sub: sub ?? undefined, fromList, backTo, title: itemTitle } }),
     setPost: (to) => {
       const at = document.activeElement;
       nav = to;
@@ -199,20 +203,22 @@ export function createShell(host: HTMLElement, hooks: ShellHooks): Shell {
       sub = options.sub ?? null;
       fromList = options.fromList ?? (sub ? fromList : true);
       backTo = options.backTo;
+      itemTitle = options.title;
       layout();
       hooks.changed();
       if (options.quiet) return;
       if (onePane()) host.scrollIntoView?.({ block: "start" });
       [...stage.querySelectorAll<HTMLElement>("[data-stage-title]")].find((node) => !node.closest("[hidden]"))?.focus({ preventScroll: true });
     },
-    back: () => {
+    back: (quiet = false) => {
       const id = opener;
       opened = false;
       opener = null;
       sub = null;
-      backTo = undefined;
+      backTo = itemTitle = undefined;
       layout();
       hooks.changed();
+      if (quiet) return;
       const target = (id && rail.querySelector<HTMLElement>(`[data-open="${CSS.escape(id)}"]`)) || rail.querySelector<HTMLElement>(`[data-open="${headingId(place)}"]`);
       target?.focus({ preventScroll: true });
       target?.scrollIntoView?.({ block: "nearest" });

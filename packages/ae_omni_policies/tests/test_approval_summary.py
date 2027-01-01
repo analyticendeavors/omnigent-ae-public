@@ -8,6 +8,7 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -395,6 +396,8 @@ async def test_route_validates_the_body(
 async def test_route_answers_429_at_both_limits(
     client: httpx.AsyncClient, seen: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A clock that stands still: a slow machine took so long that the limit filled up again.
+    monkeypatch.setattr(approval_summary, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     for _ in range(approval_summary.RATE_LIMIT_PER_MINUTE):
         assert (await client.post("/v1/ae/approval-summary", json=REQ)).status_code == 200
     minute = await client.post("/v1/ae/approval-summary", json=REQ)

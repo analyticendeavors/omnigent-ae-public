@@ -82,6 +82,14 @@ const dateTime = (ms: number, tz: string): string => {
 /** "Thu Dec 31, 9:00 AM". */
 export const fullText = (ms: number, tz: string): string => `${dayWords(ms, tz).weekday} ${dateTime(ms, tz)}`;
 
+/** "Jan 18", or with its weekday "Mon Jan 18": the day *iso* falls on, on the home clock; "" for no time. */
+export function dayText(iso: string | undefined, tz: string, weekday = false): string {
+  const at = Date.parse(iso ?? "");
+  if (Number.isNaN(at)) return "";
+  const w = dayWords(at, tz);
+  return `${weekday ? `${w.weekday} ` : ""}${w.month} ${w.date}`;
+}
+
 /** The rows the snooze list shows at *now*, labelled on the home clock *tz*. */
 export function snoozeOptions(now: number, tz: string): SnoozeRow[] {
   const zone = homeZone(tz);

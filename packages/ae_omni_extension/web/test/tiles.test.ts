@@ -331,7 +331,7 @@ describe("the tile store, the header time and the rail", () => {
     expect(getTile("credit")?.value).toBe("$487.60 left");
   });
 
-  it("holds the four groups the owner approved", () => {
+  it("holds the groups the owner approved", () => {
     expect(DOMAINS.map((d) => [d.id, d.label])).toEqual([
       ["ship", "Ship"],
       ["social", "Social"],

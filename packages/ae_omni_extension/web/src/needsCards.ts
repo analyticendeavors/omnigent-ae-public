@@ -6,6 +6,7 @@
 // never cut.
 
 import type { AttentionItem, AttentionOverview, AttentionSource } from "./api";
+import { onArea } from "./areas";
 import { SOURCE_NAMES } from "./attentionStore";
 import { GROUPS } from "./attention";
 import { AREA_OF, communityKind, kindName } from "./needsModel";
@@ -234,7 +235,11 @@ const STATUS: Record<string, string> = {
   "stream-tasks": "Tasks open",
   "studio-link": "To link",
   "shorts-review": "To review",
+  "blog-post": "To approve",
 };
+onArea((area) => {
+  for (const { kind, status } of area.kinds) STATUS[kind] = status;
+});
 
 /** The words a Social item's own facts choose; "" keeps its kind's word above. */
 function socialStatus(item: AttentionItem): string {

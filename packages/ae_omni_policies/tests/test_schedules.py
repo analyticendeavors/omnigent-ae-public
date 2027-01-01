@@ -737,3 +737,25 @@ def _callers_session_is_readable(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"id": session_id, "labels": {}}
 
     monkeypatch.setattr(mcp, "_read_session", read)
+
+
+@pytest.mark.parametrize("note", [None, "omnigent-ae  PR 42\nis green"])
+def test_the_server_builds_the_same_check_in_prompt(note: str | None) -> None:
+    """The server rebuilds edited check-in prompts; both sides must write the same words."""
+    relay = pytest.importorskip("omnigent.server.scheduled.checkin_relay")
+    assert relay.managed_prompt("conv_abc", note) == schedules.checkin_prompt("conv_abc", note)
+    tails = (":Build", ":\u00a0Build", " Daily", "X")
+    spelled = [f"{schedules.CHECKIN_NAME}{tail}" for tail in tails]
+    for name in (schedules.CHECKIN_NAME, schedules.checkin_name("Build"), "nightly", *spelled):
+        assert relay.is_checkin_name(name) == schedules.is_checkin_name(name)
+
+
+def test_a_check_in_name_is_read_however_it_is_spaced() -> None:
+    for tail in (":Build", ":\u00a0Build", " Daily"):
+        assert schedules.is_checkin_name(f"{schedules.CHECKIN_NAME}{tail}")
+
+
+@pytest.mark.parametrize("note", ["Hand  it to them", "Hand it\nto them"])
+def test_a_refused_phrase_is_found_across_extra_white_space(note: str) -> None:
+    with pytest.raises(ValueError):
+        schedules.checkin_prompt("conv_abc", note)

@@ -113,6 +113,12 @@ afterEach(() => {
 
 // ── the markdown builder ───────────────────────────────────────────────────
 
+/** Processor time since `since`, in ms: a busy machine's waits do not count. */
+const cpuMs = (since: Cpu) => {
+  const used = process.cpuUsage(since);
+  return (used.user + used.system) / 1000;
+};
+
 describe("the markdown builder", () => {
   it("draws headings as bold lines, paragraphs with GitHub's line breaks, and inline marks", () => {
     const root = md("# Title #\n\nOne **bold** and *it* and _it2_ and ~~gone~~ and `code`.\nNext line");
@@ -256,9 +262,9 @@ describe("the markdown builder", () => {
       "https://github.com/" + "a".repeat(100_000),
     ];
     for (const text of inputs) {
-      const started = performance.now();
+      const started = process.cpuUsage();
       const root = md(text);
-      expect(performance.now() - started, text.slice(0, 20)).toBeLessThan(1500);
+      expect(cpuMs(started), text.slice(0, 20)).toBeLessThan(1500);
       assertSafe(root);
     }
   });
@@ -293,10 +299,6 @@ describe("the markdown builder", () => {
     // CPU time, not the clock: a busy runner took 107 ms by the clock (2026-12-16). The short lines
     // take under 20 ms and the long one up to 70; a pattern that goes back over the line takes
     // about 210 ms on a short line and over a second on the long one.
-    const cpuMs = (since: Cpu) => {
-      const used = process.cpuUsage(since);
-      return (used.user + used.system) / 1000;
-    };
     for (const head of heads) {
       for (const tail of tails) {
         const text = head + " ".repeat(18_000) + tail;

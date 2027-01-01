@@ -204,6 +204,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse, Response
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner import ae_roles
@@ -243,6 +244,7 @@ from ae_omni_policies import (
     answer_queue,
     approval_summary,
     archived_return,
+    areas,
     attention,
     attention_assign,
     attention_days,
@@ -309,7 +311,9 @@ from ae_omni_policies import (
     limit_log,
     limits,
     limits_refresh,
+    link_hosts,
     livestreams,
+    look_carry,
     look_merge,
     master_alerts,
     master_chat,
@@ -336,6 +340,7 @@ from ae_omni_policies import (
     question_shape,
     relay,
     release,
+    reminders,
     report_push,
     review_act,
     role_prefs,
@@ -363,9 +368,13 @@ from ae_omni_policies import (
     start_card,
     start_requests,
     stop_dismissals,
+    stream_details,
     streams_site,
     tts,
     vault_inventory,
+    video_checks,
+    video_drafts,
+    videos,
     voice_log,
     waiting,
     waiting_nudge,
@@ -1074,6 +1083,14 @@ async def schedule_defaults() -> dict[str, Any]:
     return {"timezone": Settings.from_env().tz, "project": project or None}
 
 
+@router.get("/link-hosts")
+async def get_link_hosts(
+    _user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, list[str]]:
+    """The hosts besides .gov that an extension page may open (``AE_LINK_HOSTS``)."""
+    return {"hosts": list(link_hosts.listed())}
+
+
 @router.get("/capacity")
 async def capacity(
     user: Annotated[str | None, Depends(require_ae_user)],
@@ -1450,7 +1467,7 @@ async def deploy_hold_set(
             )
     except deploy_hold.DeployHoldSaveError as exc:
         _logger.warning("deploy hold for %sh by %s not saved: %s", body.hours, who, exc)
-        return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+        return _error(500, deploy_hold.CODE_NOT_SAVED, deploy_hold.NOT_SAVED_MESSAGE)
     if hold is None:
         assert running is not None
         if not via_master:
@@ -1515,7 +1532,7 @@ async def _deploy_hold_for_chat(
         )
     except deploy_hold.DeployHoldSaveError as exc:
         _logger.warning("deploy hold for chat %s by %s not saved: %s", sid, who, exc)
-        return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+        return _error(500, deploy_hold.CODE_NOT_SAVED, deploy_hold.NOT_SAVED_MESSAGE)
     if hold is None:
         assert running is not None
         owner = running.kind == deploy_hold.KIND_OWNER
@@ -1585,7 +1602,7 @@ async def deploy_hold_resume(
         before = await asyncio.to_thread(deploy_hold.store().clear)
     except deploy_hold.DeployHoldSaveError as exc:
         _logger.warning("deploy hold not cleared for %s: %s", who, exc)
-        return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+        return _error(500, deploy_hold.CODE_NOT_SAVED, deploy_hold.NOT_SAVED_MESSAGE)
     was = (
         f"was until {deploy_hold.clock(before.hold.until)}"
         if before.hold is not None
@@ -1663,7 +1680,7 @@ async def deploy_hold_end_confirm(
         )
     except deploy_hold.DeployHoldSaveError as exc:
         _logger.warning("deploy hold not ended for %s: %s", who, exc)
-        return _error(500, deploy_hold.CODE_NOT_SAVED, str(exc))
+        return _error(500, deploy_hold.CODE_NOT_SAVED, deploy_hold.NOT_SAVED_MESSAGE)
     if status == 200:
         _logger.info("deploy hold ended from the master chat by %s", who)
         return answer
@@ -10124,6 +10141,7 @@ async def approve_look_card(
         if prs.pull_state(pull) != "open" or head != sha:
             # Saved before answering, so a force-push back to this head cannot revive an
             # approval the gate already voided.
+            proof = await look_carry.prove(url, pull)
             look_yeses: dict[str, dict[str, Any]] = {}
             try:
                 voided = await asyncio.to_thread(
@@ -10134,6 +10152,9 @@ async def approve_look_card(
                     prs.pull_state(pull),
                     observed_at=read_at,
                     yes_out=look_yeses,
+                    merged_at=git_mode.merged_at_of(url, pull),
+                    proof=proof,
+                    needs_look=look_carry.asks_look(pull),
                 )
             except git_mode.StoreError:
                 return _git_mode_store_down("nothing was approved")
@@ -11071,25 +11092,240 @@ async def pair_note(
     return {"free": True} if why is None else {"free": False, "why": why}
 
 
-async def _pair_note_why(caller: str, target: str) -> str | None:
-    """Why this note is not free, or ``None`` after counting it."""
+async def pair_latest() -> Callable[[str], str]:
+    """A chat id as its newest successor, without a ``conv_`` prefix (the server's own handoff
+    links). Raises when the links cannot be read."""
     links = await asyncio.to_thread(git_mode.shared_state().snapshot)
+    return lambda sid: git_mode.latest_successor(links, chat_pairs.bare(sid))
 
-    def latest(session_id: str) -> str:
-        return git_mode.latest_successor(links, session_id)
 
-    state = chat_pairs.shared_state()
-    found = await asyncio.to_thread(chat_pairs.find, state, caller, target, latest)
-    if found is None:
-        return "unavailable"
+async def chat_gone(session_id: str) -> bool:
+    """Whether the chat is archived or no longer there."""
+    conv = await _conversation(session_id)
+    return conv is None or conv.archived
+
+
+async def pair_chats_problem(user: str, caller: str, target: str) -> tuple[int, str] | None:
+    """Why *user* may not allow free notes between these two chats, or ``None``."""
+    latest = await pair_latest()
+    caller, target = chat_pairs.bare(caller), chat_pairs.bare(target)
+    if caller == target:
+        return 409, "a chat cannot be paired with itself"
+    for session_id in (caller, target):
+        if not await _may_write_session(user, session_id):
+            return 403, "you may not write in both of these chats"
+    for session_id in (caller, target):
+        if await chat_gone(session_id):
+            return 409, "one of the two chats is archived or gone"
+        if latest(session_id) != session_id:
+            return 409, "one of the two chats has handed off to a new chat"
+        if await asyncio.to_thread(master_chat.is_master, session_id):
+            return 409, "the master chat is never paired"
+    return None
+
+
+async def _child_pair_open(found: list[tuple[str, str]], latest: Callable[[str], str]) -> bool:
+    """Whether one of these child records still counts."""
     for child_id, opener_id in found:
         conv = await _conversation(latest(child_id))
         under = labels.label(conv.labels, labels.OPENED_BY) if conv is not None else None
         # The label only narrows: cleared or changed, the pair is over.
         if under and latest(under) == latest(opener_id):
-            taken = await asyncio.to_thread(chat_pairs.take, state, child_id)
-            return None if taken == "free" else taken
-    return "not_pair"
+            return True
+    return False
+
+
+async def _pair_open(caller: str, target: str, latest: Callable[[str], str]) -> bool | None:
+    """Whether notes between the two (newest ids) are free now; ``None``: cannot tell."""
+    state = chat_pairs.shared_state()
+    found = await asyncio.to_thread(chat_pairs.find, state, caller, target, latest)
+    if found is None:
+        return None
+    if await _child_pair_open(found, latest):
+        return True
+    keys = await asyncio.to_thread(chat_pairs.allowed, state, caller, target, latest)
+    if not keys:
+        return False
+    if await chat_gone(caller) or await chat_gone(target):
+        await asyncio.to_thread(chat_pairs.drop_allowed, state, keys)
+        return False
+    return True
+
+
+async def _pair_note_why(caller: str, target: str) -> str | None:
+    """Why this note is not free, or ``None`` after counting it."""
+    latest = await pair_latest()
+    caller, target = chat_pairs.bare(caller), chat_pairs.bare(target)
+    is_open = await _pair_open(caller, target, latest)
+    if is_open is None:
+        return "unavailable"
+    if not is_open:
+        return "not_pair"
+    state = chat_pairs.shared_state()
+    # take looks for the record or row once more, under its lock, so a Stop since then counts.
+    taken = await asyncio.to_thread(chat_pairs.take, state, caller, target, latest)
+    return None if taken == "free" else taken
+
+
+@router.get("/pair-notes", response_model=None)
+async def pair_note_others(
+    request: Request,
+    session_id: Annotated[str, Query(min_length=1, max_length=100)],
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """Every chat id *session_id* may get free notes from now, earlier ids of a handed-off
+    chat included (2027-01-01). Empty when that cannot be told."""
+    if not await _may_open_session(request, user, session_id):
+        return _error(403, ErrorCode.FORBIDDEN, "you may not read this chat")
+    others: set[str] = set()
+    try:
+        links = await asyncio.to_thread(git_mode.shared_state().snapshot)
+        latest = await pair_latest()
+        mine = chat_pairs.bare(session_id)
+        state = chat_pairs.shared_state()
+        if latest(mine) == mine:
+            for other in await asyncio.to_thread(chat_pairs.partners, state, mine, latest):
+                if await _pair_open(mine, other, latest):
+                    others.add(other)
+                    others.update(old for old in links["successors"] if latest(old) == other)
+    except Exception:  # noqa: BLE001 (cannot tell, so no footer)
+        _logger.warning("pair note list failed", exc_info=True)
+        others = set()
+    return {"others": sorted(others)}
+
+
+class PairStopRequest(BaseModel):
+    """``POST /v1/ae/pair-notes/stop``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=100)
+    other: str = Field(min_length=1, max_length=100)
+
+
+@router.post(
+    "/pair-notes/stop",
+    response_model=None,
+    dependencies=[Depends(require_json_content_type), Depends(require_trusted_origin)],
+)
+async def pair_note_stop(
+    body: PairStopRequest,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """End the free notes between two chats (2027-01-01). It only narrows, so it does not ask
+    for the browser: that check could lock the owner out of stopping."""
+    if not await _may_write_session(user, body.session_id):
+        return _error(403, ErrorCode.FORBIDDEN, "you may not write in this chat")
+    try:
+        latest = await pair_latest()
+        stopped = await asyncio.to_thread(
+            chat_pairs.stop,
+            chat_pairs.shared_state(),
+            latest(body.session_id),
+            latest(body.other),
+            latest,
+        )
+    except Exception:  # noqa: BLE001 (say so; never claim a stop)
+        _logger.warning("pair stop failed", exc_info=True)
+        stopped = False
+    if not stopped:
+        return _error(
+            503,
+            "pair_not_stopped",
+            "the stop could not be saved, so the two chats may still message each other; "
+            "try again",
+        )
+    return {"stopped": True}
+
+
+class PairAskRequest(BaseModel):
+    """``POST /v1/ae/pair-notes/asks``: the note the Send card is about to show."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    caller: str = Field(min_length=1, max_length=100)
+    target: str = Field(min_length=1, max_length=100)
+    text: str = Field(min_length=1, max_length=chat_pairs.NOTE_MAX_CHARS)
+
+
+#: The harnesses whose pop-up names the asking MCP server. A claude-sdk pop-up names none.
+_PAIR_CARD_WRAPPERS = (CLAUDE_NATIVE_WRAPPER_VALUE, CODEX_NATIVE_WRAPPER_VALUE)
+#: How long the result of a card waits for the observer before it says "not known yet".
+PAIR_WAIT_S = 5.0
+
+
+@router.post(
+    "/pair-notes/asks",
+    response_model=None,
+    dependencies=[Depends(require_json_content_type), Depends(require_trusted_origin)],
+)
+async def pair_note_ask(
+    body: PairAskRequest,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """The three-button Send card, built here (2027-01-01). This allows nothing: only the
+    owner's own click on the card it returns does (``chat_pairs.on_resolved``)."""
+
+    def refuse(status: int, why: str) -> JSONResponse:
+        return _error(status, ErrorCode.FORBIDDEN if status == 403 else "pair_ask_refused", why)
+
+    if user is None or not browser_click.installed() or not chat_pairs.observers_available():
+        return refuse(409, "this server cannot tell your own click from an agent's answer")
+    caller, target = chat_pairs.bare(body.caller), chat_pairs.bare(body.target)
+    try:
+        problem = await pair_chats_problem(user, caller, target)
+        if problem is not None:
+            return refuse(*problem)
+        sender = await _conversation(caller)
+        # Only narrows (any agent can write a label); the observer's server check is the guard.
+        wrapper = (sender.labels or {}).get(_WRAPPER_LABEL) if sender is not None else None
+        if wrapper not in _PAIR_CARD_WRAPPERS:
+            return refuse(409, "this chat's pop-ups do not say which server asks")
+        conv = await _conversation(target)
+    except Exception:  # noqa: BLE001 (cannot tell, so today's card)
+        _logger.warning("pair ask failed", exc_info=True)
+        return refuse(409, "the two chats could not be checked")
+    title = question_shape.clean_title(str((conv.title if conv else "") or "")) or body.target
+    message, schema = chat_pairs.send_card(title, body.text, always=True)
+    ask, why = await asyncio.to_thread(
+        chat_pairs.add_ask,
+        chat_pairs.shared_state(),
+        caller=caller,
+        target=target,
+        user=user,
+        message=message,
+        schema=schema,
+    )
+    if ask is None:
+        return refuse(409, why)
+    return {"ask": ask, "message": message, "schema": schema}
+
+
+@router.get("/pair-notes/asks/{ask}", response_model=None)
+async def pair_note_ask_result(
+    ask: Annotated[str, Path(min_length=1, max_length=100)],
+    caller: Annotated[str, Query(min_length=1, max_length=100)],
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """Whether the card of *ask* turned the pair on: ``on`` true or false, or null with a why
+    when that is not known yet. Read only."""
+    if not await _may_write_session(user, caller):
+        return _error(403, ErrorCode.FORBIDDEN, "you may not write in this chat")
+    state = chat_pairs.shared_state()
+    # The observer runs beside the resolve request, so give it a moment.
+    tries = max(int(PAIR_WAIT_S / relay.PICK_WAIT_S), 1)
+    for attempt in range(tries + 1):
+        row = await asyncio.to_thread(chat_pairs.read_ask, state, ask)
+        if row is None or (row["user"], row["caller"]) != (user, chat_pairs.bare(caller)):
+            return {
+                "on": False,
+                "why": "the two chats were stopped, or this card is no longer waiting",
+            }
+        if row.get("on") or "why" in row:
+            return {"on": bool(row.get("on")), "why": row.get("why")}
+        if attempt < tries:
+            await asyncio.sleep(relay.PICK_WAIT_S)
+    return {"on": None, "why": "not known yet: the answer to the card has not been recorded"}
 
 
 async def _start_session(
@@ -11148,6 +11384,12 @@ async def _start_session(
     note = {"note": MASTER_STANDALONE_NOTE} if from_master else {}
     key = _session_key(body)
     live = _live_session(visible, labels.ORCH_KEY, key)
+    if live is not None and (who := _acl_user(user)) is not None:
+        # Only a chat the caller owns (2026-12-31, review): anyone can make one with a key they
+        # work out and share it, and the caller would then go on in a chat that is not theirs.
+        own_rows = await asyncio.to_thread(lambda: sessions.list_top_level(owned_by=who))
+        owned = {row.id for row in own_rows}
+        live = _live_session([row for row in visible if row.id in owned], labels.ORCH_KEY, key)
     if live is not None:
         return _existing(live) | {"key": key} | note
     parent = labels.orch_parent({labels.ORCH: body.orchestrator} if body.orchestrator else None)
@@ -12549,15 +12791,38 @@ async def get_git_mode(
 ) -> dict[str, Any] | JSONResponse:
     """The chat's Git mode for the composer chip: ``mode``, its ``label``, whether it is the
     ``default`` (nothing stored) and ``lead_id`` when the chat is a family child, whose mode is
-    its lead's. Any caller who may open the session. 503 when the store cannot be read."""
+    its lead's, and ``may_run_bridge`` (:func:`_may_run_bridge`, GET only). Any caller who may
+    open the session. 503 when the store cannot be read."""
     if await _conversation(session_id) is None or not await _may_open_session(
         request, user, session_id
     ):
         return _not_found(f"no session {session_id}")
     try:
-        return _git_mode_view(await _git_mode_of(session_id))
+        view = _git_mode_view(await _git_mode_of(session_id))
     except git_mode.StoreError:
         return _git_mode_store_down("the chat's Git mode is not shown")
+    return {**view, "may_run_bridge": await _may_run_bridge(session_id)}
+
+
+async def _may_run_bridge(session_id: str) -> bool:
+    """:func:`git_mode.may_run_bridge` for this chat; false when anything cannot be read."""
+
+    def read() -> bool:
+        store = get_conversation_store()
+        return git_mode.may_run_bridge(
+            git_mode.shared_state(),
+            store,
+            session_id,
+            lambda: scheduled_quiet.fired_by_schedule(store, session_id),
+        )
+
+    try:
+        return await asyncio.to_thread(read)
+    except Exception:  # noqa: BLE001 (the mode is still answered)
+        _logger.warning(
+            "git mode: could not tell whether %s may run a bridge", session_id, exc_info=True
+        )
+        return False
 
 
 @router.put(
@@ -12576,7 +12841,8 @@ async def set_git_mode(
 
     A family child is refused with 409 and its ``lead_id``: it uses its lead's mode. A change
     posts one fixed server note into the chat (:data:`git_mode.NUDGE_TEXTS`) so an idle chat
-    learns of it; an archived, parked or closed chat, and a master chat set to Off, get none.
+    learns of it; an archived, parked or closed chat, a master chat set to Off, and a chat
+    created moments ago with no message yet get none.
     Refused (403) where the browser check has no session cookie to look at.
     """
     if (unchecked := await _cookie_unchecked(request, user)) is not None:
@@ -12627,6 +12893,30 @@ async def set_git_mode(
     return answer
 
 
+#: How long after its creation an empty chat still counts as waiting for its first message; a
+#: sandbox can take over a minute between the two.
+_NOT_STARTED_S = 120
+
+
+async def _not_started(conv: Conversation, session_id: str) -> bool:
+    """Whether the chat was just created and holds no message yet. The New session screen sets
+    the mode before the first message (2026-12-31), and a note then would wake the chat ahead of
+    it. An older empty chat may have started: a native terminal chat mirrors its first web
+    message late. A missing or odd creation time, or a failed read, is a no, so the note still
+    goes out."""
+    born = getattr(conv, "created_at", None)
+    if not isinstance(born, int | float) or not 0 <= time.time() - born < _NOT_STARTED_S:
+        return False
+    try:
+        page = await asyncio.to_thread(
+            get_conversation_store().list_items, session_id, limit=1, order="desc", type="message"
+        )
+    except Exception:  # noqa: BLE001 (cannot tell, so the chat is told)
+        _logger.warning("git mode: message read failed for %s", session_id, exc_info=True)
+        return False
+    return not page.data
+
+
 async def _git_mode_nudge(request: Request, conv: Conversation, session_id: str, mode: str) -> str:
     """Post the mode's fixed note into the chat as the owner; answers ``posted`` or why not."""
     status = labels.status_of(conv.labels)
@@ -12634,6 +12924,8 @@ async def _git_mode_nudge(request: Request, conv: Conversation, session_id: str,
         return f"skipped: the chat is {'archived' if conv.archived else status}"
     if await asyncio.to_thread(master_mode.master_off, session_id):
         return "skipped: the master chat is Off"
+    if await _not_started(conv, session_id):
+        return "skipped: the chat has not started"
     try:
         posted = await _loopback_post(
             request,
@@ -12690,6 +12982,22 @@ async def claim_session_branch(
     }
 
 
+async def _carried_look_needs_read(
+    url: str, pulled: git_mode_pulls.PullRead, asked_at: float
+) -> bool:
+    """Whether *pulled* is older than this request (*asked_at*) while canonical *url*'s stored
+    look approval has carried, or would carry to the head it shows: that answer needs a read of
+    its own (:func:`git_mode.gate_read`)."""
+    if pulled.pull is None or pulled.read_at is None or pulled.read_at >= asked_at:
+        return False
+    try:
+        look = await asyncio.to_thread(git_mode.look_approval, git_mode.shared_state(), url)
+    except git_mode.StoreError:
+        return False  # the gate's own read of the store asks
+    head = str((pulled.pull.get("head") or {}).get("sha") or "").lower()
+    return look is not None and ("seen" in look or look["head"] != head)
+
+
 @router.get("/git-mode", response_model=None)
 async def git_mode_for_pull(
     request: Request,
@@ -12729,8 +13037,10 @@ async def git_mode_for_pull(
     ``look_approved`` is true only when a look approval is stored for exactly ``head``, the user
     who approved it holds the owner grant on every live tracking and floor lead (a deleted or
     ownerless lead is skipped), and ``ask_reason`` is ``mode`` or ``null``. The first read that
-    sees another head or a closed pull request deletes the approval for good. ``head`` is
-    GitHub's head SHA now, ``null`` when unread.
+    sees another head or a closed pull request deletes the approval for good, unless GitHub shows
+    that the new commits touch no screen (:mod:`.look_carry`): then it moves to the new head.
+    A look approval that moved counts only on a read of GitHub made for this request.
+    ``head`` is GitHub's head SHA now, ``null`` when unread.
     """
     raw = pr.strip()
     url = master_mode.canonical_pr(raw) if _GITHUB_PULL_URL.fullmatch(raw) else None
@@ -12749,7 +13059,12 @@ async def git_mode_for_pull(
         found.outside_policy = True
         return git_mode.gate_answer(url, found)
     # The pull request first, so the store is read after every await (one store lock).
+    asked_at = time.time()
     pulled = await git_mode_pulls.read(url, _read_pull)
+    if await _carried_look_needs_read(url, pulled, asked_at):
+        again = await git_mode_pulls.read(url, _read_pull, fresh=True)
+        if again.pull is not None:
+            pulled = again  # else the older read answers, and a carried look does not count
     pull = pulled.pull
     sha = str(((pull or {}).get("head") or {}).get("sha") or "").lower()
     found.head = sha if master_mode.full_sha(sha) else None
@@ -12767,6 +13082,8 @@ async def git_mode_for_pull(
             "so it asks the owner."
         )
     pull_state = prs.pull_state(pull) if pull is not None else None
+    found.pull_state = pull_state
+    proof = await look_carry.prove(url, pull) if pull is not None else None
     try:
         read = await asyncio.to_thread(
             git_mode.gate_read,
@@ -12776,6 +13093,10 @@ async def git_mode_for_pull(
             pull_state,
             found.head,
             observed_at=pulled.read_at,
+            merged_at=git_mode.merged_at_of(url, pull),
+            proof=proof,
+            needs_look=pull is not None and look_carry.asks_look(pull),
+            asked_at=asked_at,
         )
     except git_mode.StoreError:
         _logger.warning("git mode: the store could not be read or saved", exc_info=True)
@@ -12824,6 +13145,39 @@ async def git_mode_for_pull(
         )
         found.away_head_ok = checked == found.head
     return git_mode.gate_answer(url, found)
+
+
+@router.get("/git-mode/merged", response_model=None, dependencies=[Depends(require_ae_user)])
+async def git_mode_of_merged_pull(
+    pr: Annotated[str, Query(max_length=300)],
+) -> dict[str, Any] | JSONResponse:
+    """The Git mode a pull request merged under, from the store alone (2026-12-31): exactly
+    ``{"pr", "merged", "mode"}``. ``merged`` is true only once the server noted the merge;
+    ``mode`` is the strictest its chats held then, or ``null`` when that is unknown. Any
+    signed-in caller, as ``GET /v1/ae/git-mode``; a 400 for any other URL, a 503 when the store
+    cannot be read."""
+    raw = pr.strip()
+    url = master_mode.canonical_pr(raw) if _GITHUB_PULL_URL.fullmatch(raw) else None
+    if url is None or prs.parse_pull_url(url) is None:
+        return _error(
+            400,
+            ErrorCode.INVALID_INPUT,
+            "pr must be a pull request URL of the form https://github.com/<owner>/<repo>/pull/<n>.",
+        )
+    merged, mode = False, None
+    if git_mode.policy_covers(url):
+        try:
+            merged, mode = await asyncio.to_thread(
+                git_mode.merged_record, git_mode.shared_state(), url
+            )
+        except git_mode.StoreError:
+            return _error(
+                503,
+                ErrorCode.INTERNAL_ERROR,
+                "The server's Git mode file cannot be read, so the mode this pull request "
+                "merged under is not known. Check the server log.",
+            )
+    return {"pr": url, "merged": merged, "mode": mode}
 
 
 @router.post(
@@ -13737,6 +14091,7 @@ async def _record_yes(
     if pull_state != "open" or head != sha:
         # Saved before answering, so a force-push back to this head cannot revive a yes or a
         # look approval the gate already voided.
+        proof = await look_carry.prove(url, pull)
         yeses: dict[str, dict[str, Any]] = {}
         try:
             voided = await asyncio.to_thread(
@@ -13747,6 +14102,9 @@ async def _record_yes(
                 pull_state,
                 observed_at=read_at,
                 yes_out=yeses,
+                merged_at=git_mode.merged_at_of(url, pull),
+                proof=proof,
+                needs_look=look_carry.asks_look(pull),
             )
         except git_mode.StoreError:
             return _git_mode_store_down("nothing was recorded")
@@ -16500,6 +16858,552 @@ async def shorts_review_fix(
     return await _shorts_run(lambda: shorts_review.fix(video, body.rev, body.fix, "reid"))
 
 
+# ── Videos and blog post approval (2026-12-31, videos.py) ──────────────────────────────────────
+#
+# Box routes (packet, picture, take, finish) are admin only like the Shorts ones; the answer also
+# needs a browser click, so an agent holding a token cannot publish or skip a post.
+
+
+async def _videos_run(call: Callable[[], Any]) -> Any:
+    """Run a store call off the event loop; refusals and a failed save become answers."""
+    try:
+        return await asyncio.to_thread(call)
+    except videos.VideosError as exc:
+        code = {404: ErrorCode.NOT_FOUND, 409: ErrorCode.CONFLICT}.get(
+            exc.status, ErrorCode.INVALID_INPUT if exc.status < 500 else ErrorCode.INTERNAL_ERROR
+        )
+        content: dict[str, Any] = {"error": {"code": code, "message": exc.message}}
+        if exc.state is not None:
+            content["state"] = exc.state  # top level, as the streams site sends it
+        return JSONResponse(status_code=exc.status, content=content)
+    except OSError as exc:
+        _logger.warning("videos state not saved: %s", exc)
+        return _error(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            f"could not save the Videos state ({exc}); check /data is writable and retry.",
+        )
+
+
+def _videos_off() -> JSONResponse:
+    return _error(
+        404, ErrorCode.NOT_FOUND, "Videos is not turned on here; list videos in AE_PRIVATE_CARDS."
+    )
+
+
+# Video checks (2026-12-31, video_checks.py). Registered before /videos/{slug}, so "checks" is
+# never read as a post. Ticks and the HC blog request need a browser click.
+
+
+@router.get("/videos/checks", response_model=None)
+async def video_checks_list(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Coming and recent videos with their squares, under the extension bridge's size cap."""
+    if (refused := await _admin_only(request, user, "see the video checks")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(video_checks.list_checks)
+
+
+@router.get("/videos/checks/older", response_model=None)
+async def video_checks_older(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    page: Annotated[int, Query(ge=1, le=1000)] = 1,
+    channel: Literal["ae", "hc"] | None = None,
+) -> dict[str, Any] | JSONResponse:
+    """The older videos that miss something."""
+    if (refused := await _admin_only(request, user, "see the video checks")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: video_checks.list_older(page, channel))
+
+
+@router.get("/videos/checks/jobs", response_model=None)
+async def video_checks_jobs(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """Every job behind the videos."""
+    if (refused := await _admin_only(request, user, "see the video jobs")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: video_checks.list_jobs(reminders.job_rows()))
+
+
+@router.get("/videos/checks/{video}", response_model=None)
+async def video_checks_detail(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """One video's checks, ticks and blog state."""
+    if (refused := await _admin_only(request, user, "see a video's checks")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: video_checks.detail(video))
+
+
+@router.get("/videos/checks/{video}/thumb/{part}", response_model=None)
+async def video_checks_thumb(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+    part: Annotated[int, Path(ge=0, le=1000)],
+) -> dict[str, Any] | JSONResponse:
+    """One base64 part of a thumbnail."""
+    if (refused := await _admin_only(request, user, "see a video's thumbnail")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: video_checks.picture_part(video, part))
+
+
+@router.post("/videos/checks/packet", **_SOCIAL_POST)
+async def video_checks_packet(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The box's read (``video_checks_relay put``); ticks are kept."""
+    if (refused := await _admin_only(request, user, "send the video checks")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    raw = await _capped_body(request, video_checks.MAX_PACKET_BYTES)
+    if raw is None:
+        return _error(413, ErrorCode.INVALID_INPUT, "The video checks packet is over 256 KB.")
+    return await _videos_run(lambda: video_checks.put_packet(raw))
+
+
+@router.post("/videos/checks/picture", **_SOCIAL_POST)
+async def video_checks_picture_put(
+    request: Request,
+    body: video_checks.PictureIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """One part of a thumbnail the packet asked for."""
+    if (refused := await _admin_only(request, user, "send a video's thumbnail")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_checks.put_picture(body))
+
+
+@router.post("/videos/checks/blog/take", **_SOCIAL_POST)
+async def video_checks_take(
+    request: Request,
+    body: _ShortsTake,  # noqa: ARG001 (an empty body, so a stray field is refused)
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """The next HC blog draft for the box to start, ``{}`` when none."""
+    if (refused := await _admin_only(request, user, "take a blog request")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(video_checks.take)
+
+
+@router.post("/videos/checks/blog/finish", **_SOCIAL_POST)
+async def video_checks_finish(
+    request: Request,
+    body: video_checks.FinishIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """How a taken blog request ended, or which run is working on it. 409 for a stale run."""
+    if (refused := await _admin_only(request, user, "finish a blog request")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_checks.finish(body))
+
+
+@router.post("/videos/checks/{video}/tick", **_SHORTS_CLICK)
+async def video_checks_tick(
+    request: Request,
+    body: video_checks.TickIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Reid's own tick for one Studio step. Browser click only."""
+    if (refused := await _admin_only(request, user, "tick a Studio step")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_checks.tick(video, body))
+
+
+@router.post("/videos/checks/{video}/blog", **_SHORTS_CLICK)
+async def video_checks_blog(
+    request: Request,
+    body: _ShortsTake,  # noqa: ARG001 (an empty body)
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Put an HC video on the AE blog (queue its draft). Browser click only."""
+    if (refused := await _admin_only(request, user, "put a video on the blog")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_checks.ask_blog(video))
+
+
+# Drafts of chapters, captions and the first comment (2026-12-31, video_drafts.py). Registered
+# before /videos/{slug} like the checks. An answer and its undo need a browser click.
+
+
+@router.post("/videos/drafts/packet", **_SOCIAL_POST)
+async def video_drafts_packet(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The box's drafts (``video_drafts_relay put``)."""
+    if (refused := await _admin_only(request, user, "send the video drafts")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    raw = await _capped_body(request, video_drafts.MAX_PACKET_BYTES)
+    if raw is None:
+        return _error(413, ErrorCode.INVALID_INPUT, "The video drafts packet is over 256 KB.")
+    return await _videos_run(lambda: video_drafts.put_packet(raw))
+
+
+@router.post("/videos/drafts/take", **_SOCIAL_POST)
+async def video_drafts_take(
+    request: Request,
+    body: _ShortsTake,  # noqa: ARG001 (an empty body, so a stray field is refused)
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """The next answered draft for the box to publish, ``{}`` when none."""
+    if (refused := await _admin_only(request, user, "take a video draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(video_drafts.take)
+
+
+@router.post("/videos/drafts/finish", **_SOCIAL_POST)
+async def video_drafts_finish(
+    request: Request,
+    body: video_drafts.FinishIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """How a taken draft ended. 409 for a stale run."""
+    if (refused := await _admin_only(request, user, "finish a video draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_drafts.finish(body))
+
+
+@router.post("/videos/checks/{video}/drafts/{part}", **_SHORTS_CLICK)
+async def video_drafts_answer(
+    request: Request,
+    body: video_drafts.AnswerIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+    part: Literal["chapters", "captions", "comment"],
+) -> dict[str, Any] | JSONResponse:
+    """Publish or skip one draft. Browser click only."""
+    if (refused := await _admin_only(request, user, "answer a video draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_drafts.answer(video, part, body))
+
+
+@router.post("/videos/checks/{video}/drafts/{part}/undo", **_SHORTS_CLICK)
+async def video_drafts_undo(
+    request: Request,
+    body: video_drafts.UndoIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+    part: Literal["chapters", "captions", "comment"],
+) -> dict[str, Any] | JSONResponse:
+    """Take a skip back. Browser click only."""
+    if (refused := await _admin_only(request, user, "take back a skipped draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: video_drafts.undo(video, part, body))
+
+
+# A stream's YouTube details and the channel report (2026-12-31, stream_details.py). Also before
+# /videos/{slug}. The presses need a browser click. The stream list is read before the store is.
+
+
+@router.get("/videos/streams", response_model=None)
+async def stream_details_list(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    ids: Annotated[str, Query(max_length=300)] = "",
+) -> dict[str, Any] | JSONResponse:
+    """``{video: {state, needs}}`` for the stream list's rows."""
+    if (refused := await _admin_only(request, user, "see the stream details")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    known = await stream_details.streams(stale=True)
+    return await _videos_run(lambda: stream_details.summary(ids, known))
+
+
+@router.get("/videos/streams/{video}", response_model=None)
+async def stream_details_view(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """One stream's draft and state."""
+    if (refused := await _admin_only(request, user, "see a stream's details")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    known = await stream_details.streams(stale=True)
+    return await _videos_run(lambda: stream_details.view(video, known))
+
+
+@router.post("/videos/streams/take", **_SOCIAL_POST)
+async def stream_details_take(
+    request: Request,
+    body: _ShortsTake,  # noqa: ARG001 (an empty body, so a stray field is refused)
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """The next job for the box, ``{}`` when none."""
+    if (refused := await _admin_only(request, user, "take a stream job")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    known = await stream_details.streams()
+    return await _videos_run(lambda: stream_details.take(known))
+
+
+@router.post("/videos/streams/finish", **_SOCIAL_POST)
+async def stream_details_finish(
+    request: Request,
+    body: stream_details.FinishIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """How a taken job ended. 409 for a stale run."""
+    if (refused := await _admin_only(request, user, "finish a stream job")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: stream_details.finish(body))
+
+
+@router.post("/videos/streams/{video}/draft", **_SHORTS_CLICK)
+async def stream_details_draft(
+    request: Request,
+    body: stream_details.RevIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Browser click only."""
+    if (refused := await _admin_only(request, user, "ask for a stream draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    known = await stream_details.streams()
+    return await _videos_run(lambda: stream_details.ask_draft(video, known, body))
+
+
+@router.post("/videos/streams/{video}/publish", **_SHORTS_CLICK)
+async def stream_details_publish(
+    request: Request,
+    body: stream_details.PublishIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Browser click only."""
+    if (
+        refused := await _admin_only(request, user, "put a stream's details on YouTube")
+    ) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    known = await stream_details.streams()
+    return await _videos_run(lambda: stream_details.publish(video, known, body))
+
+
+@router.post("/videos/streams/{video}/dismiss", **_SHORTS_CLICK)
+async def stream_details_dismiss(
+    request: Request,
+    body: stream_details.RevIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Browser click only."""
+    if (refused := await _admin_only(request, user, "dismiss a stream draft")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    known = await stream_details.streams()
+    return await _videos_run(lambda: stream_details.dismiss(video, known, body))
+
+
+@router.post("/videos/streams/{video}/reopen", **_SHORTS_CLICK)
+async def stream_details_reopen(
+    request: Request,
+    body: stream_details.RevIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    video: Annotated[str, Path(pattern=video_checks.VIDEO_ID)],
+) -> dict[str, Any] | JSONResponse:
+    """Browser click only."""
+    if (refused := await _admin_only(request, user, "open a stream draft again")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    known = await stream_details.streams()
+    return await _videos_run(lambda: stream_details.reopen(video, known, body))
+
+
+@router.post("/videos/report", **_SOCIAL_POST)
+async def channel_report_put(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The box's channel report (``stream_details_relay report``)."""
+    if (refused := await _admin_only(request, user, "send the channel report")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    raw = await _capped_body(request, stream_details.MAX_REPORT_BYTES)
+    if raw is None:
+        return _error(413, ErrorCode.INVALID_INPUT, "The channel report is over 256 KB.")
+    return await _videos_run(lambda: stream_details.put_report(raw))
+
+
+@router.get("/videos/report", response_model=None)
+async def channel_report_get(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    date: Annotated[str | None, Query(max_length=10)] = None,
+    part: Annotated[int, Query(ge=1, le=100)] = 1,
+) -> dict[str, Any] | JSONResponse:
+    """One report and the dates there are; a long text comes in parts."""
+    if (refused := await _admin_only(request, user, "see the channel report")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: stream_details.report(date, part))
+
+
+@router.get("/videos", response_model=None)
+async def videos_list(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The rows, waiting first, under the extension bridge's size cap."""
+    if (refused := await _admin_only(request, user, "see the videos")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(videos.list_videos)
+
+
+@router.get("/videos/{slug}", response_model=None)
+async def videos_detail(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    slug: Annotated[str, Path(pattern=videos.SLUG)],
+) -> dict[str, Any] | JSONResponse:
+    """One row in full."""
+    if (refused := await _admin_only(request, user, "see a video")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: videos.detail(slug))
+
+
+@router.get("/videos/{slug}/picture/{kind}/{part}", response_model=None)
+async def videos_picture(
+    request: Request,
+    user: Annotated[str | None, Depends(require_ae_user)],
+    slug: Annotated[str, Path(pattern=videos.SLUG)],
+    kind: Literal["thumb", "wide", "phone"],
+    part: Annotated[int, Path(ge=0, le=1000)],
+) -> dict[str, Any] | JSONResponse:
+    """One base64 part of a picture, at most 24,000 characters."""
+    if (refused := await _admin_only(request, user, "see a video's picture")) is not None:
+        return refused
+    if not videos.enabled():
+        return admin_cards.off_answer(videos.CARD_ID)
+    return await _videos_run(lambda: videos.picture_part(slug, kind, part))
+
+
+@router.post("/videos/packet", **_SOCIAL_POST)
+async def videos_packet(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The box's rows (``videos_relay put``); answers are kept. Lists the pictures needed."""
+    if (refused := await _admin_only(request, user, "send the videos")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    raw = await _capped_body(request, videos.MAX_PACKET_BYTES)
+    if raw is None:
+        return _error(413, ErrorCode.INVALID_INPUT, "The videos packet is over 256 KB.")
+    return await _videos_run(lambda: videos.put_packet(raw))
+
+
+@router.post("/videos/picture", **_SOCIAL_POST)
+async def videos_picture_put(
+    request: Request,
+    body: videos.PictureIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """One part of a picture the packet asked for."""
+    if (refused := await _admin_only(request, user, "send a video's picture")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: videos.put_picture(body))
+
+
+@router.post("/videos/take", **_SOCIAL_POST)
+async def videos_take(
+    request: Request,
+    body: _ShortsTake,  # noqa: ARG001 (an empty body, so a stray field is refused)
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """The next answer for the box to publish or skip, ``{}`` when none."""
+    if (refused := await _admin_only(request, user, "take a video answer")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(videos.take)
+
+
+@router.post("/videos/finish", **_SOCIAL_POST)
+async def videos_finish(
+    request: Request,
+    body: videos.FinishIn,
+    user: Annotated[str | None, Depends(require_ae_user)],
+) -> dict[str, Any] | JSONResponse:
+    """How a taken answer ended, or which run is working on it. 409 for a stale run."""
+    if (refused := await _admin_only(request, user, "finish a video answer")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    return await _videos_run(lambda: videos.finish(body))
+
+
+@router.post("/videos/{slug}/answer", **_SHORTS_CLICK)
+async def videos_answer(
+    request: Request,
+    body: videos.AnswerIn,
+    user: Annotated[str | None, Depends(require_browser_caller)],
+    slug: Annotated[str, Path(pattern=videos.SLUG)],
+) -> dict[str, Any] | JSONResponse:
+    """Publish or skip one post, as the Admin Center's owner. Browser click only; the first
+    answer wins and a second or stale one is 409 with the current row."""
+    if (refused := await _admin_only(request, user, "answer a blog post")) is not None:
+        return refused
+    if not videos.enabled():
+        return _videos_off()
+    result = await _videos_run(lambda: videos.answer(slug, body, "reid", "Reid"))
+    return result if isinstance(result, JSONResponse) else {"video": result}
+
+
 # ── YouTube comments inbox (2026-12-09, Social full view Comments tab; social_comments.py) ───
 
 
@@ -16956,13 +17860,25 @@ class AttentionIssueAct(BaseModel):
     """``POST /v1/ae/attention/issue-act``: an issue row's in-place action (2026-12-09).
 
     Only the item's id: the repo and the issue number are the server's own cached read's.
+    ``filed`` (with an optional ``reference``), ``step`` (with the step's index) and ``draft``
+    are an area's (2026-12-30).
     """
 
     model_config = ConfigDict(extra="forbid")
 
     id: str = _ATTENTION_ID
-    action: Literal["reviewed", "approve", "prune"]
+    action: Literal["reviewed", "approve", "prune", "filed", "step", "draft"]
     fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+    reference: str | None = Field(default=None, max_length=200)
+    step: int | None = Field(default=None, ge=0, lt=areas.STEPS_MAX, strict=True)
+
+    @model_validator(mode="after")
+    def _own_fields(self) -> AttentionIssueAct:
+        if self.reference is not None and self.action != "filed":
+            raise ValueError("reference goes only with the action filed")
+        if (self.step is not None) != (self.action == "step"):
+            raise ValueError("step goes with the action step, and only with it")
+        return self
 
 
 class AttentionTakeOn(BaseModel):
@@ -17193,6 +18109,16 @@ async def _attention_working(user: str | None) -> dict[str, dict[str, Any]]:
     }
 
 
+@router.get("/reminders", response_model=None)
+async def reminders_view(
+    request: Request, user: Annotated[str | None, Depends(require_ae_user)]
+) -> dict[str, Any] | JSONResponse:
+    """The reminders loop's state: mode, tasks, what is held or paused, and its log (admins)."""
+    if (refused := await _admin_only(request, user, "see the reminders")) is not None:
+        return refused
+    return await asyncio.to_thread(reminders.view)
+
+
 @router.get("/attention", response_model=None)
 async def attention_list(
     request: Request,
@@ -17261,8 +18187,12 @@ async def _attention_note(
     logged and never fails the action (history is a record, not a gate). *chat* is the session a
     ``chat-started`` event started."""
     try:
+        # Never an issue only its owner may know of (2026-12-30, attention.loggable).
+        ids = await attention.loggable([i for i, _what in entries])
         await attention_log.store().add_events(
-            [(attention_log.key_for(i, login), what, login) for i, what in entries], now, chat
+            [(attention_log.key_for(i, login), what, login) for i, what in entries if i in ids],
+            now,
+            chat,
         )
     except (attention_log.LogUnreadable, OSError) as exc:
         _logger.warning("attention: event not recorded (%s)", type(exc).__name__)
@@ -17285,7 +18215,7 @@ async def attention_dismiss(
     body: AttentionDismiss,
     user: Annotated[str | None, Depends(require_ae_user)],
 ) -> dict[str, Any] | JSONResponse:
-    """Hide one item for the caller until it gets worse or expires (3 days urgent, 14 review)."""
+    """Hide one item for the caller until it gets worse or expires (``returns_at``)."""
     item_id = body.id
     login, sources, _ = await _attention_viewer(request, user)
     now = datetime.now(UTC)
@@ -17313,6 +18243,7 @@ async def attention_dismiss(
             state=item["state"],
             reason=reason,
             now=now,
+            expires=attention_dismissals.returns_at(item, now),
         )
     except attention_dismissals.DismissalsUnreadable as exc:
         return _error(503, CODE_ATTENTION_UNREADABLE, str(exc))
@@ -17356,7 +18287,8 @@ async def attention_issue_act(
     body: AttentionIssueAct,
     user: Annotated[str | None, Depends(require_browser_caller)],
 ) -> dict[str, Any] | JSONResponse:
-    """Mark reviewed, Approve or Run prune on one GitHub issue row (2026-12-09, phase 2).
+    """Mark reviewed, Approve or Run prune on one GitHub issue row (2026-12-09, phase 2), and
+    the actions an area adds for its own rows (2026-12-30).
 
     Admins only, from a browser click (:func:`~ae_omni_policies.auth.require_browser_caller`):
     these write to GitHub with the server's token. The item is looked up in the caller's own
@@ -17369,7 +18301,10 @@ async def attention_issue_act(
         return refused
     item_id = body.id
     login, sources, _ = await _attention_viewer(request, user)
-    if not item_id.startswith("issues:"):
+    area = areas.for_action(body.action)
+    # An area's action with no such area loaded has no row to act on.
+    source = area.id if area else "issues" if body.action in git_issues.ACT_LABELS else None
+    if source is None or not item_id.startswith(f"{source}:"):
         return _attention_missing(item_id)
     item, _reading = await attention.find(item_id, sources, datetime.now(UTC), login=login)
     if item is None:
@@ -17377,26 +18312,47 @@ async def attention_issue_act(
     # The press log had no line for these GitHub writes (2026-12-18).
     state = item.get("state") or {}
     request.state.press = {
-        "issue": f"{state.get('repo')}#{state.get('number')}".lower(),
+        # A private issue of an area is not named in it (2026-12-30).
+        "issue": "private"
+        if item.get("private")
+        else f"{state.get('repo')}#{state.get('number')}".lower(),
         "action": body.action,
     }
     try:
-        answer = await git_issue_actions.act(item, body.action, body.fingerprint, login)
+        answer = await git_issue_actions.act(
+            item, body.action, body.fingerprint, login, reference=body.reference, step=body.step
+        )
     except git_issue_actions.ActError as exc:
         # nothing_written tells the page whether it may say "Nothing changed on GitHub".
         return _error(exc.status, exc.code, exc.message, nothing_written=not exc.unsure)
     _press_wrote(request)
+    if area:
+        try:
+            behind = area.acted(body.action)
+        except Exception as exc:  # noqa: BLE001 (the write is made; the lists are read again)
+            _logger.warning(
+                "issue action: %s did not take the news (%s)", source, type(exc).__name__
+            )
+            behind = True
+        if not behind:
+            return answer
     # Done or already done on GitHub: the held list is behind. The row's action is marked done
     # so no list offers it again, and the Git read is awaited (up to ISSUE_ACT_REFRESH_S) so the
     # page's reload right after this answer shows the new state; a slower read finishes in the
     # background (review fix, 2026-12-09).
     git_issue_actions.mark_done(body.fingerprint)
-    task = asyncio.create_task(git_center.refresh_now(login, mine=False))
-    _GIT_REFRESH_TASKS.add(task)
-    task.add_done_callback(_GIT_REFRESH_TASKS.discard)
+    task = _reread_git(login)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(asyncio.shield(task), ISSUE_ACT_REFRESH_S)
     return answer
+
+
+def _reread_git(login: str | None) -> asyncio.Task[Any]:
+    """Start a background read of the Git card for *login*, kept until it ends."""
+    task = asyncio.create_task(git_center.refresh_now(login, mine=False))
+    _GIT_REFRESH_TASKS.add(task)
+    task.add_done_callback(_GIT_REFRESH_TASKS.discard)
+    return task
 
 
 async def _issue_item(
@@ -17431,20 +18387,51 @@ async def attention_issue(
 ) -> dict[str, Any] | JSONResponse:
     """One GitHub issue or pull request as the opened Needs you row shows it (2026-12-11).
 
-    Admins only; sources ``issues`` and ``community`` only. The text is raw markdown with the
-    pictures taken out (``pictures`` lists up to four by index; ``/attention/issue/picture``
-    serves them), the last three replies, and a task-list count. One read of GitHub per item per
-    minute (``issue_reader.py``). The answer stays under 30,000 characters.
+    Admins only; sources ``issues``, ``community`` and an area's only. The text is raw
+    markdown with the pictures taken out (``pictures`` lists up to four by index;
+    ``/attention/issue/picture`` serves them), the last three replies, and a task-list count. One
+    read of GitHub per item per minute (``issue_reader.py``). The answer stays under 30,000
+    characters.
     """
     if (refused := await _admin_only(request, user, "read a GitHub issue here")) is not None:
         return refused
-    item, missing = await _issue_item(request, user, id, ("issues", "community"))
+    item, missing = await _issue_item(request, user, id, ("issues", "community", *areas.ids()))
     if missing is not None or item is None:
         return missing or _attention_missing(id)
     try:
-        return (await issue_reader.read(item)).answer
+        found = await issue_reader.read_for(item, user or RESERVED_USER_LOCAL)
+        return found.answer if found is not None else _attention_missing(id)
     except issue_reader.ReaderError as exc:
         return _reader_error(exc)
+
+
+async def _start_area_chat(
+    request: Request, user: str | None, **fields: Any
+) -> dict[str, Any] | JSONResponse:
+    """A standalone chat an area starts for the caller, who passed the area's own checks."""
+    return await _start_session(request, SessionRequest(standalone=True, **fields), user)
+
+
+_AREA_HOST = areas.Host(
+    admin_only=_admin_only,
+    viewer=_attention_viewer,
+    missing=_attention_missing,
+    error=_error,
+    not_found=_not_found,
+    reread=_reread_git,
+    start_chat=_start_area_chat,
+)
+_mounted: set[str] = set()
+
+
+def _mount_area(area: areas.Area) -> None:
+    """An area's own routes, here so the route order does not depend on the area."""
+    if area.id not in _mounted:
+        area.mount(router, _AREA_HOST)
+        _mounted.add(area.id)
+
+
+areas.on_area(_mount_area)
 
 
 @router.get("/attention/issue/picture", response_model=None)
@@ -17462,11 +18449,14 @@ async def attention_issue_picture(
     """
     if (refused := await _admin_only(request, user, "read a GitHub issue here")) is not None:
         return refused
-    item, missing = await _issue_item(request, user, id, ("issues", "community"))
+    item, missing = await _issue_item(request, user, id, ("issues", "community", *areas.ids()))
     if missing is not None or item is None:
         return missing or _attention_missing(id)
     try:
-        return await issue_reader.picture(item, n, part)
+        found = await issue_reader.read_for(item, user or RESERVED_USER_LOCAL)
+        if found is None:
+            return _attention_missing(id)
+        return await issue_reader.picture(item, n, part, found)
     except issue_reader.ReaderError as exc:
         return _reader_error(exc)
     except social_visual.VisualError as exc:
@@ -17992,7 +18982,11 @@ async def issues_review_issue(
         )
     used = 0
     try:
-        answer = (await issue_reader.read(item)).answer
+        # One read for the check and the text: a second could be newer, and private by then.
+        read = await issue_reader.read_for(item, user or RESERVED_USER_LOCAL)
+        if read is None:
+            return _not_found(f"Issue {k} is not open for you any more; leave it out.")
+        answer = read.answer
         changed = str(item.get("fingerprint") or "") != item["recorded_fp"]
         text, used = issues_review.issue_text(
             k,
@@ -18553,7 +19547,13 @@ async def attention_bulk(
                     results.append({"id": item_id, "ok": False, "status": 422, "error": str(exc)})
                     continue
             records[item_id] = attention_dismissals.dismissal_record(
-                item["source"], item["scope"], item["tone"], item["state"], reason, now
+                item["source"],
+                item["scope"],
+                item["tone"],
+                item["state"],
+                reason,
+                now,
+                attention_dismissals.returns_at(item, now),
             )
         results.append({"id": item_id, "ok": True, "status": 200})
     if records:
@@ -18777,6 +19777,12 @@ async def attention_assign_post(
         and item_id not in {i["id"] for i in await attention.open_items(login, [reading], now)}
     ):
         return _attention_missing(item_id)
+    if item.get("private"):
+        return _error(
+            422,
+            CODE_ATTENTION_NO_ACTION,
+            "This item is yours alone and cannot be assigned. Use Dismiss or Snooze on its row.",
+        )
     if body.to is not None:
         admins = await attention_assign.current_admins(request, user)
         if admins is None:
@@ -18844,6 +19850,7 @@ async def attention_done(
     if not snap.ok:
         answer["unknown"].append("The activity log could not be read")
         return answer
+    snap = snap.without(await attention.private_ids())
     cutoff = now - timedelta(days=days)
     rows = [
         {k: d.get(k) for k in ("id", "source", "kind", "title", "done_at", "first_seen")}
@@ -18941,6 +19948,7 @@ async def _activity_read(
     if not snap.ok:
         frame["unknown"].append("The activity log could not be read")
         return frame, None, login, sources, can_chat, now
+    snap = snap.without(await attention.private_ids())
     return frame, snap, login, sources, can_chat, now
 
 
@@ -19061,7 +20069,7 @@ async def attention_history(
         return _attention_missing(id)
     if id.split(":", 1)[0] in admin_cards.off_sources():
         return _attention_missing(id)  # a card now off leaves its items out here as in /done
-    snap = await attention_log.store().snapshot()
+    snap = (await attention_log.store().snapshot()).without(await attention.private_ids())
     key = attention_log.key_for(id, login)
     # Only an item the caller can see: with a row in the log under a key that is theirs (a Done
     # item keeps its history), else in their current read (open, dismissed or snoozed). The log is
@@ -19388,6 +20396,9 @@ async def cards_settings(
                 "set_in_environment",
                 f"{name} is set in the server's environment; change it there.",
             )
+    # An area may keep a setting that guards its private issues to one login.
+    if why := areas.setting_refusal(items, user):
+        return _error(403, ErrorCode.FORBIDDEN, why)
     if body.id == "credit":
         # The window is checked on the values that would be in effect after this save.
         def effective(name: str) -> str | None:
@@ -19445,6 +20456,8 @@ DEBUG_ROUTERS: list[tuple[APIRouter, str, list[str]]] = [
     (held_messages.lifespan_router, "", ["ae"]),
     # No routes: posts the start card notes a restart cut off (PR 964 fix round 1, 2026-12-18).
     (start_notes_lifespan_router, "", ["ae"]),
+    # No routes: turns waiting Social items into tasks, or logs what it would (2026-12-31).
+    (reminders.lifespan_router, "", ["ae"]),
     # No routes: fires the one-time wake-ups chats set with schedule_wakeup (2026-12-15).
     (wakeups.lifespan_router, "", ["ae"]),
     # No routes: expires secret requests and tells each chat how its own ended (2026-12-16).
@@ -19458,6 +20471,9 @@ DEBUG_ROUTERS: list[tuple[APIRouter, str, list[str]]] = [
     # No routes: records the owner's pick on a master chat pop-up, the proof a relayed answer
     # was his own click (2026-11-27).
     (owner_confirm.lifespan_router, "", ["ae"]),
+    # No routes: writes an allowed chat pair on the owner's own click on the Send card, and
+    # drops the pairs of archived chats (2027-01-01).
+    (chat_pairs.lifespan_router, "", ["ae"]),
     # No routes: keeps a Stop's background shell count as a label, and posts the note
     # auto-resume sends when a host restart killed those shells (2026-11-23).
     (background_shells.lifespan_router, "", ["ae"]),

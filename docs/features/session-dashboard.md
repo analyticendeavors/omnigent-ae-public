@@ -43,9 +43,13 @@ Everything that waits on you comes first: an open fork gate, a question or appro
 
 ## A chat's progress, with a measured finish time
 
+<p align="center"><img src="../media/progress-track.jpg" alt="The progress line above the message box: one block for each open step, how many are left and the finish time"></p>
+
 A chat that works through several asks shows how far it is, in one line above the message box: a block for every open step (pink for running, amber for on you, grey for waiting), "14 left", a "3 on you" pill and the time the machine's work should be done, such as "~3:24 PM". On a phone the blocks become a thin line under the words, and the time gives way first.
 
 Press the line and the timeline opens. It leads with what is left and what is done today, then when the machine's work is done, then your own questions, then one line for each open ask that unfolds into its steps, each with who does it and how long it has left. A finished step stays for 48 hours. What changed since you last looked gets its own band.
+
+<p align="center"><img src="../media/progress-timeline.jpg" alt="The open timeline: what is left, when the machine work is done, and each ask with its steps"></p>
 
 **Where the time comes from.** Nobody types it in. The server sizes a step from how long finished steps of the same kind really took, this chat's own first, and lines the open steps up by how many can run at once.
 

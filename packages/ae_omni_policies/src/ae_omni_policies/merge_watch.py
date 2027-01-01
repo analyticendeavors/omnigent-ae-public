@@ -45,6 +45,15 @@ rabbit hole and the fork classifier recognize
 (:mod:`ae_omni_policies.continuation`), so a session in ``review`` with the
 slots full, or past four hours, still continues.
 
+Reviewer chats (2026-12-31): a merge also closes the reviewer chats of that pull request
+(``ae.status`` to ``reference``), since a finished review has nothing left to do and nothing
+else closed it. Only a family child labelled ``reviewer`` that tracked the pull request when it
+merged, once it is idle with nothing outstanding, and not while it tracks another pull request
+that is still open, judged on a scan begun after the merge. A reviewer working outside the pull
+request's worktree tracks nothing, so its title counts too (:func:`_add_titled_reviewers`)
+(:meth:`MergeWatcher._close_reviewers`, :func:`close_reviewer_live`). The auto-archive sweep then
+takes it off the list.
+
 Mounted through :data:`lifespan_router` in :data:`ae_omni_policies.router.DEBUG_ROUTERS`:
 FastAPI merges an included router's lifespan into the app's, so the watcher
 starts after upstream's own startup and stops with it, with no upstream patch.
@@ -64,7 +73,7 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -124,6 +133,11 @@ RATE_LIMIT_MAX_S = 3600.0
 #: Tries per note and session before it is given up (about an hour of backoff).
 MAX_POST_ATTEMPTS = 12
 MAX_POST_BACKOFF_S = 600.0
+#: Seconds between tries to close the reviewer chats of merged pull requests. One not closed
+#: :data:`PRUNE_SETTLED_S` after the merge stays open.
+CLOSE_INTERVAL_S = 60.0
+#: The closes of one try run side by side, so this bounds what they hold up the merge polls.
+CLOSE_TIMEOUT_S = 10.0
 #: Lifetime of the token minted to act as a session's owner.
 TOKEN_TTL_S = 300
 _LOOPBACK_TIMEOUT_S = 30.0
@@ -145,6 +159,9 @@ class Scan:
 Discover = Callable[[set[str]], Awaitable[Scan | None]]
 #: Post *text* into session *id*.
 Post = Callable[[str, str], Awaitable[PostOutcome]]
+#: Close session *id* if it is a finished reviewer; ``False`` to look at it again later. With
+#: ``True`` as second argument it is only looked at: it tracks, or may track, an open one.
+CloseReviewer = Callable[[str, bool], Awaitable[bool]]
 
 
 def enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -201,6 +218,7 @@ class StateFile:
         self.path = path
         self._memory: dict[str, dict[str, Any]] = {}
         self._conflicts: dict[str, dict[str, Any]] = {}
+        self._closing: dict[str, dict[str, Any]] = {}
 
     def load(self) -> dict[str, Watched]:
         """Every record; an unreadable file is logged and read as empty."""
@@ -230,11 +248,24 @@ class StateFile:
 
     def load_conflicts(self) -> dict[str, dict[str, Any]]:
         """The conflict entries (:mod:`ae_omni_policies.pr_conflicts`); none when unreadable."""
-        rows: Any = self._conflicts
+        return self._load_rows("conflicts", self._conflicts)
+
+    def load_closing(self) -> dict[str, dict[str, Any]]:
+        """Merged pull requests whose reviewer chats are still to close; none when unreadable."""
+        return {
+            key: {"at": float(row["at"]), "sessions": [str(sid) for sid in row["sessions"]]}
+            for key, row in self._load_rows("closing", self._closing).items()
+            if isinstance(row.get("at"), (int, float)) and isinstance(row.get("sessions"), list)
+        }
+
+    def _load_rows(
+        self, name: str, memory: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        rows: Any = memory
         if self.path is not None:
             try:
                 body = json.loads(self.path.read_text(encoding="utf-8"))
-                rows = body.get("conflicts") if isinstance(body, dict) else None
+                rows = body.get(name) if isinstance(body, dict) else None
             except (OSError, ValueError):
                 return {}  # :meth:`load` says why
         if not isinstance(rows, dict):
@@ -245,20 +276,23 @@ class StateFile:
         self,
         records: Mapping[str, Watched],
         conflicts: Mapping[str, Mapping[str, Any]] | None = None,
+        closing: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         """Replace the file with *records*; a failed write is logged, never raised."""
         rows = {key: asdict(record) for key, record in records.items()}
         held = dict(conflicts or {})
+        to_close = dict(closing or {})
         if self.path is None:
             self._memory = json.loads(json.dumps(rows))
             self._conflicts = json.loads(json.dumps(held))
+            self._closing = json.loads(json.dumps(to_close))
             return
         tmp: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".ae-merge-watch-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                body = {"version": 1, "prs": rows, "conflicts": held}
+                body = {"version": 1, "prs": rows, "conflicts": held, "closing": to_close}
                 json.dump(body, handle, separators=(",", ":"))
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -365,6 +399,7 @@ class MergeWatcher:
     :param clock: Epoch seconds (tests pin it).
     :param transport: An httpx transport for GitHub (tests mock it).
     :param release: Runs the presses held through GitHub's limit (:mod:`.kept_press`).
+    :param close_reviewer: Closes one finished reviewer chat after its pull request merged.
     """
 
     def __init__(
@@ -377,8 +412,10 @@ class MergeWatcher:
         clock: Callable[[], float] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         release: Callable[[], Awaitable[None]] | None = None,
+        close_reviewer: CloseReviewer | None = None,
     ) -> None:
         self._settings = settings
+        self._close_reviewer = close_reviewer
         self._release = release
         self._discover = discover
         self._post = post
@@ -387,6 +424,12 @@ class MergeWatcher:
         self._client = github.GitHubClient(settings, transport=transport)
         self.records: dict[str, Watched] = store.load()
         self.conflicts: dict[str, dict[str, Any]] = store.load_conflicts()
+        #: ``{pull request key: {"at": merge seen, "sessions": [ids not settled yet]}}``.
+        self.closing: dict[str, dict[str, Any]] = store.load_closing()
+        self._next_close = 0.0
+        #: When the running scan and the last one taken in began.
+        self._scan_began = 0.0
+        self._scanned_from = 0.0
         self._login_retry_at = 0.0
         #: Account (``github_reader.Reader.name``) to when it takes polls again, and its strikes:
         #: one account at GitHub's limit stops only the pull requests it reads (2026-12-23).
@@ -420,6 +463,7 @@ class MergeWatcher:
         now = self._clock()
         if self._discovery is None and now >= self._next_discovery:
             self._next_discovery = now + DISCOVERY_INTERVAL_S
+            self._scan_began = now
             self._discovery = asyncio.ensure_future(self._discover(self.watched_sessions()))
         if self._discovery is not None:
             await asyncio.wait({self._discovery}, timeout=DISCOVERY_WAIT_S)
@@ -437,6 +481,7 @@ class MergeWatcher:
         if self._dirty:
             self._save()
         await self._deliver()
+        await self._close_reviewers(self._clock())
 
     @github_callers.labelled(github_callers.MERGE_WATCH)
     async def run(self) -> None:
@@ -465,7 +510,7 @@ class MergeWatcher:
         }
 
     def _save(self) -> None:
-        self._store.save(self.records, self.conflicts)
+        self._store.save(self.records, self.conflicts, self.closing)
         self._dirty = False
 
     async def own_authors(self) -> set[str]:
@@ -503,6 +548,7 @@ class MergeWatcher:
             return
         if found is None:
             return
+        self._scanned_from = self._scan_began
         for url, session_ids in found.by_url.items():
             parsed = prs.parse_pull_url(url)
             if parsed is None:
@@ -533,6 +579,17 @@ class MergeWatcher:
         for session in record.sessions:
             if session not in record.notified and session not in record.pending:
                 record.pending[session] = {"attempts": 0, "next": 0.0}
+                if record.state == "merged":
+                    self._queue_close(record, [session], record.settled_at)
+
+    def _queue_close(self, record: Watched, session_ids: list[str], merged_at: float) -> None:
+        """Put *session_ids* on the list :meth:`_close_reviewers` works through."""
+        if self._close_reviewer is None:
+            return
+        entry = self.closing.setdefault(record.key, {"at": merged_at, "sessions": []})
+        entry["sessions"] += [sid for sid in session_ids if sid not in entry["sessions"]]
+        self._next_close = 0.0  # look at them now: one closed already leaves before a reopen
+        self._dirty = True
 
     async def _poll(self, now: float) -> None:
         due = self.pollable(now)
@@ -630,6 +687,8 @@ class MergeWatcher:
             record.note = note_text(record, pull)
             record.pending = {sid: {"attempts": 0, "next": 0.0} for sid in record.sessions}
             record.notified = []
+            if state == "merged":
+                self._queue_close(record, record.sessions, now)
             prs.forget(record.repo, record.number)
             _logger.info(
                 "merge watcher: %s is %s; telling %d session(s)",
@@ -760,6 +819,54 @@ class MergeWatcher:
                 # After every try: a restart repeats at most the one post in flight.
                 self._save()
 
+    async def _close_reviewers(self, now: float) -> None:
+        """Close the reviewer chats of merged pull requests, each looked at until it settles.
+
+        A session leaves the list once it was closed or needs no close, so one its owner
+        reopens later is not closed again. Until a scan begun after the merge it is only looked
+        at: an older scan may not show the next pull request a reviewer already took on.
+        """
+        if self._close_reviewer is None or not self.closing or now < self._next_close:
+            return
+        self._next_close = now + CLOSE_INTERVAL_S
+        for key, entry in list(self.closing.items()):
+            if not entry["sessions"] or now - entry["at"] > PRUNE_SETTLED_S:
+                del self.closing[key]
+                self._dirty = True
+        still_open = {
+            session
+            for record in self.records.values()
+            if record.state in ("unknown", "open")
+            for session in record.sessions
+        }
+        listed: set[str] = set()
+        for entry in self.closing.values():
+            listed.update(entry["sessions"])
+            if self._scanned_from <= entry["at"]:
+                still_open.update(entry["sessions"])
+        await asyncio.gather(*(self._close_one(sid, sid in still_open) for sid in sorted(listed)))
+        if self._dirty:
+            self._save()
+
+    async def _close_one(self, session_id: str, still_open: bool) -> None:
+        assert self._close_reviewer is not None
+        try:
+            settled = await asyncio.wait_for(
+                self._close_reviewer(session_id, still_open), CLOSE_TIMEOUT_S
+            )
+        except Exception as exc:  # noqa: BLE001 (one chat's failure is tried again, not fatal)
+            _logger.warning("merge watcher: closing %s raised %r", session_id, exc)
+            return
+        if not settled:
+            return
+        for key, entry in list(self.closing.items()):
+            if session_id in entry["sessions"]:
+                entry["sessions"].remove(session_id)
+                if not entry["sessions"]:
+                    del self.closing[key]
+        # After every close: a restart must not close one its owner reopened meanwhile.
+        self._save()
+
 
 # ── live wiring: the server's own routes, as the session's owner ───────────
 
@@ -773,15 +880,17 @@ async def _observe_git_mode(
 ) -> None:
     """Tell the Git mode store what this read of GitHub saw (:func:`git_mode.observe`): a merge
     drops the pull request's floor, and another head or a close voids its look approval for
-    good, unless the approval is newer than the read (*read_at*, wall clock); then the lead
-    chat gets one withdrawal note. The read also refreshes the gate's cache
+    good, unless the approval is newer than the read (*read_at*, wall clock) or is proven to
+    carry to that head (:mod:`.look_carry`); a ``needs-look`` label voids one that carried. A
+    void gives the lead chat one withdrawal note. The read also refreshes the gate's cache
     (:func:`git_mode_pulls.remember`). A store that cannot be saved is logged; the gate's own
     read fails closed."""
-    from ae_omni_policies import git_mode, git_mode_pulls
+    from ae_omni_policies import git_mode, git_mode_pulls, look_carry
 
     url = f"https://github.com/{record.repo.lower()}/pull/{record.number}"
     head = str((pull.get("head") or {}).get("sha") or "").lower() or None
     git_mode_pulls.remember(url, dict(pull), read_at, by_app=by_app)
+    proof = await look_carry.prove(url, pull, by_app=by_app)
     yeses: dict[str, dict[str, Any]] = {}
     try:
         voided = await asyncio.to_thread(
@@ -792,6 +901,9 @@ async def _observe_git_mode(
             prs.pull_state(dict(pull)),
             observed_at=read_at,
             yes_out=yeses,
+            merged_at=git_mode.merged_at_of(url, pull),
+            proof=proof,
+            needs_look=look_carry.asks_look(pull),
         )
     except Exception:  # noqa: BLE001 (the watcher never fails on the Git mode store)
         _logger.warning("merge watcher: could not note %s in the Git mode store", url)
@@ -943,6 +1055,41 @@ async def _call(
         return await http.request(method, path, json=body, headers=headers)
 
 
+#: The pull requests a reviewer's title names: "PR 12", "PRs 12 and 13", "PR 12/#13" or a link.
+#: "follow-up to PR 12" and "after PR 12" name one as background only.
+_TITLE_PRS = re.compile(
+    r"(?<!\bto )(?<!\bafter )(?:\bPRs?\s*#?|/pull/)"
+    r"(\d+(?:\s*(?:,|and|&|/|\+)\s*(?:PR\s*)?#?\d+)*)",
+    re.IGNORECASE,
+)
+
+
+def _add_titled_reviewers(found: dict[str, list[str]], rows: Iterable[Any]) -> None:
+    """Add to *found* each reviewer chat under the pull requests its title names.
+
+    A reviewer started in the repository's main clone has no branch to read a pull request from,
+    so it tracks none. Its title says "PR N" (the roles preset asks for that) and ``ae.repo``
+    names the repository. Only a pull request another chat tracks counts, as its lead does: a
+    wrong number in a title starts no watch of its own.
+    """
+    tracked = {prs.parse_pull_url(url): ids for url, ids in found.items()}
+    for row in rows:
+        repo = labels.label(row.labels, labels.REPO)
+        if repo is None or not _is_reviewer(row):
+            continue
+        for named in _TITLE_PRS.findall(row.title or ""):
+            for number in re.findall(r"\d+", named):
+                ids = tracked.get((repo.lower(), int(number)))
+                if ids is not None and row.id not in ids:
+                    ids.append(row.id)
+
+
+def _is_reviewer(conv: Any) -> bool:
+    """A family child with the reviewer role; a top-level chat with it is its owner's own."""
+    role = labels.label(conv.labels, labels.ROLE)
+    return role == "reviewer" and labels.orch_parent(conv.labels) is not None
+
+
 async def discover_live(app: FastAPI, identity: OwnerIdentity, watched: set[str]) -> Scan:
     """Which pull requests the sessions track, read as each session's owner.
 
@@ -968,6 +1115,7 @@ async def discover_live(app: FastAPI, identity: OwnerIdentity, watched: set[str]
     by_url, errors, _scanned = await prs.tracked_by_session(rows, fetch, cap=None)
     failed = {str(row.get("session_id")) for row in errors}
     found = {url: [ref["id"] for ref in refs] for url, refs in by_url.items()}
+    _add_titled_reviewers(found, rows)
     return Scan(by_url=found, read=frozenset(row.id for row in rows) - failed)
 
 
@@ -1190,6 +1338,59 @@ async def post_live(
     return "drop"
 
 
+async def close_reviewer_live(
+    app: FastAPI, identity: OwnerIdentity, session_id: str, still_open: bool = False
+) -> bool:
+    """Set a finished reviewer chat to ``reference``, as its owner; ``False`` to try later.
+
+    Left alone for good: anything but a family child labelled ``reviewer`` (leads and builders
+    track the pull request too), and one archived, parked or closed already. Tried again: one
+    that tracks, or may track, another open pull request (*still_open*), is ``blocked`` on an
+    answer, is running or has an approval, an open gate or an interrupted turn
+    (:func:`ae_omni_policies.auto_archive.blocker`).
+    """
+    from omnigent.runtime import get_conversation_store
+
+    from ae_omni_policies import auto_archive, retention  # late: auto_archive imports this module
+
+    # Before the chat is read, so nothing slow sits between the checks and the write.
+    headers = None if still_open else await identity.headers(session_id)
+    store = get_conversation_store()
+    conv = await asyncio.to_thread(store.get_conversation, session_id)
+    if (
+        conv is None
+        or getattr(conv, "archived", False)
+        or not _is_reviewer(conv)
+        or labels.status_of(conv.labels) in (labels.REFERENCE, labels.PARKED)
+    ):
+        return True
+    if still_open or labels.status_of(conv.labels) == labels.BLOCKED:
+        return False
+    if headers is None:
+        _logger.warning("merge watcher: cannot act as the owner of %s; not closed", session_id)
+        return False
+    live = await retention.live_state(store, conv)
+    if auto_archive.blocker(conv, live, time.time()) is not None:
+        return False
+    response = await _call(
+        app,
+        "PATCH",
+        f"/v1/sessions/{session_id}",
+        {**headers, "content-type": "application/json"},
+        {"labels": {labels.STATUS: labels.REFERENCE}},
+    )
+    if response.status_code < 300:
+        _logger.info("merge watcher: closed reviewer %s, its pull request merged", session_id)
+        return True
+    _logger.warning(
+        "merge watcher: %s refused the close: %s %s",
+        session_id,
+        response.status_code,
+        response.text[:200],
+    )
+    return response.status_code < 500 and response.status_code not in (408, 409, 425, 429)
+
+
 #: The running watcher, for the routes that read its conflicts; ``None`` when it is off.
 current: MergeWatcher | None = None
 
@@ -1213,6 +1414,7 @@ def start(app: FastAPI) -> asyncio.Task[None] | None:
         post=partial(post_live, app, identity),
         store=StateFile(state_path()),
         release=partial(release_kept_presses, app),
+        close_reviewer=partial(close_reviewer_live, app, identity),
     )
     return asyncio.get_running_loop().create_task(watcher.run(), name="ae-merge-watch")
 

@@ -1302,10 +1302,10 @@ def test_adding_hashtags_leaves_a_check_current_and_a_changed_word_does_not(
 
 
 def test_a_long_line_of_hashtags_is_read_quickly() -> None:
-    started = time.perf_counter()
+    started = time.process_time()  # a busy machine's waits do not count
     social_sources.text_hash("#aa " * 1500 + "!")
     social_sources.text_hash("#" + "a" * 6000 + "!")
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
 
 
 def test_draft_requests_go_before_checks_and_hashtags_are_for_linkedin() -> None:

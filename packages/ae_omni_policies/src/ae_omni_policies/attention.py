@@ -58,6 +58,7 @@ from fastapi import APIRouter, FastAPI
 
 from ae_omni_policies import (
     admin_cards,
+    areas,
     attention_dismissals,
     attention_log,
     box_health,
@@ -77,6 +78,7 @@ from ae_omni_policies import (
     labels,
     limits,
     livestreams,
+    owner_only,
     role_prefs,
     secret_alerts,
     secret_owners,
@@ -89,6 +91,7 @@ from ae_omni_policies import (
     social_comments,
     taskstore,
     vault_inventory,
+    videos,
 )
 
 _logger = logging.getLogger(__name__)
@@ -110,6 +113,7 @@ SOURCES = (
     "streams",
     "studio",
     "shorts",
+    "videos",
     "issues",
     "community",
 )
@@ -129,6 +133,7 @@ SOURCE_NAMES = {
     "streams": "Livestreams",
     "studio": "YouTube Studio",
     "shorts": "Shorts review",
+    "videos": "Blog posts",
     "issues": "GitHub issues",
     "community": "From the community",
 }
@@ -173,6 +178,8 @@ NO_REVIEW = frozenset(
         "studio-link",
         # Shorts review (2026-12-19): the Review Shorts button opens the page; no chat.
         "shorts-review",
+        # Blog posts (2026-12-31): the Review button opens the post; no chat.
+        "blog-post",
         # From the community (2026-12-10): the title link to GitHub is the action; no chat.
         *community_issues.KINDS,
     }
@@ -275,6 +282,7 @@ LINES: dict[str, dict[str, tuple[str, tuple[str, ...]]]] = {
     },
     "studio": {"studio-link": ("Shorts ready to link", ("studio-link",))},
     "shorts": {"shorts-review": ("Shorts to review", ("shorts-review",))},
+    "videos": {"blog-post": ("Blog posts to approve", ("blog-post",))},
     "issues": {
         "issue-hold": ("Uploads paused", ("issue-hold",)),
         "issue-sentinel": ("Workflow failing", ("issue-sentinel",)),
@@ -327,6 +335,10 @@ class Reading:
     items: list[dict[str, Any]] = field(default_factory=list)
     scopes: list[Scope] = field(default_factory=list)
     unknown: bool = False
+    # An area's source: the rows in hand were read lately and without a fault, though the list
+    # may have been cut, which makes the source unknown.
+    rows_ok: bool = False
+    why: str = ""  # what would make it readable again, said after "could not be read"
 
 
 def _iso(moment: datetime) -> str:
@@ -344,8 +356,9 @@ def _finish(item: dict[str, Any], source: str) -> dict[str, Any]:
     item["source"] = source
     item["fingerprint"] = fingerprint(item["state"])
     item["dismissible"] = item.get("dismissible", True) and attention_dismissals.dismissible(kind)
-    if source == "git-mine":
+    if source == "git-mine" or item.get("private"):
         # Personal items: Dismiss and the item's own GitHub link, nothing else, whatever the kind.
+        # A private issue of an area too (2026-12-30): a chat would carry its title elsewhere.
         item["actions"] = list(PERSONAL_ACTIONS) if item["dismissible"] else []
         item["back_if"] = attention_dismissals.BACK_IF.get(kind, "")
         item["expires_days"] = attention_dismissals.EXPIRY_DAYS[item["tone"]]
@@ -441,6 +454,10 @@ async def read_issues(now: datetime, login: str | None = None) -> Reading:
         reading.unknown = True
         reading.scopes.append(Scope("issues:all", "issues", False))
         return reading
+    # An area's repository lists under that area, or, with its card off, here with the private
+    # ones for the token's owner only (2026-12-30).
+    private = areas.private_ids(held)
+    held = areas.ship_view(held, login)
     read_at = _iso(datetime.fromtimestamp(now.timestamp() - age, UTC))
     fresh = age <= GIT_STALE_S and why is None
     for scope in git_issues.scope_ids(held):
@@ -459,6 +476,12 @@ async def read_issues(now: datetime, login: str | None = None) -> Reading:
         if row.get("act") and git_issue_actions.is_done(str(row["act"].get("fp") or "")):
             # The page's proof that a run it got no answer for was started (2026-12-23).
             row["done_fp"] = row.pop("act")["fp"]
+        if row["id"] in private:
+            row.pop("act", None)
+            row["private"] = True
+            repo = str(row["state"]["repo"])
+            if area := areas.owning(repo):
+                row["scope"] = area.own_scope(repo)
         reading.items.append(_finish(row, "issues"))
     return reading
 
@@ -476,6 +499,7 @@ async def read_community(now: datetime, login: str | None = None) -> Reading:
     if not git_center.Settings().configured:
         return reading
     held, age, why = await git_center.cached(kick=False)
+    held = areas.ship_view(held, None) if held is not None else None
     scopes = community_issues.scope_ids(held) if held is not None else None
     if held is None or age is None or scopes is None:
         reading.unknown = True
@@ -492,6 +516,34 @@ async def read_community(now: datetime, login: str | None = None) -> Reading:
     for row in community_issues.needs(held, now.timestamp()):
         reading.items.append(_finish(row, "community"))
     return reading
+
+
+async def _git_held() -> Mapping[str, Any] | None:
+    """The held Git read, only when an area's setting is saved (else nothing asks)."""
+    if not any(map(areas.configured, areas.registered())) or not git_center.Settings().configured:
+        return None
+    return (await git_center.cached(kick=False))[0]
+
+
+async def private_ids() -> set[str]:
+    """The Needs you ids no other admin may meet, in the activity log above all (2026-12-30)."""
+    try:
+        for area in areas.registered():
+            area.configured(None)  # raises when it cannot say
+        held = await _git_held()
+        rows = (held or {}).get("repos") or []
+        if any((row.get("_facts") or {}).get("area_failed") for row in rows):
+            raise LookupError("an area's issues were not read")
+        return areas.private_ids(held)
+    except Exception as exc:  # noqa: BLE001 (an area cannot say: every id is private)
+        _logger.warning("attention: private ids could not be told (%s)", type(exc).__name__)
+        return areas.Everything()
+
+
+async def loggable(ids: list[str]) -> set[str]:
+    """Those of *ids* the activity log, which every admin reads, may name."""
+    held = await _git_held()
+    return {i for i in ids if not owner_only.hides_id(i) and areas.may_log(i, held)}
 
 
 def box_kind(key: str) -> str:
@@ -1526,8 +1578,25 @@ async def read_social(now: datetime, login: str | None = None) -> Reading:
 STREAMS_SCOPE = "streams:all"
 
 
+#: How far ahead Needs you lists a stream with no guest, and one with open tasks (2026-12-31:
+#: the reminders need a row to open, snooze or dismiss; :data:`git_issues.STREAM_DAYS` still
+#: rules the GitHub tracker's rows).
+GUEST_DAYS = 35
+TASK_DAYS = 7
+
+
+def stream_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows of ``livestreams.upcoming`` that Needs you shows."""
+    return [
+        row
+        for row in rows
+        if (row["empty"] and row["days"] <= GUEST_DAYS)
+        or (row["open"] and row["days"] <= TASK_DAYS)
+    ]
+
+
 def stream_item(row: Mapping[str, Any], *, sure: bool) -> dict[str, Any]:
-    """One stream within :data:`git_issues.STREAM_DAYS` with no guest or with open tasks, or an
+    """One stream with no guest (:data:`GUEST_DAYS`) or with open tasks (:data:`TASK_DAYS`), or an
     aired one that still owes its paid promotion.
 
     Every word is built here from the date, the channel and our own task names: nothing a guest
@@ -1546,17 +1615,20 @@ def stream_item(row: Mapping[str, Any], *, sure: bool) -> dict[str, Any]:
         meta = "Aired yesterday" if days == -1 else f"Aired {-days} days ago"
     else:
         meta = "Today" if days == 0 else ("Tomorrow" if days == 1 else f"In {days} days")
+    # Urgent only inside the GitHub rows' window (and once aired); further out it is waiting,
+    # not late. A snoozed row comes back when it turns urgent (its tier rises).
+    tone = "urgent" if days <= git_issues.STREAM_DAYS else "review"
     return _finish(
         {
             "id": f"streams:{row['key']}",
             "kind": "stream-empty" if row["empty"] else "stream-tasks",
-            "tone": "urgent",
+            "tone": tone,
             "title": title,
             "meta": meta,
             "tasks": livestreams.task_names(row["open"]),
             "url": "",
             "dismissible": sure,
-            "state": {"slot": row["key"], "tier": "urgent", "grows": list(row["open"])},
+            "state": {"slot": row["key"], "tier": tone, "grows": list(row["open"])},
             "scope": STREAMS_SCOPE,
         },
         "streams",
@@ -1570,8 +1642,8 @@ async def read_streams(now: datetime, login: str | None = None) -> Reading:
     reading = Reading("streams")
     if not livestreams.enabled():
         return reading
-    rows, sure = await livestreams.upcoming(git_issues.STREAM_DAYS, now)
-    reading.items = [stream_item(row, sure=sure) for row in rows]
+    rows, sure = await livestreams.upcoming(GUEST_DAYS, now)
+    reading.items = [stream_item(row, sure=sure) for row in stream_rows(rows)]
     reading.scopes.append(Scope(STREAMS_SCOPE, "streams", sure, _iso(now) if sure else None))
     reading.unknown = not sure
     return reading
@@ -1698,6 +1770,67 @@ async def read_shorts(now: datetime, login: str | None = None) -> Reading:
     return reading
 
 
+#: The one scope of the blog posts source (one file).
+VIDEOS_SCOPE = "videos:all"
+#: A post that goes out within this long, or should have, is urgent.
+BLOG_SOON = timedelta(hours=24)
+
+
+def blog_item(posts: list[dict[str, Any]], now: datetime, *, sure: bool) -> dict[str, Any]:
+    """One row for every blog post that waits for an answer (2026-12-31), the next one named.
+
+    ``slug`` is there only for a single post, so the row opens it; several open their list. A
+    post's title is the box's text and travels as data.
+    """
+    count, first = len(posts), posts[0]
+    soon = [
+        p["slug"]
+        for p in posts
+        if p["publish_at"] and datetime.fromisoformat(p["publish_at"]) - now <= BLOG_SOON
+    ]
+    tone = "urgent" if soon else "review"
+    channel = str(first["channel"]).upper()
+    return _finish(
+        {
+            "id": "videos:blog",
+            "kind": "blog-post",
+            "tone": tone,
+            "title": "Approve the blog post" if count == 1 else f"Approve {count} blog posts",
+            "meta": f"{channel} · {'' if count == 1 else 'Next: '}{first['title']}",
+            "count": count,
+            **({"slug": first["slug"]} if count == 1 else {}),
+            "url": "",
+            "dismissible": sure,
+            # New reasons to look bring a dismissed row back: a failed answer (its id), and
+            # a post that now goes out soon, also when the row was urgent for another one.
+            "state": {
+                "tier": tone,
+                "grows": [
+                    f"{p['slug']}:{p['answer']['id']}" if p["answer"] else p["slug"] for p in posts
+                ]
+                + [f"{slug}:soon" for slug in soon],
+            },
+            "scope": VIDEOS_SCOPE,
+        },
+        "videos",
+    )
+
+
+async def read_videos(now: datetime, login: str | None = None) -> Reading:
+    """Blog posts that wait for an answer. Off with the private card. While the box's list is
+    old the source is unknown, and its row cannot be dismissed."""
+    del login
+    reading = Reading("videos")
+    if not videos.enabled():
+        return reading
+    posts, sure = await asyncio.to_thread(videos.waiting_posts, now)
+    if posts:
+        reading.items.append(blog_item(posts, now, sure=sure))
+    reading.scopes.append(Scope(VIDEOS_SCOPE, "videos", sure, _iso(now) if sure else None))
+    reading.unknown = not sure
+    return reading
+
+
 _READERS = {
     "git": read_git,
     "git-mine": read_git_mine,
@@ -1714,6 +1847,7 @@ _READERS = {
     "streams": read_streams,
     "studio": read_studio,
     "shorts": read_shorts,
+    "videos": read_videos,
     "issues": read_issues,
     "community": read_community,
 }
@@ -1760,8 +1894,9 @@ async def read_sources(
 
 
 def _public(item: Mapping[str, Any]) -> dict[str, Any]:
-    """An item as the page gets it: no state, no scope, no brief facts."""
-    return {k: v for k, v in item.items() if k not in ("state", "scope", "facts")}
+    """An item as the page gets it: no state, no scope, no brief facts, no area-only fields."""
+    left_out = {"state", "scope", "facts", "detail", "private", *areas.hidden_keys()}
+    return {k: v for k, v in item.items() if k not in left_out}
 
 
 def _units(value: Any) -> int:
@@ -2044,7 +2179,10 @@ async def listing(
             shown = _public(item)
             shown["snoozed"] = {"at": record.get("at"), "until": record.get("until")}
             snoozed.append(shown)
-    log = await _first_seen(login, [*items, *dismissed, *snoozed, *quiet], now)
+    # A private issue of an area leaves no trace in the log other admins read, so it has no age.
+    private = {i["id"] for reading in readings for i in reading.items if i.get("private")}
+    seen = [r for r in (*items, *dismissed, *snoozed, *quiet) if r["id"] not in private]
+    log = await _first_seen(login, seen, now)
     assigned, assign_unknown = await effective_assignments(
         assign,
         log,
@@ -2067,7 +2205,11 @@ async def listing(
         counts[item["tone"]] += 1
         bucket = counts["by_source"].setdefault(item["source"], {"urgent": 0, "review": 0})
         bucket[item["tone"]] += 1
-    unknown = [f"{SOURCE_NAMES[r.source]} could not be read" for r in readings if r.unknown]
+    unknown = [
+        f"{SOURCE_NAMES[r.source]} could not be read{r.why and f': {r.why}'}"
+        for r in readings
+        if r.unknown
+    ]
     if not snap.ok:
         unknown.append("Dismissals could not be read")
     unknown.extend(assign_unknown)
@@ -3250,8 +3392,31 @@ async def tidy_once(now: datetime | None = None) -> dict[str, int] | None:
     readings = await read_sources(SOURCES, moment, kick=kick, login=None)
     present = {item["id"] for reading in readings for item in reading.items}
     clean = {scope.id for reading in readings for scope in reading.scopes if scope.ok}
+    # This pass lists no private issue of an area (it reads for no one). Its id still counts as
+    # present, so the owner's own dismissal or snooze of it stays, and whatever the log held of
+    # it from before it was private is dropped before anything could be logged as Done.
+    held = await _git_held()
+    cleaned = True
+    try:
+        present |= areas.private_ids(held)
+    except Exception as exc:  # noqa: BLE001 (which ids are private is unknown: drop nothing)
+        _logger.warning("attention: private ids could not be told (%s)", type(exc).__name__)
+        cleaned, clean = False, set()
+    if any(map(areas.configured, areas.registered())):
+        try:
+            await attention_log.store().forget(
+                # A hidden repository shows nothing, so nothing about it is erased for that.
+                lambda item_id: (
+                    not owner_only.hides_id(item_id) and areas.forgettable(item_id, held)
+                ),
+                moment,
+            )
+        except Exception as exc:  # noqa: BLE001 (an unreadable log, or an area's check)
+            _logger.warning("attention: the activity log was not cleaned (%s)", type(exc).__name__)
+            cleaned = False
     # The Done log reads the dismissals before their cleanup drops an absent record.
-    await track_done(readings, clean, moment)
+    if cleaned:
+        await track_done(readings, clean, moment)
     try:
         return await attention_dismissals.store().tidy(moment, present, clean)
     except attention_dismissals.DismissalsUnreadable:
@@ -3290,3 +3455,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 #: No routes; included for its lifespan, like cost_targets' (see ``router.DEBUG_ROUTERS``).
 lifespan_router = APIRouter(lifespan=lifespan)
+
+
+def _add_area(area: areas.Area) -> None:
+    global SOURCES, NO_REVIEW
+    SOURCES = SOURCES if area.id in SOURCES else (*SOURCES, area.id)
+    SOURCE_NAMES[area.id] = area.name
+    NO_REVIEW = NO_REVIEW | frozenset(area.kinds)
+    LINES[area.id] = dict(area.lines)
+    _READERS[area.id] = area.read
+
+
+areas.load()
+areas.on_area(_add_area)

@@ -636,6 +636,34 @@ def ids(held: Mapping[str, Any] | None, now: float) -> frozenset[str]:
     return frozenset(item["id"] for item, outside in _rows(held, now, None) if outside)
 
 
+def pull_ids(facts: Mapping[str, Any]) -> frozenset[str]:
+    """The ids of the pull request threads in *facts*."""
+    return frozenset(
+        item_id(str(t["repo"]), t["number"]) for t in facts.get("threads") or [] if t.get("pr")
+    )
+
+
+def hide(facts: Mapping[str, Any], names: frozenset[str]) -> dict[str, Any]:
+    """The community *facts* without issue threads of the repositories in *names* (lower case),
+    pull requests kept. A form scope of theirs reads as failed, and each one a scope here
+    covers gets a failed scope of its own, so the source reads as unknown. The owner's account
+    scope stays as read: its other repositories are still tidied and recorded."""
+    threads = [
+        t
+        for t in facts.get("threads") or []
+        if t.get("pr") or str(t.get("repo")).lower() not in names
+    ]
+    scopes = dict(facts.get("scopes") or {})
+    for name in sorted(names):
+        form = form_scope(name)
+        if form not in scopes and account_scope(name.partition("/")[0]) not in scopes:
+            continue
+        if form in scopes:
+            scopes[form] = {**scopes[form], "ok": False}
+        scopes[f"community:hidden:{name}"] = {"ok": False, "read_at": None, "error": "hidden"}
+    return {**facts, "threads": threads, "scopes": scopes}
+
+
 def scope_ids(held: Mapping[str, Any] | None) -> list[dict[str, Any]] | None:
     """``{id, ok, read_at}`` per scope, or ``None`` when the held answer has no community facts."""
     facts = _facts(held)

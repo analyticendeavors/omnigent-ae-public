@@ -166,6 +166,7 @@ def reset_cache() -> None:
     _noted.clear()
     _written.clear()
     _repos.clear()
+    _merge_backs.clear()
     _scan.reset()
     tracked_read.full_reads.reset()
     _fresh_scans.clear()
@@ -388,8 +389,90 @@ LONG_LIVED_BRANCHES = frozenset({"main", "master", "dev", "develop", "staging"})
 LONG_LIVED_PREFIXES = ("release/", "hotfix/")
 
 
+def _long_lived(ref: str) -> bool:
+    return ref in LONG_LIVED_BRANCHES or ref.startswith(LONG_LIVED_PREFIXES)
+
+
+def _shas(rows: list[dict[str, Any]]) -> set[str]:
+    """The commit shas of *rows*; a row without a usable one adds none."""
+    return {sha for row in rows if isinstance(sha := row.get("sha"), str) and sha}
+
+
+#: (repo, head sha, base ref, base sha) -> the branch it merges back, or None; never a failed read.
+_merge_backs: dict[tuple[str, str, str, str], str | None] = {}
+MAX_MERGE_BACKS = 500
+
+
+async def merged_back_branch(
+    client: github.GitHubClient,
+    repo: str,
+    number: int,
+    pull: Mapping[str, Any],
+    default_branch: object,
+) -> str | None:
+    """*default_branch* when an open pull request merges it back into its base, else ``None``.
+
+    Added 2026-12-31: a merge-back (main into dev on a topic branch) that is squashed drops the
+    link between the two, so the next promotion conflicts. It is one when the pull request
+    carries a commit that the default branch has and the base lacks, with or without a merge
+    commit. Asked only into a long-lived base other than the default branch. Any GitHub error,
+    :class:`github.HeldBack` too, or a missing field answers ``None`` and is not remembered:
+    this read never costs the card. A shared commit is a yes at once; a no is remembered only
+    when both lists are complete.
+
+    Out of scope: a pull request with over 250 commits (GitHub lists no more), and a
+    merge-back of a long-lived branch other than the default one.
+    """
+    head, base = pull.get("head") or {}, pull.get("base") or {}
+    sha, head_ref = head.get("sha"), head.get("ref")
+    base_ref, base_sha = base.get("ref"), base.get("sha")
+    count = pull.get("commits")
+    if (
+        pull_state(dict(pull)) != "open"
+        or not all(
+            isinstance(value, str) and value
+            for value in (default_branch, sha, head_ref, base_ref, base_sha)
+        )
+        or base_ref == default_branch
+        or not _long_lived(base_ref)
+        or _long_lived(head_ref)
+        or not isinstance(count, int)
+        or not 1 <= count <= 250
+    ):
+        return None
+    key = (repo.lower(), sha, base_ref, base_sha)
+    if key in _merge_backs:
+        return _merge_backs[key]
+    found: str | None = None
+    try:
+        # Oldest first, as the pull request's own list is: a merge-back carries the oldest.
+        total, rows = await client.commits_outside(repo, base_ref, default_branch)
+        lacked = _shas(rows)
+        commits: list[dict[str, Any]] = []
+        for page in range(1, (count + 99) // 100 + 1) if lacked else ():
+            commits += await client.pull_commits(repo, number, page=page)
+            if lacked & _shas(commits):
+                found = default_branch
+                break
+    except github.GitHubError:
+        return None
+    # A "no" from a cut or shifting list is asked again.
+    if found is None and not (
+        total == len(rows) == len(lacked)
+        and (not total or count == len(commits) == len(_shas(commits)))
+    ):
+        return None
+    if len(_merge_backs) >= MAX_MERGE_BACKS:
+        del _merge_backs[next(iter(_merge_backs))]
+    _merge_backs[key] = found
+    return found
+
+
 def recommend_merge_method(
-    methods: list[str], head_ref: str | None, base_ref: str | None
+    methods: list[str],
+    head_ref: str | None,
+    base_ref: str | None,
+    merged_back: str | None = None,
 ) -> tuple[str | None, str | None]:
     """The method a card recommends, and the one-line reason it shows.
 
@@ -399,7 +482,8 @@ def recommend_merge_method(
     main). Squashing that makes a new commit on the base that the head never
     gets, so the next promotion replays and conflicts. So: merge commit when
     the head branch is long-lived (:data:`LONG_LIVED_BRANCHES`, or a name under
-    :data:`LONG_LIVED_PREFIXES`), squash for everything else, which is one
+    :data:`LONG_LIVED_PREFIXES`) or the pull request merges one back
+    (*merged_back*, :func:`merged_back_branch`), squash for everything else, which is one
     change per pull request. When the repo allows only the other method, that
     one is recommended, since it is the only choice; with none allowed there
     is nothing to recommend.
@@ -408,10 +492,11 @@ def recommend_merge_method(
         return None, None
     head = head_ref or ""
     base = base_ref or "the base branch"
-    if head in LONG_LIVED_BRANCHES or head.startswith(LONG_LIVED_PREFIXES):
+    kept = head if _long_lived(head) else merged_back
+    if kept:
         method = "merge"
         reason = (
-            f"Merge commit keeps {head} and {base} in step; "
+            f"Merge commit keeps {kept} and {base} in step; "
             "a squash would make the next promotion conflict."
         )
     else:
@@ -693,7 +778,11 @@ async def _read_card_now(
     methods, _ = merge_methods(settings)
     head_ref = (pull.get("head") or {}).get("ref")
     base_ref = (pull.get("base") or {}).get("ref")
-    recommended, why = recommend_merge_method(methods, head_ref, base_ref)
+    merged_back = None
+    if "merge" in methods and len(methods) > 1:  # otherwise there is nothing to choose
+        default = (settings or {}).get("default_branch")
+        merged_back = await merged_back_branch(client, repo, number, pull, default)
+    recommended, why = recommend_merge_method(methods, head_ref, base_ref, merged_back)
     card: dict[str, Any] = {
         "repo": repo.lower(),
         "number": number,
@@ -1286,6 +1375,7 @@ async def tracked_by_session(
     cap: int | None | Literal["default"] = "default",
     pending: Collection[str] = (),
     waiting: bool = False,
+    post: merge_watch.Post | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, str]], int]:
     """Every tracked pull request URL, with the sessions that track it.
 
@@ -1307,6 +1397,8 @@ async def tracked_by_session(
     :param waiting: Somebody waits for these few sessions' answer: each may be read in full
         now, whatever its status, under :meth:`tracked_read.FullReads.start_now`'s limit.
     :param fetch: GET a server path as the caller (the router's loopback).
+    :param post: Post a server note into a chat (the background scan only,
+        :mod:`ae_omni_policies.git_mode_say`).
     :returns: ``(url -> [session refs], errors, sessions scanned)``. A session whose panel
         answered something that is not a JSON object is an error too.
     """
@@ -1375,7 +1467,7 @@ async def tracked_by_session(
 
     empty_now = await asyncio.gather(*(one(conv) for conv in chosen))
     # Recorded before the full reads, so a slow one holds nothing back and no old list lands late.
-    await _record_floors(read)
+    await _record_floors(read, post)
     read.clear()
     empty = {conv.id: conv for conv, none in zip(chosen, empty_now, strict=True) if none}
     asking = [sid for sid, conv in empty.items() if looks(conv)]
@@ -1389,17 +1481,21 @@ async def tracked_by_session(
     await asyncio.gather(*(one(empty[sid], attempt) for sid, attempt in due.items()))
     # A look that a newer one of the same chat has overtaken clears nothing.
     await _record_floors(
-        {sid: found for sid, found in read.items() if found or queue.current(sid, due[sid])}
+        {sid: found for sid, found in read.items() if found or queue.current(sid, due[sid])},
+        post,
     )
     return by_url, errors, len(chosen)
 
 
-async def _record_floors(read: dict[str, dict[str, str]]) -> None:
+async def _record_floors(
+    read: dict[str, dict[str, str]], post: merge_watch.Post | None = None
+) -> None:
     """Record what each read session tracks in the Git mode store (:func:`git_mode.record_scan`).
-    A store that cannot be saved is logged: the gate's own read then fails closed."""
+    A store that cannot be saved is logged: the gate's own read then fails closed. With *post*,
+    a chat whose ``created`` claim was refused may be told why (:mod:`.git_mode_say`)."""
     from omnigent.runtime import get_conversation_store
 
-    from ae_omni_policies import git_mode, git_mode_created
+    from ae_omni_policies import git_mode, git_mode_created, git_mode_say
 
     if not read:
         return
@@ -1412,7 +1508,11 @@ async def _record_floors(read: dict[str, dict[str, str]]) -> None:
                     claimed.setdefault(pr, set()).add(sid)
         confirmed: dict[str, set[str]] = {}
         deferred: set[str] = set()
+        refused: list[tuple[str, str]] = []
+        since = 0.0
         if claimed:
+            # Stored before any floor of this pass is made (git_mode.note_since).
+            since = await asyncio.to_thread(git_mode.note_since, state)
             # A ``created`` claim widens a new floor, or lifts the claimant lead's own seed
             # (2026-12-14), only with GitHub's confirmation, passed to the store as evidence;
             # one GitHub cannot decide now waits for the next pass (git_mode_created,
@@ -1421,16 +1521,23 @@ async def _record_floors(read: dict[str, dict[str, str]]) -> None:
             confirmed, deferred = await git_mode_created.confirm_read(
                 read, fresh, git_mode_created.github_pull
             )
+            refused = [
+                (sid, pr)
+                for pr in sorted(fresh - deferred - set(confirmed))
+                for sid in sorted(claimed[pr])
+            ]
         await asyncio.to_thread(
             git_mode.record_scan,
             state,
             get_conversation_store(),
             read,
-            confirmed=confirmed,
-            defer=deferred,
+            **await git_mode_created.with_claimed(state, read, confirmed, deferred),
         )
     except Exception:  # noqa: BLE001 (a scan never fails on the store; the gate's read fails closed)
         _logger.warning("git mode: could not record what a scan read", exc_info=True)
+        return
+    if post is not None:
+        await git_mode_say.say_unclaimed(state, refused, since, post)
 
 
 async def scan(

@@ -26,6 +26,7 @@ from ae_omni_policies import (
     auth,
     deploy_hold,
     deploy_wrapup,
+    hold_end,
     labels,
     limits,
     sessions,
@@ -92,6 +93,18 @@ async def test_identity_is_required_off_the_single_user_runtime(
     assert (await client.get("/v1/ae/health")).status_code == 401
     ok = await client.get("/v1/ae/health", headers={"X-Forwarded-Email": "owner@example.com"})
     assert ok.status_code == 200
+
+
+async def test_link_hosts_is_empty_by_default_and_needs_a_sign_in(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AE_LINK_HOSTS", raising=False)
+    assert (await client.get("/v1/ae/link-hosts")).json() == {"hosts": []}
+    monkeypatch.setenv("AE_LINK_HOSTS", "contoso.example, *.contoso.example")
+    assert (await client.get("/v1/ae/link-hosts")).json() == {"hosts": ["contoso.example"]}
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER")
+    auth.reset_provider_cache()
+    assert (await client.get("/v1/ae/link-hosts")).status_code == 401
 
 
 async def test_capacity_buckets_every_session(client: httpx.AsyncClient) -> None:
@@ -1632,6 +1645,35 @@ async def test_start_session_returns_the_live_one_for_the_same_key(
     assert listed["slots_used"] == 0
 
 
+async def test_start_session_never_returns_a_chat_that_was_only_shared_with_the_caller(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
+) -> None:
+    app = _App()
+    monkeypatch.setattr(router_module, "_loopback", app)
+    named = {labels.ORCH_KEY: START["key"], labels.STATUS: "working"}
+    mine = await _session(client, "Mine", named)
+    theirs = await _session(client, "Theirs, shared with me, and newer", named)
+    owned = {mine}
+    real = sessions.list_top_level
+
+    def listed(*args: Any, owned_by: str | None = None, **kw: Any) -> Any:
+        rows = real(*args, **kw)
+        return rows if owned_by is None else [row for row in rows if row.id in owned]
+
+    async def may_open(_who: str | None) -> set[str]:
+        return {mine, theirs}
+
+    monkeypatch.setattr(router_module.sessions, "list_top_level", listed)
+    monkeypatch.setattr(router_module, "_own_session_ids", may_open)
+    monkeypatch.setattr(router_module, "_acl_user", lambda user: "owner@example.com")
+    # The newer one is passed over, and does not hide the caller's own.
+    answer = (await client.post("/v1/ae/sessions", json=ALONE | {"key": START["key"]})).json()
+    assert (answer["session_id"], answer["existing"]) == (mine, True)
+    owned.clear()
+    answer = (await client.post("/v1/ae/sessions", json=ALONE | {"key": START["key"]})).json()
+    assert answer["existing"] is False and answer["session_id"] not in (mine, theirs)
+
+
 async def test_start_session_holds_at_the_limit_set_on_the_settings_page(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, home: list[str]
 ) -> None:
@@ -2032,6 +2074,38 @@ async def test_a_chat_hold_is_bound_to_an_open_chat_of_the_caller(
     assert again["changed"] is False and again["owner_held"] is True and again["kind"] == "owner"
 
 
+@pytest.mark.parametrize("route", ["owner", "chat", "resume", "end"])
+async def test_a_hold_that_cannot_be_saved_keeps_the_detail_in_the_log(
+    client: httpx.AsyncClient,
+    hold_store: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+) -> None:
+    detail = "could not write /data/private-hold.json ([Errno 28] No space left on device)"
+
+    def refuse(*_: Any, **__: Any) -> Any:
+        raise deploy_hold.DeployHoldSaveError(detail)
+
+    for name in ("set_no_shorter", "set_for_chat", "clear"):
+        monkeypatch.setattr(deploy_hold.store(), name, refuse)
+    monkeypatch.setattr(hold_end, "confirm", refuse)
+    path, body = {
+        "owner": ("/v1/ae/deploy/hold", {"hours": 1}),
+        "chat": ("/v1/ae/deploy/hold", {"hours": 1, "via": "chat"}),
+        "resume": ("/v1/ae/deploy/resume", {}),
+        "end": ("/v1/ae/deploy/hold/end/some-ticket", {}),
+    }[route]
+    if route == "chat":
+        body["session_id"] = await _session(client, "Fix the wall")
+    response = await client.post(path, json=body, headers={"Sec-Fetch-Site": "same-origin"})
+    assert response.status_code == 500, response.text
+    assert deploy_hold.CODE_NOT_SAVED in response.text
+    assert "The deploy hold could not be saved; the server log has the details." in response.text
+    assert "private-hold" not in response.text and "No space left" not in response.text
+    assert detail in caplog.text
+
+
 async def test_a_chat_hold_needs_a_known_open_chat(
     client: httpx.AsyncClient, hold_store: None
 ) -> None:
@@ -2234,7 +2308,7 @@ async def test_deploy_hold_failed_write_is_a_500(
     assert failed.status_code == 500
     error = failed.json()["error"]
     assert error["code"] == "deploy_hold_not_saved"
-    assert "could not write" in error["message"]
+    assert error["message"] == deploy_hold.NOT_SAVED_MESSAGE
     assert (await client.get("/v1/ae/deploy/hold")).json() == NOT_HELD
 
 

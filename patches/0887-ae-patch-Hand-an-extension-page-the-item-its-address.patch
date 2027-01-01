@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:13:10 -0800
+Subject: [PATCH] [ae-patch] Hand an extension page the item its address asks
+ to open
+
+An extension page runs in a frame and learned nothing of its web address, so a task link could open the Admin Center but not the item. `?open=<id>` now reaches the page as the host event navigation.open, at start and on each later change, and is then taken off the address by a replace.
+---
+ docs/extending/browser_extensions.md          |   4 +
+ sdks/web-extension/src/index.ts               |  12 ++
+ web/src/extensions/ExtensionPageHost.tsx      |   5 +-
+ web/src/extensions/ExtensionViewHost.tsx      |   5 +-
+ .../services/useAeOpenTarget.test.tsx         | 190 ++++++++++++++++++
+ .../extensions/services/useAeOpenTarget.ts    |  47 +++++
+ 6 files changed, 261 insertions(+), 2 deletions(-)
+ create mode 100644 web/src/extensions/services/useAeOpenTarget.test.tsx
+ create mode 100644 web/src/extensions/services/useAeOpenTarget.ts
+
+diff --git a/docs/extending/browser_extensions.md b/docs/extending/browser_extensions.md
+index 9977946cba8dd24ec3663c52ae2dff04e03b64a0..13027f0d13f2eebb88c4be0b9a5aa7378ec70e39 100644
+--- a/docs/extending/browser_extensions.md
++++ b/docs/extending/browser_extensions.md
+@@ -52,6 +52,10 @@ Available V1 methods:
+ - `navigation.openPage`, `openSession`, `openNewSession` (optionally filed
+   under a `projectId`), and `openExternal` (only for URLs the host returned,
+   such as a pull request) with the `navigation` permission;
++- `navigation.onOpen`: the item id of `?open=<id>` on the page's own address
++  (at most 200 characters of `A-Z a-z 0-9 : _ . -`), sent once after `activate`
++  and again when the address changes; the host then takes it off the address
++  (added by omnigent-ae, 2027-01-01);
+ - `theme.getCurrent` and `theme.subscribe`;
+ - `storage.user.get`, `set`, and `delete` with the `storage.user` permission;
+ - `sessions.getCached`, `sessions.listPage`, the SDK's `sessions.listAll` helper, and
+diff --git a/sdks/web-extension/src/index.ts b/sdks/web-extension/src/index.ts
+index 99acc5c6e0164fd32424e4144ba9dc4874b6019a..4c434173b0c19af14d7f3982a2320d90075f6257 100644
+--- a/sdks/web-extension/src/index.ts
++++ b/sdks/web-extension/src/index.ts
+@@ -92,6 +92,11 @@ export interface ExtensionContext {
+     }): Promise<{ shared: true; files_dropped?: true }>;
+     /** Asks whether the browser has a share sheet; shares nothing. */
+     share(options: { probe: true }): Promise<{ available: boolean }>;
++    /**
++     * Calls *listener* with the item id of `?open=<id>` on this page's address, at start and when
++     * the address changes. Subscribe inside `activate`: the first one is sent right after it.
++     */
++    onOpen(listener: (id: string) => void): Disposable;
+   };
+   theme: {
+     getCurrent(): Promise<ThemeInfo>;
+@@ -269,6 +274,13 @@ export function defineExtension(lifecycle: ExtensionLifecycle): void {
+         // One method, two typed shapes (a share, and a probe): the host answers each its own way.
+         return request<never>("navigation.share", options);
+       },
++      onOpen(listener) {
++        const handlers = listeners.get("navigation.open") ?? new Set();
++        listeners.set("navigation.open", handlers);
++        const handler = listener as (value: unknown) => void;
++        handlers.add(handler);
++        return { dispose: () => handlers.delete(handler) };
++      },
+     },
+     theme: {
+       getCurrent: () => request<ThemeInfo>("theme.getCurrent", {}),
+diff --git a/web/src/extensions/ExtensionPageHost.tsx b/web/src/extensions/ExtensionPageHost.tsx
+index 764d534bf37141e55abb8d8b99cff6acfd6cdd6d..2c4f0ff3ea143b58b7abdd3e820e1fde8eae0307 100644
+--- a/web/src/extensions/ExtensionPageHost.tsx
++++ b/web/src/extensions/ExtensionPageHost.tsx
+@@ -2,6 +2,7 @@ import { useAeLinkHosts } from "@/lib/aeLinkHosts";
+ import type { ResolvedExtensionPage } from "./types";
+ import { useRefreshExtensions } from "./ExtensionProvider";
+ import { ExtensionViewHost } from "./ExtensionViewHost";
++import { useAeOpenTarget } from "./services/useAeOpenTarget";
+ import { useExtensionHostServices } from "./services/useExtensionHostServices";
+ 
+ export function ExtensionPageHost({ resolved }: { resolved: ResolvedExtensionPage }) {
+@@ -9,13 +10,15 @@ export function ExtensionPageHost({ resolved }: { resolved: ResolvedExtensionPag
+   useAeLinkHosts();
+   const refresh = useRefreshExtensions();
+   const { methods, events } = useExtensionHostServices(resolved.extension);
++  // `?open=<item id>` on the address reaches the page (omnigent-ae patch).
++  const opened = useAeOpenTarget(events);
+   return (
+     <ExtensionViewHost
+       extension={resolved.extension}
+       page={resolved.page}
+       refresh={refresh}
+       methods={methods}
+-      events={events}
++      {...opened}
+     />
+   );
+ }
+diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx
+index 56136e0b3f2b80794dbef00ed15aed8879293da4..b244d568aa13212d7a28e423ac0a09ff2874e42e 100644
+--- a/web/src/extensions/ExtensionViewHost.tsx
++++ b/web/src/extensions/ExtensionViewHost.tsx
+@@ -43,12 +43,14 @@ export function ExtensionViewHost({
+   refresh,
+   methods = NO_HOST_METHODS,
+   events = NO_HOST_EVENTS,
++  onEventsSent,
+ }: {
+   extension: ExtensionCatalogItem;
+   page: ExtensionPage;
+   refresh: () => Promise<ExtensionCatalogItem[]>;
+   methods?: Readonly<Record<string, HostMethod>>;
+   events?: Readonly<Record<string, unknown>>;
++  onEventsSent?: () => void; // omnigent-ae patch: see useAeOpenTarget
+ }) {
+   const iframeRef = useRef<HTMLIFrameElement>(null);
+   const portRef = useRef<MessagePort | null>(null);
+@@ -144,7 +146,8 @@ export function ExtensionViewHost({
+       };
+       if (isExtensionPayloadWithinBudget(message)) port.postMessage(message);
+     }
+-  }, [events, status]);
++    onEventsSent?.();
++  }, [events, onEventsSent, status]);
+ 
+   const handleLoad = useCallback(() => {
+     if (!frameDocument || !iframeRef.current?.contentWindow) return;
+diff --git a/web/src/extensions/services/useAeOpenTarget.test.tsx b/web/src/extensions/services/useAeOpenTarget.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfc7ef2c893340912a09064ce28f9dd920ed689b
+--- /dev/null
++++ b/web/src/extensions/services/useAeOpenTarget.test.tsx
+@@ -0,0 +1,190 @@
++import { act, render, screen, waitFor } from "@testing-library/react";
++import { createMemoryRouter, RouterProvider } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  defineExtension,
++  type Disposable,
++  type ExtensionContext,
++} from "../../../../sdks/web-extension/src/index";
++import { ExtensionViewHost } from "../ExtensionViewHost";
++import { EXTENSION_RPC_SOURCE, EXTENSION_RPC_VERSION } from "../rpc/protocol";
++import type { ExtensionCatalogItem, ExtensionPage } from "../types";
++import { useAeOpenTarget } from "./useAeOpenTarget";
++
++vi.mock("../rpc/host", () => ({
++  createExtensionNonce: () => "nonce",
++  loadExtensionBundle: vi.fn(async () => ({})),
++  buildExtensionDocument: () => ({ srcDoc: "<html></html>", identity }),
++}));
++
++const page: ExtensionPage = { id: "acme.main", title: "Main", route: "main", view: "main" };
++const extension = { id: "acme", browser: {} } as ExtensionCatalogItem;
++const identity = {
++  extensionId: "acme",
++  pageId: page.id,
++  view: page.view,
++  nonce: "nonce",
++  apiVersion: EXTENSION_RPC_VERSION,
++};
++const THEME = { "theme.changed": { theme: "dark" } };
++const refresh = async () => [extension];
++
++class FakePort {
++  onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
++  postMessage = vi.fn();
++  start = vi.fn();
++  close = vi.fn();
++}
++let ports: FakePort[] = [];
++
++function Page() {
++  return (
++    <ExtensionViewHost
++      extension={extension}
++      page={page}
++      refresh={refresh}
++      {...useAeOpenTarget(THEME)}
++    />
++  );
++}
++
++const opened = () =>
++  ports[0].postMessage.mock.calls
++    .map(([message]) => message as { type: string; event?: string; value?: unknown })
++    .filter((message) => message.event === "navigation.open")
++    .map((message) => message.value);
++
++async function open(entries: string[]) {
++  const router = createMemoryRouter([{ path: "*", element: <Page /> }], {
++    initialEntries: entries,
++  });
++  render(<RouterProvider router={router} />);
++  await screen.findByTitle("Main");
++  await waitFor(() => expect(ports).toHaveLength(2));
++  return router;
++}
++
++const ready = () =>
++  act(async () =>
++    ports[0].onmessage?.({
++      data: { ...identity, source: EXTENSION_RPC_SOURCE, type: "ready" },
++    } as MessageEvent<unknown>),
++  );
++
++beforeEach(() => {
++  ports = [];
++  vi.stubGlobal(
++    "MessageChannel",
++    class {
++      port1 = new FakePort();
++      port2 = new FakePort();
++      constructor() {
++        ports = [this.port1, this.port2];
++      }
++    },
++  );
++});
++afterEach(() => vi.unstubAllGlobals());
++
++describe("useAeOpenTarget", () => {
++  it("sends the id once the page is ready, then takes it off the address with a replace", async () => {
++    const router = await open(["/before", "/x?keep=1&open=guest%3Ahc-2027-02-05"]);
++    expect(opened()).toEqual([]);
++    expect(router.state.location.search).toContain("open=");
++
++    await ready();
++    expect(opened()).toEqual(["guest:hc-2027-02-05"]);
++    expect(router.state.location.search).toBe("?keep=1");
++
++    await act(() => router.navigate(-1));
++    expect(router.state.location.pathname).toBe("/before");
++    await act(() => router.navigate(1));
++    expect(router.state.location.search).toBe("?keep=1");
++    expect(opened()).toHaveLength(1);
++  });
++
++  it("sends each later id while the page stays open, the same one twice too", async () => {
++    const router = await open(["/x"]);
++    await ready();
++    expect(opened()).toEqual([]);
++    const follow = async (id: string) => {
++      await act(() => router.navigate(`/x?open=${encodeURIComponent(id)}`));
++      expect(router.state.location.search).toBe("");
++    };
++    await follow("social");
++    await follow("social");
++    await follow("videos:blog");
++    expect(opened()).toEqual(["social", "social", "videos:blog"]);
++  });
++
++  it("keeps the other parameters of the later link", async () => {
++    const router = await open(["/x?keep=old&open=needs"]);
++    await ready();
++    expect(router.state.location.search).toBe("?keep=old");
++    await act(() => router.navigate("/x?keep=new&open=social"));
++    expect(router.state.location.search).toBe("?keep=new");
++    expect(opened()).toEqual(["needs", "social"]);
++  });
++
++  it.each([
++    ["empty", ""],
++    ["a slash", "git/repo"],
++    ["markup", "<b>"],
++    ["a space", "a b"],
++    ["a trailing newline", "social\n"],
++    ["201 characters", "a".repeat(201)],
++  ])("drops %s and still cleans the address", async (_name, id) => {
++    const router = await open([`/x?open=${encodeURIComponent(id)}`]);
++    await ready();
++    expect(opened()).toEqual([]);
++    expect(router.state.location.search).toBe("");
++  });
++
++  it("keeps 200 characters", async () => {
++    await open([`/x?open=${"a".repeat(200)}`]);
++    await ready();
++    expect(opened()).toEqual(["a".repeat(200)]);
++  });
++});
++
++describe("the SDK's navigation.onOpen", () => {
++  afterEach(() => {
++    window.dispatchEvent(new Event("pagehide"));
++    delete globalThis.__OMNIGENT_EXTENSION__;
++  });
++
++  it("hands the id of the event to the listener until it is disposed", async () => {
++    globalThis.__OMNIGENT_EXTENSION__ = identity;
++    const port = new FakePort();
++    const seen: string[] = [];
++    let subscription: Disposable | undefined;
++    defineExtension({
++      activate: (context: ExtensionContext) => {
++        subscription = context.navigation.onOpen((id) => seen.push(id));
++      },
++    });
++    const init = new Event("message");
++    Object.defineProperties(init, {
++      source: { value: window.parent },
++      ports: { value: [port] },
++      data: {
++        value: { ...identity, source: EXTENSION_RPC_SOURCE, type: "init", capabilities: [] },
++      },
++    });
++    window.dispatchEvent(init);
++    const send = (value: string) =>
++      port.onmessage?.({
++        data: {
++          ...identity,
++          source: EXTENSION_RPC_SOURCE,
++          type: "event",
++          event: "navigation.open",
++          value,
++        },
++      } as MessageEvent<unknown>);
++    send("shorts:abc");
++    subscription?.dispose();
++    send("social");
++    expect(seen).toEqual(["shorts:abc"]);
++  });
++});
+diff --git a/web/src/extensions/services/useAeOpenTarget.ts b/web/src/extensions/services/useAeOpenTarget.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa9b02b759046ee804b8061fc2ad93b69e3acf1a
+--- /dev/null
++++ b/web/src/extensions/services/useAeOpenTarget.ts
+@@ -0,0 +1,47 @@
++// A web address that opens one item of an extension page (omnigent-ae patch, 2027-01-01).
++//
++// An extension page runs in a frame and cannot see its address. `?open=<id>` on the
++// page's address is sent to it as the host event `navigation.open`, at start and again
++// when the address changes while the page is open. Once sent, the parameter leaves the
++// address by a replace, so reload and Back do not open the item again. The id comes from
++// a link anyone can write, so only a short plain one passes; any other is dropped.
++
++import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
++import { useSearchParams } from "@/lib/routing";
++
++const OPEN_TARGET = /^[A-Za-z0-9:_.-]{1,200}$/;
++
++/** *events* with the address's `?open=` added, and what to call once they were sent. */
++export function useAeOpenTarget(events: Readonly<Record<string, unknown>>): {
++  events: Readonly<Record<string, unknown>>;
++  onEventsSent: () => void;
++} {
++  const [params, setParams] = useSearchParams();
++  const open = params.get("open");
++  const setParamsRef = useRef(setParams);
++  // A layout effect: it runs before the child effect that calls onEventsSent, so the replace
++  // starts from the address as it is now, not as it was at the link before.
++  useLayoutEffect(() => {
++    setParamsRef.current = setParams;
++  }, [setParams]);
++  // A new object for a dropped id too: it is then sent without it, and the address is cleaned.
++  const withOpen = useMemo(
++    () => ({
++      ...events,
++      ...(open !== null && OPEN_TARGET.test(open) ? { "navigation.open": open } : {}),
++    }),
++    [events, open],
++  );
++  const onEventsSent = useCallback(() => {
++    if (open === null) return;
++    setParamsRef.current(
++      (current) => {
++        const next = new URLSearchParams(current);
++        next.delete("open");
++        return next;
++      },
++      { replace: true },
++    );
++  }, [open]);
++  return { events: withOpen, onEventsSent };
++}

@@ -41,11 +41,13 @@ import json
 import os
 import secrets
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from ae_omni_policies import owner_only
 
 FILE_ENV = "AE_ATTENTION_LOG_FILE"
 FILE_NAME = "ae-attention-log.json"
@@ -123,6 +125,22 @@ class Snapshot:
             shown = {name: value for name, value in event.items() if name != "ref"}
             out.append({**shown, "chat": known[mark]} if mark in known else shown)
         return out
+
+    def without(self, ids: Collection[str]) -> Snapshot:
+        """The same log with nothing about *ids* in it (an area's private issues, 2026-12-30)."""
+        if not ids and not owner_only.hidden_now():
+            return self
+
+        def gone(key: Any) -> bool:
+            return key in ids or owner_only.hides_id(str(key))
+
+        return Snapshot(
+            self.ok,
+            {k: v for k, v in self.items.items() if not gone(k)},
+            [d for d in self.done if not gone(d.get("id") or "")],
+            {k: v for k, v in self.tracked.items() if not gone(k)},
+            {k: v for k, v in self.chats.items() if not gone(k)},
+        )
 
     def first_seen(self, key: str) -> str | None:
         row = self.items.get(key)
@@ -405,6 +423,28 @@ class LogStore:
 
         return await self._edit(change, now)
 
+    async def forget(self, match: Callable[[str], bool], now: datetime) -> int:
+        """Drop everything about the items whose id *match* accepts, their Done rows too, and
+        return how many. Writes nothing when there are none (an area's private issues must not
+        stay in a history other admins read, 2026-12-30)."""
+
+        def found(items: Iterable[str], done: list[dict[str, Any]], *more: Iterable[str]) -> set:
+            ids = {str(d.get("id") or "") for d in done}.union(items, *more)
+            return {i for i in ids if match(i)}
+
+        snap = await self.snapshot()
+        if not snap.ok or not found(snap.items, snap.done, snap.tracked):
+            return 0
+
+        def change(body: dict[str, Any]) -> int:
+            gone = found(body["items"], body["done"], body["tracked"])
+            for part in ("items", "tracked"):
+                body[part] = {k: v for k, v in body[part].items() if k not in gone}
+            body["done"] = [d for d in body["done"] if d.get("id") not in gone]
+            return len(gone)
+
+        return await self._edit(change, now)
+
     async def add_events(
         self,
         entries: Iterable[tuple[str, str, str | None]],
@@ -493,7 +533,8 @@ class LogStore:
             tracked = body["tracked"]
             for item_id in list(tracked):
                 row = tracked[item_id]
-                if item_id in present:
+                # A hidden repository lists nothing: that is not the item being done.
+                if item_id in present or owner_only.hides_id(item_id):
                     row["misses"] = 0
                     continue
                 if row.get("source") in off_sources:

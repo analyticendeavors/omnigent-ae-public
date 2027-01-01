@@ -365,8 +365,14 @@ async def test_the_merge_watcher_counts_one_pass_for_all_its_chats(
     tracking = runner.chat(500, [pr_url(5)], updated_at=now)
     for n in range(prs.MAX_SESSIONS * 2 + 10):
         runner.chat(n, updated_at=now)
+    held = {
+        "ae.role": "reviewer",
+        "ae.orch": tracking,
+        "ae.repo": pr_url(5).split("/pull/")[0][19:],
+    }
+    runner.rows[-1].title, runner.rows[-1].labels = "Review PR 5 round 1", held
     monkeypatch.setattr(merge_watch.sessions, "list_top_level", lambda: runner.rows)
     found = await merge_watch.discover_live(SimpleNamespace(), Identity(), set())  # type: ignore[arg-type]
     assert len(runner.full) == tracked_read.FULL_PER_PASS
-    assert found.by_url == {pr_url(5): [tracking]}
+    assert found.by_url == {pr_url(5): [tracking, runner.rows[-1].id]}  # one by its title
     assert found.read == {tracking, *runner.full}  # the unchecked ones keep their place

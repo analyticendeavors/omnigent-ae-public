@@ -11,7 +11,7 @@ Ask what is waiting, or open a fresh master chat, and it reads three things once
 Say "go through them" and it walks the sessions one at a time: blocked first, then open gates, then sessions awaiting a pop-up or an approval, then sessions to review. Parking Lot items are not sessions, so after the last session it names the due ones in one line and says they resume from the Parking Lot page. Each session is one pop-up drawn as an ask card (see "The master chat's own questions as an ask card" below) that names the session, what it waits on and for how long, with the recommended answer first. Finished sessions are not walked one by one: they come as one list with a box each (see "Finished sessions as one list" below). A session that asked a choice in plain text offers its own choices as short plain labels, and your pick is sent to that session exactly as picked, with no second question. A session waiting on a pop-up question is answered through `relay_question`, described under "One pop-up at a time" below; an approval card is answered in the session itself.
 
 **Where:** The built-in agent `orchestrator`.<br>
-**Built from:** [`agents/orchestrator/agent.yaml`](../../agents/orchestrator/agent.yaml); [`packages/ae_omni_policies`](../../packages/ae_omni_policies) (`your_move` and `deploy_status` in `mcp.py`, both read only; `post_message` and `ask_user` in the same file carry the confirmation; free notes between a chat and its child, 2026-12-24, are on the [triage page](triage-and-policies.md))
+**Built from:** [`agents/orchestrator/agent.yaml`](../../agents/orchestrator/agent.yaml); [`packages/ae_omni_policies`](../../packages/ae_omni_policies) (`your_move` and `deploy_status` in `mcp.py`, both read only; `post_message` and `ask_user` in the same file carry the confirmation; free notes between a chat and its child, 2026-12-24, and between two chats you allow, 2027-01-01, are on the [triage page](triage-and-policies.md))
 
 ## The morning brief (2026-11-28)
 
@@ -278,7 +278,7 @@ Because the nonce is in the text, two tickets never share a text and a pop-up ca
 
 - The words on an ask card are the agent's; the header line says so, and nothing on the server checks them.
 - A shell session can still resolve a master chat pop-up, as for the other cards.
-- `post_message`'s "Send it" confirmation (it asks `To: "<chat>", a session this chat did not start.`, then the note, then `Question: Send this note to "<chat>"?`, drawn in the choice-card frame; see [Approval cards](approval-cards.md)) and the two deploy pop-ups keep the plain look (candidates for a later checked card; the deploy ones already have a server ticket).
+- `post_message`'s "Send it" confirmation (it asks `To: "<chat>", a session this chat did not start.`, then the note, then `Question: Send this note to "<chat>"?`, drawn in the choice-card frame; see [Approval cards](approval-cards.md); since 2027-01-01 it can also offer **Send it, and always allow these two**, see the [triage page](triage-and-policies.md), never for a note to or from the master chat) and the two deploy pop-ups keep the plain look (candidates for a later checked card; the deploy ones already have a server ticket).
 
 ## Going through everything that waits as one tool call (2026-11-30, core patch `0478`)
 
@@ -567,6 +567,8 @@ The brief is one `fleet_state` call. The two rules PR 747 added (deploy state un
 - A skipped fire looks like a relayed one on the Tasks page.
 
 ## The live card and the decisions card (2026-12-03)
+
+<p align="center"><img src="../media/master-chat-live.jpg" alt="The live card at the top of the master chat, with working sessions, the deploy line and pull requests"></p>
 
 **Built from:** core patches [`0594`](../../patches/0594-ae-patch-Pin-a-live-status-card-at-the-top-of-the-ma.patch), [`0595`](../../patches/0595-ae-patch-Show-the-master-chat-s-decisions-card-with-.patch), [`0596`](../../patches/0596-ae-patch-Fix-the-lint-findings-on-the-live-and-decis.patch), [`0597`](../../patches/0597-ae-patch-Tie-the-live-card-to-the-master-chat-and-th.patch), [`0598`](../../patches/0598-ae-patch-Show-a-failed-read-the-rows-behind-Watching.patch) and [`0599`](../../patches/0599-ae-patch-Keep-the-phone-live-card-under-a-third-of-t.patch)
 

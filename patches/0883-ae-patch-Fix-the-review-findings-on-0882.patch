@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:55:32 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on 0882
+
+A pick made on one project's page came back when the owner returned to that page, and a pick handed back after a failed create could show on a later visit. A change of project now drops the pick, and a returned pick shows only on the page the failed create went to.
+
+The chip could show an older mode after the start's write. An answer inside the three seconds now cancels reads already in flight before it is kept, for the chip's own write as well. At three seconds the write is aborted and its answer is never kept; the chip reads the server again when the write settles and once more ten seconds later.
+
+Only a 4xx answer says the new chat is on Ask me to merge. A 5xx, a lost connection or an unreadable answer says the mode may not be set.
+
+The mode is written before the saved draft is cleared.
+---
+ .../composer/AeGitModeChip.test.tsx           |  26 ++-
+ .../composer/AeStartGitModeSwitch.test.tsx    | 168 +++++++++++++++---
+ web/src/lib/aeGitMode.ts                      |  31 +++-
+ web/src/lib/aeStartGitMode.ts                 |  55 ++++--
+ web/src/shell/NewChatDialog.flow.test.tsx     |  57 +++++-
+ web/src/shell/NewChatDialog.tsx               |   6 +-
+ 6 files changed, 285 insertions(+), 58 deletions(-)
+
+diff --git a/web/src/components/composer/AeGitModeChip.test.tsx b/web/src/components/composer/AeGitModeChip.test.tsx
+index 535cec7317cda010566c36577a051da4bf344426..9f7e10f0d83cbefad4b188c810bb81c73a321c9d 100644
+--- a/web/src/components/composer/AeGitModeChip.test.tsx
++++ b/web/src/components/composer/AeGitModeChip.test.tsx
+@@ -3,7 +3,7 @@
+ // its lead's mode read only. Without a Git mode the permission chip renders alone.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+@@ -162,6 +162,30 @@ describe("AeComposerModeSplit", () => {
+     );
+   });
+ 
++  it("keeps the new mode when a read from before the write lands last", async () => {
++    renderSplit();
++    await screen.findByTestId("composer-git-mode-chip");
++    let landOldRead: (res: Response) => void = () => {};
++    mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
++      url === URL && init?.method === "GET"
++        ? new Promise<Response>((resolve) => {
++            landOldRead = resolve;
++          })
++        : Promise.resolve(route(url, init)),
++    );
++    await openMenu(); // opening reads the mode again
++    fireEvent.click(screen.getByTestId("composer-git-mode-option-main"));
++    const mode = () => screen.getByTestId("composer-git-mode-chip").getAttribute("data-git-mode");
++    await waitFor(() => expect(mode()).toBe("main"));
++    await act(async () => {
++      landOldRead(json(200, { mode: "ready", default: false, lead_id: null }));
++      await new Promise((resolve) => {
++        setTimeout(resolve, 20); // its body is read, then kept
++      });
++    });
++    expect(mode()).toBe("main");
++  });
++
+   it("shows the server's refusal sentence when the write fails", async () => {
+     refuse = {
+       status: 403,
+diff --git a/web/src/components/composer/AeStartGitModeSwitch.test.tsx b/web/src/components/composer/AeStartGitModeSwitch.test.tsx
+index 6fef5159360bca7d7e4f04b7b1e462f9816ee932..c0c73db8d33308f5bb9f00f300e3a32beb3974bc 100644
+--- a/web/src/components/composer/AeStartGitModeSwitch.test.tsx
++++ b/web/src/components/composer/AeStartGitModeSwitch.test.tsx
+@@ -1,10 +1,10 @@
+ // The New session strip's Git mode switch: a radiogroup that starts on Ask, moves with the
+ // arrow keys, says each mode's full name and hint, and gives up words as the strip narrows.
+ 
+-import { QueryClient } from "@tanstack/react-query";
+-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+-import { useState } from "react";
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
++import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
++import { type ReactNode, useState } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
+@@ -15,8 +15,13 @@ import {
+   AE_GIT_MODE_LABELS,
+   AE_GIT_MODES,
+   type AeGitMode,
++  fetchAeGitMode,
+ } from "@/lib/aeGitMode";
+-import { AE_START_GIT_MODE_WAIT_MS, aeApplyStartGitMode } from "@/lib/aeStartGitMode";
++import {
++  AE_START_GIT_MODE_WAIT_MS,
++  aeApplyStartGitMode,
++  useAeStartGitMode,
++} from "@/lib/aeStartGitMode";
+ import { aeFitStartStrip } from "@/lib/aeStartStripFit";
+ import { AeStartGitModeSwitch } from "./AeStartGitModeSwitch";
+ 
+@@ -142,30 +147,139 @@ describe("aeFitStartStrip", () => {
+   });
+ });
+ 
++describe("useAeStartGitMode", () => {
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
++  );
++  const visit = (scope: string) =>
++    renderHook(({ at }) => useAeStartGitMode(at), { wrapper, initialProps: { at: scope } });
++  /** A create that failed on `scope` with Through to main picked, its screen already closed. */
++  function failedCreate(scope: string) {
++    const closing = visit(scope);
++    act(() => closing.result.current.setMode("main"));
++    const { giveBack } = closing.result.current;
++    closing.unmount();
++    giveBack();
++  }
++  const previous = window.location.href;
++  afterEach(() => window.history.replaceState(null, "", previous));
++
++  it("drops the pick for good when the project changes", () => {
++    const { result, rerender } = visit("Alpha");
++    act(() => result.current.setMode("main"));
++    expect(result.current.mode).toBe("main");
++    rerender({ at: "Beta" });
++    expect(result.current.mode).toBe("ask");
++    rerender({ at: "Alpha" });
++    expect(result.current.mode).toBe("ask");
++  });
++
++  it("shows a returned pick on the first visit only", () => {
++    failedCreate("Alpha");
++    const first = visit("Alpha");
++    expect(first.result.current.mode).toBe("main");
++    first.unmount();
++    expect(visit("Alpha").result.current.mode).toBe("ask");
++  });
++
++  it("drops a returned pick that lands on another project's page", () => {
++    failedCreate("Alpha");
++    const { result, rerender } = visit("");
++    expect(result.current.mode).toBe("ask");
++    rerender({ at: "Alpha" });
++    expect(result.current.mode).toBe("ask");
++  });
++
++  it("drops a returned pick when the owner went elsewhere before a screen opened", () => {
++    window.history.replaceState({ key: "sent-back" }, "");
++    failedCreate("Alpha");
++    window.history.replaceState({ key: "a-later-visit" }, "");
++    expect(visit("Alpha").result.current.mode).toBe("ask");
++    window.history.replaceState({ key: "sent-back" }, "");
++    expect(visit("Alpha").result.current.mode).toBe("ask");
++  });
++});
++
+ describe("aeApplyStartGitMode", () => {
+-  it("hands the chip the server's answer, also one that lands after the wait", async () => {
++  const KEY = aeGitModeQueryKey("conv_new");
++  const state = (mode: AeGitMode) => ({ mode, isDefault: false, leadId: null });
++  const answer = (mode: AeGitMode) =>
++    new Response(JSON.stringify({ mode, default: false, lead_id: null }));
++  let client: QueryClient;
++  let puts: { init: RequestInit; settle: (response: Response) => void }[];
++  let gets: ((response: Response) => void)[];
++  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
++
++  beforeEach(() => {
+     vi.useFakeTimers();
+-    try {
+-      const client = new QueryClient();
+-      let settle!: (response: Response) => void;
+-      mocks.fetch.mockReturnValue(
+-        new Promise((resolve) => {
+-          settle = resolve;
++    client = new QueryClient();
++    puts = [];
++    gets = [];
++    mocks.fetch.mockReset();
++    mocks.fetch.mockImplementation(
++      (_url: string, init: RequestInit) =>
++        new Promise((settle) => {
++          if (init.method === "PUT") puts.push({ init, settle });
++          else gets.push(settle);
+         }),
+-      );
+-      const applied = aeApplyStartGitMode(client, "conv_new", "main");
+-      await vi.advanceTimersByTimeAsync(AE_START_GIT_MODE_WAIT_MS);
+-      await applied;
+-      expect(client.getQueryData(aeGitModeQueryKey("conv_new"))).toBeUndefined();
+-      settle(new Response(JSON.stringify({ mode: "main", default: false, lead_id: null })));
+-      await vi.advanceTimersByTimeAsync(0);
+-      expect(client.getQueryData(aeGitModeQueryKey("conv_new"))).toEqual({
+-        mode: "main",
+-        isDefault: false,
+-        leadId: null,
+-      });
+-    } finally {
+-      vi.useRealTimers();
+-    }
++    );
++  });
++  afterEach(() => {
++    client.clear();
++    vi.useRealTimers();
++  });
++  /** The running chat's chip: its first read goes out at once. */
++  const openChip = () =>
++    new QueryObserver(client, {
++      queryKey: KEY,
++      queryFn: () => fetchAeGitMode("conv_new"),
++      retry: false,
++    }).subscribe(() => {});
++
++  it("keeps an answer inside the wait, whatever an older read says later", async () => {
++    openChip();
++    const applied = aeApplyStartGitMode(client, "conv_new", "main");
++    await tick();
++    expect(gets).toHaveLength(1);
++    puts[0].settle(answer("main"));
++    await applied;
++    expect(client.getQueryData(KEY)).toEqual(state("main"));
++    gets[0](answer("ask"));
++    await tick();
++    expect(client.getQueryData(KEY)).toEqual(state("main"));
++  });
++
++  it("aborts the write at the end of the wait and never keeps its late answer", async () => {
++    const applied = aeApplyStartGitMode(client, "conv_new", "main");
++    await tick(AE_START_GIT_MODE_WAIT_MS - 1);
++    expect(puts[0].init.signal?.aborted).toBe(false);
++    await tick(1);
++    await applied;
++    expect(puts[0].init.signal?.aborted).toBe(true);
++    // The owner has since set the running chat to Ask on its chip.
++    client.setQueryData(KEY, state("ask"));
++    puts[0].settle(answer("main"));
++    await tick();
++    expect(client.getQueryData(KEY)).toEqual(state("ask"));
++    expect(client.getQueryState(KEY)?.isInvalidated).toBe(true);
++  });
++
++  it("reads the server again after the wait, over a read from before the write", async () => {
++    openChip();
++    const applied = aeApplyStartGitMode(client, "conv_new", "main");
++    await tick(AE_START_GIT_MODE_WAIT_MS);
++    await applied;
++    puts[0].settle(answer("main"));
++    await tick();
++    expect(gets).toHaveLength(2);
++    gets[1](answer("ask")); // the server had not stored it yet
++    gets[0](answer("ask"));
++    await tick();
++    expect(client.getQueryData(KEY)).toEqual(state("ask"));
++    await tick(10_000);
++    expect(gets).toHaveLength(3);
++    gets[2](answer("main"));
++    await tick();
++    expect(client.getQueryData(KEY)).toEqual(state("main"));
+   });
+ });
+diff --git a/web/src/lib/aeGitMode.ts b/web/src/lib/aeGitMode.ts
+index f443e217255030e725b1db65cce2baf7ffdc063f..b3e24fcb2e1fb61a8b577a572eb97af5d320ed14 100644
+--- a/web/src/lib/aeGitMode.ts
++++ b/web/src/lib/aeGitMode.ts
+@@ -91,7 +91,10 @@ export async function aeGitModeErrorText(res: Response, what: Failing): Promise<
+   return `${FAILED[what].fallback} (${res.status}). Reload the page and try again.`;
+ }
+ 
+-/** The server answered a write with a refusal, so the stored mode did not change. */
++/**
++ * The server clearly refused a write (4xx), so the stored mode did not change. After a 5xx or a
++ * lost answer the server may have stored it all the same.
++ */
+ export class AeGitModeRefused extends Error {}
+ 
+ async function send(sessionId: string, what: Failing, init: RequestInit): Promise<Response> {
+@@ -115,13 +118,21 @@ export async function fetchAeGitMode(sessionId: string): Promise<AeGitModeState
+ }
+ 
+ /** `PUT /v1/ae/sessions/{id}/git-mode`. Throws the server's sentence on a refusal. */
+-export async function setAeGitMode(sessionId: string, mode: AeGitMode): Promise<AeGitModeState> {
++export async function setAeGitMode(
++  sessionId: string,
++  mode: AeGitMode,
++  signal?: AbortSignal,
++): Promise<AeGitModeState> {
+   const res = await send(sessionId, "change", {
+     method: "PUT",
+     headers: { "Content-Type": "application/json" },
+     body: JSON.stringify({ mode }),
++    signal,
+   });
+-  if (!res.ok) throw new AeGitModeRefused(await aeGitModeErrorText(res, "change"));
++  if (!res.ok) {
++    const text = await aeGitModeErrorText(res, "change");
++    throw res.status >= 400 && res.status < 500 ? new AeGitModeRefused(text) : new Error(text);
++  }
+   const state = aeGitModeOf(await res.json());
+   if (!state) throw new Error("The server's Git mode answer was not understood.");
+   return state;
+@@ -145,11 +156,17 @@ export interface AeGitModeWrite {
+ }
+ 
+ /**
+- * Keep a write's answer for the chip. A write also marks every other chat's Git mode stale: a
+- * helper reads its lead's mode, and its cached answer would otherwise stay old for up to 30
+- * seconds.
++ * Keep a write's answer for the chip. Reads of this chat already in flight are dropped first:
++ * one sent before the write could land last and show the old mode. A write also marks every
++ * other chat's Git mode stale: a helper reads its lead's mode, and its cached answer would
++ * otherwise stay old for up to 30 seconds.
+  */
+-export function aeCacheGitMode(client: QueryClient, sessionId: string, state: AeGitModeState) {
++export async function aeCacheGitMode(
++  client: QueryClient,
++  sessionId: string,
++  state: AeGitModeState,
++) {
++  await client.cancelQueries({ queryKey: aeGitModeQueryKey(sessionId) });
+   client.setQueryData(aeGitModeQueryKey(sessionId), state);
+   void client.invalidateQueries({
+     queryKey: AE_GIT_MODE_QUERY_ROOT,
+diff --git a/web/src/lib/aeStartGitMode.ts b/web/src/lib/aeStartGitMode.ts
+index 734182398fe2a96d206ef8151295a8e673784588..db031d7381c7fd0ce1f8bcc1eeecfcb11042b1e4 100644
+--- a/web/src/lib/aeStartGitMode.ts
++++ b/web/src/lib/aeStartGitMode.ts
+@@ -25,8 +25,13 @@ interface StartPick {
+   mode: AeGitMode;
+ }
+ 
+-/** A failed create's pick, for the screen it sends the owner back to. */
+-let returned: StartPick | null = null;
++/**
++ * A failed create's pick, for the screen it sends the owner back to: the history entry it went
++ * to is kept with it, so a later visit never finds it.
++ */
++let returned: (StartPick & { entry: unknown }) | null = null;
++/** The router's own key for the page now in the address bar. */
++const historyEntry = (): unknown => (window.history.state as { key?: unknown } | null)?.key;
+ 
+ export const aeStartGitModeRefusedText = (mode: AeGitMode) =>
+   `The new chat is on ${AE_GIT_MODE_LABELS.ask}: ${AE_GIT_MODE_LABELS[mode]} was not set. ` +
+@@ -38,35 +43,57 @@ export const aeStartGitModeUnsureText = (mode: AeGitMode) =>
+ 
+ /**
+  * Set the new chat's mode before its first message. Never throws: after a refusal, a lost
+- * connection or `AE_START_GIT_MODE_WAIT_MS` the chat starts anyway and a toast says so.
++ * connection or `AE_START_GIT_MODE_WAIT_MS` the chat starts anyway and a toast says so. Only an
++ * answer inside the wait is kept for the chip; after anything else the chip reads the server.
+  */
+ export async function aeApplyStartGitMode(client: QueryClient, sessionId: string, mode: AeGitMode) {
+   let timer: ReturnType<typeof setTimeout> | undefined;
+-  // An answer after the wait still reaches the chip; a late failure makes it read again.
+-  const write = setAeGitMode(sessionId, mode).then(
+-    (state) => {
+-      aeCacheGitMode(client, sessionId, state);
++  const abort = new AbortController();
++  // Dropped first: invalidating alone lets a chat's first read, sent before the write, finish.
++  const readAgain = async () => {
++    const queryKey = aeGitModeQueryKey(sessionId);
++    await client.cancelQueries({ queryKey });
++    void client.invalidateQueries({ queryKey });
++  };
++  const write = setAeGitMode(sessionId, mode, abort.signal).then(
++    async (state) => {
++      if (abort.signal.aborted) {
++        await readAgain();
++        return "unsure" as const;
++      }
++      await aeCacheGitMode(client, sessionId, state);
+       return "set" as const;
+     },
+-    (error: unknown) => {
+-      void client.invalidateQueries({ queryKey: aeGitModeQueryKey(sessionId) });
++    async (error: unknown) => {
++      await readAgain();
+       return error instanceof AeGitModeRefused ? ("refused" as const) : ("unsure" as const);
+     },
+   );
+   const wait = new Promise<"unsure">((resolve) => {
+-    timer = setTimeout(() => resolve("unsure"), AE_START_GIT_MODE_WAIT_MS);
++    timer = setTimeout(() => {
++      abort.abort();
++      resolve("unsure");
++    }, AE_START_GIT_MODE_WAIT_MS);
+   });
+   const result = await Promise.race([write, wait]);
+   clearTimeout(timer);
+   if (result === "set") return;
++  // The server may still store a write this page gave up on, after the read above.
++  if (result === "unsure") setTimeout(() => void readAgain(), TOAST_MS);
+   const text = result === "refused" ? aeStartGitModeRefusedText : aeStartGitModeUnsureText;
+   showToast(text(mode), { duration: TOAST_MS });
+ }
+ 
+-/** The New session screen's pick: Ask on every visit, on every project's page and after a start. */
++/** The New session screen's pick: Ask on every visit, after a change of project and after a start. */
+ export function useAeStartGitMode(scope: string) {
+   const client = useQueryClient();
+-  const [pick, setPick] = useState<StartPick>(() => returned ?? { scope, mode: "ask" });
++  const [pick, setPick] = useState<StartPick>(() =>
++    returned?.scope === scope && returned.entry === historyEntry()
++      ? returned
++      : { scope, mode: "ask" },
++  );
++  // Another project's page drops the pick for good: coming back starts on Ask.
++  if (pick.scope !== scope) setPick({ scope, mode: "ask" });
+   // Read once: the next visit starts on Ask again.
+   useEffect(() => {
+     returned = null;
+@@ -80,9 +107,9 @@ export function useAeStartGitMode(scope: string) {
+       setPick({ scope, mode: "ask" });
+       await aeApplyStartGitMode(client, sessionId, mode);
+     },
+-    /** The create failed after this screen closed: keep the pick for the one that opens next. */
++    /** The create failed after this screen closed: keep the pick for the page just gone to. */
+     giveBack: () => {
+-      returned = { scope, mode };
++      returned = { scope, mode, entry: historyEntry() };
+     },
+   };
+ }
+diff --git a/web/src/shell/NewChatDialog.flow.test.tsx b/web/src/shell/NewChatDialog.flow.test.tsx
+index 4a2adc4f58af96a6ae64f172ade627f607c5665a..734cb31228535491d641de81d4211e55092a1de0 100644
+--- a/web/src/shell/NewChatDialog.flow.test.tsx
++++ b/web/src/shell/NewChatDialog.flow.test.tsx
+@@ -2729,17 +2729,62 @@ describe("the Git mode a new chat starts on", () => {
+     expect(radio("Ask me to merge")).toBeChecked();
+   });
+ 
+-  it.each(paths)("starts the chat and says Ask after a refusal ($path)", async (row) => {
+-    beginLocalConversationMock.mockReturnValue(row.temp);
+-    serve(async () => answer({ error: { message: "The store is down." } }, 503));
++  it.each(paths.flatMap((row) => [403, 409].map((status) => ({ ...row, status }))))(
++    "starts the chat and says Ask after a $status ($path)",
++    async (row) => {
++      beginLocalConversationMock.mockReturnValue(row.temp);
++      serve(async () => answer({ error: { message: "Not yours to set." } }, row.status));
++      await start("Through to main");
++      await waitFor(() => expect(row.handOff).toHaveBeenCalledOnce());
++      expect(toasts).toEqual([
++        "The new chat is on Ask me to merge: Through to main was not set. " +
++          "Set the mode on the chat's Git chip.",
++      ]);
++    },
++  );
++
++  it.each([
++    { from: "a 502", response: () => new Response("<h1>Bad gateway</h1>", { status: 502 }) },
++    { from: "a 503", response: () => answer({ error: { message: "Try again." } }, 503) },
++    { from: "an answer that cannot be read", response: () => new Response("<h1>Hi</h1>") },
++  ])("starts the chat without claiming a mode after $from", async ({ response }) => {
++    beginLocalConversationMock.mockReturnValue(TEMP);
++    serve(async () => response());
+     await start("Through to main");
+-    await waitFor(() => expect(row.handOff).toHaveBeenCalledOnce());
++    await waitFor(() => expect(hydrateLocalConversationMock).toHaveBeenCalledOnce());
+     expect(toasts).toEqual([
+-      "The new chat is on Ask me to merge: Through to main was not set. " +
+-        "Set the mode on the chat's Git chip.",
++      "Through to main may not be set on the new chat: the server did not confirm it. " +
++        "Check the chat's Git chip.",
+     ]);
+   });
+ 
++  it("keeps the saved draft until the mode write settles", async () => {
++    renderLanding();
++    await waitForWorkspaceSeed();
++    typeMessage("inspect the repo");
++    cleanup(); // a detour saves the draft; the next screen restores it
++    let settle!: (response: Response) => void;
++    serve(
++      () =>
++        new Promise((resolve) => {
++          settle = resolve;
++        }),
++    );
++    renderLanding();
++    await waitForWorkspaceSeed();
++    fireEvent.click(radio("Through to main"));
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    const saved = () => {
++      renderLanding();
++      return screen.getAllByTestId("new-chat-landing-input").at(-1);
++    };
++    expect(saved()).toHaveValue("inspect the repo");
++    await act(async () => settle(answer({ mode: "main", default: false, lead_id: null })));
++    await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalledOnce());
++    expect(saved()).toHaveValue("");
++  });
++
+   it("starts the chat without claiming a mode when the connection drops", async () => {
+     beginLocalConversationMock.mockReturnValue(TEMP);
+     serve(() => Promise.reject(new TypeError("Failed to fetch")));
+diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
+index 82f6728485000cda8b8e29538c4ffc9ff12ed21e..f9b1b993f091271b8f243e43f84696f196e44482 100644
+--- a/web/src/shell/NewChatDialog.tsx
++++ b/web/src/shell/NewChatDialog.tsx
+@@ -5479,8 +5479,8 @@ export function NewChatLandingScreen() {
+       const wasViewing = removeLocalConversation(localConv.tempConvId);
+       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
+       if (wasViewing && stillOnTempRoute) {
+-        startGitMode.giveBack();
+         navigate(returnToCanvas ? { pathname: "/", search: `?${searchParams.toString()}` } : "/");
++        startGitMode.giveBack();
+       }
+     };
+     // The draft is spent from the moment it is submitted: it belongs to the
+@@ -5950,14 +5950,14 @@ export function NewChatLandingScreen() {
+       // Scope the recall entry to the new session id so ArrowUp surfaces it in
+       // the freshly-opened chat. Sanitized text so recall reproduces what was sent.
+       appendPromptHistoryEntry(initialPrompt, data.id);
++      // The Git mode picked at the press, set before the first message; Ask sends nothing.
++      if (startGitMode.mode !== "ask") await startGitMode.apply(data.id);
+       // The session was created — drop any draft a detour back to this
+       // screen stashed, so the next visit starts clean.
+       if (submittedDraftRevisionRef.current === landingDraftRevision) {
+         writeLandingDraft(null);
+       }
+ 
+-      // The Git mode picked at the press, set before the first message; Ask sends nothing.
+-      if (startGitMode.mode !== "ask") await startGitMode.apply(data.id);
+       // A START ON line in this first prompt is applied to the new session by
+       // the send, the same path the composer uses.
+       aeNoteStartOn(initialPrompt, data.id, pickerModelOptions, { isNewSession: true });

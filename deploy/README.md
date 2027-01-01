@@ -400,8 +400,10 @@ and, when `AE_SHORTS_HOSTS` and `AE_SHORTS_CHANNELS` are set (comma lists of the
 channel codes the watcher knows, as Git card fields or here), only for a ticked host and a
 channel on those lists; unset, any key of the review issue's shape passes. A token without these
 permissions leaves the buttons failing with GitHub's 403 named in the row; nothing is written.
-Run prune's dispatch log is `/data/ae-issue-actions.json` (`AE_ISSUE_ACTIONS_FILE` moves it).
-Without a log on disk Run prune is refused, since a log lost on restart could start a second run.
+
+The dispatch log of the buttons that start a workflow run is `/data/ae-issue-actions.json`
+(`AE_ISSUE_ACTIONS_FILE` moves it). Without a log on disk they are refused, since a log lost on
+restart could start a second run.
 
 #### The Admin Center's Fabric secrets (optional)
 
@@ -1615,7 +1617,11 @@ Each pass compares every runner process's CPU time with earlier passes. A runner
 `AE_BOX_HEALTH_RUNNER_SPIN_PCT` (default 80) percent of one core for
 `AE_BOX_HEALTH_RUNNER_SPIN_MINUTES` (default 30), with its children under 5 percent, gets a
 dump in `~/.omnigent/spin-dumps/` and a Needs you line. Nothing is killed, and `py-spy` runs with
-`--nonblocking` so the runner is never paused (a stack can be slightly inconsistent). `py-spy` needs
+`--nonblocking` so the runner is never paused (a stack can be slightly inconsistent). A pass takes at
+most 15 seconds, or 20 when a runner already flagged is dumped before the scan, which is how a slow
+scan cannot put a dump off for good. CPU of a harness
+that starts and exits between two passes is not counted. This is a known limit that can only cause an
+extra alert. `py-spy` needs
 `cap_sys_ptrace` on its binary (the real file, not the `~/.local/bin` link) while
 `kernel.yama.ptrace_scope` is 1.
 Giving it that capability is only safe while the home folder and `~/.local` stay closed to other
@@ -2553,7 +2559,7 @@ verified separately against Azure. Deployment quota does not reserve capacity; c
 
 Rollback: remove only `providers.azure-backup` from the host configuration. No
 existing default was changed. Remove the key from the host environment if access
-must also be withdrawn, accounting for the next secrets refresh restoring it.
+must also be withdrawn, allowing for the next secrets refresh restoring it.
 
 ### Several Azure providers (2026-12-02)
 

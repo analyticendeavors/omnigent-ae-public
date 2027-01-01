@@ -8,7 +8,7 @@ Stock Omnigent shows each question and pull request where it landed in the chat,
 
 <p align="center"><img src="../media/dock-overview.webp" alt="One strip in the composer bar"></p>
 
-Collapsed, the dock is one line after the folder and pull request chips: the most urgent item with its button, then a tinted badge for each other kind (a question, a usage limit, pull requests to merge, drafts, pull requests not ready). Nothing waiting draws nothing. A draft is left out while its chat is at work (running, or parked on its helpers), since marking it ready is then the chat's own next step; it comes back when the chat stops, and one with conflicts stays for its Fix conflicts (2026-12-23, patch [`0851`](../../patches/0851-ae-patch-Keep-a-look-card-quiet-until-Merge-can-be-p.patch)).
+Collapsed, the dock is one line after the folder and pull request chips: the most urgent item with its button, then a tinted badge for each other kind (a question, a usage limit, pull requests to merge, drafts, pull requests not ready). Nothing waiting draws nothing. The picture shows a chat that also has a progress record, so its card has a second row ([One card, two trays](#one-card-two-trays)). A draft is left out while its chat is at work (running, or parked on its helpers), since marking it ready is then the chat's own next step; it comes back when the chat stops, and one with conflicts stays for its Fix conflicts (2026-12-23, patch [`0851`](../../patches/0851-ae-patch-Keep-a-look-card-quiet-until-Merge-can-be-p.patch)).
 
 **Where:** The composer's workspace bar in any chat.<br>
 **Built from:** core patches [`0137`](../../patches/0137-ae-patch-Add-an-action-dock-above-the-composer-for-q.patch), [`0141`](../../patches/0141-ae-patch-Put-the-action-dock-inside-the-composer-s-w.patch), [`0851`](../../patches/0851-ae-patch-Keep-a-look-card-quiet-until-Merge-can-be-p.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)
@@ -23,6 +23,8 @@ The caret at the end of the strip opens every waiting item as a tray above the b
 **Built from:** core patches [`0137`](../../patches/0137-ae-patch-Add-an-action-dock-above-the-composer-for-q.patch), [`0141`](../../patches/0141-ae-patch-Put-the-action-dock-inside-the-composer-s-w.patch), [`0159`](../../patches/0159-ae-patch-Lift-the-chat-above-the-open-action-dock-tr.patch)
 
 ## One card, two trays
+
+<p align="center"><img src="../media/dock-progress.webp" alt="The progress line on the first row of the card, the pull requests on the second"></p>
 
 A chat with a [progress record](session-dashboard.md#a-chats-progress-with-a-measured-finish-time) has the progress line and the waiting items in one card: the progress line is the first row, and what waits on you is the second. Each row opens its own tray, so pressing Merge never drops the whole timeline over the chat.
 
@@ -39,6 +41,8 @@ A chat with no progress record gets the same card while something of its own wai
 
 ## Your questions first, answered in place
 
+<p align="center"><img src="../media/dock-question-pictures.jpg" alt="A question card in the open pane with a picture on each of its two choices, the first marked Recommended"></p>
+
 The open pane starts with what this chat needs from you: the newest question as a full card, the others as rows, then the steps only you can do. You answer without scrolling back to the message that asked.
 
 - **Choices as tiles.** Each choice is a tile with a line on what it does. Only the choice the agent recommends is filled, with a Recommended badge.
@@ -54,6 +58,8 @@ The open pane starts with what this chat needs from you: the newest question as 
 
 ## Queued answers, with Undo
 
+<p align="center"><img src="../media/dock-queued.jpg" alt="The line saying one answer sends when the chat is free, with Show and Undo"></p>
+
 Answer while the chat is busy and nothing is lost: the server records your answer at once and sends it when the chat can read it. Until then the dock says so in one line, with **Show** to list the waiting answers and **Undo** to take one back.
 
 Several answers go to the chat as one message, so three answers cost one turn. The line shows the same on every device, and a closed tab loses nothing. An answer the server refuses comes back: the card opens again, or the words you typed return to the message box. A cleared item offers Undo for a few seconds, and closing the list in that time clears it for good.
@@ -63,9 +69,9 @@ Several answers go to the chat as one message, so three answers cost one turn. T
 
 ## A waiting question
 
-<p align="center"><img src="../media/dock-question.webp" alt="A waiting question"></p>
+<p align="center"><img src="../media/dock-questions.webp" alt="A waiting question opens in full, with one button per choice"></p>
 
-When an agent asks a question and you have scrolled away from its card, the question leads the strip with Jump to it, which scrolls the chat to the card. While the card is on screen the line steps aside, so the question never shows twice.
+When an agent asks a question and you have scrolled away from its card, the question leads the strip with Jump to it, which scrolls the chat to the card. While the card is on screen the line steps aside, so the question never shows twice. A question card opens in the list itself, as pictured, with a small Jump link to its place in the chat.
 
 In a long chat the old smooth scroll stopped short of the card, so it took several presses to arrive (a real chat moved about 10,000 of 650,000 px per press). Since 2026-12-06 (patch [`0625`](../../patches/0625-ae-patch-Land-the-action-dock-s-Jump-to-it-on-the-qu.patch)) Jump to it scrolls at once and keeps the card in view for up to 2 seconds while the rows above it finish loading; scrolling or pressing anything ends that hold.
 
@@ -86,7 +92,7 @@ A chat that opened a handoff chat gave no sign that the handoff chat was waiting
 The band and the pill are grey, not amber, because a handoff chat is its own work: its questions do not count in this chat's "on you", its finish line or its sidebar marker. The band lists question cards (decide, vote, run, task and look) and pop-ups, never merges, conflicts, steps or stopped chats, and a handoff chat's own helpers ask in that chat's dock. The list stays open while the band has a question or a reply you are typing, and an answer given there shows the usual "answered" line with Undo, which never takes back anything else you did in the handoff chat. Answering the last question in the band closes the list; when it is answered in its own chat instead, the list stays open, so a timeline you are reading does not close. On a narrow track the grey pill goes first; when it is the only pill it stays, so a phone shows it. An archived handoff chat is left out, and the master chat has no band because it already lists every chat's waits.
 
 **Where:** The strip and opened list above the composer, in a chat that opened a handoff chat with an open question.<br>
-**Built from:** core patches [`0820`](../../patches/0820-ae-patch-Show-handoff-chats-open-questions-in-the-op.patch), [`0821`](../../patches/0821-ae-patch-Fix-the-review-findings-on-the-handoff-chat.patch)
+**Built from:** core patches [`0820`](../../patches/0820-ae-patch-Show-handoff-chats-open-questions-in-the-op.patch), [`0821`](../../patches/0821-ae-patch-Fix-the-review-findings-on-the-handoff-chat.patch), [`0881`](../../patches/0881-ae-patch-Keep-typing-quick-as-a-chat-s-request-cache.patch)
 
 ## Merge conflicts and Fix conflicts
 
@@ -125,6 +131,8 @@ An answer too long for the server's queue goes as a chat line instead, and the c
 
 ## A press on a look card
 
+<p align="center"><img src="../media/dock-look-card.jpg" alt="A look card with its picture, the Looks good, merge for me button and the pull request it belongs to"></p>
+
 A press on a look card for a pull request ("Looks good, merge for me", "Approve only", Take it back) could look dead: the card is drawn again whenever the list refreshes, and the press and its refusal went with the old one. Since 2026-12-21 they are kept per card. While the server has not answered, the card says "Sending your yes...", "Saving your approval..." or "Taking your yes back...", and the buttons wait. The list scrolls to that line when you press, and to the answer when it comes, so neither hides behind the reply row on a phone. A refusal's sentence stays in red until the next answer, a new commit, or the end of its cause (a draft marked ready, a closed pull request opened again), and it never shows on another commit or another pull request. After a minute with no answer the card says the press may or may not have been saved. When the card is not on screen, the refusal shows in a toast.
 
 A draft, closed or merged pull request cannot take a yes, so "Looks good, merge for me" is off there and the line below says what to do; "Approve only" still works. A failed read of the pull request leaves the button on, because the server checks again. A look recorded earlier reads "Approved", and pressing it closes the card. A refusal is kept in the page, so a full reload clears it.
@@ -156,9 +164,9 @@ The dock's merge confirm sits on the card background every other card has, and t
 
 ## Questions from sessions this chat started
 
-<p align="center"><img src="../media/dock-child-prompt.webp" alt="Questions from sessions this chat started"></p>
+<p align="center"><img src="../media/dock-helper-question.webp" alt="A helper session's question in the dock, under that session's name"></p>
 
-A lead that starts other sessions used to leave their questions and tool permission prompts in the child chats. They now show in the lead's dock, ranked right after its own questions: the bar reads the child's title and the question ("Lockfile audit: lockfile asks: Rewrite package-lock.json for the 14 bumped packages?"), or "2 child prompts" when another kind leads. Open the list and each prompt appears as its real card, with its own buttons, the child's title and an Open chat link. The answer goes to the child, not to the lead, and the card leaves the dock once it is answered. These prompts never appear in the lead's transcript, and they do not lock the lead's composer. Two switches in Settings > General > Sessions control this: "Child prompts in this chat" (on by default) shows them, and "Lead relays answers to child questions" (on by default) lets the lead pass your answer to a child's question with its `answer_child_question` tool. That tool refuses tool permissions, plan approvals, commands and MCP prompts, which stay yours to answer in the dock. A question from an MCP server (a Power BI model asking you to confirm a change, for one) now reaches the chat the same way, as a form with the server's own choices, instead of only the terminal. When you answer a child's prompt in the dock while the lead is idle, the lead gets one line in its chat naming the child and the choice you picked, so it carries on without you typing "continue". A lead that is mid-turn gets the line when its turn ends within 30 seconds, and none after that.
+A lead that starts other sessions used to leave their questions and tool permission prompts in the child chats. They now show in the lead's dock, ranked right after its own questions: the bar reads the child's title and the question ("Lockfile audit: lockfile asks: Rewrite package-lock.json for the 14 bumped packages?"), or "2 child prompts" when another kind leads. Open the list and each prompt appears as its real card, with its own buttons, the child's title and an Open chat link. A question card from a child, as pictured, has the child's title and a Jump link instead. The answer goes to the child, not to the lead, and the card leaves the dock once it is answered. These prompts never appear in the lead's transcript, and they do not lock the lead's composer. Two switches in Settings > General > Sessions control this: "Child prompts in this chat" (on by default) shows them, and "Lead relays answers to child questions" (on by default) lets the lead pass your answer to a child's question with its `answer_child_question` tool. That tool refuses tool permissions, plan approvals, commands and MCP prompts, which stay yours to answer in the dock. A question from an MCP server (a Power BI model asking you to confirm a change, for one) now reaches the chat the same way, as a form with the server's own choices, instead of only the terminal. When you answer a child's prompt in the dock while the lead is idle, the lead gets one line in its chat naming the child and the choice you picked, so it carries on without you typing "continue". A lead that is mid-turn gets the line when its turn ends within 30 seconds, and none after that.
 
 **Where:** The strip and its list in the lead's chat; Settings > General > Sessions.<br>
 **Built from:** core patches [`0210`](../../patches/0210-ae-patch-Show-a-session-s-questions-and-prompts-in-i.patch), [`0211`](../../patches/0211-ae-patch-Park-an-MCP-server-s-own-question-as-a-pend.patch), [`0218`](../../patches/0218-ae-patch-Tell-registered-observers-when-the-server-a.patch); [`packages/ae_omni_policies`](../../packages/ae_omni_policies)

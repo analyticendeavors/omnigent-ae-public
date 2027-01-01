@@ -126,6 +126,38 @@ if [ -n "$lifecycle" ]; then
   fi
 fi
 
+# The overlay masks log and dumps/ inside the read-only deploy state folder, so both must exist
+# before the container starts. Only auto-update.sh made them, which a Quick start never runs, and
+# the first `up` on a new machine failed (2027-01-01). A folder named in an env file is used when
+# it is a plain absolute path; any other form is compose's to resolve, so nothing is made for it.
+case "$lifecycle" in
+  up | create | run)
+    state_dir="${AE_AUTO_UPDATE_HOST_DIR:-${HOME:-}/.omnigent-ae-auto-update}"
+    if [ -z "${AE_AUTO_UPDATE_HOST_DIR:-}" ]; then
+      for file in "$SERVER_SECRETS" "$SERVER_SETTINGS"; do # the later --env-file wins
+        line="$(grep -E "$host_dir_re" "$file" | tail -n 1)" || continue
+        state_dir="$(sed -nE "s|^[^=]*=[[:space:]]*([\"']?)(/[^[:space:]#\"'\$]*)\\1([[:space:]]+#.*)?[[:space:]]*\$|\\2|p" <<<"$line")"
+        break
+      done
+    fi
+    case "$state_dir" in
+      /*)
+        made=()
+        # An empty folder of root's is what Docker left behind when that first `up` failed.
+        [ -d "$state_dir" ] && [ -z "$(ls -A "$state_dir" 2>/dev/null)" ] && made=("$state_dir")
+        for path in "$state_dir" "$state_dir/dumps" "$state_dir/log"; do
+          [ -e "$path" ] && continue
+          if [ "$path" = "$state_dir/log" ]; then : 2>/dev/null >>"$path"; else mkdir -p "$path" 2>/dev/null; fi \
+            || die "cannot create $path, which the server's mounts need. If an earlier failed start left $state_dir empty and owned by root, run: sudo rmdir '$state_dir' and try again. Otherwise create the folder $state_dir/dumps and the file $state_dir/log yourself."
+          made+=("$path")
+        done
+        # As root (the boot-time unit), auto-update.sh still writes here as the checkout's owner.
+        if [ "$(id -u)" = 0 ] && [ "${#made[@]}" -gt 0 ]; then chown --reference="$ROOT" "${made[@]}"; fi
+        ;;
+    esac
+    ;;
+esac
+
 exec docker compose \
   --env-file "$SERVER_SETTINGS" \
   --env-file "$SERVER_SECRETS" \

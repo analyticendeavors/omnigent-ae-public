@@ -120,7 +120,11 @@ async def scan_once(
         return await merge_watch._call(app, "GET", path, headers)
 
     by_url, errors, scanned = await prs.tracked_by_session(
-        chosen, fetch, cap=None, pending=pending
+        chosen,
+        fetch,
+        cap=None,
+        pending=pending,
+        post=functools.partial(merge_watch.post_live, app, identity),
     )
     return {
         "chats": len(rows),
@@ -146,6 +150,7 @@ async def sweep_once(app: FastAPI | None = None, limit: int = SWEEP_BATCH) -> di
     if not due:
         return {"read": 0}
     seen: dict[str, str | None] = {}
+    merged_at: dict[str, object] = {}
     github_reads = tried = waiting = 0
     started = time.time()
     async with github.GitHubClient(settings) as client:
@@ -185,6 +190,7 @@ async def sweep_once(app: FastAPI | None = None, limit: int = SWEEP_BATCH) -> di
                 seen[url] = "missing"
             elif answer.status == 200 and answer.pull is not None:
                 seen[url] = prs.pull_state(dict(answer.pull))
+                merged_at[url] = git_mode.merged_at_of(url, answer.pull)
                 git_mode_pulls.remember(url, dict(answer.pull), started, by_app=answer.by_app)
                 if answer.etag:
                     _etags.pop(url, None)
@@ -195,7 +201,12 @@ async def sweep_once(app: FastAPI | None = None, limit: int = SWEEP_BATCH) -> di
                 seen[url] = None
     yeses: dict[str, dict[str, Any]] = {}
     voided = await asyncio.to_thread(
-        git_mode.record_sweep, git_mode.shared_state(), seen, observed_at=started, yes_out=yeses
+        git_mode.record_sweep,
+        git_mode.shared_state(),
+        seen,
+        observed_at=started,
+        yes_out=yeses,
+        merged_at=merged_at,
     )
     if app is not None and (voided or yeses):
         post = functools.partial(merge_watch.post_live, app, merge_watch.OwnerIdentity())

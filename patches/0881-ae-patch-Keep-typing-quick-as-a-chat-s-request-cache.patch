@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:05:51 -0800
+Subject: [PATCH] [ae-patch] Keep typing quick as a chat's request cache grows
+
+The message box's action dock listened to every event of the request cache and rescanned the whole cache on each one. One key press fires about 50 of those events, so a key cost more the more requests and chat rows the page held, which grows while a chat stays open. The two hooks now wake only for the chat lists and the chats read on their own.
+---
+ web/src/lib/aeFamilyWaiting.test.tsx | 28 +++++++++++++++++++++++++++-
+ web/src/lib/aeFamilyWaiting.ts       |  8 ++++++--
+ 2 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/web/src/lib/aeFamilyWaiting.test.tsx b/web/src/lib/aeFamilyWaiting.test.tsx
+index 39b94b042e3691a5ca7854bdd33022214d52a47f..655280e92d09cc7752df70c78be9f1b1c8979fbe 100644
+--- a/web/src/lib/aeFamilyWaiting.test.tsx
++++ b/web/src/lib/aeFamilyWaiting.test.tsx
+@@ -48,10 +48,11 @@ function run(sessionId: string | null, items: AeWaitingItem[]) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   const wrapper = ({ children }: { children: ReactNode }) =>
+     createElement(QueryClientProvider, { client }, children);
+-  return renderHook(({ waiting }) => useAeFamilyChildIds(sessionId, waiting), {
++  const hook = renderHook(({ waiting }) => useAeFamilyChildIds(sessionId, waiting), {
+     wrapper,
+     initialProps: { waiting: items },
+   });
++  return { ...hook, client };
+ }
+ 
+ describe("useAeFamilyChildIds", () => {
+@@ -94,4 +95,29 @@ describe("useAeFamilyChildIds", () => {
+     expect([...own.result.current, ...none.result.current]).toEqual([]);
+     expect(lists).toBe(0);
+   });
++
++  // The message box re-renders on every key, and each of its queries then tells the whole cache.
++  // Rescanning the cache on those made typing slower the longer a chat stayed open.
++  it("rescans the cache for its own lists only, not for other queries or observer events", async () => {
++    const { client, result } = run("lead", [from("child")]);
++    await waitFor(() => expect([...result.current]).toEqual(["child"]));
++    const cache = client.getQueryCache();
++    const scans = vi.spyOn(cache, "findAll");
++    const list = cache.find({ queryKey: ["conversations"], exact: false })!;
++    act(() => {
++      for (let i = 0; i < 50; i += 1) {
++        client.setQueryData(["ae-pr", "repo", i], { i });
++        cache.notify({ type: "observerResultsUpdated", query: list });
++      }
++    });
++    expect(scans).not.toHaveBeenCalled();
++    // A real change to the list still lands.
++    act(() => {
++      client.setQueryData(list.queryKey, {
++        pages: [{ data: [...rows, row("late", { "ae.orch": "lead" })] }],
++        pageParams: [undefined],
++      });
++    });
++    expect([...result.current]).toEqual(["child", "late"]);
++  });
+ });
+diff --git a/web/src/lib/aeFamilyWaiting.ts b/web/src/lib/aeFamilyWaiting.ts
+index dfa6f983ba38195afa7400ef99e7a7d0ff961540..070976e4343be8485eefd440aceda53e3618b374 100644
+--- a/web/src/lib/aeFamilyWaiting.ts
++++ b/web/src/lib/aeFamilyWaiting.ts
+@@ -4,12 +4,14 @@
+ import { useQueries, useQueryClient } from "@tanstack/react-query";
+ import { useCallback, useSyncExternalStore } from "react";
+ import { type Conversation, useConversations } from "@/hooks/useConversations";
++import { subscribeToQueryKeys } from "@/lib/aeQueryCacheSubscribe";
+ import { aeChildChatsOf } from "@/lib/aeRailChildChats";
+ import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+ import type { AeWaitingItem } from "@/lib/aeWaitingCards";
+ 
+ export const AE_NO_FAMILY: ReadonlySet<string> = new Set();
+ 
++const LIST_KEY = ["conversations"] as const;
+ // Chats read one by one, because no list page held them.
+ const ONE_KEY = ["ae", "family-chat"] as const;
+ 
+@@ -20,7 +22,7 @@ interface CachedList {
+ /** Every chat row in any cached conversation list: the sidebar's, the rail's, a folder's. */
+ function listedRows(queryClient: ReturnType<typeof useQueryClient>): Conversation[] {
+   return queryClient
+-    .getQueriesData<CachedList>({ queryKey: ["conversations"] })
++    .getQueriesData<CachedList>({ queryKey: LIST_KEY })
+     .flatMap(([, list]) => list?.pages?.flatMap((page) => page.data ?? []) ?? []);
+ }
+ 
+@@ -93,8 +95,10 @@ export function useAeRelatedIds(
+         retry: false,
+       })),
+   });
++  // Only these keys: every render of the message box fires dozens of cache events, and waking on
++  // each one rescans the whole cache, so typing slowed as the cache grew (2026-12-30).
+   const subscribe = useCallback(
+-    (changed: () => void) => queryClient.getQueryCache().subscribe(changed),
++    (changed: () => void) => subscribeToQueryKeys(queryClient, [LIST_KEY, ONE_KEY], changed),
+     [queryClient],
+   );
+   // A string, so the snapshot compares by value.

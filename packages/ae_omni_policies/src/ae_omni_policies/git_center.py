@@ -59,6 +59,7 @@ import httpx
 
 from ae_omni_policies import (
     admin_cards,
+    areas,
     card_config,
     card_secrets,
     community_issues,
@@ -69,6 +70,7 @@ from ae_omni_policies import (
     github_app,
     github_budget,
     github_callers,
+    owner_only,
 )
 from ae_omni_policies.swr import SwrCache
 
@@ -122,6 +124,7 @@ _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MODERATE": 2, "LOW": 3}
 _QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     defaultBranchRef { name target { oid } }
     pushedAt
     isArchived
@@ -903,8 +906,11 @@ async def _load_repo(
                 return _repo_error(row, f"GitHub reported an error reading {repo}; try again.")
             if data.get("isArchived"):
                 row["archived"] = True
-                return row
-            return await _fill_repo(client, settings, row, data, catch_up, token, owner)
+            else:
+                row = await _fill_repo(client, settings, row, data, catch_up, token, owner)
+            if owner_only.aliased(repo, data.get("nameWithOwner")):
+                _strip_issues(row.setdefault("_facts", {}))
+            return row
         except _Fail as exc:
             return _repo_error(row, str(exc))
         except Exception as exc:  # noqa: BLE001 - one repo never takes the card down
@@ -1071,6 +1077,43 @@ async def _fill_repo(
     return row
 
 
+HIDDEN_ISSUES = "hidden: the area that shows them is not loaded"
+
+
+def _strip_issues(facts: dict[str, Any]) -> None:
+    facts.pop("issues_truncated", None)
+    facts.update(issues=[], issues_error=HIDDEN_ISSUES, issues_hidden=True)
+
+
+def _hide(answer: dict[str, Any]) -> dict[str, Any]:
+    """*answer* without the issues of an owner-only repository no area claims now.
+
+    Asked every time an answer is loaded or served, since a claim can end while one is held.
+    The repo's issue scope and its owner's community scopes read as failed, so nothing counts
+    as fixed. With nothing hidden the very same object comes back.
+    """
+    community = (answer.get("_facts") or {}).get(community_issues.SOURCE)
+    if community is not None and owner_only.listed():
+        owner_only.note_pulls(community_issues.pull_ids(community))
+    names = owner_only.hidden_now()
+    if not names:
+        return answer
+    rows = []
+    for row in answer.get("repos") or []:
+        if str(row.get("repo")).lower() in names:
+            facts = dict(row.get("_facts") or {})
+            _strip_issues(facts)
+            row = {**row, "_facts": facts}
+        rows.append(row)
+    out = {**answer, "repos": rows}
+    if community is not None:
+        out["_facts"] = {
+            **answer["_facts"],
+            community_issues.SOURCE: community_issues.hide(community, names),
+        }
+    return out
+
+
 async def _read_issues(
     client: httpx.AsyncClient,
     settings: Settings,
@@ -1086,6 +1129,9 @@ async def _read_issues(
     """
     facts = row["_facts"]
     repo = row["repo"]
+    if owner_only.hidden(repo) or owner_only.aliased(repo, data.get("nameWithOwner")):
+        _strip_issues(facts)  # not even read
+        return
     held = data.get("issues")
     if held is None:
         facts["issues"] = []
@@ -1098,18 +1144,29 @@ async def _read_issues(
         facts["issues"] = []
         return
     name = repo.partition("/")[2]
+    try:  # an area's repository has its own query (2026-12-30)
+        area = areas.owning(repo)
+        query = area.issue_query if area else git_issues.ISSUES_QUERY
+    except Exception as exc:  # noqa: BLE001 (whose it is, is unknown: nothing of it is listed)
+        _unread_area(facts, repo, exc)
+        return
+    asked_at = time.time()
     try:
         response = await client.post(
             settings.graphql_url,
             headers=_headers(token),
-            json={"query": git_issues.ISSUES_QUERY, "variables": {"owner": owner, "name": name}},
+            json={"query": query, "variables": {"owner": owner, "name": name}},
             timeout=GRAPHQL_TIMEOUT_S,
         )
         body = response.json() if response.status_code == 200 else {}
     except (httpx.HTTPError, ValueError) as exc:
         body = {}
         _logger.warning("git card: issues of %s not read (%s)", repo, type(exc).__name__)
-    found = ((body.get("data") or {}).get("repository") or {}).get("issues")
+    answered = (body.get("data") or {}).get("repository") or {}
+    found = answered.get("issues")
+    if isinstance(found, dict) and owner_only.aliased(repo, answered.get("nameWithOwner")):
+        _strip_issues(facts)  # renamed between the two reads
+        return
     if not isinstance(found, dict) or body.get("errors"):
         facts["issues"] = []
         errors = [e for e in body.get("errors") or [] if isinstance(e, dict)]
@@ -1120,10 +1177,27 @@ async def _read_issues(
         else:
             facts["issues_error"] = f"GitHub did not answer for the issues of {repo}; try again."
         return
-    parsed = [git_issues.parse(node, repo) for node in found.get("nodes") or [] if node]
-    facts["issues"] = [p for p in parsed if p is not None]
+    facts["issues"] = []
+    for node in found.get("nodes") or []:
+        parsed = git_issues.parse(node, repo) if node else None
+        if parsed is not None:
+            if area:
+                try:
+                    parsed[area.id] = {**area.facts(node), "asked_at": asked_at}
+                except Exception as exc:  # noqa: BLE001 (without them, private is unknown)
+                    _unread_area(facts, repo, exc)
+                    return
+            facts["issues"].append(parsed)
     if (found.get("pageInfo") or {}).get("hasNextPage"):
         facts["issues_truncated"] = True
+
+
+def _unread_area(facts: dict[str, Any], repo: str, exc: Exception) -> None:
+    """An area's hook failed for *repo*: list none of its issues and say they were not read."""
+    _logger.warning("git card: issues of %s not read (%s)", repo, type(exc).__name__)
+    facts["issues"] = []
+    facts["area_failed"] = True  # which of them are private is unknown (attention.private_ids)
+    facts["issues_error"] = f"The issues of {repo} could not be read here; try again."
 
 
 def _surfaceable(repo: dict[str, Any], when: float) -> list[dict[str, Any]]:
@@ -1521,7 +1595,7 @@ async def _load_configured(
     }
     if community is not None:
         payload["_facts"] = {"community": community}
-    return payload
+    return _hide(payload)
 
 
 async def _read_community(
@@ -1731,6 +1805,17 @@ def _with_last_good(held: dict[str, Any], why: str) -> dict[str, Any]:
 
 
 async def overview(
+    *,
+    fresh: bool = False,
+    scope: str = SCOPE_COMPANY,
+    login: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """:func:`_overview`, less what must be hidden now (:func:`_hide`)."""
+    return _hide(await _overview(fresh=fresh, scope=scope, login=login, transport=transport))
+
+
+async def _overview(
     *,
     fresh: bool = False,
     scope: str = SCOPE_COMPANY,
@@ -2446,6 +2531,7 @@ async def cached(
     """
     key = cache_key(scope, login)
     held = _cache.peek(key)
+    held = None if held is None else _hide(held)
     age = _cache.age_s(key)
     if kick and (held is None or (age is not None and age >= TTL_S)):
         _kick(scope, login)
@@ -2612,3 +2698,6 @@ __all__ = [
     "scope_ids",
     "wire",
 ]
+
+
+areas.load()

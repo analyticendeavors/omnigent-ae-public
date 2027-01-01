@@ -2012,7 +2012,9 @@ TOOLS: list[types.Tool] = [
             "may answer posted: false. A chat and the chat that opened it as a child are the "
             f"exception: they message each other without asking, up to {chat_pairs.HOUR_CAP} "
             f"notes an hour and {chat_pairs.DAY_CAP} a day between them, each marked as coming "
-            "from the other chat. The answer says whether the message was delivered."
+            "from the other chat. On the pop-up the user can also let two chats message each "
+            "other freely from then on; never ask the user to press that. The answer says "
+            "whether the message was delivered."
         ),
         inputSchema=POST_MESSAGE_SCHEMA,
     ),
@@ -3630,9 +3632,10 @@ async def follow_handoff(client: OmniClient, session_id: str) -> str:
 
 
 #: A message to a session outside the caller's family is refused above this length.
-POST_CONFIRM_MAX_CHARS = 2000
-SEND_IT = "Send it"
-DO_NOT_SEND = "Do not send"
+POST_CONFIRM_MAX_CHARS = chat_pairs.NOTE_MAX_CHARS
+SEND_IT = chat_pairs.SEND_IT
+DO_NOT_SEND = chat_pairs.DO_NOT_SEND
+SEND_ALWAYS = chat_pairs.SEND_ALWAYS
 _DELIVERY_CHECK_ITEMS = 6
 
 
@@ -3751,7 +3754,7 @@ async def post_message(
             "error": f"{title} is {why}, so it takes no new messages from you; nothing was "
             "posted. Tell the user, who can reopen it from its own page."
         }
-    posted, limited = text, False
+    posted, limited, ask = text, False, None
     if not confirmed and not exempt and not inside:
         # The server's own spelling of the id, so a ``conv_`` prefix still finds the pair.
         free, limited = await _pair_note(client, _caller_session(), str(row.get("id") or target))
@@ -3761,7 +3764,10 @@ async def post_message(
             name = str((mine or {}).get("title") or "")
             posted = chat_pairs.with_note(name, caller, text)
         else:
-            refusal = await _confirm_outside(session, title, text, limited=limited)
+            caller, paired = _caller_session(), str(row.get("id") or target)
+            refusal, ask = await _confirm_outside(
+                client, session, title, text, caller=caller, target=paired, limited=limited
+            )
             if refusal is not None:
                 return refusal | ({"free_limit": PAIR_LIMIT_REACHED} if limited else {})
     event = {
@@ -3770,7 +3776,10 @@ async def post_message(
     }
     status, data = await client.call("POST", f"/v1/sessions/{target}/events", json_body=event)
     if not 200 <= status < 300:
-        return {"error": f"Could not post to {target}: {_message(status, data)}"}
+        failed = {"error": f"Could not post to {target}: {_message(status, data)}"}
+        if ask is not None:  # the press stands even though the note did not go
+            failed |= await _pair_allowed(client, ask, _caller_session())
+        return failed
     answer: dict[str, Any] = {
         "posted": True,
         "session_id": target,
@@ -3780,6 +3789,8 @@ async def post_message(
     }
     if limited:
         answer["free_limit"] = PAIR_LIMIT_REACHED
+    if ask is not None:
+        answer |= await _pair_allowed(client, ask, _caller_session())
     if target != session_id:
         answer["forwarded_from"] = session_id
     rebrief = args.get("rebrief")
@@ -3822,11 +3833,61 @@ async def _record_rebrief(client: OmniClient, target: str, rebrief: dict[str, An
     return status == 200
 
 
-async def _confirm_outside(
-    session: Any, title: str, text: str, *, limited: bool = False
+async def _pair_ask(
+    client: OmniClient, caller: str, target: str, text: str
 ) -> dict[str, Any] | None:
+    """The server's three-button card for this note, or ``None`` for the two-button one."""
+    if not caller:
+        return None
+    try:
+        status, data = await client.call(
+            "POST",
+            "/v1/ae/pair-notes/asks",
+            json_body={"caller": caller, "target": target, "text": text},
+        )
+    except Exception:  # noqa: BLE001 (the card without the third button, never no card)
+        return None
+    if (
+        status == 200
+        and isinstance(data, dict)
+        and isinstance(data.get("ask"), str)
+        and isinstance(data.get("message"), str)
+        and isinstance(data.get("schema"), dict)
+    ):
+        return data
+    return None
+
+
+async def _pair_allowed(client: OmniClient, ask: str, caller: str) -> dict[str, Any]:
+    """What the result says about the third button: ``always_allowed`` true (on), false (not
+    on) or null (not known), with the why for the last two."""
+    status, data = await client.call(
+        "GET", f"/v1/ae/pair-notes/asks/{ask}", params={"caller": caller}
+    )
+    if status == 200 and isinstance(data, dict) and data.get("on") is True:
+        return {"always_allowed": True}
+    answered = status == 200 and isinstance(data, dict)
+    on = False if answered and data.get("on") is False else None
+    why = data.get("why") if answered else None
+    return {"always_allowed": on, "why": why or "the server did not say whether it is on"}
+
+
+async def _confirm_outside(
+    client: OmniClient,
+    session: Any,
+    title: str,
+    text: str,
+    *,
+    caller: str,
+    target: str,
+    limited: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Ask the user about a message to a session this chat did not start, or to the other chat
-    of a pair whose free notes are used up (*limited*); ``None`` means go."""
+    of a pair whose free notes are used up (*limited*).
+
+    :returns: ``(refusal, ask)``: a ``None`` refusal means go; *ask* is set when the user also
+        picked :data:`SEND_ALWAYS`.
+    """
     used_up = f'the free notes between this chat and "{title}" are used up for now'
     if len(text) > POST_CONFIRM_MAX_CHARS:
         lead = (
@@ -3839,25 +3900,12 @@ async def _confirm_outside(
                 f"Not sent: {lead} may be {POST_CONFIRM_MAX_CHARS} characters at most, "
                 f"and this one is {len(text)}."
             )
-        }
-    # The destination leads, so a client that cuts after three lines still shows it.
-    first = (
-        f'To: "{title}". {used_up[0].upper()}{used_up[1:]}.'
-        if limited
-        else f'To: "{title}", a session this chat did not start.'
-    )
-    question = f'{first}\n\n{text}\n\nQuestion: Send this note to "{title}"?'
-    schema = {
-        "type": "object",
-        "properties": {
-            "choice": {
-                "type": "string",
-                "title": f'Send this note to "{title}"?',
-                "enum": [SEND_IT, DO_NOT_SEND],
-            }
-        },
-        "required": ["choice"],
-    }
+        }, None
+    card = None if limited else await _pair_ask(client, caller, target, text)
+    if card is None:
+        question, schema = chat_pairs.send_card(title, text, limited=limited)
+    else:
+        question, schema = card["message"], card["schema"]
     try:
         result = await session.elicit(question, schema)
     except Exception:  # noqa: BLE001 (a client without pop-ups must never send)
@@ -3866,10 +3914,13 @@ async def _confirm_outside(
                 "The message was not sent: a message to a session this chat did not start needs "
                 "the user's confirmation, and pop-ups are not available here."
             )
-        }
-    if result.action == "accept" and (result.content or {}).get("choice") == SEND_IT:
-        return None
-    return {"posted": False, "reason": "The user chose not to send it."}
+        }, None
+    choice = (result.content or {}).get("choice") if result.action == "accept" else None
+    if choice == SEND_IT:
+        return None, None
+    if card is not None and choice == SEND_ALWAYS:
+        return None, card["ask"]
+    return {"posted": False, "reason": "The user chose not to send it."}, None
 
 
 async def hand_off(client: OmniClient, args: dict[str, Any]) -> Any:

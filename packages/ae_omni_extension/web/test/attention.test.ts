@@ -2208,10 +2208,10 @@ describe("the verdict, the Dashboard link and the empty state (2026-11-06)", () 
   });
 });
 
-describe("the seventeen sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, social 2026-11-16, issues 2026-12-09, community, streams and studio 2026-12-10, shorts 2026-12-19)", () => {
-  const SOURCES = ["git", "git-mine", "box", "host", "home", "cost", "databricks", "secrets", "vault", "accounts", "family", "social", "streams", "studio", "shorts", "issues", "community"] as const;
+describe("the eighteen shared sources (2026-11-06, git-mine 2026-11-08, home 2026-11-13, social 2026-11-16, issues 2026-12-09, community, streams and studio 2026-12-10, shorts 2026-12-19, videos 2026-12-31)", () => {
+  const SOURCES = ["git", "git-mine", "box", "host", "home", "cost", "databricks", "secrets", "vault", "accounts", "family", "social", "streams", "studio", "shorts", "videos", "issues", "community"] as const;
 
-  it("names every source, and the groups and the names cover the same seventeen", () => {
+  it("names every source, and the groups and the names cover the same eighteen", () => {
     expect(Object.keys(SOURCE_NAMES).sort()).toEqual([...SOURCES].sort());
     expect(Object.keys(GROUPS).sort()).toEqual([...SOURCES].sort());
     expect(SOURCE_NAMES).toMatchObject({
@@ -2247,6 +2247,7 @@ describe("the seventeen sources (2026-11-06, git-mine 2026-11-08, home 2026-11-1
       streams: "stream-empty",
       studio: "studio-link",
       shorts: "shorts-review",
+      videos: "blog-post",
       issues: "issue-hold",
       community: "community-new",
     };

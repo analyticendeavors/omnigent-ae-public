@@ -32,7 +32,15 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from ae_omni_policies import community_draft, git_center, github, social_visual, taskstore
+from ae_omni_policies import (
+    areas,
+    community_draft,
+    git_center,
+    git_issues,
+    github,
+    social_visual,
+    taskstore,
+)
 from ae_omni_policies.swr import SwrCache
 
 BODY_MAX = 18_000
@@ -103,6 +111,8 @@ class Read:
 
     answer: dict[str, Any]
     urls: tuple[str, ...]
+    #: Private by the labels and text of this very read, if its repository is one of an area's.
+    private: bool = False
 
 
 # ── text ──────────────────────────────────────────────────────────────────────────────────────
@@ -377,7 +387,9 @@ def build(
         "replies": replies,
         "read_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    return Read(fit(answer), tuple(url for url, _ in kept))
+    names = [x.get("name") if isinstance(x, Mapping) else x for x in issue.get("labels") or []]
+    private = areas.fresh_private(names, str(issue.get("body") or ""))
+    return Read(fit(answer), tuple(url for url, _ in kept), private)
 
 
 def size_of(answer: Mapping[str, Any]) -> int:
@@ -437,6 +449,19 @@ async def read(item: Mapping[str, Any], *, now: datetime | None = None) -> Read:
         ) from exc
 
 
+async def read_for(item: Mapping[str, Any], viewer: str) -> Read | None:
+    """:func:`read`, or ``None`` when *viewer* must be told this issue does not exist. The list
+    goes by the held Git read; an issue that turned private on GitHub since then is caught here,
+    on the very read the caller then answers from.
+
+    :raises ReaderError: the read failed.
+    """
+    found = await read(item)
+    if found.private and areas.shows(locate(item)[0]) and git_issues.owner_person(viewer) is None:
+        return None
+    return found
+
+
 def _why(exc: github.GitHubError) -> str:
     # GitHubError text names the path and status, never the token or the issue's text.
     return plain(str(exc), 200).replace("\n", " ")
@@ -445,17 +470,20 @@ def _why(exc: github.GitHubError) -> str:
 # ── the pictures ──────────────────────────────────────────────────────────────────────────────
 
 
-async def picture(item: Mapping[str, Any], n: int, part: int) -> dict[str, Any]:
+async def picture(
+    item: Mapping[str, Any], n: int, part: int, held: Read | None = None
+) -> dict[str, Any]:
     """Part *part* of picture *n* of the item's issue, in ``social_visual``'s part format.
 
-    The address is the one the server's own read kept, never one from the request. Only
+    The address is the one the server's own read kept (*held*, when the caller has it), never one
+    from the request. Only
     :data:`PICTURE_HOSTS` are fetched; the GitHub token is tried only after a 403 or 404 without
     it, and only on ``github.com``.
 
     :raises ReaderError: the read failed.
     :raises social_visual.VisualError: the picture could not be served.
     """
-    held = await read(item)
+    held = held or await read(item)
     if n < 0 or n >= len(held.urls):
         raise social_visual.VisualError(
             404, f"this issue has no picture {n}; it has {len(held.urls)}"

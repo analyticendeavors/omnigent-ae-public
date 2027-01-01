@@ -708,7 +708,9 @@ async def test_attention_rows_carry_no_guest_text(gist: FakeGist, ae_admins) -> 
     gist.slots[0].update(emailSummary=secret, guestEmail="zzsecret@example.com")
     reading = await attention.read_streams(NOW)
     assert [(i["kind"], i["title"]) for i in reading.items] == [
-        ("stream-tasks", "AE Thu Dec 17: 5 tasks open")
+        ("stream-tasks", "AE Thu Dec 17: 5 tasks open"),
+        # Guest gaps list from 35 days out (2026-12-31).
+        ("stream-empty", "HC Fri Dec 18 has no guest"),
     ]
     assert "ZZSECRET" not in json.dumps(reading.items).upper()
     assert reading.scopes[0].ok and not reading.unknown

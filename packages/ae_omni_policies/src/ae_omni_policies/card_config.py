@@ -28,7 +28,7 @@ import re
 from collections.abc import Mapping
 from datetime import date
 
-from ae_omni_policies import admin_cards
+from ae_omni_policies import admin_cards, areas
 
 _logger = logging.getLogger(__name__)
 
@@ -113,6 +113,11 @@ def _repo_list(raw: str) -> str:
     for item in items:
         _repo(item)
     return ",".join(items)
+
+
+def _one_repo(raw: str) -> str:
+    _repo(raw)
+    return raw
 
 
 def _keep_branches(raw: str) -> str:
@@ -276,6 +281,8 @@ _RULES = {
 }
 """One validator per editable variable; a catalog test pins that every editable field has one."""
 
+areas.on_area(lambda area: _RULES.update(area.rules))
+
 _BOOL_KIND = _flag
 
 
@@ -309,7 +316,8 @@ def invalidate(card_id: str) -> None:
 
     Imports are local: the readers import this module for :func:`value`.
     """
-    if card_id == "git":
+    area = areas.by_id(card_id)
+    if card_id == "git" or (area and area.reads_git):  # the Git read reads those issues too
         from ae_omni_policies import git_center
 
         git_center.invalidate()

@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import json
 import os
+import sys
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ import httpx
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException, Request
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runtime import get_conversation_store
 from test_lead_handoff import NEW, OLD, _Http, _lead, _Store
 from test_prs import GH, NEW_SHA, REPO, SHA, mock_tracked, pr_url, pull
@@ -36,13 +38,16 @@ from ae_omni_policies import (
     git_mode_created,
     git_mode_guard,
     git_mode_pulls,
+    git_mode_say,
     labels,
     lead_handoff,
     master_chat,
     prs,
+    scheduled_quiet,
     your_move,
 )
 from ae_omni_policies import router as router_module
+from ae_omni_policies.continuation import is_system_continuation
 
 SELF = "https://self.test"
 TOKEN = "github_pat_test_value_never_returned"
@@ -103,6 +108,20 @@ def gpull(number: int = 5, **extra: Any) -> dict[str, Any]:
 
 async def _session(client: httpx.AsyncClient, title: str, **seed: str) -> str:
     return (await create_test_session(client, title=title, labels=seed or None))["id"]
+
+
+def _first_message(sid: str) -> None:
+    """The chat has started: it holds one message from the owner."""
+    get_conversation_store().append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+            )
+        ],
+    )
 
 
 def _events(mock: respx.MockRouter, sid: str) -> respx.Route:
@@ -742,6 +761,7 @@ async def test_the_owner_sets_a_mode_and_the_chat_gets_one_fixed_note(
     client: httpx.AsyncClient,
 ) -> None:
     sid = await _session(client, "Lead")
+    _first_message(sid)
     path = f"/v1/ae/sessions/{sid}/git-mode"
     fresh = await client.get(path)
     assert fresh.status_code == 200, fresh.text
@@ -751,6 +771,7 @@ async def test_the_owner_sets_a_mode_and_the_chat_gets_one_fixed_note(
         "label": "Ask me to merge",
         "default": True,
         "lead_id": None,
+        "may_run_bridge": False,
     }
     with respx.mock(assert_all_called=False) as mock:
         events = _events(mock, sid)
@@ -763,6 +784,59 @@ async def test_the_owner_sets_a_mode_and_the_chat_gets_one_fixed_note(
     sent = json.loads(events.calls.last.request.content)
     assert sent["data"]["content"][0]["text"] == git_mode.NUDGE_TEXTS["ready"]
     assert (await client.get(path)).json()["default"] is False
+
+
+async def test_a_chat_with_no_message_yet_is_set_but_not_told(client: httpx.AsyncClient) -> None:
+    """The New session screen sets the mode before the first message; a note would wake it."""
+    sid = await _session(client, "Lead")
+    path = f"/v1/ae/sessions/{sid}/git-mode"
+    with respx.mock(assert_all_called=False) as mock:
+        events = _events(mock, sid)
+        fresh = await client.put(path, json={"mode": "main"}, headers=BROWSER)
+        _first_message(sid)
+        later = await client.put(path, json={"mode": "ready"}, headers=BROWSER)
+    assert fresh.status_code == 200, fresh.text
+    assert (fresh.json()["mode"], fresh.json()["nudged"]) == ("main", False)
+    assert fresh.json()["nudge"] == "skipped: the chat has not started"
+    assert later.json()["nudge"] == "posted" and events.call_count == 1
+
+
+@pytest.mark.parametrize("age", [121, 3600, -60, None, "soon"])
+async def test_an_empty_chat_that_is_not_brand_new_is_told(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, age: Any
+) -> None:
+    """A native terminal chat mirrors its first web message late, so it can look empty."""
+    sid = await _session(client, "Lead")
+    real = router_module._conversation
+
+    async def aged(session_id: str) -> Any:
+        born = int(time.time()) - age if isinstance(age, int) else age
+        return dataclasses.replace(await real(session_id), created_at=born)
+
+    monkeypatch.setattr(router_module, "_conversation", aged)
+    with respx.mock(assert_all_called=False) as mock:
+        events = _events(mock, sid)
+        answer = await client.put(
+            f"/v1/ae/sessions/{sid}/git-mode", json={"mode": "ready"}, headers=BROWSER
+        )
+    assert answer.json()["nudge"] == "posted" and events.call_count == 1
+
+
+async def test_a_failed_message_read_still_tells_the_chat(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = await _session(client, "Lead")
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the store is down")
+
+    monkeypatch.setattr(get_conversation_store(), "list_items", fail)
+    with respx.mock(assert_all_called=False) as mock:
+        events = _events(mock, sid)
+        answer = await client.put(
+            f"/v1/ae/sessions/{sid}/git-mode", json={"mode": "ready"}, headers=BROWSER
+        )
+    assert answer.json()["nudge"] == "posted" and events.call_count == 1
 
 
 async def test_setting_ask_on_a_fresh_chat_posts_no_note(client: httpx.AsyncClient) -> None:
@@ -1796,9 +1870,12 @@ async def test_a_void_sticks_through_the_read_route(
     assert (await read(SHA))["look_approved"] is False  # nor does a reopen
 
 
-async def test_the_merge_watcher_saves_what_it_sees(no_labels: _Convs) -> None:
+async def test_the_merge_watcher_saves_what_it_sees(
+    no_labels: _Convs, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from ae_omni_policies import merge_watch
 
+    monkeypatch.setattr("omnigent.runtime.get_conversation_store", lambda: no_labels)
     state = git_mode.shared_state()
     git_mode.approve_look(state, URL, SHA, "owner@example.com", "card", session="s")
     record = SimpleNamespace(repo=REPO, number=5)
@@ -1814,8 +1891,11 @@ async def test_the_merge_watcher_saves_what_it_sees(no_labels: _Convs) -> None:
     await merge_watch._observe_git_mode(record, gpull(head={"ref": "b", "sha": NEW_SHA}), post)
     assert len(posted) == 1
     git_mode.set_tracker(state, no_labels, URL, "s", True)
-    await merge_watch._observe_git_mode(record, gpull(state="closed", merged=True), post)
+    git_mode.set_mode(state, "s", "main", "owner")
+    done = gpull(state="closed", merged=True, merged_at=_later())
+    await merge_watch._observe_git_mode(record, done, post)
     assert URL not in _data(state)["floors"]
+    assert git_mode.merged_record(state, URL) == (True, "main")
 
 
 # ---------------------------------------------------------------------------
@@ -2048,13 +2128,15 @@ async def test_the_sweep_drops_merged_and_missing_floors_with_conditional_reads(
 ) -> None:
     from ae_omni_policies import git_mode_scan
 
+    monkeypatch.setattr("omnigent.runtime.get_conversation_store", lambda: no_labels)
     state = git_mode.shared_state()
+    git_mode.set_mode(state, "a", "main", "owner")
     _rscan(state, no_labels, {"a": [pr_url(1), pr_url(2), pr_url(3)]})
     git_mode.approve_look(state, pr_url(3), SHA, "o", "card", session="a")
     monkeypatch.setattr(git_mode_scan, "_etags", {})
     with respx.mock(assert_all_called=False) as mock:
         mock.get(f"{GH}/repos/{REPO}/pulls/1").respond(
-            200, json=gpull(1, state="closed", merged=True)
+            200, json=gpull(1, state="closed", merged=True, merged_at=_later())
         )
         mock.get(f"{GH}/repos/{REPO}/pulls/2").respond(404, json={})
         third = mock.get(f"{GH}/repos/{REPO}/pulls/3").respond(
@@ -2065,6 +2147,7 @@ async def test_the_sweep_drops_merged_and_missing_floors_with_conditional_reads(
     held = _data(state)
     assert set(held["floors"]) == {pr_url(3)} and held["approvals"] == {}
     assert set(held["tombstones"]) == {pr_url(1), pr_url(2)}
+    assert git_mode.merged_record(state, pr_url(1)) == (True, "main")
     assert notes == [("a", continuation.look_withdrawn_text(pr_url(3)))]
     assert third.called and git_mode_scan._etags[pr_url(3)] == ('"v1"', "closed")
 
@@ -3368,16 +3451,28 @@ def test_a_contested_claim_past_the_cap_drops_the_oldest_contested_row_only(
     assert set(_data(state)["branch_claims"]) == {keys[1], keys[0], keys[3]}
 
 
+def _made(at: float, sha: str) -> dict[str, Any]:
+    return {"sha": sha, **_commit(at)}
+
+
 def _claim_confirm(
     monkeypatch: pytest.MonkeyPatch,
     pull: dict[str, Any] | None,
     commits: list[dict[str, Any]] | None = None,
     conv: Any = None,
+    outside: list[list[dict[str, Any]] | None] | None = None,
 ) -> bool | None:
+    """*outside*: for dev, then main, the head's commits that branch does not hold (``None``:
+    that comparison could not be read)."""
     git_mode_created.reset()
     git_mode_pulls.reset()
     chat = conv or SimpleNamespace(created_at=CLAIMED - 100, git_branch=None, labels={})
     monkeypatch.setattr(git_mode_created, "_conversation", lambda _sid: chat)
+
+    if pull is not None and "sha" not in pull["head"] and pull.get("headless") is None:
+        pull = {**pull, "head": {**pull["head"], "sha": HEAD_SHA}}
+    if commits and all("sha" not in row for row in commits):
+        commits = [{"sha": HEAD_SHA, **row} for row in commits]
 
     async def fetch(_url: str) -> dict[str, Any] | None:
         return pull
@@ -3385,7 +3480,183 @@ def _claim_confirm(
     async def fetch_commits(_key: str) -> dict[str, Any] | None:
         return None if commits is None else {"commits": commits}
 
-    return asyncio.run(git_mode_created.confirm("kid", URL, fetch, commits=fetch_commits))
+    async def fetch_outside(key: str) -> dict[str, Any] | None:
+        assert key == f"outside:{HEAD_SHA}:{URL}"
+        if outside is None:
+            return None
+        return {
+            "branches": [
+                {"name": name, "total": None if rows is None else len(rows), "commits": rows or []}
+                for name, rows in zip(("dev", "main"), outside, strict=False)
+            ]
+        }
+
+    return asyncio.run(
+        git_mode_created.confirm("kid", URL, fetch, commits=fetch_commits, outside=fetch_outside)
+    )
+
+
+HEAD_SHA = "c" * 40
+
+
+def _merge_back() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """A claimed branch whose only own commit merges main back into dev: GitHub lists main's
+    older commits as the pull request's too (seen 2026-12-31)."""
+    git_mode.put_claim(git_mode.shared_state(), REPO, "feat/x", "kid", missing=True, now=CLAIMED)
+    pull = _opened(CLAIMED + 600, n=5)
+    pull["head"]["sha"] = HEAD_SHA
+    listed = [
+        _made(CLAIMED - 90_000, "a" * 40),
+        _made(CLAIMED - 60, "b" * 40),
+        _made(CLAIMED + 300, HEAD_SHA),
+    ]
+    return pull, listed
+
+
+def test_a_claim_confirms_a_branch_that_merges_a_long_lived_branch_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull, listed = _merge_back()
+    # dev holds none of them, main holds the two old ones: only the merge commit is the branch's.
+    assert _claim_confirm(monkeypatch, pull, listed, outside=[listed, listed[2:]]) is True
+
+
+def test_old_commits_no_long_lived_branch_holds_still_refuse_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Someone else's branch, committed before a chat claimed its name and pushed after."""
+    pull, listed = _merge_back()
+    for outside in (
+        [listed, listed],  # on no long-lived branch
+        [listed, listed[1:]],  # main holds one, the other is older than the claim
+        [],  # no protected long-lived branch to compare with
+        [listed, []],  # nothing of the branch's own: no evidence who made it
+    ):
+        assert _claim_confirm(monkeypatch, pull, listed, outside=outside) is False, outside
+    claims = _data(git_mode.shared_state())["branch_claims"]
+    assert claims[git_mode.claim_key(REPO, "feat/x")]["pr"] is None
+
+
+def test_own_commits_need_a_whole_list_and_a_matching_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull, listed = _merge_back()
+    own = listed[2:]
+    # Long-lived branches or the list unreadable, or a list of another head: no answer.
+    assert _claim_confirm(monkeypatch, pull, listed) is None
+    assert _claim_confirm(monkeypatch, pull, listed[:2], outside=[own]) is None
+    assert _claim_confirm(monkeypatch, pull, listed, outside=[[_commit(CLAIMED + 1)]]) is None
+    headless = {**pull, "head": {"ref": "feat/x", "repo": pull["head"]["repo"]}, "headless": 1}
+    assert _claim_confirm(monkeypatch, headless, listed, outside=[own]) is None
+    # A full first page may hide more commits, so it narrows nothing; main's whole answer does.
+    page = [_made(CLAIMED - 60, f"{n:040d}") for n in range(100)]
+    assert _claim_confirm(monkeypatch, pull, page, outside=[own]) is True
+    old_own = [_made(CLAIMED - 60, "d" * 40), *own]  # not on the first page, and too old
+    assert _claim_confirm(monkeypatch, pull, page, outside=[old_own]) is False
+    fresh = [_made(CLAIMED + 60, f"{n:040d}") for n in range(100)]
+    assert _claim_confirm(monkeypatch, pull, fresh, outside=[old_own]) is False
+    # A list of another head settles nothing, however new its commits are.
+    assert _claim_confirm(monkeypatch, pull, [_made(CLAIMED + 60, "a" * 40)]) is None
+
+
+def test_a_commit_row_without_a_full_sha_is_no_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dropped row could be the old commit that refuses the claim."""
+    pull, listed = _merge_back()
+    for sha in ("nothex", ["a"], None, HEAD_SHA):
+        bad = [{**listed[0], "sha": sha}, listed[2]]
+        assert _claim_confirm(monkeypatch, pull, listed, outside=[bad, listed]) is None, sha
+        assert _claim_confirm(monkeypatch, pull, bad, outside=[listed[2:]]) is None, sha
+
+
+def test_an_unread_comparison_never_turns_into_a_no(monkeypatch: pytest.MonkeyPatch) -> None:
+    pull, listed = _merge_back()
+    # main alone settles it; dev alone cannot, and main may hold the old commits.
+    assert _claim_confirm(monkeypatch, pull, listed, outside=[listed, None]) is None
+    assert _claim_confirm(monkeypatch, pull, listed, outside=[None, listed[2:]]) is True
+
+
+def test_a_long_lived_head_branch_is_not_compared_with_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull, listed = _merge_back()
+    git_mode.put_claim(git_mode.shared_state(), REPO, "dev", "kid", missing=True, now=CLAIMED)
+    pull["head"]["ref"] = "dev"
+    assert _claim_confirm(monkeypatch, pull, listed, outside=[[], listed[2:]]) is True
+
+
+def test_a_cut_off_compare_narrows_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    pull, listed = _merge_back()
+
+    async def cut(_key: str) -> dict[str, Any]:
+        return {"branches": [{"name": "main", "total": 101, "commits": listed[2:]}]}
+
+    async def fetch(_url: str) -> dict[str, Any]:
+        return pull
+
+    async def commits(_key: str) -> dict[str, Any]:
+        return {"commits": listed}
+
+    chat = SimpleNamespace(created_at=CLAIMED - 100, git_branch=None, labels={})
+    git_mode_created.reset()
+    git_mode_pulls.reset()
+    monkeypatch.setattr(git_mode_created, "_conversation", lambda _sid: chat)
+    got = asyncio.run(git_mode_created.confirm("kid", URL, fetch, commits=commits, outside=cut))
+    assert got is False
+
+
+def test_a_stacked_branch_reads_no_long_lived_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opened against its parent branch, GitHub lists only the branch's own commits."""
+    pull, listed = _merge_back()
+    assert _claim_confirm(monkeypatch, pull, listed[2:]) is True  # outside unreadable, unused
+
+
+async def test_github_outside_compares_with_each_protected_long_lived_branch() -> None:
+    from ae_omni_policies import github
+
+    key = f"outside:{HEAD_SHA}:{URL}"
+    base = f"{GH}/repos/{REPO}"
+    row = _made(CLAIMED, HEAD_SHA)
+    with respx.mock(assert_all_called=False) as mock:
+        listed = mock.get(f"{base}/branches").respond(
+            200, json=[{"name": n} for n in ("dev", "main", "feat/locked")]
+        )
+        for name, rows in (("dev", [row, row]), ("main", [row])):
+            mock.get(f"{base}/compare/{name}...{HEAD_SHA}").respond(
+                200, json={"total_commits": len(rows), "commits": rows, "files": [{"patch": "x"}]}
+            )
+        got = await git_mode_created.github_outside(key)
+        assert listed.calls.last.request.url.params["protected"] == "true"
+    assert got == {
+        "branches": [
+            {"name": "dev", "total": 2, "commits": [row, row]},
+            {"name": "main", "total": 1, "commits": [row]},
+        ]
+    }
+    # A comparison failing or malformed is marked unread, never left out.
+    for status, body in ((502, {}), (200, {"commits": [row]}), (200, {"total_commits": 1})):
+        github.reset_read_memory()
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(f"{base}/branches").respond(200, json=[{"name": "main"}])
+            mock.get(f"{base}/compare/main...{HEAD_SHA}").respond(status, json=body)
+            unread = {"name": "main", "total": None, "commits": []}
+            assert await git_mode_created.github_outside(key) == {"branches": [unread]}
+    # The branches cannot be listed: no answer.
+    github.reset_read_memory()
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{base}/branches").respond(502, json={})
+        assert await git_mode_created.github_outside(key) is None
+    # main and dev are compared before release branches, at most four in all.
+    github.reset_read_memory()
+    names = ["release/1", "release/2", "release/3", "release/4", "dev", "main"]
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{base}/branches").respond(200, json=[{"name": n} for n in names])
+        mock.get(url__regex=rf"{base}/compare/.*").respond(
+            200, json={"total_commits": 1, "commits": [row]}
+        )
+        got = await git_mode_created.github_outside(key)
+    assert got is not None
+    assert [b["name"] for b in got["branches"]] == ["dev", "main", "release/1", "release/2"]
+    assert await git_mode_created.github_outside(f"outside:nothex:{URL}") is None
 
 
 def test_a_claim_confirms_only_when_every_rule_holds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3406,7 +3677,9 @@ def test_a_claim_confirms_only_when_every_rule_holds(monkeypatch: pytest.MonkeyP
     fork = _opened(CLAIMED + 600, repo="someone/omnigent-ae", n=5)
     assert _claim_confirm(monkeypatch, fork, ok) is False
     assert _claim_confirm(monkeypatch, _opened(CLAIMED - 10, n=5), ok) is False
-    assert _claim_confirm(monkeypatch, good, [_commit(CLAIMED - 5), _commit(CLAIMED + 1)]) is False
+    old = [_made(CLAIMED - 5, "a" * 40), _made(CLAIMED + 1, HEAD_SHA)]
+    headed = {**good, "head": {**good["head"], "sha": HEAD_SHA}}
+    assert _claim_confirm(monkeypatch, headed, old, outside=[old]) is False
     assert _claim_confirm(monkeypatch, _opened(CLAIMED + 600, ref="feat/y", n=5), ok) is False
     born_late = SimpleNamespace(created_at=CLAIMED + 700, git_branch=None, labels={})
     assert _claim_confirm(monkeypatch, good, ok, born_late) is False
@@ -3671,3 +3944,586 @@ def test_unset_agent_logins_warn_once(
             assert _confirm(monkeypatch, conv, _opened(100, ref="server/b"), None) is False
     said = [r for r in caplog.records if git_mode_created.AGENT_LOGINS_ENV in r.getMessage()]
     assert len(said) == 1
+
+
+# ---------------------------------------------------------------------------
+# The unclaimed branch note (2026-12-31)
+
+
+class _Say:
+    """One chat on Merge when ready whose registry says it created :data:`URL`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, sid: str) -> None:
+        self.sid = sid
+        self.state = git_mode.shared_state()
+        self.posted: list[tuple[str, str]] = []
+        self.pull = _opened(time.time() + 60, n=5)
+        self.reads = 0
+        git_mode.set_mode(self.state, sid, "ready", "owner")
+
+        async def github_pull(_url: str) -> dict[str, Any]:
+            self.reads += 1
+            return self.pull
+
+        monkeypatch.setattr(git_mode_created, "github_pull", github_pull)
+
+    async def post(self, sid: str, text: str) -> str:
+        self.posted.append((sid, text))
+        return "posted"
+
+    async def scan(self, url: str = URL, post: Any = None) -> None:
+        git_mode_created.reset()
+        git_mode_pulls.reset()
+        await prs._record_floors({self.sid: {url: "created"}}, post or self.post)
+
+
+@pytest.fixture
+async def say(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Say:
+    monkeypatch.setenv(git_mode.STATE_FILE_ENV, str(tmp_path / "git-mode.json"))
+    _policy(monkeypatch, tmp_path, REPO)
+    return _Say(monkeypatch, await _session(client, "Lead"))
+
+
+async def test_the_unclaimed_note_goes_once_and_survives_a_restart(say: _Say) -> None:
+    await say.scan()
+    await say.scan()
+    git_mode.reset_shared()  # the store read again from its file
+    say.state = git_mode.shared_state()
+    reads = say.reads
+    await say.scan()
+    assert say.reads == reads
+    assert [sid for sid, _ in say.posted] == [say.sid]
+    text = say.posted[0][1]
+    assert URL in text and "claim_branch" in text
+    assert is_system_continuation(text)
+    assert _data(say.state)["floors"][URL]["noted"] == [say.sid]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["claimed", "undecided", "ask", "outside", "old", "closed", "old_floor", "branch", "switched"],
+)
+async def test_no_unclaimed_note(
+    say: _Say, case: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    if case == "claimed":
+        git_mode.put_claim(say.state, REPO, "feat/x", say.sid, missing=True)
+        say.pull["user"] = {"login": "someone-else"}  # refused for another reason
+
+        async def refused(*_a: Any, **_kw: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(git_mode_created, "confirm", refused)
+    elif case == "undecided":
+
+        async def unread(*_a: Any, **_kw: Any) -> None:
+            return None
+
+        monkeypatch.setattr(git_mode_created, "confirm", unread)
+    elif case == "ask":
+        git_mode.set_mode(say.state, say.sid, "ask", "owner")
+    elif case == "branch":  # the chat's branch is proven; the check failed for another reason
+        conv = SimpleNamespace(
+            git_branch="feat/x", labels={labels.REPO: REPO}, created_at=time.time() - 3600
+        )
+        monkeypatch.setattr(git_mode_created, "_conversation", lambda _sid: conv)
+        say.pull["user"] = {"login": "someone-else"}
+    elif case == "switched":  # the owner switches to Ask while GitHub is read
+        read = git_mode_pulls.read
+
+        async def switching(*args: Any, **kwargs: Any) -> Any:
+            found = await read(*args, **kwargs)
+            if args[0] == URL:
+                git_mode.set_mode(say.state, say.sid, "ask", "owner")
+            return found
+
+        monkeypatch.setattr(git_mode_say.git_mode_pulls, "read", switching)
+    elif case == "outside":
+        _policy(monkeypatch, tmp_path, "acme/other")
+    elif case == "old":
+        say.pull = _opened(time.time() - 60, n=5)
+    elif case == "closed":
+        say.pull["state"] = "closed"
+    else:  # recorded before the note went live
+        git_mode.record_scan(say.state, get_conversation_store(), {say.sid: {URL: "created"}})
+    await say.scan()
+    await say.scan()
+    assert say.posted == []
+    if case in ("ask", "outside", "undecided", "old_floor"):
+        assert say.reads == 0
+
+
+async def test_a_failed_note_keeps_the_record_and_the_note_changes_no_floor(
+    say: _Say, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def broken(_sid: str, _text: str) -> str:
+        raise RuntimeError("down")
+
+    await say.scan(post=broken)
+    assert "could not tell" in caplog.text
+    told = _data(say.state)["floors"][URL]
+    assert told.pop("noted") == [say.sid]
+    with say.state.locked() as data:
+        del data["floors"][URL]
+    git_mode_created.reset()
+    await prs._record_floors({say.sid: {URL: "created"}})
+    silent = _data(say.state)["floors"][URL]
+    for floor in (told, silent):
+        for stamp in ("at", "since"):
+            del floor[stamp]
+    assert told == silent and silent["seeds"] == [say.sid]
+
+
+@pytest.mark.parametrize(
+    ("extra", "said"),
+    [
+        ({"state": "closed", "merged": True, "merged_at": "2026-12-31T00:00:00Z"}, "merged"),
+        ({"state": "closed"}, "closed"),
+    ],
+)
+async def test_the_read_says_a_finished_pull_request_is_finished(
+    client: httpx.AsyncClient, extra: dict[str, Any], said: str
+) -> None:
+    with respx.mock(assert_all_called=False) as mock:
+        _tracked_pull(mock, **extra)
+        body = await _read(client)
+    assert (body["mode"], body["ask_reason"]) == ("ask", "untracked")
+    assert f"{said}, so there is nothing to merge." in body["reason"]
+
+
+# ---------------------------------------------------------------------------
+# The mode a pull request merged under (2026-12-31)
+
+
+def _later(seconds: float = 60.0) -> str:
+    """A ``merged_at`` as GitHub writes it, *seconds* from now."""
+    return datetime.fromtimestamp(time.time() + seconds, UTC).isoformat().replace("+00:00", "Z")
+
+
+async def _merged(client: httpx.AsyncClient, url: str = URL) -> dict[str, Any]:
+    answer = await client.get("/v1/ae/git-mode/merged", params={"pr": url})
+    assert answer.status_code == 200, answer.text
+    assert set(answer.json()) == {"pr", "merged", "mode"}
+    return answer.json()
+
+
+@pytest.mark.parametrize(
+    ("modes", "expected"),
+    [
+        (["main"], "main"),
+        (["ready"], "ready"),
+        (["ask"], "ask"),
+        (["ready", "main"], "ready"),
+        (["main", "ask"], "ask"),
+    ],
+)
+async def test_a_merge_keeps_the_mode_it_merged_under(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    modes: list[str],
+    expected: str,
+) -> None:
+    monkeypatch.setenv(git_mode.STATE_FILE_ENV, str(tmp_path / "git-mode.json"))
+    git_mode.reset_shared()
+    sids = [await _session(client, f"Lead {n}") for n in range(len(modes))]
+    for sid, mode in zip(sids, modes, strict=True):
+        git_mode.set_mode(git_mode.shared_state(), sid, mode, "owner")
+    _scan({sid: [URL] for sid in sids})
+    assert await _merged(client) == {"pr": URL, "merged": False, "mode": None}
+    with respx.mock(assert_all_called=False) as mock:
+        git_mode.observe(git_mode.shared_state(), URL, SHA, "merged", merged_at=_later())
+        git_mode.reset_shared()  # read again from the file
+        assert not mock.calls
+    want = {"pr": URL, "merged": True, "mode": expected}
+    assert await _merged(client) == want
+    for sid in sids:
+        git_mode.set_mode(git_mode.shared_state(), sid, "ask", "owner")
+    git_mode.observe(git_mode.shared_state(), URL, SHA, "merged")
+    assert await _merged(client) == want
+
+
+def test_the_merged_mode_follows_handoffs_and_seeds_and_is_never_guessed(
+    no_labels: _Convs,
+) -> None:
+    state = git_mode.GitModeState(None)
+
+    def merge(url: str) -> tuple[bool, str | None]:
+        git_mode.record_sweep(state, {url: "merged"}, merged_at={url: _later()})
+        return git_mode.merged_record(state, url)
+
+    git_mode.set_mode(state, "old", "main", "owner")
+    _rscan(state, no_labels, {"old": [pr_url(1)]})
+    git_mode.link_handoff(state, no_labels, "old", "new", created=True)
+    git_mode.set_mode(state, "new", "ask", "owner")
+    gate = git_mode.gate_read(state, no_labels, pr_url(1), "open", SHA)
+    today = git_mode.gate_answer(pr_url(1), gate)["mode"]
+    git_mode.gate_read(state, no_labels, pr_url(1), "merged", SHA, merged_at=_later())
+    assert git_mode.merged_record(state, pr_url(1)) == (True, today)
+
+    git_mode.set_mode(state, "seeded", "main", "owner")
+    _seeded(state, no_labels, pr_url(2), "seeded")
+    git_mode.record_tracking(
+        state, no_labels, {}, seen={pr_url(2): (SHA, "merged")}, merged_at={pr_url(2): _later()}
+    )
+    assert git_mode.merged_record(state, pr_url(2)) == (True, "ask")
+
+    assert merge(pr_url(3)) == (True, None)  # no floor
+    with state.locked() as data:
+        data["floors"][pr_url(3)] = git_mode._new_floor(1.0)
+    assert merge(pr_url(3)) == (True, None)  # an old tombstone never gains a mode
+
+
+async def test_the_merged_read_refuses_bad_urls_strangers_and_a_broken_store(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bad = await client.get("/v1/ae/git-mode/merged", params={"pr": "https://github.com/o/r"})
+    assert bad.status_code == 400
+    other = "https://github.com/somebody/else/pull/1"
+    assert await _merged(client, other) == {"pr": other, "merged": False, "mode": None}
+    _broken_store(monkeypatch, tmp_path)
+    down = await client.get("/v1/ae/git-mode/merged", params={"pr": URL})
+    assert down.status_code == 503 and "mode" not in down.json()
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    auth.reset_provider_cache()
+    signed_out = await client.get("/v1/ae/git-mode/merged", params={"pr": URL})
+    assert signed_out.status_code == 401
+
+
+def _attached(state: git_mode.GitModeState, store: Any, **modes: str | None) -> None:
+    """Each session, on its mode (``None``: none stored), tracks :data:`URL`; the first one
+    created it."""
+    for sid, mode in modes.items():
+        if mode is not None:
+            git_mode.set_mode(state, sid, mode, "owner")
+    first = next(iter(modes))
+    git_mode.record_scan(
+        state,
+        store,
+        {sid: {URL: "created" if sid == first else "attached"} for sid in modes},
+        confirmed={URL: {first}},
+    )
+
+
+def _record(state: git_mode.GitModeState, store: Any, merged_at: object) -> str | None:
+    git_mode.gate_read(state, store, URL, "merged", SHA, merged_at=merged_at)
+    merged, mode = git_mode.merged_record(state, URL)
+    assert merged
+    return mode
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("all_main", "main"),
+        ("ready_opener_main_attacher", "ready"),
+        ("ready_under_main_label", "ready"),
+        ("ask_then_main", None),
+        ("repressed_after", None),
+        ("handoff_after", None),
+        ("no_merged_at", None),
+        ("bad_merged_at", None),
+        ("no_row", None),
+    ],
+)
+def test_main_is_recorded_only_when_it_is_proven(
+    no_labels: _Convs, case: str, expected: str | None
+) -> None:
+    state = git_mode.GitModeState(None)
+    merged_at: object = _later()
+    if case == "ready_opener_main_attacher":
+        _attached(state, no_labels, opener="ready", other="main")
+    elif case == "ready_under_main_label":
+        no_labels.orch["helper"] = "lead"
+        git_mode.set_mode(state, "lead", "main", "owner")
+        _attached(state, no_labels, helper="ready")
+    elif case == "ask_then_main":
+        _attached(state, no_labels, lead="ask")
+        merged_at = _later(-0.001)
+        time.sleep(0.01)
+        git_mode.set_mode(state, "lead", "main", "owner")
+    else:
+        _attached(state, no_labels, lead="main")
+    if case == "repressed_after":
+        merged_at = _later(0)
+        time.sleep(0.01)
+        git_mode.set_mode(state, "lead", "main", "owner")
+    elif case == "handoff_after":
+        git_mode.set_mode(state, "new", "main", "owner")
+        merged_at = _later(0)
+        time.sleep(0.01)
+        git_mode.link_handoff(state, no_labels, "lead", "new", created=True)
+    elif case == "no_merged_at":
+        merged_at = None
+    elif case == "bad_merged_at":
+        merged_at = "yesterday"
+    elif case == "no_row":
+        with state.locked() as data:
+            del data["modes"]["lead"]
+    assert _record(state, no_labels, merged_at) == expected
+
+
+def test_a_404_after_a_merge_keeps_the_record(no_labels: _Convs) -> None:
+    state = git_mode.GitModeState(None)
+    _attached(state, no_labels, lead="main")
+    assert _record(state, no_labels, _later()) == "main"
+    git_mode.record_sweep(state, {URL: "missing"})
+    assert git_mode.merged_record(state, URL) == (True, "main")
+
+
+@pytest.mark.parametrize(("name", "expected"), [(REPO, "main"), ("acme/renamed", None)])
+async def test_a_renamed_repository_records_no_mode(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    expected: str | None,
+) -> None:
+    monkeypatch.setenv(git_mode.STATE_FILE_ENV, str(tmp_path / "git-mode.json"))
+    git_mode.reset_shared()
+    sid = await _session(client, "Lead")
+    git_mode.set_mode(git_mode.shared_state(), sid, "main", "owner")
+    _scan({sid: [URL]})
+    with respx.mock(assert_all_called=False) as mock:
+        _tracked_pull(
+            mock,
+            state="closed",
+            merged=True,
+            merged_at=_later(),
+            base={"ref": "main", "repo": {"full_name": name}},
+        )
+        await _read(client)
+    assert await _merged(client) == {"pr": URL, "merged": True, "mode": expected}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("main", True),
+        ("ready_under_main_label", False),
+        ("ready", False),
+        ("default", False),
+        ("helper", False),
+        ("unverified", False),
+        ("scheduled", True),
+        ("scheduled_ask", False),
+        ("scheduled_ready", False),
+        ("scheduled_main", True),
+        ("scheduled_helper", False),
+        ("failed_read", False),
+    ],
+)
+async def test_who_may_run_a_bridge(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    expected: bool,
+) -> None:
+    monkeypatch.setenv(git_mode.STATE_FILE_ENV, str(tmp_path / "git-mode.json"))
+    git_mode.reset_shared()
+    state = git_mode.shared_state()
+    lead = await _session(client, "Lead")
+    sid = lead
+    if case in ("main", "helper", "unverified", "failed_read", "ready_under_main_label"):
+        git_mode.set_mode(state, lead, "main", "owner")
+    if case == "ready":
+        git_mode.set_mode(state, lead, "ready", "owner")
+    elif case == "ready_under_main_label":
+        sid = await _session(client, "Labelled", **{labels.ORCH: lead})
+        git_mode.set_mode(state, sid, "ready", "owner")
+    elif case in ("helper", "scheduled_helper", "unverified"):
+        sid = await _session(client, "Helper")
+        named = case == "unverified"
+        git_mode.record_child(state, sid, **{"named" if named else "caller": lead})
+    if case.startswith("scheduled"):
+        tasks = scheduled_quiet.task_store(get_conversation_store())
+        task = "a" * 32
+        tasks.create(task, "nightly", "go", "FREQ=DAILY", None, "b" * 32, "UTC")
+        tasks.create_run("c" * 32, task, "succeeded", 1, conversation_id=sid)
+        if case in ("scheduled_ask", "scheduled_ready", "scheduled_main"):
+            git_mode.set_mode(state, sid, case.removeprefix("scheduled_"), "owner")
+    if case == "failed_read":
+
+        def broken(*_args: Any) -> bool:
+            raise OSError("no database")
+
+        monkeypatch.setattr(git_mode, "may_run_bridge", broken)
+    answer = await client.get(f"/v1/ae/sessions/{sid}/git-mode")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["may_run_bridge"] is expected
+    assert ("may run a bridge" in caplog.text) is (case == "failed_read")
+
+
+# ---------------------------------------------------------------------------
+# A chat's own claim proves an attached or worked_on row (2026-12-31)
+
+
+async def _by_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    sid: str,
+    relationship: str,
+    pull_: dict[str, Any] | None,
+    made: float = CLAIMED + 300,
+) -> list[str]:
+    """One recorded scan of *sid*'s row for URL; answers the GitHub reads it made."""
+    git_mode_created.reset()
+    git_mode_pulls.reset()
+    asked: list[str] = []
+
+    async def fetch(url: str) -> dict[str, Any] | None:
+        asked.append(url)
+        if pull_ is None:
+            return None
+        return {**pull_, "head": {**pull_["head"], "sha": HEAD_SHA}}
+
+    async def commits(key: str) -> dict[str, Any] | None:
+        asked.append(key)
+        return {"commits": [_made(made, HEAD_SHA)]}
+
+    async def outside(_key: str) -> dict[str, Any] | None:
+        return {"branches": [{"name": "dev", "total": 1, "commits": [_made(made, HEAD_SHA)]}]}
+
+    monkeypatch.setattr(git_mode_created, "github_pull", fetch)
+    monkeypatch.setattr(git_mode_created, "github_commits", commits)
+    monkeypatch.setattr(git_mode_created, "github_outside", outside)
+    await prs._record_floors({sid: {URL: relationship}})
+    return asked
+
+
+async def _seeded_lead(client: httpx.AsyncClient) -> tuple[str, git_mode.GitModeState]:
+    """A Through to main lead that attached URL, so its floor holds the ask seed."""
+    sid = await _session(client, "Lead")
+    state = git_mode.shared_state()
+    git_mode.set_mode(state, sid, "main", "owner")
+    git_mode.set_tracker(state, get_conversation_store(), URL, sid, True)
+    assert _data(state)["floors"][URL]["seeds"] == [sid]
+    return sid, state
+
+
+def _claim(state: git_mode.GitModeState, sid: str, **kw: Any) -> None:
+    repo, branch = kw.get("repo", REPO), kw.get("branch", "feat/x")
+    git_mode.put_claim(state, repo, branch, sid, missing=True, now=CLAIMED)
+
+
+@pytest.mark.parametrize("relationship", git_mode.BY_CLAIM)
+async def test_the_chats_own_claim_lifts_its_seed_and_starts_a_new_floor(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, relationship: str
+) -> None:
+    # The server stamps the chat's creation now, so the claim and the pull request come after.
+    monkeypatch.setattr(sys.modules[__name__], "CLAIMED", time.time() + 60)
+    sid, state = await _seeded_lead(client)
+    _claim(state, sid)
+    good = _opened(CLAIMED + 600, n=5)
+    await _by_claim(monkeypatch, sid, relationship, good)
+    floor = _data(state)["floors"][URL]
+    assert floor["leads"] == {sid: "main"} and "seeds" not in floor
+    assert floor["trackers"][sid] == relationship
+    with state.locked() as data:
+        del data["floors"][URL]
+        data["branch_claims"][git_mode.claim_key(REPO, "feat/x")]["pr"] = None
+    await _by_claim(monkeypatch, sid, relationship, good)
+    floor = _data(state)["floors"][URL]
+    assert floor["leads"] == {sid: "main"} and "seeds" not in floor
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "parent",
+        "sibling",
+        "contested",
+        "repo",
+        "branch",
+        "early",
+        "author",
+        "old commits",
+        "inferred",
+        "card",
+        "git_branch",
+        "label",
+        "bound to a closed one",
+    ],
+)
+async def test_an_attached_row_is_not_proven_without_every_rule(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "CLAIMED", time.time() + 60)
+    sid, state = await _seeded_lead(client)
+    relationship, made = "attached", CLAIMED + 300
+    good = _opened(CLAIMED + 600, n=5)
+    if case in ("parent", "sibling"):
+        git_mode.record_child(state, "other", caller=sid)
+        if case == "parent":  # the row is the helper's, the claim its lead's
+            _claim(state, sid)
+            sid = "other"
+        else:
+            _claim(state, "other")
+    elif case == "repo":
+        _claim(state, sid, repo="someone/else")
+    elif case == "branch":
+        _claim(state, sid, branch="feat/y")
+    elif case in ("git_branch", "label"):
+        conv = SimpleNamespace(
+            created_at=CLAIMED - 100,
+            git_branch="feat/x" if case == "git_branch" else None,
+            labels={"ae.repo": REPO, "ae.branch": "feat/x"},
+        )
+        monkeypatch.setattr(git_mode_created, "_conversation", lambda _sid: conv)
+        monkeypatch.setattr(git_mode_created, "LABEL_UNTIL", CLAIMED + 10_000)
+        _claim(state, sid, branch="feat/y")  # its claim is for another branch
+    else:
+        _claim(state, sid)
+    bound: str | None = None
+    if case == "bound to a closed one":  # someone else may have reused the branch since
+        bound = f"https://github.com/{REPO}/pull/4"
+        key = git_mode.claim_key(REPO, "feat/x")
+        assert git_mode.bind_claim(state, key, sid, bound, now=CLAIMED)
+        with state.locked() as data:
+            data["floors"][bound] = {**data["floors"][URL], "state": "closed"}
+        _claim(state, sid, branch="feat/y")  # a second, unbound claim lets the row be read
+    if case == "contested":
+        _claim(state, "stranger")
+    elif case == "early":
+        good = _opened(CLAIMED - 10, n=5)
+    elif case == "author":
+        good = {**good, "user": {"login": "a-human"}}
+    elif case == "old commits":
+        made = CLAIMED - 5
+    elif case in ("inferred", "card"):
+        relationship = case
+    await _by_claim(monkeypatch, sid, relationship, good, made)
+    floor = _data(state)["floors"][URL]
+    assert set(floor["leads"].values()) == {"ask"} or floor.get("seeds")
+    assert {row["pr"] for row in _data(state)["branch_claims"].values()} <= {None, bound}
+
+
+async def test_an_unread_attached_row_is_asked_again_and_a_no_does_not_answer_for_created(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "CLAIMED", time.time() + 60)
+    sid, state = await _seeded_lead(client)
+    good = _opened(CLAIMED + 600, n=5)
+    # No claim that fits: the store alone says so, and GitHub is not asked.
+    assert await _by_claim(monkeypatch, sid, "attached", good) == []
+    _claim(state, sid, repo="someone/else")
+    assert await _by_claim(monkeypatch, sid, "attached", good) == []
+    _claim(state, sid)
+    assert await _by_claim(monkeypatch, sid, "attached", None) == [URL]  # undecided
+    assert _data(state)["floors"][URL]["seeds"] == [sid]
+    assert not git_mode_created._held
+    assert await _by_claim(monkeypatch, sid, "attached", good)
+    assert _data(state)["floors"][URL]["leads"] == {sid: "main"}
+    # A remembered no for the attached row is not the answer for a later created one.
+    git_mode_created.reset()
+    git_mode_created._held[(sid, URL, True)] = (time.monotonic(), False)
+
+    async def yes(_url: str) -> dict[str, Any]:
+        return {**good, "head": {**good["head"], "sha": HEAD_SHA}}
+
+    async def commits(_key: str) -> dict[str, Any]:
+        return {"commits": [_made(CLAIMED + 300, HEAD_SHA)]}
+
+    git_mode_pulls.reset()
+    assert await git_mode_created.confirm(sid, URL, yes, commits=commits) is True

@@ -47,7 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from ae_omni_policies import card_secrets, github
+from ae_omni_policies import areas, card_secrets, github
 
 _logger = logging.getLogger(__name__)
 
@@ -67,7 +67,8 @@ RETRY_S = 30.0
 Kind = Literal["text", "list", "number", "date", "bool", "url", "secret"]
 Group = Literal["ship", "social", "box", "cloud", "money"]
 """The board's areas, in tab order. 2026-12-11: "social" holds the livestream schedule and the
-Social card (Social tab plan PR 4), between Ship and Box."""
+Social card (Social tab plan PR 4), between Ship and Box. An area (``areas.py``) brings its
+card, and its card a group of its own."""
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,7 @@ class Card:
 
     id: str
     name: str
-    group: Group
+    group: Group | str
     description: str
     default_on: bool = True
     private: bool = False
@@ -1024,9 +1025,10 @@ def is_on(
 
 
 # 2026-12-19: Needs you sources owned by a private card that has no switch on the board, only the
-# PRIVATE_ENV opt-in (the Shorts review of PR 982, whose routes answer off until it is listed). A
+# PRIVATE_ENV opt-in (the Shorts review of PR 982, whose routes answer off until it is listed;
+# 2026-12-31: the blog posts that wait, with the videos card). A
 # server that does not list the card has the source off, the same way a switched-off card does.
-OPT_IN_SOURCES: dict[str, str] = {"shorts": "shorts_review"}
+OPT_IN_SOURCES: dict[str, str] = {"shorts": "shorts_review", "videos": "videos"}
 
 
 def off_sources(environ: Mapping[str, str] | None = None) -> set[str]:
@@ -1036,11 +1038,18 @@ def off_sources(environ: Mapping[str, str] | None = None) -> set[str]:
         for source in card.sources:
             owners.setdefault(source, []).append(card.id)
     listed = private_enabled(environ)
-    return {
-        source
-        for source, ids in owners.items()
-        if not any(is_on(card_id, environ) for card_id in ids)
-    } | {source for source, card_id in OPT_IN_SOURCES.items() if card_id not in listed}
+    # An area without its setting saved is off, and its repository's issues stay under GitHub
+    # issues (2026-12-30).
+    unset = {a.id for a in areas.registered() if not areas.configured(a, environ)}
+    return (
+        unset
+        | {
+            source
+            for source, ids in owners.items()
+            if not any(is_on(card_id, environ) for card_id in ids)
+        }
+        | {source for source, card_id in OPT_IN_SOURCES.items() if card_id not in listed}
+    )
 
 
 def all_off(*card_ids: str, environ: Mapping[str, str] | None = None) -> bool:
@@ -1273,3 +1282,19 @@ __all__ = [
     "view",
     "visible",
 ]
+
+
+def _add_area(area: areas.Area) -> None:
+    """Put the area's card in the catalog and the tables built from it."""
+    global CATALOG
+    cards = [c for c in CATALOG if c.id != area.card.id]
+    at = next((i for i, c in enumerate(cards) if c.id == area.card_before), len(cards))
+    cards.insert(at, area.card)
+    CATALOG = tuple(cards)
+    BY_ID[area.card.id] = area.card
+    EDITABLE.update({f.env: area.card.id for f in area.card.fields if f.editable})
+    _check_catalog()
+    _check_editable()
+
+
+areas.on_area(_add_area)

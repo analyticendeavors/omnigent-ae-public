@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:19:21 -0800
+Subject: [PATCH] [ae-patch] Fix the review findings on the transcript scan
+ (0874)
+
+A lock guards the scan cache, eviction drops the least recently used entry, and a file rewritten in place is rescanned when its first 256 bytes change.
+---
+ omnigent/harnesses/claude_native/forwarder.py | 29 ++++++++++++++-----
+ .../forwarder/test_subagent_discovery.py      | 15 ++++++++++
+ 2 files changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index b92514a65ede2746eca5c5eb95493fdf730d4502..efe2b61f5a9ef189cea44dda6ad3583953d647da 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2498,7 +2498,9 @@ async def _forward_one_subagent(
+ # grow, so a poll reads just the new bytes instead of the whole file (a long
+ # subagent transcript runs to 100 MB and was re-parsed on every poll).
+ _TRANSCRIPT_SCAN_CACHE_LIMIT = 512
+-_transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, frozenset[str]]] = {}
++_TRANSCRIPT_HEAD_BYTES = 256
++_transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, bytes, frozenset[str]]] = {}
++_transcript_scan_lock = threading.Lock()
+ 
+ 
+ def _spawn_ids_in_lines(lines: list[bytes], *, include_sidechains: bool) -> set[str]:
+@@ -2550,10 +2552,18 @@ def _tool_use_ids_in_transcript(
+     key = (str(transcript_path), include_sidechains)
+     try:
+         with transcript_path.open("rb") as handle:
+-            inode = os.fstat(handle.fileno()).st_ino
+-            offset, cached_inode, known = _transcript_scan_cache.get(key, (0, inode, frozenset()))
+-            if cached_inode != inode or offset > os.fstat(handle.fileno()).st_size:
+-                offset, known = 0, frozenset()
++            stat = os.fstat(handle.fileno())
++            head = handle.read(_TRANSCRIPT_HEAD_BYTES)
++            with _transcript_scan_lock:
++                cached = _transcript_scan_cache.get(key)
++            offset, known = 0, frozenset()
++            if (
++                cached is not None
++                and cached[1] == stat.st_ino
++                and cached[0] <= stat.st_size
++                and head.startswith(cached[2])
++            ):
++                offset, known = cached[0], cached[3]
+             handle.seek(offset)
+             data = handle.read()
+     except OSError:
+@@ -2562,9 +2572,12 @@ def _tool_use_ids_in_transcript(
+     complete, tail = data[:cut], data[cut:]
+     found = set(known)
+     found |= _spawn_ids_in_lines(complete.split(b"\n"), include_sidechains=include_sidechains)
+-    if len(_transcript_scan_cache) >= _TRANSCRIPT_SCAN_CACHE_LIMIT and key not in _transcript_scan_cache:
+-        _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)))
+-    _transcript_scan_cache[key] = (offset + cut, inode, frozenset(found))
++    with _transcript_scan_lock:
++        # Re-insert so the dict order is least recently used first.
++        _transcript_scan_cache.pop(key, None)
++        _transcript_scan_cache[key] = (offset + cut, stat.st_ino, head, frozenset(found))
++        while len(_transcript_scan_cache) > _TRANSCRIPT_SCAN_CACHE_LIMIT:
++            _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)), None)
+     if tail.strip():
+         found |= _spawn_ids_in_lines([tail], include_sidechains=include_sidechains)
+     return found
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index 795957c90a8e17b891c0b4110cb9185a2069b929..fa19089f50e58f35b72dbf4466f7ce188c38b580 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -842,3 +842,18 @@ def test_transcript_scan_reads_only_appended_bytes(tmp_path: Path) -> None:
+     # A shrunk file is scanned from the start.
+     path.write_text(_spawn_line("z") + "\n", encoding="utf-8")
+     assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"z"}
++
++
++def test_transcript_scan_rereads_a_file_rewritten_in_place(tmp_path: Path) -> None:
++    """A same-inode rewrite that regrows past the old offset is scanned afresh."""
++    path = tmp_path / "t.jsonl"
++    path.write_text(_spawn_line("old-one") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"old-one"}
++    new = _spawn_line("new-one") + "\n" + _spawn_line("new-two") + "\n"
++    with path.open("r+", encoding="utf-8") as handle:
++        handle.write(new)
++        handle.truncate()
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++        "new-one",
++        "new-two",
++    }
