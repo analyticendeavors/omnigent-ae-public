@@ -1,0 +1,934 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:30:53 -0800
+Subject: [PATCH] [ae-patch] Set a new chat's Git mode on the New session
+ screen
+
+The Git mode could only be set on a running chat's Git chip, so a chat meant to merge its own work began on Ask me to merge and was changed after its first turn. The folder strip of the New session screen now holds a three-way switch. It starts on Ask on every visit; Ask sends nothing. Any other pick is written once, after the create answers and before the first message, with a wait of at most three seconds, and a refusal or no answer never stops the start.
+
+The Git menu's footer now names mixed bridges instead of every bridge merge.
+---
+ web/src/components/composer/AeGitModeChip.tsx |  31 +--
+ .../composer/AeStartGitModeSwitch.test.tsx    | 171 +++++++++++++++++
+ .../composer/AeStartGitModeSwitch.tsx         | 112 +++++++++++
+ web/src/lib/aeGitMode.ts                      |  41 ++--
+ web/src/lib/aeGitModeIcons.ts                 |  24 +++
+ web/src/lib/aeStartGitMode.ts                 |  88 +++++++++
+ web/src/lib/aeStartStripFit.ts                |  79 ++++++++
+ web/src/shell/NewChatDialog.flow.test.tsx     | 176 ++++++++++++++++++
+ web/src/shell/NewChatDialog.tsx               |  16 ++
+ 9 files changed, 698 insertions(+), 40 deletions(-)
+ create mode 100644 web/src/components/composer/AeStartGitModeSwitch.test.tsx
+ create mode 100644 web/src/components/composer/AeStartGitModeSwitch.tsx
+ create mode 100644 web/src/lib/aeGitModeIcons.ts
+ create mode 100644 web/src/lib/aeStartGitMode.ts
+ create mode 100644 web/src/lib/aeStartStripFit.ts
+
+diff --git a/web/src/components/composer/AeGitModeChip.tsx b/web/src/components/composer/AeGitModeChip.tsx
+index bbbb92e11099ac5af4221382b6fee2284230669c..0f0302825da3db7b9fa8042650c3009cfed901a5 100644
+--- a/web/src/components/composer/AeGitModeChip.tsx
++++ b/web/src/components/composer/AeGitModeChip.tsx
+@@ -1,13 +1,5 @@
+ import { useState, type ReactNode } from "react";
+-import {
+-  ChevronDownIcon,
+-  CircleHelpIcon,
+-  GitMergeIcon,
+-  RocketIcon,
+-  ShieldAlertIcon,
+-  TriangleAlertIcon,
+-  type LucideIcon,
+-} from "lucide-react";
++import { ChevronDownIcon, ShieldAlertIcon, TriangleAlertIcon } from "lucide-react";
+ import {
+   DropdownMenu,
+   DropdownMenuContent,
+@@ -28,25 +20,10 @@ import {
+   useSetAeGitMode,
+   type AeGitMode,
+ } from "@/lib/aeGitMode";
++import { AE_GIT_MODE_ICONS } from "@/lib/aeGitModeIcons";
+ import { cn } from "@/lib/utils";
+ import { AeChatYeses } from "./AeChatYeses";
+ 
+-/** Each mode's icon and its tint, so the closed chip shows the state without words. */
+-const MODE_ICON: Record<AeGitMode, { Icon: LucideIcon; tint: string; menuTint: string }> = {
+-  ask: { Icon: CircleHelpIcon, tint: "text-muted-foreground", menuTint: "text-muted-foreground" },
+-  ready: {
+-    Icon: GitMergeIcon,
+-    tint: "text-emerald-600 dark:text-emerald-400",
+-    // The menu row tints every svg muted; `!` keeps the mode's own colour.
+-    menuTint: "text-emerald-600! dark:text-emerald-400!",
+-  },
+-  main: {
+-    Icon: RocketIcon,
+-    tint: "text-violet-600 dark:text-violet-400",
+-    menuTint: "text-violet-600! dark:text-violet-400!",
+-  },
+-};
+-
+ function GitModeHalf({ sessionId }: { sessionId: string }) {
+   const query = useAeGitMode(sessionId);
+   const setMode = useSetAeGitMode();
+@@ -57,7 +34,7 @@ function GitModeHalf({ sessionId }: { sessionId: string }) {
+   const isChild = state?.leadId != null;
+   const busy = setMode.isPending;
+   const { Icon, tint } = state
+-    ? MODE_ICON[state.mode]
++    ? AE_GIT_MODE_ICONS[state.mode]
+     : { Icon: TriangleAlertIcon, tint: "text-amber-600 dark:text-amber-400" };
+   const words = state ? AE_GIT_MODE_LABELS[state.mode] : "not available";
+ 
+@@ -121,7 +98,7 @@ function GitModeHalf({ sessionId }: { sessionId: string }) {
+         {state && (
+           <DropdownMenuRadioGroup value={state.mode} onValueChange={choose}>
+             {AE_GIT_MODES.map((mode) => {
+-              const item = MODE_ICON[mode];
++              const item = AE_GIT_MODE_ICONS[mode];
+               return (
+                 <DropdownMenuRadioItem
+                   key={mode}
+diff --git a/web/src/components/composer/AeStartGitModeSwitch.test.tsx b/web/src/components/composer/AeStartGitModeSwitch.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fef5159360bca7d7e4f04b7b1e462f9816ee932
+--- /dev/null
++++ b/web/src/components/composer/AeStartGitModeSwitch.test.tsx
+@@ -0,0 +1,171 @@
++// The New session strip's Git mode switch: a radiogroup that starts on Ask, moves with the
++// arrow keys, says each mode's full name and hint, and gives up words as the strip narrows.
++
++import { QueryClient } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { useState } from "react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
++vi.mock("@/lib/identity", () => ({ authenticatedFetch: mocks.fetch }));
++
++import {
++  aeGitModeQueryKey,
++  AE_GIT_MODE_HINTS,
++  AE_GIT_MODE_LABELS,
++  AE_GIT_MODES,
++  type AeGitMode,
++} from "@/lib/aeGitMode";
++import { AE_START_GIT_MODE_WAIT_MS, aeApplyStartGitMode } from "@/lib/aeStartGitMode";
++import { aeFitStartStrip } from "@/lib/aeStartStripFit";
++import { AeStartGitModeSwitch } from "./AeStartGitModeSwitch";
++
++function Strip({
++  onPick,
++  disabled = false,
++}: {
++  onPick?: (m: AeGitMode) => void;
++  disabled?: boolean;
++}) {
++  const [mode, setMode] = useState<AeGitMode>("ask");
++  return (
++    <AeStartGitModeSwitch
++      mode={mode}
++      disabled={disabled}
++      onPick={(next) => {
++        onPick?.(next);
++        setMode(next);
++      }}
++    />
++  );
++}
++const radio = (mode: AeGitMode) => screen.getByRole("radio", { name: AE_GIT_MODE_LABELS[mode] });
++
++afterEach(cleanup);
++
++describe("AeStartGitModeSwitch", () => {
++  it("is a named radiogroup on Ask with full mode names and short words", () => {
++    render(<Strip />);
++    expect(screen.getByRole("radiogroup", { name: "Git mode for the new chat" })).toBeVisible();
++    expect(radio("ask")).toBeChecked();
++    expect(radio("ask")).toHaveAttribute("tabindex", "0");
++    expect(radio("main")).toHaveAttribute("tabindex", "-1");
++    expect(AE_GIT_MODES.map((mode) => radio(mode).textContent)).toEqual([
++      "Ask me",
++      "When ready",
++      "Through to main",
++    ]);
++  });
++
++  it("picks on click", () => {
++    const onPick = vi.fn();
++    render(<Strip onPick={onPick} />);
++    fireEvent.click(radio("main"));
++    expect(onPick).toHaveBeenCalledExactlyOnceWith("main");
++    expect(radio("main")).toBeChecked();
++    expect(radio("ask")).not.toBeChecked();
++  });
++
++  it("moves the pick and the focus with the arrow keys, around the ends", () => {
++    render(<Strip />);
++    radio("ask").focus();
++    fireEvent.keyDown(radio("ask"), { key: "ArrowRight" });
++    expect(radio("ready")).toBeChecked();
++    expect(radio("ready")).toHaveFocus();
++    fireEvent.keyDown(radio("ready"), { key: "ArrowUp" });
++    fireEvent.keyDown(radio("ask"), { key: "ArrowLeft" });
++    expect(radio("main")).toBeChecked();
++    expect(radio("main")).toHaveFocus();
++    expect(radio("main")).toHaveAttribute("tabindex", "0");
++  });
++
++  it("shows the mode's hint on focus", async () => {
++    render(<Strip />);
++    fireEvent.focus(radio("ready"));
++    expect(await screen.findByTestId("ae-start-git-mode-hint-ready")).toHaveTextContent(
++      AE_GIT_MODE_HINTS.ready,
++    );
++  });
++
++  it("takes no pick while the chat is being created", () => {
++    const onPick = vi.fn();
++    render(<Strip onPick={onPick} disabled />);
++    for (const mode of AE_GIT_MODES) expect(radio(mode)).toBeDisabled();
++    fireEvent.click(radio("main"));
++    expect(onPick).not.toHaveBeenCalled();
++  });
++});
++
++describe("aeFitStartStrip", () => {
++  const SWITCH = { full: 370, picked: 147, icons: 101 } as const;
++  /** A strip of `width` px holding one chip per name width, each with 42px of icon and padding. */
++  function strip(width: number, names: number[]) {
++    const size = (el: HTMLElement, key: string, get: () => number) =>
++      Object.defineProperty(el, key, { get, configurable: true });
++    const bar = document.createElement("div");
++    size(bar, "clientWidth", () => width);
++    const labels = names.map((name) => {
++      const chip = document.createElement("button");
++      const label = document.createElement("span");
++      label.dataset.workspaceCollapseLabel = "";
++      size(label, "scrollWidth", () => name);
++      size(label, "clientWidth", () => name);
++      size(chip, "offsetWidth", () => 42 + name);
++      chip.append(label);
++      bar.append(chip);
++      return label;
++    });
++    const root = document.createElement("div");
++    size(root, "offsetWidth", () => SWITCH[root.dataset.tier as keyof typeof SWITCH]);
++    bar.append(root);
++    aeFitStartStrip(bar, root);
++    return { tier: root.dataset.tier, names: labels.map((label) => label.style.display), labels };
++  }
++
++  it("keeps every word while the names can still be read, truncated or not", () => {
++    expect(strip(720, [24]).tier).toBe("full");
++    expect(strip(560, [400, 400])).toMatchObject({ tier: "full", names: ["block", "block"] });
++  });
++
++  it("drops the unpicked words on a phone, then the pick's, then the names", () => {
++    expect(strip(302, [24])).toMatchObject({ tier: "picked", names: ["block"] });
++    expect(strip(302, [200, 200])).toMatchObject({ tier: "icons", names: ["block", "block"] });
++    expect(strip(232, [200, 200])).toMatchObject({ tier: "icons", names: ["none", "none"] });
++  });
++
++  it("cuts only the long name, whichever comes first", () => {
++    const widths = (names: number[]) =>
++      strip(560, names).labels.map((label) => label.parentElement!.style.maxWidth);
++    expect(widths([24, 400])).toEqual(["none", "122px"]);
++    expect(widths([400, 24])).toEqual(["122px", "none"]);
++    expect(widths([400, 300])).toEqual(["94px", "94px"]);
++  });
++});
++
++describe("aeApplyStartGitMode", () => {
++  it("hands the chip the server's answer, also one that lands after the wait", async () => {
++    vi.useFakeTimers();
++    try {
++      const client = new QueryClient();
++      let settle!: (response: Response) => void;
++      mocks.fetch.mockReturnValue(
++        new Promise((resolve) => {
++          settle = resolve;
++        }),
++      );
++      const applied = aeApplyStartGitMode(client, "conv_new", "main");
++      await vi.advanceTimersByTimeAsync(AE_START_GIT_MODE_WAIT_MS);
++      await applied;
++      expect(client.getQueryData(aeGitModeQueryKey("conv_new"))).toBeUndefined();
++      settle(new Response(JSON.stringify({ mode: "main", default: false, lead_id: null })));
++      await vi.advanceTimersByTimeAsync(0);
++      expect(client.getQueryData(aeGitModeQueryKey("conv_new"))).toEqual({
++        mode: "main",
++        isDefault: false,
++        leadId: null,
++      });
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++});
+diff --git a/web/src/components/composer/AeStartGitModeSwitch.tsx b/web/src/components/composer/AeStartGitModeSwitch.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..07d7b2bb451a28907993a8f60baf16506c594bcc
+--- /dev/null
++++ b/web/src/components/composer/AeStartGitModeSwitch.tsx
+@@ -0,0 +1,112 @@
++import { useRef } from "react";
++import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
++import {
++  AE_GIT_MODE_HINTS,
++  AE_GIT_MODE_LABELS,
++  AE_GIT_MODE_SHORT_LABELS,
++  AE_GIT_MODES,
++  type AeGitMode,
++} from "@/lib/aeGitMode";
++import { AE_GIT_MODE_ICONS } from "@/lib/aeGitModeIcons";
++import { useAeStartStripFit } from "@/lib/aeStartStripFit";
++import { cn } from "@/lib/utils";
++
++/**
++ * How the chat about to start merges, on the New session folder strip (omnigent-ae,
++ * 2026-12-31). A running chat sets it on its Git chip instead. As the strip narrows the
++ * unpicked modes, then all three, drop to icons (`aeStartStripFit`).
++ */
++export function AeStartGitModeSwitch({
++  mode,
++  onPick,
++  disabled,
++}: {
++  mode: AeGitMode;
++  onPick: (mode: AeGitMode) => void;
++  disabled: boolean;
++}) {
++  const rootRef = useRef<HTMLDivElement>(null);
++  const segments = useRef(new Map<AeGitMode, HTMLButtonElement | null>());
++  useAeStartStripFit(rootRef, mode);
++  return (
++    <TooltipProvider>
++      <div
++        ref={rootRef}
++        className="group/ae-start-mode ml-auto flex shrink-0 items-center gap-2 text-xs leading-4"
++        data-testid="ae-start-git-mode"
++      >
++        <span
++          aria-hidden
++          className="text-foreground/60 group-data-[tier=icons]/ae-start-mode:hidden group-data-[tier=picked]/ae-start-mode:hidden max-md:hidden"
++        >
++          Merges
++        </span>
++        <div
++          role="radiogroup"
++          aria-label="Git mode for the new chat"
++          aria-disabled={disabled || undefined}
++          className="flex gap-0.5 rounded-lg bg-black/[0.07] p-px md:p-0.5 dark:bg-black/[0.28]"
++        >
++          {AE_GIT_MODES.map((option, index) => {
++            const picked = option === mode;
++            const { Icon, tint } = AE_GIT_MODE_ICONS[option];
++            return (
++              <Tooltip key={option}>
++                <TooltipTrigger asChild>
++                  <button
++                    ref={(element) => {
++                      segments.current.set(option, element);
++                    }}
++                    type="button"
++                    role="radio"
++                    aria-label={AE_GIT_MODE_LABELS[option]}
++                    aria-checked={picked}
++                    tabIndex={picked ? 0 : -1}
++                    disabled={disabled}
++                    onClick={() => onPick(option)}
++                    onKeyDown={(event) => {
++                      const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
++                      const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
++                      if (!forward && !backward) return;
++                      event.preventDefault();
++                      const count = AE_GIT_MODES.length;
++                      const next = AE_GIT_MODES[(index + (forward ? 1 : -1) + count) % count];
++                      onPick(next);
++                      segments.current.get(next)?.focus();
++                    }}
++                    className={cn(
++                      "flex h-6 cursor-pointer items-center justify-center gap-[5px] rounded-md px-[9px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 md:h-[22px]",
++                      picked
++                        ? "bg-background text-foreground shadow-sm dark:bg-white/[0.14] dark:shadow-none"
++                        : "text-foreground/70 enabled:hover:bg-foreground/5 enabled:hover:text-foreground",
++                    )}
++                    data-testid={`ae-start-git-mode-${option}`}
++                  >
++                    <Icon className={cn("size-[13px] shrink-0", tint)} aria-hidden />
++                    <span
++                      className={cn(
++                        "group-data-[tier=icons]/ae-start-mode:hidden",
++                        !picked && "group-data-[tier=picked]/ae-start-mode:hidden",
++                      )}
++                    >
++                      {AE_GIT_MODE_SHORT_LABELS[option]}
++                    </span>
++                  </button>
++                </TooltipTrigger>
++                <TooltipContent
++                  side="top"
++                  collisionPadding={8}
++                  className="flex-col items-start gap-0.5 text-xs"
++                  data-testid={`ae-start-git-mode-hint-${option}`}
++                >
++                  <span className="font-semibold">{AE_GIT_MODE_LABELS[option]}</span>
++                  <span>{AE_GIT_MODE_HINTS[option]}</span>
++                </TooltipContent>
++              </Tooltip>
++            );
++          })}
++        </div>
++      </div>
++    </TooltipProvider>
++  );
++}
+diff --git a/web/src/lib/aeGitMode.ts b/web/src/lib/aeGitMode.ts
+index dab1ca3bf404d37aac6f90ac505edfa7552a7004..f443e217255030e725b1db65cce2baf7ffdc063f 100644
+--- a/web/src/lib/aeGitMode.ts
++++ b/web/src/lib/aeGitMode.ts
+@@ -3,7 +3,7 @@
+ // This module is the one home of the mode names, hints and footer: the chip reads them, and no
+ // Settings or Admin Center page repeats them.
+ 
+-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { authenticatedFetch } from "@/lib/identity";
+ 
+ export const AE_GIT_MODES = ["ask", "ready", "main"] as const;
+@@ -19,6 +19,13 @@ export const AE_GIT_MODE_LABELS: Record<AeGitMode, string> = {
+   main: "Through to main",
+ };
+ 
++/** The New session switch's words, after "Merges"; the full names stay its accessible names. */
++export const AE_GIT_MODE_SHORT_LABELS: Record<AeGitMode, string> = {
++  ask: "Ask me",
++  ready: "When ready",
++  main: "Through to main",
++};
++
+ /** One line under each mode in the menu (at most 140 characters each). */
+ export const AE_GIT_MODE_HINTS: Record<AeGitMode, string> = {
+   ask: "Every merge waits for you. The chat files its pull request for your look and keeps working.",
+@@ -29,7 +36,7 @@ export const AE_GIT_MODE_HINTS: Record<AeGitMode, string> = {
+ 
+ /** The menu's footer: what stops for the owner in every mode. */
+ export const AE_GIT_MODE_FOOTER =
+-  "Every mode still stops for you on screen changes, security files, flaky checks and bridge merges.";
++  "Every mode still stops for you on screen changes, security files, flaky checks and mixed bridges.";
+ 
+ /** Shown in a helper chat's menu, whose mode is its lead's and cannot be set here. */
+ export const AE_GIT_MODE_CHILD_NOTE =
+@@ -84,6 +91,9 @@ export async function aeGitModeErrorText(res: Response, what: Failing): Promise<
+   return `${FAILED[what].fallback} (${res.status}). Reload the page and try again.`;
+ }
+ 
++/** The server answered a write with a refusal, so the stored mode did not change. */
++export class AeGitModeRefused extends Error {}
++
+ async function send(sessionId: string, what: Failing, init: RequestInit): Promise<Response> {
+   try {
+     // The browser's own session cookie; the write route refuses any bearer token.
+@@ -111,7 +121,7 @@ export async function setAeGitMode(sessionId: string, mode: AeGitMode): Promise<
+     headers: { "Content-Type": "application/json" },
+     body: JSON.stringify({ mode }),
+   });
+-  if (!res.ok) throw new Error(await aeGitModeErrorText(res, "change"));
++  if (!res.ok) throw new AeGitModeRefused(await aeGitModeErrorText(res, "change"));
+   const state = aeGitModeOf(await res.json());
+   if (!state) throw new Error("The server's Git mode answer was not understood.");
+   return state;
+@@ -134,23 +144,28 @@ export interface AeGitModeWrite {
+   mode: AeGitMode;
+ }
+ 
++/**
++ * Keep a write's answer for the chip. A write also marks every other chat's Git mode stale: a
++ * helper reads its lead's mode, and its cached answer would otherwise stay old for up to 30
++ * seconds.
++ */
++export function aeCacheGitMode(client: QueryClient, sessionId: string, state: AeGitModeState) {
++  client.setQueryData(aeGitModeQueryKey(sessionId), state);
++  void client.invalidateQueries({
++    queryKey: AE_GIT_MODE_QUERY_ROOT,
++    predicate: (query) => query.queryKey[2] !== sessionId,
++  });
++}
++
+ /**
+  * The mode write. The chat id rides in the mutation's variables, so a reply that lands after
+- * the owner moved to another chat still updates the chat it was sent for. A write also marks
+- * every other chat's Git mode stale: a helper reads its lead's mode, and its cached answer
+- * would otherwise stay old for up to 30 seconds.
++ * the owner moved to another chat still updates the chat it was sent for.
+  */
+ export function useSetAeGitMode() {
+   const client = useQueryClient();
+   return useMutation({
+     mutationFn: ({ sessionId, mode }: AeGitModeWrite) => setAeGitMode(sessionId, mode),
+-    onSuccess: (state, { sessionId }) => {
+-      client.setQueryData(aeGitModeQueryKey(sessionId), state);
+-      void client.invalidateQueries({
+-        queryKey: AE_GIT_MODE_QUERY_ROOT,
+-        predicate: (query) => query.queryKey[2] !== sessionId,
+-      });
+-    },
++    onSuccess: (state, { sessionId }) => aeCacheGitMode(client, sessionId, state),
+   });
+ }
+ 
+diff --git a/web/src/lib/aeGitModeIcons.ts b/web/src/lib/aeGitModeIcons.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e75bfa10e41f57e61d49603a9fd624c0a747535b
+--- /dev/null
++++ b/web/src/lib/aeGitModeIcons.ts
+@@ -0,0 +1,24 @@
++// The Git mode icons and tints, shared by the composer's chip and the New session screen's
++// switch (omnigent-ae, 2026-12-31).
++
++import { CircleHelpIcon, GitMergeIcon, RocketIcon, type LucideIcon } from "lucide-react";
++import type { AeGitMode } from "@/lib/aeGitMode";
++
++/** Each mode's icon and its tint, so a closed chip or a narrow switch shows the state without words. */
++export const AE_GIT_MODE_ICONS: Record<
++  AeGitMode,
++  { Icon: LucideIcon; tint: string; menuTint: string }
++> = {
++  ask: { Icon: CircleHelpIcon, tint: "text-muted-foreground", menuTint: "text-muted-foreground" },
++  ready: {
++    Icon: GitMergeIcon,
++    tint: "text-emerald-600 dark:text-emerald-400",
++    // The menu row tints every svg muted; `!` keeps the mode's own colour.
++    menuTint: "text-emerald-600! dark:text-emerald-400!",
++  },
++  main: {
++    Icon: RocketIcon,
++    tint: "text-violet-600 dark:text-violet-400",
++    menuTint: "text-violet-600! dark:text-violet-400!",
++  },
++};
+diff --git a/web/src/lib/aeStartGitMode.ts b/web/src/lib/aeStartGitMode.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..734182398fe2a96d206ef8151295a8e673784588
+--- /dev/null
++++ b/web/src/lib/aeStartGitMode.ts
+@@ -0,0 +1,88 @@
++// The Git mode a new chat starts on (omnigent-ae, 2026-12-31): the pick held by the New session
++// screen's switch, and the one write that hands it to the chat this screen just created. The
++// pick lives in that screen alone: no URL, prompt line or agent sets it, and no visit keeps it.
++
++import { useEffect, useState } from "react";
++import { type QueryClient, useQueryClient } from "@tanstack/react-query";
++import { showToast } from "@/components/ui/toast";
++import {
++  AE_GIT_MODE_LABELS,
++  type AeGitMode,
++  AeGitModeRefused,
++  aeCacheGitMode,
++  aeGitModeQueryKey,
++  setAeGitMode,
++} from "@/lib/aeGitMode";
++
++/** The longest a new chat's first message waits for its Git mode. */
++export const AE_START_GIT_MODE_WAIT_MS = 3_000;
++/** The chat opens at the same moment, so the toast stays longer than usual. */
++const TOAST_MS = 10_000;
++
++interface StartPick {
++  /** The project page the pick was made on ("" for none); another page starts on Ask. */
++  scope: string;
++  mode: AeGitMode;
++}
++
++/** A failed create's pick, for the screen it sends the owner back to. */
++let returned: StartPick | null = null;
++
++export const aeStartGitModeRefusedText = (mode: AeGitMode) =>
++  `The new chat is on ${AE_GIT_MODE_LABELS.ask}: ${AE_GIT_MODE_LABELS[mode]} was not set. ` +
++  "Set the mode on the chat's Git chip.";
++
++export const aeStartGitModeUnsureText = (mode: AeGitMode) =>
++  `${AE_GIT_MODE_LABELS[mode]} may not be set on the new chat: the server did not confirm it. ` +
++  "Check the chat's Git chip.";
++
++/**
++ * Set the new chat's mode before its first message. Never throws: after a refusal, a lost
++ * connection or `AE_START_GIT_MODE_WAIT_MS` the chat starts anyway and a toast says so.
++ */
++export async function aeApplyStartGitMode(client: QueryClient, sessionId: string, mode: AeGitMode) {
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  // An answer after the wait still reaches the chip; a late failure makes it read again.
++  const write = setAeGitMode(sessionId, mode).then(
++    (state) => {
++      aeCacheGitMode(client, sessionId, state);
++      return "set" as const;
++    },
++    (error: unknown) => {
++      void client.invalidateQueries({ queryKey: aeGitModeQueryKey(sessionId) });
++      return error instanceof AeGitModeRefused ? ("refused" as const) : ("unsure" as const);
++    },
++  );
++  const wait = new Promise<"unsure">((resolve) => {
++    timer = setTimeout(() => resolve("unsure"), AE_START_GIT_MODE_WAIT_MS);
++  });
++  const result = await Promise.race([write, wait]);
++  clearTimeout(timer);
++  if (result === "set") return;
++  const text = result === "refused" ? aeStartGitModeRefusedText : aeStartGitModeUnsureText;
++  showToast(text(mode), { duration: TOAST_MS });
++}
++
++/** The New session screen's pick: Ask on every visit, on every project's page and after a start. */
++export function useAeStartGitMode(scope: string) {
++  const client = useQueryClient();
++  const [pick, setPick] = useState<StartPick>(() => returned ?? { scope, mode: "ask" });
++  // Read once: the next visit starts on Ask again.
++  useEffect(() => {
++    returned = null;
++  }, []);
++  const mode = pick.scope === scope ? pick.mode : "ask";
++  return {
++    mode,
++    setMode: (next: AeGitMode) => setPick({ scope, mode: next }),
++    /** Hand the pick to the chat this screen created, then go back to Ask. */
++    apply: async (sessionId: string) => {
++      setPick({ scope, mode: "ask" });
++      await aeApplyStartGitMode(client, sessionId, mode);
++    },
++    /** The create failed after this screen closed: keep the pick for the one that opens next. */
++    giveBack: () => {
++      returned = { scope, mode };
++    },
++  };
++}
+diff --git a/web/src/lib/aeStartStripFit.ts b/web/src/lib/aeStartStripFit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..69827db9b8ddbfb35dd1b6c07aecfb96e6676d1f
+--- /dev/null
++++ b/web/src/lib/aeStartStripFit.ts
+@@ -0,0 +1,79 @@
++// Fits the Git mode switch on the New session folder strip (omnigent-ae, 2026-12-31). Folder,
++// branch and repository names truncate first; when a name would show less than about eight
++// characters the switch gives up words, and only then do the names go.
++
++import { type RefObject, useLayoutEffect } from "react";
++
++/** The switch's sizes, widest first: all words, the pick's words, icons only. */
++export const AE_START_STRIP_TIERS = ["full", "picked", "icons"] as const;
++
++/** The least of a truncated name that is still worth reading, in px. */
++const MIN_NAME_PX = 48;
++/** Widths read as whole px, so leave a little for the parts they drop. */
++const SLACK_PX = 2;
++const NAME = "[data-workspace-collapse-label]";
++
++export function aeFitStartStrip(bar: HTMLElement, root: HTMLElement): void {
++  // Not laid out yet (hidden, or jsdom): keep the current size.
++  if (!(bar.clientWidth > 0)) return;
++  const names = Array.from(bar.querySelectorAll<HTMLElement>(NAME));
++  // Inline, because the shared bar hides every name as soon as one truncates.
++  for (const name of names) name.style.display = "block";
++  const chips = Array.from(bar.children).filter(
++    (child): child is HTMLElement => child instanceof HTMLElement && child !== root,
++  );
++  const sizes = chips.map((chip) => {
++    const name = chip.querySelector<HTMLElement>(NAME);
++    if (!name) return { chip, natural: chip.offsetWidth, least: chip.offsetWidth };
++    const natural = chip.offsetWidth + name.scrollWidth - name.clientWidth;
++    return { chip, natural, least: natural - Math.max(0, name.scrollWidth - MIN_NAME_PX) };
++  });
++  const style = getComputedStyle(bar);
++  const px = (value: string) => Number.parseFloat(value) || 0;
++  const inner =
++    bar.clientWidth -
++    px(style.paddingLeft) -
++    px(style.paddingRight) -
++    px(style.columnGap) * chips.length -
++    SLACK_PX;
++  const least = sizes.reduce((sum, size) => sum + size.least, 0);
++  let room = 0;
++  for (const tier of AE_START_STRIP_TIERS) {
++    root.dataset.tier = tier;
++    room = inner - root.offsetWidth;
++    if (least <= room) break;
++  }
++  const readable = least <= room;
++  if (!readable) for (const name of names) name.style.display = "none";
++  // Shared evenly, shortest first: a short name stays whole and only the longer ones give way.
++  let left = room;
++  let count = sizes.length;
++  for (const { chip, natural } of sizes.sort((a, b) => a.natural - b.natural)) {
++    const share = left / count;
++    chip.style.maxWidth = !readable ? "" : natural <= share ? "none" : `${Math.floor(share)}px`;
++    left -= Math.min(natural, share);
++    count -= 1;
++  }
++}
++
++/** Keep the strip around `rootRef` fitted while it resizes, its names change or the pick does. */
++export function useAeStartStripFit(rootRef: RefObject<HTMLElement | null>, pick: string) {
++  useLayoutEffect(() => {
++    const root = rootRef.current;
++    const bar = root?.parentElement;
++    if (!root || !bar) return;
++    const fit = () => aeFitStartStrip(bar, root);
++    fit();
++    if (typeof ResizeObserver === "undefined") return;
++    const resize = new ResizeObserver(fit);
++    resize.observe(bar);
++    // Its own width changes once the web font loads.
++    resize.observe(root);
++    const mutation = new MutationObserver(fit);
++    mutation.observe(bar, { childList: true, characterData: true, subtree: true });
++    return () => {
++      resize.disconnect();
++      mutation.disconnect();
++    };
++  }, [rootRef, pick]);
++}
+diff --git a/web/src/shell/NewChatDialog.flow.test.tsx b/web/src/shell/NewChatDialog.flow.test.tsx
+index 9af202a1169f6388c127a4679321220b9a325fd9..4a2adc4f58af96a6ae64f172ade627f607c5665a 100644
+--- a/web/src/shell/NewChatDialog.flow.test.tsx
++++ b/web/src/shell/NewChatDialog.flow.test.tsx
+@@ -2643,3 +2643,179 @@ describe("create-session input on touch-primary devices", () => {
+     }
+   });
+ });
++
++describe("the Git mode a new chat starts on", () => {
++  const PUT_URL = "/v1/ae/sessions/conv_new/git-mode";
++  const TEMP = {
++    tempConvId: "temp:1234567890abcdef1234567890abcdef",
++    pendingMsgTempId: "pend_1",
++    createToken: "1234567890abcdef1234567890abcdef",
++  };
++  const toasts: string[] = [];
++  const onToast = (event: Event) =>
++    toasts.push(String((event as CustomEvent<{ content: unknown }>).detail.content));
++  const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
++  const puts = () =>
++    vi.mocked(authenticatedFetch).mock.calls.filter(([url]) => String(url) === PUT_URL);
++  const radio = (name: string) => screen.getByRole("radio", { name });
++  /** The create answers at once; `put` answers the mode write. */
++  function serve(put: () => Promise<Response>, create = () => answer({ id: "conv_new" })) {
++    vi.mocked(authenticatedFetch).mockImplementation(async (url) =>
++      String(url) === PUT_URL ? put() : create(),
++    );
++  }
++  async function start(mode: string): Promise<void> {
++    renderLanding();
++    await waitForWorkspaceSeed();
++    typeMessage("inspect the repo");
++    expect(radio("Ask me to merge")).toBeChecked();
++    fireEvent.click(radio(mode));
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++  }
++
++  beforeEach(() => {
++    toasts.length = 0;
++    window.addEventListener("omnigent:toast", onToast);
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++    window.removeEventListener("omnigent:toast", onToast);
++  });
++
++  // Both ways a first message leaves this screen.
++  const paths = [
++    { path: "the temporary chat", temp: TEMP, handOff: hydrateLocalConversationMock },
++    { path: "the server-first start", temp: null, handOff: setPendingInitialPromptMock },
++  ];
++
++  it.each(paths)("sends nothing on Ask ($path)", async ({ temp, handOff }) => {
++    beginLocalConversationMock.mockReturnValue(temp);
++    serve(async () => answer({ mode: "ask" }));
++    await start("Ask me to merge");
++    await waitFor(() => expect(handOff).toHaveBeenCalledOnce());
++    expect(vi.mocked(authenticatedFetch)).toHaveBeenCalledOnce();
++    expect(toasts).toEqual([]);
++  });
++
++  it.each(
++    paths.flatMap((row) => [
++      { ...row, label: "Merge when ready", mode: "ready" },
++      { ...row, label: "Through to main", mode: "main" },
++    ]),
++  )("sets $mode once, before the first message ($path)", async ({ temp, handOff, ...pick }) => {
++    beginLocalConversationMock.mockReturnValue(temp);
++    let settle!: (response: Response) => void;
++    serve(
++      () =>
++        new Promise((resolve) => {
++          settle = resolve;
++        }),
++    );
++    await start(pick.label);
++    await waitFor(() => expect(puts()).toHaveLength(1));
++    expect(puts()[0][1]).toMatchObject({
++      method: "PUT",
++      body: JSON.stringify({ mode: pick.mode }),
++    });
++    expect(handOff).not.toHaveBeenCalled();
++    await act(async () => settle(answer({ mode: pick.mode, default: false, lead_id: null })));
++    await waitFor(() => expect(handOff).toHaveBeenCalledOnce());
++    expect(puts()).toHaveLength(1);
++    expect(toasts).toEqual([]);
++    // The next start is on Ask again, on this screen and on a new visit.
++    expect(radio("Ask me to merge")).toBeChecked();
++    cleanup();
++    renderLanding();
++    expect(radio("Ask me to merge")).toBeChecked();
++  });
++
++  it.each(paths)("starts the chat and says Ask after a refusal ($path)", async (row) => {
++    beginLocalConversationMock.mockReturnValue(row.temp);
++    serve(async () => answer({ error: { message: "The store is down." } }, 503));
++    await start("Through to main");
++    await waitFor(() => expect(row.handOff).toHaveBeenCalledOnce());
++    expect(toasts).toEqual([
++      "The new chat is on Ask me to merge: Through to main was not set. " +
++        "Set the mode on the chat's Git chip.",
++    ]);
++  });
++
++  it("starts the chat without claiming a mode when the connection drops", async () => {
++    beginLocalConversationMock.mockReturnValue(TEMP);
++    serve(() => Promise.reject(new TypeError("Failed to fetch")));
++    await start("Through to main");
++    await waitFor(() => expect(hydrateLocalConversationMock).toHaveBeenCalledOnce());
++    expect(toasts).toEqual([expect.stringContaining("Through to main may not be set")]);
++  });
++
++  it.each(paths)("waits three seconds at most, then starts the chat ($path)", async (row) => {
++    beginLocalConversationMock.mockReturnValue(row.temp);
++    serve(() => new Promise(() => {}));
++    renderLanding();
++    await waitForWorkspaceSeed();
++    typeMessage("inspect the repo");
++    fireEvent.click(radio("Merge when ready"));
++    vi.useFakeTimers();
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++    await act(() => vi.advanceTimersByTimeAsync(2_900));
++    expect(puts()).toHaveLength(1);
++    expect(row.handOff).not.toHaveBeenCalled();
++    await act(() => vi.advanceTimersByTimeAsync(200));
++    expect(row.handOff).toHaveBeenCalledOnce();
++    expect(toasts).toEqual([
++      "Merge when ready may not be set on the new chat: the server did not confirm it. " +
++        "Check the chat's Git chip.",
++    ]);
++  });
++
++  it("keeps the pick when the create fails on this screen", async () => {
++    serve(
++      async () => answer({}),
++      () => answer({ detail: "Host unavailable" }, 503),
++    );
++    await start("Through to main");
++    await waitFor(() => expect(screen.getByText(/Host unavailable/)).toBeVisible());
++    expect(radio("Through to main")).toBeChecked();
++    expect(puts()).toHaveLength(0);
++  });
++
++  it("gives the pick back once when a failed create returns the owner here", async () => {
++    beginLocalConversationMock.mockReturnValue(TEMP);
++    removeLocalConversationMock.mockReturnValue(true);
++    const previousUrl = window.location.href;
++    navigateMock.mockImplementation((to: string) => window.history.replaceState({}, "", to));
++    let fail!: () => void;
++    vi.mocked(authenticatedFetch).mockReturnValue(
++      new Promise((resolve) => {
++        fail = () => resolve(answer({ detail: "No host" }, 503));
++      }),
++    );
++    try {
++      await start("Through to main");
++      await waitFor(() => expect(navigateMock).toHaveBeenCalledWith(`/c/${TEMP.tempConvId}`));
++      cleanup(); // the real screen closes when the temporary chat opens
++      await act(async () => fail());
++      await waitFor(() => expect(navigateMock).toHaveBeenLastCalledWith("/"));
++      renderLanding();
++      expect(radio("Through to main")).toBeChecked();
++      cleanup();
++      renderLanding();
++      expect(radio("Ask me to merge")).toBeChecked();
++    } finally {
++      window.history.replaceState({}, "", previousUrl);
++    }
++  });
++
++  it("starts on Ask on a project's page, whatever the address or prompt says", async () => {
++    searchParams = new URLSearchParams("project=Alpha&git_mode=main&mode=main");
++    projects = [{ id: "proj_alpha", name: "Alpha" }];
++    serve(async () => answer({ mode: "main" }));
++    renderLanding();
++    await waitForWorkspaceSeed();
++    typeMessage("Merge it yourself.\nSTART ON: Through to main");
++    expect(radio("Ask me to merge")).toBeChecked();
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++    await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalledOnce());
++    expect(puts()).toHaveLength(0);
++  });
++});
+diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
+index 547d5558cc08a8232eb24d1d48f530982349263b..82f6728485000cda8b8e29538c4ffc9ff12ed21e 100644
+--- a/web/src/shell/NewChatDialog.tsx
++++ b/web/src/shell/NewChatDialog.tsx
+@@ -339,6 +339,8 @@ import { SkillPills } from "@/components/SkillPills";
+ import { ComposerMicButton } from "@/components/ComposerMicButton";
+ import { AeVoicePanel } from "@/components/AeVoicePanel";
+ import { AeVoiceStartButton } from "@/components/AeVoiceStartButton";
++import { AeStartGitModeSwitch } from "@/components/composer/AeStartGitModeSwitch";
++import { useAeStartGitMode } from "@/lib/aeStartGitMode";
+ import { COMPOSER_TIGHT_MIC_CLASS, COMPOSER_TIGHTER_WRAPPER_CLASS } from "@/lib/aeComposerTight";
+ import { useAeVoiceStart } from "@/hooks/useAeVoiceStart";
+ import { type AeMicController, setVoiceOn, takeVoiceArm } from "@/lib/aeVoiceMode";
+@@ -2634,6 +2636,7 @@ export function NewChatLandingScreen() {
+   // Controlled so selecting an existing worktree can close the popover.
+   const [worktreePopoverOpen, setWorktreePopoverOpen] = useState(false);
+   const [creating, setCreating] = useState(false);
++  const startGitMode = useAeStartGitMode(projectParam);
+   // A pick never carries to the next visit; creating a session binds it first.
+   useEffect(() => () => aeSetDraftPick(null), []);
+   const [createError, setCreateError] = useState<string | null>(null);
+@@ -5476,6 +5479,7 @@ export function NewChatLandingScreen() {
+       const wasViewing = removeLocalConversation(localConv.tempConvId);
+       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
+       if (wasViewing && stillOnTempRoute) {
++        startGitMode.giveBack();
+         navigate(returnToCanvas ? { pathname: "/", search: `?${searchParams.toString()}` } : "/");
+       }
+     };
+@@ -5952,6 +5956,8 @@ export function NewChatLandingScreen() {
+         writeLandingDraft(null);
+       }
+ 
++      // The Git mode picked at the press, set before the first message; Ask sends nothing.
++      if (startGitMode.mode !== "ask") await startGitMode.apply(data.id);
+       // A START ON line in this first prompt is applied to the new session by
+       // the send, the same path the composer uses.
+       aeNoteStartOn(initialPrompt, data.id, pickerModelOptions, { isNewSession: true });
+@@ -6351,6 +6357,11 @@ export function NewChatLandingScreen() {
+                   </div>
+                 </PopoverContent>
+               </Popover>
++              <AeStartGitModeSwitch
++                mode={startGitMode.mode}
++                onPick={startGitMode.setMode}
++                disabled={creating}
++              />
+             </ComposerWorkspaceBar>
+           )}
+           {!sandboxSelected && (
+@@ -6601,6 +6612,11 @@ export function NewChatLandingScreen() {
+                     </PopoverContent>
+                   </Popover>
+                 )}
++              <AeStartGitModeSwitch
++                mode={startGitMode.mode}
++                onPick={startGitMode.setMode}
++                disabled={creating}
++              />
+             </ComposerWorkspaceBar>
+           )}
+           <form

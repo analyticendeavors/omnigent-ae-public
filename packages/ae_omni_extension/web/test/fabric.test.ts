@@ -101,6 +101,7 @@ function gatedContext() {
   const context = {
     view: "fabric",
     server: { request },
+    navigation: {},
     theme: {
       getCurrent: vi.fn(async () => ({ theme: "light" })),
       subscribe: vi.fn(async () => ({ dispose: vi.fn() })),
@@ -555,6 +556,19 @@ describe("races and busy states (review fixes, 2026-10-16)", () => {
     // Visible again: the schedule is back.
     await vi.advanceTimersByTimeAsync(POLL_IDLE_MS + 1000);
     expect(fabricReads()).toBe(3);
+  });
+});
+
+describe("a link's ?open=", () => {
+  it("is listened for before the first answer, and opens the tab it names", async () => {
+    const { context } = stubContext({});
+    let send: (id: string) => void = () => undefined;
+    (context.navigation as { onOpen: unknown }).onOpen = (listener: typeof send) => (send = listener);
+    const started = activateFabric(context);
+    await vi.waitFor(() => expect(send.length).toBe(1));
+    await started;
+    send("social");
+    await vi.waitFor(() => expect(document.querySelector("#as-tab-social")?.getAttribute("aria-selected")).toBe("true"));
   });
 });
 

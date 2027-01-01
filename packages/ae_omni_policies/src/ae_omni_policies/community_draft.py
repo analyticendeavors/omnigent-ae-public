@@ -46,6 +46,7 @@ from ae_omni_policies import (
     github,
     labels,
     owner_confirm,
+    owner_only,
     relay,
 )
 from ae_omni_policies.question_shape import plain
@@ -189,7 +190,9 @@ def session_item(
     if parsed is None:
         raise DraftError(409, "This chat names no community issue or pull request.")
     repo, number = parsed
-    if not watched(repo, held, now):
+    # A hidden repo's issue is as unknown here; its listed pull requests stay.
+    hidden = owner_only.hidden(repo) and thread_of(held, repo, number) is None
+    if hidden or not watched(repo, held, now):
         raise DraftError(
             409,
             f"{repo} is not in the watched community list of the last good read. Open the "

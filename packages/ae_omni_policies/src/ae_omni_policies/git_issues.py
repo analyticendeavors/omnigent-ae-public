@@ -58,6 +58,7 @@ IGNORED_LABELS = frozenset({"automated", "automation"})
 ISSUES_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     issues(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage }
       nodes {
@@ -815,8 +816,9 @@ def scope_ids(overview: Mapping[str, Any]) -> list[dict[str, Any]]:
             and not facts.get("issues_error")
             and not facts.get("issues_truncated")
         )
+        ok = bool(ok) or bool(repo.get("archived"))
         out.append(
-            {"id": f"issues:repo:{repo['repo']}", "ok": bool(ok) or bool(repo.get("archived"))}
+            {"id": f"issues:repo:{repo['repo']}", "ok": ok and not facts.get("issues_hidden")}
         )
     return out
 

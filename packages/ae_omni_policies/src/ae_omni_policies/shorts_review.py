@@ -505,32 +505,37 @@ def view(stream: dict[str, Any]) -> dict[str, Any]:
 # ── the store ─────────────────────────────────────────────────────────────────────────────────
 
 
-def _file_path() -> Path | None:
-    raw = (os.environ.get(FILE_ENV) or "").strip()
+def env_path(env: str, name: str) -> Path | None:
+    """*env* when set (empty means none), else *name* under ``/data`` when that is mounted."""
+    raw = (os.environ.get(env) or "").strip()
     if raw:
         return Path(raw)
-    if FILE_ENV in os.environ:
+    if env in os.environ:
         return None
-    return DATA_DIR / DATA_FILE_NAME if DATA_DIR.is_dir() else None
+    return DATA_DIR / name if DATA_DIR.is_dir() else None
+
+
+def _file_path() -> Path | None:
+    return env_path(FILE_ENV, DATA_FILE_NAME)
 
 
 def media_root() -> Path | None:
-    raw = (os.environ.get(DIR_ENV) or "").strip()
-    if raw:
-        return Path(raw)
-    if DIR_ENV in os.environ:
-        return None
-    return DATA_DIR / DATA_DIR_NAME if DATA_DIR.is_dir() else None
+    return env_path(DIR_ENV, DATA_DIR_NAME)
 
 
 class ReviewStore:
     """The state in a JSON file (memory only without a path); every change under one lock."""
 
+    #: The object that holds the records, and the file's name in error messages (another store
+    #: subclasses this one and sets both).
+    KEY = "streams"
+    WHAT = "Shorts review"
+
     def __init__(self, path: Path | None = None, root: Path | None = None) -> None:
         self.lock = threading.RLock()
         self._path = path
         self._root = root
-        self._memory: dict[str, Any] = {"version": 1, "streams": {}}
+        self._memory: dict[str, Any] = {"version": 1, self.KEY: {}}
 
     def _load(self) -> dict[str, Any]:
         if self._path is None:
@@ -538,15 +543,15 @@ class ReviewStore:
         try:
             text = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return {"version": 1, "streams": {}}
+            return {"version": 1, self.KEY: {}}
         except OSError as exc:
             raise ShortsSaveError(f"could not read {self._path}: {exc}") from exc
         try:
             data = json.loads(text)
         except ValueError as exc:
             raise ShortsSaveError(f"{self._path} is not valid JSON; fix or remove it") from exc
-        if not isinstance(data, dict) or not isinstance(data.get("streams"), dict):
-            raise ShortsSaveError(f"{self._path} is not a Shorts review file; fix or remove it")
+        if not isinstance(data, dict) or not isinstance(data.get(self.KEY), dict):
+            raise ShortsSaveError(f"{self._path} is not a {self.WHAT} file; fix or remove it")
         return data
 
     def read(self) -> dict[str, Any]:
@@ -872,43 +877,21 @@ def put_media(body: MediaIn, now: datetime | None = None) -> dict[str, Any]:
             total += f.stat().st_size
         if total + len(chunk) > MAX_STREAM_MEDIA:
             raise ShortsError(400, "this stream's media is over its size limit")
-        part_file = folder / f".{stem}.{body.part}.part"
-        count_file = folder / f".{stem}.parts"
-        if body.part == 0 or not count_file.exists():
-            for old in folder.glob(f".{stem}.*"):
-                old.unlink(missing_ok=True)
-            count_file.write_text(str(body.parts), encoding="ascii")
-        elif count_file.read_text(encoding="ascii") != str(body.parts):
-            raise ShortsError(409, "the part count changed mid upload; start again at part 0")
-        part_file.write_bytes(chunk)
-        have = [folder / f".{stem}.{i}.part" for i in range(body.parts)]
-        if not all(p.exists() for p in have):
+        size = join_part(
+            folder,
+            stem,
+            body.part,
+            body.parts,
+            chunk,
+            final=st.media_path(body.video, body.cid, body.kind),
+            limit=limit,
+            sha256=body.sha256,
+            too_big=f"a {body.kind} is at most {limit // (1024 * 1024)} MB",
+            looks=lambda path: _looks_right(path, body.kind),
+            wrong=f"that file is not a {MEDIA_NAMES[body.kind]}",
+        )
+        if size is None:
             return {"ok": True, "complete": False}
-        final = st.media_path(body.video, body.cid, body.kind)
-        digest = hashlib.sha256()
-        size = 0
-        tmp = folder / f".{stem}.joined"
-        with tmp.open("wb") as out:
-            for p in have:
-                data = p.read_bytes()
-                size += len(data)
-                if size > limit:
-                    break
-                digest.update(data)
-                out.write(data)
-        for p in have:
-            p.unlink(missing_ok=True)
-        count_file.unlink(missing_ok=True)
-        if size > limit:
-            tmp.unlink(missing_ok=True)
-            raise ShortsError(400, f"a {body.kind} is at most {limit // (1024 * 1024)} MB")
-        if digest.hexdigest() != body.sha256:
-            tmp.unlink(missing_ok=True)
-            raise ShortsError(400, "the parts do not add up to the sha256 the packet names")
-        if not _looks_right(tmp, body.kind):
-            tmp.unlink(missing_ok=True)
-            raise ShortsError(400, f"that file is not a {MEDIA_NAMES[body.kind]}")
-        os.replace(tmp, final)
         stream["media"].setdefault(body.cid, {})[body.kind] = {
             "sha256": body.sha256,
             "size": size,
@@ -917,6 +900,68 @@ def put_media(body: MediaIn, now: datetime | None = None) -> dict[str, Any]:
         return {"ok": True, "complete": True}
 
     return st.mutate(change, now=now)
+
+
+def join_part(
+    folder: Path,
+    stem: str,
+    part: int,
+    parts: int,
+    chunk: bytes,
+    *,
+    final: Path,
+    limit: int,
+    sha256: str,
+    too_big: str,
+    looks: Callable[[Path], bool],
+    wrong: str,
+) -> int | None:
+    """Keep one part beside *final*; once all are there, check them and move the file in.
+
+    Returns the file's size when it landed and ``None`` while parts are missing. Part 0 starts the
+    file over.
+
+    :raises ShortsError: 409 for a part count that changed; 400 for a file over *limit*, with
+        another sha256 or refused by *looks*. Nothing of the refused file stays.
+    """
+    part_file = folder / f".{stem}.{part}.part"
+    count_file = folder / f".{stem}.parts"
+    if part == 0 or not count_file.exists():
+        for old in folder.glob(f".{stem}.*"):
+            old.unlink(missing_ok=True)
+        count_file.write_text(str(parts), encoding="ascii")
+    elif count_file.read_text(encoding="ascii") != str(parts):
+        raise ShortsError(409, "the part count changed mid upload; start again at part 0")
+    part_file.write_bytes(chunk)
+    have = [folder / f".{stem}.{i}.part" for i in range(parts)]
+    if not all(p.exists() for p in have):
+        return None
+    digest = hashlib.sha256()
+    size = 0
+    tmp = folder / f".{stem}.joined"
+    with tmp.open("wb") as out:
+        for p in have:
+            data = p.read_bytes()
+            size += len(data)
+            if size > limit:
+                break
+            digest.update(data)
+            out.write(data)
+    for p in have:
+        p.unlink(missing_ok=True)
+    count_file.unlink(missing_ok=True)
+    refused = None
+    if size > limit:
+        refused = too_big
+    elif digest.hexdigest() != sha256:
+        refused = "the parts do not add up to the sha256 the packet names"
+    elif not looks(tmp):
+        refused = wrong
+    if refused is not None:
+        tmp.unlink(missing_ok=True)
+        raise ShortsError(400, refused)
+    os.replace(tmp, final)
+    return size
 
 
 def _looks_right(path: Path, kind: str) -> bool:

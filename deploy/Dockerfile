@@ -31,8 +31,9 @@ LABEL org.opencontainers.image.source="${IMAGE_SOURCE}" \
       org.opencontainers.image.description="OmniGent with Analytic Endeavors' branch-discipline layer" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-COPY packages/ae_omni_policies /opt/ae/packages/ae_omni_policies
-COPY packages/ae_omni_extension /opt/ae/packages/ae_omni_extension
+# The whole folder, so an optional package (packages/ae_private, 2026-12-31) comes along when it
+# is there and nothing changes when it is not (.dockerignore keeps the access broker out).
+COPY packages /opt/ae/packages
 COPY config/server.yaml /opt/ae/config/server.yaml
 COPY config/server.env.example /opt/ae/config/server.env.example
 COPY agents /opt/ae/agents
@@ -41,7 +42,13 @@ COPY agents /opt/ae/agents
 # "Dictation"). 2026-11-09.
 # The self_check proves the Git mode guard runs on this image's FastAPI, which is newer than the
 # one the tests lock (on 2026-12-23 the guard was found not to run live while CI passed).
-RUN pip install --no-cache-dir /opt/ae/packages/ae_omni_policies /opt/ae/packages/ae_omni_extension \
+# With the optional package, its build of the extension bundle replaces the public one before the
+# install, and its self_check fails the image build unless all of it is wired.
+RUN if [ -d /opt/ae/packages/ae_private ]; then \
+      cp /opt/ae/packages/ae_private/dist/extension.js /opt/ae/packages/ae_private/dist/extension.css \
+         /opt/ae/packages/ae_omni_extension/src/ae_omni_extension/dist/; \
+    fi \
+ && pip install --no-cache-dir /opt/ae/packages/ae_omni_policies /opt/ae/packages/ae_omni_extension \
     "sherpa-onnx>=1.13,<2" "sherpa-onnx-core>=1.13,<2" "numpy>=1.24,<3" \
  && python -c "import ae_omni_policies, ae_omni_extension, ae_omni_policies.mcp" \
  && python -c "from ae_omni_policies.git_mode_guard import self_check; self_check()" \
@@ -49,7 +56,10 @@ RUN pip install --no-cache-dir /opt/ae/packages/ae_omni_policies /opt/ae/package
  && test -f /opt/ae/agents/shutdown/agent.yaml \
  && test -f /opt/ae/agents/community-drafter/agent.yaml -a -f /opt/ae/agents/issues-reviewer/agent.yaml \
  && test -f /app/entrypoint.py \
- && omni extensions doctor analyticendeavors.parking-lot
+ && omni extensions doctor analyticendeavors.parking-lot \
+ && if [ -d /opt/ae/packages/ae_private ]; then \
+      pip install --no-cache-dir /opt/ae/packages/ae_private && python -m ae_private.self_check; \
+    fi
 
 # Upstream's CMD runs /app/entrypoint.py, which ignores policy_modules and
 # debug_router_modules; the AE wrapper passes both from the same config file

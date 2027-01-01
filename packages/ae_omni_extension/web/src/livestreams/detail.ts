@@ -19,6 +19,7 @@ import {
   type Field,
   type FieldValue,
   fieldOf,
+  hasAired,
   type Host,
   hostValue,
   isOn,
@@ -56,6 +57,8 @@ export interface DetailState {
   /** The box with the text a failed copy left for the person to select (copyBox). */
   copyFallback: HTMLElement | null;
   mail: MailState;
+  /** What the page adds above the tasks (the Admin Center's YouTube details). */
+  above?: HTMLElement | null;
 }
 
 export const HOSTS: ReadonlyArray<{ id: Host; label: string }> = [
@@ -194,9 +197,6 @@ interface Line {
   group: Group;
   node: HTMLElement;
 }
-
-/** The stream's day has passed, so its wrap-up has started. */
-const hasAired = (slot: Slot): boolean => slot.days < 0;
 
 const noGuest = (slot: Slot): boolean => slot.state === "no_guest" || slot.state === "placeholder";
 
@@ -391,6 +391,7 @@ export function renderDetail(root: HTMLElement, state: DetailState, hooks: Detai
     ),
     el("h3", { class: "ls-det-title", id: headingId(slot.key), tabindex: "-1", title: full }, title),
     ...(facts ? [el("p", { class: "ls-det-facts", title: full }, facts)] : []),
+    state.above ?? "",
     el("div", { class: "ls-cols" }, tasks, detail ? renderMail(detail, state.mail, hooks) : mailWaiting(slot.key, !!state.readError)),
   );
   root.setAttribute("aria-busy", String(state.busy));

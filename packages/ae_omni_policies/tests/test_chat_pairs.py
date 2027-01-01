@@ -170,9 +170,9 @@ async def test_the_notes_of_a_pair_are_capped_in_both_directions(
     now = [1_000_000.0]
     real = chat_pairs.take
 
-    def spaced(state: Any, child_id: str, _now: float | None = None) -> str:
+    def spaced(state: Any, caller: str, target: str, latest: Any) -> str:
         now[0] += step
-        return real(state, child_id, now[0])
+        return real(state, caller, target, latest, now[0])
 
     monkeypatch.setattr(chat_pairs, "take", spaced)
     sides = (child, opener)
@@ -215,7 +215,7 @@ def test_a_write_the_disk_refused_counts_nothing_and_records_no_pair(
         raise OSError("disk full")
 
     monkeypatch.setattr(preset_runs.os, "replace", refuse)
-    assert chat_pairs.take(state, "c", now=2.0) == "unavailable"
+    assert chat_pairs.take(state, "c", "o", str, now=2.0) == "unavailable"
     assert chat_pairs.record(state, "c2", "o", now=3.0) is False
     data, _ = state.snapshot()
     assert set(data["pairs"]) == {"c"} and data["sent"] == {}

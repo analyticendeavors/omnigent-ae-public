@@ -897,7 +897,9 @@ def _timed(body: str) -> float:
     ],
 )
 def test_no_pattern_is_slow_on_hostile_text(body: str) -> None:
-    assert _timed(body) < 1.0
+    # A healthy scan takes 0.6 to 1 s on a slow machine. One that rereads the text takes about
+    # 20 s on the worst of these inputs, but not on every one.
+    assert _timed(body) < 4.0
 
 
 def test_text_past_githubs_own_limit_is_cut_before_any_scan() -> None:

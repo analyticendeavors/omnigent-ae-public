@@ -53,6 +53,41 @@ export function replaceIfChanged(parent: HTMLElement, children: Child[]): void {
   (target ?? parent).focus({ preventScroll: true });
 }
 
+/**
+ * Put *next* in *parent* around *kept.box*, which takes the place of *kept.slot* and is not moved when it stands as deep
+ * as before: a node that moves loses its cursor and an unfinished word. Where it has to move, it gets the focus back.
+ */
+export function replaceAround(parent: Element, next: Element[], kept: { box: HTMLElement; slot: HTMLElement } | null): void {
+  if (!kept) return parent.replaceChildren(...next);
+  const { box, slot } = kept;
+  const depth = (node: Element | null, top: (at: Element) => boolean): number => {
+    let n = 0;
+    for (; node && !top(node); node = node.parentElement) n++;
+    return node ? n : -1;
+  };
+  if (depth(box, (at) => at === parent) !== depth(slot, (at) => next.includes(at)) + 1) {
+    const active = document.activeElement;
+    slot.replaceWith(box);
+    parent.replaceChildren(...next);
+    if (active instanceof HTMLElement && box.contains(active)) active.focus({ preventScroll: true });
+    return;
+  }
+  let from = parent;
+  for (;;) {
+    const old = [...from.children].find((node) => node.contains(box))!;
+    const at = next.findIndex((node) => node.contains(slot));
+    for (const node of [...from.childNodes]) if (node !== old) node.remove();
+    old.before(...next.slice(0, at));
+    old.after(...next.slice(at + 1));
+    if (old === box) return;
+    const like = next[at]!;
+    for (const { name } of [...old.attributes]) if (!like.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of like.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+    from = old;
+    next = [...like.children];
+  }
+}
+
 export interface FocusMark {
   tag: string;
   label: string;

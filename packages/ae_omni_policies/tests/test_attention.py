@@ -20,6 +20,7 @@ from test_git_center import pr as gc_pr
 
 from ae_omni_policies import (
     admin_cards,
+    areas,
     attention,
     attention_dismissals,
     attention_log,
@@ -300,6 +301,19 @@ WORSE_CASES: list[tuple[str, dict[str, Any], dict[str, Any], bool]] = [
         True,
     ),
     ("shorts-review", {"tier": "review", "grows": []}, {"tier": "urgent", "grows": []}, True),
+    # Blog posts (2026-12-31): back when another post waits, not when one of two was answered.
+    (
+        "blog-post",
+        {"tier": "review", "grows": ["a", "b"]},
+        {"tier": "review", "grows": ["b"]},
+        False,
+    ),
+    (
+        "blog-post",
+        {"tier": "review", "grows": ["a"]},
+        {"tier": "review", "grows": ["a:a_1"]},
+        True,
+    ),
     # GitHub issues (2026-12-09): back when the tier rises or something new joins it.
     *(
         (kind, {"tier": "review", "grows": ["a"]}, {"tier": "urgent", "grows": ["a"]}, True)
@@ -341,6 +355,8 @@ def test_worse_per_kind(kind: str, was: dict[str, Any], now: dict[str, Any], bac
 
 def test_every_dismissible_kind_has_a_case_and_the_unreadable_ones_have_none() -> None:
     covered = {case[0] for case in WORSE_CASES}
+    # A plugged-in area's kinds have their cases in its own package.
+    covered |= {kind for area in areas.registered() for kind in area.kinds}
     assert covered == set(attention_dismissals.COMPARATORS)
     assert set(attention_dismissals.BACK_IF) == set(attention_dismissals.COMPARATORS)
     for kind in ("stale", "unread"):
@@ -643,7 +659,9 @@ async def test_an_admin_sees_git_and_box_a_member_sees_nothing(
     seen = (await client.get("/v1/ae/attention", headers=OWNER)).json()
     # Social is a private card: with no opt-in its source is not the viewer's to read.
     assert seen["sources"] == [
-        s for s in attention.SOURCES if s not in ("social", "streams", "studio", "shorts")
+        s
+        for s in attention.SOURCES
+        if s not in ("social", "streams", "studio", "shorts", "videos", *areas.ids())
     ]
     assert seen["can_chat"] is True
     assert "git:pr-failing:contoso/web#7" in ids(seen)
@@ -1638,6 +1656,7 @@ def test_the_line_table_matches_the_web_panels_groups() -> None:
     mine = {
         src: [{"key": k, "name": n, "kinds": list(kinds)} for k, (n, kinds) in lines.items()]
         for src, lines in attention.LINES.items()
+        if src not in areas.ids()
     }
     assert mine == spec
 
@@ -3531,7 +3550,9 @@ async def test_an_admin_reads_every_new_source_and_dismisses_with_free_text(
     seen = (await client.get("/v1/ae/attention", headers=OWNER)).json()
     assert {"cost:mvp", "secrets:POSTGRES_PASSWORD"} <= set(ids(seen))
     assert seen["sources"] == [
-        s for s in attention.SOURCES if s not in ("social", "streams", "studio", "shorts")
+        s
+        for s in attention.SOURCES
+        if s not in ("social", "streams", "studio", "shorts", "videos", *areas.ids())
     ]
     assert "state" not in seen["items"][0] and "facts" not in seen["items"][0]
     for item_id in ("cost:mvp", "secrets:POSTGRES_PASSWORD"):
@@ -6247,7 +6268,7 @@ def review_chat(monkeypatch: pytest.MonkeyPatch, reviewing: dict[str, Any]) -> d
             "replies_total": 0,
             "replies": [],
         }
-        return SimpleNamespace(answer=answer)
+        return SimpleNamespace(answer=answer, private=False)
 
     async def set_labels(session_id: str, updates: dict[str, str]) -> None:
         chat["labels"].append((session_id, updates))
@@ -6602,7 +6623,9 @@ async def test_overlapping_reads_never_pass_the_chats_cap(
         if not entered.is_set():
             entered.set()
             await release.wait()
-        return SimpleNamespace(answer={"title": "t", "body": "b" * 500, "replies": []})
+        return SimpleNamespace(
+            answer={"title": "t", "body": "b" * 500, "replies": []}, private=False
+        )
 
     monkeypatch.setattr(router_module.issue_reader, "read", slow_read)
 

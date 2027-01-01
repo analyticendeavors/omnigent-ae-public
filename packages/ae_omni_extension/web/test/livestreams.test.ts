@@ -719,10 +719,14 @@ describe("review round 1 (2026-12-11)", () => {
     expect(youtubeHref(`https://youtube.com/watch?v=${ID}&t=30&si=x`)).toBe(`https://www.youtube.com/watch?v=${ID}`);
     expect(youtubeHref(`https://youtu.be/${ID}?si=x`)).toBe(`https://www.youtube.com/watch?v=${ID}`);
     expect(youtubeHref(`https://www.youtube.com/live/${ID}?feature=share`)).toBe(`https://www.youtube.com/live/${ID}`);
+    expect(youtubeHref(`https://studio.youtube.com/video/${ID}/edit`)).toBe(`https://www.youtube.com/watch?v=${ID}`);
     for (const bad of [
       "https://www.youtube.com/watch?v=short",
       `https://www.youtube.com/embed/${ID}`,
-      `https://studio.youtube.com/video/${ID}/edit`,
+      `https://studio.youtube.com/video/${ID}`,
+      `https://studio.youtube.com/video/${ID.slice(0, 10)}./edit`,
+      `https://studio.youtube.com/video/${ID}/edit/x`,
+      `http://studio.youtube.com/video/${ID}/edit`,
       `https://m.youtube.com/watch?v=${ID}`,
       `http://www.youtube.com/watch?v=${ID}`,
       `https://www.youtube.com/watch?v=${ID.slice(0, 10)}.`,

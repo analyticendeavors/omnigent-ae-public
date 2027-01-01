@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:37:30 -0800
+Subject: [PATCH] [ae-patch] Keep a check-in with the chat that owns it
+
+A hand-written prompt on a check-in row dropped the hand-off line, so each
+fire opened a new session. Edits through the API now keep the owner, a
+check-in row with no owner opens nothing, and a gone owner gets one new
+session before the row is paused.
+---
+ omnigent/server/routes/scheduled_tasks.py     |  13 +-
+ omnigent/server/scheduled/checkin_relay.py    | 137 +++++++++++++++---
+ omnigent/server/scheduled/fire.py             |   2 +
+ .../test_scheduled_tasks_routes.py            |  31 ++++
+ tests/server/scheduled/test_checkin_relay.py  | 101 +++++++++++--
+ 5 files changed, 250 insertions(+), 34 deletions(-)
+
+diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
+index 04809d90a7e33aaa471410ab768e371032a70341..6cc5f3ee0d5a5e5598b51696ae614fcd25d7c79b 100644
+--- a/omnigent/server/routes/scheduled_tasks.py
++++ b/omnigent/server/routes/scheduled_tasks.py
+@@ -29,7 +29,6 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+ from omnigent.server.bundles import agent_for_user
+ from omnigent.server.routes._auth_helpers import require_user
+ from omnigent.server.routes._host_launch import resolve_host_owner
+-from omnigent.server.routes.scheduled_task_names import refuse_duplicate_name
+ from omnigent.server.routes._session_create_validation import (
+     validate_existing_host_workspace,
+     validate_permission_mode_agent_support,
+@@ -37,7 +36,9 @@ from omnigent.server.routes._session_create_validation import (
+     validate_session_model_metadata,
+     validate_session_permission_mode,
+ )
++from omnigent.server.routes.scheduled_task_names import refuse_duplicate_name
+ from omnigent.server.scheduled import retention, task_account, task_project
++from omnigent.server.scheduled.checkin_relay import owned_prompt
+ from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
+ from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
+ from omnigent.stores import AgentStore, ConversationStore, PermissionStore
+@@ -414,6 +415,7 @@ def create_scheduled_tasks_router(
+         owner = _owner(request)
+         _validate_rrule_or_400(body.rrule)
+         _validate_timezone_or_400(body.timezone)
++        prompt = owned_prompt(body.name, body.prompt)
+         permission_mode = validate_session_permission_mode(body.permission_mode)
+         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
+             request,
+@@ -445,7 +447,7 @@ def create_scheduled_tasks_router(
+             task = store.create(
+                 scheduled_task_id=uuid.uuid4().hex,
+                 name=body.name,
+-                prompt=body.prompt,
++                prompt=prompt,
+                 rrule=body.rrule,
+                 user_id=owner_id,
+                 agent_id=bound.id,
+@@ -638,6 +640,13 @@ def create_scheduled_tasks_router(
+         fields = body.model_dump(exclude_unset=True)
+         if body.name is not None and body.name.strip() != existing.name.strip():
+             refuse_duplicate_name(body.name, _owned_tasks(owner_id), exclude_id=existing.id)
++        if body.name is not None or body.prompt is not None:
++            fields["prompt"] = owned_prompt(
++                existing.name if body.name is None else body.name,
++                existing.prompt if body.prompt is None else body.prompt,
++                old_name=existing.name,
++                old_prompt=existing.prompt,
++            )
+         keep_runs_set = "keep_runs" in fields
+         keep_runs = fields.pop("keep_runs", None)
+         project_set = "project_id" in fields
+diff --git a/omnigent/server/scheduled/checkin_relay.py b/omnigent/server/scheduled/checkin_relay.py
+index 127c17505e57919dc19bc2a6497dc539527312c7..e1de9f6a3f93f7d7d1f6617726230695b6ef6478 100644
+--- a/omnigent/server/scheduled/checkin_relay.py
++++ b/omnigent/server/scheduled/checkin_relay.py
+@@ -3,10 +3,13 @@
+ The check-in prompt (written by the ``schedule_checkin`` tool) tells a fresh
+ session to relay one message to an orchestrator session. When that prompt names
+ a live session (or the lead that took it over), the fire posts the message itself, as the
+-owner's next user turn, and creates no session. A row that names a gone session, or none,
+-is paused; a failed post is retried at the next fire. Only a prompt that is not a check-in
+-runs the ordinary fresh-session fire. Before posting, the AE wake gate may answer that nothing
+-changed; the fire then ends as handled with no post.
++owner's next user turn, and creates no session. When the named session is gone (deleted or
++archived with no live hand-off), the row is paused and that one fire runs in a new session.
++A check-in that names no session is paused and opens nothing; a failed post is retried at
++the next fire. Only a task that is not a check-in (by name and by prompt) runs the ordinary
++fresh-session fire. Edits through the API keep a check-in row's owner (:func:`owned_prompt`),
++so a hand-written prompt cannot turn it into an ordinary task. Before posting, the AE wake
++gate may answer that nothing changed; the fire then ends as handled with no post.
+ """
+ 
+ from __future__ import annotations
+@@ -21,6 +24,7 @@ from typing import Any
+ import httpx
+ 
+ from omnigent.entities import ScheduledTask
++from omnigent.errors import ErrorCode, OmnigentError
+ 
+ _logger = logging.getLogger(__name__)
+ 
+@@ -44,13 +48,95 @@ PostSessionMessage = Callable[[str | None, str, str], Awaitable[None]]
+ 
+ def parse_checkin(prompt: str) -> tuple[str, str] | None:
+     """The target session id and the message to post, or None for any other prompt."""
++    owned = _owner_and_note(prompt)
++    if owned is None:
++        return None
++    session_id, note = owned
++    return session_id, f"{CHECKIN_TEXT} Focus: {note}" if note else CHECKIN_TEXT
++
++
++def _owner_and_note(prompt: str) -> tuple[str, str | None] | None:
++    """The session a managed check-in prompt names and its Focus note, or None."""
+     match = _PROMPT.match(prompt)
+     if match is None or prompt.count(_CLAUSE_MARK) != 1:
+         return None
+-    text = CHECKIN_TEXT
+-    if match["note"]:
+-        text = f"{text} Focus: {match['note']}"
+-    return match["session_id"], text
++    return match["session_id"], match["note"]
++
++
++# The row name ``schedule_checkin`` writes: the bare prefix, or ``prefix: chat title``.
++_CHECKIN_NAME = "AE orchestrator check-in"
++# What a hand-written prompt may open with, copied from the managed prompt or the posted text.
++_OPENINGS = re.compile(
++    r"^(?:\s*(?:Scheduled orchestrator check-in\.|" + re.escape(CHECKIN_TEXT) + r"|Focus:))+"
++)
++_NOTE_REFUSED = ("session_id", "hand it to")
++
++
++def is_checkin_name(name: str) -> bool:
++    """Whether *name* is a check-in row's name."""
++    return name == _CHECKIN_NAME or name.startswith(f"{_CHECKIN_NAME}: ")
++
++
++def managed_prompt(session_id: str, note: str | None) -> str:
++    """The managed check-in prompt, the same words as ``ae_omni_policies`` writes."""
++    note = " ".join((note or "").split())
++    focus = f" Focus: {note}" if note else ""
++    return (
++        f"Scheduled orchestrator check-in.{focus} {_CLAUSE_MARK} the person talks to: call "
++        f'post_message once with session_id {session_id} and the text "{CHECKIN_TEXT}" '
++        "Then stop. Only if that call fails, run the check-in yourself as your instructions "
++        "describe."
++    )
++
++
++def owned_prompt(
++    name: str, prompt: str, *, old_name: str | None = None, old_prompt: str | None = None
++) -> str:
++    """The prompt to store for a task being created or edited.
++
++    A task that is not a check-in keeps *prompt* as given. A check-in keeps its owner: a
++    prompt without the hand-off clause becomes the Focus note of the managed prompt for the
++    session the row already names.
++
++    :param old_name: The stored name, or None when the task is being created.
++    :param old_prompt: The stored prompt, or None when the task is being created.
++    :raises OmnigentError: ``invalid_input`` when no owner is known, or the text imitates
++        the hand-off clause.
++    """
++    if not is_checkin_name(name.strip()):
++        return prompt
++    was_checkin = old_name is not None and is_checkin_name(old_name.strip())
++    if was_checkin and prompt == old_prompt:
++        return prompt  # a pause or rename of a row stored before this rule stays possible
++    owned = _owner_and_note(prompt)
++    if owned is not None:
++        return managed_prompt(*owned)
++    held = _owner_and_note(old_prompt) if old_prompt is not None else None
++    if held is None:
++        raise OmnigentError(
++            "This check-in names no chat to return to. Set it with the schedule_checkin tool "
++            "from the chat that owns it, or give the task another name.",
++            code=ErrorCode.INVALID_INPUT,
++        )
++    note = _OPENINGS.sub("", prompt)
++    if any(word in note.lower() for word in _NOTE_REFUSED):
++        raise OmnigentError(
++            "A check-in's text may not contain 'session_id' or 'Hand it to': the server adds "
++            "that line itself. Give only the focus note, or use the schedule_checkin tool.",
++            code=ErrorCode.INVALID_INPUT,
++        )
++    return managed_prompt(held[0], note)
++
++
++def _orphan_prompt(session_id: str, note: str | None) -> str:
++    """What the one new session is told when the owning session is gone."""
++    focus = f" Focus: {note}" if note else ""
++    return (
++        f"Scheduled orchestrator check-in.{focus} The chat that owned this check-in (session "
++        f"{session_id}) is deleted or archived, so it runs here this once and the schedule is "
++        "now paused. Do not post to that chat. Run the check-in yourself as your instructions "
++        "describe."
++    )
+ 
+ 
+ def build_session_poster(app: Any, auth_provider: Any | None) -> PostSessionMessage:
+@@ -114,6 +200,8 @@ class RelayResult:
+ 
+     kind: str
+     detail: str | None = None
++    # For ``fresh``: the prompt the new session gets instead of the row's own.
++    prompt: str | None = None
+ 
+ 
+ POSTED = RelayResult("posted")
+@@ -145,29 +233,31 @@ async def _live_target(deps: Any, session_id: str) -> tuple[str, Any | None]:
+     return current, None
+ 
+ 
+-async def _pause(deps: Any, task: ScheduledTask) -> None:
+-    """Pause the row; a store failure is logged and the fire still ends as a skip."""
++async def _pause(deps: Any, task: ScheduledTask) -> bool:
++    """Pause the row; False when the store failed, which is logged."""
+     try:
+         await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
+     except Exception:  # noqa: BLE001 - the skip is recorded either way; the next fire retries
+         _logger.warning("check-in %s: could not pause the row", task.id, exc_info=True)
++        return False
++    return True
+ 
+ 
+ async def relay_checkin(deps: Any, task: ScheduledTask) -> RelayResult:
+-    """Post the check-in into its named session; never start a fresh session for it.
++    """Post the check-in into its named session.
+ 
+-    :returns: ``posted`` when the message was accepted. ``skip`` when the row names a session
+-        that is missing or archived with no live hand-off (the row is paused), when it is a
+-        check-in that names no session (an older row; paused), or when the post failed (the
+-        next fire retries). ``fresh`` for any prompt that is not a check-in, or when no poster
+-        is wired.
++    :returns: ``posted`` when the message was accepted. ``fresh`` with a replacement prompt
++        when the named session is missing or archived with no live hand-off (the row is
++        paused first, so this happens once). ``skip`` when the check-in names no session
++        (the row is paused) or when the post failed (the next fire retries). ``fresh`` for a
++        task that is not a check-in, or when no poster is wired.
+     """
+     poster: PostSessionMessage | None = getattr(deps, "post_session_message", None)
+     if poster is None:
+         return FRESH
+     parsed = parse_checkin(task.prompt)
+     if parsed is None:
+-        if _CHECKIN_SHAPED.match(task.prompt):
++        if _CHECKIN_SHAPED.match(task.prompt) or is_checkin_name(task.name.strip()):
+             await _pause(deps, task)
+             if task.prompt.count(_CLAUSE_MARK) > 1:
+                 _logger.warning(
+@@ -182,11 +272,18 @@ async def relay_checkin(deps: Any, task: ScheduledTask) -> RelayResult:
+     try:
+         target, conv = await _live_target(deps, session_id)
+         if conv is None:
+-            await _pause(deps, task)
++            if not await _pause(deps, task):
++                # An unpaused row would open a new session at every fire.
++                return _skip(f"session {target} is missing or archived; row not paused")
+             _logger.info(
+-                "check-in %s: session %s is missing or archived; row paused", task.id, target
++                "check-in %s: session %s is missing or archived; row paused, running in a new "
++                "session",
++                task.id,
++                target,
+             )
+-            return _skip(f"session {target} is missing or archived; row paused")
++            owned = _owner_and_note(task.prompt)
++            note = owned[1] if owned else None
++            return RelayResult("fresh", prompt=_orphan_prompt(target, note))
+         gate = getattr(poster, "wake", None)
+         if gate is not None and not await gate(task.user_id, target):
+             return POSTED  # nothing changed: no post and no model turn; the fire is handled
+diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
+index 0fc2eb8223d346a0ceeba927a920b59c33428bbf..8455ba684949fa89f57ee46d7375913d37d39ab5 100644
+--- a/omnigent/server/scheduled/fire.py
++++ b/omnigent/server/scheduled/fire.py
+@@ -408,6 +408,8 @@ async def _run_fire_for_task(
+                 error_code="checkin_skipped",
+             )
+             return
++        if relayed.prompt is not None:
++            task = replace(task, prompt=relayed.prompt)
+         managed = task.execution_target == "managed_sandbox"
+         if not managed and task.execution_target != "connected_host":
+             _logger.info(
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index 74fecfa9171eba8c2b7c3d2ecad6b08a1bced36d..8ab390d0116f3a5069a2bb6dbcf3e1f385e9ae12 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -21,6 +21,7 @@ from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.server.app import create_app
+ from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
++from omnigent.server.scheduled.checkin_relay import managed_prompt
+ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+ from omnigent.stores.artifact_store.local import LocalArtifactStore
+ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+@@ -2099,3 +2100,33 @@ async def test_an_existing_duplicate_can_change_other_fields(
+             f"/v1/scheduled-tasks/{dup.id}", json=body, headers=_headers()
+         )
+         assert resp.status_code == 200, resp.text
++
++
++async def test_check_in_prompt_edits_keep_the_owning_chat(
++    auth_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    """An edit through the API cannot drop the chat a check-in returns to."""
++    _make_user(db_uri)
++    name = "AE orchestrator check-in: Build"
++    refused = await auth_client.post(
++        "/v1/scheduled-tasks",
++        json=_create_body(name=name, prompt="Check the build."),
++        headers=_headers(),
++    )
++    assert refused.status_code == 400, refused.text
++    assert "schedule_checkin" in refused.text
++
++    created = await auth_client.post(
++        "/v1/scheduled-tasks",
++        json=_create_body(name=name, prompt=managed_prompt("abc123", None)),
++        headers=_headers(),
++    )
++    assert created.status_code == 200, created.text
++    url = f"/v1/scheduled-tasks/{created.json()['id']}"
++
++    patched = await auth_client.patch(url, json={"prompt": "Check the build."}, headers=_headers())
++    assert patched.status_code == 200, patched.text
++    assert patched.json()["prompt"] == managed_prompt("abc123", "Check the build.")
++
++    paused = await auth_client.patch(url, json={"state": "paused"}, headers=_headers())
++    assert paused.json()["prompt"] == managed_prompt("abc123", "Check the build.")
+diff --git a/tests/server/scheduled/test_checkin_relay.py b/tests/server/scheduled/test_checkin_relay.py
+index afa89dfd661d75da1587adeb91627f8802723224..fcc14e2b4f2bf4a5636d87fb1d324d15c30b33b8 100644
+--- a/tests/server/scheduled/test_checkin_relay.py
++++ b/tests/server/scheduled/test_checkin_relay.py
+@@ -7,9 +7,12 @@ from typing import Any
+ import pytest
+ from fastapi import FastAPI, Request
+ 
++from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.server.scheduled.checkin_relay import (
+     CHECKIN_TEXT,
+     build_session_poster,
++    managed_prompt,
++    owned_prompt,
+     parse_checkin,
+ )
+ from omnigent.server.scheduled.fire import build_on_fire
+@@ -65,7 +68,7 @@ async def _fire(
+     launched: list[Any] = []
+ 
+     async def _launch(c: Any, t: Any) -> None:
+-        launched.append(c)
++        launched.append(t.prompt)
+ 
+     deps = _deps(store, conversation_store=convs)
+     deps.post_session_message = _poster(posts, fail)
+@@ -100,13 +103,14 @@ async def test_focus_note_rides_in_the_posted_text() -> None:
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("conv", [None, _ArchivedConv(SESSION, "ag_1")])
+-async def test_missing_or_archived_session_pauses_the_row_and_starts_nothing(conv: Any) -> None:
++async def test_a_gone_owner_gets_one_new_session_and_a_paused_row(conv: Any) -> None:
+     posts: list[Any] = []
+-    store, convs, launched = await _fire(PLAIN, conv, posts)
+-    assert posts == [] and convs.created == [] and launched == []
++    store, convs, launched = await _fire(FOCUS, conv, posts)
++    assert posts == [] and len(convs.created) == 1
+     assert _paused(store)
+-    assert [r["status"] for r in store.runs] == ["skipped"]
+-    assert store.runs[0]["error_code"] == "checkin_skipped"
++    assert "is deleted or archived" in launched[0] and SESSION in launched[0]
++    assert "Focus: PASS 2026 deck redesign" in launched[0]
++    assert "post_message" not in launched[0]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -169,19 +173,21 @@ async def test_archived_lead_with_a_handoff_posts_to_the_new_lead() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_handoff_to_a_gone_lead_pauses_the_row() -> None:
++async def test_handoff_to_a_gone_lead_runs_once_in_a_new_session() -> None:
+     old = _ArchivedConv(SESSION, "ag_1", labels={"ae.handoff_to": "gone"})
+     store = FakeScheduledTaskStore(rows={"task_1": _task(prompt=PLAIN, user_id="owner")})
+     posts: list[Any] = []
+     deps = _deps(store, conversation_store=_Chain({SESSION: old}))
+     deps.post_session_message = _poster(posts)
++    launched: list[str] = []
+ 
+     async def _launch(c: Any, t: Any) -> None:
+-        raise AssertionError("no fresh session")
++        launched.append(t.prompt)
+ 
+     await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+     await _drain()
+     assert posts == [] and _paused(store)
++    assert len(launched) == 1 and "session gone" in launched[0]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -243,15 +249,22 @@ async def test_a_failing_pause_is_logged_and_the_fire_still_ends_as_a_skip() ->
+     posts: list[Any] = []
+     store = FakeScheduledTaskStore(rows={"task_1": _task(prompt=PLAIN, user_id="owner")})
+ 
+-    def broken(*_a: Any, **_k: Any) -> None:
+-        raise RuntimeError("db down")
++    update = store.update
++
++    def broken(*args: Any, **fields: Any) -> Any:
++        if "state" in fields:
++            raise RuntimeError("db down")
++        return update(*args, **fields)
+ 
+-    deps = _deps(store, conversation_store=_Conversations(None))
++    convs = _Conversations(None)
++    deps = _deps(store, conversation_store=convs)
+     deps.post_session_message = _poster(posts)
+     store.update = broken  # type: ignore[method-assign]
+     await build_on_fire(deps, launch_dispatch=None)(0, "task_1")  # type: ignore[arg-type]
+     await _drain()
+-    assert posts == []
++    # No new session either: an unpaused row would open one at every fire.
++    assert posts == [] and convs.created == []
++    assert [r["status"] for r in store.runs] == ["skipped"]
+ 
+ 
+ def _gated(posts: list[Any], answer: Any) -> Any:
+@@ -321,3 +334,67 @@ async def test_poster_wake_fails_open_and_reads_only_a_clean_false() -> None:
+         assert await poster.wake("owner", SESSION) is expected
+     # A route that is not there (404) posts too.
+     assert await build_session_poster(FastAPI(), None).wake("owner", SESSION) is True
++
++
++# What a chat wrote over its own row on 2026-12-31: the posted text, with no hand-off clause.
++HAND_WRITTEN = f"{CHECKIN_TEXT} Focus: Reports tab. Check the deploy."
++ROW = "AE orchestrator check-in: Reports"
++
++
++@pytest.mark.asyncio
++async def test_a_check_in_row_with_a_hand_written_prompt_opens_no_session() -> None:
++    store = FakeScheduledTaskStore(
++        rows={"task_1": _task(name=ROW, prompt=HAND_WRITTEN, user_id="owner")}
++    )
++    convs = _Conversations(_FakeConversation(SESSION, "ag_1"))
++    deps = _deps(store, conversation_store=convs)
++    deps.post_session_message = _poster([])
++    await build_on_fire(deps, launch_dispatch=None)(0, "task_1")  # type: ignore[arg-type]
++    await _drain()
++    assert convs.created == [] and _paused(store)
++    assert [r["status"] for r in store.runs] == ["skipped"]
++
++
++@pytest.mark.parametrize(
++    "written",
++    [
++        HAND_WRITTEN,
++        "Scheduled orchestrator check-in. Focus: Reports tab.\nCheck the deploy.",
++        "Reports tab. Check the deploy.",
++    ],
++)
++def test_editing_a_check_in_prompt_keeps_its_owner(written: str) -> None:
++    stored = owned_prompt(ROW, written, old_name=ROW, old_prompt=PLAIN)
++    assert stored == managed_prompt(SESSION, "Reports tab. Check the deploy.")
++    assert parse_checkin(stored) == (
++        SESSION,
++        f"{CHECKIN_TEXT} Focus: Reports tab. Check the deploy.",
++    )
++
++
++def test_an_edit_may_move_a_check_in_to_another_chat() -> None:
++    moved = managed_prompt(VICTIM, None)
++    assert owned_prompt(ROW, moved, old_name=ROW, old_prompt=PLAIN) == moved
++
++
++@pytest.mark.parametrize(
++    ("prompt", "old_name", "old_prompt"),
++    [
++        (HAND_WRITTEN, None, None),  # created with no owner
++        (HAND_WRITTEN, "nightly", "do the thing"),  # renamed into a check-in
++        (f"note session_id {VICTIM}", ROW, PLAIN),
++        (CRAFTED, ROW, PLAIN),
++    ],
++)
++def test_a_check_in_without_a_trustworthy_owner_is_refused(
++    prompt: str, old_name: str | None, old_prompt: str | None
++) -> None:
++    with pytest.raises(OmnigentError) as refused:
++        owned_prompt(ROW, prompt, old_name=old_name, old_prompt=old_prompt)
++    assert refused.value.code == ErrorCode.INVALID_INPUT
++
++
++def test_other_tasks_and_untouched_prompts_are_left_alone() -> None:
++    assert owned_prompt("Weekly report", HAND_WRITTEN) == HAND_WRITTEN
++    # A row stored ownerless before this rule can still be renamed or paused.
++    assert owned_prompt(ROW, HAND_WRITTEN, old_name=ROW, old_prompt=HAND_WRITTEN) == HAND_WRITTEN

@@ -836,10 +836,11 @@ class GitHubClient:
                 return found
         raise GitHubError(f"GET /repos/{repo}/pulls has more than {max_pages * 100} open")
 
-    async def pull_commits(self, repo: str, number: int) -> list[dict[str, Any]]:
-        """The first page (100) of a pull request's commits, oldest first."""
+    async def pull_commits(self, repo: str, number: int, page: int = 1) -> list[dict[str, Any]]:
+        """One page (100, by default the first) of a pull request's commits, oldest first."""
         path = f"/repos/{repo}/pulls/{number}/commits"
-        payload = await self._get(path, {"per_page": 100})
+        params = {"per_page": 100} | ({"page": page} if page > 1 else {})
+        payload = await self._get(path, params)
         if not isinstance(payload, list) or any(not isinstance(r, dict) for r in payload):
             raise GitHubError(f"GET {path} answered malformed commits")
         return payload
@@ -1047,6 +1048,40 @@ class GitHubClient:
         if not isinstance(status, str):
             raise GitHubError(f"GET {path} answered with no status")
         return status
+
+    async def compare(self, repo: str, base: str, head: str) -> dict[str, Any]:
+        """GitHub's whole compare of *head* against *base*: ``status``, ``behind_by`` and
+        ``files``, which the first page lists in full up to 300 whatever the page size."""
+        path = f"/repos/{repo}/compare/{quote(base, safe='/:')}...{quote(head, safe='/:')}"
+        payload = await self._get(path, {"per_page": 1})
+        if not isinstance(payload, dict):
+            raise GitHubError(f"GET {path} answered no comparison")
+        return payload
+
+    async def protected_branches(self, repo: str) -> list[str]:
+        """The names of *repo*'s protected branches (the first 100)."""
+        path = f"/repos/{repo}/branches"
+        payload = await self._get(path, {"protected": "true", "per_page": 100})
+        names = [r.get("name") if isinstance(r, dict) else None for r in payload or []]
+        if not isinstance(payload, list) or not all(isinstance(n, str) and n for n in names):
+            raise GitHubError(f"GET {path} answered malformed branches")
+        return [name for name in names if name]
+
+    async def commits_outside(
+        self, repo: str, base: str, head: str
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """How many commits *head* has that *base* lacks, and the first page (100) of them."""
+        path = f"/repos/{repo}/compare/{quote(base, safe='/:')}...{quote(head, safe='/:')}"
+        payload = await self._get(path, {"per_page": 100})
+        found = payload if isinstance(payload, dict) else {}
+        total, rows = found.get("total_commits"), found.get("commits")
+        if (
+            not isinstance(total, int)
+            or not isinstance(rows, list)
+            or any(not isinstance(row, dict) for row in rows)
+        ):
+            raise GitHubError(f"GET {path} answered malformed commits")
+        return total, rows
 
     async def branch_exists(self, repo: str, branch: str) -> bool:
         """Whether *branch* exists in *repo* (``GET /repos/{repo}/branches/{branch}``). A 404

@@ -63,7 +63,7 @@ async def test_a_stale_value_returns_at_once_and_one_refresh_replaces_it() -> No
     # Three readers while the refresh is held open: all get the old value now,
     # and they share one load.
     answers = [await cache.get("k", source) for _ in range(3)]
-    assert time.monotonic() - started < 0.5
+    assert time.monotonic() - started < 5  # a reader that waited would wait for good
     assert answers == ["v1", "v1", "v1"]
     await settle()
     assert source.calls == 2

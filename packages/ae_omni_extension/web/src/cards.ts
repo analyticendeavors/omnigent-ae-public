@@ -195,6 +195,29 @@ function toggleOf(section: string): HTMLElement | null {
 }
 
 /**
+ * Call before a redraw takes the open menu, and what it returns once the new one is open and focused: a capped menu
+ * goes back to where it was scrolled, and moves on to the focused control only if that showed before the redraw.
+ */
+function holdScroll(open: OpenMenu | null): (trigger: HTMLElement) => void {
+  const menu = open?.trigger.parentElement?.querySelector<HTMLElement>(".menu");
+  const top = menu?.scrollTop ?? 0;
+  const active = document.activeElement;
+  let showed = false;
+  if (menu && active instanceof HTMLElement && menu.contains(active)) {
+    const view = menu.getBoundingClientRect();
+    const box = active.getBoundingClientRect();
+    showed = box.top >= view.top && box.bottom <= view.bottom;
+  }
+  return (trigger) => {
+    const next = trigger.parentElement?.querySelector<HTMLElement>(".menu");
+    if (!next?.style.maxHeight) return;
+    next.scrollTop = top;
+    const now = document.activeElement;
+    if (showed && now instanceof HTMLElement && next.contains(now)) reveal(now);
+  };
+}
+
+/**
  * Call before the page redraws and call what it returns once the redraw is
  * done (main.ts render; 2026-10-14, review of the second pass). An open menu
  * reopens on its row's new button; the focus goes back to the same item
@@ -211,6 +234,7 @@ export function holdMenus(): () => void {
   const row = wrap?.closest<HTMLElement>("article.card") ?? null;
   const where = whereOf(row);
   const after = row && where ? rowsAfter(row) : [];
+  const scroll = holdScroll(open);
   return () => {
     if (open && current === open && !open.trigger.isConnected) {
       current = null;
@@ -219,6 +243,7 @@ export function holdMenus(): () => void {
       const inside = wrap === open.trigger.parentElement && open.focused !== null;
       if (reopen) {
         reopen(inside ? open.focused : null);
+        scroll(trigger as HTMLElement);
         if (inside) return;
       }
     }
@@ -244,7 +269,8 @@ export function holdMenus(): () => void {
 
 /** True from a press inside a menu (or on its button) until its click has run. */
 let pressing = false;
-let afterPress: (() => void) | null = null;
+/** The redraws held for after the press, one for each place that draws menus. */
+const afterPress = new Map<string, () => void>();
 let pressTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** A touch screen can send the click well after pointerup; a press dragged off sends none, so stop waiting here. */
@@ -262,9 +288,9 @@ function stopWatching(): void {
 export function endPress(redraw = true): void {
   stopWatching();
   pressing = false;
-  const run = afterPress;
-  afterPress = null;
-  if (redraw) run?.();
+  const held = [...afterPress.values()];
+  afterPress.clear();
+  if (redraw) for (const run of held) run();
 }
 
 function endPressAfter(ms: number): void {
@@ -290,7 +316,7 @@ function blurred(): void {
 function trackPress(event: Event): void {
   // Only the primary button clicks: the others can open a context menu, which eats the pointerup.
   if ((event as PointerEvent).button > 0) return;
-  if (!(event.target instanceof Element) || !event.target.closest(".menu-wrap")) return;
+  if (!(event.target instanceof Element) || !event.target.closest(".menu-wrap, [data-hold-press]")) return;
   stopWatching();
   pressing = true;
   document.addEventListener("pointerup", released, true);
@@ -298,9 +324,22 @@ function trackPress(event: Event): void {
   window.addEventListener("blur", blurred);
 }
 
+function listenForPresses(): void {
+  if (pressListening) return;
+  document.addEventListener("pointerdown", trackPress, true);
+  pressListening = true;
+}
+
+/** A press on *node* holds the redraws as a press in a menu does. */
+export function holdPress<T extends HTMLElement>(node: T): T {
+  node.dataset.holdPress = "";
+  listenForPresses();
+  return node;
+}
+
 /** While a menu is pressed, keep *redraw* for after the click (rebuilding the pressed node loses it). */
-export function deferForMenuPress(redraw: () => void): boolean {
-  if (pressing) afterPress = redraw;
+export function deferForMenuPress(redraw: () => void, place = ""): boolean {
+  if (pressing) afterPress.set(place, redraw);
   return pressing;
 }
 
@@ -320,6 +359,7 @@ export function holdRowMenu(): () => void {
   const nameOf = (node: Element) => node.getAttribute("aria-label") ?? node.textContent;
   const active = document.hasFocus() ? document.activeElement : null;
   const had = active && open.trigger.parentElement?.contains(active) ? nameOf(active) : null;
+  const scroll = holdScroll(open);
   return () => {
     if (current !== open || open.trigger.isConnected) return;
     current = null;
@@ -327,9 +367,9 @@ export function holdRowMenu(): () => void {
     const trigger = copies.find((node) => inUrgent(node) === urgent) ?? copies[0];
     if (!trigger) return;
     openers.get(trigger)?.(null);
-    if (had === null) return;
     const controls = [...(trigger.parentElement?.querySelectorAll<HTMLElement>("button, input") ?? [])];
-    controls.find((n) => nameOf(n) === had)?.focus({ preventScroll: true });
+    if (had !== null) controls.find((n) => nameOf(n) === had)?.focus({ preventScroll: true });
+    scroll(trigger);
   };
 }
 
@@ -345,18 +385,48 @@ function onPointerDown(event: Event): void {
   current.close(false);
 }
 
+/** Space kept between a menu that had to be capped and the window's edge, in px. */
+const EDGE = 8;
+
+/** Take a cap off, so the menu is measured, and next opened, at its full height. */
+function uncap(menu: HTMLElement): void {
+  menu.style.maxHeight = "";
+  menu.style.overflowY = "";
+}
+
+/** Scroll a capped menu, and only it, so *node* shows: a focus with `preventScroll` leaves it where it was. */
+function reveal(node: HTMLElement): void {
+  const menu = node.closest<HTMLElement>(".menu");
+  if (!menu?.style.maxHeight) return;
+  const view = menu.getBoundingClientRect();
+  const box = node.getBoundingClientRect();
+  if (box.top < view.top) menu.scrollTop -= view.top - box.top;
+  else if (box.bottom > view.bottom) menu.scrollTop += box.bottom - view.bottom;
+}
+
 /**
- * Open under the button, right-aligned; up when the frame has no room below
- * and there is room above, to the right when the left edge would cut it.
+ * Open under the button, right-aligned; up when the frame has no room below and there is room above. When it fits
+ * neither way, on the side with more room, capped to it and scrolling inside. To the right when the left edge would
+ * cut it. The gap to the button is the stylesheet's, so it is read from the boxes, not assumed.
  */
-function place(trigger: HTMLElement, menu: HTMLElement): void {
+function place(menu: HTMLElement): void {
+  const scrolled = menu.scrollTop;
+  uncap(menu);
   menu.classList.remove("menu-up", "menu-right");
-  const box = menu.getBoundingClientRect();
-  const from = trigger.getBoundingClientRect();
-  if (box.bottom > window.innerHeight && from.top - box.height - 4 >= 0) {
+  const down = menu.getBoundingClientRect();
+  if (down.bottom > window.innerHeight) {
     menu.classList.add("menu-up");
+    const up = menu.getBoundingClientRect();
+    if (up.top < 0) {
+      const below = window.innerHeight - EDGE - down.top;
+      const above = up.bottom - EDGE;
+      if (below >= above) menu.classList.remove("menu-up");
+      menu.style.maxHeight = `${Math.max(below, above)}px`;
+      menu.style.overflowY = "auto";
+      menu.scrollTop = scrolled;
+    }
   }
-  if (box.left < 0) menu.classList.add("menu-right");
+  if (menu.getBoundingClientRect().left < 0) menu.classList.add("menu-right");
 }
 
 /** How a menu's button looks and is named, when not the "..." of a session row. */
@@ -425,10 +495,7 @@ export function rowMenu(
     if (extra) menu.appendChild(extra);
   };
   fill();
-  if (!pressListening) {
-    document.addEventListener("pointerdown", trackPress, true);
-    pressListening = true;
-  }
+  listenForPresses();
   const state: OpenMenu = { where: null, trigger, focused: null, close };
   // A disabled item cannot take the focus, so a move goes on past it, in the direction it was going.
   const focusItem = (index: number, quiet = false, step = 1) => {
@@ -437,10 +504,12 @@ export function rowMenu(
     for (let tries = 1; tries < count && items[at].disabled; tries += 1) at = (at + step + count) % count;
     state.focused = at;
     items[state.focused].focus(quiet ? { preventScroll: true } : undefined);
+    reveal(items[state.focused]);
   };
   function close(returnFocus: boolean): void {
     menu.hidden = true;
     menu.classList.remove("menu-up", "menu-right");
+    uncap(menu);
     trigger.closest("article.card")?.classList.remove("menu-open");
     trigger.setAttribute("aria-expanded", "false");
     if (current === state) current = null;
@@ -464,7 +533,7 @@ export function rowMenu(
     state.where = whereOf(card);
     state.focused = focus;
     current = state;
-    place(trigger, menu);
+    place(menu);
     if (focus !== null) focusItem(focus, quiet, step);
   }
   // holdMenus reopens a redrawn row's menu through this, without scrolling.
@@ -515,5 +584,12 @@ export function rowMenu(
     },
     true,
   );
+  // An item that opens or closes the panel changes the menu's height, so it is placed again (2026-12-30).
+  menu.addEventListener("click", (event) => {
+    const item = (event.target as Element | null)?.closest?.<HTMLButtonElement>(".menu-item");
+    if (!extra || !item?.dataset.keep || menu.hidden) return;
+    place(menu);
+    if (!extra.hidden) extra.scrollIntoView?.({ block: "nearest" });
+  });
   return el("div", { class: "menu-wrap" }, trigger, menu);
 }

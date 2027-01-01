@@ -26,9 +26,11 @@ import { attentionSection } from "./attention";
 import { attentionView } from "./attentionView";
 import { getAttention, onAttention, setFilter } from "./attentionStore";
 import { leaveDeploys } from "./deploys";
+import { areaById, type AreaTab, registeredAreas } from "./areas";
 import { openPlainLinks } from "./openLink";
+import { createOpenTarget } from "./openTarget";
 import { CARD_SETTINGS_EVENT, type CardId, type CardSet, doingText, groupOf, mountBoard } from "./board";
-import type { AttentionSource } from "./api";
+import type { AttentionItem, AttentionSource } from "./api";
 import { OPEN_SOURCE_EVENT, REVEAL_CARD_EVENT, goToCard } from "./cardNav";
 import { CARD_TILES, cardGone, getHidden, onCardState } from "./cardState";
 import { openCardsPanel, type OpenCardsPanel } from "./cardsPanel";
@@ -36,7 +38,7 @@ import { button, el, replaceChildren } from "./dom";
 import { refreshIcon } from "./icons";
 import { areaCounts, currentConnected, tabsFor, type TabSpec, unreadSources, sourcesOfArea } from "./needsModel";
 import { createNeedsTable, type NeedsTable } from "./needsTable";
-import { openOnSocial } from "./overviewBand";
+import { leaveReview, openOnSocial } from "./overviewBand";
 import { mountOverviewBoard } from "./overviewBoard";
 import { mountChips, mountRail } from "./rail";
 import { mountShortsHost } from "./shortsReview/host";
@@ -62,6 +64,8 @@ export interface Shell {
   layout: () => void;
   /** Show a tab by id (false when this page has no such tab). */
   show: (id: TabSpec["id"]) => boolean;
+  /** Open what a link's `?open=` names (openTarget.ts), as soon as the page has read enough. */
+  open: (id: string) => void;
   stop: () => void;
 }
 
@@ -113,6 +117,8 @@ export function createShell(options: ShellOptions): Shell {
   let services: OpenCardsPanel | null = null;
   /** The Ship tab's page (ship/tab.ts); null on a server with no such tab. */
   let ship: ShipTab | null = null;
+  /** The registered areas' tabs (areas.ts), by id. */
+  const areaPages = new Map<string, AreaTab>();
   /** The Activity tab's page (activityPanel.ts); null on a server with no such tab. */
   let activity: { shown: () => void } | null = null;
   // The Services panel does not depend on the tab list: one node for the page's life, so a token being
@@ -140,12 +146,20 @@ export function createShell(options: ShellOptions): Shell {
       else if (card === "git" && url && ship?.openRepo(url)) return;
       goToCard(card);
     },
+    openSocial: (item) => {
+      if (!tabs.some((tab) => tab.id === "social")) return false;
+      table.closeSheet();
+      show("social");
+      openOnSocial(body.querySelector(`#${PANEL("social")}`) ?? body, item.source, item);
+      return true;
+    },
   });
 
 
   // ── prefs ─────────────────────────────────────────────────────────────────
 
   const loadPrefs = async (): Promise<void> => {
+    const views = registeredAreas().map((area) => area.loadPrefs(context));
     try {
       const saved = await context.storage.user.get<unknown>(TAB_KEY);
       if (typeof saved === "string") tabMemory = saved;
@@ -153,6 +167,7 @@ export function createShell(options: ShellOptions): Shell {
     } catch {
       // Storage unavailable: the Overview, and the note shows until this visit's dismissal.
     }
+    await Promise.all(views);
     // The activity log decides whether the Activity tab exists. It is started here and never waited
     // for: a slow or missing route must not hold the page up, and the tab appears when it answers.
     if (full) void loadActivity(context, true);
@@ -264,11 +279,15 @@ export function createShell(options: ShellOptions): Shell {
       if (host) services = openCardsPanel(context, {
           into: host,
           notSetUp: (card) => cardNotSetUp(card as CardId),
-          doing: (card) => doingText(card as CardId),
+          // A registered area has no tile to speak for it: its rows are its own tab.
+          doing: (card) => areaById(card)?.servicesLine ?? doingText(card as CardId),
         });
     }
     if (id === "activity") activity?.shown();
-    if (save) remember(TAB_KEY, id);
+    if (save) {
+      tabMemory = null;
+      remember(TAB_KEY, id);
+    }
   };
 
   const show = (id: TabSpec["id"]): boolean => {
@@ -289,6 +308,28 @@ export function createShell(options: ShellOptions): Shell {
     else if (event.key === "Home") move(0);
     else if (event.key === "End") move(tabs.length - 1);
   };
+
+  const openSource = (area: DomainId, source: AttentionSource, item?: AttentionItem): void => {
+    if (!show(area)) return;
+    if (area === "social") openOnSocial(body.querySelector(`#${PANEL(area)}`) ?? body, source, item);
+    else if (areaById(area)) areaPages.get(area)?.open(item);
+    else if (area === "ship" && ship) ship.openSource(source, item?.id);
+    else table.openSource(source, item?.id);
+  };
+
+  const target = createOpenTarget(main, {
+    laidOut: () => ready && !pending,
+    show: (tab) => {
+      table.closeSheet();
+      if (!show(tab)) show("overview");
+    },
+    // Without that tab (few cards, all on the Overview) the link is ignored: the one list cannot target a row.
+    openItem: (area, item) => openSource(area, item.source, item),
+    bare: () => {
+      const panel = body.querySelector<HTMLElement>(`#${PANEL("social")}`);
+      if (panel) leaveReview(panel);
+    },
+  });
 
   // ── the panels ────────────────────────────────────────────────────────────
 
@@ -312,6 +353,7 @@ export function createShell(options: ShellOptions): Shell {
     stopBoards = [];
     stopRail = [];
     ship = null;
+    areaPages.clear();
     activity = null;
     slots = new Map();
     const panels: HTMLElement[] = [];
@@ -374,12 +416,7 @@ export function createShell(options: ShellOptions): Shell {
               if (show(area) && area === "ship") ship?.openNeeds();
             },
             hasTab: tabsHooks.tabs,
-            openSource: (area, source, item) => {
-              if (!show(area)) return;
-              if (area === "social") openOnSocial(body.querySelector(`#${PANEL(area)}`) ?? body, source, item);
-              else if (area === "ship" && ship) ship.openSource(source, item?.id);
-              else table.openSource(source, item?.id);
-            },
+            openSource,
             review: () => table.reviewAll(),
             onReview: (listener) => table.onDraw(listener),
           });
@@ -418,6 +455,14 @@ export function createShell(options: ShellOptions): Shell {
           panel.append(host);
           ship = mountShipTab(host, { needs: slot, board: area.node, cards, table });
           stopRail.push(ship.stop);
+        } else if (areaById(tab.id)) {
+          // A registered area draws its own page; the Needs you list rests here, out of sight.
+          const host = el("div", {});
+          slot.hidden = true;
+          panel.append(host, slot);
+          const page = areaById(tab.id)!.mountTab(host, { context });
+          areaPages.set(tab.id, page);
+          stopRail.push(page.stop);
         } else panel.append(slot, area.node);
       }
       panels.push(panel);
@@ -471,7 +516,8 @@ export function createShell(options: ShellOptions): Shell {
         : tabs.some((tab) => tab.id === tabMemory)
           ? (tabMemory as TabSpec["id"])
           : "overview";
-      tabMemory = null;
+      // The first list decides whether a registered area has a tab: a saved choice of it waits for that answer.
+      if (!areaById(tabMemory ?? "") || getAttention().data) tabMemory = null;
       select(wanted, false, false);
       table.redraw();
       if (hadFocus && focused) {
@@ -561,6 +607,8 @@ export function createShell(options: ShellOptions): Shell {
     stops.push(onTiles(follow), onCardState(follow));
   }
   stops.push(onAttention(drawBadges));
+  // A registered area's tab comes and goes with its source in the list (needsModel.ts connectedCards).
+  if (full) stops.push(onAttention(follow));
   // The log is read again (at most every 30 s) whenever Needs you is, and the tabs follow when the
   // route first answers or stops answering.
   stops.push(
@@ -579,8 +627,10 @@ export function createShell(options: ShellOptions): Shell {
     loadPrefs,
     layout,
     show,
+    open: target.open,
     stop: () => {
       stopped = true;
+      target.stop();
       if (settleTimer) clearTimeout(settleTimer);
       table.dispose();
       for (const stop of stops) stop();

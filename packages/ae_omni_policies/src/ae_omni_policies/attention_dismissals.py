@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ae_omni_policies import community_issues, git_issues, taskstore
+from ae_omni_policies import areas, community_issues, git_issues, owner_only, taskstore
 
 _logger = logging.getLogger(__name__)
 
@@ -298,6 +298,8 @@ COMPARATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], str | No
     "studio-link": git_issues.worse,
     # Shorts review (2026-12-19): back when another clip of the stream needs the owner.
     "shorts-review": git_issues.worse,
+    # Blog posts (2026-12-31): back when another post waits, or an answer failed.
+    "blog-post": git_issues.worse,
     # GitHub issues (2026-12-09): one comparator for every kind, so a tier change keeps the record.
     **dict.fromkeys(git_issues.KINDS, git_issues.worse),
     # From the community (2026-12-10): back only when they write again, not when it turns red.
@@ -353,9 +355,18 @@ BACK_IF = {
     **dict.fromkeys(("stream-empty", "stream-tasks"), "something new is open on that stream"),
     "studio-link": "another Short of that episode is ready to link",
     "shorts-review": "another Short of that stream needs you, or its publish fails",
+    "blog-post": "another post waits, an answer fails, or one goes out within a day",
     **dict.fromkeys(git_issues.KINDS, git_issues.BACK_IF),
     **dict.fromkeys(community_issues.KINDS, community_issues.BACK_IF),
 }
+
+
+def _add_area(area: areas.Area) -> None:
+    COMPARATORS.update(dict.fromkeys(area.kinds, area.worse))
+    BACK_IF.update(dict.fromkeys(area.kinds, area.back_if))
+
+
+areas.on_area(_add_area)
 
 
 def dismissible(kind: str) -> bool:
@@ -392,6 +403,22 @@ def expiry_of(tone: str, at: datetime) -> datetime:
     return at + timedelta(days=EXPIRY_DAYS.get(tone, EXPIRY_DAYS["review"]))
 
 
+def returns_at(item: Mapping[str, Any], at: datetime) -> datetime:
+    """When *item* comes back if it is dismissed at *at*: an area's item on the day it changes,
+    anything else after its tone's days, and an urgent one of an area no later than that change.
+    The row's label and the stored record both use this."""
+    change, expiry = None, expiry_of(item["tone"], at)
+    kind = item.get("kind")
+    if area := next((a for a in areas.registered() if kind in a.kinds), None):
+        try:
+            change = area.changes_at(item, at)
+        except Exception as exc:  # noqa: BLE001 (the tone's days, as for any other item)
+            _logger.warning("attention: %s gave no return date (%s)", area.id, type(exc).__name__)
+    if change is None:
+        return expiry
+    return min(change, expiry) if item["tone"] == "urgent" else change
+
+
 def judge(
     record: Mapping[str, Any], kind: str, state: Mapping[str, Any], now: datetime
 ) -> tuple[bool, str | None]:
@@ -400,6 +427,10 @@ def judge(
     if expires is not None and now >= expires:
         at = parse(record.get("at"))
         days = (expires - at).days if at is not None else EXPIRY_DAYS["review"]
+        if areas.by_id(record.get("source")):
+            # Its record ends on the day it changes, and that is the reason to give.
+            why = worse(kind, record.get("state") or {}, state)
+            return False, why or f"{days} days passed"
         return False, f"{days} days passed"
     why = worse(kind, record.get("state") or {}, state)
     return (why is None), why
@@ -578,8 +609,15 @@ def clean_reason(source: str, reason: str | None) -> str:
 
 
 def dismissal_record(
-    source: str, scope: str, tone: str, state: Mapping[str, Any], reason: str, now: datetime
+    source: str,
+    scope: str,
+    tone: str,
+    state: Mapping[str, Any],
+    reason: str,
+    now: datetime,
+    expires: datetime | None = None,
 ) -> dict[str, Any]:
+    """A dismissal until *expires* (:func:`returns_at`), else for its tone's days."""
     return {
         "source": source,
         "scope": scope,
@@ -587,7 +625,7 @@ def dismissal_record(
         "state": dict(state),
         "reason": reason,
         "at": iso(now),
-        "expires_at": iso(expiry_of(tone, now)),
+        "expires_at": iso(expires or expiry_of(tone, now)),
         "absent_at": None,
     }
 
@@ -722,9 +760,10 @@ class DismissalStore:
         state: Mapping[str, Any],
         reason: str,
         now: datetime,
+        expires: datetime | None = None,
     ) -> dict[str, Any]:
         """Hide *item_id* for *login*; replaces an older record of the same item."""
-        record = dismissal_record(source, scope, tone, state, reason, now)
+        record = dismissal_record(source, scope, tone, state, reason, now, expires)
 
         def change(people: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
             rows = people.setdefault(login, {})
@@ -821,7 +860,8 @@ class DismissalStore:
                 for item_id in list(rows):
                     record = rows[item_id]
                     absent = parse(record.get("absent_at"))
-                    if item_id in present:
+                    # A hidden repository lists nothing: its records never count as absent.
+                    if item_id in present or owner_only.hides_id(item_id):
                         if record.get("absent_at") is not None:
                             record["absent_at"] = None
                             counts["cleared"] += 1

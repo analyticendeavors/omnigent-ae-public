@@ -63,7 +63,7 @@ REASON_REJECTED = "GitHub rejected the App key"
 REASON_DOWN = "GitHub did not answer"
 
 _APP_ID = re.compile(r"^[0-9]{1,12}$")
-_PEM = re.compile(r"-----BEGIN ((?:RSA )?PRIVATE KEY)-----(.*?)-----END \1-----", re.DOTALL)
+_PEM_LABELS = ("PRIVATE KEY", "RSA PRIVATE KEY")
 
 # Every cache below is keyed by the App's generation (:func:`generation`: a hash of the App ID
 # and the key), so a read still in flight for a replaced App can only write entries nobody
@@ -134,6 +134,28 @@ def valid_app_id(value: str) -> bool:
     return bool(_APP_ID.fullmatch(value.strip()))
 
 
+def _find_pem(text: str) -> tuple[str, str] | None:
+    """``(label, body)`` of the first key block in *text*, in linear time.
+
+    That is the earliest BEGIN line that has an END line of its own label after it, with the
+    body running to the first such END. A label's later BEGIN can have an END only if its
+    first one does, so one search per label is enough.
+    """
+    found: list[tuple[int, str, str]] = []
+    for label in _PEM_LABELS:
+        begin = f"-----BEGIN {label}-----"
+        start = text.find(begin)
+        if start < 0:
+            continue
+        end = text.find(f"-----END {label}-----", start + len(begin))
+        if end >= 0:
+            found.append((start, label, text[start + len(begin) : end]))
+    if not found:
+        return None
+    _, label, body = min(found)
+    return label, body
+
+
 def normalize_pem(raw: str) -> str:
     """The RSA private key in *raw* as a clean PEM.
 
@@ -144,10 +166,10 @@ def normalize_pem(raw: str) -> str:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    match = _PEM.search(raw or "")
+    match = _find_pem(raw or "")
     if not match:
         raise ValueError("That is not a PEM private key (it starts with -----BEGIN).")
-    label, body = match.group(1), re.sub(r"\s+", "", match.group(2))
+    label, body = match[0], re.sub(r"\s+", "", match[1])
     lines = [body[i : i + 64] for i in range(0, len(body), 64)]
     pem = f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n"
     try:

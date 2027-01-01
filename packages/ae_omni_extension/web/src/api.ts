@@ -4,6 +4,7 @@
 // from `sessions.listAll()` with their `ae.*` labels. task-store stays the
 // system of record behind `/v1/ae/lot`; this page is a view over it.
 
+import { areaById } from "./areas";
 import type {
   Field as LivestreamField,
   FieldValue as LivestreamFieldValue,
@@ -206,7 +207,7 @@ function errorOf(body: unknown): { code: string; message: string } | null {
   };
 }
 
-async function call<T>(
+export async function call<T>(
   context: ExtensionContext,
   method: "GET" | "POST" | "PATCH",
   path: string,
@@ -2513,7 +2514,7 @@ export const saveSocialTools = (context: ExtensionContext, tools: SocialTool[]) 
 // (upstream web/src/extensions/services/serverRequest.ts AE_ROUTE), so every POST carries the id
 // in its body (review round 1, 2026-11-03).
 
-export type AttentionSource =
+export type SharedSource =
   | "git"
   | "git-mine"
   | "box"
@@ -2529,8 +2530,11 @@ export type AttentionSource =
   | "streams"
   | "studio"
   | "shorts"
+  | "videos"
   | "issues"
   | "community";
+/** The shared sources, and a registered area's own (areas.ts). */
+export type AttentionSource = SharedSource | (string & {});
 export type AttentionTone = "urgent" | "review";
 export type AttentionAction = "review" | "fix" | "merge" | "dismiss" | "cleanup" | "draft";
 
@@ -2563,6 +2567,10 @@ export interface AttentionItem {
   /** The open tasks by name, in our own words (livestream rows only). */
   tasks?: string[];
   expires_days: number;
+  /** When a dismissal made now would end: the server stores this same instant (a registered area's rows only, 2026-12-30). */
+  returns_at?: string;
+  /** When the row next gets worse: what is put away is back by then (a registered area's rows only). */
+  changes_at?: string | null;
   offer?: AttentionOffer | null;
   /** What a Fix does to shared state, in the server's words: the Fix button's tooltip. */
   fix_note?: string;
@@ -2607,6 +2615,8 @@ export interface AttentionItem {
   prompt?: string;
   /** Studio items: how many Shorts the row covers (2026-12-10 contract; the title says it until the server sends this). */
   count?: number;
+  /** The blog post a row opens (2026-12-31); absent when the row stands for several. */
+  slug?: string;
   /** A Social post's slot id (its row shows the post's picture); never a link. */
   slot?: string;
   /** The Social card's picture identity for that slot, or why there is none. */
@@ -2708,6 +2718,8 @@ export interface AttentionOverview {
   quiet?: AttentionItem[];
   /** How many hidden-tier issues there are, the rows the size budget cut from `quiet` included. */
   quiet_total?: number;
+  /** A registered area's parked issues, taken out of `quiet` by `fetchAttention`: its tab lists them itself. */
+  parked?: AttentionItem[];
   /** The home clock's zone (AE_TASK_STORE_TZ) the snooze menu labels its times in; absent from an older server. */
   home_tz?: string;
   /** How many items the viewer snoozed and dismissed, the rows the size budget cut included; absent from an older server. */
@@ -2721,9 +2733,21 @@ export interface AttentionOverview {
   read_at: string;
 }
 
+/**
+ * A registered area's parked issue is hidden, as every parked issue is, but the hidden reports are drawn on Ship and
+ * by repository there, so it leaves that list for `parked`: the area's tab shows it, never Ship (2026-12-30).
+ */
+function withoutParkedOwn(data: AttentionOverview): AttentionOverview {
+  const all = data.quiet ?? [];
+  const parked = all.filter((item) => areaById(item.source));
+  if (!parked.length) return data;
+  const quiet = all.filter((item) => !areaById(item.source));
+  return { ...data, quiet, quiet_total: Math.max(0, (data.quiet_total ?? all.length) - parked.length), parked };
+}
+
 /** `fresh` makes the server reread its Git lists first (the refresh icon); other reads use the held ones. */
 export const fetchAttention = (context: ExtensionContext, fresh = false) =>
-  call<AttentionOverview>(context, "GET", `/v1/ae/attention${fresh ? "?fresh=true" : ""}`);
+  call<AttentionOverview>(context, "GET", `/v1/ae/attention${fresh ? "?fresh=true" : ""}`).then(withoutParkedOwn);
 
 export interface AttentionDismissed {
   id: string;

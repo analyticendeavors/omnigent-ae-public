@@ -115,6 +115,7 @@ function stubContext(replies: Record<string, Reply[]>) {
   const context = {
     view: "fabric",
     server: { request },
+    navigation: {},
     theme: {
       getCurrent: vi.fn(async () => ({ theme: "light" })),
       subscribe: vi.fn(async () => ({ dispose: vi.fn() })),

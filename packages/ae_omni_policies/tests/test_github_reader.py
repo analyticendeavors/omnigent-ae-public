@@ -122,7 +122,9 @@ class Fake:
         if "/matching-refs/" in path:
             return []
         if "/compare/" in path:
-            return {"status": "ahead"}
+            return {"status": "ahead", "total_commits": 0, "commits": []}
+        if path.endswith("/branches"):
+            return [{"name": "main"}]
         if path == "/user":
             return {"login": "made-up-bot"}
         if path.endswith("/runs"):
@@ -220,6 +222,7 @@ async def test_the_listed_reads_go_to_the_app_and_every_other_stays(gh: Fake) ->
         lambda c: c.check_runs(OWN, SHA),
         lambda c: c.statuses(OWN, SHA),
         lambda c: c.compare_status(OWN, "v1", "main"),
+        lambda c: c.commits_outside(OWN, "main", SHA),
         lambda c: c.tag_names(OWN, "v"),
     ]
     stays: list[Read] = [
@@ -947,11 +950,12 @@ async def test_reads_that_decide_a_merge_ask_as_the_bot(
         lambda: router._fresh_pull(OWN, 1),
         lambda: git_mode_created.github_pull(url),
         lambda: git_mode_created.github_commits(f"commits:{url}"),
+        lambda: git_mode_created.github_outside(f"outside:{SHA}:{url}"),
     ]
     for at, read in enumerate(reads):
         gh.who()
         assert await read(), at
-        assert gh.who() == ["bot"], at
+        assert set(gh.who()) == {"bot"}, at
     # The rest build their client in the middle of a route: none may let the App read.
     for decides in (
         router.master_chat_merge_check,

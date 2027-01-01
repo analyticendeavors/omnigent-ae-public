@@ -4,17 +4,20 @@
 //
 // No read of its own for posts, streams, Shorts and comments: the cards keep reading and push their answers
 // into socialSummary.ts, which this view follows. So the shared Needs you table and every card stay mounted
-// here, hidden unless their place is open. The one read here is the Shorts review list
-// (`GET /v1/ae/shorts-review`); off or missing, the list shows no reviews.
+// here, hidden unless their place is open. The reads here are the Shorts review list
+// (`GET /v1/ae/shorts-review`; off or missing, the list shows no reviews), the videos (`GET /v1/ae/videos`;
+// off or missing, the tab has no Videos place, no YouTube details on a stream and no channel report) and their checks (`GET /v1/ae/videos/checks`; missing, the Videos
+// place shows the blog posts alone).
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
 import { describeError } from "../api";
 import { CARD_SETTINGS_EVENT, type CardId } from "../board";
+import { sourceRead } from "../attentionStore";
 import { REVEAL_CARD_EVENT } from "../cardNav";
 import { cardGone, cardHidden } from "../cardState";
 import { el } from "../dom";
 import { chevronRightIcon } from "../icons";
-import { filterStreams, onStreamSelect, onStreamSkip, selectedStream, selectStream, showStreamList } from "../livestreams/card";
+import { filterStreams, onStreamSelect, onStreamSkip, selectedStream, selectStream, setStreamAbove, showStreamList } from "../livestreams/card";
 import { isOff as streamsOff, shortDate } from "../livestreams/model";
 import { filterShorts, selectEpisode } from "../shorts/card";
 import { isOff as shortsOff, type ShortsAnswer } from "../shorts/model";
@@ -31,6 +34,18 @@ import { nextLate, postNav } from "./postNav";
 import { channelSwitch, drawRail } from "./rail";
 import { createShell, PLACE_NAME, type Shell } from "./shell";
 import { mountYourPosts } from "./yourPosts";
+import { oneRead } from "../oneRead";
+import type { VideosAdapter } from "../videos/adapter";
+import { adminVideosAdapter } from "../videos/admin";
+import { type ChecksList, needSaid } from "../videos/checks";
+import { adminChecksAdapter, type ChecksAdapter } from "../videos/checksAdmin";
+import { type DetailsAdapter, adminDetailsAdapter } from "../videos/detailsAdmin";
+import { createDetailsBox } from "../videos/detailsBox";
+import { createReport } from "../videos/report";
+import { createJobs } from "../videos/checksJobs";
+import { checkItemId } from "../videos/checksList";
+import { ofChannel, type VideosList, withRow } from "../videos/model";
+import { createVideosPlace } from "../videos/place";
 
 export const REVIEW_POLL_MS = 60_000;
 export const TOAST_MS = 8_000;
@@ -45,6 +60,12 @@ export interface SocialTabOptions {
   now?: () => number;
   /** Tests: the Shorts review list read (default: the server's list route). */
   readReviews?: () => Promise<ReviewRow[] | null>;
+  /** Tests: the videos (default: the server's own). */
+  videos?: VideosAdapter;
+  /** Tests: the video checks (default: the server's own). */
+  checks?: ChecksAdapter;
+  /** Tests: a stream's YouTube details and the channel report (default: the server's own). */
+  details?: DetailsAdapter;
 }
 
 /** The places whose stage is one of the tab's cards at full width. */
@@ -77,6 +98,28 @@ const postOf = (page: Page | undefined): string | null => (page?.at?.at === "pos
 export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): () => void {
   const now = options.now ?? (() => Date.now());
   let reviews: ReviewRow[] | null = null;
+  let videos: VideosList | null = null;
+  /** The posts that wait, as Needs you counts them: a change of them reads that list again, so its row never lags. */
+  const waits = (list: VideosList): string => list.videos.filter((row) => row.waiting).map((row) => row.slug).sort().join();
+  const setVideos = (next: VideosList | null): void => {
+    if (videos && next && waits(videos) !== waits(next)) sourceRead();
+    videos = next;
+  };
+  let videosFailed = false;
+  /** The last read said the card is off: there is no Videos place. */
+  let videosOff = false;
+  /** Counts the reads, so an older answer never lands over a newer one. */
+  let videosAsked = 0;
+  /** The slug of the blog post that is open in the Videos place. */
+  let openVideo: string | null = null;
+  /** The video checks: undefined until the first answer, null when the server has none. */
+  let checks: ChecksList | null | undefined;
+  /** The last read of them failed. */
+  let checksFailed = false;
+  /** The open video (its YouTube id and title); its blog post opens over it. */
+  let openCheck: { video: string; title: string } | null = null;
+  /** The Details button that led to the jobs in Settings. */
+  let jobsFrom: string | null = null;
   let filter: Filter = "all";
   /** The last action note of the Social card, so each one is shown once as a toast. */
   let lastNote: unknown = getSummary().social.note ?? null;
@@ -87,9 +130,10 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     changed: () => draw(),
     goBack: (to) =>
       leave(() => {
-        if (to === "page") return backToPage();
+        if (to === "page" && shell.place() === "settings" && jobsFrom) return backFromJobs();
+        if (to === "page") return shell.place() === "videos" && !shell.sub() ? closeVideo() : backToPage();
         if (to === "calendar") return toCalendar();
-        openItem = null;
+        openItem = openVideo = openCheck = null;
         showStage(null);
         shell.back();
       }),
@@ -107,6 +151,64 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     fillGap: (gap, opener) => openPlace("new", undefined, opener, gap.channel),
     setFilter,
   });
+  const videosAdapter = options.videos ?? (options.context ? adminVideosAdapter(options.context) : null);
+  const checksAdapter = options.checks ?? (options.context ? adminChecksAdapter(options.context) : null);
+  const videosPlace = videosAdapter
+    ? createVideosPlace(shell.body("videos"), {
+        adapter: videosAdapter,
+        now,
+        open: (row, opener) => openPlace("videos", { type: "video", slug: row.slug }, opener),
+        onRow: (row) => {
+          if (stopped || !videos) return;
+          videosAsked++; // a read that started before this answer would put the old row back
+          setVideos(withRow(videos, row));
+          draw();
+          checksRead?.renew();
+          videosPlace?.renew();
+        },
+        checks: checksAdapter && {
+          adapter: checksAdapter,
+          open: (row, opener) => openPlace("videos", { type: "check", video: row.video, title: row.title }, opener),
+          openPost: (slug, opener) => openPlace("videos", { type: "video", slug, from: openCheck?.video }, opener),
+          openJobs: (opener) => {
+            openPlace("settings", undefined, opener);
+            if (shell.place() !== "settings") return; // a new post is still being saved
+            jobsFrom = opener.dataset.open ?? null;
+            shell.show("settings", { quiet: true, backTo: PLACE_NAME.videos });
+            jobs?.focus();
+          },
+          again: () => checksRead?.poll(),
+          onChange: () => checksRead?.renew(),
+        },
+      })
+    : null;
+  const jobs = videosAdapter && checksAdapter ? createJobs(checksAdapter, now) : null;
+  if (jobs) shell.stage.append(jobs.root);
+  const detailsAdapter = options.details ?? (options.context ? adminDetailsAdapter(options.context) : null);
+  const aboveStream = (): void => setStreamAbove(details && videos ? details.of : null);
+  const details = videosAdapter && detailsAdapter ? createDetailsBox({ adapter: detailsAdapter, now, changed: aboveStream }) : null;
+  const report = videosAdapter && detailsAdapter ? createReport(detailsAdapter, (url) => void Promise.resolve(options.context?.navigation.openExternal(url)).catch(() => toast(`Could not open the link from here. Copy it: ${url}`))) : null;
+  // Above the scorecard, which is the view's.
+  if (report) shell.view.before(report.root);
+  /** The videos card was on at the last draw: the box and the report belong to it. */
+  let withDetails = false;
+  const checksRead = videosAdapter && checksAdapter
+    ? oneRead(
+        checksAdapter.list,
+        (next) => {
+          checks = next;
+          checksFailed = false;
+          // No checks any more: the open video has nothing to show.
+          if (!next && openCheck && shell.place() === "videos" && !shell.sub()) return closeVideo(true);
+          draw();
+        },
+        () => {
+          checks ??= null; // the blog posts alone, until a read works
+          checksFailed = true;
+          draw();
+        },
+      )
+    : null;
   const toastNode = el("div", { class: "st-toast", role: "status", "aria-live": "polite", hidden: true });
   host.replaceChildren(shell.root, toastNode);
 
@@ -166,7 +268,8 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     const at = node?.closest?.<HTMLElement>("[data-open]");
     return at && host.contains(at) ? { id: at.dataset.open ?? "", inRail: shell.rail.contains(at) } : null;
   };
-  const focusSpot = (spot: Spot | null): void => {
+  /** *show*: scroll to it too, on the way back to a long list. */
+  const focusSpot = (spot: Spot | null, show = false): void => {
     if (!spot) return;
     const query = `[data-open="${CSS.escape(spot.id)}"]`;
     // The channel switch is over the calendar and over the Shorts: the one on screen.
@@ -175,6 +278,7 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     if (!target) return;
     calendar.reveal(target);
     target.focus({ preventScroll: true });
+    if (show) target.scrollIntoView?.({ block: "nearest" });
   };
 
   // ── opening things ───────────────────────────────────────────────────────
@@ -267,17 +371,47 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
   function backToPage(): void {
     const page = pages.pop();
     if (!page) return toCalendar();
-    openItem = page.openItem;
+    // The Videos card was turned off meanwhile.
+    const gone = page.here.place === "videos" && !page.here.options.sub && videosOff;
+    if (gone) openVideo = openCheck = null;
+    openItem = gone ? null : page.openItem;
     if (page.here.options.sub) openSub = page.at;
-    shell.show(page.here.place, { ...page.here.options, backTo: lastPage(), quiet: true });
+    if (gone) shell.show("posts", { quiet: true });
+    else shell.show(page.here.place, { ...page.here.options, backTo: page.here.options.sub ? lastPage() : page.here.options.backTo, quiet: true });
     showStage(page.at);
     if (page.here.list) shell.back();
     draw();
     yours.focus();
   }
 
+  /** From an open blog post or video back to the videos, with the focus on its row. A post that was opened from a
+   *  video goes back to that video, unless *all*. */
+  function closeVideo(all = false): void {
+    if (openVideo && openCheck && !all) {
+      openVideo = null;
+      openItem = checkItemId(openCheck.video);
+      shell.show("videos", { opener: openItem, title: openCheck.title, backTo: PLACE_NAME.videos });
+      focusSpot({ id: "check-blog", inRail: false });
+      return;
+    }
+    const from = openCheck ? checkItemId(openCheck.video) : openItem;
+    openItem = openVideo = openCheck = null;
+    shell.show("videos");
+    if (from) focusSpot({ id: from, inRail: false }, true);
+  }
+
+  /** From the jobs in Settings back to the videos, with the focus on the Details button that led there. */
+  function backFromJobs(): void {
+    const from = jobsFrom;
+    jobsFrom = null;
+    showStage(null);
+    shell.show("videos");
+    if (from) focusSpot({ id: from, inRail: false });
+  }
+
   function toCalendar(): void {
     pages = [];
+    openVideo = openCheck = null;
     const from = openItem;
     openItem = null;
     showStage(null);
@@ -302,7 +436,10 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     }
     leave(() => {
       pages = [];
-      openItem = opener?.dataset.open && item ? opener.dataset.open : item?.type === "post" ? `post:${item.slotId}` : null;
+      jobsFrom = null;
+      openVideo = item?.type === "video" ? item.slug : null;
+      openCheck = item?.type === "check" ? { video: item.video, title: item.title } : item?.type === "video" && item.from && item.from === openCheck?.video ? openCheck : null;
+      openItem = item?.type === "check" ? checkItemId(item.video) : item?.type === "video" ? `video:${item.slug}` : opener?.dataset.open && item ? opener.dataset.open : item?.type === "post" ? `post:${item.slotId}` : null;
       if (place === "new" || item?.type === "post") {
         if (!ensureView()) return toast("The posts are not read yet. Try again in a moment.");
         openSub = item?.type === "post" ? { at: "post", slotId: item.slotId } : { at: "new", channel: channel ?? (filter === "all" ? undefined : filter), filter };
@@ -314,7 +451,11 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
       }
       const viewPlace = place === "comments" || place === "stats" || place === "settings";
       if (viewPlace) ensureView();
-      shell.show(place, from);
+      // From the list, one pane at a time, the way back is the list; else the rows.
+      shell.show(
+        place,
+        openVideo ? { ...from, title: "Blog post", backTo: openCheck ? "Video" : shell.onePane() && from.fromList ? undefined : PLACE_NAME.videos } : openCheck ? { ...from, title: openCheck.title, backTo: PLACE_NAME.videos } : from,
+      );
       showStage(place === "comments" ? { at: "comments", id: item?.type === "comment" ? item.id : undefined } : place === "stats" ? { at: "score" } : place === "settings" ? { at: "settings" } : null);
       if (item?.type === "stream") selectStream(item.key);
       else if (place === "streams") showStreamList();
@@ -344,6 +485,8 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
       filterCards(next);
       // The open post may not be of that channel: the calendar shows what is.
       if (shell.sub()) toCalendar();
+      else if (openCheck && next !== "all" && videosPlace?.channelOf(openCheck.video) !== next) closeVideo(true);
+      else if (openVideo && videos && !ofChannel(videos.videos, next).some((row) => row.slug === openVideo)) closeVideo();
       else draw();
     });
   }
@@ -426,7 +569,7 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     if (note && note !== lastNote) toast(note.text, undefined, true);
     lastNote = note;
     const groups = railGroups(
-      { ...from, comments: s.social.comments, errors: { social: s.social.error, streams: s.streams.error, shorts: s.shorts.error, comments: s.social.commentsError } },
+      { ...from, comments: s.social.comments, videos, videosFailed, videosNeed: checks && videos ? needSaid(checks, filter, videos.videos, t) : null, errors: { social: s.social.error, streams: s.streams.error, shorts: s.shorts.error, comments: s.social.commentsError } },
       t,
       filter,
     );
@@ -445,7 +588,11 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
         newPost: (opener) => openPlace("new", undefined, opener),
         setFilter,
         openPlace,
-        retry: (place) => refreshOne(PLACE_READ[place] ?? "social"),
+        retry: (place) => {
+          if (place !== "videos") return refreshOne(PLACE_READ[place] ?? "social");
+          loadVideos();
+          checksRead?.poll();
+        },
       },
     );
     calendar.draw({
@@ -458,13 +605,21 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
       note: calendarNote(),
       openId,
       canPost: !!s.social.mountStage,
-      heldRetry: groups.some((g) => g.held && g.place !== "comments")
+      heldRetry: groups.some((g) => g.held && g.place !== "comments" && g.place !== "videos")
         ? async () => {
-            for (const g of groups) if (g.held && g.place !== "comments") refreshOne(PLACE_READ[g.place] ?? "social");
+            for (const g of groups) if (g.held && g.place !== "comments" && g.place !== "videos") refreshOne(PLACE_READ[g.place] ?? "social");
           }
         : null,
     });
     drawCards();
+    if (withDetails !== !!videos) {
+      withDetails = !!videos;
+      aboveStream();
+    }
+    report?.show(place === "stats" && !shell.sub() && !!videos, filter, s.social.view?.channel_names?.hc);
+    jobs?.show(place === "settings" && !shell.sub() && !!checks && !!videos);
+    if (place === "videos")
+      videosPlace?.draw({ list: videos, failed: videosFailed, filter, open: openVideo, switcher: shell.onePane() ? channelSwitch(filter, setFilter) : null, checks, checksFailed, check: openCheck?.video, channelIds: s.social.view?.channel_ids, hcName: s.social.view?.channel_names?.hc });
     yours.draw({ view: s.social.view, filter, composing: shell.sub() === "new" });
     const at = stageAt();
     if (shell.sub() === "post" && at?.at === "post") shell.setPost(postNav(s.social.view, filter, at.slotId, t));
@@ -487,7 +642,7 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     const id = (event as CustomEvent<string>).detail;
     leave(() => {
       pages = [];
-      openItem = null;
+      openItem = openVideo = openCheck = null;
       showStage(null);
       shell.show((Object.keys(PLACE_CARD) as Place[]).find((place) => PLACE_CARD[place] === id) ?? "posts", { quiet: true });
     });
@@ -509,6 +664,43 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     );
   };
   loadReviews();
+  function loadVideos(): void {
+    if (!videosAdapter) return;
+    const mine = ++videosAsked;
+    videosAdapter.list().then(
+      (list) => {
+        if (stopped || mine !== videosAsked) return;
+        setVideos(list);
+        videosFailed = false;
+        videosOff = !list;
+        // The card went off, or the open post left the list: its place has nothing to show.
+        if (shell.place() === "videos" && !shell.sub()) {
+          if (!list && shell.here().list) {
+            // One pane with the list in front: it stays there, and so does the focus, wherever it is.
+            const spot = spotOf(document.activeElement);
+            openVideo = openCheck = null;
+            shell.show("posts", { quiet: true });
+            shell.back(true);
+            draw();
+            if (spot && !host.contains(document.activeElement)) focusSpot(spot);
+            // It was on the Videos heading itself, which is gone.
+            if (spot && !host.contains(document.activeElement)) focusSpot({ id: "place:posts", inRail: true });
+            return;
+          }
+          if (!list) return toCalendar();
+          if (openVideo && !list.videos.some((row) => row.slug === openVideo)) return closeVideo();
+        }
+        draw();
+      },
+      () => {
+        if (stopped || mine !== videosAsked) return;
+        videosFailed = true;
+        draw();
+      },
+    );
+  }
+  loadVideos();
+  checksRead?.poll();
   // The Admin Center drew its tabs again with a part of the view open: it moves here, typed text and all.
   const was = stageAt();
   if (stageReady()) ensureView();
@@ -521,8 +713,15 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     const sub = was.at === "post" || was.at === "new" ? was.at : undefined;
     shell.show(was.at === "comments" ? "comments" : was.at === "score" ? "stats" : was.at === "settings" ? "settings" : "posts", { sub, quiet: true, backTo: lastPage() });
   }
-  if (readReviews) reviewTimer = setInterval(() => {
-    if (document.visibilityState === "visible") loadReviews();
+  if (readReviews || videosAdapter) reviewTimer = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    loadReviews();
+    loadVideos();
+    checksRead?.poll();
+    videosPlace?.poll();
+    jobs?.poll();
+    if (videos && shell.place() === "streams") details?.poll();
+    report?.poll();
   }, REVIEW_POLL_MS);
   draw();
 
@@ -531,6 +730,12 @@ export function mountSocialTab(host: HTMLElement, options: SocialTabOptions): ()
     stopSummary();
     shell.destroy();
     yours.destroy();
+    videosPlace?.stop();
+    checksRead?.stop();
+    jobs?.stop();
+    details?.stop();
+    report?.stop();
+    setStreamAbove(null);
     if (reviewTimer) clearInterval(reviewTimer);
     if (toastTimer) clearTimeout(toastTimer);
     onStreamSkip(null);

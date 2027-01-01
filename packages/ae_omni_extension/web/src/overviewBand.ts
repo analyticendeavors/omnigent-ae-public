@@ -5,6 +5,7 @@
 // The words of a cell are the ones its tab says (needsCards.ts). A phone shows two cells where a wider board shows
 // three, by style.css alone, so both counts of what is left are in the page and one of them shows.
 
+import { areaById } from "./areas";
 import type { AttentionItem, AttentionSource } from "./api";
 import { getAttention } from "./attentionStore";
 import { REVEAL_CARD_EVENT } from "./cardNav";
@@ -12,7 +13,8 @@ import { el } from "./dom";
 import { chevronRightIcon } from "./icons";
 import { metaOf, statusOf, titleOf, worstFirst } from "./needsCards";
 import { ageText } from "./needsMore";
-import { AREA_OF, areaCounts, areaLabel, sourceList, unknownLines } from "./needsModel";
+import { AREA_OF, areaCounts, areaLabel, sourceList, unknownLines, unreadSentence } from "./needsModel";
+import { selectStream } from "./livestreams/card";
 import { selectEpisode } from "./shorts/card";
 import { isOff as shortsOff, type ShortsAnswer } from "./shorts/model";
 import { openShortsReview, reviewVideoOf } from "./shortsReview/nav";
@@ -84,7 +86,10 @@ export function areaBand(domain: Domain, items: AttentionItem[], missed: Attenti
   const ordered = [...ranked.filter((item) => item.tone === "urgent"), ...ranked.filter((item) => item.tone !== "urgent")];
   const shown = ordered.slice(0, CELLS - taken);
   const onPhone = Math.min(shown.length, PHONE_CELLS - taken);
-  const cells = shown.map((item, at) => {
+  // A registered area draws its own cells, which may stand for several items each.
+  const own = areaById(domain.id);
+  const sits = own?.bandCells(items, linked ? (item) => options.openSource(domain.id, item.source, item) : null) ?? null;
+  const cells = sits?.cells ?? shown.map((item, at) => {
     const status = statusOf(item);
     const facts = factsOf(item, status.words);
     const title = titleOf(item);
@@ -98,7 +103,7 @@ export function areaBand(domain: Domain, items: AttentionItem[], missed: Attenti
   });
   if (missed.length) {
     const lines = unknownLines(getAttention().data).filter((line) => line.source && missed.includes(line.source));
-    const words = `${lines.map((line) => line.words).join(". ")}. Rows may be out of date until a refresh succeeds.`;
+    const words = unreadSentence(lines.map((line) => line.words).join(". "));
     const names = sourceList(missed);
     cells.push(
       press(
@@ -112,21 +117,21 @@ export function areaBand(domain: Domain, items: AttentionItem[], missed: Attenti
   }
 
   const left = (count: number): string => (total > count ? `${total - count} more` : linked ? "Open tab" : "");
-  const wide = left(shown.length);
-  const phone = left(onPhone);
+  const wide = left(sits ? sits.covered : shown.length);
+  const phone = sits ? wide : left(onPhone);
   // "N more" lands on the first item this width does not show: style.css alone knows the width, so ask the cell
   // only a wide board draws. "Open tab" just opens the tab.
   const showRest = (): void => {
     const wideOnly = cells.find((cell) => cell.classList.contains("ob-wide"));
     const narrow = !!wideOnly && getComputedStyle(wideOnly).display === "none";
-    const next = ordered[narrow ? onPhone : shown.length];
+    const next = sits ? undefined : ordered[narrow ? onPhone : shown.length];
     if (next) options.openSource(domain.id, next.source, next);
     else openTab();
   };
   const end = wide || phone
     ? press(
         // On a phone the head has the chevron, so the last line shows there only when items are left.
-        { class: `ob-end${total > onPhone ? "" : " ob-wide"}` },
+        { class: `ob-end${total > (sits ? sits.covered : onPhone) ? "" : " ob-wide"}` },
         `end:${domain.id}`,
         showRest,
         ...(wide === phone ? [el("span", {}, wide)] : [el("span", { class: "ob-wide" }, wide), el("span", { class: "ob-phone" }, phone)]),
@@ -136,11 +141,11 @@ export function areaBand(domain: Domain, items: AttentionItem[], missed: Attenti
     : null;
 
   const words = [countWords(urgent, review), missed.length ? `${sourceList(missed)} could not be read` : ""].filter(Boolean).join(", ");
-  return el("section", { class: "ob-band", "data-area": domain.id, "aria-label": `${name}: ${words}` }, head, el("div", { class: "ob-cells" }, ...cells, end));
+  return el("section", { class: "ob-band", "data-area": domain.id, "aria-label": `${name}: ${words}` }, head, el("div", { class: `ob-cells${own ? ` ${own.bandClass}` : ""}` }, ...cells, end));
 }
 
 /** The place of the Social tab's own list that holds a source, for an item the list does not name. */
-const SOCIAL_PLACE: Partial<Record<AttentionSource, string>> = { social: "posts", streams: "streams", studio: "shorts", shorts: "shorts" };
+const SOCIAL_PLACE: Partial<Record<AttentionSource, string>> = { social: "posts", streams: "streams", studio: "shorts", shorts: "shorts", videos: "videos" };
 
 /** The ids of the Shorts of one episode that are ready to link, from the tracker the Shorts card read. */
 function readyShorts(episode: string): string[] {
@@ -186,6 +191,16 @@ function heldByReview(panel: HTMLElement): boolean {
 }
 
 /**
+ * Leave the Shorts review in *panel*, which hides the tab's body, the way "Open card" does. False when it stays:
+ * it holds unsaved text.
+ */
+export function leaveReview(panel: HTMLElement): boolean {
+  if (heldByReview(panel)) return false;
+  if (panel.querySelector(".srv")) panel.dispatchEvent(new CustomEvent(REVEAL_CARD_EVENT));
+  return true;
+}
+
+/**
  * Put the Social tab's channel switch (AE, HC) on Both, by its own button. An item does not say its channel, so this
  * is for a post that a first search did not find. "asking": the tab has not switched, it asks about unsaved text first.
  */
@@ -204,8 +219,7 @@ export function openOnSocial(panel: HTMLElement, source: AttentionSource, item?:
   const video = item?.source === "shorts" ? reviewVideoOf(item.id) : null;
   if (heldByReview(panel)) return;
   if (video && openShortsReview(video)) return;
-  // The review hides the tab's body until it is left, so leave it the way "Open card" does.
-  if (panel.querySelector(".srv")) panel.dispatchEvent(new CustomEvent(REVEAL_CARD_EVENT));
+  leaveReview(panel);
   const slot = item?.slot ?? item?.dbx_slot;
   const episode = item?.source === "studio" ? item.id.replace(/^studio:/, "") : "";
   // An episode still to go public is on the calendar; a public one is listed by its Shorts that are ready to link.
@@ -215,7 +229,9 @@ export function openOnSocial(panel: HTMLElement, source: AttentionSource, item?:
       ? [item.id.replace(/^streams:/, "stream:")]
       : episode
         ? [`episode:${episode}`, ...readyShorts(episode).map((id) => `link:${id}`)]
-        : [];
+        : item?.slug
+          ? [`video:${item.slug}`]
+          : [];
   const place = `place:${item?.kind === "yt-comments" ? "comments" : SOCIAL_PLACE[source]}`;
   const find = (id: string): HTMLElement | null => panel.querySelector<HTMLElement>(`button[data-open="${CSS.escape(id)}"]`);
   const drawn = (): HTMLElement | null => own.map(find).find((node) => node) ?? null;
@@ -227,7 +243,11 @@ export function openOnSocial(panel: HTMLElement, source: AttentionSource, item?:
     if (channels === "switched") target = search();
   }
   if (target) return target.click();
+  // Several blog posts have no button of their own: the Videos list must not hide them behind the other channel.
+  if (source === "videos" && !own.length && showBothChannels(panel) === "asking") return;
   find(place)?.click();
   // The list shows only a few Shorts: the place itself still opens on the asked episode.
   if (episode) selectEpisode(episode);
+  // So does the schedule: the list stops at three weeks and the calendar at four, a guest is asked for at five.
+  if (item?.source === "streams") selectStream(item.id.replace(/^streams:/, ""));
 }

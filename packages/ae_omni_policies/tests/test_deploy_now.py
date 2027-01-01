@@ -758,7 +758,10 @@ async def test_a_failed_request_write_leaves_the_hold_in_force(
 
 @pytest.mark.parametrize("how", ["raises", "changed"])
 async def test_a_failed_hold_clear_after_the_request_says_so_and_reads_as_held(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, how: str
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
 ) -> None:
     master = await _master(client)
     _busy("s1", "A")
@@ -768,12 +771,15 @@ async def test_a_failed_hold_clear_after_the_request_says_so_and_reads_as_held(
 
     def clear(*_: Any, **__: Any) -> bool:
         if how == "raises":
-            raise deploy_hold.DeployHoldSaveError("read-only disk")
+            raise deploy_hold.DeployHoldSaveError("/data/private-hold.json: read-only disk")
         return False
 
     monkeypatch.setattr(deploy_hold.store(), "clear_if_until", clear)
     refused = await _confirm(client, answer["id"])
     assert refused.status_code == 409 and "request" in refused.text and "saved" in refused.text
+    if how == "raises":
+        assert "private-hold" not in refused.text and "read-only disk" not in refused.text
+        assert "private-hold.json: read-only disk" in caplog.text
     assert deploy_request.store().read() is not None
     assert (await client.get("/v1/ae/deploy/now")).json()["state"] == "held"
     assert _ticket(answer).state() == "used"

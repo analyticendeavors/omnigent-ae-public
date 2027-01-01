@@ -37,11 +37,13 @@
 // it is 60 seconds old, never dropped, and a confirm that cannot stay open says so.
 
 import type { ExtensionContext } from "@omnigent/extension-sdk";
+import { insertBefore, onArea } from "./areas";
 import {
   type AttentionChatAction,
   type AttentionItem,
   type AttentionOverview,
   type AttentionSource,
+  type SharedSource,
   type AttentionBatchTarget,
   type ComplianceReport,
   type PrCard,
@@ -214,6 +216,7 @@ export const GROUPS: Record<AttentionSource, GroupSpec[]> = {
   ],
   studio: [{ key: "studio-link", name: "Shorts ready to link", kinds: ["studio-link"] }],
   shorts: [{ key: "shorts-review", name: "Shorts to review", kinds: ["shorts-review"] }],
+  videos: [{ key: "blog-post", name: "Blog posts to approve", kinds: ["blog-post"] }],
   issues: [
     { key: "issue-hold", name: "Uploads paused", kinds: ["issue-hold"] },
     { key: "issue-sentinel", name: "Workflow failing", kinds: ["issue-sentinel"] },
@@ -229,7 +232,7 @@ export const GROUPS: Record<AttentionSource, GroupSpec[]> = {
     { key: "community-reply", name: "They replied", kinds: ["community-reply"] },
     { key: "community-new", name: "New issues and pull requests", kinds: ["community-new"] },
   ],
-};
+} satisfies Record<SharedSource, GroupSpec[]>;
 
 /** The panel's parent order: the same as `SOURCES` in attention.py. */
 export const SOURCE_ORDER: AttentionSource[] = [
@@ -248,9 +251,14 @@ export const SOURCE_ORDER: AttentionSource[] = [
   "streams",
   "studio",
   "shorts",
+  "videos",
   "issues",
   "community",
 ];
+onArea((area) => {
+  GROUPS[area.id] = area.kinds.map(({ kind, name }) => ({ key: kind, name, kinds: [kind] }));
+  insertBefore(SOURCE_ORDER, area.id, (source) => source === area.sourceBefore);
+});
 
 export interface Line {
   /** The fold id, and the roving key. */

@@ -7,6 +7,13 @@
 
 import type { Choice, FixSpec, ListAnswer, MediaKind, ReadAnswer, StreamView } from "./model";
 
+/** The file on the server is another one than was asked for, or changed while it loaded. */
+export class FileMoved extends Error {
+  constructor() {
+    super("The file changed while it loaded; try again.");
+  }
+}
+
 export interface Saved {
   ok?: boolean;
   rev: number;

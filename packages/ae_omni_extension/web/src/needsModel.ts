@@ -6,9 +6,10 @@
 // counting rule: open, not dismissed, not held by a chat that is still working), so the table,
 // the tab badges, the rail and the verdict can never disagree.
 
-import type { AttentionItem, AttentionOverview, AttentionSource } from "./api";
+import type { AttentionItem, AttentionOverview, AttentionSource, SharedSource } from "./api";
+import { areaById, onArea, registeredAreas } from "./areas";
 import { type Block, buildBlocks, GROUPS, held } from "./attention";
-import { attentionCount, getAttention, SOURCE_NAMES, uncounted, urgentCount } from "./attentionStore";
+import { attentionCount, getAttention, listedAreas, SOURCE_NAMES, uncounted, urgentCount } from "./attentionStore";
 import { CARD_TILES, cardGone, getCards } from "./cardState";
 import { DOMAINS, type DomainId, getTile } from "./tiles";
 
@@ -30,9 +31,13 @@ export const AREA_OF: Record<AttentionSource, DomainId> = {
   streams: "social",
   studio: "social",
   shorts: "social",
+  videos: "social",
   issues: "ship",
   community: "ship",
-};
+} satisfies Record<SharedSource, DomainId>;
+onArea((area) => {
+  AREA_OF[area.id] = area.id;
+});
 
 /** Rows shown under an open source before "Show N more" (2026-11-15: five, since the page has the room). */
 export const ROWS_OPEN = 5;
@@ -256,6 +261,10 @@ export function unknownLines(
   }));
 }
 
+/** An unread line as a sentence. A source whose card is off is not waiting for a refresh: its own words say what to do. */
+export const unreadSentence = (words: string): string =>
+  words.includes("which is off") ? `${words}.` : `${words}. Rows may be out of date until a refresh succeeds.`;
+
 /** The areas that hold a source the newest answer could not read, from the attention store. */
 export function unreadAreas(): Set<DomainId> {
   const out = new Set<DomainId>();
@@ -342,6 +351,12 @@ export function sourceCut(source: AttentionSource): number {
 export function connectedCards(area: DomainId, present?: ReadonlySet<string>): string[] {
   const domain = DOMAINS.find((d) => d.id === area);
   if (!domain) return [];
+  // No tile and no board card: the area is there while the server lists its source (its setting names a repository).
+  if (areaById(area)) {
+    const { data } = getAttention();
+    if (data) listedAreas.set(area, data.sources?.includes(area) ?? false);
+    return listedAreas.get(area) ? domain.cards : [];
+  }
   return domain.cards.filter((id) => {
     if (present && !present.has(id)) return false;
     const tiles = CARD_TILES[id as keyof typeof CARD_TILES] ?? [];
@@ -358,12 +373,13 @@ export interface TabSpec {
 /**
  * The tabs: Overview, one per area that has a connected card, Activity (when the server has the
  * Done route), Services. A server with four or
- * fewer connected cards gets no area tabs (its cards sit on the Overview under the table).
+ * fewer connected cards gets no area tabs (its cards sit on the Overview under the table), unless it
+ * lists a registered area: its items have their page in that tab and nowhere else.
  */
 export function tabsFor(connected: Record<DomainId, string[]>, withActivity = false): TabSpec[] {
   const total = DOMAINS.reduce((sum, domain) => sum + connected[domain.id].length, 0);
   const tabs: TabSpec[] = [{ id: "overview", label: "Overview" }];
-  if (total > AREA_TAB_MIN_CARDS) {
+  if (total > AREA_TAB_MIN_CARDS || registeredAreas().some((area) => connected[area.id]?.length)) {
     for (const domain of DOMAINS) {
       if (connected[domain.id].length) tabs.push({ id: domain.id, label: domain.label });
     }

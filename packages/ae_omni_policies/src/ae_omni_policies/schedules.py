@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
@@ -131,12 +132,18 @@ def name_key(name: object) -> str:
     return str(name or "").strip().casefold()
 
 
-def is_checkin_name(name: object) -> bool:
-    """Whether *name* is a check-in row's name: the bare prefix or ``prefix: label``.
+_CHECKIN_NAMED = re.compile(re.escape(CHECKIN_NAME.casefold()) + r"(?!\w)")
 
-    Anything else, such as ``AE orchestrator check-inX``, is not a check-in.
+
+def is_checkin_name(name: object) -> bool:
+    """Whether *name* starts with the check-in prefix, however it is spaced or punctuated.
+
+    ``AE orchestrator check-inX`` is not a check-in. The server's relay uses the same rule.
     """
-    return isinstance(name, str) and (name == CHECKIN_NAME or name.startswith(_CHECKIN_PREFIX))
+    if not isinstance(name, str):
+        return False
+    plain = " ".join(unicodedata.normalize("NFKC", name).split()).casefold()
+    return _CHECKIN_NAMED.match(plain) is not None
 
 
 def checkin_label(title: str | None) -> str:
@@ -226,7 +233,8 @@ def checkin_prompt(session_id: str, note: str | None) -> str:
     """
     if not session_id or not session_id.strip():
         raise ValueError("a check-in belongs to one chat; give the chat's session id")
-    if note and any(word in note.lower() for word in _NOTE_REFUSED):
+    note = " ".join((note or "").split())
+    if any(word in note.casefold() for word in _NOTE_REFUSED):
         raise ValueError(
             'the focus note may not contain "session_id" or "Hand it to": the prompt names the '
             "chat that owns the check-in, and a note that mimics that clause could point it at "
@@ -234,7 +242,7 @@ def checkin_prompt(session_id: str, note: str | None) -> str:
         )
     lines = ["Scheduled orchestrator check-in."]
     if note:
-        lines.append(f"Focus: {' '.join(note.split())}")
+        lines.append(f"Focus: {note}")
     lines.append(f"{handoff_clause(session_id.strip())}{CHECKIN_TAIL}")
     return " ".join(lines)
 

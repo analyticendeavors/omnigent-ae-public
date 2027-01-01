@@ -4205,3 +4205,35 @@ Claude subagent and a Codex session (6 and 4 findings, all fixed). Same fork bra
 `0871` (2026-12-24): two texts of an ended access row, seen in the browser try. A failed row ran the key's name into the server's sentence with no full stop, and an `unknown` row said "not sure, check first" twice, once from the card and once from the server; the card's own words name the confirmed steps already. Tests in `AeAccessCard.test.tsx`.
 
 `0872` (2026-12-24) keeps a runner status query from freezing the host. The query waits while the runner's launch is pending, and a finished launch leaves that list one event loop pass later. A query in that gap waited on futures that had all ended; `asyncio.gather` and `asyncio.shield` then return without yielding, so the loop in `_handle_runner_status` (`omnigent/host/connect.py`, from an upstream change of 2026-09-23) never let the cleanup run and spun forever. It now yields once per pass. Found in the review of https://github.com/analyticendeavors/omnigent-ae/pull/1081; no freeze on the box was traced to it.
+
+`0873` (2026-12-31) an extension page opens an official site. `isAeOfficialSiteUrl` in `aeExternalUrls.ts` admits https on a .gov host, or on a whole host name the server lists, with a plain path of at most 200 characters or none; no userinfo, port, query, fragment, percent escape, dot segment or punycode label. New `lib/aeLinkHosts.ts` reads the list from `GET /v1/ae/link-hosts` (the server's `AE_LINK_HOSTS`) from `ExtensionPageHost.tsx`, so while an extension page is open, and it is empty until that read succeeds. `useExtensionHostServices.ts` gets the imports and the check. `aeOfficialSiteCases.json` is the shared list of what opens and what does not, run by the web tests and by the server tests in `packages/`. Fork topic branch `official-site-links`.
+
+`0874` (2026-12-30) stops two runners from spinning near 90% CPU for over an hour. While a subagent meta file waited for its spawn record, every poll re-parsed the root transcript and each subagent transcript in full, and some run to 100 MB. The scan now remembers how far it read in each file and parses only the new complete lines; a half-written last line is read again on the next poll, and a shrunk or replaced file is scanned from the start
+
+`0875` (2026-12-30), from the review of `0874`: the scan cache now sits behind a lock, eviction drops the least recently used entry, and a file rewritten in place under the same inode is scanned again from the start when its first 256 bytes differ from the ones remembered
+
+`0876` (2026-12-30), from the Codex review of `0874`: the transcript scan cache holds 4096 files so a busy session with hundreds of subagents stays incremental, a file that vanishes drops its cached ids, and a bare carriage return splits records as the old scan did
+
+`0877` (2026-12-30), from the second Codex review of `0874`: a file rewritten in place is caught by comparing the 256 bytes just before the saved offset, not only its first 256, and a slow worker no longer overwrites a newer cache entry for the same file
+
+`0878` (2026-12-30), the two gaps left open by the reviews of `0874`: the transcript scan now reads a file in full every 10 minutes, so an in-place edit that keeps the 256 bytes before the saved offset lives in the cache at most that long, and a full cache (4096 files) keeps its entries and leaves new files uncached instead of evicting each one just before its next use
+
+`0879` (2026-12-30), from the review of `0878`: a full transcript scan cache drops entries past the rescan interval before it refuses a new file, so files nobody polls any more cannot fill it for good
+
+`0880` (2026-12-30), from the Codex review of `0878`: a read error in the transcript scan drops only the cache entry that call saw, so it cannot remove a newer entry another worker published. Two other points from that review are left as they are: a child registered from a rewritten file before the 10 minute rescan is the same rare in-place edit, and a U+2028 inside a record now parses where the old scan dropped the record
+
+`0881` (2026-12-30): the action dock's two related-chat hooks wake only for the chat lists and the chats read on their own, not for every request-cache event; each key press fires about 50 of those, and each one rescanned the whole cache, so typing slowed as a chat stayed open and the cache grew
+
+`0882` (2026-12-31): the folder strip of the New session screen holds a three-way Git mode switch (Ask me, When ready, Through to main), so a chat can start on the mode the owner wants. It starts on Ask on every visit. A pick other than Ask is written after the create answers and before the first message, waiting at most three seconds; a refusal or no answer shows a toast and the chat starts anyway. The switch, its fit on a narrow strip and the write live in new files; `NewChatDialog.tsx` gains 16 lines
+
+`0883` (2026-12-31), from the review of `0882`: a change of project drops the New session screen's pick for good, and a pick handed back by a failed create shows only on the page that create went to. The mode write is aborted at three seconds and a late answer never reaches the Git chip, which reads the server again instead; an answer in time, and the chip's own write, first cancel reads already in flight. Only a 4xx answer says the chat is on Ask me to merge. The mode is written before the saved draft is cleared
+
+`0884` (2026-12-31): a check-in stays with the chat that owns it. An API edit of a check-in prompt keeps the owner, a check-in with no owner opens no chat, and a gone owner gets one new chat before the row is paused
+
+`0885` (2026-12-31): review fixes on `0884` (name prefix, white space before the refusal, hop limit, deleted row, rename writes no prompt)
+
+`0886` (2027-01-01): the Send card's third choice, "Send it, and always allow these two", is a full-width tile of its own, for our own server's card only (Codex pop-ups now name that server too). A note that came without asking links its sending chat and, while the pair is on, shows "Sent without asking" with Stop
+
+`0887` (2027-01-01): an extension page learns which item its address asks for. `?open=<id>` (at most 200 characters of letters, digits and `: _ . -`) is sent to the frame as the host event `navigation.open`, after `activate` and on each later change, then removed by a replace. New `services/useAeOpenTarget.ts` holds it; `ExtensionPageHost.tsx` passes its events on, `ExtensionViewHost.tsx` gains one callback after the events are sent, and the SDK gains `navigation.onOpen`. The sign-in redirect keeps the whole address, so it keeps this too
+
+`0888` (2027-01-01): `aeExternalUrls.ts` admits two more shapes, `https://studio.youtube.com/channel/<channel id>/comments` and `https://github.com/analyticendeavors/<repo>/actions/runs/<digits>`, both exact, with no query, fragment or trailing slash. The desktop app has no list of its own: it hands what the page opens to the system browser

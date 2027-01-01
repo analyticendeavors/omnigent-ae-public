@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:34:30 -0800
+Subject: [PATCH] [ae-patch] Fix the second review round on the transcript scan
+ (0874)
+
+A rewrite in place is caught by comparing the 256 bytes before the saved offset, and a slow worker no longer overwrites a newer cache entry.
+---
+ omnigent/harnesses/claude_native/forwarder.py | 49 ++++++++++++-------
+ .../forwarder/test_subagent_discovery.py      | 15 ++++++
+ 2 files changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index 0ccf13c3ed722f2e419fad8ba393d16a8fd38fb3..22d7fc577e25df6bfd9fcc033a5af9a318d2bd03 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2498,7 +2498,7 @@ async def _forward_one_subagent(
+ # grow, so a poll reads just the new bytes instead of the whole file (a long
+ # subagent transcript runs to 100 MB and was re-parsed on every poll).
+ _TRANSCRIPT_SCAN_CACHE_LIMIT = 4096
+-_TRANSCRIPT_HEAD_BYTES = 256
++_TRANSCRIPT_WINDOW_BYTES = 256
+ _transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, bytes, frozenset[str]]] = {}
+ _transcript_scan_lock = threading.Lock()
+ 
+@@ -2553,19 +2553,23 @@ def _tool_use_ids_in_transcript(
+     try:
+         with transcript_path.open("rb") as handle:
+             stat = os.fstat(handle.fileno())
+-            head = handle.read(_TRANSCRIPT_HEAD_BYTES)
+             with _transcript_scan_lock:
+                 cached = _transcript_scan_cache.get(key)
+-            offset, known = 0, frozenset()
+-            if (
+-                cached is not None
+-                and cached[1] == stat.st_ino
+-                and cached[0] <= stat.st_size
+-                and head.startswith(cached[2])
+-            ):
+-                offset, known = cached[0], cached[3]
+-            handle.seek(offset)
+-            data = handle.read()
++            offset, known, window = 0, frozenset(), b""
++            if cached is not None and cached[1] == stat.st_ino and cached[0] <= stat.st_size:
++                # Read the bytes just before the saved offset too: if they differ, the file
++                # was rewritten in place and everything saved from it is stale.
++                back = len(cached[2])
++                handle.seek(cached[0] - back)
++                raw = handle.read()
++                if raw[:back] == cached[2]:
++                    offset, known, window = cached[0], cached[3], cached[2]
++                    data = raw[back:]
++                else:
++                    handle.seek(0)
++                    data = handle.read()
++            else:
++                data = handle.read()
+     except OSError:
+         with _transcript_scan_lock:
+             _transcript_scan_cache.pop(key, None)
+@@ -2573,13 +2577,22 @@ def _tool_use_ids_in_transcript(
+     cut = data.rfind(b"\n") + 1
+     complete, tail = data[:cut], data[cut:]
+     found = set(known)
+-    found |= _spawn_ids_in_lines(complete.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains)
++    found |= _spawn_ids_in_lines(
++        complete.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains
++    )
+     with _transcript_scan_lock:
+-        # Re-insert so the dict order is least recently used first.
+-        _transcript_scan_cache.pop(key, None)
+-        _transcript_scan_cache[key] = (offset + cut, stat.st_ino, head, frozenset(found))
+-        while len(_transcript_scan_cache) > _TRANSCRIPT_SCAN_CACHE_LIMIT:
+-            _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)), None)
++        # Another worker may have published a newer state for this file while this one read.
++        # Keep theirs; this call still returns its own, complete result.
++        if _transcript_scan_cache.get(key) is cached:
++            _transcript_scan_cache.pop(key, None)
++            _transcript_scan_cache[key] = (
++                offset + cut,
++                stat.st_ino,
++                (window + complete)[-_TRANSCRIPT_WINDOW_BYTES:],
++                frozenset(found),
++            )
++            while len(_transcript_scan_cache) > _TRANSCRIPT_SCAN_CACHE_LIMIT:
++                _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)), None)
+     if tail.strip():
+         found |= _spawn_ids_in_lines(tail.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains)
+     return found
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index 0f2f9d3e093256e4dbf621387406ceb6449e1ab6..6d0c62fc125c798877e801bc7efc6d87d7547d40 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -883,3 +883,18 @@ def test_transcript_scan_does_not_reread_the_cached_prefix(tmp_path: Path) -> No
+         "a" * 40,
+         "c",
+     }
++
++
++def test_transcript_scan_rereads_a_rewrite_that_keeps_the_first_bytes(tmp_path: Path) -> None:
++    """A same-inode rewrite that keeps a long opening but changes later bytes is rescanned."""
++    path = tmp_path / "t.jsonl"
++    filler = json.dumps({"type": "user", "message": {"content": "x" * 600}}) + "\n"
++    path.write_text(filler + _spawn_line("old") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"old"}
++    with path.open("r+", encoding="utf-8") as handle:
++        handle.write(filler + _spawn_line("new") + "\n" + _spawn_line("more") + "\n")
++        handle.truncate()
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++        "new",
++        "more",
++    }

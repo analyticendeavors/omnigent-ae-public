@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:21:11 -0800
+Subject: [PATCH] [ae-patch] Let an extension page open an official site
+
+The host opens only allowlisted links, so a button on an extension page to an official site was refused. isAeOfficialSiteUrl admits https on a .gov host, whose registration is restricted to governments, and on the whole host names the server lists, none by default. The list comes from GET /v1/ae/link-hosts while an extension page is open, so no request runs inside the click; until it loads, or when the read fails or the answer is malformed, only .gov hosts open. The path is plain and at most 200 characters, with no userinfo, port, query, fragment or percent escape, and a punycode label is refused. aeOfficialSiteCases.json lists what opens and what does not, for the web and the server tests alike.
+---
+ web/src/extensions/ExtensionPageHost.tsx      |   3 +
+ ...useExtensionHostServices.aeGithub.test.tsx | 115 ++++++-
+ .../services/useExtensionHostServices.ts      |   5 +-
+ web/src/lib/aeExternalUrls.test.ts            |  48 +++
+ web/src/lib/aeExternalUrls.ts                 |  42 +++
+ web/src/lib/aeLinkHosts.ts                    |  58 ++++
+ web/src/lib/aeOfficialSiteCases.json          | 287 ++++++++++++++++++
+ 7 files changed, 556 insertions(+), 2 deletions(-)
+ create mode 100644 web/src/lib/aeLinkHosts.ts
+ create mode 100644 web/src/lib/aeOfficialSiteCases.json
+
+diff --git a/web/src/extensions/ExtensionPageHost.tsx b/web/src/extensions/ExtensionPageHost.tsx
+index 1e6b898b0c2bce89e220d1eef5aa11dbb0500b64..764d534bf37141e55abb8d8b99cff6acfd6cdd6d 100644
+--- a/web/src/extensions/ExtensionPageHost.tsx
++++ b/web/src/extensions/ExtensionPageHost.tsx
+@@ -1,9 +1,12 @@
++import { useAeLinkHosts } from "@/lib/aeLinkHosts";
+ import type { ResolvedExtensionPage } from "./types";
+ import { useRefreshExtensions } from "./ExtensionProvider";
+ import { ExtensionViewHost } from "./ExtensionViewHost";
+ import { useExtensionHostServices } from "./services/useExtensionHostServices";
+ 
+ export function ExtensionPageHost({ resolved }: { resolved: ResolvedExtensionPage }) {
++  // Loaded with the page, so the list is there before a click (omnigent-ae patch).
++  useAeLinkHosts();
+   const refresh = useRefreshExtensions();
+   const { methods, events } = useExtensionHostServices(resolved.extension);
+   return (
+diff --git a/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx b/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
+index cc8a237017f0c7f7b0f7806f6b0a9ac42ebad87f..cc6fadfc2bab941c57086f3db39c1407aa902b68 100644
+--- a/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
++++ b/web/src/extensions/services/useExtensionHostServices.aeGithub.test.tsx
+@@ -3,7 +3,7 @@
+ // and still refuses every other URL it did not hand out. P27 (2026-09-27): a
+ // tab the browser blocked rejects with PopupBlocked instead of passing as opened.
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { renderHook } from "@testing-library/react";
++import { renderHook, waitFor } from "@testing-library/react";
+ import type { ReactNode } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { ExtensionCatalogItem } from "../types";
+@@ -16,6 +16,8 @@ vi.mock("@/lib/identity", () => ({
+ vi.mock("@/lib/host", () => ({ getOmnigentServerIdentity: () => "server-a" }));
+ vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
+ 
++import { authenticatedFetch } from "@/lib/identity";
++import { AE_LINK_HOSTS_QUERY_KEY, useAeLinkHosts } from "@/lib/aeLinkHosts";
+ import { useExtensionHostServices } from "./useExtensionHostServices";
+ 
+ function extensionWith(permissions: ExtensionCatalogItem["permissions"]): ExtensionCatalogItem {
+@@ -299,3 +301,114 @@ describe("navigation.openExternal and the livestream video links", () => {
+     expect(open).not.toHaveBeenCalled();
+   });
+ });
++
++describe("navigation.openExternal and official site links", () => {
++  let open: ReturnType<typeof vi.spyOn>;
++
++  beforeEach(() => {
++    open = vi.spyOn(window, "open").mockReturnValue({ opener: window } as unknown as Window);
++  });
++
++  afterEach(() => {
++    open.mockRestore();
++    vi.mocked(authenticatedFetch).mockReset();
++    queryClient.clear();
++  });
++
++  const answer = (body: unknown, status = 200) =>
++    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(body), { status }));
++
++  // As `ExtensionPageHost` uses them: the list loads beside the host methods.
++  function openSiteLinks() {
++    const { result } = renderHook(
++      () => {
++        useAeLinkHosts();
++        return useExtensionHostServices(extensionWith(["navigation"]));
++      },
++      { wrapper },
++    );
++    return result.current.methods["navigation.openExternal"];
++  }
++
++  async function settled() {
++    const method = openSiteLinks();
++    await waitFor(() =>
++      expect(queryClient.getQueryState(AE_LINK_HOSTS_QUERY_KEY)?.status).not.toBe("pending"),
++    );
++    return method;
++  }
++
++  it("opens a .gov page before the list has loaded and refuses a listed host until then", async () => {
++    vi.mocked(authenticatedFetch).mockReturnValue(new Promise(() => {}));
++    const method = openSiteLinks();
++    await expect(
++      method?.({ url: "https://records.example-state.gov/home/Login" }, signal()),
++    ).resolves.toBeNull();
++    await expect(method?.({ url: "https://contoso.example" }, signal())).rejects.toMatchObject({
++      code: "PermissionDenied",
++    });
++  });
++
++  it("opens a listed host and refuses an unlisted one, without a fetch in the click", async () => {
++    answer({ hosts: ["contoso.example"] });
++    const method = await settled();
++    const reads = vi.mocked(authenticatedFetch).mock.calls.length;
++    await expect(method?.({ url: "https://contoso.example" }, signal())).resolves.toBeNull();
++    expect(open).toHaveBeenCalledWith("https://contoso.example", "_blank");
++    await expect(method?.({ url: "https://unlisted.example" }, signal())).rejects.toMatchObject({
++      code: "PermissionDenied",
++    });
++    expect(authenticatedFetch).toHaveBeenCalledTimes(reads);
++    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/ae/link-hosts", { method: "GET" });
++  });
++
++  it.each([
++    ["a failed read", {}, 500],
++    ["a malformed answer", { hosts: "contoso.example" }, 200],
++    ["an empty answer", null, 200],
++  ])("refuses a listed host after %s", async (_name, body, status) => {
++    answer(body, status);
++    const method = await settled();
++    await expect(method?.({ url: "https://contoso.example" }, signal())).rejects.toMatchObject({
++      code: "PermissionDenied",
++    });
++    expect(open).not.toHaveBeenCalled();
++  });
++
++  it("refuses a listed host once a later read fails", async () => {
++    answer({ hosts: ["contoso.example"] });
++    const method = await settled();
++    answer({}, 500);
++    await queryClient.refetchQueries({ queryKey: AE_LINK_HOSTS_QUERY_KEY });
++    await expect(method?.({ url: "https://contoso.example" }, signal())).rejects.toMatchObject({
++      code: "PermissionDenied",
++    });
++  });
++
++  it("reads again 30 seconds after a failure and 5 minutes after a good read", async () => {
++    vi.useFakeTimers();
++    try {
++      answer({}, 500);
++      const method = openSiteLinks();
++      const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
++      const press = () => method?.({ url: "https://contoso.example" }, signal());
++      await advance(100);
++      await expect(press()).rejects.toMatchObject({ code: "PermissionDenied" });
++
++      answer({ hosts: ["contoso.example"] });
++      await advance(30_000);
++      await expect(press()).resolves.toBeNull();
++
++      // The server drops the host: the open page follows at the next read.
++      answer({ hosts: [] });
++      const reads = vi.mocked(authenticatedFetch).mock.calls.length;
++      await advance(4 * 60_000);
++      expect(authenticatedFetch).toHaveBeenCalledTimes(reads);
++      await advance(60_000);
++      expect(authenticatedFetch).toHaveBeenCalledTimes(reads + 1);
++      await expect(press()).rejects.toMatchObject({ code: "PermissionDenied" });
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++});
+diff --git a/web/src/extensions/services/useExtensionHostServices.ts b/web/src/extensions/services/useExtensionHostServices.ts
+index 3a39000ee263ce4de227bf9ffc77025deec8c763..1b22a03097307d8bc82bf34daede6f2b586acacf 100644
+--- a/web/src/extensions/services/useExtensionHostServices.ts
++++ b/web/src/extensions/services/useExtensionHostServices.ts
+@@ -10,10 +10,12 @@ import {
+   isAeFabricAdminLinkUrl,
+   isAeGithubLinkUrl,
+   isAeLinkedinShareUrl,
++  isAeOfficialSiteUrl,
+   isAeSharepointFileUrl,
+   isAeYoutubePostsUrl,
+   isAeYoutubeVideoUrl,
+ } from "@/lib/aeExternalUrls";
++import { readAeLinkHosts } from "@/lib/aeLinkHosts";
+ import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+ import { useNavigate } from "@/lib/routing";
+ import type { ExtensionCatalogItem, ExtensionPullRequest } from "../types";
+@@ -137,7 +139,8 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
+             !isAeLinkedinShareUrl(url) &&
+             !isAeYoutubePostsUrl(url) &&
+             !isAeYoutubeVideoUrl(url) &&
+-            !isAeSharepointFileUrl(url))
++            !isAeSharepointFileUrl(url) &&
++            !isAeOfficialSiteUrl(url, readAeLinkHosts(queryClient)))
+         ) {
+           throw new ExtensionHostServiceError(
+             "PermissionDenied",
+diff --git a/web/src/lib/aeExternalUrls.test.ts b/web/src/lib/aeExternalUrls.test.ts
+index fecb526891e05637cc496af1295392f9dcf70ff6..4282d5b4edcd9a52051c0d1597af762fccfa21b8 100644
+--- a/web/src/lib/aeExternalUrls.test.ts
++++ b/web/src/lib/aeExternalUrls.test.ts
+@@ -5,10 +5,13 @@ import {
+   isAeFabricAdminLinkUrl,
+   isAeGithubLinkUrl,
+   isAeLinkedinShareUrl,
++  isAeOfficialSiteUrl,
+   isAeSharepointFileUrl,
+   isAeYoutubePostsUrl,
+   isAeYoutubeVideoUrl,
+ } from "./aeExternalUrls";
++import { AE_LINK_HOSTS_MAX, parseAeLinkHosts } from "./aeLinkHosts";
++import officialSites from "./aeOfficialSiteCases.json";
+ 
+ describe("isAeGithubLinkUrl", () => {
+   it.each([
+@@ -465,3 +468,48 @@ describe("isAeSharepointFileUrl", () => {
+     expect(isAeSharepointFileUrl("https://contoso.sharepoint.com/sites/t/a{b.mp4")).toBe(false);
+   });
+ });
++
++describe("isAeOfficialSiteUrl", () => {
++  // The same list is read by the server's tests, so the two sides cannot drift.
++  it.each(officialSites.cases)("$name", ({ url, opens }) => {
++    expect(isAeOfficialSiteUrl(url, officialSites.listed)).toBe(opens);
++  });
++
++  it.each(officialSites.cases)("$name, with no listed host", ({ url, opens }) => {
++    const host = /^https:\/\/([^/]+)/.exec(url)?.[1] ?? "";
++    expect(isAeOfficialSiteUrl(url)).toBe(opens && host.endsWith(".gov"));
++  });
++
++  it.each([undefined, null, 1, {}, ["https://www.example-agency.gov"]])(
++    "refuses the non-string %j",
++    (url) => {
++      expect(isAeOfficialSiteUrl(url)).toBe(false);
++    },
++  );
++});
++
++describe("parseAeLinkHosts", () => {
++  it("keeps a list of well-formed names", () => {
++    expect(parseAeLinkHosts(officialSites.listed)).toEqual(officialSites.listed);
++  });
++
++  it.each([...officialSites.malformedEntries, 1, null])(
++    "reads a list holding %j as no list",
++    (entry) => {
++      expect(parseAeLinkHosts([...officialSites.listed, entry])).toEqual([]);
++    },
++  );
++
++  it.each([undefined, null, "contoso.example", { 0: "contoso.example" }])(
++    "reads %j as no list",
++    (value) => {
++      expect(parseAeLinkHosts(value)).toEqual([]);
++    },
++  );
++
++  it("refuses a list that is too long", () => {
++    const hosts = Array.from({ length: AE_LINK_HOSTS_MAX + 1 }, (_, i) => `h${i}.example`);
++    expect(parseAeLinkHosts(hosts)).toEqual([]);
++    expect(parseAeLinkHosts(hosts.slice(1))).toHaveLength(AE_LINK_HOSTS_MAX);
++  });
++});
+diff --git a/web/src/lib/aeExternalUrls.ts b/web/src/lib/aeExternalUrls.ts
+index 7ac8e28525464ecf6472ba750803bbd2d732d751..39606dd18d45623ad41982c4ecc39143307981de 100644
+--- a/web/src/lib/aeExternalUrls.ts
++++ b/web/src/lib/aeExternalUrls.ts
+@@ -306,6 +306,48 @@ export function isAeSharepointFileUrl(url: unknown): url is string {
+   }
+ }
+ 
++// Official site links (omnigent-ae patch, 2026-12-31). Two kinds of host are
++// admitted: any name under .gov, whose registration is restricted to
++// governments, and the exact host names the server lists (`lib/aeLinkHosts.ts`,
++// none by default). It is https with a lower-case scheme and host, and no
++// userinfo, port, query, fragment, whitespace or trailing dot. A punycode label
++// (xn--) is refused so a lookalike cannot show in the address bar as Unicode. A
++// path is at most 200 characters of letters, digits and `. _ ~ / -`, so no
++// percent escape, with no `//` and no `.` or `..` segment. The link only opens a
++// page and carries nothing.
++// Each label but the last ends at a dot, so the match stays linear.
++const OFFICIAL_SITE_LINK =
++  /^https:\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\/[A-Za-z0-9._~/-]{0,199})?$/;
++const OFFICIAL_SITE_HOST_MAX = 253;
++const OFFICIAL_SITE_URL_MAX = "https://".length + OFFICIAL_SITE_HOST_MAX + 200;
++
++/**
++ * True for an https page on a .gov host or on one of `listedHosts` (whole names,
++ * compared exactly), with a plain path of at most 200 characters or none, and
++ * nothing else.
++ */
++export function isAeOfficialSiteUrl(
++  url: unknown,
++  listedHosts: readonly string[] = [],
++): url is string {
++  if (typeof url !== "string" || url.length > OFFICIAL_SITE_URL_MAX) return false;
++  const match = OFFICIAL_SITE_LINK.exec(url);
++  if (!match) return false;
++  const [, host, path = ""] = match;
++  if (host.length > OFFICIAL_SITE_HOST_MAX) return false;
++  if (!host.endsWith(".gov") && !listedHosts.includes(host)) return false;
++  if (host.split(".").some((label) => label.startsWith("xn--"))) return false;
++  if (path.includes("//") || path.split("/").some((s) => s === "." || s === "..")) return false;
++  // The browser must read the string as the same URL, character for character
++  // (a bare host reads back with its slash).
++  try {
++    const href = new URL(url).href;
++    return href === url || (!path && href === `${url}/`);
++  } catch {
++    return false;
++  }
++}
++
+ /** The error code `navigation.openExternal` rejects with when no tab opened. */
+ export const AE_POPUP_BLOCKED = "PopupBlocked";
+ 
+diff --git a/web/src/lib/aeLinkHosts.ts b/web/src/lib/aeLinkHosts.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bd9b2a4fe25cc48c3871f4ecee04bc8ee418f36
+--- /dev/null
++++ b/web/src/lib/aeLinkHosts.ts
+@@ -0,0 +1,58 @@
++// The extra hosts an extension page may open (omnigent-ae patch, 2026-12-31):
++// `hosts` from `GET /v1/ae/link-hosts`, the server's `AE_LINK_HOSTS`. It is read
++// before any click, because a fetch inside the click would trip the pop-up
++// blocker. Until it has loaded, and when it fails or is malformed, the list is
++// empty, so only .gov hosts open (`isAeOfficialSiteUrl` in `aeExternalUrls.ts`).
++// An open page reads it again, so a dropped host closes and a failed read heals.
++
++import { type QueryClient, useQuery } from "@tanstack/react-query";
++import { authenticatedFetch } from "@/lib/identity";
++
++export const AE_LINK_HOSTS_QUERY_KEY = ["ae", "link-hosts"] as const;
++
++export const AE_LINK_HOSTS_MAX = 32;
++const REFETCH_MS = 5 * 60_000;
++const REFETCH_AFTER_FAILURE_MS = 30_000;
++// A whole host name of two or more labels; the last starts with a letter, so no
++// IP address passes, and has at least two characters.
++const LINK_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/;
++
++function isLinkHost(host: unknown): host is string {
++  return (
++    typeof host === "string" &&
++    host.length <= 253 &&
++    LINK_HOST.test(host) &&
++    !host.split(".").some((label) => label.startsWith("xn--"))
++  );
++}
++
++/** An answer's `hosts`; none when it is no list, too long, or holds a malformed entry. */
++export function parseAeLinkHosts(value: unknown): string[] {
++  if (!Array.isArray(value) || value.length > AE_LINK_HOSTS_MAX) return [];
++  return value.every(isLinkHost) ? value : [];
++}
++
++async function fetchAeLinkHosts(): Promise<string[]> {
++  const res = await authenticatedFetch("/v1/ae/link-hosts", { method: "GET" });
++  if (!res.ok) throw new Error(`GET /v1/ae/link-hosts answered ${res.status}`);
++  const answer = (await res.json()) as { hosts?: unknown } | null;
++  return parseAeLinkHosts(answer?.hosts);
++}
++
++/** Load the list while an extension page is open. */
++export function useAeLinkHosts(): void {
++  useQuery({
++    queryKey: AE_LINK_HOSTS_QUERY_KEY,
++    queryFn: fetchAeLinkHosts,
++    staleTime: 60_000,
++    refetchInterval: (query) =>
++      query.state.status === "error" ? REFETCH_AFTER_FAILURE_MS : REFETCH_MS,
++    retry: false,
++  });
++}
++
++/** The loaded list, or none while it is not loaded or its last read failed. */
++export function readAeLinkHosts(queryClient: QueryClient): readonly string[] {
++  const state = queryClient.getQueryState<string[]>(AE_LINK_HOSTS_QUERY_KEY);
++  return state?.status === "success" ? (state.data ?? []) : [];
++}
+diff --git a/web/src/lib/aeOfficialSiteCases.json b/web/src/lib/aeOfficialSiteCases.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7ab32e0238f59e949d624244ed6d7e2ba624e98
+--- /dev/null
++++ b/web/src/lib/aeOfficialSiteCases.json
+@@ -0,0 +1,287 @@
++{
++  "listed": [
++    "contoso.example",
++    "www.contoso.example",
++    "portal.fabrikam.example"
++  ],
++  "malformedEntries": [
++    "",
++    "*.contoso.example",
++    "*",
++    "Contoso.example",
++    "contoso.example:443",
++    "https://contoso.example",
++    "contoso.example/",
++    "contoso.example.",
++    "xn--abc.example",
++    "-contoso.example",
++    "contoso",
++    "192.0.2.1",
++    "a..example",
++    "portal.a",
++    "con toso.example",
++    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example"
++  ],
++  "cases": [
++    {
++      "name": "a state records sign-in",
++      "url": "https://records.example-state.gov/home/Login",
++      "opens": true
++    },
++    {
++      "name": "a city permits page",
++      "url": "https://permits.example-city.gov/applications",
++      "opens": true
++    },
++    {
++      "name": "a .gov root with its slash",
++      "url": "https://registry.example-state.gov/",
++      "opens": true
++    },
++    {
++      "name": "an agency page",
++      "url": "https://www.example-agency.gov/forms",
++      "opens": true
++    },
++    {
++      "name": "a bare .gov host",
++      "url": "https://www.example-county.gov",
++      "opens": true
++    },
++    {
++      "name": "a listed host with www",
++      "url": "https://www.contoso.example",
++      "opens": true
++    },
++    {
++      "name": "a listed host without www",
++      "url": "https://contoso.example/",
++      "opens": true
++    },
++    {
++      "name": "a listed host with a path",
++      "url": "https://contoso.example/pay",
++      "opens": true
++    },
++    {
++      "name": "a second listed host",
++      "url": "https://portal.fabrikam.example/",
++      "opens": true
++    },
++    {
++      "name": "a path of exactly 200 characters",
++      "url": "https://www.example-agency.gov/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++      "opens": true
++    },
++    {
++      "name": "http",
++      "url": "http://www.example-agency.gov/forms",
++      "opens": false
++    },
++    {
++      "name": "an upper case scheme",
++      "url": "HTTPS://www.example-agency.gov",
++      "opens": false
++    },
++    {
++      "name": ".gov as a middle label",
++      "url": "https://x.gov.evil.example",
++      "opens": false
++    },
++    {
++      "name": "a name that only ends in gov",
++      "url": "https://evilgov",
++      "opens": false
++    },
++    {
++      "name": "a .gov look-alike",
++      "url": "https://evil-gov.example/",
++      "opens": false
++    },
++    {
++      "name": "bare gov",
++      "url": "https://gov/",
++      "opens": false
++    },
++    {
++      "name": "userinfo",
++      "url": "https://user:@www.example-agency.gov/",
++      "opens": false
++    },
++    {
++      "name": "a port",
++      "url": "https://www.example-agency.gov:8443/",
++      "opens": false
++    },
++    {
++      "name": "the default port",
++      "url": "https://www.example-agency.gov:443/",
++      "opens": false
++    },
++    {
++      "name": "a query",
++      "url": "https://www.example-agency.gov/forms?x=1",
++      "opens": false
++    },
++    {
++      "name": "a bare question mark",
++      "url": "https://www.example-agency.gov/forms?",
++      "opens": false
++    },
++    {
++      "name": "a fragment",
++      "url": "https://www.example-agency.gov/forms#top",
++      "opens": false
++    },
++    {
++      "name": "a bare hash",
++      "url": "https://www.example-agency.gov/forms#",
++      "opens": false
++    },
++    {
++      "name": "a punycode first label",
++      "url": "https://xn--agency-abc.gov/",
++      "opens": false
++    },
++    {
++      "name": "a punycode middle label",
++      "url": "https://www.xn--agency-abc.gov/",
++      "opens": false
++    },
++    {
++      "name": "a trailing dot on the host",
++      "url": "https://www.example-agency.gov./",
++      "opens": false
++    },
++    {
++      "name": "an upper case host",
++      "url": "https://WWW.example-agency.gov/",
++      "opens": false
++    },
++    {
++      "name": "a percent sign",
++      "url": "https://www.example-agency.gov/a%20b",
++      "opens": false
++    },
++    {
++      "name": "a dot segment",
++      "url": "https://www.example-agency.gov/a/./b",
++      "opens": false
++    },
++    {
++      "name": "a dot dot segment",
++      "url": "https://www.example-agency.gov/a/../b",
++      "opens": false
++    },
++    {
++      "name": "a trailing dot dot",
++      "url": "https://www.example-agency.gov/a/..",
++      "opens": false
++    },
++    {
++      "name": "a double slash in the path",
++      "url": "https://www.example-agency.gov/a//b",
++      "opens": false
++    },
++    {
++      "name": "a path of 201 characters",
++      "url": "https://www.example-agency.gov/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++      "opens": false
++    },
++    {
++      "name": "a backslash",
++      "url": "https://www.example-agency.gov\\payments",
++      "opens": false
++    },
++    {
++      "name": "a trailing newline",
++      "url": "https://www.example-agency.gov/forms\n",
++      "opens": false
++    },
++    {
++      "name": "a leading space",
++      "url": " https://www.example-agency.gov/forms",
++      "opens": false
++    },
++    {
++      "name": "an unlisted subdomain of a listed host",
++      "url": "https://api.contoso.example/",
++      "opens": false
++    },
++    {
++      "name": "a listed host as a prefix of another",
++      "url": "https://contoso.example.evil.example/",
++      "opens": false
++    },
++    {
++      "name": "a javascript URL",
++      "url": "javascript:alert(1)",
++      "opens": false
++    },
++    {
++      "name": "an empty string",
++      "url": "",
++      "opens": false
++    },
++    {
++      "name": "an unlisted host",
++      "url": "https://unlisted.example/",
++      "opens": false
++    },
++    {
++      "name": "http on a listed host",
++      "url": "http://contoso.example/",
++      "opens": false
++    },
++    {
++      "name": "userinfo on a listed host",
++      "url": "https://user@contoso.example/",
++      "opens": false
++    },
++    {
++      "name": "a port on a listed host",
++      "url": "https://contoso.example:8443/",
++      "opens": false
++    },
++    {
++      "name": "a query on a listed host",
++      "url": "https://contoso.example/pay?x=1",
++      "opens": false
++    },
++    {
++      "name": "a fragment on a listed host",
++      "url": "https://contoso.example/pay#top",
++      "opens": false
++    },
++    {
++      "name": "a percent sign on a listed host",
++      "url": "https://contoso.example/a%20b",
++      "opens": false
++    },
++    {
++      "name": "a dot segment on a listed host",
++      "url": "https://contoso.example/a/../b",
++      "opens": false
++    },
++    {
++      "name": "a double slash on a listed host",
++      "url": "https://contoso.example/a//b",
++      "opens": false
++    },
++    {
++      "name": "a trailing dot on a listed host",
++      "url": "https://contoso.example./",
++      "opens": false
++    },
++    {
++      "name": "an upper case listed host",
++      "url": "https://CONTOSO.example/",
++      "opens": false
++    },
++    {
++      "name": "a path of 201 characters on a listed host",
++      "url": "https://contoso.example/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++      "opens": false
++    }
++  ]
++}

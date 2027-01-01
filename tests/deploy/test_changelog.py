@@ -522,3 +522,106 @@ def test_just_changelog_check_covers_the_whole_branch(repo: Path) -> None:
         text=True,
     )
     assert done.returncode == 0, done.stderr
+
+
+# ── the optional package public releases delete (2026-12-31) ─────────────────────────────────
+
+PRIVATE_CODE = "packages/ae_private/src/ae_private/x.py"
+PRIVATE_NOTE = "packages/ae_private/changelog.d/topic.md"
+PUBLIC_NOTE = "docs/changelog.d/topic.md"
+
+
+@pytest.mark.parametrize("note", [None, PRIVATE_NOTE])
+def test_a_private_only_change_needs_no_fragment(repo: Path, note: str | None) -> None:
+    branch(repo)
+    write(repo, PRIVATE_CODE, "X = 1\n")
+    if note:
+        write(repo, note, fragment())
+    commit(repo)
+    assert check(repo).returncode == 0
+
+
+@pytest.mark.parametrize("feature", ["sidebar", "none"])
+def test_a_public_fragment_beside_only_private_files_is_refused(repo: Path, feature: str) -> None:
+    branch(repo)
+    write(repo, PRIVATE_CODE, "X = 1\n")
+    write(repo, PUBLIC_NOTE, fragment(feature, ENTRY))
+    commit(repo)
+    got = check(repo)
+    assert got.returncode == 1 and "packages/ae_private/changelog.d/" in got.stderr
+
+
+def test_a_docs_edit_does_not_make_a_public_note_right(repo: Path) -> None:
+    branch(repo)
+    write(repo, PRIVATE_CODE, "X = 1\n")
+    write(repo, "docs/other.md", "Text.\n")
+    write(repo, PUBLIC_NOTE, fragment())
+    commit(repo)
+    got = check(repo)
+    assert got.returncode == 1 and "packages/ae_private/changelog.d/" in got.stderr
+
+
+@pytest.mark.parametrize("name", ["topic", "renamed"])
+def test_a_private_note_never_moves_to_the_public_ones(repo: Path, name: str) -> None:
+    write(repo, PRIVATE_NOTE, fragment())
+    commit(repo)
+    branch(repo)
+    (repo / PRIVATE_NOTE).unlink()
+    write(repo, PUBLIC_NOTE.replace("topic", name), fragment())
+    write(repo, "scripts/tool.py", "print(4)\n")
+    commit(repo)
+    got = check(repo)
+    assert got.returncode == 1 and "never moves here" in got.stderr
+
+
+def test_a_private_note_is_not_added_to_an_older_public_one(repo: Path) -> None:
+    write(repo, PRIVATE_NOTE, fragment("sidebar", ENTRY_2))
+    with_old_fragment(repo, "old")
+    (repo / PRIVATE_NOTE).unlink()
+    write(repo, "docs/changelog.d/old.md", fragment("sidebar", ENTRY_2))
+    commit(repo)
+    got = check(repo)
+    assert got.returncode == 1 and "never moves here" in got.stderr
+
+
+def test_a_public_note_may_be_corrected_beside_a_private_edit(repo: Path) -> None:
+    with_old_fragment(repo, "old")
+    write(repo, "docs/changelog.d/old.md", fragment("sidebar", ENTRY_2))
+    write(repo, PRIVATE_CODE, "X = 1\n")
+    commit(repo)
+    got = check(repo)
+    assert got.returncode == 0, got.stderr
+
+
+def test_private_and_public_code_together_still_need_the_fragment(repo: Path) -> None:
+    branch(repo)
+    write(repo, PRIVATE_CODE, "X = 1\n")
+    write(repo, "scripts/tool.py", "print(2)\n")
+    commit(repo)
+    assert check(repo).returncode == 1
+    write(repo, PUBLIC_NOTE, fragment())
+    commit(repo)
+    assert check(repo).returncode == 0
+
+
+def test_a_fragment_may_move_into_the_private_notes_beside_code(repo: Path) -> None:
+    with_old_fragment(repo, "old")
+    write(repo, PRIVATE_NOTE.replace("topic", "old"), fragment())
+    (repo / "docs/changelog.d/old.md").unlink()
+    write(repo, "scripts/tool.py", "print(3)\n")
+    commit(repo)
+    got = check(repo)
+    # The move is allowed, and the code beside it still needs its own fragment.
+    assert got.returncode == 1 and "add one file" in got.stderr
+    assert "not edited or deleted" not in got.stderr
+    write(repo, PUBLIC_NOTE, fragment())
+    commit(repo)
+    assert check(repo).returncode == 0
+
+
+def test_fold_leaves_the_private_notes_alone(repo: Path) -> None:
+    write(repo, PRIVATE_NOTE, fragment("sidebar", ENTRY_2))
+    write(repo, PUBLIC_NOTE, fragment())
+    assert cli(repo, "fold", "--date", "2026-12-31").returncode == 0
+    assert (repo / PRIVATE_NOTE).exists() and not (repo / PUBLIC_NOTE).exists()
+    assert ENTRY_2 not in (repo / "docs/CHANGELOG.md").read_text()

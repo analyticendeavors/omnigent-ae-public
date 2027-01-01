@@ -300,6 +300,17 @@ def look_withdrawn_text(url: str) -> str:
     )
 
 
+def unclaimed_branch_text(url: str) -> str:
+    """The note posted to a lead chat whose pull request *url* came from a branch it never
+    claimed (:mod:`ae_omni_policies.git_mode_say`)."""
+    return (
+        f"{SERVER_NOTE_PREFIX}: {url} was opened from a branch this chat did not claim before "
+        "its first push, so this chat's Git mode does not count for it and the merge will ask "
+        "the owner. Next time call claim_branch right after git worktree add -b. Do not close, "
+        "reopen or re-branch this pull request to get around it."
+    )
+
+
 def owner_yes_text(url: str, head: str) -> str:
     """The note posted to each lead chat tracking *url* when the owner presses Merge for me
     (2026-12-11). The gate, not this text, decides: it reads ``owner_yes`` for that head."""
@@ -404,4 +415,5 @@ __all__ = [
     "owner_yes_taken_back_text",
     "owner_yes_text",
     "owner_yes_withdrawn_text",
+    "unclaimed_branch_text",
 ]

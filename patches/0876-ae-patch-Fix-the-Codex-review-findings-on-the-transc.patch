@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:20:07 -0800
+Subject: [PATCH] [ae-patch] Fix the Codex review findings on the transcript
+ scan (0874)
+
+The cache holds 4096 files, forgets a deleted file, and splits records on a bare carriage return as the old scan did.
+---
+ omnigent/harnesses/claude_native/forwarder.py |  8 +++---
+ .../forwarder/test_subagent_discovery.py      | 26 +++++++++++++++++++
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index efe2b61f5a9ef189cea44dda6ad3583953d647da..0ccf13c3ed722f2e419fad8ba393d16a8fd38fb3 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2497,7 +2497,7 @@ async def _forward_one_subagent(
+ # read, the file's inode, and the spawn ids found in them. Transcripts only
+ # grow, so a poll reads just the new bytes instead of the whole file (a long
+ # subagent transcript runs to 100 MB and was re-parsed on every poll).
+-_TRANSCRIPT_SCAN_CACHE_LIMIT = 512
++_TRANSCRIPT_SCAN_CACHE_LIMIT = 4096
+ _TRANSCRIPT_HEAD_BYTES = 256
+ _transcript_scan_cache: dict[tuple[str, bool], tuple[int, int, bytes, frozenset[str]]] = {}
+ _transcript_scan_lock = threading.Lock()
+@@ -2567,11 +2567,13 @@ def _tool_use_ids_in_transcript(
+             handle.seek(offset)
+             data = handle.read()
+     except OSError:
++        with _transcript_scan_lock:
++            _transcript_scan_cache.pop(key, None)
+         return set()
+     cut = data.rfind(b"\n") + 1
+     complete, tail = data[:cut], data[cut:]
+     found = set(known)
+-    found |= _spawn_ids_in_lines(complete.split(b"\n"), include_sidechains=include_sidechains)
++    found |= _spawn_ids_in_lines(complete.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains)
+     with _transcript_scan_lock:
+         # Re-insert so the dict order is least recently used first.
+         _transcript_scan_cache.pop(key, None)
+@@ -2579,7 +2581,7 @@ def _tool_use_ids_in_transcript(
+         while len(_transcript_scan_cache) > _TRANSCRIPT_SCAN_CACHE_LIMIT:
+             _transcript_scan_cache.pop(next(iter(_transcript_scan_cache)), None)
+     if tail.strip():
+-        found |= _spawn_ids_in_lines([tail], include_sidechains=include_sidechains)
++        found |= _spawn_ids_in_lines(tail.replace(b"\r", b"\n").split(b"\n"), include_sidechains=include_sidechains)
+     return found
+ 
+ 
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index fa19089f50e58f35b72dbf4466f7ce188c38b580..0f2f9d3e093256e4dbf621387406ceb6449e1ab6 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -857,3 +857,29 @@ def test_transcript_scan_rereads_a_file_rewritten_in_place(tmp_path: Path) -> No
+         "new-one",
+         "new-two",
+     }
++
++
++def test_transcript_scan_handles_bare_cr_and_a_deleted_file(tmp_path: Path) -> None:
++    """Bare carriage returns split records as the old scan did; a deleted file forgets its ids."""
++    path = tmp_path / "t.jsonl"
++    path.write_text(_spawn_line("a") + "\r" + _spawn_line("b") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a", "b"}
++    path.unlink()
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == set()
++    path.write_text(_spawn_line("c") + "\n", encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"c"}
++
++
++def test_transcript_scan_does_not_reread_the_cached_prefix(tmp_path: Path) -> None:
++    """Bytes past the head that were already read are not parsed again."""
++    path = tmp_path / "t.jsonl"
++    first = _spawn_line("a" * 40) + "\n"
++    path.write_text(first * 8, encoding="utf-8")
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"a" * 40}
++    raw = bytearray(path.read_bytes())
++    raw[len(first) * 4 : len(first) * 5] = (_spawn_line("b" * 40) + "\n").encode()
++    path.write_bytes(bytes(raw) + (_spawn_line("c") + "\n").encode())
++    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {
++        "a" * 40,
++        "c",
++    }

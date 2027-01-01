@@ -6,7 +6,8 @@
 // cards cannot import the panel without a cycle. They read this module instead, and the panel
 // writes it.
 
-import { notCounted, type AttentionItem, type AttentionOverview, type AttentionSource } from "./api";
+import { notCounted, type AttentionItem, type AttentionOverview, type AttentionSource, type SharedSource } from "./api";
+import { onArea } from "./areas";
 import { el, focusedControl, restoreFocus } from "./dom";
 
 /** The words for each source, as the panel's parent lines and the filter chip say them. */
@@ -26,9 +27,13 @@ export const SOURCE_NAMES: Record<AttentionSource, string> = {
   streams: "Livestreams",
   studio: "YouTube Studio",
   shorts: "Shorts review",
+  videos: "Blog posts",
   issues: "GitHub issues",
   community: "From the community",
-};
+} satisfies Record<SharedSource, string>;
+onArea((area) => {
+  SOURCE_NAMES[area.id] = area.label;
+});
 
 interface Store {
   data: AttentionOverview | null;
@@ -275,9 +280,13 @@ export function homeInvestigator(): HomeInvestigator | null {
   return investigator;
 }
 
+/** The last answer's word on each registered area's source (needsModel.ts): a failed read must not take its tab away. */
+export const listedAreas = new Map<string, boolean>();
+
 /** Forget everything (deactivate, and the tests). */
 export function resetAttention(): void {
   store = { data: null, error: null, filter: null, repo: null };
   investigator = null;
   listeners.clear();
+  listedAreas.clear();
 }

@@ -671,8 +671,8 @@ def content_deadline(slot: Mapping[str, Any], day: date) -> date:
     return target - timedelta(days=target.weekday())
 
 
-def start_time(slot: Mapping[str, Any]) -> str | None:
-    """ "9:30 AM PT" from the YouTube listing, else the calendar event."""
+def start_moment(slot: Mapping[str, Any]) -> datetime | None:
+    """When the stream starts: the YouTube listing, else the calendar event."""
     raw = slot.get("youtubeScheduledStartTime")
     zone: Any = None
     if not raw:
@@ -695,6 +695,14 @@ def start_time(slot: Mapping[str, Any]) -> str | None:
         if zone is None:
             return None
         moment = moment.replace(tzinfo=zone)
+    return moment
+
+
+def start_time(slot: Mapping[str, Any]) -> str | None:
+    """:func:`start_moment` as "9:30 AM PT"."""
+    moment = start_moment(slot)
+    if moment is None:
+        return None
     local = moment.astimezone(PACIFIC)
     return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'} PT"
 

@@ -10,6 +10,7 @@ import { isOff as streamsOff, type LivestreamsAnswer, shownGuest, type Slot, typ
 import { isOff as shortsOff, type ShortsAnswer, type Tracker } from "../shorts/model";
 import { toReply } from "../socialComments";
 import { DAY, HELD_WORDS, overdueCount, slotTitle, zonedParts } from "../socialWords";
+import { videosGroup, type VideosList } from "../videos/model";
 
 export type Channel = "ae" | "hc";
 export type Tone = "late" | "due" | "ok" | "muted" | "short" | "public" | "plain";
@@ -206,7 +207,7 @@ const weekdayOf = (key: DayKey): string => new Date(`${key}T12:00:00Z`).toLocale
 export const dateOf = (key: DayKey): string => new Date(`${key}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** The places the left list opens in the stage. */
-export type Place = "posts" | "streams" | "shorts" | "comments" | "stats" | "settings";
+export type Place = "posts" | "videos" | "streams" | "shorts" | "comments" | "stats" | "settings";
 export type Filter = "all" | Channel;
 
 /** Items a heading shows before "and n more". */
@@ -223,8 +224,9 @@ export interface RailItem {
   full: string;
 }
 
-/** What an item opens: a calendar item, a Shorts review (by its stream's video) or a comment. */
-export type PlaceItem = ItemRef | { type: "review"; video: string } | { type: "comment"; id: string };
+/** What an item opens: a calendar item, a Shorts review (by its stream's video), a comment, a video's blog post
+ *  (*from*: over that open video) or a video's checks. */
+export type PlaceItem = ItemRef | { type: "review"; video: string } | { type: "comment"; id: string } | { type: "video"; slug: string; from?: string } | { type: "check"; video: string; title: string };
 
 export interface RailGroup {
   place: Exclude<Place, "settings">;
@@ -243,6 +245,11 @@ export interface RailGroup {
 
 export interface RailSources extends Sources {
   comments: SocialComments | null;
+  /** The videos (videos/model.ts); not given or null, the list has no such heading. */
+  videos?: VideosList | null;
+  videosFailed?: boolean;
+  /** How many videos need you by the video checks; null without them. */
+  videosNeed?: { count: number; words: string; sure: boolean } | null;
   errors: { social: unknown; streams: unknown; shorts: unknown; comments: unknown };
 }
 
@@ -418,9 +425,10 @@ function statsGroup(s: RailSources): RailGroup {
   return group("stats", [], 0, unposted ? { status: `${unposted} to post late`, tone: "due", title: `${unposted} went public with no post; ${onTime}` } : { status: onTime, tone: "muted" });
 }
 
-/** The left list's five headings, each with one status and its open items. */
+/** The left list's headings, each with one status and its open items; Videos only once its card is on. */
 export const railGroups = (s: RailSources, now: number, filter: Filter): RailGroup[] => [
   postsGroup(s, now, filter),
+  ...[videosGroup(s.videos ?? null, !!s.videosFailed, filter, RAIL_MAX, HELD_WORDS, s.videosNeed ?? null)].filter((group) => group !== null),
   streamsGroup(s, filter),
   shortsGroup(s, filter),
   commentsGroup(s, filter),

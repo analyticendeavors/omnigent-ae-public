@@ -82,6 +82,12 @@ contested claim counts for nobody. A claim binds to the first pull request confi
 merges, or :data:`CLAIM_KEEP_S` after it was made while no pull request is bound. Older code
 rejects both new keys, so a rollback first strips ``seeds`` from every floor and drops
 ``branch_claims`` (docs/features/pull-requests.md).
+
+Carried looks (2026-12-31): a push voids a look approval, except one proven to add commits on
+top of the head the owner saw without touching a screen (:mod:`.look_carry`). Then the approval
+moves to the new head (:func:`_void_stale`) and keeps the head the owner saw as ``seen``. A
+carried approval ends, also at the same head, with a ``needs-look`` label or a newly filed look
+card, and counts for the gate only on a read of GitHub made for that answer (:func:`gate_read`).
 """
 
 from __future__ import annotations
@@ -96,10 +102,11 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from ae_omni_policies import preset_runs
 from ae_omni_policies.continuation import GIT_MODE_NUDGE_TEXTS
@@ -131,6 +138,9 @@ LABELS: dict[str, str] = {
 }
 #: Higher is stricter; the gate's read takes the highest.
 _STRICTNESS = {"ready": 0, "main": 1, "ask": 2}
+# The recorded merge mode only (:func:`_merged_mode`): ``main`` is a claim about every chat
+# behind the pull request, so any ``ready`` outranks it here. The gate's order is unchanged.
+_RECORD_STRICTNESS = {"main": 0, "ready": 1, "ask": 2}
 #: A floor is collected only after its pull request has been closed (unmerged) this long.
 FLOOR_KEEP_S = 90 * 86400
 #: A floor's ``at`` (last seen) is rewritten at most this often, so a read writes rarely.
@@ -157,6 +167,9 @@ SWEEP_RECHECK_S = 6 * 3600
 #: A registry ``created`` alone, unchecked, seeds ``ask`` like any other first tracker.
 RELATIONSHIPS = ("created", "worked_on", "attached", "inferred", "card")
 WIDENS = "created"
+#: Also widens when confirmed, by the tracking session's own branch claim only (2026-12-31,
+#: rule 1 of :mod:`.git_mode_created`).
+BY_CLAIM = ("worked_on", "attached")
 
 #: A branch claim with no pull request bound to it is dropped this long after it was made.
 CLAIM_KEEP_S = 3 * 86400
@@ -197,6 +210,17 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _FLOOR_STATES = ("open", "closed", "unknown")
 #: A floor's optional key: the leads whose entry is still the ``ask`` seed (2026-12-14).
 _SEEDS = "seeds"
+#: A floor's optional key: the leads already dealt with for the unclaimed-branch note
+#: (:mod:`.git_mode_say`, 2026-12-31). At most :data:`MAX_NOTED`; it goes with the floor.
+_NOTED = "noted"
+MAX_NOTED = 20
+#: The ``migrations`` entry holding when the unclaimed-branch note went live.
+NOTE_MARKER = "unclaimed-branch-note-v1"
+#: How the file keeps a carried look approval's ``seen`` and ``carried_at``: a ``migrations``
+#: entry ``look-carried:<seen>:<head>:<pull request>`` holding ``carried_at``. Older code
+#: refuses a whole store whose approval has a key it does not know, and takes any entry here.
+_CARRIED = "look-carried:"
+_CARRIED_KEY = re.compile(rf"{_CARRIED}([0-9a-f]{{40}}):([0-9a-f]{{40}}):({_PULL_URL.pattern})")
 _CLAIM_KEY = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+:[^\s]+")
 _TOMBSTONE_STATES = ("merged", "closed", "missing")
 
@@ -252,6 +276,38 @@ def _table(raw: dict[str, Any], key: str) -> dict[str, Any]:
     return table
 
 
+def _unpack_carried(data: dict[str, Any]) -> None:
+    """Put each :data:`_CARRIED` entry back on its approval. One whose approval is gone, at
+    another head or given after the carry (older code ran meanwhile) is dropped."""
+    names = [name for name in data["migrations"] if name.startswith(_CARRIED)]
+    if not names:
+        return
+    data["migrations"] = dict(data["migrations"])
+    data["approvals"] = dict(data["approvals"])
+    for name in names:
+        carried_at = data["migrations"].pop(name)
+        parts = _CARRIED_KEY.fullmatch(name)
+        if parts is None or not _number(carried_at):
+            raise StoreUnreadable(f"migrations[{name}] is not a carried look approval")
+        seen, head, url = parts.groups()
+        row = data["approvals"].get(url)
+        if not isinstance(row, dict) or row.get("head") != head:
+            continue
+        if not (_number(row.get("at")) and row["at"] > carried_at):
+            data["approvals"][url] = {**row, "seen": seen, "carried_at": carried_at}
+
+
+def _pack_carried(data: dict[str, Any]) -> dict[str, Any]:
+    """*data* as the file keeps it: every carried approval with its old five keys, what the carry
+    added in a :data:`_CARRIED` entry."""
+    approvals, entries = dict(data["approvals"]), dict(data["migrations"])
+    for url, row in data["approvals"].items():
+        if "seen" in row:
+            entries[f"{_CARRIED}{row['seen']}:{row['head']}:{url}"] = row["carried_at"]
+            approvals[url] = {k: v for k, v in row.items() if k not in ("seen", "carried_at")}
+    return {**data, "approvals": approvals, "migrations": entries}
+
+
 def validate(raw: object) -> dict[str, Any]:
     """*raw* (a parsed file) as a store, every part checked; :class:`StoreUnreadable` names the
     first part that is wrong. A missing table reads as empty; an unknown one is an error."""
@@ -260,22 +316,23 @@ def validate(raw: object) -> dict[str, Any]:
     if unknown := sorted(set(raw) - set(_KEYS)):
         raise StoreUnreadable(f"unknown keys: {', '.join(map(str, unknown))}")
     data = {key: _table(raw, key) for key in _KEYS}
+    _unpack_carried(data)
     text = lambda v: isinstance(v, str) and bool(v)  # noqa: E731
     for sid, row in data["modes"].items():
         _object(row, f"modes[{sid}]", {"mode": _valid, "at": _number, "by": text})
     for url, floor in data["floors"].items():
         if not _PULL_URL.fullmatch(url):
             raise StoreUnreadable(f"floors key {url!r} is not a pull request URL")
-        if isinstance(floor, dict) and _SEEDS in floor:
-            # Optional (2026-12-14): a floor written before seeds were marked has none.
-            seeds = floor[_SEEDS]
+        for optional in (_SEEDS, _NOTED):
+            # Optional (seeds 2026-12-14, noted 2026-12-31): an older floor has neither.
+            if not (isinstance(floor, dict) and optional in floor):
+                continue
+            ids = floor[optional]
             if not (
-                isinstance(seeds, list)
-                and all(text(s) for s in seeds)
-                and len(set(seeds)) == len(seeds)
+                isinstance(ids, list) and all(text(s) for s in ids) and len(set(ids)) == len(ids)
             ):
-                raise StoreUnreadable(f"floors[{url}].seeds is not a list of lead ids")
-            floor = {k: v for k, v in floor.items() if k != _SEEDS}
+                raise StoreUnreadable(f"floors[{url}].{optional} is not a list of lead ids")
+            floor = {k: v for k, v in floor.items() if k != optional}
         _object(
             floor,
             f"floors[{url}]",
@@ -308,17 +365,18 @@ def validate(raw: object) -> dict[str, Any]:
     for url, row in data["approvals"].items():
         if not _PULL_URL.fullmatch(url):
             raise StoreUnreadable(f"approvals key {url!r} is not a pull request URL")
-        _object(
-            row,
-            f"approvals[{url}]",
-            {
-                "head": lambda v: isinstance(v, str) and bool(_SHA.fullmatch(v)),
-                "at": _number,
-                "by_user": text,
-                "card": text,
-                "session": text,
-            },
-        )
+        approval_keys: dict[str, Any] = {
+            "head": lambda v: isinstance(v, str) and bool(_SHA.fullmatch(v)),
+            "at": _number,
+            "by_user": text,
+            "card": text,
+            "session": text,
+        }
+        if isinstance(row, dict) and ("seen" in row or "carried_at" in row):
+            # Written by a carry (:func:`_void_stale`, 2026-12-31), always both.
+            approval_keys["seen"] = approval_keys["head"]
+            approval_keys["carried_at"] = _number
+        _object(row, f"approvals[{url}]", approval_keys)
     for url, row in data["yeses"].items():
         if not _PULL_URL.fullmatch(url):
             raise StoreUnreadable(f"yeses key {url!r} is not a pull request URL")
@@ -336,11 +394,10 @@ def validate(raw: object) -> dict[str, Any]:
     for url, row in data["tombstones"].items():
         if not _PULL_URL.fullmatch(url):
             raise StoreUnreadable(f"tombstones key {url!r} is not a pull request URL")
-        _object(
-            row,
-            f"tombstones[{url}]",
-            {"state": lambda v: v in _TOMBSTONE_STATES, "at": _number},
-        )
+        buried: dict[str, Any] = {"state": lambda v: v in _TOMBSTONE_STATES, "at": _number}
+        if isinstance(row, dict) and "mode" in row and row.get("state") == "merged":
+            buried["mode"] = _valid  # optional (2026-12-31): the mode at the merge
+        _object(row, f"tombstones[{url}]", buried)
     for url, gone in data["cleared"].items():
         if not _PULL_URL.fullmatch(url):
             raise StoreUnreadable(f"cleared key {url!r} is not a pull request URL")
@@ -415,6 +472,7 @@ class GitModeState:
         if self.path is None:
             self._memory = copy.deepcopy(data)
             return
+        data = _pack_carried(data)
         if not data.get("branch_claims"):
             # Left out while empty, so a store with no claims still reads in older code.
             data = {k: v for k, v in data.items() if k != "branch_claims"}
@@ -684,6 +742,28 @@ def resolve(session_id: str, store: Any, state: GitModeState | None = None) -> R
     return resolve_in((state or shared_state()).snapshot(), session_id, store)
 
 
+def may_run_bridge(
+    state: GitModeState, store: Any, session_id: str, scheduled: Callable[[], bool]
+) -> bool:
+    """Whether chat *session_id* may ask the gate to merge a bridge: a lead (no lead of its
+    own, not unverified) that either has a stored row with every row on its stored and
+    ``ae.orch`` chains ``main``, or was made by a scheduled run (*scheduled*, asked only
+    then) and has no row on either chain. Blocking.
+
+    :raises StoreError: The store cannot be read.
+    """
+    data = state.snapshot()
+    held = resolve_in(data, session_id, store)
+    if held.is_child or any(sid in data["unverified"] for sid in held.chain):
+        return False
+    rows = data["modes"]
+    chats = {*held.chain, *label_chain(session_id, store)}
+    found = [rows[sid]["mode"] for sid in chats if sid in rows]
+    if session_id in rows:
+        return all(mode == "main" for mode in found)
+    return not found and scheduled()
+
+
 def notice_line(session_id: str, store: Any, state: GitModeState | None = None) -> str | None:
     """``Git mode: <words>`` for the chat's per-turn notice; ``None`` when it cannot be read.
 
@@ -896,8 +976,8 @@ def say_yes(
 ) -> dict[str, Any]:
     """Record *by_user*'s one-time yes to merging *pr* at *head*, pressed on *session*'s step;
     a new press replaces the old one. With *covers_look*, the look approval of *head* is written
-    too, unless one of that head is stored already. Answers the stored record. The route
-    checks everything before this.
+    too, unless one the owner gave on that head is stored already. Answers the stored record.
+    The route checks everything before this.
 
     :raises StoreError: The store cannot be read or the change cannot be saved.
     """
@@ -913,8 +993,9 @@ def say_yes(
         _drop_look_of(data, pr, data["yeses"].get(pr))
         data["yeses"][pr] = dict(row)
         held = data["approvals"].get(pr)
-        # A look card's own approval of this head stays (Take it back leaves it alone).
-        if covers_look and not (held and held["head"] == head):
+        # A look card's own approval of this head stays (Take it back leaves it alone). One that
+        # only carried here is replaced: the owner looks at this head now.
+        if covers_look and not (held and held["head"] == head and "seen" not in held):
             data["approvals"][pr] = {
                 "head": head,
                 "at": stamp,
@@ -992,7 +1073,8 @@ def approval_of(state: GitModeState, pr: str) -> str | None:
 
 def look_approval(state: GitModeState, pr: str) -> dict[str, Any] | None:
     """A copy of *pr*'s stored look approval (``head``, ``at``, ``by_user``, ``card``,
-    ``session``), else ``None``. From the store only. Blocking.
+    ``session``; once carried, ``seen`` and ``carried_at`` too), else ``None``. From the store
+    only. Blocking.
 
     :raises StoreError: The store cannot be read.
     """
@@ -1061,7 +1143,11 @@ def _stale(floor: Mapping[str, Any], now: float) -> bool:
 
 
 def _bury(data: dict[str, Any], pr: str, why: str, now: float) -> None:
-    """Remember that *pr* is merged, missing or long closed, so no scan makes its floor again."""
+    """Remember that *pr* is merged, missing or long closed, so no scan makes its floor again.
+    A merged record is final: a later 404 or close never replaces it."""
+    held = data["tombstones"].get(pr)
+    if held is not None and held["state"] == "merged" and why != "merged":
+        return
     data["tombstones"][pr] = {"state": why, "at": now}
 
 
@@ -1130,18 +1216,94 @@ def _retire_claims(data: dict[str, Any], pr: str) -> None:
         del claims[key]
 
 
-def _note_state(data: dict[str, Any], pr: str, pull_state: str | None, now: float) -> None:
-    """``merged`` drops *pr*'s floor and approval and remembers it; ``closed`` marks it (kept,
-    it can reopen); ``open`` clears the mark and forgets a closed or missing tombstone.
-    ``None`` (unread) changes nothing."""
+def merged_at_of(pr: str, pull: Mapping[str, Any] | None) -> object:
+    """GitHub's ``merged_at`` in its answer *pull* for pull request URL *pr*, for the recorded
+    mode; ``None`` when the answer names another repository than the URL (a rename)."""
+    base = (pull or {}).get("base")
+    repo = base.get("repo") if isinstance(base, Mapping) else None
+    name = str(repo.get("full_name") or "") if isinstance(repo, Mapping) else ""
+    if name.lower() != "/".join(pr.split("/")[3:5]).lower():
+        return None
+    return (pull or {}).get("merged_at")
+
+
+def _merged_mode(
+    data: Mapping[str, Any], pr: str, store: Any, merged_at: object, now: float
+) -> str | None:
+    """The mode to record for merged *pr*. ``main`` only when every chat behind it was on
+    Through to main since before the merge: every floor lead entry, every current tracker's
+    resolved mode and every mode row on their stored and ``ae.orch`` label chains is ``main``
+    (any ``ready`` records ``ready``, any ``ask`` records ``ask``). ``None`` (unknown, never
+    guessed) with no floor or lead, a floor lead with no row on its stored chain, a row or
+    handoff link written at or after GitHub's *merged_at*, no readable *merged_at*, or a chat
+    that cannot be read."""
+    floor = data["floors"].get(pr)
+    if floor is None or not isinstance(merged_at, str):
+        return None
+    try:
+        merged = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
+        if store is None:
+            from omnigent.runtime import get_conversation_store
+
+            store = get_conversation_store()
+        held = _resolve_all(data, floor["trackers"], store)
+        leads, created = _leads(data, pr, floor["trackers"], held)
+        after = copy.deepcopy(floor)
+        _merge_leads(data, pr, after, leads, created, now)
+        rows = data["modes"]
+        if not after["leads"] or not all(
+            any(sid in rows for sid in stored_chain(data, lead)) for lead in after["leads"]
+        ):
+            return None
+        cleared = data["cleared"].get(pr, {})
+        trackers = [sid for sid in floor["trackers"] if held[sid].lead_id not in cleared]
+        chats: set[str] = set()
+        for sid in [*after["leads"], *trackers]:
+            chats.update(stored_chain(data, sid))
+            chats.update(label_chain(sid, store))
+    except Exception:  # noqa: BLE001 (the merge is still noted, with no mode)
+        _logger.warning("git mode: could not tell which mode %s merged under", pr)
+        return None
+    found = [rows[sid] for sid in chats if sid in rows]
+    links = [data["successors"][sid] for sid in chats if sid in data["successors"]]
+    if any(row["at"] >= merged for row in [*found, *links]):
+        return None
+    modes = [
+        *after["leads"].values(),
+        *(held[sid].mode for sid in trackers),
+        *(row["mode"] for row in found),
+    ]
+    return max(modes, key=_RECORD_STRICTNESS.__getitem__)
+
+
+def _note_state(
+    data: dict[str, Any],
+    pr: str,
+    pull_state: str | None,
+    now: float,
+    store: Any = None,
+    merged_at: object = None,
+) -> None:
+    """``merged`` drops *pr*'s floor and approval and remembers it, with the mode it merged
+    under the first time it is noted (:func:`_merged_mode`; *store* is the conversation store,
+    the runtime's when ``None``; *merged_at* is GitHub's, :func:`merged_at_of`); ``closed``
+    marks it (kept, it can reopen); ``open`` clears the mark and forgets a closed or missing
+    tombstone. ``None`` (unread) changes nothing."""
     floor = data["floors"].get(pr)
     if pull_state == "merged":
         _retire_claims(data, pr)
     if pull_state == "merged":
+        held = data["tombstones"].get(pr)
+        if held is not None and held["state"] == "merged":
+            mode = held.get("mode")  # the first note decides, for good
+        else:
+            mode = _merged_mode(data, pr, store, merged_at, now)
         data["floors"].pop(pr, None)
         data["approvals"].pop(pr, None)
         data["yeses"].pop(pr, None)
         _bury(data, pr, "merged", now)
+        if mode is not None:
+            data["tombstones"][pr]["mode"] = mode
         return
     if pull_state == "open":
         held = data["tombstones"].get(pr)
@@ -1158,10 +1320,24 @@ def _note_state(data: dict[str, Any], pr: str, pull_state: str | None, now: floa
         floor["state"], floor["closed_at"] = "open", None
 
 
+class LookProof(NamedTuple):
+    """GitHub shows that *head* of pull request *pr* is *seen*, the head the owner looked at,
+    plus commits that touch no screen (:func:`.look_carry.prove`, the only maker)."""
+
+    pr: str
+    seen: str
+    head: str
+
+
+def _predates(observed_at: float | None, row: Mapping[str, Any]) -> bool:
+    """Whether a read made at *observed_at* is older than *row* or its last carry."""
+    return observed_at is not None and observed_at < max(row["at"], row.get("carried_at", 0))
+
+
 def _stale_against(
     row: Mapping[str, Any], head: str | None, pull_state: str | None, observed_at: float | None
 ) -> bool:
-    if observed_at is not None and observed_at < row["at"]:
+    if _predates(observed_at, row):
         return False
     return pull_state == "closed" or (head is not None and head != row["head"])
 
@@ -1173,13 +1349,22 @@ def _void_stale(
     pull_state: str | None,
     observed_at: float | None = None,
     yes_out: dict[str, dict[str, Any]] | None = None,
+    proof: LookProof | None = None,
+    needs_look: bool = False,
 ) -> dict[str, Any] | None:
     """Delete *pr*'s look approval, and its "Merge for me" yes, the first time a read sees
     another head or a closed pull request, so a force-push back to the approved head or a
     reopen never revives either. A read made before the record (*observed_at*, wall clock,
-    earlier than its ``at``: a cached answer) never voids it. Answers the deleted approval (its
-    ``session`` is where the withdrawal note goes), else ``None``; a deleted yes goes in
-    *yes_out* (URL -> record) for the caller's note."""
+    earlier than its ``at``, or than its last carry: a cached answer) never voids it. Answers the
+    deleted approval (its ``session`` is where the withdrawal note goes), else ``None``; a
+    deleted yes goes in *yes_out* (URL -> record) for the caller's note.
+
+    A *proof* for exactly this read's *head* and the head the owner saw moves the approval of an
+    open pull request to *head* instead (2026-12-31): ``seen`` stays the head the owner saw, so
+    the next push is compared with that one. The yes, and an approval a Merge for me press
+    wrote, never move. *needs_look*, the read shows a ``needs-look`` label
+    (:func:`.look_carry.asks_look`), deletes a carried approval at any head; one the owner gave
+    on this very head answers the label and stays."""
     yes = data["yeses"].get(pr)
     if yes is not None and _stale_against(yes, head, pull_state, observed_at):
         del data["yeses"][pr]
@@ -1188,10 +1373,25 @@ def _void_stale(
     approval = data["approvals"].get(pr)
     if approval is None:
         return None
-    if _stale_against(approval, head, pull_state, observed_at):
-        del data["approvals"][pr]
-        return copy.deepcopy(approval)
-    return None
+    asked = needs_look and "seen" in approval and not _predates(observed_at, approval)
+    if not asked and not _stale_against(approval, head, pull_state, observed_at):
+        return None
+    seen = approval.get("seen", approval["head"])
+    if (
+        head is not None
+        and not needs_look
+        and pull_state == "open"
+        and observed_at is not None
+        and approval["card"] != MERGE_FOR_ME_CARD
+        and proof == LookProof(pr, seen, head)
+    ):
+        approval.update(head=head, seen=seen, carried_at=observed_at)
+        _logger.info(
+            "git mode: the look approval of %s carries from %s to %s", pr, seen[:9], head[:9]
+        )
+        return None
+    del data["approvals"][pr]
+    return copy.deepcopy(approval)
 
 
 def observe(
@@ -1202,19 +1402,24 @@ def observe(
     now: float | None = None,
     observed_at: float | None = None,
     yes_out: dict[str, dict[str, Any]] | None = None,
+    merged_at: object = None,
+    proof: LookProof | None = None,
+    needs_look: bool = False,
 ) -> dict[str, Any] | None:
     """GitHub was just read for *pr* (the merge watcher, a refused look approval; *observed_at*
     when the read started, see :func:`_void_stale`): note its
     state (a merge drops the floor) and void a look approval of another head or a closed pull
-    request, saved before the caller answers, so a force-push back cannot revive it. Answers
-    the voided approval, else ``None``; a voided "Merge for me" yes goes in *yes_out*. Blocking.
+    request, saved before the caller answers, so a force-push back cannot revive it (*proof*
+    carries a look approval to this head instead and *needs_look* voids a carried one,
+    :func:`_void_stale`). Answers the voided approval, else ``None``; a voided "Merge for me"
+    yes goes in *yes_out*. Blocking.
 
     :raises StoreError: The store cannot be read or the change cannot be saved.
     """
     stamp = time.time() if now is None else now
     with state.locked() as data:
-        voided = _void_stale(data, pr, head, pull_state, observed_at, yes_out)
-        _note_state(data, pr, pull_state, stamp)
+        voided = _void_stale(data, pr, head, pull_state, observed_at, yes_out, proof, needs_look)
+        _note_state(data, pr, pull_state, stamp, merged_at=merged_at)
         return voided
 
 
@@ -1339,8 +1544,8 @@ def _leads(
 ) -> tuple[dict[str, str], set[str]]:
     """``(lead -> strictest mode, leads with a confirmed created tracker)`` for *trackers*
     (session id -> relationship), leaving out leads the owner cleared from *pr*. A tracker
-    counts as created only when its relationship is ``created`` and it is in *confirmed* (the
-    sessions whose claim GitHub confirmed)."""
+    counts as created only when it is in *confirmed* (the sessions whose claim GitHub
+    confirmed) and its relationship is ``created`` or one of :data:`BY_CLAIM`."""
     cleared = data["cleared"].get(pr, {})
     leads: dict[str, str] = {}
     created: set[str] = set()
@@ -1351,7 +1556,7 @@ def _leads(
         leads[found.lead_id] = (
             strictest([leads.get(found.lead_id, found.mode), found.mode]) or "ask"
         )
-        if relationship == WIDENS and sid in confirmed:
+        if relationship in (WIDENS, *BY_CLAIM) and sid in confirmed:
             created.add(found.lead_id)
     return leads, created
 
@@ -1418,6 +1623,7 @@ def record_tracking(
     confirmed: Mapping[str, Collection[str]] | None = None,
     observed_at: float | None = None,
     yes_out: dict[str, dict[str, Any]] | None = None,
+    merged_at: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, str | None], dict[str, dict[str, Any]]]:
     """The server saw each pull request in *by_pr* tracked by those sessions (session id ->
     relationship: ``attached`` from the guard, the chat's registry relationship from a look
@@ -1425,9 +1631,10 @@ def record_tracking(
     unless *confirmed* (pull request -> sessions whose ``created`` claim GitHub confirmed) names
     one of its trackers (:func:`_merge_leads`). *seen* maps a pull request to the ``(head,
     state)`` read from GitHub at *observed_at* (wall clock), which voids a look approval of
-    another head unless the approval is newer than that read (:func:`_void_stale`). Answers
-    ``(pr -> floor, pr -> voided approval)``; the caller posts the withdrawal note for each
-    voided approval once this has saved. Blocking.
+    another head unless the approval is newer than that read (:func:`_void_stale`), and a
+    carried one in any case: only a look card being filed passes it, and that card asks for the
+    look itself. Answers ``(pr -> floor, pr -> voided approval)``; the caller posts the
+    withdrawal note for each voided approval once this has saved. Blocking.
 
     :raises StoreError: The store cannot be read or the change cannot be saved.
     """
@@ -1436,9 +1643,12 @@ def record_tracking(
     voided: dict[str, dict[str, Any]] = {}
     with state.locked() as data:
         for pr, (head, pull_state) in (seen or {}).items():
-            if (gone := _void_stale(data, pr, head, pull_state, observed_at, yes_out)) is not None:
+            gone = _void_stale(data, pr, head, pull_state, observed_at, yes_out)
+            if gone is None and "seen" in data["approvals"].get(pr, {}):
+                gone = data["approvals"].pop(pr)
+            if gone is not None:
                 voided[pr] = gone
-            _note_state(data, pr, pull_state, stamp)
+            _note_state(data, pr, pull_state, stamp, store, (merged_at or {}).get(pr))
         for pr, trackers in by_pr.items():
             if not _PULL_URL.fullmatch(pr):
                 continue
@@ -1697,6 +1907,7 @@ def record_sweep(
     now: float | None = None,
     observed_at: float | None = None,
     yes_out: dict[str, dict[str, Any]] | None = None,
+    merged_at: Mapping[str, object] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """The sweep read these pull requests (URL -> ``open``, ``closed``, ``merged``, ``missing``
     for a 404, ``None`` when the read failed): merged and missing ones lose their floor and are
@@ -1721,7 +1932,7 @@ def record_sweep(
                 gone = _void_stale(data, pr, None, pull_state, observed_at, yes_out)
                 if gone is not None:
                     voided[pr] = gone
-            _note_state(data, pr, pull_state, stamp)
+            _note_state(data, pr, pull_state, stamp, merged_at=(merged_at or {}).get(pr))
             floor = data["floors"].get(pr)
             if floor is not None:
                 floor["checked_at"] = stamp
@@ -1823,12 +2034,18 @@ def claims_of(
 
 
 def bind_claim(
-    state: GitModeState, key: str, session_id: str, pr: str, now: float | None = None
+    state: GitModeState,
+    key: str,
+    session_id: str,
+    pr: str,
+    now: float | None = None,
+    rebind: bool = True,
 ) -> bool:
     """Bind claim *key* to pull request *pr*, the first one confirmed from it. Answers whether
     the claim still counts for *pr*: it exists and has not expired unbound
     (:func:`_claim_expired`), *session_id* holds it, it is not contested, and it is unbound,
-    bound to *pr* already, or (once) bound to a pull request now stored closed. Blocking.
+    bound to *pr* already, or (once, and only with *rebind*) bound to a pull request now
+    stored closed. Blocking.
 
     :raises StoreError: The store cannot be read or the change cannot be saved.
     """
@@ -1851,10 +2068,59 @@ def bind_claim(
             # time the evidence rules compare against; ``bound_at`` restarts the keep time. No
             # floor or a floor still open (or merged, whose claim is already gone) refuses.
             old_floor = data["floors"].get(row["pr"])
-            if row.get("rebound") or old_floor is None or old_floor["state"] != "closed":
+            if (
+                not rebind
+                or row.get("rebound")
+                or old_floor is None
+                or old_floor["state"] != "closed"
+            ):
                 return False
             row["pr"], row["rebound"], row["bound_at"] = pr, True, stamp
         return row["pr"] == pr
+
+
+def note_since(state: GitModeState, now: float | None = None) -> float:
+    """When the unclaimed-branch note went live on this store, stored on the first call, so
+    nothing recorded or opened before it is ever told.
+
+    :raises StoreError: The store cannot be read or the change cannot be saved.
+    """
+    with state.locked() as data:
+        return data["migrations"].setdefault(NOTE_MARKER, time.time() if now is None else now)
+
+
+def note_due(state: GitModeState, pr: str, lead: str, since: float) -> bool:
+    """Whether *lead*'s entry on *pr*'s floor (made at or after *since*) is still the ``ask``
+    seed and nobody has dealt with its note yet. Blocking.
+
+    :raises StoreError: The store cannot be read.
+    """
+    floor = state.snapshot()["floors"].get(pr)
+    if floor is None or floor["since"] < since or lead not in _marks(floor):
+        return False
+    noted = floor.get(_NOTED, ())
+    return lead not in noted and len(noted) < MAX_NOTED
+
+
+def take_note(state: GitModeState, store: Any, pr: str, lead: str) -> bool:
+    """Mark *lead*'s note for *pr* dealt with; ``False`` when it was already, the floor is
+    gone or its list is full, or since :func:`note_due` the lead's entry stopped being the
+    ``ask`` seed or its mode became ``ask`` (nothing is marked then). Saved before the caller
+    posts, so a note never goes twice.
+
+    :raises StoreError: The store cannot be read or the change cannot be saved.
+    """
+    with state.locked() as data:
+        floor = data["floors"].get(pr)
+        if floor is None or lead not in _marks(floor):
+            return False
+        if resolve_in(data, lead, store).mode == "ask":
+            return False
+        noted = floor.get(_NOTED, [])
+        if lead in noted or len(noted) >= MAX_NOTED:
+            return False
+        floor[_NOTED] = [*noted, lead]
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1877,6 +2143,7 @@ class Tracking:
     github_problem: str | None = None  # GitHub could not be read, or gave no head
     alias_problem: str | None = None  # GitHub names another repository
     outside_policy: bool = False  # not a repository the ae-merge policy covers: never read
+    pull_state: str | None = None  # GitHub's ``open``, ``closed`` or ``merged``; None unread
     away_head_ok: bool = False
     withdrawn: dict[str, Any] | None = None  # the look approval this read voided, if any
     # The owner's "Merge for me" yes (2026-12-11): the stored one, if younger than YES_KEEP_S.
@@ -1894,14 +2161,21 @@ def gate_read(
     head: str | None = None,
     now: float | None = None,
     observed_at: float | None = None,
+    merged_at: object = None,
+    proof: LookProof | None = None,
+    needs_look: bool = False,
+    asked_at: float | None = None,
 ) -> Tracking:
     """The gate's read, from the store only (no chat is read): note the pull request's state,
     void a look approval of another *head* or a closed pull request, resolve the leads of the
     sessions recorded as tracking it and raise its floor to them, in one transaction (after the
     caller has read the pull request), so an owner's change cannot be undone by a read that
     started before it; *observed_at* is when that read was made (a cached read is older than
-    a newer approval and never voids it). A pull request with no record has no leads and no
-    floor. Blocking.
+    a newer approval and never voids it), *proof* carries a look approval to *head* and
+    *needs_look* voids a carried one (:func:`_void_stale`). A carried approval is answered only
+    when the read was made since *asked_at*, when this request began, and since the carry: an
+    older one could miss a label added meanwhile, so the approval is then kept but not answered.
+    A pull request with no record has no leads and no floor. Blocking.
 
     :raises StoreError: The store cannot be read or the change cannot be saved.
     """
@@ -1909,8 +2183,10 @@ def gate_read(
     yes_out: dict[str, dict[str, Any]] = {}
     with state.locked() as data:
         # The fresh read is noted first, so collection judges this floor by what GitHub just said.
-        withdrawn = _void_stale(data, pr, head, pull_state, observed_at, yes_out)
-        _note_state(data, pr, pull_state, stamp)
+        withdrawn = _void_stale(
+            data, pr, head, pull_state, observed_at, yes_out, proof, needs_look
+        )
+        _note_state(data, pr, pull_state, stamp, store, merged_at)
         _collect(data, stamp)
         held = data["floors"].get(pr)
         leads: dict[str, str] = {}
@@ -1920,6 +2196,13 @@ def gate_read(
             leads, created = _leads(data, pr, held["trackers"], resolved)
             floor = _merge_leads(data, pr, held, leads, created, stamp)
         approval = data["approvals"].get(pr)
+        if approval is not None and "seen" in approval:
+            if (
+                observed_at is None
+                or asked_at is None
+                or observed_at < max(asked_at, approval["carried_at"])
+            ):
+                approval = None  # kept in the store, not answered
         yes = data["yeses"].get(pr)  # _collect dropped one past YES_KEEP_S
         return Tracking(
             leads=leads,
@@ -1933,6 +2216,18 @@ def gate_read(
             yes=copy.deepcopy(yes) if yes else None,
             yes_withdrawn=yes_out.get(pr),
         )
+
+
+def merged_record(state: GitModeState, pr: str) -> tuple[bool, str | None]:
+    """``(merged, mode)`` from *pr*'s tombstone: whether it was noted as merged, and the mode
+    it merged under (``None``: unknown). Blocking.
+
+    :raises StoreError: The store cannot be read.
+    """
+    row = state.snapshot()["tombstones"].get(pr)
+    if row is None or row["state"] != "merged":
+        return False, None
+    return True, row.get("mode")
 
 
 #: Why a read answers ``ask``; ``None`` when it does not.
@@ -2013,11 +2308,15 @@ def gate_answer(pr: str, found: Tracking) -> dict[str, Any]:
         )
     today = strictest(found.leads.values())
     if today is None and found.floor is None:
-        return answer(
-            "ask",
+        # A merge drops the record (2026-12-31): say why there is none, same answer.
+        reason = {
+            "merged": "This pull request is already merged, so there is nothing to merge.",
+            "closed": "This pull request is closed, so there is nothing to merge.",
+        }.get(
+            found.pull_state or "",
             "No chat is recorded as tracking this pull request, so it asks the owner.",
-            "untracked",
         )
+        return answer("ask", reason, "untracked")
     mode = strictest(m for m in (today, found.floor) if m) or "ask"  # never another value
     why = "mode" if mode == "ask" else None
     if today is None:
@@ -2166,6 +2465,7 @@ __all__ = [
     "leads_in",
     "link_handoff",
     "look_policy",
+    "merged_record",
     "migrate_defaults",
     "notice_line",
     "observe",

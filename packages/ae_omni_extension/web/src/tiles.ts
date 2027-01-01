@@ -36,6 +36,7 @@
 // when it last answered and registers its normal read, and the button runs
 // those reads (never the Databricks spend Refresh, which wakes a warehouse).
 
+import { insertBefore, onArea } from "./areas";
 import { tileGone } from "./cardState";
 import {
   boltIcon,
@@ -155,7 +156,9 @@ export function tileLabel(id: TileId): string {
   return TILE_ORDER.find((spec) => spec.id === id)?.label ?? EXTRA_LABELS[id] ?? id;
 }
 
-export type DomainId = "ship" | "social" | "box" | "cloud" | "money";
+export type SharedDomainId = "ship" | "social" | "box" | "cloud" | "money";
+/** The shared areas, and any a registered area adds (areas.ts). */
+export type DomainId = SharedDomainId | (string & {});
 
 export interface Domain {
   id: DomainId;
@@ -174,7 +177,7 @@ export interface Domain {
  * the Social card, which left Ship; Ship keeps Deploys and Git repos. Why: the schedule and the posts that
  * promote each stream are one job, and Ship was about code. A saved "ship" tab still opens Ship.
  */
-export const DOMAINS: ReadonlyArray<Domain> = [
+const domains: Domain[] = [
   {
     id: "ship",
     label: "Ship",
@@ -205,6 +208,13 @@ export const DOMAINS: ReadonlyArray<Domain> = [
     cards: ["accounts", "presets", "azure", "credit"],
   },
 ];
+
+/** The areas in the page's order. A registered one has no tile and no board card (needsModel.ts connectedCards). */
+export const DOMAINS: ReadonlyArray<Domain> = domains;
+onArea((area) => {
+  const domain: Domain = { id: area.id, label: area.label, icon: area.icon, members: [], cards: [area.id] };
+  insertBefore(domains, domain, (entry) => entry.id === area.before);
+});
 
 const RANK: Record<Health, number> = { problem: 3, attention: 2, ok: 1, idle: 0 };
 

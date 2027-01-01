@@ -31,6 +31,7 @@ its own pop-up is a turn waiting on the owner.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -44,6 +45,8 @@ from ae_omni_policies import (
     sessions,
 )
 from ae_omni_policies.question_shape import clean_title, plain
+
+_logger = logging.getLogger(__name__)
 
 KIND = "deploy"
 NAMES_CAP = 8
@@ -293,7 +296,8 @@ def confirm(
         try:
             ended = deploy_hold.store().clear_if_until(hold.until)
         except deploy_hold.DeployHoldSaveError as exc:
-            ended, why = False, f"the hold could not be ended ({exc})"
+            _logger.warning("deploy hold not ended for the request %s: %s", request.tag, exc)
+            ended, why = False, "the hold could not be saved (the server log has the details)"
         else:
             why = "the hold changed just now"
         if not ended:

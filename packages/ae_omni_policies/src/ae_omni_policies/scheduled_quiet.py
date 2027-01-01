@@ -401,6 +401,31 @@ def expectation(store: Any, conv_id: str) -> Expected | None:
     return Expected(task.bot, task.branch, task.repo.lower())
 
 
+def fired_by_schedule(chats: Any, conv_id: str) -> bool:
+    """Whether a scheduled task's run row names exactly *conv_id* (any status), by upstream's
+    ``ix_scheduled_task_runs_conversation_id``. False for a store with no database. A deleted
+    task takes its run rows with it, and a run's helpers have none. Blocking."""
+    location = getattr(chats, "storage_location", None)
+    if not isinstance(location, str) or "://" not in location:
+        return False
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.utils import get_or_create_engine
+
+    stmt = (
+        select(SqlScheduledTaskRun.id)
+        .where(
+            SqlScheduledTaskRun.workspace_id == _workspace(),
+            SqlScheduledTaskRun.conversation_id == conv_id,
+        )
+        .limit(1)
+    )
+    with (
+        _scope()("omnigent.scheduled_quiet.fired_by_schedule"),
+        get_or_create_engine(location).connect() as conn,
+    ):
+        return conn.execute(stmt).first() is not None
+
+
 # ── Fingerprint and the owner's write ────────────────────────────────────────
 
 

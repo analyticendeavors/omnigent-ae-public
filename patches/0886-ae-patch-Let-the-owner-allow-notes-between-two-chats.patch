@@ -1,0 +1,1379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:17:26 -0800
+Subject: [PATCH] [ae-patch] Let the owner allow notes between two chats from
+ the Send card
+
+The Send card asked for every note between two chats. When our own server sends the third choice, the card draws it as a full-width tile under the two it has: it sends the note and lets the two chats write to each other without asking. The tile takes no number key and is never recommended, and the same words from any other server stay a plain tile. A Codex pop-up names its server without a tool name, so the event reader now names our own server there too.
+
+A note that came without asking shows its first line apart, with the sending chat's name as a link. While the pair is on, a line under the bubble says Sent without asking and has a Stop button. One read per chat serves all of its notes.
+---
+ web/src/components/AeDockChildPrompt.test.tsx |  52 +++-
+ web/src/components/AePairLinkIcon.tsx         |  21 ++
+ web/src/components/blocks/AeChoiceButtons.tsx |  24 +-
+ .../blocks/AePairAllowTile.test.tsx           | 147 ++++++++++
+ web/src/components/blocks/AePairAllowTile.tsx |  39 +++
+ .../blocks/ApprovalCard.stories.tsx           |  35 +++
+ web/src/components/blocks/ApprovalCard.tsx    |   8 +-
+ .../components/chat/AePairNote.stories.tsx    |  76 ++++++
+ web/src/components/chat/AePairNote.test.tsx   | 252 ++++++++++++++++++
+ web/src/components/chat/AePairNote.tsx        |  99 +++++++
+ web/src/components/chat/chatBubbleParts.tsx   |  24 +-
+ web/src/lib/aeChoiceCard.ts                   |   5 +-
+ web/src/lib/aePairAllow.test.ts               |  72 +++++
+ web/src/lib/aePairAllow.ts                    |  37 +++
+ web/src/lib/aePairNote.test.ts                |  34 +++
+ web/src/lib/aePairNote.ts                     | 161 +++++++++++
+ web/src/lib/sse.ts                            |   3 +-
+ 17 files changed, 1074 insertions(+), 15 deletions(-)
+ create mode 100644 web/src/components/AePairLinkIcon.tsx
+ create mode 100644 web/src/components/blocks/AePairAllowTile.test.tsx
+ create mode 100644 web/src/components/blocks/AePairAllowTile.tsx
+ create mode 100644 web/src/components/chat/AePairNote.stories.tsx
+ create mode 100644 web/src/components/chat/AePairNote.test.tsx
+ create mode 100644 web/src/components/chat/AePairNote.tsx
+ create mode 100644 web/src/lib/aePairAllow.test.ts
+ create mode 100644 web/src/lib/aePairAllow.ts
+ create mode 100644 web/src/lib/aePairNote.test.ts
+ create mode 100644 web/src/lib/aePairNote.ts
+
+diff --git a/web/src/components/AeDockChildPrompt.test.tsx b/web/src/components/AeDockChildPrompt.test.tsx
+index e9c1f6f02e28f1802526979b5b0880581b89bcf6..23a9678f85fa35d84191d49d898193c794a43b06 100644
+--- a/web/src/components/AeDockChildPrompt.test.tsx
++++ b/web/src/components/AeDockChildPrompt.test.tsx
+@@ -1,13 +1,19 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+-import { cleanup, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+-import { afterEach, describe, expect, it } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import type { AeDockChildPrompt as DockItem } from "@/lib/aeActionDock";
+ import type { ElicitationBlock } from "@/lib/blocks";
++import { authenticatedFetch } from "@/lib/identity";
+ import { useChatStore } from "@/store/chatStore";
+ import { AeDockChildPrompt } from "./AeDockChildPrompt";
+ 
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  authenticatedFetch: vi.fn(),
++}));
++
+ const item = {
+   kind: "childPrompt",
+   key: "childPrompt:elic_cut",
+@@ -72,3 +78,45 @@ describe("AeDockChildPrompt — a child's cut permission preview", () => {
+     expect(screen.getByTestId("approval-card-remember")).toBeDefined();
+   });
+ });
++
++describe("AeDockChildPrompt — a child's Send card", () => {
++  const message = 'ae asks: To: "Build chat".\n\nQuestion: Send this note?';
++  const always = "Send it, and always allow these two";
++
++  it.each([
++    [always, () => screen.getByTestId("ae-pair-allow"), { ae_pair_shown: message }],
++    ["Send it", () => screen.getByRole("button", { name: /Send it$/ }), {}],
++  ])("posts the press on %s to the child chat", async (choice, tile, shown) => {
++    const fetchMock = vi.mocked(authenticatedFetch);
++    fetchMock.mockReset();
++    fetchMock.mockImplementation(async () => Response.json({ queued: false }));
++    useChatStore.setState({ conversationId: "lead_1" });
++    renderDock(
++      block({
++        message,
++        toolName: "mcp:ae",
++        targetSessionId: "child_1",
++        contentPreview: "",
++        rememberScope: undefined,
++        allowAutoMode: false,
++        requestedSchema: {
++          type: "object",
++          properties: {
++            choice: { type: "string", enum: ["Send it", "Do not send", always] },
++          },
++          required: ["choice"],
++        },
++      }),
++    );
++    fireEvent.click(tile());
++    const posts = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/resolve"));
++    await waitFor(() => expect(posts()).toHaveLength(1));
++    expect(posts()[0]![0]).toBe("/v1/sessions/child_1/elicitations/elic_cut/resolve");
++    expect(JSON.parse(String(posts()[0]![1]!.body))).toEqual({
++      action: "accept",
++      content: { choice },
++      _meta: { ...shown, source: "card" },
++    });
++    useChatStore.setState({ conversationId: null });
++  });
++});
+diff --git a/web/src/components/AePairLinkIcon.tsx b/web/src/components/AePairLinkIcon.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..18b0a42bf59fea478eca2b72358d4d63fd94dc4c
+--- /dev/null
++++ b/web/src/components/AePairLinkIcon.tsx
+@@ -0,0 +1,21 @@
++import { cn } from "@/lib/utils";
++
++/** The two linked rings of the chat pair pieces, as the owner picked them (Tabler's "link", 2027-01-01). */
++export function AePairLinkIcon({ className }: { className?: string }) {
++  return (
++    <svg
++      viewBox="0 0 24 24"
++      fill="none"
++      stroke="currentColor"
++      strokeWidth="2"
++      strokeLinecap="round"
++      strokeLinejoin="round"
++      aria-hidden="true"
++      className={cn("shrink-0 text-teal-700 dark:text-teal-400", className)}
++    >
++      <path d="M9 15l6 -6" />
++      <path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464" />
++      <path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463" />
++    </svg>
++  );
++}
+diff --git a/web/src/components/blocks/AeChoiceButtons.tsx b/web/src/components/blocks/AeChoiceButtons.tsx
+index d80f650680bbf12a0c5205cdbbf50762fea796ba..f9c0c534a27090780d67a57cca7ecf3762d62b95 100644
+--- a/web/src/components/blocks/AeChoiceButtons.tsx
++++ b/web/src/components/blocks/AeChoiceButtons.tsx
+@@ -11,6 +11,7 @@ import { aeChoiceRepeatsMessage, type AeChoiceField } from "@/lib/aeChoiceButton
+ import type { AeTypedSend } from "@/lib/aeTypedAnswer";
+ import { cn } from "@/lib/utils";
+ import { AeActionTile } from "./AeActionTile";
++import { AePairAllowTile } from "./AePairAllowTile";
+ import { aeTileGridClass } from "./AeOptionTile";
+ import { AeTypedAnswerRow } from "./AeTypedAnswerRow";
+ 
+@@ -20,15 +21,24 @@ export function AeChoiceButtons({
+   onChoose,
+   onReject,
+   typed,
++  pairShown,
+ }: {
+   field: AeChoiceField;
+   /** The question the card shows; a legend that only repeats its end is hidden (kept for screen readers). */
+   message?: string;
+-  onChoose: (content: Record<string, string>) => void;
++  onChoose: (content: Record<string, string>, meta?: Record<string, unknown>) => void;
+   onReject: () => void;
+   /** The reply box for the owner's own words; left out where the card cannot take them. */
+   typed?: AeTypedSend;
++  /**
++   * Set on the Send card whose last choice also lets the two chats write freely: that one is its
++   * own tile. Holds the exact message the card was given, which that tile sends back so the server
++   * can tell the press was for the prompt still waiting.
++   */
++  pairShown?: string;
+ }) {
++  const pairAllow = pairShown !== undefined;
++  const tiles = pairAllow ? field.choices.slice(0, -1) : field.choices;
+   // One tap only: a double tap must not post the verdict twice.
+   const [sent, setSent] = useState(false);
+   const descId = useId();
+@@ -93,8 +103,8 @@ export function AeChoiceButtons({
+         </span>
+       )}
+       <div className="@container/askq min-w-0">
+-        <div className={aeTileGridClass(field.choices.length)}>
+-          {field.choices.map((choice, index) => (
++        <div className={aeTileGridClass(tiles.length)}>
++          {tiles.map((choice, index) => (
+             <AeActionTile
+               key={choice.value}
+               index={index + 1}
+@@ -106,6 +116,14 @@ export function AeChoiceButtons({
+             />
+           ))}
+         </div>
++        {pairAllow && (
++          <AePairAllowTile
++            disabled={sent}
++            onClick={once(() =>
++              onChoose({ [field.name]: field.choices.at(-1)!.value }, { ae_pair_shown: pairShown }),
++            )}
++          />
++        )}
+       </div>
+       {typed && (
+         <AeTypedAnswerRow
+diff --git a/web/src/components/blocks/AePairAllowTile.test.tsx b/web/src/components/blocks/AePairAllowTile.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..71d0139ea37750a6cb20361892187aae45148ab1
+--- /dev/null
++++ b/web/src/components/blocks/AePairAllowTile.test.tsx
+@@ -0,0 +1,147 @@
++// The Send card with its third choice, on the real card (omnigent-ae, 2027-01-01).
++
++import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { useAeCardKeys } from "@/hooks/useAeCardKeys";
++import { AE_PAIR_ALLOW_DETAIL, AE_PAIR_ALLOW_VALUE } from "@/lib/aePairAllow";
++import { ApprovalCard } from "./ApprovalCard";
++
++const question = 'Send this note to "Build chat"?';
++const TWO = ["Send it", "Do not send"];
++const THREE = [...TWO, AE_PAIR_ALLOW_VALUE];
++
++function Card({ values, toolName = "mcp:ae", onSubmit = vi.fn() }: CardProps) {
++  useAeCardKeys();
++  return (
++    <div data-ae-main-chat="">
++      <div data-ae-question="q">
++        <ApprovalCard
++          elicitationId="elic_pair"
++          message={`ae asks: To: "Build chat".\n\nMerged.\n\nQuestion: ${question}`}
++          phase="pre_tool_use"
++          policyName="claude_native_permission"
++          contentPreview=""
++          toolName={toolName}
++          requestedSchema={{
++            type: "object",
++            properties: { choice: { type: "string", enum: values, title: question } },
++            required: ["choice"],
++          }}
++          status="pending"
++          response={null}
++          onSubmit={onSubmit}
++        />
++      </div>
++    </div>
++  );
++}
++interface CardProps {
++  values: string[];
++  toolName?: string | null;
++  onSubmit?: () => void;
++}
++const choices = () => screen.getByTestId("approval-card-choices");
++const grid = () => choices().querySelector(".grid")!;
++const key = (k: string) =>
++  act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: k, cancelable: true })));
++
++beforeEach(() => {
++  vi.useFakeTimers({ toFake: ["Date"] });
++  // jsdom has no layout: every element counts as in view.
++  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 100, 40));
++});
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++});
++
++describe("the third choice of the Send card", () => {
++  it("is a tile of its own under the same two-column grid", () => {
++    render(<Card values={TWO} />);
++    const before = { grid: grid().className, two: grid().innerHTML };
++    cleanup();
++    render(<Card values={THREE} />);
++    expect(grid().className).toBe(before.grid);
++    expect(grid().innerHTML).toBe(before.two);
++    const tile = screen.getByTestId("ae-pair-allow");
++    expect(grid().contains(tile)).toBe(false);
++    expect(tile.className).toContain("w-full");
++    expect(tile.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
++  });
++
++  it("has its full name and its second line for a screen reader, and is never recommended", () => {
++    render(<Card values={THREE} />);
++    const tile = screen.getByRole("button", { name: AE_PAIR_ALLOW_VALUE });
++    expect(tile).toHaveAccessibleDescription(AE_PAIR_ALLOW_DETAIL);
++    expect(within(choices()).queryByText("Recommended")).toBeNull();
++    expect(tile).not.toHaveAttribute("data-recommended", "true");
++  });
++
++  it("sends its exact value once", () => {
++    const onSubmit = vi.fn();
++    render(<Card values={THREE} onSubmit={onSubmit} />);
++    const tile = screen.getByTestId("ae-pair-allow");
++    fireEvent.click(tile);
++    fireEvent.click(tile);
++    expect(onSubmit).toHaveBeenCalledOnce();
++    expect(onSubmit.mock.calls[0]!.slice(0, 3)).toEqual([
++      "elic_pair",
++      "accept",
++      { choice: AE_PAIR_ALLOW_VALUE },
++    ]);
++  });
++
++  it("sends the exact message the card holds with the press, prefix included", () => {
++    const onSubmit = vi.fn();
++    render(<Card values={THREE} onSubmit={onSubmit} />);
++    fireEvent.click(screen.getByTestId("ae-pair-allow"));
++    expect(onSubmit).toHaveBeenCalledWith(
++      "elic_pair",
++      "accept",
++      { choice: AE_PAIR_ALLOW_VALUE },
++      { ae_pair_shown: `ae asks: To: "Build chat".\n\nMerged.\n\nQuestion: ${question}` },
++    );
++  });
++
++  it("leaves a plain tile's answer as it was", () => {
++    const onSubmit = vi.fn();
++    render(<Card values={THREE} onSubmit={onSubmit} />);
++    fireEvent.click(screen.getByRole("button", { name: /Send it$/ }));
++    expect(onSubmit.mock.calls).toEqual([["elic_pair", "accept", { choice: "Send it" }]]);
++  });
++
++  it("takes no number key, while 1 still sends", () => {
++    const onSubmit = vi.fn();
++    render(<Card values={THREE} onSubmit={onSubmit} />);
++    const tile = screen.getByTestId("ae-pair-allow");
++    expect(tile).not.toHaveAttribute("data-ae-choice-index");
++    expect(tile).not.toHaveAttribute("aria-keyshortcuts");
++    act(() => void vi.advanceTimersByTime(700));
++    key("3");
++    expect(onSubmit).not.toHaveBeenCalled();
++    key("1");
++    expect(onSubmit.mock.calls[0]!.slice(0, 3)).toEqual([
++      "elic_pair",
++      "accept",
++      { choice: "Send it" },
++    ]);
++  });
++
++  it("is a plain tile when another server, or nobody known, sends the same words", () => {
++    for (const toolName of ["mcp:other", null]) {
++      render(<Card values={THREE} toolName={toolName} />);
++      expect(screen.queryByTestId("ae-pair-allow")).toBeNull();
++      expect(screen.queryByText(AE_PAIR_ALLOW_DETAIL)).toBeNull();
++      expect(grid().querySelectorAll("button")).toHaveLength(3);
++      cleanup();
++    }
++  });
++
++  it("leaves the two-button card with two tiles and nothing else", () => {
++    render(<Card values={TWO} />);
++    expect(screen.queryByTestId("ae-pair-allow")).toBeNull();
++    expect(grid().parentElement!.children).toHaveLength(1);
++    expect(grid().querySelectorAll("button")).toHaveLength(2);
++  });
++});
+diff --git a/web/src/components/blocks/AePairAllowTile.tsx b/web/src/components/blocks/AePairAllowTile.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e77ea6a95771fb7fe00aee6b6f20c74fc8573483
+--- /dev/null
++++ b/web/src/components/blocks/AePairAllowTile.tsx
+@@ -0,0 +1,39 @@
++// "Send it, and always allow these two" (omnigent-ae, 2027-01-01): a tile of its own, full
++// width, under "Send it" and "Do not send". It carries no number and no number key, so only a
++// press on the tile itself can turn a pair on.
++
++import { useId } from "react";
++import { AePairLinkIcon } from "@/components/AePairLinkIcon";
++import { AE_PAIR_ALLOW_DETAIL, AE_PAIR_ALLOW_VALUE } from "@/lib/aePairAllow";
++import { AE_TILE_BASE } from "@/lib/aeTile";
++import { cn } from "@/lib/utils";
++
++export function AePairAllowTile({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
++  const titleId = useId();
++  const detailId = useId();
++  return (
++    <button
++      type="button"
++      disabled={disabled}
++      onClick={onClick}
++      aria-labelledby={titleId}
++      aria-describedby={detailId}
++      data-testid="ae-pair-allow"
++      className={cn(
++        AE_TILE_BASE,
++        "mt-[13px] w-full items-center px-2.5 py-1.5 text-left disabled:cursor-not-allowed disabled:opacity-60",
++        "border-teal-500/45 bg-teal-500/9 hover:bg-teal-500/15 dark:border-teal-400/45 dark:bg-teal-400/9 dark:hover:bg-teal-400/15",
++      )}
++    >
++      <AePairLinkIcon className="size-5" />
++      <span className="flex min-w-0 flex-col [overflow-wrap:anywhere]">
++        <span id={titleId} className="leading-snug font-medium">
++          {AE_PAIR_ALLOW_VALUE}
++        </span>
++        <span id={detailId} className="text-sm text-foreground/70 dark:text-muted-foreground">
++          {AE_PAIR_ALLOW_DETAIL}
++        </span>
++      </span>
++    </button>
++  );
++}
+diff --git a/web/src/components/blocks/ApprovalCard.stories.tsx b/web/src/components/blocks/ApprovalCard.stories.tsx
+index acdca0913c359933ccdaf8c28340936cd8255c6b..977fa1ea1c66cf8d26341f6f9f3fa9d10fd7b695 100644
+--- a/web/src/components/blocks/ApprovalCard.stories.tsx
++++ b/web/src/components/blocks/ApprovalCard.stories.tsx
+@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { MemoryRouter } from "react-router-dom";
+ import type { ReactElement } from "react";
++import { AE_PAIR_ALLOW_VALUE } from "@/lib/aePairAllow";
+ import { ApprovalCard } from "./ApprovalCard";
+ 
+ const meta = {
+@@ -227,6 +228,40 @@ const sendArgs = {
+ 
+ export const SendItLongNote: Story = { args: { ...sendArgs, message: sendMessage } };
+ 
++// The Send card with the third choice: letting the two chats write freely is its own tile (2027-01-01).
++const pairMessage =
++  'ae asks: To: "Build chat", a session this chat did not start.\n\nThe move is merged. Your files now live in packages/build, tests included.\n\nYou can merge main into your branch now. Please hold your own merges until I have checked the live page; I will write here when that is done.\n\nQuestion: Send this note to "Build chat"?';
++const pairArgs = {
++  ...sendArgs,
++  message: pairMessage,
++  requestedSchema: choiceSchema(
++    ["Send it", "Do not send", AE_PAIR_ALLOW_VALUE],
++    undefined,
++    'Send this note to "Build chat"?',
++  ),
++};
++
++export const SendItAlwaysAllow: Story = { args: pairArgs };
++
++/** The same card in the action dock's narrow column. */
++export const SendItAlwaysAllowDock: Story = {
++  args: pairArgs,
++  render: (args) => (
++    <div className="w-[320px]">
++      <ApprovalCard {...args} />
++    </div>
++  ),
++};
++
++/** Another server's same three words: three plain tiles. */
++export const SameWordsOtherServer: Story = {
++  args: {
++    ...pairArgs,
++    toolName: "mcp:other",
++    message: pairMessage.replace("ae asks", "other asks"),
++  },
++};
++
+ export const ChoiceWithDismiss: Story = {
+   args: {
+     ...sendArgs,
+diff --git a/web/src/components/blocks/ApprovalCard.tsx b/web/src/components/blocks/ApprovalCard.tsx
+index fdd4be760ab6cfde7f62285ce363c1fe1c1b118f..5e52c74f14abb6041e19e876b3280fa03ef35a9a 100644
+--- a/web/src/components/blocks/ApprovalCard.tsx
++++ b/web/src/components/blocks/ApprovalCard.tsx
+@@ -59,6 +59,7 @@ import {
+   useAeTypedOwnChat,
+ } from "@/lib/aeTypedAnswer";
+ import { aeChoiceCardParts } from "@/lib/aeChoiceCard";
++import { aeIsPairAllowCard } from "@/lib/aePairAllow";
+ import { aeOptionLabel, aeSplitReading } from "@/lib/aeReadFirst";
+ import { aeAnswerVia, useAeRevealTop } from "@/hooks/useAeRevealTop";
+ import { AE_EXPLAIN_MORE_FEEDBACK, aeIsExplainMore } from "@/lib/aeExplainMore";
+@@ -331,8 +332,10 @@ export function ApprovalCard({
+   const submitOption = (label: string) => {
+     submit(elicitationId, "accept", { answer: label });
+   };
+-  const submitSchemaAnswers = (content: ElicitationAnswers) => {
+-    submit(elicitationId, "accept", content);
++  const submitSchemaAnswers = (content: ElicitationAnswers, meta?: Record<string, unknown>) => {
++    // AE: only the "always allow these two" tile passes `meta`.
++    if (meta) submit(elicitationId, "accept", content, meta);
++    else submit(elicitationId, "accept", content);
+   };
+   const submitAnswers = (answers: AskUserQuestionAnswers) => {
+     // ``content`` is MCP's ``ElicitResult.content``: a flat
+@@ -1129,6 +1132,7 @@ export function ApprovalCard({
+                 }}
+                 message={aeChoiceParts?.question ?? message}
+                 typed={aeTyped}
++                pairShown={aeIsPairAllowCard(aeChoice, toolName) ? message : undefined}
+                 onChoose={submitSchemaAnswers}
+                 onReject={() => submitBinary("decline")}
+               />
+diff --git a/web/src/components/chat/AePairNote.stories.tsx b/web/src/components/chat/AePairNote.stories.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb52c8a7964e7379d320d958af925ff63600fb4e
+--- /dev/null
++++ b/web/src/components/chat/AePairNote.stories.tsx
+@@ -0,0 +1,76 @@
++import type { Meta, StoryObj } from "@storybook/react-vite";
++import { useEffect, useState } from "react";
++import { MemoryRouter } from "react-router-dom";
++import { resetAePairNotes } from "@/lib/aePairNote";
++import type { Bubble } from "@/lib/renderItems";
++import { BubbleView } from "./chatBubbleParts";
++import { ConversationScopeContext } from "./conversationScope";
++
++const OTHER = "0123456789abcdef0123456789abcdef";
++const note = (words: string): Bubble => ({
++  kind: "user",
++  itemId: `note-${words.length}`,
++  content: [
++    {
++      type: "input_text",
++      text: `Note from the chat "Release" (/c/${OTHER}), not from the user:\n\n${words}`,
++    },
++  ],
++});
++
++const answer = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++/** A server that lists the sending chat (or not) and takes, or refuses, the Stop. */
++function Server({ on, stops = true, width }: { on: boolean; stops?: boolean; width?: number }) {
++  const [ready, setReady] = useState(false);
++  useEffect(() => {
++    const real = window.fetch;
++    let active = on;
++    resetAePairNotes();
++    window.fetch = async (input, init) => {
++      const url = String(input instanceof Request ? input.url : input);
++      if (url.includes("/v1/ae/pair-notes/stop")) {
++        if (!stops) return answer({ detail: "no" }, 500);
++        active = false;
++        return answer({ stopped: true });
++      }
++      if (url.includes("/v1/ae/pair-notes")) return answer({ others: active ? [OTHER] : [] });
++      return real(input, init);
++    };
++    setReady(true);
++    return () => {
++      window.fetch = real;
++    };
++  }, [on, stops]);
++  if (!ready) return null;
++  return (
++    <MemoryRouter initialEntries={["/c/here"]}>
++      <ConversationScopeContext.Provider value="here">
++        <div style={{ width: width ?? "100%", minWidth: 0 }}>
++          <BubbleView
++            bubble={note(
++              "The move is merged. Your files now live in packages/build. You can merge main into your branch now.",
++            )}
++          />
++        </div>
++      </ConversationScopeContext.Provider>
++    </MemoryRouter>
++  );
++}
++
++const meta = {
++  title: "Components/Chat/AePairNote",
++  component: Server,
++  tags: ["visual-snapshot"],
++  args: { on: true },
++} satisfies Meta<typeof Server>;
++export default meta;
++type Story = StoryObj<typeof meta>;
++
++export const SentWithoutAsking: Story = {};
++export const Phone: Story = { args: { width: 340 } };
++export const Dock: Story = { args: { width: 300 } };
++/** The pair is off: the note still names its chat, with no line under the bubble. */
++export const PairOff: Story = { args: { on: false } };
++export const StopFails: Story = { args: { stops: false } };
+diff --git a/web/src/components/chat/AePairNote.test.tsx b/web/src/components/chat/AePairNote.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..bece83400291affc24b024d41926a76d526e1afd
+--- /dev/null
++++ b/web/src/components/chat/AePairNote.test.tsx
+@@ -0,0 +1,252 @@
++// A note another chat sent without asking, in the real bubble (omnigent-ae, 2027-01-01).
++
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { authenticatedFetch } from "@/lib/identity";
++import { AE_PAIR_NOTES_TTL_MS, resetAePairNotes } from "@/lib/aePairNote";
++import type { Bubble } from "@/lib/renderItems";
++import { BubbleView } from "./chatBubbleParts";
++import { ConversationScopeContext } from "./conversationScope";
++
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  authenticatedFetch: vi.fn(),
++  getCurrentAuthorId: () => "owner@example.com",
++}));
++const fetchMock = vi.mocked(authenticatedFetch);
++
++const OTHER = "0123456789abcdef0123456789abcdef";
++const text = (words: string, id = OTHER) =>
++  `Note from the chat "Release" (/c/${id}), not from the user:\n\n${words}`;
++const note = (itemId: string, over: Partial<Extract<Bubble, { kind: "user" }>> = {}): Bubble => ({
++  kind: "user",
++  itemId,
++  content: [{ type: "input_text", text: text("The move is merged.") }],
++  ...over,
++});
++const view = (bubbles: Bubble[]) => (
++  <MemoryRouter initialEntries={["/c/here?debug=1"]}>
++    <ConversationScopeContext.Provider value="here">
++      {bubbles.map((b) => (
++        <BubbleView key={b.kind === "user" ? b.itemId : ""} bubble={b} />
++      ))}
++    </ConversationScopeContext.Provider>
++  </MemoryRouter>
++);
++
++let others: string[];
++let stopAnswer: () => Response;
++const reads = () => fetchMock.mock.calls.filter(([url]) => String(url).includes("?session_id="));
++const stops = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/stop"));
++/** A promise and its resolver, for an answer that comes when the test says so. */
++function held<T>() {
++  let give!: (value: T) => void;
++  const promise = new Promise<T>((done) => {
++    give = done;
++  });
++  return { promise, give };
++}
++const settle = () =>
++  act(async () => {
++    const tick = held<void>();
++    setTimeout(tick.give, 0);
++    await tick.promise;
++  });
++const stopButtons = () => screen.queryAllByRole("button", { name: /^stop notes/i });
++
++beforeEach(() => {
++  others = [OTHER];
++  stopAnswer = () => {
++    others = [];
++    return Response.json({ stopped: true });
++  };
++  resetAePairNotes();
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async (url) =>
++    String(url).endsWith("/stop") ? stopAnswer() : Response.json({ others }),
++  );
++});
++afterEach(() => {
++  cleanup();
++  vi.restoreAllMocks();
++});
++
++describe("the note's first line", () => {
++  it("names and links the sending chat and hides the raw address", async () => {
++    render(view([note("n1")]));
++    const line = screen.getByTestId("ae-pair-note-header");
++    expect(line).toHaveTextContent('Note from the chat "Release", not from the user:');
++    expect(screen.getByRole("link", { name: "Release" })).toHaveAttribute(
++      "href",
++      `/c/${OTHER}?debug=1`,
++    );
++    expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("(/c/");
++    expect(screen.getByTestId("message-bubble")).toHaveTextContent("The move is merged.");
++    await settle();
++  });
++
++  it("stays on a long note that is collapsed", async () => {
++    const long = `${"a".repeat(12_000)}TAIL`;
++    render(view([note("n1", { content: [{ type: "input_text", text: text(long) }] })]));
++    expect(screen.getByTestId("ae-pair-note-header")).toBeVisible();
++    expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("TAIL");
++    fireEvent.click(screen.getByRole("button", { name: "Show full prompt (12,004 chars)" }));
++    expect(screen.getByTestId("message-bubble")).toHaveTextContent("TAIL");
++    await settle();
++  });
++
++  it("is not drawn for the owner's own words or another person's message", async () => {
++    render(
++      view([
++        note("n1", { content: [{ type: "input_text", text: "Please merge." }] }),
++        note("n2", { createdBy: "someone@example.com" }),
++      ]),
++    );
++    await settle();
++    expect(screen.queryByTestId("ae-pair-note-header")).toBeNull();
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++});
++
++describe("Sent without asking", () => {
++  it("shows with Stop while the pair is on, whichever way the id is written", async () => {
++    others = [`conv_${OTHER}`];
++    render(view([note("n1")]));
++    expect(await screen.findByText("Sent without asking")).toBeInTheDocument();
++    expect(stopButtons()).toHaveLength(1);
++    expect(stopButtons()[0]!.className).toContain("pointer-coarse:min-h-11");
++  });
++
++  it("does not show without an active pair, or when the server cannot say", async () => {
++    others = ["ffff"];
++    render(view([note("n1")]));
++    await settle();
++    expect(screen.queryByTestId("ae-pair-note-footer")).toBeNull();
++    expect(screen.getByTestId("ae-pair-note-header")).toBeInTheDocument();
++    cleanup();
++    resetAePairNotes();
++    fetchMock.mockResolvedValue(new Response("{}", { status: 404 }));
++    render(view([note("n1")]));
++    await settle();
++    expect(screen.queryByTestId("ae-pair-note-footer")).toBeNull();
++  });
++
++  it("reads once for many notes, again for a new one, and not for an older one", async () => {
++    const many = Array.from({ length: 20 }, (_, i) => note(`n${i}`, { createdAtS: 100 + i }));
++    const page = render(view(many));
++    await waitFor(() => expect(stopButtons()).toHaveLength(20));
++    expect(reads()).toHaveLength(1);
++    expect(reads()[0]![0]).toBe("/v1/ae/pair-notes?session_id=here");
++    page.rerender(view([note("old", { createdAtS: 50 }), ...many]));
++    await settle();
++    expect(reads()).toHaveLength(1);
++    page.rerender(view([...many, note("new", { createdAtS: 200 })]));
++    await settle();
++    expect(reads()).toHaveLength(2);
++  });
++
++  it("reads again when the chat is opened later", async () => {
++    render(view([note("n1", { createdAtS: 100 })]));
++    await settle();
++    cleanup();
++    const now = Date.now();
++    vi.spyOn(Date, "now").mockReturnValue(now + AE_PAIR_NOTES_TTL_MS + 1);
++    others = [];
++    render(view([note("n1", { createdAtS: 100 })]));
++    await settle();
++    expect(reads()).toHaveLength(2);
++    expect(screen.queryByTestId("ae-pair-note-footer")).toBeNull();
++  });
++});
++
++describe("coming back to the window", () => {
++  const back = [
++    ["focus", () => window.dispatchEvent(new Event("focus"))],
++    ["visibility", () => document.dispatchEvent(new Event("visibilitychange"))],
++  ] as const;
++
++  it.each(back)("reads again on %s, at most once per gap", async (_, come) => {
++    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
++    render(view([note("n1", { createdAtS: 1 }), note("n2", { createdAtS: 2 })]));
++    await waitFor(() => expect(stopButtons()).toHaveLength(2));
++    others = [];
++    act(() => void come());
++    await settle();
++    expect(reads()).toHaveLength(1);
++    clock.mockReturnValue(1_000_000 + AE_PAIR_NOTES_TTL_MS);
++    act(() => void come());
++    act(() => void come());
++    await settle();
++    expect(reads()).toHaveLength(2);
++    expect(stopButtons()).toHaveLength(0);
++  });
++
++  it("keeps the last answer when the read fails", async () => {
++    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
++    render(view([note("n1")]));
++    await waitFor(() => expect(stopButtons()).toHaveLength(1));
++    fetchMock.mockRejectedValue(new Error("offline"));
++    clock.mockReturnValue(1_000_000 + AE_PAIR_NOTES_TTL_MS);
++    act(() => void window.dispatchEvent(new Event("focus")));
++    await settle();
++    expect(reads()).toHaveLength(2);
++    expect(stopButtons()).toHaveLength(1);
++  });
++});
++
++describe("Stop", () => {
++  it("is busy, then says so, takes the other footers away and keeps the keyboard's place", async () => {
++    const waiting = held<Response>();
++    fetchMock.mockImplementation(async (url) =>
++      String(url).endsWith("/stop") ? waiting.promise : Response.json({ others }),
++    );
++    render(view([note("n1", { createdAtS: 1 }), note("n2", { createdAtS: 2 })]));
++    await waitFor(() => expect(stopButtons()).toHaveLength(2));
++    const button = stopButtons()[1]!;
++    button.focus();
++    fireEvent.click(button);
++    expect(button).toHaveTextContent("Stopping…");
++    expect(button).toHaveAttribute("aria-disabled", "true");
++    fireEvent.click(button);
++    expect(stops()).toHaveLength(1);
++    expect(JSON.parse(String(stops()[0]![1]!.body))).toEqual({ session_id: "here", other: OTHER });
++    others = [];
++    await act(async () => waiting.give(Response.json({ stopped: true })));
++    await settle();
++    expect(screen.getAllByTestId("ae-pair-note-footer")).toHaveLength(1);
++    const said = screen.getByText("Stopped. Notes between these two ask again.");
++    expect(said).toHaveFocus();
++    expect(stopButtons()).toHaveLength(0);
++    expect(reads()).toHaveLength(2);
++  });
++
++  it.each([
++    ["a refusal", () => Response.json({ detail: "no" }, { status: 403 })],
++    ["an answer that does not say stopped", () => Response.json({})],
++  ])("says so and stays after %s", async (_, answer) => {
++    stopAnswer = answer;
++    render(view([note("n1")]));
++    await waitFor(() => expect(stopButtons()).toHaveLength(1));
++    fireEvent.click(stopButtons()[0]!);
++    expect(
++      await screen.findByText("Could not stop it. Notes still go without asking."),
++    ).toHaveAttribute("role", "status");
++    expect(stopButtons()[0]).toHaveTextContent("Stop");
++    expect(stopButtons()[0]).not.toHaveAttribute("aria-disabled");
++  });
++
++  it("is not undone by a read from before the press", async () => {
++    const late = held<Response>();
++    const page = render(view([note("n1", { createdAtS: 1 })]));
++    await waitFor(() => expect(stopButtons()).toHaveLength(1));
++    fetchMock.mockImplementationOnce(() => late.promise);
++    page.rerender(view([note("n1", { createdAtS: 1 }), note("n2", { createdAtS: 2 })]));
++    await settle();
++    fireEvent.click(stopButtons()[0]!);
++    await screen.findByText("Stopped. Notes between these two ask again.");
++    await act(async () => late.give(Response.json({ others: [OTHER] })));
++    await settle();
++    expect(stopButtons()).toHaveLength(0);
++  });
++});
+diff --git a/web/src/components/chat/AePairNote.tsx b/web/src/components/chat/AePairNote.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a584ef28390c29575e3c44dd3fa1d4cfac0b997
+--- /dev/null
++++ b/web/src/components/chat/AePairNote.tsx
+@@ -0,0 +1,99 @@
++// How a note from another chat reads in its bubble (omnigent-ae, 2027-01-01): a quiet first line
++// that names and links the sending chat, and under the bubble, while the two chats may still
++// write without asking, "Sent without asking" with a Stop button.
++
++import { useEffect, useRef, useState } from "react";
++import { AePairLinkIcon } from "@/components/AePairLinkIcon";
++import { type AePairNote, stopAePair, useAePairActive } from "@/lib/aePairNote";
++import { Link, useLocation } from "@/lib/routing";
++import { sessionNavigationSearch } from "@/lib/sessionNavigation";
++
++export function AePairNoteHeader({ note }: { note: AePairNote }) {
++  const { search } = useLocation();
++  return (
++    <p
++      className="mb-2 text-[.93em] text-foreground/75 [overflow-wrap:anywhere]"
++      data-testid="ae-pair-note-header"
++    >
++      Note from the chat "
++      <Link
++        to={{ pathname: `/c/${note.id}`, search: sessionNavigationSearch(search) }}
++        className="rounded-sm underline decoration-muted-foreground/50 underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
++      >
++        {note.title}
++      </Link>
++      ", not from the user:
++    </p>
++  );
++}
++
++type StopState = "idle" | "busy" | "failed" | "stopped";
++
++export function AePairNoteFooter({
++  sessionId,
++  other,
++  itemId,
++  createdAtS,
++}: {
++  sessionId: string | null;
++  other: string;
++  itemId: string;
++  createdAtS?: number;
++}) {
++  const active = useAePairActive(sessionId, other, itemId, createdAtS);
++  const [state, setState] = useState<StopState>("idle");
++  const button = useRef<HTMLButtonElement>(null);
++  const line = useRef<HTMLSpanElement>(null);
++  const hadFocus = useRef(false);
++  const ended = state === "stopped" && !active;
++  // The button the keyboard was on is gone: the sentence that replaced it takes the focus.
++  useEffect(() => {
++    if (ended && hadFocus.current && document.activeElement === document.body) {
++      line.current?.focus({ preventScroll: true });
++    }
++  }, [ended]);
++  if (!sessionId || (!active && state !== "busy" && !ended)) return null;
++
++  const stop = async () => {
++    if (state === "busy") return;
++    setState("busy");
++    try {
++      await stopAePair(sessionId, other);
++      hadFocus.current = document.activeElement === button.current;
++      setState("stopped");
++    } catch {
++      setState("failed");
++    }
++  };
++  return (
++    <div
++      className="mt-[7px] flex max-w-full items-center justify-end gap-2 px-1.5 py-[3px] text-sm text-muted-foreground"
++      data-testid="ae-pair-note-footer"
++    >
++      <AePairLinkIcon className="size-4" />
++      <span ref={line} tabIndex={-1} role="status" className="min-w-0 outline-none">
++        {ended
++          ? "Stopped. Notes between these two ask again."
++          : state === "failed"
++            ? "Could not stop it. Notes still go without asking."
++            : "Sent without asking"}
++      </span>
++      {!ended && (
++        <button
++          ref={button}
++          type="button"
++          onClick={() => void stop()}
++          // aria-disabled, not disabled: a disabled button would drop the keyboard's focus.
++          aria-disabled={state === "busy" || undefined}
++          aria-label="Stop notes without asking between these two chats"
++          // Under a finger the button is 44 px tall; the box drawn inside it keeps its size.
++          className="group/stop flex min-h-7 shrink-0 cursor-pointer items-center outline-none aria-disabled:cursor-default aria-disabled:opacity-60 pointer-coarse:-my-2 pointer-coarse:min-h-11"
++        >
++          <span className="flex min-h-7 items-center rounded-md border bg-muted/40 px-2.5 text-foreground group-hover/stop:bg-muted group-focus-visible/stop:ring-2 group-focus-visible/stop:ring-ring">
++            {state === "busy" ? "Stopping…" : "Stop"}
++          </span>
++        </button>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index 2e6f2731ff64b36ff434b92906761a1c5a2959aa..53c6c9cbebc486579b7247e0345ce24766a350ce 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -27,6 +27,7 @@ import {
+ import type { LucideIcon } from "lucide-react";
+ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+ import { AeHeldNote } from "@/components/chat/AeHeldNote";
++import { AePairNoteFooter, AePairNoteHeader } from "@/components/chat/AePairNote";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
+ import {
+@@ -54,6 +55,7 @@ import { SubagentActivityMessage } from "@/components/blocks/SubagentActivityMes
+ import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
+ import { AeSecretEndedRow } from "@/components/aeSecret/AeSecretCard";
+ import { parseAeLeadNote } from "@/lib/aeLeadNote";
++import { parseAePairNote } from "@/lib/aePairNote";
+ import { parseAeSecretResult } from "@/lib/aeSecretRequest";
+ import { Button } from "@/components/ui/button";
+ import { BrandLogo } from "@/components/BrandLogo";
+@@ -743,9 +745,14 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+   );
+   // Collapse long prompts by default to avoid expensive Markdown parsing and
+   // a large DOM for text the user hasn't asked to read yet.
+-  const isLong = text.length > COLLAPSE_THRESHOLD;
++  // AE: a note another chat sent shows its first line apart, so only its words collapse.
++  const fromServer =
++    !isShellCommand && (bubble.createdBy === undefined || bubble.createdBy === viewerId);
++  const pairNote = fromServer ? parseAePairNote(text) : null;
++  const words = pairNote?.words ?? text;
++  const isLong = words.length > COLLAPSE_THRESHOLD;
+   const [isCollapsed, setIsCollapsed] = useState(isLong);
+-  const visibleText = isCollapsed ? sliceByCodePoint(text, COLLAPSE_THRESHOLD) : text;
++  const visibleText = isCollapsed ? sliceByCodePoint(words, COLLAPSE_THRESHOLD) : words;
+   // Runtime-injected `[System: ...]` notifications ride in on role=user. When
+   // the content is a pure system marker, swap in a muted centered indicator.
+   if (images.length === 0 && fileChips.length === 0 && mentionedChips.length === 0) {
+@@ -754,8 +761,6 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+     // Server notes carry no author in most sessions, but Claude-native sessions stamp every user
+     // item with the owner. So a note also shows as a row when its author is the viewer; a message
+     // attributed to another participant stays a normal bubble.
+-    const fromServer =
+-      !isShellCommand && (bubble.createdBy === undefined || bubble.createdBy === viewerId);
+     const secret = fromServer ? parseAeSecretResult(text) : null;
+     if (secret) return <AeSecretEndedRow name={secret.name} state={secret.state} />;
+     const leadNote = fromServer ? parseAeLeadNote(text) : null;
+@@ -887,6 +892,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+               nothing rather than an empty markdown block.
+               For long prompts, only the visible slice is passed to the renderer
+               so the Markdown parser never processes hidden text. */}
++            {pairNote && <AePairNoteHeader note={pairNote} />}
+             {text && (
+               <>
+                 <div className={cn("relative", isCollapsed && "max-h-64 overflow-hidden")}>
+@@ -918,7 +924,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+                     className="mt-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                   >
+                     {isCollapsed
+-                      ? `Show full prompt (${text.length.toLocaleString()} chars)`
++                      ? `Show full prompt (${words.length.toLocaleString()} chars)`
+                       : "Collapse prompt"}
+                   </button>
+                 )}
+@@ -927,6 +933,14 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+           </MessageContent>
+         </div>
+         {bubble.aeHeld && <AeHeldNote state={bubble.aeHeld} />}
++        {pairNote && (
++          <AePairNoteFooter
++            sessionId={sessionId}
++            other={pairNote.id}
++            itemId={bubble.itemId}
++            createdAtS={bubble.createdAtS}
++          />
++        )}
+         {/* 40%-visible on touch, hover/focus-reveal on desktop. */}
+         <div
+           className={cn(
+diff --git a/web/src/lib/aeChoiceCard.ts b/web/src/lib/aeChoiceCard.ts
+index 6812ff861e7d14ef98b1e4abb61796862f977584..b1ff6429a855c461e3e4fc7cd4544a8e6c17deaf 100644
+--- a/web/src/lib/aeChoiceCard.ts
++++ b/web/src/lib/aeChoiceCard.ts
+@@ -3,13 +3,14 @@
+ // header comes from the tool name the server stamped, never from words in the message.
+ 
+ import { aeChoiceRepeatsMessage, type AeChoiceField } from "@/lib/aeChoiceButtons";
++import { AE_MCP_TOOL_NAME } from "@/lib/aePairAllow";
+ import { aeSplitReading } from "@/lib/aeReadFirst";
+ 
++export { AE_MCP_TOOL_NAME };
++
+ /** A message this short, on one line, is the question itself. */
+ const SHORT_MESSAGE_MAX = 240;
+ const FALLBACK_QUESTION = "Choose one:";
+-/** The tool name of AE's own MCP server: the only one whose `Question:` line is believed. */
+-export const AE_MCP_TOOL_NAME = "mcp:ae";
+ 
+ export interface AeChoiceCardParts {
+   /** The MCP server named by `toolName` whose prefix was stripped; null otherwise. */
+diff --git a/web/src/lib/aePairAllow.test.ts b/web/src/lib/aePairAllow.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba83b6b54d566265e2f91eabc7b85c940fbd4bfa
+--- /dev/null
++++ b/web/src/lib/aePairAllow.test.ts
+@@ -0,0 +1,72 @@
++import { describe, expect, it } from "vitest";
++import { aeChoiceField } from "@/lib/aeChoiceButtons";
++import { aeIsPairAllowCard, AE_PAIR_ALLOW_VALUE } from "@/lib/aePairAllow";
++import type { ElicitationRequest } from "./events";
++import { parseEventLines } from "./sse";
++
++const schema = (values: string[]) => ({
++  type: "object",
++  properties: { choice: { type: "string", title: "Send this note?", enum: values } },
++  required: ["choice"],
++});
++const THREE = ["Send it", "Do not send", AE_PAIR_ALLOW_VALUE];
++
++/** One card as the browser receives it: the event line, parsed by the app's own reader. */
++function card(params: Record<string, unknown>): ElicitationRequest {
++  const type = "response.elicitation_request";
++  const data = { type, elicitation_id: "elicit_1", params: { mode: "form", ...params } };
++  const out = [...parseEventLines([JSON.stringify({ event: type, data })])];
++  return out[0] as ElicitationRequest;
++}
++// What `mcp_elicitation_params` builds for a Claude chat.
++const claude = (server: string) =>
++  card({
++    message: `${server} asks: To: "B"`,
++    phase: "pre_tool_use",
++    policy_name: "claude_native_permission",
++    requestedSchema: schema(THREE),
++    tool_name: `mcp:${server}`,
++  });
++// What `_codex_mcp_elicitation_params` builds for a Codex chat: a server name, no tool name.
++const codex = (server?: string, extra: Record<string, unknown> = {}) =>
++  card({
++    message: 'To: "B"',
++    phase: "codex_mcp_elicitation",
++    policy_name: "codex_native_mcp_elicitation",
++    requestedSchema: schema(THREE),
++    codex_method: "mcpServer/elicitation/request",
++    codex_request_id: 7,
++    ...(server ? { server_name: server } : {}),
++    ...extra,
++  });
++const isPair = (c: ElicitationRequest) =>
++  aeIsPairAllowCard(aeChoiceField(c.requestedSchema)!, c.toolName);
++
++describe("who asked", () => {
++  it("knows our own server in a Claude chat and in a Codex chat", () => {
++    expect(claude("ae").toolName).toBe("mcp:ae");
++    expect(codex("ae").toolName).toBe("mcp:ae");
++    expect(isPair(claude("ae"))).toBe(true);
++    expect(isPair(codex("ae"))).toBe(true);
++  });
++
++  it("believes no other server, and no server name outside a Codex MCP pop-up", () => {
++    expect(isPair(claude("other"))).toBe(false);
++    for (const other of [codex("other"), codex("ae2"), codex()]) {
++      expect(other.toolName).toBeNull();
++      expect(isPair(other)).toBe(false);
++    }
++    expect(codex("ae", { phase: "tool_call" }).toolName).toBeNull();
++  });
++});
++
++describe("aeIsPairAllowCard", () => {
++  const on = (values: string[]) => aeIsPairAllowCard(aeChoiceField(schema(values))!, "mcp:ae");
++  it("wants exactly the three values in their order", () => {
++    expect(on(THREE)).toBe(true);
++    expect(on(THREE.slice(0, 2))).toBe(false);
++    expect(on([THREE[2]!, THREE[0]!, THREE[1]!])).toBe(false);
++    expect(on([...THREE, "More"])).toBe(false);
++    expect(on(["Send it", "Do not send", `${AE_PAIR_ALLOW_VALUE}.`])).toBe(false);
++  });
++});
+diff --git a/web/src/lib/aePairAllow.ts b/web/src/lib/aePairAllow.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca480282bd71906243a38624034b03b90dc282f9
+--- /dev/null
++++ b/web/src/lib/aePairAllow.ts
+@@ -0,0 +1,37 @@
++// The third choice of the "Send it" card (omnigent-ae, 2027-01-01): send this note, and let
++// these two chats write to each other without asking from now on. Which card gets it, and who
++// asked. The server decides whether the press turns the pair on; this file only picks the look.
++
++import type { AeChoiceField } from "@/lib/aeChoiceButtons";
++
++/** The tool name of AE's own MCP server: the only one whose words about a card are believed. */
++export const AE_MCP_TOOL_NAME = "mcp:ae";
++
++/** The three values in the order the server sends them (`SEND_ALWAYS` in mcp.py is the third). */
++export const AE_PAIR_ALLOW_VALUE = "Send it, and always allow these two";
++const PAIR_ALLOW_VALUES = ["Send it", "Do not send", AE_PAIR_ALLOW_VALUE];
++
++export const AE_PAIR_ALLOW_DETAIL = "Later notes between them go without asking, both ways.";
++
++/** Whether this choice card is our own server's Send card with the third choice. */
++export function aeIsPairAllowCard(
++  field: Pick<AeChoiceField, "choices">,
++  toolName: string | null | undefined,
++): boolean {
++  return (
++    toolName === AE_MCP_TOOL_NAME &&
++    field.choices.length === PAIR_ALLOW_VALUES.length &&
++    PAIR_ALLOW_VALUES.every((value, i) => field.choices[i]!.value === value)
++  );
++}
++
++/**
++ * Codex's MCP pop-ups carry the asking server as `server_name` and no `tool_name`
++ * (`_codex_mcp_elicitation_params`). Our own server gets the name a Claude pop-up has; any
++ * other server stays unnamed, so its card reads as before.
++ */
++export function aeCodexAskerTool(params: Record<string, unknown>): string | null {
++  return params.phase === "codex_mcp_elicitation" && params.server_name === "ae"
++    ? AE_MCP_TOOL_NAME
++    : null;
++}
+diff --git a/web/src/lib/aePairNote.test.ts b/web/src/lib/aePairNote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aa78eaf898fb6ea102ea55e60ea74eb9a69f8f8
+--- /dev/null
++++ b/web/src/lib/aePairNote.test.ts
+@@ -0,0 +1,34 @@
++import { describe, expect, it } from "vitest";
++import { parseAePairNote } from "@/lib/aePairNote";
++
++const head = (title = "Release", id = "0123abcd") =>
++  `Note from the chat "${title}" (/c/${id}), not from the user:`;
++
++describe("parseAePairNote", () => {
++  it("reads the title, the id and the words", () => {
++    expect(parseAePairNote(`${head()}\n\nMerged.\n\nGo on.`)).toEqual({
++      title: "Release",
++      id: "0123abcd",
++      words: "Merged.\n\nGo on.",
++    });
++    expect(parseAePairNote(`${head("A (b) c", "conv_0123-x")}\n\nHi`)?.id).toBe("conv_0123-x");
++  });
++
++  it("leaves every other text alone", () => {
++    for (const text of [
++      "Merged.",
++      head(),
++      `${head()}\n\n  `,
++      `${head()}\nMerged.`,
++      `${head()} Merged.\n\nMore`,
++      `Hi\n${head()}\n\nMerged.`,
++      `> ${head()}\n\nMerged.`,
++      `${head("")}\n\nMerged.`,
++      `${head('a" b')}\n\nMerged.`,
++      `${head("Release", "a/b")}\n\nMerged.`,
++      `${head().replace("not from the user", "from the user")}\n\nMerged.`,
++    ]) {
++      expect(parseAePairNote(text), text).toBeNull();
++    }
++  });
++});
+diff --git a/web/src/lib/aePairNote.ts b/web/src/lib/aePairNote.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cb9181b52bc2951d1d5262561ca67cbd1be00a4
+--- /dev/null
++++ b/web/src/lib/aePairNote.ts
+@@ -0,0 +1,161 @@
++// A note another chat sent without asking (omnigent-ae, 2027-01-01). The server writes its first
++// line (`with_note` in chat_pairs.py); this file reads that line, keeps which chats may still
++// write here without asking, and stops a pair. One read per chat serves all of its notes.
++
++import { useEffect, useSyncExternalStore } from "react";
++import { authenticatedFetch } from "@/lib/identity";
++
++export interface AePairNote {
++  /** The sending chat's title, as the server cleaned it. */
++  title: string;
++  /** The sending chat's id, as the server wrote it. */
++  id: string;
++  /** The note without its first line. */
++  words: string;
++}
++
++const NOTE_RE =
++  /^\s*Note from the chat "([^"\n]+)" \(\/c\/([\w-]+)\), not from the user:[ \t]*\n\n/;
++
++/** The note in *text*, or null unless its whole first line is the server's own and words follow. */
++export function parseAePairNote(text: string): AePairNote | null {
++  const head = NOTE_RE.exec(text);
++  if (!head) return null;
++  const words = text.slice(head[0].length);
++  return words.trim() === "" ? null : { title: head[1]!, id: head[2]!, words };
++}
++
++/** Ids compare without the `conv_` prefix: a link and a stored id may differ by it. */
++const bare = (id: string) => id.replace(/^conv_/, "");
++
++/**
++ * A read older than this is made again when a note comes on screen (the chat was opened) or the
++ * window comes back: the pair may have been stopped from the other chat.
++ */
++export const AE_PAIR_NOTES_TTL_MS = 5_000;
++
++interface ChatPairs {
++  /** Chats that may write here without asking, ids without `conv_`. */
++  others: ReadonlySet<string>;
++  /** When the last read was asked for (ms), and the newest note it covers (epoch seconds). */
++  readAt: number;
++  newest: number;
++  seen: Set<string>;
++  /** The latest read wins: an answer from before a Stop never brings the pair back. */
++  turn: number;
++  queued: boolean;
++}
++
++const NONE: ReadonlySet<string> = new Set();
++const chats = new Map<string, ChatPairs>();
++const listeners = new Set<() => void>();
++
++const subscribe = (listener: () => void) => {
++  listeners.add(listener);
++  return () => void listeners.delete(listener);
++};
++
++function chatOf(sessionId: string): ChatPairs {
++  let chat = chats.get(sessionId);
++  if (!chat) {
++    chat = { others: NONE, readAt: 0, newest: 0, seen: new Set(), turn: 0, queued: false };
++    chats.set(sessionId, chat);
++  }
++  return chat;
++}
++
++function setOthers(chat: ChatPairs, others: ReadonlySet<string>): void {
++  chat.others = others;
++  for (const listener of listeners) listener();
++}
++
++async function readPairs(sessionId: string): Promise<void> {
++  const chat = chatOf(sessionId);
++  chat.queued = false;
++  chat.readAt = Date.now();
++  const turn = ++chat.turn;
++  try {
++    const res = await authenticatedFetch(
++      `/v1/ae/pair-notes?session_id=${encodeURIComponent(sessionId)}`,
++    );
++    if (!res.ok) return;
++    const body = (await res.json()) as { others?: unknown } | null;
++    if (turn !== chat.turn || !Array.isArray(body?.others)) return;
++    setOthers(
++      chat,
++      new Set(body.others.filter((id): id is string => typeof id === "string").map(bare)),
++    );
++  } catch {
++    // No answer: the footer keeps what the last read said, and the next note reads again.
++  }
++}
++
++/** Ask once for everything that came on screen together. */
++function noteShown(sessionId: string, itemId: string, createdAtS: number | undefined): void {
++  const chat = chatOf(sessionId);
++  const isNew = !chat.seen.has(itemId) && (createdAtS === undefined || createdAtS > chat.newest);
++  chat.seen.add(itemId);
++  chat.newest = Math.max(chat.newest, createdAtS ?? 0);
++  if (isNew) queueRead(sessionId);
++  else readIfOld(sessionId);
++}
++
++function readIfOld(sessionId: string): void {
++  if (Date.now() - chatOf(sessionId).readAt >= AE_PAIR_NOTES_TTL_MS) queueRead(sessionId);
++}
++
++function queueRead(sessionId: string): void {
++  const chat = chatOf(sessionId);
++  if (chat.queued) return;
++  chat.queued = true;
++  queueMicrotask(() => void readPairs(sessionId));
++}
++
++/** Whether the chat *other* may still write to this chat without asking. */
++export function useAePairActive(
++  sessionId: string | null,
++  other: string,
++  itemId: string,
++  createdAtS: number | undefined,
++): boolean {
++  useEffect(() => {
++    if (sessionId) noteShown(sessionId, itemId, createdAtS);
++  }, [sessionId, itemId, createdAtS]);
++  useEffect(() => {
++    if (!sessionId) return;
++    const back = () => {
++      if (document.visibilityState !== "hidden") readIfOld(sessionId);
++    };
++    window.addEventListener("focus", back);
++    document.addEventListener("visibilitychange", back);
++    return () => {
++      window.removeEventListener("focus", back);
++      document.removeEventListener("visibilitychange", back);
++    };
++  }, [sessionId]);
++  return useSyncExternalStore(subscribe, () =>
++    sessionId ? (chats.get(sessionId)?.others.has(bare(other)) ?? false) : false,
++  );
++}
++
++/** End the free notes between two chats, both ways. Throws unless the server says it did. */
++export async function stopAePair(sessionId: string, other: string): Promise<void> {
++  const res = await authenticatedFetch("/v1/ae/pair-notes/stop", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ session_id: sessionId, other }),
++  });
++  const body = res.ok ? ((await res.json()) as { stopped?: unknown } | null) : null;
++  if (body?.stopped !== true) throw new Error(`The pair was not stopped (${res.status}).`);
++  const chat = chatOf(sessionId);
++  const left = new Set(chat.others);
++  left.delete(bare(other));
++  setOthers(chat, left);
++  // The server knows the chat's earlier ids too, so their footers go with this read.
++  void readPairs(sessionId);
++}
++
++/** Test hook: forget every chat. */
++export function resetAePairNotes(): void {
++  chats.clear();
++}
+diff --git a/web/src/lib/sse.ts b/web/src/lib/sse.ts
+index bb8529f102ae4b7b191dc93717ba3ea1f11cd416..bc02977041444a61cabe1adef2189c5392e0f004 100644
+--- a/web/src/lib/sse.ts
++++ b/web/src/lib/sse.ts
+@@ -9,6 +9,7 @@
+ // catch — please add an SSE-parser test when you touch this.
+ 
+ import { readSubagentActivity } from "./subagentActivity";
++import { aeCodexAskerTool } from "./aePairAllow";
+ import { aeParseSessionProgress } from "./aeSessionProgress";
+ import { aeParseSessionSuggestion } from "./aeSuggestion";
+ import { codexQuestionsFrom } from "./blocks";
+@@ -1121,7 +1122,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
+       allowAutoMode,
+       rememberScope,
+       codexPersistModes,
+-      toolName: typeof p.tool_name === "string" && p.tool_name ? p.tool_name : null,
++      toolName: typeof p.tool_name === "string" && p.tool_name ? p.tool_name : aeCodexAskerTool(p),
+     } satisfies ElicitationRequest;
+   }
+ 

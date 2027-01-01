@@ -47,7 +47,8 @@ import {
   wideVideoIcon,
 } from "./icons";
 import { withTimeout } from "./requestTimeout";
-import { DOMAINS, type DomainId, onTiles, registerRefresh } from "./tiles";
+import { onArea } from "./areas";
+import { DOMAINS, type DomainId, onTiles, registerRefresh, type SharedDomainId } from "./tiles";
 import "./cardsPanel.css";
 
 export { DOCS_PATH } from "./cardSetup";
@@ -125,7 +126,11 @@ const AREA_ICONS: Record<DomainId, () => SVGElement> = {
   box: () => gaugeIcon(17),
   cloud: databaseIcon,
   money: coinIcon,
-};
+} satisfies Record<SharedDomainId, () => SVGElement>;
+onArea((area) => {
+  CARD_ICONS[area.id] = area.cardIcon;
+  AREA_ICONS[area.id] = area.areaIcon;
+});
 
 /** "Both on", "All 3 on", "2 of 3 on". */
 export function onWords(on: number, all: number): string {

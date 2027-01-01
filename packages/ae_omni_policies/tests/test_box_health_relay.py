@@ -581,7 +581,8 @@ def test_failed_units_are_named_only_from_the_allowlist() -> None:
             "  some-repo.timer loaded failed failed E\n",
             "failed_user": "  ae-omnigent-host-container@userb.service loaded failed failed F\n"
             "  mine.service loaded failed failed G\n"
-            "  app-org.chromium.Chromium-1568749.scope loaded failed failed H\n",
+            "  app-org.chromium.Chromium-1568749.scope loaded failed failed H\n"
+            "  run-p4125922-i62873722.service loaded failed failed [systemd-run] /bin/true\n",
         }
     )
     assert relay.read_failed_units(runner) == (

@@ -1486,6 +1486,8 @@ export async function activateFabric(context: ExtensionContext): Promise<void> {
   });
   root.replaceChildren(shell.main);
   stopBoard = shell.stop;
+  // Before the first await: the host sends a link's item right after activate.
+  context.navigation.onOpen?.((id) => shell.open(id));
   active = true;
   const state: PageState = {
     data: null,

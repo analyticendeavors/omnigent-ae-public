@@ -30,7 +30,7 @@ from omnigent.spec import materialize_bundle
 from tests.server.helpers import create_test_session
 
 from ae_omni_policies import ask_card as ask_card_module
-from ae_omni_policies import deploy_state, labels, notes
+from ae_omni_policies import chat_pairs, deploy_state, labels, notes
 from ae_omni_policies import mcp as mcp_module
 from ae_omni_policies.mcp import (
     TOOL_NAMES,
@@ -6036,3 +6036,101 @@ async def test_hold_items_passes_over_a_finished_holder_but_not_a_blocked_one(
     result = await mcp_module.hold_items(_stub(handler), {"items": [1]})
     assert want in (result if want == "kept" else result["error"])
     assert bool(writes) == (want == "kept")
+
+
+# ── the Send card's third button (2027-01-01) ──
+
+
+def _card_server(
+    posted: list[tuple[str, dict[str, Any]]],
+    seen: list[str],
+    *,
+    result: dict[str, Any] | None,
+    free: dict[str, Any] | None = None,
+) -> OmniClient:
+    """*result* ``None``: a server without the ask route (404)."""
+    rows = {"conv_ok": {"title": "Theirs", "labels": {}}}
+    inner = _post_server(rows, posted, pair=free or {"free": False, "why": "not_pair"})
+    handler = inner._client()._transport.handler  # type: ignore[attr-defined]
+    question, schema = chat_pairs.send_card("Theirs", "Rebase?", always=True)
+
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/ae/pair-notes/asks"):
+            seen.append(request.method)
+            if result is None:
+                return httpx.Response(404, json={"error": {"message": "no route"}})
+            if request.method == "GET":
+                assert path.endswith("/a1") and request.url.params["caller"] == "conv_lead"
+                return httpx.Response(200, json=result)
+            sent = {"caller": "conv_lead", "target": "conv_ok", "text": "Rebase?"}
+            assert json.loads(request.content) == sent
+            return httpx.Response(200, json={"ask": "a1", "message": question, "schema": schema})
+        return handler(request)
+
+    return _stub(wrapped)
+
+
+@pytest.mark.parametrize(
+    ("result", "said"),
+    [
+        ({"on": True, "why": None}, {"always_allowed": True}),
+        ({"on": False, "why": "no click"}, {"always_allowed": False, "why": "no click"}),
+        (
+            {"on": None, "why": "not known yet"},
+            {"always_allowed": None, "why": "not known yet"},
+        ),
+    ],
+)
+async def test_post_message_third_button_sends_once_and_says_whether_it_is_on(
+    monkeypatch: pytest.MonkeyPatch, result: dict[str, Any], said: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    seen: list[str] = []
+    client = _card_server(posted, seen, result=result)
+    answer, asked = await _post(client, pick=mcp_module.SEND_ALWAYS)
+    assert answer["posted"] is True and {k: answer[k] for k in said} == said
+    assert len(posted) == 1 and _event_text(posted[0][1]) == "Rebase?"
+    assert seen == ["POST", "GET"]
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"] == [
+        "Send it",
+        "Do not send",
+        "Send it, and always allow these two",
+    ]
+    plain, _ = await _post(client, pick=mcp_module.SEND_IT)
+    assert plain["posted"] is True and "always_allowed" not in plain
+
+
+async def test_post_message_that_fails_after_the_third_button_still_says_it_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    client = _card_server([], [], result={"on": True, "why": None})
+    handler = client._client()._transport.handler  # type: ignore[attr-defined]
+
+    def no_post(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            return httpx.Response(500, json={"error": {"message": "down"}})
+        return handler(request)
+
+    answer, _asked = await _post(_stub(no_post), pick=mcp_module.SEND_ALWAYS)
+    assert "Could not post" in answer["error"] and answer["always_allowed"] is True
+
+
+@pytest.mark.parametrize("why", ["not_pair", "limit"])
+async def test_post_message_without_the_server_card_keeps_two_buttons(
+    monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "conv_lead")
+    posted: list[tuple[str, dict[str, Any]]] = []
+    seen: list[str] = []
+    free = {"free": False, "why": why}
+    client = _card_server(posted, seen, result=None, free=free)
+    answer, asked = await _post(client, pick=mcp_module.SEND_ALWAYS)
+    assert answer["posted"] is False and posted == [], "a value the card never offered"
+    assert asked[0].requestedSchema["properties"]["choice"]["enum"] == [
+        "Send it",
+        "Do not send",
+    ]
+    assert seen == ([] if why == "limit" else ["POST"])

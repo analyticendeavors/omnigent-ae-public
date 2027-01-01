@@ -25,6 +25,11 @@ Route (under ``/ae-streams``)          Who          Answers
                                        a member     the clip's media, with ``Range``
 ``POST /api/shorts/{video}/decide|publish|fix``
                                        a member     the Admin Center's saves, ``by`` the co-host
+``GET  /api/blog``                     a member     AE posts waiting or answered this week
+``GET  /api/blog/{slug}``              a member     one of those posts
+``GET  /api/blog/{slug}/thumb|wide|phone.webp``
+                                       a member     its picture, cached privately
+``POST /api/blog/{slug}/answer``       a member     publish or skip, ``by`` the co-host
 anything else under the prefix         nobody       404
 =====================================  ===========  ==========================================
 
@@ -93,7 +98,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 
-from ae_omni_policies import admin_cards, auth, livestreams, shorts_review
+from ae_omni_policies import admin_cards, auth, livestreams, shorts_review, videos
 
 _logger = logging.getLogger(__name__)
 
@@ -404,7 +409,10 @@ class StreamsRoute(APIRoute):
             except Exception:  # any other error: a plain 500 with this page's headers, logged
                 _logger.exception("streams: unhandled error on %r", request.url.path)
                 return _finish(plain_page(500, "Something went wrong", FAILED))
-            store = request.url.path.startswith(f"{PREFIX}/static/")
+            # A post's picture sets its own private caching; everything else is never stored.
+            store = request.url.path.startswith(f"{PREFIX}/static/") or (
+                response.headers.get("cache-control", "").startswith("private")
+            )
             return _finish(response, store=store)
 
         return handler
@@ -1131,6 +1139,102 @@ async def shorts_fix(request: Request, video: str) -> Response:
     return await _shorts_call(
         lambda: shorts_review.fix(video, body["rev"], spec, by, channel="ae")
     )
+
+
+# ── Blog post approval (2026-12-31; videos.py): AE posts only ───────────────────────────────
+
+_SLUG = re.compile(videos.SLUG)
+PICTURE_CACHE = "private, max-age=86400"
+
+
+def _videos_off() -> Response | None:
+    return None if videos.enabled() else _not_found()
+
+
+def _videos_error(exc: videos.VideosError) -> Response:
+    body: dict[str, Any] = {"error": {"code": "videos", "message": exc.message}}
+    if exc.state is not None:
+        body["state"] = exc.state
+    return JSONResponse(status_code=exc.status, content=body)
+
+
+async def _videos_call(call: Callable[[], Any]) -> Response:
+    try:
+        return JSONResponse(await asyncio.to_thread(call))
+    except videos.VideosError as exc:
+        return _videos_error(exc)
+    except OSError:
+        _logger.exception("streams: videos state not saved")
+        return _json_error(500, "videos", "The answer could not be saved. Try again.")
+
+
+async def _videos_read(request: Request) -> Response | None:
+    _login, refused = await _caller(request, write=False)
+    return refused if refused is not None else _videos_off()
+
+
+@router.get("/api/blog", include_in_schema=False)
+async def blog_list(request: Request) -> Response:
+    if (refused := await _videos_read(request)) is not None:
+        return refused
+    return await _videos_call(videos.member_list)
+
+
+@router.get("/api/blog/{slug}", include_in_schema=False)
+async def blog_detail(request: Request, slug: str) -> Response:
+    if (refused := await _videos_read(request)) is not None:
+        return refused
+    if not _SLUG.match(slug):
+        return _not_found()
+    return await _videos_call(lambda: videos.member_detail(slug))
+
+
+@router.get("/api/blog/{slug}/{name}", include_in_schema=False)
+async def blog_picture(request: Request, slug: str, name: str) -> Response:
+    if (refused := await _videos_read(request)) is not None:
+        return refused
+    kind, _, ext = name.partition(".")
+    if ext != "webp" or kind not in videos.KINDS or not _SLUG.match(slug):
+        return _not_found()
+
+    def load() -> tuple[bytes, str]:
+        videos.member_detail(slug)  # only a post the list shows
+        return videos.picture(slug, kind)
+
+    try:
+        data, sha = await asyncio.to_thread(load)
+    except videos.VideosError as exc:
+        return _videos_error(exc)
+    if request.query_params.get("v") not in (None, sha):
+        return _not_found()  # never cache other bytes under the asked-for sha256
+    return Response(data, media_type="image/webp", headers={"Cache-Control": PICTURE_CACHE})
+
+
+@router.post("/api/blog/{slug}/answer", include_in_schema=False)
+async def blog_answer(request: Request, slug: str) -> Response:
+    if (refused := write_refusal(request)) is not None:
+        return refused
+    login_, refused = await _caller(request, write=True)
+    if refused is not None:
+        return refused
+    if (off := _videos_off()) is not None:
+        return off
+    raw = await read_capped(request)
+    if raw is None:
+        return _json_error(413, "too_large", "The request is too large.")
+    try:
+        body = videos.AnswerIn.model_validate_json(raw)
+    except ValidationError:
+        return _json_error(400, "invalid_input", "Send {rev, answer, credits, ai_voice, when}.")
+    if not _SLUG.match(slug):
+        return _not_found()
+    by = shorts_by(login_)
+
+    def save() -> dict[str, Any]:
+        videos.member_detail(slug)
+        return {"video": videos.answer(slug, body, by, "Steve", channel="ae")}
+
+    return await _videos_call(save)
 
 
 @router.api_route(

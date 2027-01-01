@@ -55,7 +55,7 @@ import { button, el, notice, replaceChildren } from "./dom";
 import { describeError } from "./api";
 import { rememberedFold, saveFold } from "./fold";
 import { checkIcon, chevronIcon, chevronsDownIcon, chevronsUpIcon, closeIcon, externalLinkIcon, layoutGridIcon, listCheckIcon } from "./icons";
-import { calendarEventIcon, circleDashedIcon, coinIcon, databaseIcon, gaugeIcon, gitBranchIcon, issueIcon, keyIcon, lockIcon, serverIcon, sharedIcon, shieldCheckIcon, tallVideoIcon, usersIcon, youtubeIcon } from "./icons";
+import { calendarEventIcon, circleDashedIcon, coinIcon, databaseIcon, gaugeIcon, gitBranchIcon, issueIcon, keyIcon, lockIcon, serverIcon, sharedIcon, shieldCheckIcon, socialIcon, tallVideoIcon, usersIcon, youtubeIcon } from "./icons";
 import {
   type AreaGroup,
   type Fact,
@@ -101,6 +101,7 @@ import { assignBlock, assignedElsewhere, assignedOnly, assignedSegment, assigned
 import { keepOnly } from "./needsSelect";
 import { issueActButton, issueChip, issueOpenButton, markAllButton, quietBar, quietShown } from "./needsIssues";
 import { shortsReviewButton } from "./needsShorts";
+import { blogReviewButton } from "./needsVideos";
 import { studioCopyButton, studioPreview } from "./needsStudio";
 import { openOrShow } from "./openLink";
 import { readerFor, resultSlot, setReaderTail, sweepReaders } from "./issueReader";
@@ -108,6 +109,8 @@ import { createRowMessages, sayInRow, type RowMessage, type RowMessages } from "
 import { type CardGroup, cardGroups, drawsCards, emptyWords, HEADING_ROWS, keyOf, metaOf, statusOf, titleOf, worstFirst } from "./needsCards";
 import { calmCard, fitCard, kindIcon, undressCard, unfitCard } from "./needsCardNodes";
 import { DOMAINS, type DomainId } from "./tiles";
+import type { SharedSource } from "./api";
+import { onArea } from "./areas";
 
 /** An item with the kind to name before its title, set when its source has several kinds. */
 type TableItem = AttentionItem & { kindPrefix?: string };
@@ -136,9 +139,13 @@ const URGENT_ICONS: Record<AttentionSource, () => SVGElement> = {
   streams: () => youtubeIcon(),
   studio: () => youtubeIcon(),
   shorts: () => tallVideoIcon(),
+  videos: () => socialIcon("videos", 16),
   issues: () => issueIcon(),
   community: circleDashedIcon,
-};
+} satisfies Record<SharedSource, () => SVGElement>;
+onArea((area) => {
+  URGENT_ICONS[area.id] = area.icon;
+});
 
 /** The urgent block's prefix on its rows' focus keys and panel ids: the same item also has a row in the list. */
 const URGENT_PREFIX = "u:";
@@ -163,6 +170,8 @@ export interface NeedsTableOptions {
   hasTab: (area: DomainId) => boolean;
   /** Open the card that owns a source (the opened row's "Open card"). */
   openCard: (card: string, area: DomainId, url?: string) => void;
+  /** Open *item* on the Social tab; false when the page has no such tab. */
+  openSocial?: (item: AttentionItem) => boolean;
   /** The table container's width in px (tests give one; the page measures the element). */
   measure?: (host: HTMLElement) => number;
 }
@@ -712,6 +721,12 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       actions.insertBefore(shortsReviewButton(p, item), actions.firstChild);
     }
 
+    // Blog posts (2026-12-31): Review is the row's one action, closed and open.
+    const blog = item.source === "videos";
+    if (blog && !actions.querySelector('[data-focus$=":review-blog"]')) {
+      actions.insertBefore(blogReviewButton(p, item, options.openSocial), actions.firstChild);
+    }
+
     // A card of the box leads to the place on the Box tab where it is put right.
     const spot = working ? null : boxPlace(item);
     if (spot && !actions.querySelector('[data-focus$=":renew"], [data-focus$=":look"]')) {
@@ -770,10 +785,11 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
       const only =
         (studio ? buttons.find((node) => kindOf(node) === ":copy") : undefined) ??
         (shorts ? buttons.find((node) => kindOf(node) === ":review-shorts") : undefined) ??
+        (blog ? buttons.find((node) => kindOf(node) === ":review-blog") : undefined) ??
         buttons.find((node) => kindOf(node) === ":dismiss" || (social && kindOf(node) === ":copy"));
       only?.toggleAttribute("data-primary", true);
       // A studio row's Copy desktop prompt is its one action, drawn as the primary (2026-12-10 mockup).
-      if (studio || shorts) only?.classList.add("nt-primary");
+      if (studio || shorts || blog) only?.classList.add("nt-primary");
     }
 
     // Snooze sits in the row's own menu (the opened panel shows its three choices instead, and
@@ -1441,7 +1457,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     // *prefix* false: the row sits under its kind's heading, so it does not name the kind again (2026-12-10).
     const build = (item: AttentionItem, prefix = true): HTMLElement => {
       // A studio title already says its kind ("4 Shorts ready to link"), so it is not named twice (2026-12-10 mockup).
-      const withKind: TableItem = prefix && item.source !== "studio" && item.source !== "shorts" ? { ...item, kindPrefix: rowKind(item) } : item;
+      const withKind: TableItem = prefix && !["studio", "shorts", "videos"].includes(item.source) ? { ...item, kindPrefix: rowKind(item) } : item;
       // A merge in flight keeps its one node in the list (prs.ts re-inserts it there): here the row is a plain line.
       if (item.url && mergingNode(item.url)) {
         return el(
@@ -2040,7 +2056,7 @@ export function createNeedsTable(options: NeedsTableOptions): NeedsTable {
     // Overview still draws Snoozed and Dismissed, so Wake and Restore never vanish. The counts are the server's totals
     // (rows the size budget cut included) when nothing here narrows the list, else the rows drawn.
     const tz = homeTz();
-    pruneSnoozeDrafts(view.items.map((item) => item.id));
+    pruneSnoozeDrafts(data.items.map((item) => item.id));
     const redraw = (): void => redrawPanel(p, true);
     const allSnoozed = data.snoozed ?? [];
     const snoozed = mineOf(allSnoozed).filter((item) => (!filter || item.source === filter) && (!scope || AREA_OF[item.source] === scope));

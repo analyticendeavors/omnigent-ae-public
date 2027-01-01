@@ -21,7 +21,7 @@ import { resetYourMoveState } from "../src/yourMove";
 
 vi.mock("@omnigent/extension-sdk", () => ({ defineExtension: vi.fn() }));
 
-const { activateDashboard, deactivateDashboard, REFRESHING_TITLE } = await import("../src/main");
+const { activateDashboard, deactivateDashboard, REFRESHING_TITLE } = await import("../src/start");
 
 const SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 const URL_23 = "https://github.com/analyticendeavors/omnigent-ae/pull/23";

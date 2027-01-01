@@ -78,7 +78,7 @@ import { foldIcon, settingsIcon } from "./icons";
 import { isOpen, setOpen } from "./sections";
 import { DOMAINS, type DomainId, getTile, type Health, onTiles, type Tile, tileGoodAt, tileLabel, worst } from "./tiles";
 
-export type CardId =
+export type SharedCardId =
   | "deploys"
   | "accounts"
   | "compute"
@@ -93,6 +93,9 @@ export type CardId =
   | "shorts_related"
   | "decision"
   | "home-security";
+
+/** The shared cards, and a registered area's own (areas.ts). */
+export type CardId = SharedCardId | (string & {});
 
 /** The cards a board holds; a box admin's page holds only the Box health card. */
 export type CardSet = Partial<Record<CardId, HTMLElement>>;
@@ -116,9 +119,15 @@ export function groupOf(id: CardId): DomainId {
 
 const domainLabel = (group: DomainId): string => DOMAINS.find((d) => d.id === group)?.label ?? group;
 
-/** True when the server said every integration behind a card is not configured (Tile.notSetUp). */
+/**
+ * True when the server said every integration behind a card is not configured (Tile.notSetUp). A card with no tile
+ * (a registered area's) has nothing to say it, so its own settings do: not set up while every one of them is empty.
+ */
 export function cardNotSetUp(id: CardId): boolean {
-  return CARD_TILES[id].every((tile) => getTile(tile)?.notSetUp === true);
+  const tiles = CARD_TILES[id];
+  if (tiles.length) return tiles.every((tile) => getTile(tile)?.notSetUp === true);
+  const fields = getCards()?.cards.find((row) => row.id === id)?.fields ?? [];
+  return fields.length > 0 && fields.every((field) => field.status === "missing");
 }
 
 export { CARD_TILES };
@@ -682,7 +691,7 @@ export function arrange(
       focused.focus({ preventScroll: true });
     }
   }
-  for (const card of Object.values(cards)) applyFold(card, folds(board));
+  for (const card of Object.values(cards)) applyFold(card!, folds(board));
   pairShelf(board);
   if (rebuilt) board.dispatchEvent(new Event("admin-arranged"));
 }
@@ -725,7 +734,7 @@ export function mountBoard(
   };
   const refold = () => {
     if (stopped) return;
-    for (const card of Object.values(cards)) applyFold(card, folds(board));
+    for (const card of Object.values(cards)) applyFold(card!, folds(board));
     pairShelf(board);
   };
   layout();

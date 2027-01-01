@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ae-automation-bot <ae-automation-bot@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:35:09 -0800
+Subject: [PATCH] [ae-patch] Fix the review finding on the transcript scan
+ follow-up (0878)
+
+A full cache drops entries past the rescan interval before it refuses a new file, so files nobody polls any more cannot fill it for good.
+---
+ omnigent/harnesses/claude_native/forwarder.py  | 12 ++++++++++++
+ .../forwarder/test_subagent_discovery.py       | 18 ++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index e7006d0eb151a38239273ea71a5c8a0b9bcd359e..701524f6aa306c29444f8688beb5feb1b5f39903 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -2595,6 +2595,18 @@ def _tool_use_ids_in_transcript(
+         # A full cache keeps the files it has and leaves new ones uncached: a poll that walks
+         # more files than fit would otherwise evict each entry just before it is needed again,
+         # and every file would be read in full on every poll.
++        if (
++            key not in _transcript_scan_cache
++            and len(_transcript_scan_cache) >= _TRANSCRIPT_SCAN_CACHE_LIMIT
++        ):
++            # Entries of files nobody polls any more would fill the cache for good. One past
++            # the rescan interval is due for a full read anyway, so dropping it costs nothing.
++            for stale_key in [
++                k
++                for k, entry in _transcript_scan_cache.items()
++                if now - entry[4] >= _TRANSCRIPT_FULL_RESCAN_S
++            ]:
++                del _transcript_scan_cache[stale_key]
+         room = (
+             key in _transcript_scan_cache
+             or len(_transcript_scan_cache) < _TRANSCRIPT_SCAN_CACHE_LIMIT
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+index e761e76fc9076db2be2e9ee26da303ccb8edd8af..a9f40daeeebdcf0025836326493e0183ff23bd98 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
+@@ -942,3 +942,21 @@ def test_transcript_scan_full_cache_keeps_its_entries(
+             }
+     cached = {key[0] for key in forwarder._transcript_scan_cache}
+     assert cached == {str(paths[0]), str(paths[1])}
++
++
++def test_transcript_scan_full_cache_drops_expired_entries_for_new_files(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Entries of files nobody polls any more do not block new files for good."""
++    monkeypatch.setattr(forwarder, "_transcript_scan_cache", {})
++    monkeypatch.setattr(forwarder, "_TRANSCRIPT_SCAN_CACHE_LIMIT", 1)
++    old = tmp_path / "old.jsonl"
++    new = tmp_path / "new.jsonl"
++    old.write_text(_spawn_line("a") + "\n", encoding="utf-8")
++    new.write_text(_spawn_line("b") + "\n", encoding="utf-8")
++    forwarder._tool_use_ids_in_transcript(old, include_sidechains=False)
++    forwarder._tool_use_ids_in_transcript(new, include_sidechains=False)
++    assert {key[0] for key in forwarder._transcript_scan_cache} == {str(old)}
++    monkeypatch.setattr(forwarder, "_TRANSCRIPT_FULL_RESCAN_S", 0.0)
++    forwarder._tool_use_ids_in_transcript(new, include_sidechains=False)
++    assert {key[0] for key in forwarder._transcript_scan_cache} == {str(new)}

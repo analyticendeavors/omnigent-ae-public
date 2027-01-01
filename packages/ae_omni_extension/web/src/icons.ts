@@ -121,7 +121,7 @@ export function digestIcon(): SVGElement {
 }
 
 /** Decorative: the text next to it carries the meaning. */
-function decorative(node: IconNode, extraClass: string, size = 18): SVGElement {
+export function decorative(node: IconNode, extraClass: string, size = 18): SVGElement {
   return createElement(node, {
     class: `icon ${extraClass}`,
     width: size,
@@ -1050,6 +1050,7 @@ export function archiveIcon(size = 16): SVGElement {
 // The Social tab's place and calendar icons (2026-12-21), drawn as the approved picture has them.
 const SOCIAL_ICONS = {
   posts: "M4 6h16v14h-16zM16 3v5M8 3v5M4 11h16",
+  videos: "M3 6h18v12h-18zM10 9.5l4.5 2.5l-4.5 2.5z",
   streams: "M15 10l5 -3v10l-5 -3zM3 6h12v12h-12z",
   shorts: "M7 3h10v18h-10zM11 10l3 2l-3 2z",
   comments: "M4 5h16v11h-9l-5 4v-4h-2z",
@@ -1061,4 +1062,24 @@ const SOCIAL_ICONS = {
 
 export function socialIcon(name: keyof typeof SOCIAL_ICONS, size = 19): SVGElement {
   return decorative([["path", { d: SOCIAL_ICONS[name] }]], `icon-social-${name}`, size);
+}
+
+// One video's checks (2026-12-31), drawn as the approved picture has them.
+const CHECK_ICONS = {
+  blog: "M5 4h11l3 3v13h-14zM8 9h6M8 13h8M8 17h5",
+  lead: "M5 5h14M5 10h14M5 15h9",
+  links: "M10 14a4 4 0 0 0 6 0l3 -3a4.2 4.2 0 0 0 -6 -6l-1 1M14 10a4 4 0 0 0 -6 0l-3 3a4.2 4.2 0 0 0 6 6l1 -1",
+  chapters: "M8 6h12M8 12h12M8 18h12M4 6v.1M4 12v.1M4 18v.1",
+  captions: "M3 6h18v12h-18zM10 10.5a2 2 0 1 0 0 3M17 10.5a2 2 0 1 0 0 3",
+  playlist: SOCIAL_ICONS.videos,
+  comment: "M4 5h16v11h-9l-4 4v-4h-3z",
+  pinned: "M9 4h6l-1 6l3 3h-10l3 -3zM12 13v7",
+  endscreen: "M3 5h18v14h-18zM6 9h5v3h-5zM14 9h4v3h-4zM6 15h12",
+  thumbnail: "M3 5h18v14h-18zM3 16l5 -5l4 4l3 -3l6 6M15 9v.1",
+  draft: SOCIAL_ICONS.draft,
+  warn: "M12 4l9 16h-18zM12 10v4M12 17v.1",
+} as const;
+
+export function videoCheckIcon(name: keyof typeof CHECK_ICONS, size = 20): SVGElement {
+  return decorative([["path", { d: CHECK_ICONS[name] }]], `icon-check-${name}`, size);
 }

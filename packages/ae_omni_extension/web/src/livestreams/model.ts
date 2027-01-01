@@ -222,6 +222,9 @@ export function guestCell(slot: Slot): { text: string; full: string; tone: "" | 
   return { ...guest, tone: !isPast(slot) && (step === "late" || step === "due") ? step : "muted" };
 }
 
+/** The stream's day has passed, so its wrap-up has started. */
+export const hasAired = (slot: Slot): boolean => slot.days < 0;
+
 /** Streams that wait under "past or skipped": all but the coming ones and one that still owes its wrap-up. */
 export const isPast = (slot: Slot): boolean => slot.state !== "wrapup" && (slot.dim || slot.days < 0 || ["done", "skipped", "canceled"].includes(slot.state));
 
@@ -369,7 +372,7 @@ export function safeHref(raw: unknown): string | null {
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
 
 /**
- * The host opens only three YouTube shapes (aeExternalUrls.ts, isAeYoutubeVideoUrl): watch?v=<id>,
+ * A Studio edit address counts too, and becomes the watch page. The host opens only three YouTube shapes (aeExternalUrls.ts, isAeYoutubeVideoUrl): watch?v=<id>,
  * live/<id> and youtu.be/<id>, with nothing else in the address. A live page stays a live page; every
  * other video address the server sends (youtube.com or youtu.be, with or without a time,
  * a playlist or a tracking parameter) becomes the bare watch page. Anything without an 11 character
@@ -390,7 +393,7 @@ export function youtubeHref(raw: unknown): string | null {
       id = path[1] ?? null;
       live = true;
     }
-  }
+  } else if (host === "studio.youtube.com" && path.length === 3 && path[0] === "video" && path[2] === "edit") id = path[1] ?? null;
   if (!id || !YOUTUBE_ID.test(id)) return null;
   return live ? `https://www.youtube.com/live/${id}` : `https://www.youtube.com/watch?v=${id}`;
 }

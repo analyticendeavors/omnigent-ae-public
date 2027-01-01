@@ -15,14 +15,16 @@ open_pulls, open_pulls_between, _in     App      a list; "mine" is matched here 
 pull_commits, pull_files, reviews       App      the same rows for every reader
 issue_comments, issue_events            App      the same rows for every reader
 check_runs, statuses                    App      the same rows for every reader
-compare_status, tag_names               App      plain Git facts
+compare, compare_status,                App      plain Git facts
+commits_outside, tag_names
 a card's refresh (``?fresh=true``)      App      a new answer, but nothing acts on it
 any read with ``ask_now``               bot      a press that acts (merge, approve, update, ready)
 any read of an ``app_reads=False`` one  bot      a gate says yes to a merge on the answer
 token_login, login (``/user``)          bot      asks who the token is
 repository                              bot      ``permissions`` and merge methods differ by reader
 issue, workflow_run, workflow_runs      bot      read before an issue edit or a workflow start
-branch_head, branch_exists              bot      read before a workflow start or a Git mode gate
+branch_head, branch_exists,             bot      read before a workflow start or a Git mode gate
+protected_branches
 ``/repositories/{id}`` (a moved name)   bot      names no owner, and decides which name is asked
 every path not listed                   bot      a new read is the bot's until it is added here
 every write and every GraphQL call      bot      GitHub shows who did it; merge rules depend on it
